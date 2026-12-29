@@ -16,7 +16,7 @@ pub(in crate::cmd) struct Followed {
     pub cmd: &'static str,
     /// The handles the edit places, those whose shape the others take first: the anchor, and the outgoing side.
     pub edited: Vec<(AnchorAt, bool)>,
-    /// The edited anchors take each other's changes too when no `follow` is given.
+    /// The edited anchors take each other's changes too.
     pub between_edited: bool,
     /// A smooth anchor that takes one handle end turns its other handle.
     pub turns: bool,
@@ -59,7 +59,7 @@ pub(in crate::cmd) fn keeping_shared(s: &mut Session, p: &Value, by: Followed, e
                 changed.push((*at, Change { before, after, sides: sides.get(at).copied().unwrap_or_default() }));
             }
         }
-        write_followers(s, places(changed, &followers), turns, drawn)
+        write_followers(s, places(changed, &followers), between_edited, turns, drawn)
     })
 }
 
@@ -122,13 +122,13 @@ fn places(edited: Vec<(AnchorAt, Change)>, followers: &[(AnchorAt, Anchor)]) -> 
 }
 
 /// Write the anchors of `places` that [`settle`] changes, as one edit.
-fn write_followers(s: &mut Session, places: Vec<Place>, turns: bool, drawn: bool) -> Result<Value> {
+fn write_followers(s: &mut Session, places: Vec<Place>, between_edited: bool, turns: bool, drawn: bool) -> Result<Value> {
     let mut changes: Vec<(AnchorAt, Anchor, Anchor)> = vec![];
     for place in places {
         let edited: Vec<Change> = place.edited.iter().map(|(_, change)| *change).collect();
         let followers: Vec<Anchor> = place.followers.iter().map(|(_, a)| *a).collect();
         let was = place.edited.iter().map(|(at, change)| (*at, change.after)).chain(place.followers.iter().copied());
-        let settled = settle(&edited, &followers, turns);
+        let settled = settle(&edited, &followers, between_edited, turns);
         changes.extend(was.zip(settled).filter(|((_, was), now)| was != now).map(|((at, was), now)| (at, was, now)));
     }
     if changes.is_empty() {
@@ -203,9 +203,8 @@ fn known(ends: &[End], a: &Anchor, out: bool) -> Option<End> {
 /// first edited anchor gives them. A handle that the edit placed stays there. A smooth anchor that takes the end of one
 /// handle turns its other one when `turns`, and the handles of others that ended with that one follow. An anchor whose
 /// handles are no longer in line becomes a corner.
-fn settle(edited: &[Change], followers: &[Anchor], turns: bool) -> Vec<Anchor> {
+fn settle(edited: &[Change], followers: &[Anchor], between_edited: bool, turns: bool) -> Vec<Anchor> {
     let Some(first) = edited.first() else { return followers.to_vec() };
-    let shift = first.after.p - first.before.p;
     let mut ends: Vec<End> = vec![];
     for placed in [true, false] {
         for (i, change) in edited.iter().enumerate() {
@@ -221,15 +220,39 @@ fn settle(edited: &[Change], followers: &[Anchor], turns: bool) -> Vec<Anchor> {
             }
         }
     }
-    let placed = |a: &Anchor| if shift == Vec2::ZERO { *a } else { placed_by(Affine::translate(shift), *a) };
-    let turning = || edited.iter().skip(1).map(|change| &change.before).chain(followers).filter(|a| turns && a.kind == AnchorKind::Smooth);
+    let placed = |a: &Anchor, change: &Change| {
+        let shift = change.after.p - change.before.p;
+        if shift == Vec2::ZERO { *a } else { placed_by(Affine::translate(shift), *a) }
+    };
+    let followers: Vec<_> = followers
+        .iter()
+        .map(|a| {
+            let distance = |change: &Change| a.p.distance(change.before.p);
+            let nearest = edited.iter().min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(first);
+            (a, placed(a, nearest))
+        })
+        .collect();
+    let turning = || {
+        edited
+            .iter()
+            .skip(1)
+            .filter(|_| between_edited)
+            .map(|change| (&change.before, placed(&change.before, first)))
+            .chain(followers.iter().copied())
+            .filter(|(a, _)| turns && a.kind == AnchorKind::Smooth)
+    };
     // A turned handle can turn the next smooth anchor's.
-    while let Some(turned) = turning().find_map(|a| turned_end(a, &ends, placed(a))) {
+    while let Some(turned) = turning().find_map(|(a, now)| turned_end(a, &ends, now)) {
         ends.push(turned);
     }
     let mut settled = vec![first.after];
-    settled.extend(edited.iter().skip(1).map(|change| with_ends(&change.before, change.after, &ends, |out| !change.places(out))));
-    settled.extend(followers.iter().map(|a| with_ends(a, placed(a), &ends, |_| true)));
+    settled.extend(
+        edited
+            .iter()
+            .skip(1)
+            .map(|change| if between_edited { with_ends(&change.before, change.after, &ends, |out| !change.places(out)) } else { change.after }),
+    );
+    settled.extend(followers.into_iter().map(|(a, now)| with_ends(a, now, &ends, |_| true)));
     settled
 }
 
@@ -302,7 +325,7 @@ mod tests {
         assert!(near(after.h_in, [0.0, -10.0]));
         let b = anchor(O, RIGHT, UP, AnchorKind::Corner);
         let c = anchor(O, DOWN, LEFT, AnchorKind::Corner);
-        let settled = settle(&[change(a, after, true)], &[b, c], true);
+        let settled = settle(&[change(a, after, true)], &[b, c], true, true);
         assert_eq!(settled[0], after);
         assert!(near(settled[1].h_in, [0.0, 20.0]) && near(settled[1].h_out, UP));
         assert!(near(settled[2].h_out, [0.0, -10.0]) && near(settled[2].h_in, DOWN));
@@ -315,13 +338,13 @@ mod tests {
         after.h_out = Point::new(0.0, 20.0);
         let b = anchor(O, RIGHT, LEFT, AnchorKind::Smooth);
         let c = anchor(O, LEFT, DOWN, AnchorKind::Corner);
-        let settled = settle(&[change(a, after, true)], &[c, b], true);
+        let settled = settle(&[change(a, after, true)], &[c, b], true, true);
         assert!(near(settled[2].h_out, [0.0, -10.0]));
         assert_eq!(settled[2].kind, AnchorKind::Smooth);
         assert_eq!(settled[1].h_in, settled[2].h_out);
         assert!(near(settled[1].h_out, DOWN));
         // Without turns only the shared end moves, and the smooth anchor becomes a corner.
-        let settled = settle(&[change(a, after, true)], &[c, b], false);
+        let settled = settle(&[change(a, after, true)], &[c, b], true, false);
         assert_eq!(settled[1], c);
         assert!(near(settled[2].h_in, [0.0, 20.0]) && near(settled[2].h_out, LEFT));
         assert_eq!(settled[2].kind, AnchorKind::Corner);
@@ -334,7 +357,7 @@ mod tests {
         let mut after = a;
         after.h_out = Point::new(0.0, 20.0);
         let b = anchor(O, RIGHT, LEFT, AnchorKind::Smooth);
-        let settled = settle(&[change(a, after, true)], &[b], true);
+        let settled = settle(&[change(a, after, true)], &[b], true, true);
         assert!(near(settled[1].h_in, [0.0, 20.0]) && near(settled[1].h_out, LEFT));
         assert_eq!(settled[1].kind, AnchorKind::Corner);
     }
@@ -344,8 +367,29 @@ mod tests {
         let a = anchor(O, LEFT, RIGHT, AnchorKind::Smooth);
         let after = placed_by(Affine::translate((3.0, 4.0)), a);
         let b = anchor(O, RIGHT, UP, AnchorKind::Corner);
-        let settled = settle(&[change(a, after, true)], &[b], true);
+        let settled = settle(&[change(a, after, true)], &[b], true, true);
         assert!(near(settled[1].p, [3.0, 4.0]) && near(settled[1].h_in, [23.0, 4.0]) && near(settled[1].h_out, [3.0, -6.0]));
+    }
+
+    #[test]
+    fn a_follower_moves_with_the_nearest_anchor_in_a_chain() {
+        let id = |n| (vectorcraft_doc::NodeId(n), 0, 0);
+        let at = |x, y| Anchor::corner(Point::new(x, y));
+        let edited = [(1, 0.0, 1.0), (2, 0.0015, 2.0), (3, 0.003, 3.0)].map(|(n, x, y)| (id(n), change(at(x, 0.0), at(x, y), true)));
+        let found = places(edited.to_vec(), &[(id(4), at(0.003, 0.0))]);
+        let [place] = found.as_slice() else { panic!("expected one place") };
+        let edited: Vec<_> = place.edited.iter().map(|(_, change)| *change).collect();
+        let followers: Vec<_> = place.followers.iter().map(|(_, a)| *a).collect();
+        assert_eq!(settle(&edited, &followers, false, false), [at(0.0, 1.0), at(0.0015, 2.0), at(0.003, 3.0), at(0.003, 3.0)]);
+    }
+
+    #[test]
+    fn a_retracted_follower_handle_stays_at_its_anchor() {
+        let a = anchor(O, LEFT, RIGHT, AnchorKind::Corner);
+        let after = anchor(O, LEFT, O, AnchorKind::Corner);
+        let follower = anchor(O, O, RIGHT, AnchorKind::Corner);
+        let settled = settle(&[change(a, after, true)], &[follower], false, true);
+        assert_eq!(settled, [after, Anchor::corner(Point::ORIGIN)]);
     }
 
     #[test]
@@ -357,10 +401,10 @@ mod tests {
         let b = anchor(O, RIGHT, LEFT, AnchorKind::Corner);
         let mut b_after = b;
         b_after.h_in = Point::new(0.0, 20.0);
-        let settled = settle(&[change(a, a_after, true), change(b, b_after, false)], &[], true);
+        let settled = settle(&[change(a, a_after, true), change(b, b_after, false)], &[], true, true);
         assert_eq!((settled[1].h_in, settled[1].h_out), (a_after.h_out, a_after.h_in));
         // The other way round, the smooth one keeps the end that the first anchor holds in place.
-        let settled = settle(&[change(b, b_after, false), change(a, a_after, true)], &[], true);
+        let settled = settle(&[change(b, b_after, false), change(a, a_after, true)], &[], true, true);
         assert!(near(settled[1].h_in, LEFT));
         assert_eq!(settled[1].kind, AnchorKind::Corner);
     }
@@ -375,7 +419,7 @@ mod tests {
         let mut b_after = b;
         b_after.h_out = Point::new(-7.0, 7.0);
         let c = anchor(O, LEFT, DOWN, AnchorKind::Corner);
-        let settled = settle(&[change(a, a_after, true), change(b, b_after, true)], &[c], true);
+        let settled = settle(&[change(a, a_after, true), change(b, b_after, true)], &[c], true, true);
         assert_eq!(settled[..2], [a_after, b_after]);
         assert!(near(settled[2].h_in, [-7.0, 7.0]) && near(settled[2].h_out, DOWN));
     }
@@ -385,7 +429,7 @@ mod tests {
         let a = anchor(O, RIGHT, RIGHT, AnchorKind::Corner);
         let mut after = a;
         after.h_out = Point::new(0.0, 20.0);
-        let settled = settle(&[change(a, after, true)], &[a], true);
+        let settled = settle(&[change(a, after, true)], &[a], true, true);
         assert_eq!(settled[1], after);
     }
 

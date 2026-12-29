@@ -514,17 +514,21 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
     })
 }
 
-/// When the `with` of a move of `selection` by the params `p` has an entry that moves without joining the selection,
-/// make Transform Again with `options` take the neighbors along too. The move is one on the canvas also when `p` does
-/// not say so, unless a blend draws what it moved turned.
+/// Repeat a move with neighbors when it moves listed anchors outside the whole-object move.
 pub(crate) fn repeat_neighbors(doc: &Document, selection: &Selection, p: &Value, options: &mut Value) {
     let with = || p.get("with").and_then(Value::as_array).into_iter().flatten();
-    if with().all(|w| w.get("select") != Some(&json!(false))) {
+    if !with().any(|w| {
+        w["select"].as_bool() == Some(false)
+            && w["anchors"].as_array().is_some_and(|anchors| !anchors.is_empty())
+            && w["id"].as_u64().map(NodeId).is_some_and(|id| selection.partial(id).is_some() || !selection.contains_object(doc, id))
+    }) {
         return;
     }
     options[crate::history::NEIGHBORS] = json!(true);
     let listed = with().filter_map(|w| w.get("id")?.as_u64()).map(NodeId);
-    if drawn_transforms(doc, listed.chain(selection.objects.iter().copied())).is_empty() {
+    if let Some(drawn) = p.get("drawn") {
+        options["drawn"] = drawn.clone();
+    } else if drawn_transforms(doc, listed.chain(selection.objects.iter().copied())).is_empty() {
         options["drawn"] = json!(true);
     }
 }
@@ -1195,8 +1199,10 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
 /// share with those that move or turn ([`keeping_shared`]).
 fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.setHandle";
-    if p["with"].as_array().is_some_and(|list| !list.is_empty()) || !p["follow"].is_null() {
-        super::object::choice(p, C, "which", &["in", "out"])?;
+    if (p["with"].as_array().is_some_and(|list| !list.is_empty()) || !p["follow"].is_null())
+        && p.get("which").is_some_and(|which| !matches!(which.as_str(), Some("in" | "out")))
+    {
+        return Err(bad(C, "`which` must be one of in, out"));
     }
     let out = str_param(p, "which") != Some("in");
     let listed = listed_with(s, p, C, |w, path, i| {
@@ -4401,6 +4407,16 @@ fn select_cut_ends(sel: &mut Selection, picked: &[(NodeId, (usize, usize))]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_neighbors_keeps_explicit_stored_coordinates() {
+        let doc = Document::new(500.0, 500.0);
+        let p = json!({"drawn": false, "with": [{"id": 10, "anchors": [[0, 0]], "select": false}]});
+        let mut options = json!({});
+        repeat_neighbors(&doc, &Selection::default(), &p, &mut options);
+        assert_eq!(options[crate::history::NEIGHBORS], json!(true));
+        assert_eq!(options["drawn"], json!(false));
+    }
 
     /// `select_cut_ends` by clearing the selection and adding each id in turn, kept as the
     /// reference the one-call version must match.

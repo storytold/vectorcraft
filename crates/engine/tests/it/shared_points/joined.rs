@@ -200,6 +200,29 @@ fn edited_anchors_keep_their_opposite_handles_shared() {
     }
 }
 
+#[test]
+fn independent_handle_moves_only_update_listed_handles_on_edited_anchors() {
+    let mut s = session();
+    let [first, second, follower] = [([240, 330], [360, 270]), ([330, 360], [360, 270]), ([270, 360], [330, 360])].map(|(incoming, outgoing)| {
+        shape(&mut s, json!([{"x": 300, "y": 300, "in": incoming, "out": outgoing, "smooth": false}, {"x": 500, "y": 300}, {"x": 300, "y": 500}]))
+    });
+    let mut expected = [anchor(&s, first, 0), anchor(&s, second, 0)];
+    assert_eq!(expected.map(|a| a.kind), [AnchorKind::Corner; 2]);
+    run(
+        &mut s,
+        "path.moveHandles",
+        json!({
+            "handles": [{"id": first, "anchor": 0, "which": "out"}, {"id": second, "anchor": 0, "which": "in"}],
+            "dx": -20, "dy": 90, "shared": false, "independent": true,
+            "follow": [{"id": follower, "anchors": [[0, 0]]}]
+        }),
+    );
+    expected[0].h_out = Point::new(340.0, 360.0);
+    expected[1].h_in = Point::new(310.0, 450.0);
+    assert_eq!([anchor(&s, first, 0), anchor(&s, second, 0)], expected);
+    assert_eq!(anchor(&s, follower, 0).h_out, Point::new(310.0, 450.0));
+}
+
 /// The handles at the common point of [`quarters`] are shared, wherever the other ends are.
 fn quarters_meet_at_point(s: &Session, ids: [NodeId; 4]) {
     let [above, right, left, below] = [(0, 1), (1, 0), (2, 0), (3, 0)].map(|(n, i): (usize, usize)| anchor(s, ids[n], i));
@@ -239,15 +262,23 @@ fn a_bad_follow_is_refused() {
             assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{command} {p}");
         }
     }
-    let params = json!({"id": ids[0], "anchor": 1, "which": "side", "x": 340, "y": 360});
+    let params = json!({"id": ids[0], "anchor": 1, "x": 340, "y": 360});
     let cases = [("follow", json!([{"id": ids[2], "anchors": [[0, 0]]}])), ("with", json!([{"id": ids[1], "anchor": 0, "which": "out"}]))];
     for (key, list) in cases {
         let mut p = params.clone();
         p[key] = list;
-        let error = s.execute("path.setHandle", &p).unwrap_err();
-        assert_eq!(error.to_string(), "invalid parameters for `path.setHandle`: `which` must be one of in, out");
-        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo));
+        for which in [json!("side"), Value::Null] {
+            p["which"] = which;
+            let error = s.execute("path.setHandle", &p).unwrap_err();
+            assert_eq!(error.to_string(), "invalid parameters for `path.setHandle`: `which` must be one of in, out");
+            assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo));
+        }
     }
+    let mut p = params;
+    p["follow"] = json!([{"id": ids[1], "anchors": [[0, 0]]}]);
+    run(&mut s, "path.setHandle", p);
+    assert_eq!(anchor(&s, ids[0], 1).h_out, Point::new(340.0, 360.0));
+    assert_eq!(anchor(&s, ids[1], 0).h_out, Point::new(340.0, 360.0));
 }
 
 #[test]
@@ -314,6 +345,36 @@ fn a_follower_locked_during_a_handle_drag_stays_at_its_original_position() {
     assert_eq!(anchor(&s, ids[0], 1).h_out, Point::new(340.0, 360.0));
     let (_, params) = s.journal.iter().rfind(|(command, _)| command == "path.setHandle").unwrap();
     assert_eq!(params["follow"], json!([{"id": ids[3], "anchors": [[0, 0]]}]));
+}
+
+#[test]
+fn inserting_before_a_follower_anchor_during_a_handle_drag_ends_the_drag() {
+    let (mut s, ids) = quarters();
+    let follower = shape(
+        &mut s,
+        json!([
+            {"x": 220, "y": 520}, {"x": 300, "y": 300, "out": [240, 330]},
+            {"x": 100, "y": 300, "in": [160, 330]},
+        ]),
+    );
+    ready(&mut s);
+    click(&mut s, (300.0, 300.0), NONE);
+    pointer(&mut s, PointerKind::Down, (360.0, 270.0), NONE);
+    pointer(&mut s, PointerKind::Drag, (270.0, 240.0), NONE);
+    assert_eq!(anchor(&s, ids[0], 1).h_out, Point::new(270.0, 240.0));
+    assert_eq!(anchor(&s, follower, 1).h_out, anchor(&s, ids[0], 1).h_in);
+    assert_ne!(anchor(&s, follower, 1).h_out, Point::new(240.0, 330.0));
+
+    run(&mut s, "path.insertAnchor", json!({"id": follower, "segment": 0, "t": 0.5}));
+    let inserted = anchor(&s, follower, 1);
+    assert_eq!(inserted.p, Point::new(260.0, 410.0));
+    assert_eq!(anchor(&s, follower, 2).p, Point::new(300.0, 300.0));
+    let before = document(&s);
+    pointer(&mut s, PointerKind::Drag, (340.0, 360.0), NONE);
+    assert_eq!(anchor(&s, follower, 1), inserted);
+    assert_eq!(document(&s), before);
+    pointer(&mut s, PointerKind::Up, (340.0, 360.0), NONE);
+    assert_eq!(document(&s), before);
 }
 
 /// An action that makes a path and moves its handle keeps the link between those steps when a neighbor that was there
@@ -545,6 +606,35 @@ fn an_empty_with_list_nudges_a_whole_shape_like_no_with() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "object.nudge", json!({"dx": 5, "dy": 0, "typeAreas": true, "with": []}));
     assert_eq!((document(&s), undo_len(&s)), (moved, undo + 1));
+}
+
+#[test]
+fn listing_no_anchors_or_a_whole_moved_path_keeps_an_ordinary_repeat() {
+    for whole in [false, true] {
+        let (mut s, ids) = map();
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let (id, anchors) = if whole { (ids[0], json!([[0, 0]])) } else { (ids[1], json!([])) };
+        run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": [{"id": id, "anchors": anchors, "select": false}]}));
+        run(&mut s, "object.transformAgain", json!({}));
+        assert_eq!(anchor(&s, ids[0], 0).p, Point::new(110.0, 100.0));
+        assert_eq!(stayed(&s, &map().0, &ids[1..]), [vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+    }
+}
+
+#[test]
+fn a_neighbor_moved_past_the_canvas_limit_rolls_back_both_paths() {
+    let mut s = session();
+    let x = s.doc().unwrap().doc.coord_limit() - 20.0;
+    let neighbor = shape(&mut s, json!([{"x": x, "y": 100}, {"x": x - 10.0, "y": 200}, {"x": x - 10.0, "y": 100}]));
+    let selected = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 100, "y": 200}]));
+    assert_eq!(s.doc().unwrap().selection.objects, [selected]);
+    let selection = s.doc().unwrap().selection.clone();
+    let (before, undo) = (document(&s), undo_len(&s));
+    let p = json!({"dx": 40, "dy": 0, "with": [{"id": neighbor, "anchors": [[0, 0]], "select": false}]});
+    let error = s.execute("path.moveAnchors", &p).unwrap_err();
+    assert_eq!(error.to_string(), "invalid parameters for `path.moveAnchors`: result would exceed the canvas (coordinates out of range)");
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+    assert_eq!(s.doc().unwrap().selection, selection);
 }
 
 /// `select: false` moves the anchors of a path outside the selection, and joins those of a path with picked anchors.

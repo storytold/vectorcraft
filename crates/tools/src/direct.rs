@@ -357,7 +357,8 @@ fn move_selected_anchors(cx: &ToolContext, d: Vec2, joined: &Joined, points: &[V
         params["with"] = joined.items().into();
     }
     let mesh_ids = points.iter().filter_map(|item| item.get("id")?.as_u64().map(NodeId));
-    let moving = moving_objects(cx).into_iter().chain(joined.anchors.keys().copied()).chain(mesh_ids);
+    let selection = cx.interaction_base.map_or(cx.selection, |(selection, _)| selection);
+    let moving = selection.objects.iter().chain(selection.anchors.keys()).chain(joined.anchors.keys()).copied().chain(mesh_ids);
     Action::Preview("path.moveAnchors".into(), drawn::on_canvas(cx, moving, params))
 }
 
@@ -2112,12 +2113,6 @@ pub(crate) fn shared_to_stored(cx: &ToolContext, ids: impl IntoIterator<Item = N
     let mut each = ids.into_iter().map(|id| to_stored(cx, id));
     let Some(first) = each.next() else { return Affine::IDENTITY };
     if each.all(|m| m == first) { first } else { Affine::IDENTITY }
-}
-
-/// The objects a move of the direct-selected anchors takes along: the selected objects, and the
-/// paths with selected anchors inside selected groups.
-fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
-    cx.selection.objects.iter().chain(cx.selection.anchors.keys()).copied().collect()
 }
 
 /// Snap to Grid and Snap to Pixel for the box round the selected anchors and the objects selected

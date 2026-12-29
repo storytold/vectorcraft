@@ -16512,6 +16512,7 @@ anchors of other paths at the places of the anchors whose handles the command ch
 of theirs that ended where a moved or turned handle did takes its new end. A smooth anchor among them turns its other
 handle too, except with `independent: true`, and the listed anchors that share that one follow in turn. If the other
 handle is shared with one the edit leaves in place, it stays in place and the smooth anchor becomes a corner.
+A listed handle that is retracted into its anchor stays there.
 An anchor whose handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
 `with` is. `path.moveAnchors`
 takes `with: [{id, anchors: [[subpath, anchor], ...], select?}]`: anchors of other paths that move with the selection and are
