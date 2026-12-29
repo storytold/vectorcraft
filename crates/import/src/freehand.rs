@@ -29,6 +29,8 @@ use crate::Result;
 use crate::blend_depth::{UNBLENDED, unblend_deep};
 use crate::load::{kept_unread, readable_and_kept};
 
+mod dots;
+
 /// Bytes the images of each chunk of a drawing ([`fh::CHUNK_BYTES`]) may take together, decoded as RGBA.
 /// A small file can name many highly compressed images.
 const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
@@ -210,11 +212,15 @@ type StoreResult = std::result::Result<Stored, &'static str>;
 #[derive(Clone)]
 struct Stored {
     key: String,
+    /// The picture, which the document holds once an instance of it is placed.
+    blob: ImageBlob,
     width: u32,
     height: u32,
     /// From the picture as it is shown to the picture as the file stores it, both in a unit square.
     turn: Affine,
     color: PictureColor,
+    /// A black-and-white picture, whose box can be that of its dots. Its instances share it.
+    bilevel: Option<Rc<dots::Bilevel>>,
 }
 
 /// Which colors the drawing can give a stored picture.
@@ -365,19 +371,20 @@ impl Builder {
     }
 
     fn image_node(&mut self, image: &fh::Image) -> std::result::Result<Arc<Node>, &'static str> {
+        const OUTSIDE: &str = "a placed image outside the drawing area was left out";
         // From a unit square to the parallelogram the file places the picture in. This is checked
         // first, so an image outside is not stored and takes nothing from the allowance.
         let place = Affine::new([image.right[0], image.right[1], image.down[0], image.down[1], image.origin[0], image.origin[1]]);
         if !in_drawing_area(place) {
-            return Err("a placed image outside the drawing area was left out");
+            return Err(OUTSIDE);
         }
         let bytes = match &image.file {
             fh::ImageFile::Stored(bytes) => bytes,
             fh::ImageFile::Linked(file) => return self.linked_node(file, place, image),
         };
-        // Instances of one image file share the stored image, which is decoded once.
+        // Instances of one image file share the stored image and what was read from it.
         let file = bytes.as_ptr() as usize;
-        let Stored { key, width, height, turn, color: picture_color } = match self.images.get(&file) {
+        let Stored { key, blob, width, height, turn, color: picture_color, bilevel } = match self.images.get(&file) {
             Some((_, stored)) => stored.clone(),
             None => {
                 let stored = self.store(bytes);
@@ -385,7 +392,14 @@ impl Builder {
                 stored
             }
         }?;
-        // The pixel grid fills that parallelogram.
+        // The pixel grid fills that parallelogram, or its dots do and the white border lies around it.
+        let part = bilevel.map_or(Ok(None), |picture| picture.boxed_part(image.size, &blob, (width, height), turn, &mut self.room));
+        let part = part.inspect_err(|why| self.warn(why)).unwrap_or(None);
+        let place = part.map_or(place, |part| place * unit_square_of(part));
+        if part.is_some() && !in_drawing_area(place) {
+            return Err(OUTSIDE);
+        }
+        self.doc.images.entry(key.clone()).or_insert(blob);
         let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
         let xf = place * turn * Affine::scale_non_uniform(1.0 / w, 1.0 / h);
         let object = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
@@ -455,7 +469,7 @@ impl Builder {
         Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
     }
 
-    /// `file` decoded into the document's images, within what is left of [`IMAGE_BYTES`].
+    /// `file` decoded within what is left of [`IMAGE_BYTES`].
     fn store(&mut self, file: &Arc<Vec<u8>>) -> StoreResult {
         const PAST_LIMIT: &str = "placed images past the safety limit were left out";
         const DAMAGED: &str = "a placed image that is damaged or in a format that could not be read was left out";
@@ -532,9 +546,14 @@ impl Builder {
             None if gray => PictureColor::UnavailableGray,
             None => PictureColor::Own,
         };
-        self.room.take(r.blob.bytes.len() as u64).map_err(|_| PAST_LIMIT)?;
-        self.doc.images.entry(r.key.clone()).or_insert(r.blob);
-        Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), color })
+        let blob = if let Some(blob) = self.doc.images.get(&r.key) {
+            blob.clone()
+        } else {
+            self.room.take(r.blob.bytes.len() as u64).map_err(|_| PAST_LIMIT)?;
+            r.blob
+        };
+        let bilevel = if gray { dots::Bilevel::of(file).map(Rc::new) } else { None };
+        Ok(Stored { key: r.key, blob, width: r.width, height: r.height, turn: stored_turn(file), color, bilevel })
     }
 
     /// `path` with its paint, as the clipping path of a clip group when `clipping` is set.
@@ -830,6 +849,11 @@ fn in_drawing_area(place: Affine) -> bool {
     let limit = crate::MAX_COORD - EDGE_ROUNDING;
     let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| place * Point::new(x, y));
     corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
+}
+
+/// Takes `part` of the unit square to the whole of it.
+fn unit_square_of(part: Rect) -> Affine {
+    Affine::scale_non_uniform(1.0 / part.width(), 1.0 / part.height()) * Affine::translate(-part.origin().to_vec2())
 }
 
 fn not_black(c: Rgba) -> bool {
@@ -1319,7 +1343,7 @@ mod tests {
 
     fn placed(file: &[u8]) -> fh::Image {
         let file = fh::ImageFile::Stored(Arc::new(file.to_vec()));
-        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, transparent: false, file }
+        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], size: [30.0, 20.0], color: None, transparent: false, file }
     }
 
     fn linked(name: &str, path: Option<&str>) -> fh::Image {
@@ -2243,6 +2267,240 @@ mod tests {
         file.extend([0; 4]);
         file.extend([0b1100_0000; 2]);
         file
+    }
+
+    /// A white picture of [`BORDERED`] pixels with one black rectangle.
+    struct Bordered {
+        /// The sides of the black rectangle: left, top, right and bottom.
+        dots: [usize; 4],
+        /// 1, or 8 for a gray picture.
+        bits: u16,
+        /// 0 when white is stored as 0, 1 when black is, and 3 for a color map with black first.
+        photometric: u16,
+        orientation: u16,
+        /// Pixels per inch across and down. `None` gives a resolution without a unit.
+        ppi: Option<[u16; 2]>,
+    }
+
+    const BORDERED: [usize; 2] = [56, 40];
+
+    /// 20 by 30 black pixels in the white border.
+    const OFF_CENTER: Bordered = Bordered { dots: [11, 3, 31, 33], bits: 1, photometric: 0, orientation: 1, ppi: Some([100, 200]) };
+
+    impl Bordered {
+        fn tiff(&self) -> Vec<u8> {
+            let ([w, h], [left, top, right, bottom], bits) = (BORDERED, self.dots, usize::from(self.bits));
+            let short = |n: usize| u16::try_from(n).unwrap();
+            let row = w * bits / 8;
+            let mut file = b"II*\0\x08\0\0\0\x0e\0".to_vec();
+            // Tag, type (3 a short, 5 a fraction), count and value: width, height, bits, compression,
+            // photometric, strip offset, orientation, samples, rows in a strip, bytes in it, the
+            // resolution, its unit and the color map, which only photometric 3 uses.
+            let unit = if self.ppi.is_some() { 2 } else { 1 };
+            for (tag, kind, count, value) in [
+                (256u16, 3u16, 1u16, short(w)),
+                (257, 3, 1, short(h)),
+                (258, 3, 1, self.bits),
+                (259, 3, 1, 1),
+                (262, 3, 1, self.photometric),
+                (273, 3, 1, 210),
+                (274, 3, 1, self.orientation),
+                (277, 3, 1, 1),
+                (278, 3, 1, short(h)),
+                (279, 3, 1, short(row * h)),
+                (282, 5, 1, 182),
+                (283, 5, 1, 190),
+                (296, 3, 1, unit),
+                (320, 3, 6, 198),
+            ] {
+                for part in [tag, kind, count, 0, value, 0] {
+                    file.extend(part.to_le_bytes());
+                }
+            }
+            file.extend([0; 4]);
+            for ppi in self.ppi.unwrap_or([100, 200]) {
+                file.extend(u32::from(ppi).to_le_bytes());
+                file.extend(1u32.to_le_bytes());
+            }
+            // Black and white, as the reds, the greens and the blues of the two.
+            file.extend([[0u8, 0, 0xff, 0xff]; 3].concat());
+            assert_eq!(file.len(), 210);
+            let white = if self.photometric == 0 { 0 } else { 0xff };
+            let mut strip = vec![white; row * h];
+            for (x, y) in (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y))) {
+                let at = x * bits;
+                strip[y * row + at / 8] ^= if bits == 1 { 0x80 >> (at % 8) } else { 0xff };
+            }
+            file.extend(strip);
+            file
+        }
+
+        /// The picture in a box of `pixels` pixels at its resolution, placed by `origin`, `right` and `down`.
+        fn boxed(&self, pixels: [f64; 2], origin: [f64; 2], right: [f64; 2], down: [f64; 2]) -> fh::Image {
+            let [x, y] = [100.0, 200.0];
+            fh::Image { origin, right, down, size: [pixels[0] * 72.0 / x, pixels[1] * 72.0 / y], ..placed(&self.tiff()) }
+        }
+    }
+
+    /// Asserts that `part` (left, top, right, bottom) of the pixels of `node` fills the box of `image`.
+    fn assert_part_fills_the_box(node: &Node, part: [f64; 4], image: &fh::Image, note: &str) {
+        let NodeKind::Image(shown) = &node.kind else { panic!("{note}: {:?}", node.kind) };
+        let [left, top, right, bottom] = part;
+        let origin = Point::from((image.origin[0], image.origin[1]));
+        let sides = [Vec2::ZERO, Vec2::new(image.right[0], image.right[1]), Vec2::new(image.down[0], image.down[1])];
+        for (pixel, side) in [(left, top), (right, top), (left, bottom)].into_iter().zip(sides) {
+            let at = shown.xf * Point::from(pixel);
+            assert!((at - (origin + side)).hypot() < 1e-3, "{note}: pixel {pixel:?} is at {at:?} and not at {:?}", origin + side);
+        }
+    }
+
+    /// The box of a black-and-white picture is that of its dots, so the white border lies around it,
+    /// however the picture is turned, mirrored or skewed.
+    #[test]
+    fn the_dots_of_a_black_and_white_picture_fill_its_box() {
+        for photometric in [0, 1, 3] {
+            let picture = Bordered { photometric, ..OFF_CENTER };
+            for (right, down) in [([30.0, 0.0], [0.0, 20.0]), ([-30.0, 0.0], [0.0, 20.0]), ([0.0, -30.0], [20.0, 0.0]), ([30.0, 5.0], [-4.0, 20.0])] {
+                let image = picture.boxed([20.0, 30.0], [40.0, 35.0], right, down);
+                let mut builder = Builder::new(Document::new(100.0, 80.0));
+                let node = builder.image(&image).unwrap();
+                assert_part_fills_the_box(&node, [11.0, 3.0, 31.0, 33.0], &image, &format!("photometric {photometric}, {right:?}, {down:?}"));
+                assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+            }
+        }
+    }
+
+    /// A 1-bit PCX with one black pixel in the middle of a white border.
+    fn bordered_pcx() -> Vec<u8> {
+        let mut pcx = vec![0; 128];
+        pcx[..16].copy_from_slice(&[0x0a, 5, 1, 1, 0, 0, 0, 0, 2, 0, 2, 0, 72, 0, 72, 0]);
+        pcx[19..22].fill(255);
+        pcx[65] = 1;
+        pcx[66] = 2;
+        pcx.extend_from_slice(&[0xc1, 0xe0, 0, 0xa0, 0, 0xc1, 0xe0, 0]);
+        pcx
+    }
+
+    #[test]
+    fn the_dots_of_a_bilevel_bmp_and_pcx_fill_their_boxes() {
+        let mut bmp =
+            craft_image_codecs::encode_bmp_indexed_with_dpi(3, 3, &[1, 1, 1, 1, 0, 1, 1, 1, 1], &[[0; 3], [255; 3]], Some((72.0, 72.0))).unwrap();
+        let offset = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
+        bmp[28..30].copy_from_slice(&1u16.to_le_bytes());
+        bmp[offset..].copy_from_slice(&[0xe0, 0, 0, 0, 0xa0, 0, 0, 0, 0xe0, 0, 0, 0]);
+
+        for (format, file) in [("BMP", bmp), ("PCX", bordered_pcx())] {
+            let image = fh::Image { size: [1.0, 1.0], ..placed(&file) };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.image(&image).unwrap();
+            assert_part_fills_the_box(&node, [1.0, 1.0, 2.0, 2.0], &image, format);
+            assert!(builder.warnings.is_empty(), "{format}: {:?}", builder.warnings);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_stored_picture_with_unknown_dots_fills_its_box_and_warns() {
+        let image = fh::Image { size: [1.0, 1.0], ..placed(&bordered_pcx()) };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        // Two rows fit the decode limit, so the PCX is stored in bands and the dot scan is refused.
+        let node =
+            vectorcraft_doc::source::with_free(Some(1 << 40), None, || vectorcraft_doc::with_max_raster_alloc(24, || builder.image(&image))).unwrap();
+        assert_part_fills_the_box(&node, [0.0, 0.0, 3.0, 3.0], &image, "stored picture");
+        assert_eq!(builder.doc.images.len(), 1);
+        assert_eq!(builder.warnings, ["the black dots of a black-and-white image could not be found, so it can be out of place"]);
+    }
+
+    /// The box can end with the byte of the last column. A box of the whole picture, or of neither, holds
+    /// the whole picture, as does one of a gray picture or of a picture without a resolution or dots.
+    #[test]
+    fn the_size_of_the_box_says_which_pixels_fill_it() {
+        let whole = [0.0, 0.0, 56.0, 40.0];
+        let edges = Bordered { dots: [0, 0, 56, 40], ..OFF_CENTER };
+        let blank = Bordered { dots: [0; 4], ..OFF_CENTER };
+        let gray = Bordered { bits: 8, photometric: 1, ..OFF_CENTER };
+        let no_unit = Bordered { ppi: None, ..OFF_CENTER };
+        for (note, picture, pixels, part) in [
+            ("to the end of a byte", &OFF_CENTER, [21.0, 30.0], [11.0, 3.0, 32.0, 33.0]),
+            ("the whole picture", &OFF_CENTER, [56.0, 40.0], whole),
+            ("another size", &OFF_CENTER, [25.0, 35.0], whole),
+            ("dots at every edge", &edges, [56.0, 40.0], whole),
+            ("no dots", &blank, [20.0, 30.0], whole),
+            ("gray", &gray, [20.0, 30.0], whole),
+            ("no resolution", &no_unit, [20.0, 30.0], whole),
+        ] {
+            let image = picture.boxed(pixels, [40.0, 35.0], [30.0, 0.0], [0.0, 20.0]);
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert_part_fills_the_box(&builder.image(&image).unwrap(), part, &image, note);
+        }
+    }
+
+    /// Two instances of one picture share its pixels, and each has its own box.
+    #[test]
+    fn each_instance_of_a_black_and_white_picture_has_its_own_box() {
+        let dots = OFF_CENTER.boxed([20.0, 30.0], [40.0, 35.0], [30.0, 0.0], [0.0, 20.0]);
+        let whole = fh::Image { size: [56.0 * 0.72, 40.0 * 0.36], ..dots.clone() };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        for (image, part) in [(&dots, [11.0, 3.0, 31.0, 33.0]), (&whole, [0.0, 0.0, 56.0, 40.0]), (&dots, [11.0, 3.0, 31.0, 33.0])] {
+            assert_part_fills_the_box(&builder.image(image).unwrap(), part, image, "instance");
+        }
+        let second = OFF_CENTER.boxed([20.0, 30.0], [40.0, 35.0], [30.0, 0.0], [0.0, 20.0]);
+        assert!(builder.image(&second).is_some());
+        assert_eq!(builder.images.len(), 2);
+        assert_eq!(builder.doc.images.len(), 1);
+        for (_, stored) in builder.images.values() {
+            let stored = stored.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&stored.blob.bytes, &builder.doc.images[&stored.key].bytes));
+        }
+    }
+
+    /// The box is measured on the picture as the file stores it, before its orientation tag turns it.
+    #[test]
+    fn the_dots_of_a_turned_black_and_white_picture_fill_its_box() {
+        // The shown pixel of a stored one: mirrored for tag 2, and turned a quarter to the right for tag 6.
+        for orientation in [2, 6] {
+            let shown = |x: f64, y: f64| if orientation == 2 { (56.0 - x, y) } else { (40.0 - y, x) };
+            let picture = Bordered { orientation, ..OFF_CENTER };
+            let image = picture.boxed([20.0, 30.0], [40.0, 35.0], [30.0, 0.0], [0.0, 20.0]);
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.image(&image).unwrap();
+            let NodeKind::Image(object) = &node.kind else { panic!("{:?}", node.kind) };
+            for (stored, on_page) in [((11.0, 3.0), (40.0, 35.0)), ((31.0, 3.0), (70.0, 35.0)), ((11.0, 33.0), (40.0, 55.0))] {
+                let at = object.xf * Point::from(shown(stored.0, stored.1));
+                assert!((at - Point::from(on_page)).hypot() < 1e-3, "tag {orientation}: {stored:?} is at {at:?} and not at {on_page:?}");
+            }
+        }
+    }
+
+    /// The white border of a picture is art too, so a picture whose border passes the limit is left out.
+    #[test]
+    fn a_picture_whose_white_border_passes_the_limit_is_left_out() {
+        let at = |x: f64| OFF_CENTER.boxed([20.0, 30.0], [x, 35.0], [30.0, 0.0], [0.0, 20.0]);
+        // The border takes 25 columns of 1.5 pt to the right of the box.
+        for (from_limit, kept) in [(70.0, 1), (60.0, 0)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert_eq!(usize::from(builder.image(&at(crate::MAX_COORD - from_limit)).is_some()), kept, "{from_limit}");
+            assert_eq!(builder.doc.images.len(), kept, "{from_limit}: a picture left out is not stored");
+            let left_out = "a placed image outside the drawing area was left out";
+            assert_eq!(builder.warnings, vec![left_out; 1 - kept], "{from_limit}");
+        }
+    }
+
+    /// The box of a drawing goes through the reader with its size.
+    #[test]
+    fn a_drawing_with_a_bordered_picture_opens_with_its_dots_in_the_box() {
+        // The box of the drawing is 40 by 30 pt, which is 40 by 30 dots here.
+        let picture = Bordered { dots: [7, 4, 47, 34], ppi: Some([72, 72]), ..OFF_CENTER };
+        for version in [8, 9, 10, 11] {
+            let (doc, warnings) = import(&fh::synth::placed_image_with(&picture.tiff(), version, true)).unwrap();
+            assert!(warnings.is_empty(), "version {version}: {warnings:?}");
+            let NodeKind::Image(shown) = &doc.layers[0].children().unwrap()[0].kind else { panic!("version {version}: an image") };
+            // The picture is turned a quarter to the left, with its top-left corner at 50, 170.
+            for (pixel, on_page) in [((7.0, 4.0), (50.0, 170.0)), ((47.0, 4.0), (50.0, 130.0)), ((7.0, 34.0), (80.0, 170.0))] {
+                let at = shown.xf * Point::from(pixel);
+                assert!((at - Point::from(on_page)).hypot() < 1e-3, "version {version}: {pixel:?} is at {at:?} and not at {on_page:?}");
+            }
+        }
     }
 
     #[test]
