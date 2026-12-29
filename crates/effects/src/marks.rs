@@ -775,16 +775,23 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
 /// Preview art of `n` with its clipping paths, and the type whose painted type path has effects that
 /// reshape it, as those effects draw them, at every depth of its groups and layers and of the symbol art
 /// in it, and with the art that 3D effects build. The characters of such type that paint nothing are left
-/// out unless `whole` includes all characters or an enclosing group or layer paints them.
+/// out unless `whole` includes all characters or an enclosing group or layer paints them. Where the effects
+/// of that fill or stroke move or reshape what it paints, the art has the painted characters and not those
+/// that they were made of.
 fn drawn_marks_art(symbols: &SymbolBoxes, n: &Node, whole: bool) -> Option<Node> {
     let solids = draws_three_d(Some(symbols.document()), n) || crate::preview::shows_reshaped_symbol(symbols, n);
     let draw = if solids { crate::preview::drawn_solids_art } else { crate::preview::drawn_art };
     let _letters = MarkedLetters::enter();
     let type_art = |object: &Node, painted: bool| reshaped_type_art(symbols, object, painted, whole);
-    match crate::group::with_clips_and_type_drawn(symbols, n, false, &type_art) {
-        Some(art) => Some(draw(symbols, &art).unwrap_or(art)),
-        None => draw(symbols, n),
+    let mut drawn = match crate::group::with_clips_and_type_drawn(symbols, n, false, &type_art) {
+        Some(art) => draw(symbols, &art).unwrap_or(art),
+        None => draw(symbols, n)?,
+    };
+    // The fills and strokes that `draw` made art of are no longer on their groups.
+    if !whole && holds_unpainted_letters(&drawn) {
+        remove_unpainted_letters(&mut drawn, false);
     }
+    Some(drawn)
 }
 
 /// The bounds of `n`, which [`holds_reshaped_type_path`], as [`drawn_marks_art`] draws it, without the marks
@@ -850,17 +857,19 @@ impl Drop for MarkedLetters {
 /// Mark those of `letters`, the outlines of the characters of type `n`, that paint nothing, while
 /// [`MarkedLetters`] asks for it. Inline graphics and type that clips are left as they are.
 pub(crate) fn mark_unpainted_letters(n: &Node, letters: &mut [Arc<Node>]) {
-    fn mark(letters: &mut [Arc<Node>]) {
-        for c in letters.iter_mut().filter(|c| !c.extras().inline_art) {
-            if crate::is_unpainted_path(c) {
-                Arc::make_mut(c).extras_mut().unpainted_letters = true;
-            } else if matches!(c.kind, NodeKind::Group { .. }) {
-                mark(Arc::make_mut(c).children_mut().map(Vec::as_mut_slice).unwrap_or_default());
-            }
-        }
-    }
     if MARKED_LETTERS.get() && !letters.is_empty() && !n.is_clipping_path() && reshapes_type_path(n) {
-        mark(letters);
+        mark_letters(letters);
+    }
+}
+
+/// Mark those of `letters` that paint nothing, outside inline graphics.
+fn mark_letters(letters: &mut [Arc<Node>]) {
+    for c in letters.iter_mut().filter(|c| !c.extras().inline_art) {
+        if crate::is_unpainted_path(c) {
+            Arc::make_mut(c).extras_mut().unpainted_letters = true;
+        } else if matches!(c.kind, NodeKind::Group { .. }) {
+            mark_letters(Arc::make_mut(c).children_mut().map(Vec::as_mut_slice).unwrap_or_default());
+        }
     }
 }
 
@@ -916,7 +925,8 @@ fn remove_unpainted_letters(art: &mut Node, painted: bool) {
 /// The art that the geometry effects of `n` make of it, for a symbol instance, a group, a layer and an
 /// Intertwine group with such effects, or that live object `n` makes of its objects, without the characters
 /// that paint nothing beside a type path whose own effects reshape it, unless a group or layer around `n`
-/// paints them (`painted`). `None` when it holds no such type, and when it draws no art.
+/// paints them (`painted`). The 3D effects in the symbols that `n` shows are drawn before the effects of `n`
+/// where the canvas does so. `None` when it holds no such type, and when it draws no art.
 fn made_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool) -> Option<Node> {
     if !crate::preview::holds_reshaped_type_path(symbols, n) {
         return None;
@@ -927,7 +937,9 @@ fn made_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool) -> Option<Node>
     let art = if instance {
         crate::reshape::own_effects_art(doc, n)
     } else {
-        crate::preview::drawn_own_art(symbols, n).or_else(|| live.then(|| crate::expanded_live_group(doc, n)))
+        let solids = crate::preview::holds_three_d(symbols, n);
+        let own_art = if solids { crate::preview::drawn_own_solids_art } else { crate::preview::drawn_own_art };
+        own_art(symbols, n).or_else(|| live.then(|| crate::expanded_live_group(doc, n)))
     }?;
     let mut art = without_carried_marks(&art).into_owned();
     remove_unpainted_letters(&mut art, painted && !instance);
@@ -968,6 +980,9 @@ fn reshaped_type_art(symbols: &SymbolBoxes, n: &Node, painted: bool, whole: bool
     if let Some(mut letters) = crate::outline_text_with_graphics(doc, &text) {
         if let Some(outlines) = letters.children_mut() {
             outlines.retain(|c| painted || !crate::is_unpainted_path(c));
+            if !whole {
+                mark_letters(outlines);
+            }
         }
         pieces.push(Arc::new(letters));
     }

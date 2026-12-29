@@ -5900,6 +5900,77 @@ fn crop_marks_include_characters_that_a_moved_group_fill_paints() {
     }
 }
 
+/// The marks go around the characters where a moved fill of a group paints them, and not around their first
+/// place, which nothing paints: for the marks around the group, in a group that moves, and on each copy of a
+/// group that holds it. A second fill that stays in place paints the first place too.
+#[test]
+fn crop_marks_leave_out_the_first_place_of_characters_that_a_moved_group_fill_paints() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let d = Document::new(800.0, 800.0);
+    // The characters start near 0 pt, their moved copy near 150 pt, and the moved frame fill at 300 pt.
+    let painted = |effects: Vec<Effect>| {
+        let mut n = group(404, vec![moved_frame_fill(Rect::new(0.0, 0.0, 200.0, 150.0))], effects);
+        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(transform(json!({"moveH": 150, "moveV": 600})));
+        n.appearance.items.push(AppearanceItem::Fill(fill));
+        n
+    };
+    let marks_of = |n: &Node| marks_in(&crate::crop_marks_art(Some(&d), n).unwrap());
+    let starts_at_the_moved_copy = |r: &Rect| r.x0 > 100.0 && r.x0 < 250.0;
+
+    let own = marks_of(&painted(vec![crop_marks()]));
+    assert!(own.len() == 1 && starts_at_the_moved_copy(&own[0]), "{own:?}, expected the left edge near 123 pt");
+
+    let around = marks_of(&group(405, vec![painted(vec![])], vec![transform(json!({"moveV": 40})), crop_marks()]));
+    let want = own[0] + Vec2::new(0.0, 40.0);
+    assert!(rects_near(&around, &[want]), "in a group that moves: {around:?}, expected {want:?}");
+
+    let copied = group(405, vec![painted(vec![])], vec![crop_marks(), transform(json!({"moveV": 2000, "copies": 1}))]);
+    let copies = marks_in(&crate::evaluate_container(Some(&d), &copied).unwrap());
+    let want = [own[0] + Vec2::new(0.0, 2000.0), own[0]];
+    assert!(rects_near(&copies, &want), "on copies: {copies:?}, expected {want:?}");
+
+    let mut twice = painted(vec![crop_marks()]);
+    twice.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+    let twice = marks_of(&twice);
+    assert!(twice.len() == 1 && twice[0].x0 < 50.0, "with a second fill in place: {twice:?}, expected the first place inside");
+}
+
+/// Offset Path on a group reshapes the 3D art in it, also that of a symbol, when the group holds type with a
+/// moved frame fill and characters without a paint. The frame fill lies on the 3D art, so the marks are
+/// those of the group without the type.
+#[test]
+fn crop_marks_around_offset_3d_art_are_the_same_beside_type_with_a_moved_frame_fill() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let mut block = square(900, vec![fx("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 30, "rotationZ": 0}))]);
+    *block.path_data_mut().unwrap() = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0));
+    // The characters are to the left of the block, and the moved frame fill is at 160 pt to 260 pt.
+    let text = moved_frame_fill(Rect::new(-140.0, 100.0, -40.0, 200.0));
+    let mut d = Document::new(800.0, 800.0);
+    let mut marks_around = |members: Vec<Node>, in_symbol: bool| {
+        let shown = if in_symbol {
+            d.symbols = vec![Symbol { dynamic: false, name: "Square".into(), art: Arc::new(group(906, members, vec![])) }];
+            vec![instance(400, vec![]).0]
+        } else {
+            members
+        };
+        let n = group(404, shown, vec![fx("path.offsetPath", json!({"offset": 50})), crop_marks()]);
+        marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap())
+    };
+    for in_symbol in [true, false] {
+        let want = marks_around(vec![block.clone()], in_symbol);
+        assert_eq!(want.len(), 1, "in a symbol: {in_symbol}, {want:?}");
+        let marks = marks_around(vec![block.clone(), text.clone()], in_symbol);
+        assert!(rects_near(&marks, &want), "in a symbol: {in_symbol}, {marks:?}, expected {want:?}");
+    }
+}
+
 /// Two instances of one symbol in a third that moves: the fill of the symbol's group paints the characters
 /// in one, and an override takes that fill away in the other. The marks include only the painted characters.
 #[test]
