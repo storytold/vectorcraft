@@ -608,7 +608,8 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 /// Reads the params of a recorded step as playing it does, with a null as an omitted value.
 pub use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{
-    f64_req, finite_numbers, list_param, number_or, switch_or, text_or_null, text_param, texts_param, trimmed_param,
+    f64_req, finite_numbers, list_param, number_or, recorded_switch_or, recorded_text, recorded_texts, switch_or, text_or_null, text_param,
+    texts_param, trimmed_param,
 };
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
@@ -639,6 +640,9 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     }
     Ok(())
 }
+/// The true or false `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_switches`]) and for values it made itself. A command reads its own params with [`switch_or`], or with
+/// [`recorded_switch_or`] when it didn't refuse other values before.
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
@@ -719,6 +723,11 @@ pub(crate) fn index_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>
         None => Ok(None),
         Some(v) => v.as_u64().map(|n| Some(index(n))).ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
+}
+/// [`index_opt`] for a number that older versions recorded without checking it: in a saved step, any value
+/// that is not a whole number of 0 or more reads as left out.
+pub(crate) fn recorded_index(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
+    if is_reading_saved_step() { Ok(p.get(key).and_then(Value::as_u64).map(index)) } else { index_opt(p, key, cmd) }
 }
 /// Validate all explicit targets before a command changes the document or selection.
 pub(crate) fn checked_ids_param(s: &Session, p: &Value, key: &str, command: &str) -> Result<Vec<NodeId>> {
