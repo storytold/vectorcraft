@@ -1230,12 +1230,50 @@ fn tool_settings_open_for_the_tools_that_have_them() {
         assert!(menu_tool(tool).settings.is_none(), "{tool}");
     }
     assert_eq!(open(&mut app, json!({ "tool": "none" })), Err("unknown tool `none`".into()));
-    assert_eq!(open(&mut app, json!({ "tool": 3 })), Err("`tool` must be a string".into()));
+    for bad in [json!(3), json!(null)] {
+        assert_eq!(open(&mut app, json!({ "tool": bad })), Err("`tool` must be a string".into()), "{bad}");
+    }
+    assert_eq!(open(&mut app, json!({ "tol": "rotate" })), Err("unknown parameter `tol`; the command takes: tool".into()));
+    assert_eq!(open(&mut app, json!([])), Err("the params must be an object, not []".into()));
     // Without a tool, the active one's.
     app.select_tool("selection");
     assert_eq!(open(&mut app, json!({})).unwrap()["dialog"], "selectionToolSettings");
     app.select_tool("pen");
     assert_eq!(open(&mut app, json!({})), Err("the pen tool has no settings".into()));
+
+    // Without a window no dialog opens. The rectangle is selected, so Rotate has something to turn.
+    let mut app = app_with(300, 200);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    for tool in ["selection", "rotate", "eyedropper"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err("no window".into()), "{tool}");
+    }
+}
+
+/// A right click on a group's button lists its tools and the settings of the tool it shows, which need not be the first
+/// tool of the group, and the row opens the settings of that tool.
+#[test]
+fn a_right_click_on_a_group_opens_the_settings_of_the_tool_it_shows() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+    app.select_tool("blobBrush");
+    app.select_tool("selection");
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "blobBrush").center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 2000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 2000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 2000.0);
+    let row = named_rect(&nodes, "Blob Brush Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 2000.0);
+    settled(&mut app, &ctx, 2.2, 2000.0);
+    let (_, opened) = tool_dialog(&app).expect("the settings are open");
+    let mut options = |tool: &str, time| {
+        app.run("tool.options", json!({ "tool": tool })).unwrap();
+        settled(&mut app, &ctx, time, 2000.0);
+        tool_dialog(&app).expect("the options are open").1
+    };
+    assert_eq!(opened, options("blobBrush", 3.0));
+    assert_ne!(opened, options("paintbrush", 4.0), "the group's first tool has other options");
 }
 
 /// A right click on the Selection tool, which is alone in its slot, offers its settings alone, and the row opens them.

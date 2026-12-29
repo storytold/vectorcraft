@@ -1135,8 +1135,8 @@ pub fn has_options_dialog(tool: &str) -> bool {
 
 /// Whether a right click on `tool`'s button offers its settings ([`open_settings`]): the tools with a dialog of their own
 /// options ([`has_options_dialog`]), the Selection and Rotate tools, and the tools whose options are in a panel of their
-/// own. A tool whose double-click runs a view command or a one-time command, or opens the options of what is selected,
-/// has none.
+/// own. A tool whose double-click runs a view command or a one-time command has none, and neither has one whose
+/// double-click only opens the options of what is selected.
 pub(crate) fn has_settings(tool: &str) -> bool {
     use vectorcraft_tools::addons::{corner_tool, parallel_offset, parametric_shape, shared_edge, smart_pen};
     has_options_dialog(tool)
@@ -1144,10 +1144,35 @@ pub(crate) fn has_settings(tool: &str) -> bool {
             .contains(&tool)
 }
 
+/// `tool.settings {tool?}`: opens the settings of the tool that `params` names, or of the active tool when they name none
+/// ([`open_settings`]). Any other parameter is refused.
+pub(crate) fn run_settings(app: &mut VectorcraftApp, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let named = match params {
+        Value::Null => None,
+        Value::Object(given) => {
+            if let Some(key) = given.keys().find(|key| *key != "tool") {
+                return Err(format!("unknown parameter `{key}`; the command takes: tool"));
+            }
+            given.get("tool")
+        }
+        got => return Err(format!("the params must be an object, not {got}")),
+    };
+    let tool = match named {
+        None => app.session.tool_id().to_owned(),
+        Some(Value::String(tool)) => tool.clone(),
+        Some(_) => return Err("`tool` must be a string".into()),
+    };
+    open_settings(app, &tool)
+}
+
 /// Opens `tool`'s settings (`tool.settings`, the row of the menu that a right click on its button opens): the Selection
 /// tool's are a dialog of its preferences ([`crate::dialogs::selection_tool_settings`]), while its double-click opens
 /// Move, and another tool's are what its double-click opens ([`open_options`]).
 pub fn open_settings(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
+    if has_settings(tool) && app.ui_ctx.is_none() {
+        return Err("no window".into());
+    }
     match tool {
         "selection" => crate::dialogs::selection_tool_settings::open(app),
         _ if has_settings(tool) => open_options(app, tool),

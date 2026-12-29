@@ -260,6 +260,24 @@ fn rotate_saves_its_angle_ticks_outside_the_rotation() {
     assert_eq!((rig.size(), ticks(&rig)), ((60.0, 20.0), (true, 7.5)));
 }
 
+/// Rotate with Copy on at 0° makes a copy in one undo step. The angle ticks set with it stay when the copy is undone.
+#[test]
+fn rotate_at_zero_with_copy_still_copies() {
+    let mut rig = Rig::new();
+    let steps = rig.undo_steps();
+    let objects = |rig: &Rig| rig.app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+    assert_eq!(objects(&rig), 1);
+    rig.open("object.rotate");
+    rig.set("copy", json!(true));
+    rig.set("rotationAngleTicks", json!(true));
+    rig.confirm();
+    assert_eq!((objects(&rig), rig.undo_steps()), (2, steps + 1));
+    assert!(rig.app.session.prefs.rotation_angle_ticks);
+    rig.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(objects(&rig), 1);
+    assert!(rig.app.session.prefs.rotation_angle_ticks);
+}
+
 /// With nothing selected, or no document, the Rotate tool's options open for the angle ticks alone: OK saves them and
 /// runs no rotation. Object › Transform › Rotate stays off.
 #[test]

@@ -147,6 +147,24 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// A tool's settings are saved together: a refused value leaves the others as they were, in the preferences in use and in
+/// those the host writes, and asks for no save.
+#[test]
+fn a_refused_setting_of_a_tool_saves_none_of_them() {
+    let mut a = app();
+    a.prefs_changed = false;
+    let before = (a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step);
+    let written = a.ui.engine_prefs.clone();
+    let values = |step: f64| json!({"rotationAngleTicks": true, "rotationTickStep": step}).as_object().cloned().unwrap();
+    assert!(save(&mut a, values(0.0)).is_err());
+    assert_eq!((a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step), before);
+    assert_eq!(a.ui.engine_prefs, written);
+    assert!(!a.prefs_changed);
+    save(&mut a, values(20.0)).unwrap();
+    assert_eq!((a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step), (true, 20.0));
+    assert!(a.prefs_changed, "the host is asked to save them");
+}
+
 /// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
 /// it back.
 #[test]
