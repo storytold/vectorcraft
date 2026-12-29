@@ -3205,10 +3205,26 @@ pub struct PlacedSwatches {
     /// placed in it. Another file, or one linked by other paths, has another number. Empty when the art
     /// was not looked through.
     pub unread: Vec<u64>,
+    /// How the scan of each file of [`Self::unread`] ended, in the same order.
+    pub unread_scans: Vec<PlacedScan>,
     /// A number for each file whose swatches count here, those placed in other files included. It stays
     /// the same from scan to scan.
     pub read: Vec<u64>,
     pub sources: PlacedSources,
+}
+
+/// How the scan of a file that a document places ended, with the files placed in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacedScan {
+    /// Whether all of them were read.
+    pub complete: bool,
+    /// How many of them were read.
+    pub found: usize,
+    /// How many files placed in others the scan of the document had looked in before. The more there
+    /// are, the fewer of [`MAX_PLACED_READS`] are left for this file.
+    pub after: usize,
+    /// Whether a scan of [`PlacedFiles::Every`] left files out because of that limit.
+    pub limited: bool,
 }
 
 /// The preview-only files placed in the scanned document itself, which the canvas draws in full only
@@ -3352,6 +3368,17 @@ impl FileScan {
         self.files.len().saturating_sub(1)
     }
 
+    /// How this scan ended, as the scan of a document that had looked in `after` files placed in others
+    /// before. `shows` is whether the document draws the file from its full bytes.
+    fn ended(&self, after: usize, shows: bool) -> PlacedScan {
+        PlacedScan {
+            complete: self.complete && shows,
+            found: if shows { self.files.iter().filter(|file| file.swatches.is_some()).count() } else { 0 },
+            after,
+            limited: self.limited,
+        }
+    }
+
     /// Fills unreadable files and their descendants from an earlier scan of the same file. Keeps at
     /// most `most` nested files in preorder.
     fn fill_from(&mut self, earlier: &Self, most: usize) {
@@ -3409,7 +3436,7 @@ impl FileScan {
     fn compact_swatches(&mut self, limit: usize) {
         if !self.complete {
             self.flatten_swatch_lists();
-            if !self.exceeds_swatch_limit(limit) {
+            if self.swatch_count() <= limit {
                 return;
             }
         }
@@ -3450,24 +3477,20 @@ impl FileScan {
         }
     }
 
-    /// Counts each flat list once per allocation.
-    fn exceeds_swatch_limit(&self, limit: usize) -> bool {
+    /// The number of swatches in the flat lists, each list counted once per allocation.
+    fn swatch_count(&self) -> usize {
         let mut seen = HashSet::new();
-        let mut count = 0;
-        for (swatches, _) in self.files.iter().filter_map(|file| file.swatches.as_ref()) {
-            if seen.insert(std::ptr::from_ref(&**swatches)) {
-                count += swatches.len();
-            }
-            if count > limit {
-                return true;
-            }
-        }
-        false
+        let lists = self.files.iter().filter_map(|file| file.swatches.as_ref());
+        lists.map(|(swatches, _)| swatches).filter(|swatches| seen.insert(std::ptr::from_ref(&***swatches))).map(|swatches| swatches.len()).sum()
     }
 }
 
 /// The most files whose [`FileScan`] is kept.
 const MAX_SCANS: usize = 1024;
+
+/// The most swatches that the kept scans hold together before [`Scans::trim`] lets go of those of other
+/// documents. The files of one document can hold more.
+const MAX_KEPT_SWATCHES: usize = 16 * MAX_SCAN_SWATCHES;
 
 /// The most swatches a cached partial scan can keep before dropping later definitions.
 const MAX_SCAN_SWATCHES: usize = 65_536;
@@ -3488,9 +3511,43 @@ struct KeptScan {
     scan: Arc<(Weak<Vec<u8>>, FileScan)>,
     /// The [`Scans::clock`] of its last use.
     used: u64,
+    /// Its [`FileScan::swatch_count`].
+    swatches: usize,
 }
 
 impl Scans {
+    /// Whether the kept scans hold more than `most` swatches together, once those that no file can use
+    /// any more, as their bytes are gone, are let go of.
+    fn holds_more_than(&mut self, most: usize) -> bool {
+        if self.swatches() <= most {
+            return false;
+        }
+        self.kept.retain(|_, kept| kept.scan.0.strong_count() > 0);
+        self.swatches() > most
+    }
+
+    fn swatches(&self) -> usize {
+        self.kept.values().map(|kept| kept.swatches).sum()
+    }
+
+    /// Lets go of the scans used longest ago until the others hold at most `most` swatches. The scans of
+    /// the files whose key `keeps` accepts stay, also when they alone hold more, so that a document
+    /// never loses the inks of its own files to the limit.
+    fn trim(&mut self, most: usize, keeps: &dyn Fn(&str) -> bool) {
+        if !self.holds_more_than(most) {
+            return;
+        }
+        let mut left = self.swatches();
+        let mut others: Vec<_> = self.kept.iter().filter(|(key, _)| !keeps(&key.0)).map(|(key, kept)| (kept.used, key.clone())).collect();
+        others.sort_unstable();
+        for (_, key) in others {
+            if left <= most {
+                break;
+            }
+            left -= self.kept.remove(&key).map_or(0, |kept| kept.swatches);
+        }
+    }
+
     /// The scan kept for `key`, marked used.
     fn get(&mut self, key: &(String, bool)) -> Option<Arc<(Weak<Vec<u8>>, FileScan)>> {
         let kept = self.kept.get_mut(key)?;
@@ -3500,8 +3557,12 @@ impl Scans {
     }
 
     /// Keep `scan` for `key`, marked used. With [`MAX_SCANS`] others kept, those whose bytes are no
-    /// longer held go first, then, when `evicts`, the one used longest ago. Whether it is kept.
+    /// longer held go first, then, when `evicts`, the one used longest ago. Without `evicts`, no scan is
+    /// added to more than [`MAX_KEPT_SWATCHES`]. Whether it is kept.
     fn insert(&mut self, key: (String, bool), scan: Arc<(Weak<Vec<u8>>, FileScan)>, evicts: bool) -> bool {
+        if !evicts && !self.kept.contains_key(&key) && self.holds_more_than(MAX_KEPT_SWATCHES) {
+            return false;
+        }
         if self.kept.len() >= MAX_SCANS && !self.kept.contains_key(&key) {
             self.kept.retain(|_, kept| kept.scan.0.strong_count() > 0);
             if self.kept.len() >= MAX_SCANS {
@@ -3511,7 +3572,8 @@ impl Scans {
             }
         }
         self.clock += 1;
-        self.kept.insert(key, KeptScan { scan, used: self.clock });
+        let swatches = scan.1.swatch_count();
+        self.kept.insert(key, KeptScan { scan, used: self.clock, swatches });
         true
     }
 }
@@ -3799,7 +3861,7 @@ impl Document {
         }
         // What each file placed in this document brings, and its place in `found.sources` when it is
         // tracked there.
-        let mut brought: Vec<(u64, Option<usize>, FileScan)> = Vec::new();
+        let mut brought: Vec<(u64, Option<usize>, usize, FileScan)> = Vec::new();
         let mut nested = 0;
         let dependencies = self.placed_reads.brush_dependencies;
         let unreadable = unreadable_revision();
@@ -3811,23 +3873,26 @@ impl Document {
                 found.sources.files.push(PlacedSource { links: file.links.clone(), blob: file.blob.clone(), cached: false });
             }
             let id = file.id();
-            let scan = file.scan(files, dependencies, nested);
+            let after = nested;
+            let scan = file.scan(files, dependencies, after);
             nested += scan.nested();
             if scan.files.iter().any(|file| !file.paths.is_empty()) {
                 found.sources.nested = Some(unreadable);
             }
-            brought.push((id, at, scan));
+            brought.push((id, at, after, scan));
         }
         for source in &mut found.sources.files {
             source.cached = source.full_bytes_available();
         }
         let mut names: HashSet<String> = self.swatches_iter().map(|w| w.name.clone()).chain([REGISTRATION.to_string()]).collect();
-        for (id, at, scan) in brought {
+        for (id, at, after, scan) in brought {
             // Drawing and cached reads require full bytes even for a file read earlier in the scan.
             let shows = files == PlacedFiles::Every || at.and_then(|at| found.sources.files.get(at)).is_none_or(|source| source.cached);
-            if !(shows && scan.complete) {
+            let ended = scan.ended(after, shows);
+            if !ended.complete {
                 found.complete = false;
                 found.unread.push(id);
+                found.unread_scans.push(ended);
             }
             if shows {
                 found.read.extend(scan.files.iter().filter(|file| file.swatches.is_some()).map(|file| file.at));
@@ -3839,8 +3904,8 @@ impl Document {
 
     /// Read the placed `files` ([`PlacedSwatches::unread`]) as a scan of [`PlacedFiles::Every`] does,
     /// and count nested files in earlier unrequested files using [`PlacedFiles::Held`].
-    /// Call `each` after scanning each requested file with its number and whether it was read in full.
-    pub fn read_placed_files(&self, files: &[u64], each: &mut dyn FnMut(u64, bool)) {
+    /// Call `each` after scanning each requested file with its number and how its scan ended.
+    pub fn read_placed_files(&self, files: &[u64], each: &mut dyn FnMut(u64, PlacedScan)) {
         let mut files: HashSet<u64> = files.iter().copied().collect();
         if files.is_empty() {
             return;
@@ -3858,9 +3923,10 @@ impl Document {
                     blob: file.blob.clone(),
                     cached: false,
                 });
-                let scan = file.scan(PlacedFiles::Every, dependencies, nested);
+                let after = nested;
+                let scan = file.scan(PlacedFiles::Every, dependencies, after);
                 nested += scan.nested();
-                each(id, scan.complete && source.is_none_or(|source| source.full_bytes_available()));
+                each(id, scan.ended(after, source.is_none_or(|source| source.full_bytes_available())));
                 if files.is_empty() {
                     break;
                 }
@@ -3868,6 +3934,15 @@ impl Document {
                 nested += file.scan(PlacedFiles::Held, dependencies, nested).nested();
             }
         }
+    }
+
+    /// Lets go of the inks found in placed files of other documents, those used longest ago first, while
+    /// the inks kept for all files are more than [`PlacedFiles::Held`] adds to. The files that this
+    /// document has the images of keep theirs, also those of deleted or hidden placements, which Undo or
+    /// showing a layer brings back. [`reads_revision`] stays the same, as nothing that a scan of this
+    /// document finds changes.
+    pub fn trim_placed_scans(&self) {
+        scans().trim(MAX_KEPT_SWATCHES, &|key| self.images.contains_key(key));
     }
 
     /// The files that this document places, in the order [`Self::placed_swatches`] looks in them.
@@ -5418,6 +5493,58 @@ pub(crate) mod tests {
         assert!(scans.get(&key(2)).is_some());
     }
 
+    /// Past the most swatches, the scans that no file can use go first, then those used longest ago, but
+    /// none of a file to keep. The newest stay.
+    #[test]
+    fn scans_of_other_files_go_until_the_swatches_kept_are_few_enough() {
+        let mut scans = Scans::default();
+        let key = |name: &str| (name.to_owned(), false);
+        let ink = |i: usize| Swatch { name: format!("Ink {i}"), paint: Paint::solid(Color::BLACK), global: true, spot: true };
+        let scan = |bytes: &Arc<Vec<u8>>| {
+            let list: Shared<Vec<Swatch>> = (0..10).map(ink).collect::<Vec<_>>().into();
+            let file = |at| FileInks { at, key: format!("file-{at}"), depth: 0, paths: vec![], swatches: Some((list.clone(), Default::default())) };
+            Arc::new((Arc::downgrade(bytes), FileScan { files: vec![file(1), file(2)], ..FileScan::default() }))
+        };
+        let held = Arc::new(vec![0]);
+        let gone = Arc::new(vec![1]);
+        for name in ["placed", "older", "newer"] {
+            assert!(scans.insert(key(name), scan(&held), true));
+        }
+        assert!(scans.insert(key("gone"), scan(&gone), true));
+        assert_eq!(scans.swatches(), 40, "a list that two files share counts once");
+        drop(gone);
+        let keeps = |key: &str| key == "placed";
+        let kept = |scans: &Scans| {
+            let mut names: Vec<_> = scans.kept.keys().map(|(name, _)| name.clone()).collect();
+            names.sort();
+            names
+        };
+        scans.trim(40, &keeps);
+        assert_eq!(kept(&scans), ["gone", "newer", "older", "placed"]);
+        scans.trim(39, &keeps);
+        assert_eq!(kept(&scans), ["newer", "older", "placed"]);
+        scans.trim(20, &keeps);
+        assert_eq!(kept(&scans), ["newer", "placed"]);
+        scans.trim(0, &keeps);
+        assert_eq!(kept(&scans), ["placed"], "the document's own file stays");
+    }
+
+    /// Past the most swatches, a scan of the files held is kept only for a file that has one already.
+    #[test]
+    fn a_scan_of_the_files_held_is_not_added_to_too_many_swatches() {
+        let mut scans = Scans::default();
+        let key = |name: &str| (name.to_owned(), false);
+        let bytes = Arc::new(vec![0]);
+        let scan = || Arc::new((Arc::downgrade(&bytes), FileScan::default()));
+        assert!(scans.insert(key("many"), scan(), false));
+        scans.kept.get_mut(&key("many")).unwrap().swatches = MAX_KEPT_SWATCHES + 1;
+        assert!(!scans.insert(key("other"), scan(), false));
+        assert!(scans.insert(key("other"), scan(), true), "a scan of every file");
+        assert!(scans.insert(key("many"), scan(), false), "its own scan is replaced");
+        assert_eq!(scans.swatches(), 0);
+        assert!(scans.insert(key("third"), scan(), false));
+    }
+
     /// The image of a file of which only the preview is stored.
     fn preview_only() -> ImageBlob {
         let mut blob = ImageBlob::new("image/png", vec![0]);
@@ -5658,9 +5785,17 @@ pub(crate) mod tests {
         let unread = host.placed_swatches(PlacedFiles::Held).unread;
         assert_eq!(unread.len(), 1);
         let mut scanned = Vec::new();
-        host.read_placed_files(&unread, &mut |id, complete| scanned.push((id, complete)));
-        assert_eq!(scanned, [(unread[0], false)]);
+        host.read_placed_files(&unread, &mut |id, scan| scanned.push((id, scan)));
+        let cut = PlacedScan { complete: false, found: 1, after: MAX_PLACED_READS, limited: true };
+        assert_eq!(scanned, [(unread[0], cut)]);
         assert!(full_bytes_cached(&extra, &preview).is_none());
+
+        // Without the first file, no other nested file comes before those of the second.
+        host.remove(NodeId(82)).unwrap();
+        let freed = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(freed.unread, unread);
+        let after: Vec<_> = freed.unread_scans.iter().map(|scan| (scan.after, scan.found)).collect();
+        assert_eq!(after, [(0, 1)]);
     }
 
     #[test]
