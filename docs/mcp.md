@@ -22312,7 +22312,7 @@ effects of a fill or stroke makes copies that each carry the raster effects list
 image that is moved holds the copies with those effects. Without such effects, a fill or stroke with a gradient,
 arrowheads, an opacity below 100 or the even-odd fill rule is also drawn as an image of its moved art when such a
 Transform makes copies. The same goes for one with Transform Patterns or Scale Strokes & Effects on in a Transform before
-Rasterize, and for a stroke of copies with a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
+Rasterize, and for a stroke whose copies carry raster effects and that has a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
 Inner Glow and `clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and
 the image moves with that outline.
 After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
