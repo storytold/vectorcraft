@@ -4398,6 +4398,135 @@ fn a_missing_in_folder_relink_read_ahead_reports_missing_names_after_a_given_ima
     assert_eq!((link_path(&s, given), link_path(&s, found), link_path(&s, missing)), (chosen, matched, sources[3].clone()));
 }
 
+/// The changed file read ahead of `links.update` is the one the command shows, although the file holds
+/// something else by then. Once the read is used, the command reads the file, which is no picture.
+#[test]
+fn a_file_read_ahead_of_an_update_is_not_read_again() {
+    let dir = Folder::new("update-ahead");
+    let photo = dir.file("photo.png");
+    let blue = png(30, 30, BLUE);
+    for given in [true, false] {
+        write(&photo, &png(40, 20, RED));
+        let mut s = session();
+        let id = place(&mut s, &photo);
+        let call = if given { json!({"ids": [id.0]}) } else { json!({}) };
+        write(&photo, &blue);
+        let job = s.prepare_update(&call).unwrap();
+        assert_eq!(job.name(), "photo.png");
+        let read = job.read().unwrap();
+        write(&photo, b"no picture");
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&json!([id.0]), &json!([])), "{call}");
+        let im = image(&s, id);
+        assert_eq!((im.width, im.height), (30, 30), "{call}");
+        assert!(*s.doc().unwrap().doc.images[&im.key].bytes == blue, "{call}: the pixels that were read");
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&json!([]), &json!([id.0])), "{call}");
+    }
+}
+
+/// A file that was missing when it was read ahead is reported missing, although it is there again by
+/// then, and an unchanged one is updated only when its image is given.
+#[test]
+fn an_update_reports_what_the_read_ahead_found() {
+    let dir = Folder::new("update-ahead-missing");
+    let [gone, kept] = ["gone.png", "kept.png"].map(|name| dir.file(name));
+    write(&gone, &png(40, 20, RED));
+    write(&kept, &png(40, 20, BLUE));
+    let mut s = session();
+    let [a, b] = [place(&mut s, &gone).0, place(&mut s, &kept).0];
+    for (call, updated) in [(json!({}), json!([])), (json!({"ids": [a, b]}), json!([b]))] {
+        std::fs::remove_file(&gone).unwrap();
+        let job = s.prepare_update(&call).unwrap();
+        assert_eq!(job.name(), "2 files");
+        let read = job.read().unwrap();
+        write(&gone, &png(40, 20, RED));
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([a])), "{call}");
+    }
+}
+
+/// Two images of one stored path whose relative paths lead to different files are each given the file
+/// found when they were read ahead, although a file is at the stored path again by then.
+#[test]
+fn an_update_uses_the_places_its_read_ahead_found() {
+    let dir = Folder::new("update-ahead-places");
+    let photo = dir.file("gone/photo.png");
+    write(&photo, &png(40, 20, RED));
+    let mut s = session();
+    place(&mut s, &photo);
+    place(&mut s, &photo);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    let mut relatives = ["a/photo.png", "b/photo.png"].into_iter();
+    d.update_links(|l| l.relative = relatives.next().map(String::from));
+    let poster = dir.file("poster.vectorcraft");
+    write(&poster, &vectorcraft_format::save_file(&d));
+    let r = open(&mut s, &poster);
+    assert_eq!((&r["missingLinks"], &r["modifiedLinks"]), (&json!([]), &json!([])), "{r}");
+
+    std::fs::remove_file(&photo).unwrap();
+    write(&dir.file("a/photo.png"), &png(30, 30, BLUE));
+    write(&dir.file("b/photo.png"), &png(60, 30, RED));
+    let read = s.prepare_update(&json!({})).unwrap().read().unwrap();
+    write(&photo, &png(10, 10, BLUE));
+    assert!(read.again(s.doc().unwrap()).is_none(), "the document is unchanged");
+    s.hand_in_update(Some(read));
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((r["updated"].as_array().unwrap().len(), &r["missing"]), (2, &json!([])), "{r}");
+    let mut shown = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| shown.push((PathBuf::from(&im.link.as_ref().unwrap().path), im.width)));
+    shown.sort();
+    assert_eq!(shown, [(PathBuf::from(dir.file("a/photo.png")), 30), (PathBuf::from(dir.file("b/photo.png")), 60)]);
+}
+
+/// A color change retries reads for targets that still have their links. Given an earlier read,
+/// the command still reads a relinked target's current file.
+#[test]
+fn an_update_read_retries_only_targets_that_keep_their_links() {
+    let dir = Folder::new("update-ahead-again");
+    let (first, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &first);
+    let call = json!({"ids": [id.0]});
+    let read = s.prepare_update(&call).unwrap().read().unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "nothing changed");
+
+    s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB})).unwrap();
+    let read = read.again(s.doc().unwrap()).expect("other color settings").read().unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "it was read for them");
+
+    let kept = dir.file("kept.png");
+    write(&kept, &png(40, 20, RED));
+    let kept_id = place(&mut s, &kept);
+    let both = s.prepare_update(&json!({"ids": [id.0, kept_id.0]})).unwrap().read().unwrap();
+
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "the only target has another link");
+    assert!(both.again(s.doc().unwrap()).is_none(), "the remaining read still holds");
+    s.hand_in_update(Some(read));
+    let r = s.execute("links.update", &call).unwrap();
+    assert_eq!(r["updated"], json!([id.0]));
+    let im = image(&s, id);
+    assert_eq!((im.link.unwrap().path, im.width), (other, 30));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::SRGB})).unwrap();
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    let retry = both.again(s.doc().unwrap()).expect("other color settings for the remaining target");
+    assert_eq!(retry.name(), "kept.png");
+    let read = retry.read().unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let retry = read.again(s.doc().unwrap()).expect("the original link is restored");
+    assert_eq!(retry.name(), "2 files");
+    assert!(retry.read().unwrap().again(s.doc().unwrap()).is_none());
+}
+
 /// The file of a linked image that has no pixels in the document is read ahead of `links.embed`, also
 /// under color policies that change no image: the file is gone when the image is embedded.
 #[test]
