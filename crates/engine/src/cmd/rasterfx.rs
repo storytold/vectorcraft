@@ -2698,6 +2698,8 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    // Flattening and the writer both mount the placed files.
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let left_out = LeftOut::so_far();
     let mut report = FlattenReport::new(Which::All, doc);
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
