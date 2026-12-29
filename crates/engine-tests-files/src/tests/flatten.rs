@@ -3281,24 +3281,29 @@ fn art_that_knocks_out_in_two_ways_flattens_as_it_shows() {
                 let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
                 red.knockout_shape = true;
                 let green = solid_art(d, Rect::new(90.0, 70.0, 180.0, 110.0), "#00a000", 0.5);
-                ids = vec![blue.id, red.id, green.id];
+                // Opaque art over the red art alone hides the same art in both ways.
+                let purple = solid_art(d, Rect::new(145.0, 25.0, 170.0, 60.0), "#800080", 1.0);
+                ids = vec![blue.id, red.id, green.id, purple.id];
                 let mut over = vec![Arc::new(red), Arc::new(green)];
                 if shaped_on_top {
                     over.reverse();
                 }
+                over.push(Arc::new(purple));
                 let mut group = Node::group(d.alloc_id(), [vec![Arc::new(blue), Arc::new(yellow)], over].concat());
                 group.knockout = vectorcraft_doc::Knockout::On;
                 vec![Arc::new(group)]
             });
             let before = picture(&s);
             flatten(&mut s, json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha}));
-            for id in &ids[1..] {
+            for id in &ids[1..3] {
                 assert!(!exists(&s, id.0), "{case}: {id:?} is replaced");
             }
             let after = picture(&s);
-            // The blue art, the yellow art, the red art over the blue art and alone, the green art alone,
-            // and both over the blue art and over the paper.
-            for (x, y) in [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (110.0, 115.0), (140.0, 40.0), (170.0, 90.0), (110.0, 90.0), (140.0, 90.0)] {
+            // The purple art, the blue art, the yellow art, the red art over the blue art and alone, the
+            // green art alone, and both over the blue art and over the paper.
+            for (x, y) in
+                [(155.0, 40.0), (40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (110.0, 115.0), (140.0, 40.0), (170.0, 90.0), (110.0, 90.0), (140.0, 90.0)]
+            {
                 let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
                 let most = was.into_iter().zip(is).map(|(a, b)| a.abs_diff(b)).max();
                 assert!(most.is_some_and(|d| d <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");

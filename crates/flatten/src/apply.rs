@@ -189,6 +189,9 @@ pub struct Flat {
     /// The replacement keeps alpha, and its objects neither read the backdrop nor composite
     /// in a knockout context.
     shows_art_under: bool,
+    /// Whether its see-through objects all knock out the art below them only as far as they paint
+    /// ([`knocks_out_by_alpha`]). Opaque objects hide the same art in both ways and do not count.
+    by_alpha: bool,
 }
 
 /// The visible open paths in `n` (as plain art) that only paint nothing because Don't Fill Open Paths
@@ -1137,6 +1140,7 @@ fn plan_keeping(
                     covered: vec![],
                     wrap,
                     mixed_spots: vec![],
+                    by_alpha: false,
                     shows_art_under,
                 });
             }
@@ -1211,7 +1215,23 @@ fn plan_keeping(
         let covered = if o.in_layers { under_opaque } else { vec![] };
         let (place, outlines) = (roots[place], outlines(&g));
         let regions = flat_regions;
-        out.flat.push(Flat { roots: ids, place, regions, area, raster, replaced, lines, outlines, covered, wrap, mixed_spots, shows_art_under });
+        let mut clear = g.iter().filter(|&&i| see_through[i]).peekable();
+        let by_alpha = clear.peek().is_some() && clear.all(|&i| src.node(roots[i]).is_some_and(|n| knocks_out_by_alpha(n).1));
+        out.flat.push(Flat {
+            roots: ids,
+            place,
+            regions,
+            area,
+            raster,
+            replaced,
+            lines,
+            outlines,
+            covered,
+            wrap,
+            mixed_spots,
+            shows_art_under,
+            by_alpha,
+        });
     }
     out.link_placed_swatches(src, &sc.placed_swatches, o)?;
     let mut files = Files::new();
@@ -6937,8 +6957,6 @@ pub fn apply_with_repeat_placement(
             pieces[usize::from(wraps)].nodes.push(Arc::new(raster_node(d, r)));
             rasterized += 1;
         }
-        // Such objects knock out the art below them only as far as their opacity goes.
-        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| knocks_out_by_alpha(n).1));
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
@@ -6948,7 +6966,7 @@ pub fn apply_with_repeat_placement(
             }
             .into();
             n.opacity = fill.alpha.min(1.0);
-            n.knockout_shape = shaped && n.opacity < 1.0;
+            n.knockout_shape = f.by_alpha && n.opacity < 1.0;
             pieces[usize::from(wraps)].push_region(line, n);
             vector += 1;
         }
