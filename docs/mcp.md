@@ -12339,9 +12339,13 @@ already walks Image Trace. Short agent entry points:
   shows, also across the edge of a mask, a drag paints only where it shows, and a marquee takes the faces and edges that
   show in it. `livePaint.fill` and `livePaint.strokeEdge` do the same with `point` and `points`, and a `point` where the
   masks hide the face, or every edge within `tolerance`, is an error. A `scope` of `connected` or `samePaint` still
-  reaches faces and edges of the group that the masks hide. In outline view, clipping masks hide nothing except on
-  template layers, which the view still draws with their masks. The Bucket sends `outline: true` in outline view
-  (`outline` is false when left out).
+  reaches faces and edges of the group that the masks hide. Type in a mask shows what its letters cover, not what is in
+  their holes or between them. Where the Bucket or `livePaint.fill {ids}` makes or merges a group from paths, the masks
+  around the object whose place the group takes must show the press (`point`), and the paths whose masks show that point
+  must enclose it, alone or with the shown parts of the other paths; a path that encloses it by itself does not count
+  where its masks hide the point. Along `points`, the masks around the new group decide what shows. In outline view,
+  clipping masks hide nothing except on template layers, which the view still draws with their masks. The Bucket sends
+  `outline: true` in outline view (`outline` is false when left out).
   A double-click runs the command a click there runs with `scope: "connected"`, and a triple-click with
   `scope: "samePaint"`; Alt held runs nothing, and so does Cmd/Ctrl (`mods.cmd`), whose presses go to the selection
   tool Cmd lends. With Space held (`mods.space`, the view tools), a press, a

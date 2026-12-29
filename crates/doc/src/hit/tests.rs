@@ -454,6 +454,75 @@ fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
     assert!(!allowed(&d, plain, scoped), "an effect returning no region exposes no anchors");
 }
 
+/// Masks prepared with a [`TypeRegion`] use it for a mask of type and for a group that holds type, and
+/// keep it for the next query. A mask without type, and art tested by plain shapes, do not use it.
+#[test]
+fn masks_by_type_outlines_use_the_given_region_only_for_type() {
+    fn right_half(_: &Node) -> Option<(BezPath, FillRule)> {
+        Some((shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 100.0)).to_bezpath(), FillRule::NonZero))
+    }
+    let (left, right) = (Point::new(50.0, 50.0), Point::new(150.0, 50.0));
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    for (type_mask, in_group) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(300.0, 200.0);
+        let layer = d.layers[0].id;
+        let (mut mask, art) = half_clipped(&mut d);
+        if type_mask {
+            let type_object = crate::TextObject::point(Point::new(0.0, 80.0), "O", Default::default());
+            mask = Node::new(mask.id, NodeKind::Text(Box::new(type_object)));
+        }
+        if in_group {
+            mask = Node::group(d.alloc_id(), vec![Arc::new(mask)]);
+        }
+        let id = art.id;
+        let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        clip.set_clips(true);
+        d.insert(Some(layer), 0, clip).unwrap();
+        let shows = |opt| {
+            let masks = AncestorClips::by_type_outlines(&d, id, opt, right_half);
+            [left, right].map(|p| masks.contains(p))
+        };
+        let before = evaluated();
+        assert_eq!(shows(HitOptions::default()), [!type_mask, type_mask], "in a group: {in_group}");
+        assert_eq!(shows(HitOptions::default()), [!type_mask, type_mask], "in a group: {in_group}");
+        assert_eq!(evaluated() - before, usize::from(type_mask), "in a group: {in_group}");
+        assert_eq!(shows(HitOptions { outline: true, ..Default::default() }), [true, true], "Outline view has no masks");
+        // A template layer keeps its masks in Outline view and draws them as in Preview.
+        if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *template = true;
+        }
+        let masks = AncestorClips::by_type_outlines(&d, id, HitOptions { outline: true, ..Default::default() }, right_half);
+        assert_eq!([left, right].map(|p| masks.contains(p)), [!type_mask, type_mask], "in a group: {in_group}");
+    }
+}
+
+/// The kept region of a type mask follows the document bounds of its inline graphic.
+#[test]
+fn a_type_mask_region_follows_its_inline_graphic_bounds() {
+    fn inline_region(mask: &Node) -> Option<(BezPath, FillRule)> {
+        let NodeKind::Text(t) = &mask.kind else { return None };
+        let bounds = t.runs.first()?.inline.as_ref()?.bounds?;
+        Some((shapes::rectangle(bounds).to_bezpath(), FillRule::NonZero))
+    }
+
+    let mut d = Document::new(300.0, 200.0);
+    let (symbol, art) = half_clipped(&mut d);
+    group_symbol(&mut d, "Square", vec![Arc::new(symbol)]);
+    let mut t = crate::TextObject::point(Point::ZERO, "", Default::default());
+    t.runs = vec![crate::TextRun::inline(crate::InlineArt::new("Square"), Default::default())];
+    let mask = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = art.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    clip.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, clip).unwrap();
+
+    let p = d.inline_art_bounds("Square").unwrap().center();
+    let shows = |d: &Document| AncestorClips::by_type_outlines(d, id, HitOptions::default(), inline_region).contains(p);
+    assert!(shows(&d));
+    d.symbols.clear();
+    assert!(!shows(&d));
+}
+
 /// A clipping path that is a blend, itself or in a group, takes its region from the registered
 /// [`ClipRegion`] when a key of the blend has an effect.
 #[test]

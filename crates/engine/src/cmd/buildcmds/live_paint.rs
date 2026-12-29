@@ -17,12 +17,14 @@ fn stored_gap_options(options: GapOptions, name: Option<&str>) -> Option<Box<Gap
     (!marked || options != GapOptions::default()).then(|| Box::new(options))
 }
 
-/// The Gap Options of Live Paint groups merged into one, given bottom-most first: the bottom-most
-/// group's when its Gap Detection is on; else Gap Detection on with Small Gaps when another
-/// group's is on; else the bottom-most group's.
-fn merged_gap_options(groups: &[GapOptions]) -> GapOptions {
-    let Some(&bottom) = groups.first() else { return GapOptions::default() };
-    if !bottom.detect && groups.iter().any(|g| g.detect) { GapOptions { detect: true, size: GapSize::Small, ..bottom } } else { bottom }
+/// Refuse the point `p` when the clipping masks around the objects `roots` hide the face there of the
+/// Live Paint group made from them ([`b::made_face_shows`]), or when that takes too many pieces to find.
+fn check_made_face_shows(d: &Document, roots: &[NodeId], p: Point, view: HitOptions) -> Result<()> {
+    if b::made_face_shows(d, roots, p, view).map_err(lp_too_many)? {
+        Ok(())
+    } else {
+        Err(EngineError::Other("no Live Paint face at that point".into()))
+    }
 }
 
 /// Refuse `roots` when one of them is something Live Paint can't take ([`b::live_paint_takes`]):
@@ -276,7 +278,7 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
     }
     // Merge applies the Gap Options' merge rules to the groups' options, bottom-most first.
     let groups: Vec<GapOptions> = roots.iter().filter_map(|r| d.node(*r)).filter(|n| is_live_paint(n)).map(Node::gap_options).collect();
-    let options = merged_gap_options(&groups);
+    let options = GapOptions::merged(&groups);
     let (children, nf, ne) = if keep_empty && source_shapes(&sources).0.is_empty() {
         let mut src = Node::group(d.alloc_id(), sources);
         src.name = Some(SOURCES_NAME.into());
@@ -968,10 +970,10 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
                     // and does not merge the objects.
                     (None, Some(_)) => return Err(EngineError::Other("no Live Paint face at that point".into())),
                     // The same goes for a point that a clipping mask hides.
-                    (None, None) if !b::made_face_shows(d, &roots, pt, HitOptions { scope: isolation, outline, ..Default::default() }) => {
-                        return Err(EngineError::Other("no Live Paint face at that point".into()));
+                    (None, None) => {
+                        check_made_face_shows(d, &roots, pt, HitOptions { scope: isolation, outline, ..Default::default() })?;
+                        None
                     }
-                    (None, None) => None,
                 }
             }
         }

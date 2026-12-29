@@ -2981,7 +2981,23 @@ impl PreparedClip {
             let (prepared, tested) = c.get();
             c.set((prepared + 1, tested));
         });
-        let parts = match (!outline).then(|| clip_region(clip)).flatten() {
+        Self::of_region(clip, (!outline).then(|| clip_region(clip)).flatten())
+    }
+
+    /// [`Self::new`] with type clipping by the region `outlines` gives after its inline bounds are
+    /// resolved, or by its plain shapes in Outline view.
+    fn by_type_outlines(doc: &Document, clip: &Arc<Node>, outline: bool, outlines: TypeRegion) -> Self {
+        if outline {
+            return Self::of_region(clip, None);
+        }
+        let resolved = doc.inline_resolved_art(clip);
+        let clip = resolved.as_deref().unwrap_or(clip);
+        Self::of_region(clip, clip_region(clip).or_else(|| type_region(clip, outlines)))
+    }
+
+    /// The computed `region` of `clip` as one part, or without one its plain parts.
+    fn of_region(clip: &Node, region: Option<Rc<Option<(BezPath, FillRule)>>>) -> Self {
+        let parts = match region {
             Some(region) => vec![region.as_ref().as_slice().to_vec()],
             None => clip_plain_parts(clip),
         };
@@ -3210,6 +3226,15 @@ impl AncestorClips {
         Self::of_lineage(&nodes, opt)
     }
 
+    /// [`Self::new`] with type clipping by the region `outlines` gives from the mask with its inline
+    /// bounds resolved. A mask that already has a region of its own, such as a live effect gives, keeps
+    /// it. Art that Outline view tests by its plain shapes keeps the type frame.
+    pub fn by_type_outlines(doc: &Document, id: NodeId, opt: HitOptions, outlines: TypeRegion) -> Self {
+        let chain = doc.ancestry(id).unwrap_or_default();
+        let nodes: Vec<&Node> = chain.iter().filter_map(|id| doc.node(*id)).collect();
+        Self::prepared(&nodes, opt, |_| true, |mask, outline| PreparedClip::by_type_outlines(doc, mask, outline, outlines))
+    }
+
     /// The clipping ancestors of `id`, each where the blends around it draw it.
     pub fn as_drawn(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
         Self::as_drawn_where(doc, id, opt, |_| true)
@@ -3239,6 +3264,12 @@ impl AncestorClips {
 
     /// [`Self::of_lineage`] with only the masks of the containers that `counts` holds for.
     pub fn of_lineage_where(nodes: &[&Node], opt: HitOptions, counts: impl Fn(&Node) -> bool) -> Self {
+        Self::prepared(nodes, opt, counts, |mask, outline| PreparedClip::new(mask, outline))
+    }
+
+    /// [`Self::of_lineage_where`] with each mask prepared by `prepare`, which is told whether Outline
+    /// view tests the mask by its plain shapes ([`mask_outline`]).
+    fn prepared(nodes: &[&Node], opt: HitOptions, counts: impl Fn(&Node) -> bool, prepare: impl Fn(&Arc<Node>, bool) -> PreparedClip) -> Self {
         let below = opt.scope.and_then(|s| nodes.iter().position(|n| n.id == s)).map_or(0, |i| i + 1);
         let mut kept = MaskChain(Vec::new());
         let clips = nodes
@@ -3250,7 +3281,7 @@ impl AncestorClips {
                 let outline = opt.outline || !opt.ignore_layer_preview && nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
                 let mask = parent.clipping_path()?;
                 (mask.id != pair[1].id && counts(parent) && (!outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get()))
-                    .then(|| PreparedClip::new(mask, mask_outline(outline)))
+                    .then(|| prepare(mask, mask_outline(outline)))
             })
             .collect();
         Self(clips)
@@ -3411,6 +3442,8 @@ fn has_own_effects(n: &Node) -> bool {
 /// path elements.
 struct EvaluatedClip {
     clip: Node,
+    /// What gave the region of a clipping path that holds type ([`type_region`]).
+    outlines: Option<TypeRegion>,
     inputs: u64,
     region: Option<Rc<Option<(BezPath, FillRule)>>>,
     refused: Option<Refused>,
@@ -3459,9 +3492,46 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     if !needs_region(clip) {
         return None;
     }
+    kept_region(clip, None, f)
+}
+
+/// The region of a clipping path that holds type, with the type clipping by its glyph outlines, or
+/// `None` when nothing is left to clip by. Glyph outlines need the font engine, above this crate.
+pub type TypeRegion = fn(&Node) -> Option<(BezPath, FillRule)>;
+
+/// The region `outlines` gives for clipping path `clip` when `clip` clips by type, or `None` when it
+/// clips by no type. Kept as [`clip_region`] keeps its regions.
+fn type_region(clip: &Node, outlines: TypeRegion) -> Option<Rc<Option<(BezPath, FillRule)>>> {
+    let holds_type = clip.try_walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    if holds_type.is_continue() {
+        return None;
+    }
+    kept_region(clip, Some(outlines), |clip| {
+        let clips_by_type = std::cell::Cell::new(false);
+        clip.clip_parts(Some(&|_| {
+            clips_by_type.set(true);
+            None
+        }));
+        clips_by_type.get().then(|| outlines(clip))
+    })
+}
+
+/// The region `evaluate` gives for `clip`, from the regions kept on this thread when it is there: with
+/// `outlines` the one that [`type_region`] gets from it, else that of [`clip_region`].
+fn kept_region(
+    clip: &Node,
+    outlines: Option<TypeRegion>,
+    evaluate: impl Fn(&Node) -> Option<Option<(BezPath, FillRule)>>,
+) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     let inputs = live_inputs();
+    let same_source = |e: &EvaluatedClip| match (e.outlines, outlines) {
+        (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
     let kept = CLIPS.with_borrow_mut(|kept| {
-        let i = kept.iter().position(|e| e.inputs == inputs && e.clip == *clip)?;
+        let i = kept.iter().position(|e| e.inputs == inputs && same_source(e) && e.clip == *clip)?;
         let e = kept.remove(i);
         if !e.refused.is_none_or(Refused::holds) {
             return None;
@@ -3480,12 +3550,12 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     CLIPS_EVALUATED.with(|c| c.set(c.get() + 1));
     let refusals = crate::live::generation_refusals();
     // The region is kept, so it is whole also where the room for copies is limited.
-    let region = crate::live::without_copy_room(|| f(clip)).map(Rc::new);
+    let region = crate::live::without_copy_room(|| evaluate(clip)).map(Rc::new);
     let refused = crate::live::generation_refusals() != refusals;
     let elements = region.as_deref().and_then(Option::as_ref).map_or(0, |(bp, _)| bp.elements().len());
     let size = elements.saturating_add(art_size(std::slice::from_ref(clip)));
     if size <= LIVE_KEPT_SIZE {
-        let e = EvaluatedClip { clip: clip.clone(), inputs, region: region.clone(), refused: refused.then(Refused::now), size };
+        let e = EvaluatedClip { clip: clip.clone(), outlines, inputs, region: region.clone(), refused: refused.then(Refused::now), size };
         CLIPS.with_borrow_mut(|kept| {
             kept.insert(0, e);
             kept.truncate(CLIPS_KEPT);
