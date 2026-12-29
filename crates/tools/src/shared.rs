@@ -184,13 +184,9 @@ pub(crate) fn one_point_selected(cx: &ToolContext, id: NodeId, anchor: AnchorRef
     !with.is_empty() && cx.selection.objects.iter().all(|other| all_here(*other))
 }
 
-/// The other anchors where anchor `anchor` of path `id` is.
+/// The other anchors where anchor `anchor` of path `id` is that show through their clipping masks.
 pub(crate) fn anchors_with(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> SharedAnchors {
-    if !applies(cx, id) {
-        return SharedAnchors::new();
-    }
-    let at = drawn::anchor(cx.doc, id, anchor.0, anchor.1).map(|a| a.p);
-    anchors_at(cx, at.into_iter().collect(), |other, r| other == id && r == anchor)
+    visible_anchors_with(cx, &Masks::new(cx), id, anchor)
 }
 
 /// Whether anchor `a` has its outgoing (`out`) or incoming handle, and where the handle ends.
@@ -237,7 +233,7 @@ pub(crate) fn handles_with(cx: &ToolContext, handles: &[(NodeId, HandleRef)], pi
 
 /// The other segments that lie on segment `segment` of path `id`, running either way: those with its
 /// ends and its handles, and when it is straight, the straight ones that lie on it for a part of their
-/// length or of its length.
+/// length or of its length. Clipping masks have to show a stretch of both.
 pub(crate) fn segments_with(cx: &ToolContext, id: NodeId, (subpath, segment): (usize, usize)) -> Vec<SharedSegment> {
     let mut found = vec![];
     if !applies(cx, id) {
@@ -260,7 +256,8 @@ pub(crate) fn segments_with(cx: &ToolContext, id: NodeId, (subpath, segment): (u
             }
         }
     });
-    found.retain(|s| !is_source(cx, s.id));
+    let masks = Masks::new(cx);
+    found.retain(|s| !is_source(cx, s.id) && shows_on(cx, &masks, (id, subpath, segment), s));
     found
 }
 
@@ -362,9 +359,13 @@ pub(crate) fn remove_anchors(cx: &ToolContext, id: NodeId, anchor: AnchorRef) ->
     Action::Exec("path.removeAnchor".into(), params)
 }
 
-/// Coincident anchors visible through their clipping masks.
+/// [`anchors_with`], with the clipping masks of `cx` as `masks`.
 fn visible_anchors_with(cx: &ToolContext, masks: &Masks<'_, '_>, id: NodeId, anchor: AnchorRef) -> SharedAnchors {
-    let mut joined = anchors_with(cx, id, anchor);
+    if !applies(cx, id) {
+        return SharedAnchors::new();
+    }
+    let at = drawn::anchor(cx.doc, id, anchor.0, anchor.1).map(|a| a.p);
+    let mut joined = anchors_at(cx, at.into_iter().collect(), |other, r| other == id && r == anchor);
     joined.retain(|&other, anchors| {
         let shows = masks.show(other);
         let Some(path) = drawn::path(cx.doc, other) else { return false };
@@ -415,9 +416,8 @@ pub fn set_at(cx: &ToolContext, p: Point, tol: f64) -> Option<SharedSet> {
     }
     // Of two edges as near, the one in front.
     let hit = crate::draw2::nearest_segment(cx, paths.into_iter().rev(), p, tol, |_, _| true)?;
-    let pressed = (hit.id, hit.subpath, hit.segment);
     let mut segments = BTreeMap::from([(hit.id, BTreeSet::from([(hit.subpath, hit.segment)]))]);
-    for s in segments_with(cx, hit.id, (hit.subpath, hit.segment)).into_iter().filter(|s| shows_on(cx, &masks, pressed, s)) {
+    for s in segments_with(cx, hit.id, (hit.subpath, hit.segment)) {
         segments.entry(s.id).or_default().insert((s.subpath, s.segment));
     }
     Some(SharedSet::Segments(segments))
@@ -780,5 +780,35 @@ mod tests {
         assert_eq!(index.within(Point::new(9.4, 0.0), 0.5), None);
         assert_eq!(index.within(Point::new(5.0, 0.0), 0.5), None);
         assert_eq!(PointIndex::<()>::new(vec![]).within(Point::ZERO, 1.0), None);
+    }
+
+    /// The anchors and edges of a clipped path count as shared only where its mask shows them.
+    #[test]
+    fn a_mask_hides_shared_anchors_and_edges() {
+        use craft_geom::{Rect, shapes};
+        use std::sync::Arc;
+
+        for (top, shown) in [(90.0, true), (220.0, false)] {
+            let mut doc = Document::new(400.0, 400.0);
+            let layer = doc.default_layer();
+            let mut rect = |r: Rect| Node::path(doc.alloc_id(), shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+            let front = rect(Rect::new(100.0, 100.0, 200.0, 200.0));
+            let under = rect(Rect::new(200.0, 100.0, 300.0, 300.0));
+            let mut mask = rect(Rect::new(190.0, top, 310.0, 310.0));
+            mask.set_clipping_path(true);
+            let (front_id, under_id) = (front.id, under.id);
+            let clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(under), Arc::new(mask)], clip: true });
+            doc.insert(layer, 0, clip).unwrap();
+            doc.insert(layer, 1, front).unwrap();
+            let (selection, paint) = (Selection::default(), crate::testutil::paint());
+            let cx = crate::testutil::cx(&doc, &selection, &paint);
+            let path = doc.node(front_id).and_then(Node::path_data).unwrap();
+            let corner = path.anchors().find(|(.., a)| a.p == Point::new(200.0, 100.0)).map(|(si, ai, _)| (si, ai)).unwrap();
+            let on_edge = |c: CubicBez| c.p0.x == 200.0 && c.p3.x == 200.0;
+            let edge = (0..4).find(|seg| on_edge(path.subpaths[0].segment(*seg))).unwrap();
+            let with = |ids: Vec<NodeId>| if shown { vec![under_id] == ids } else { ids.is_empty() };
+            assert!(with(anchors_with(&cx, front_id, corner).into_keys().collect()), "anchors, mask from {top}");
+            assert!(with(segments_with(&cx, front_id, (0, edge)).iter().map(|s| s.id).collect()), "edges, mask from {top}");
+        }
     }
 }

@@ -6631,15 +6631,17 @@ fn color_steps(d: f64, ba: Rect, bb: Rect, scale: f64) -> usize {
 /// The length Specified Distance divides into steps between keys `i` and `i + 1`, `a` and `b`: the
 /// arc length between them along a spine the blend stores, and otherwise the distance between their
 /// corresponding edges ([`edges_apart`]), which is also taken where a stored spine has no length
-/// between them. With `turned`, the most it can be once the blend is turned by any angle.
-fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, turned: bool) -> f64 {
-    let edges = if turned { edges_apart_turned } else { edges_apart };
-    spacing_spine_length(i, spec, rail).unwrap_or_else(|| edges(a, b))
+/// between them. With `placed`, the scale the blend is placed at, it is the most the length can be once the
+/// blend is turned by any angle; it is not scaled.
+fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, placed: Option<f64>) -> f64 {
+    let edges = if placed.is_some() { edges_apart_turned } else { edges_apart };
+    spacing_spine_length(i, spec, rail, placed.unwrap_or(1.0)).unwrap_or_else(|| edges(a, b))
 }
 
-/// The stored spine length used for spacing, if the span has length.
-fn spacing_spine_length(i: usize, spec: &BlendSpec, rail: Option<&Rail>) -> Option<f64> {
-    length_along(i, spec, rail).filter(|l| *l > 1e-9)
+/// The stored spine length used for spacing, before the blend is scaled by `scale`, if the scaled span
+/// has length.
+fn spacing_spine_length(i: usize, spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> Option<f64> {
+    length_along(i, spec, rail).filter(|l| *l * scale > 1e-9)
 }
 
 /// The arc length between keys `i` and `i + 1` along the spine the blend stores, 0 when that has no
@@ -7772,7 +7774,7 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, pl
                 }
                 _ => {
                     let by_length = matches!(spec.spacing, BlendSpacing::Distance(_));
-                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed.is_some()) } else { 0.0 };
+                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed) } else { 0.0 };
                     blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
                 }
             },
@@ -8280,19 +8282,19 @@ pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
 /// others below what they make.
 pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<usize> {
     let rail = Rail::new(keys, spec);
-    if turning_changes_steps(keys, spec, rail.as_ref()) {
+    if turning_changes_steps(keys, spec, rail.as_ref(), scale) {
         return requested_steps(keys, spec, rail.as_ref(), Some(scale));
     }
     StepCount { placed: Some(scale), ..StepCount::default() }.blend(keys, spec, rail.as_ref(), |_, _| ()).0
 }
 
-/// Whether turning a blend can change how far apart the edges are that Specified Distance measures,
-/// in the blend itself or in one in its keys.
-fn turning_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> bool {
+/// Whether turning a blend scaled by `scale` can change how far apart the edges are that Specified
+/// Distance measures, in the blend itself or in one in its keys.
+fn turning_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> bool {
     let changes = |keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>| {
         matches!(spec.spacing, BlendSpacing::Distance(_))
             && keys.iter().zip(keys.iter().skip(1)).enumerate().any(|(i, (a, b))| {
-                spacing_spine_length(i, spec, rail).is_none()
+                spacing_spine_length(i, spec, rail, scale).is_none()
                     && compared_bounds(a, b).is_some_and(|(ba, bb)| moved_copy_residual(a, b, ba.center(), bb.center()) != Some(0.0))
             })
     };
@@ -15262,6 +15264,33 @@ mod tests {
         assert_eq!(blend_steps_at(&keys, &spec, 2.0), [19]);
     }
 
+    /// A stored spine that has no length left once the blend is scaled gives way to the distance between
+    /// the keys, as it does in a blend that was scaled.
+    #[test]
+    fn a_placed_blend_ignores_a_spine_that_its_scale_leaves_without_length() {
+        let [square, _] = square_and_diamond_keys();
+        let mut moved = square.clone();
+        moved.transform(Affine::translate((100.0, 0.0)), false);
+        let scale = 0.125;
+        let spined = |length: f64| BlendSpec {
+            spacing: BlendSpacing::Distance(2.0),
+            spine: Some(PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(length, 0.0)], false))),
+            key_anchors: vec![0, 1],
+            ..Default::default()
+        };
+        let small = [square.clone(), moved.clone()].map(|mut key| {
+            key.transform(Affine::scale(scale), false);
+            Arc::new(key)
+        });
+        let keys = [Arc::new(square), Arc::new(moved)];
+        let spec = spined(2e-9);
+        // 12.5 pt between the scaled keys at 2 pt.
+        assert_eq!(blend_steps(&small, &spined(2e-9 * scale)), [5]);
+        assert_eq!(blend_steps_at(&keys, &spec, scale), [5]);
+        // At full size the spine has a length, which is shorter than one step.
+        assert_eq!(blend_steps_at(&keys, &spec, 1.0), [0]);
+    }
+
     #[test]
     fn different_clipping_member_visibility_changes_the_steps_when_turned() {
         let clip_key = |show_square: bool| {
@@ -15301,7 +15330,7 @@ mod tests {
         assert_eq!(blend_steps(&keys, &outer), [99]);
         let mut placed = StepCount { placed: Some(1.0), ..Default::default() };
         assert!(placed.blend(&keys, &outer, None, |_, _| ()).0[0] < 99);
-        assert!(turning_changes_steps(&keys, &outer, None));
+        assert!(turning_changes_steps(&keys, &outer, None, 1.0));
         assert_eq!(blend_steps_at(&keys, &outer, 1.0), [99]);
     }
 
