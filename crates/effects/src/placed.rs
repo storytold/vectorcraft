@@ -340,8 +340,9 @@ impl<'a> LiveInstances<'a> {
     }
 
     /// The art of instance `n`, once `nodes` counts it: `None` when it refuses the art, and from then
-    /// on. Its 9-slice cells are clipped only for a writer that clips ([`crate::bake::clips_slices`]). Every tile of a pattern holds the same instances, so there the most objects that the art
-    /// can have must fit, and art past that is not placed.
+    /// on. Its 9-slice cells are clipped only for a writer that clips ([`crate::bake::clips_slices`]).
+    /// Every tile of a pattern holds the same instances, so there the most objects that the art can have
+    /// must fit, and art past that is not placed.
     fn art_of(&self, n: &Node) -> Option<Node> {
         // Counting `u64::MAX` refuses the art.
         let refuse = || self.nodes.charge_count(u64::MAX);
