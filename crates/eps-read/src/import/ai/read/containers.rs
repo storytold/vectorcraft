@@ -3946,7 +3946,10 @@ impl<'a> Reader<'a> {
         // A live blend has one set of text wrap options, and type wraps around its bounds: steps with
         // several, or with some on a part of them, stay as drawn, and so do those that can't wait for the
         // type below them, which may wrap around the outline of each.
-        let live = record.and_then(|record| {
+        // Steps that an asset lists or a variable is bound to stay too.
+        let referenced = !self.referenced.is_empty()
+            && steps.children().into_iter().flatten().any(|step| crate::import::ai::blend::any_node(step, &|n| self.referenced.contains(&n.id)));
+        let live = record.filter(|_| !referenced).and_then(|record| {
             let wrap = if crate::import::ai::blend::has_wrap_options(&steps) {
                 if type_below {
                     return None;

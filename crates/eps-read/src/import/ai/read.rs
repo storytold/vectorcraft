@@ -1491,6 +1491,10 @@ struct Reader<'a> {
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
     xml_id_bytes: usize,
+    /// The XML ids that the variable library binds.
+    bound_xml_ids: HashSet<String>,
+    /// The objects that an Asset Export asset lists or a variable is bound to.
+    referenced: HashSet<NodeId>,
     /// The story of each first-frame text slot that has a story XML id, by the slot's id: it tells
     /// the story's other copy from another object with that id.
     story_slots: HashMap<NodeId, u32>,
@@ -1926,6 +1930,8 @@ impl<'a> Reader<'a> {
             legacy_xml_ids: Vec::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
+            bound_xml_ids: HashSet::new(),
+            referenced: HashSet::new(),
             story_slots: HashMap::new(),
             art_size: None,
             template_center: None,

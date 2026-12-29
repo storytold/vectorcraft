@@ -1686,9 +1686,12 @@ impl<'a> Reader<'a> {
         if let Some(wrap) = text_wrap(o, self.large_canvas.filter(|_| !own_size).unwrap_or(1.0))
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
+            let id = n.id;
             if n.extras_mut().wrap.replace(wrap).is_none() {
                 self.note_object_wrap();
             }
+            // Options after a live blend's record are its own, not those that its steps share.
+            self.drawn_steps.keep_wrap(id);
             self.count_linked_frames(|_| 1)?;
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
@@ -1785,6 +1788,9 @@ impl<'a> Reader<'a> {
             && let Some(id) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id)
             && !self.legacy_left_out.contains(&id)
         {
+            if self.bound_xml_ids.contains(&uid) {
+                self.referenced.insert(id);
+            }
             if self.frames.iter().any(is_legacy_text) {
                 // The object may leave the document with the text it is in ([`Self::legacy_text`]).
                 self.legacy_xml_ids.push((uid, id));
@@ -2001,6 +2007,7 @@ impl<'a> Reader<'a> {
         self.profile.document(o, &self.lex);
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
+            self.bound_xml_ids = self.variables.bindings.iter().filter_map(|b| b.target.clone()).collect();
         }
         self.constraint_data(o);
         self.asset_data(o);

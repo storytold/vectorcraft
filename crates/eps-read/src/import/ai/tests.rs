@@ -25054,6 +25054,49 @@ fn drawn_steps_put_back_keep_wrap_on_its_original_objects() {
         assert_eq!(wrap_of(steps), wrap.filter(|_| group_wrap));
         assert!(steps.children().unwrap().iter().all(|step| wrap_of(step) == wrap.filter(|_| !group_wrap)));
     }
+
+    // Options in the blend's own dictionary, after its record, stay on the group beside those of the steps.
+    let body = blend.replace("\nf\n", &format!("\nf\n{options}")) + &wrap_dictionary(&["9 /Real (AI11TextWrapOffset) ,"]);
+    let mut s = read_ok(&layer(&body));
+    assert_eq!(wrap_of(&art(&s.doc)[0]).map(|w| w.offset), Some(9.0));
+    ready_blends(&mut s, 10.0, false);
+    let steps = &art(&s.doc)[0];
+    assert!(matches!(steps.kind, NodeKind::Group { .. }));
+    assert_eq!(wrap_of(steps).map(|w| w.offset), Some(9.0));
+    assert!(steps.children().unwrap().iter().all(|step| wrap_of(step).map(|w| w.offset) == Some(3.0)));
+}
+
+/// A blend of paths keeps its drawn steps when an Asset Export asset lists one of them or a variable is
+/// bound to it. One that lists or binds another object leaves the blend live.
+#[test]
+fn a_blend_with_a_step_in_an_asset_or_variable_keeps_its_steps() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let options = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    let wrapped = blend.replace("\nf\n", &format!("\nf\n{options}"));
+    let attributes =
+        [("trait", XmlValue::Str("visibility")), ("varName", XmlValue::Unicode("Shown")), ("docRef", XmlValue::Raw("/XMLUIDREF : (one) ;"))];
+    let declared = xml_node(1, "variable", XmlValue::Str(""), &attributes, &[]);
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &[declared])]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let other = format!("{RED}{}f\n", rect_path(200.0, 0.0, 210.0, 10.0));
+    for (what, record, tag) in [("asset", asset_record(&[("1", "Asset 1", &[2])]), art_id(2)), ("variable", library, named("one"))] {
+        for (blend, wraps) in [(&blend, false), (&wrapped, true)] {
+            for on_step in [true, false] {
+                let what = format!("{what}, wraps {wraps}, on a step {on_step}");
+                let body = if on_step { blend.replacen("\nf\n", &format!("\nf\n{tag}"), 1) + &other } else { format!("{blend}{other}{tag}") };
+                let s = read_ok(&format!("{record}{}", layer(&body)));
+                let objects = art(&s.doc);
+                assert_eq!(objects.len(), 2, "{what}: {objects:?}");
+                assert_eq!(matches!(objects[0].kind, NodeKind::Blend { .. }), !on_step, "{what}");
+                assert_eq!(s.warnings.iter().any(|w| w == super::blend::DRAWN), on_step, "{what}: {:?}", s.warnings);
+                let step = objects[0].children().and_then(|steps| steps.first()).map(|n| n.id);
+                let held = if on_step { step } else { Some(objects[1].id) };
+                let found = s.doc.assets.first().and_then(|a| a.nodes.first().copied()).or_else(|| s.xml_ids.get("one").copied().flatten());
+                assert_eq!(found, held, "{what}");
+            }
+        }
+    }
 }
 
 /// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written

@@ -747,6 +747,13 @@ impl DrawnSteps {
         self.0.insert(blend, DrawnGroup { children, promoted_wrap });
     }
 
+    /// The live blend `blend` has text wrap options of its own: its steps leave them on their group.
+    pub(super) fn keep_wrap(&mut self, blend: NodeId) {
+        if let Some(steps) = self.0.get_mut(&blend) {
+            steps.promoted_wrap = false;
+        }
+    }
+
     /// The blends with their steps, the last one read first: a blend that is in the steps of another
     /// was read before it, so it comes after it.
     pub(super) fn into_last_read_first(self) -> Vec<(NodeId, DrawnGroup)> {
@@ -1120,7 +1127,7 @@ fn forget(doc: &mut Document, gone: &HashSet<NodeId>) {
 }
 
 /// Is `found` true of `n` or anything in it?
-fn any_node(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
+pub(super) fn any_node(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
     found(n) || n.children().into_iter().flatten().any(|c| any_node(c, found))
 }
 
