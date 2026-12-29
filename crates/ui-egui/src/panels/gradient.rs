@@ -54,7 +54,7 @@ use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
+use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop};
 use vectorcraft_color::{
     Color, ContourCorners, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint,
     GradientSpread, GradientStop, MidpointCurve, Paint,
@@ -1077,6 +1077,13 @@ fn edit(app: &mut VectorcraftApp, params: Value, phase: Live) {
     live_run(app, "Gradient", "paint.editGradient", p, phase);
 }
 
+/// Change each target's own midpoint without copying the stops from the ramp on display.
+fn edit_midpoint(app: &mut VectorcraftApp, index: usize, midpoint: f32, phase: Live) {
+    if let Err(error) = edit_stop(app, index, json!({"midpoint": midpoint}), true, None, phase) {
+        app.status(error);
+    }
+}
+
 /// Write `stops` to the gradient behind the active proxy (live while dragging) and, once
 /// released, select stop `select` (the panel, the stop popover and the Color panel share this).
 pub(crate) fn set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], select: Option<usize>, phase: Live) {
@@ -1115,7 +1122,10 @@ pub(crate) fn edit_stop(
     let params = json!({"stop": patch, "keepModel": keep_model, "stroke": !app.session.fill_active});
     let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
     let previous = previous.filter(|(command, previous)| {
-        app.session.previews_stop() || matching_preview(command, previous, "paint.editGradient", index, !app.session.fill_active)
+        app.session.previews_stop()
+            || matching_preview(command, previous, "paint.editGradient", index, !app.session.fill_active)
+            // A midpoint gesture can join a preview whose ramp already moved or colored a different stop.
+            || (params["stop"].get("midpoint").is_some() && ramp_preview(command, previous, !app.session.fill_active))
     });
     if let Some((command, previous)) = previous {
         let mut batch = if command == "command.batch" { previous.clone() } else { json!({}) };
@@ -1148,6 +1158,17 @@ pub(crate) fn edit_stop(
     }
     select_written_stop(app, select, phase);
     Ok(())
+}
+
+fn ramp_preview(command: &str, params: &Value, stroke: bool) -> bool {
+    if command == "command.batch" {
+        return params["commands"].as_array().is_some_and(|commands| {
+            commands.iter().all(|entry| entry["command"].as_str().is_some_and(|command| ramp_preview(command, &entry["params"], stroke)))
+        });
+    }
+    command == "paint.editGradient"
+        && params["stroke"].as_bool().unwrap_or(false) == stroke
+        && (params.get("stops").is_some() || params.get("stop").is_some())
 }
 
 fn matching_preview(command: &str, params: &Value, expected: &str, index: usize, stroke: bool) -> bool {
@@ -1991,7 +2012,7 @@ fn apply_midpoint_location(app: &mut VectorcraftApp, event: &EditEvent<Option<f6
         crate::edits::apply_number_event(app, event, &mut |app, v, phase| {
             // A gesture that joined an existing interaction can preview its final value, but cannot close it.
             let phase = if !owned && app.session.in_interaction() { Live::Dragging } else { phase };
-            set_stops(app, &set_midpoint(&stops, location.index, (v / 100.0) as f32), None, phase);
+            edit_midpoint(app, location.index, (v / 100.0) as f32, phase);
         });
         let interaction = midpoint_location_interaction(app);
         let preview = app.session.preview_count();
@@ -2152,7 +2173,7 @@ pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Optio
             let Some(v) = *value else { return };
             let v = (v / 100.0) as f32;
             if let Some(m) = mid {
-                set_stops(app, &set_midpoint(&stops, m, v), None, phase);
+                edit_midpoint(app, m, v, phase);
             } else if let Some(i) = gesture.flatten().or(shown) {
                 let (v2, ni) = move_stop(&stops, i, v);
                 let before =
@@ -2324,6 +2345,20 @@ pub(crate) fn ramp_sampler(
     }
 }
 
+/// A pass can include several keys. Use a one-stop patch only when this midpoint is the sole edit.
+fn midpoint_edit(before: &GradientStops, after: &GradientStops, selected: Option<StopRef>) -> Option<(usize, f32)> {
+    let Some(StopRef::Midpoint(StopRow::Color, index)) = selected else { return None };
+    let midpoint = after.color.get(index)?.midpoint;
+    let unchanged = after.color.len() == before.color.len()
+        && after
+            .color
+            .iter()
+            .zip(&before.color)
+            .enumerate()
+            .all(|(i, (after, before))| if i == index { after.with_midpoint(before.midpoint) == *before } else { after == before });
+    unchanged.then_some((index, midpoint))
+}
+
 /// The gradient slider: the framework's editor over the stops (one row, colour stops with their
 /// opacity, midpoint diamonds, Alt-drop swaps colours), with the panel's fields under it instead
 /// of the editor's. Its edits keep the stops' models; a colour dropped on it recolours the stop it
@@ -2347,7 +2382,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let mut shared = selected;
     let midpoints = midpoint_selectable(app);
     let given = given_stops(&shown_stops(app, stops), app.ui.gradient_panel.previewed.as_ref());
-    let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
+    let out = GradientEditor::new(tl!("Gradient"), Bind::given(given.clone()))
         .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap).midpoint_range(MIDPOINT_RANGE))
         .fields(false)
         .midpoints(midpoints)
@@ -2402,8 +2437,13 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
             && crate::edits::removed_preview_may_commit(app, ramp.id)
     });
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
-        let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
-        set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s, spots.as_ref()), None, phase);
+        if let Some((index, midpoint)) = midpoint_edit(&given, s, out.selected) {
+            edit_midpoint(app, index, midpoint, phase);
+        } else {
+            let base = app.ui.gradient_panel.begun.as_deref().unwrap_or(stops);
+            let stops = app_stops(&g.gradient, base, s, spots.as_ref());
+            set_stops_keeping_models(app, &stops, None, phase);
+        }
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
     let settled = settled || (keeps_owned_preview && !app.session.in_interaction());

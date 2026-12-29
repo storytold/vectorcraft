@@ -16205,8 +16205,8 @@ step paints without that `tint`.
 `paint.editGradient {"stop": {"index": 1, "color": "#336699"}, "keepModel": true}` edits one stop
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
-`offset` (0 to 1), or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's
-own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
+`offset` (0 to 1), `midpoint` (0 to 1 of the interval to the next stop, clamped to 0.13 through 0.87),
+or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
 color-swatch link. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.
@@ -16216,7 +16216,7 @@ Replacing the color or swatch clears the stop's explicit process plates. Mode co
 them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
 The command clears the gradient's swatch link when a stop changes. This link is separate from
 the stop's color-swatch link.
-Solid paints and gradients without that stop are skipped.
+Solid paints and gradients without that stop are skipped. A midpoint without a following stop is skipped.
 `stop` cannot accompany other gradient edits, and `colorMode` cannot accompany `color`, `swatch` or `tint`.
 The usual `stroke`, `item`, `aligned`, `id`, `ids`, `target` and `defaultsOnly` targeting applies.
 A stop edit that changes multiple objects creates one undo step. If a stop edit targets art and changes
