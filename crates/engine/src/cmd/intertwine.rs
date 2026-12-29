@@ -650,13 +650,22 @@ pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: 
 pub(crate) fn fit_expanded_wraps(before: &Document, d: &mut Document, roots: &[NodeId]) -> Result<()> {
     use super::textwrap::stands_in_for_children;
 
+    fn collect(n: &Node, d: &Document, expanded: &mut Vec<NodeId>) {
+        let after = d.node(n.id);
+        if after.is_some_and(|after| std::ptr::eq(after, n)) {
+            return;
+        }
+        if stands_in_for_children(n) && after.is_some_and(|after| !stands_in_for_children(after)) {
+            expanded.push(n.id);
+        }
+        for child in n.children().into_iter().flatten() {
+            collect(child, d, expanded);
+        }
+    }
+
     let mut expanded = vec![];
     for root in roots.iter().filter_map(|id| before.node(*id)) {
-        root.walk(&mut |n| {
-            if stands_in_for_children(n) && d.node(n.id).is_some_and(|n| !stands_in_for_children(n)) {
-                expanded.push(n.id);
-            }
-        });
+        collect(root, d, &mut expanded);
     }
     fit_freed_wraps(before, d, expanded)
 }

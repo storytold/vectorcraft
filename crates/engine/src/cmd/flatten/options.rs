@@ -10,7 +10,7 @@ use vectorcraft_render::effects::stroke::trims_inner_lobes;
 use super::super::intertwine::fit_expanded_wraps;
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
-use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, with_dropped};
+use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, remove_unused_wrap_paths, with_dropped};
 use super::super::variablecmds::settle_typing;
 use super::report::target_roots;
 use super::{Document, EngineError, FlattenOptions, Node, NodeKind, Result, Session, Value, bad, json, switch_or};
@@ -151,6 +151,9 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         if drop_costly_wraps(&before, d, &out.0, &applied.covered) {
             applied.wrap_dropped = true;
             fit_expanded_wraps(&before, d, &layers)?;
+        }
+        if !applied.covered.is_empty() {
+            remove_unused_wrap_paths(d, &applied.covered)?;
         }
         // Type that can't become outlines stays as it is.
         let changed = !before.same_outside_layers(d) || !crate::cmd::plugin::same_art(&before.layers, &d.layers);

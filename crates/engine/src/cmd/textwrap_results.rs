@@ -68,6 +68,16 @@ pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[Nod
     dropped
 }
 
+/// Remove the paths made only for text wrap when their parent group loses its wrap options.
+pub(super) fn remove_unused_wrap_paths(d: &mut Document, covered: &HashSet<NodeId>) -> crate::Result<()> {
+    for &id in covered {
+        if d.parent_of(id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.extras().wrap.is_none()) {
+            d.remove(id)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -78,8 +88,10 @@ mod tests {
     use vectorcraft_flatten::wraps::on_copy;
 
     use super::{
-        WRAPS_DROPPED, drop_costly_wraps, note_dropped, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped, wraps_whole,
+        WRAPS_DROPPED, drop_costly_wraps, note_dropped, pieces_keep, remove_unused_wrap_paths, shared_by_all, shared_by_wrap_objects, warn_dropped,
+        with_dropped, wraps_whole,
     };
+    use crate::cmd::intertwine::fit_expanded_wraps;
     use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
 
@@ -802,6 +814,32 @@ mod tests {
             assert!(matches!(group.kind, NodeKind::Group { .. }), "{case}");
             assert_eq!(group.extras().wrap, kept.then_some(NEAR), "{case}");
             assert_warns(&made, !kept, &case);
+        }
+    }
+
+    #[test]
+    fn covered_paths_go_with_wrap_options_dropped_inside_an_expanded_repeat() {
+        let (s, t) = page();
+        let mut before = Document::clone(&s.doc().unwrap().doc);
+        let (layer, at, _) = before.position(NodeId(t)).unwrap();
+        let [repeat, source] = [(); 2].map(|()| before.alloc_id());
+        let spec = vectorcraft_doc::RepeatSpec::grid(vec![square(source.0, None).into()], 5.0, 5.0);
+        before.insert(layer, at + 1, Node::new(repeat, NodeKind::Repeat(spec))).unwrap();
+
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (0, false)] {
+            let mut d = before.clone();
+            let [covered, other, wrapped] = [(); 3].map(|()| d.alloc_id());
+            let mut around = group(Some(NEAR), vec![square(covered.0, None), square(other.0, None)]);
+            around.id = wrapped;
+            d.remove(repeat).unwrap();
+            d.insert(layer, at + 1, Node::group(repeat, vec![around.into()])).unwrap();
+
+            let _limit = FitLimit::set(limit);
+            fit_expanded_wraps(&before, &mut d, &[repeat]).unwrap();
+            assert_eq!(d.node(wrapped).unwrap().extras().wrap, kept.then_some(NEAR));
+            remove_unused_wrap_paths(&mut d, &HashSet::from([covered])).unwrap();
+            assert_eq!(d.node(covered).is_some(), kept);
+            assert!(d.node(other).is_some());
         }
     }
 
