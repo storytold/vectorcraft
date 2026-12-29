@@ -138,6 +138,8 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
 pub(crate) struct Source {
     xml: String,
     primitives: Vec<String>,
+    /// Whether a primitive has an explicit `result="result"` attribute.
+    names_result: bool,
     order: usize,
     styled: bool,
     /// The bytes of its XML that are the data URLs of files it links to.
@@ -182,11 +184,14 @@ pub(super) fn sources(
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             // usvg skips the other elements, such as a `<desc>`.
+            let mut names_result = false;
             let primitives = n
                 .children()
-                .map(|p| p.tag_name())
-                .filter(|tag| tag.namespace() == Some(super::SVG_NS) && tag.name().starts_with("fe"))
-                .map(|tag| tag.name().to_string())
+                .filter(|p| p.tag_name().namespace() == Some(super::SVG_NS) && p.tag_name().name().starts_with("fe"))
+                .map(|p| {
+                    names_result |= p.attribute("result") == Some("result");
+                    p.tag_name().name().to_string()
+                })
                 .collect();
             let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             // A filter of another file is under an id made up for it, with its own as its label.
@@ -199,7 +204,7 @@ pub(super) fn sources(
                 xml = named;
             }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
-            Some((id, Source { xml, primitives, order, styled, held, files, ..Default::default() }))
+            Some((id, Source { xml, primitives, names_result, order, styled, held, files, ..Default::default() }))
         })
         .collect()
 }
@@ -272,6 +277,23 @@ fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Optio
     read_alike.iter().all(|s| unnamed(s) == unnamed(first)).then_some(first)
 }
 
+/// CSS `blur()` and `drop-shadow()` have no filter region
+/// (<https://www.w3.org/TR/filter-effects-1/#FilterProperty>). usvg gives them a generated id and
+/// a single primitive whose result is named `result` and fills the region. A source with the
+/// same single primitive and result name also matches copies of an authored filter.
+pub(super) fn is_function(filter: &Filter, sources: &HashMap<String, Source>) -> bool {
+    let [p] = filter.primitives() else { return false };
+    let element = match p.kind() {
+        Kind::GaussianBlur(_) => "feGaussianBlur",
+        Kind::DropShadow(_) => "feDropShadow",
+        _ => return false,
+    };
+    p.result() == "result"
+        && p.rect() == filter.rect()
+        && !sources.contains_key(filter.id())
+        && !sources.values().any(|s| s.names_result && s.primitives.as_slice() == [element])
+}
+
 /// The filters with `sources` ([`sources_kept`]), in the order they apply, as Effect › SVG Filters
 /// effects, each holding its filter's XML, in user space mapped to the document by `ts`.
 /// `None` when `ts` scales the user space past what the effect measures (0.001 to 1000 points to a unit,
@@ -300,8 +322,11 @@ thread_local! {
 }
 
 /// The source of `filter` in `sources` and its name, when an effect can keep it ([`kept`]). A filter
-/// styled by the document is left out rather than drawn differently.
+/// styled by the document is left out rather than drawn differently. A CSS function has no source.
 fn source_kept<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Option<(&'a Source, &'a String)> {
+    if is_function(filter, sources) {
+        return None;
+    }
     let source = source_of(filter, sources).filter(|s| !s.styled)?;
     Some((source, source.name()?))
 }
@@ -634,14 +659,15 @@ fn sd(x: f32, y: f32, even: bool, blurs: Blurs) -> Option<f64> {
 }
 
 /// How [`effects`] reads what the effects don't draw: a blur that differs by direction in the document, a
-/// blur or an offset past their limits, a primitive that cuts its result ([`cuts`]), and a color matrix that
-/// multiplies fractional alpha by more than 1.
+/// blur or an offset past their limits, a primitive that cuts its result ([`cuts`]), a color matrix that
+/// multiplies fractional alpha by more than 1, and a moved solid silhouette of translucent art ([`glows`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Blurs {
     /// Not as an effect: the filter is left for an SVG Filters effect ([`kept`]), which draws it.
     Exact,
     /// Each as the nearest an effect has: the even blur of the mean standard deviation, the limit, an effect
-    /// (other than a Feather) without the cut, and full opacity. The import warns about it.
+    /// (other than a Feather) without the cut, full opacity, and a shadow of the art's own alpha. The
+    /// import warns about it.
     Nearest,
 }
 
@@ -654,10 +680,14 @@ fn even_space(ts: Affine) -> bool {
     (near(a, d) && near(b, -c)) || (near(a, -d) && near(b, c))
 }
 
-/// The live effects for `filters` in order, mapped to the document by `ts`.
-/// Returns `None` if any filter cannot be represented as a live effect.
-pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters) -> Option<Vec<Effect>> {
-    effects(filters, ts, metadata, Blurs::Exact)
+/// The live effect of each filter, in order. `None` means the filter has no live effect.
+/// Its filter region still clips the art.
+pub(super) type Steps = Vec<Option<Effect>>;
+
+/// The live effects for `filters` in order, mapped to the document by `ts`, on art that is `translucent`
+/// or not. Returns `None` if any filter cannot be represented as a live effect.
+pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, translucent: bool) -> Option<Steps> {
+    effects(filters, ts, metadata, translucent, Blurs::Exact)
 }
 
 /// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
@@ -670,32 +700,40 @@ pub(super) fn fallback_effects(
     ts: Affine,
     metadata: &RecordedFilters,
     sources: &HashMap<String, Source>,
+    translucent: bool,
     alpha_mask: bool,
     take: impl FnOnce(Held) -> Result<(), Past>,
-) -> Result<Option<(Vec<Effect>, bool)>, Past> {
-    if let Some(fx) = alpha_mask.then(|| nearest_in_alpha_mask(filters, ts, metadata)).flatten() {
+) -> Result<Option<(Steps, bool)>, Past> {
+    if let Some(fx) = alpha_mask.then(|| nearest_in_alpha_mask(filters, ts, metadata, translucent)).flatten() {
         return Ok(Some((fx, true)));
     }
     let Some(sources) = sources_kept(filters, ts, sources) else {
-        return Ok(effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true)));
+        return Ok(effects(filters, ts, metadata, translucent, Blurs::Nearest).map(|fx| (fx, true)));
     };
     let held = sources.iter().map(|(source, _)| Held { xml: source.xml.len(), files: source.held });
     take(held.fold(Held::default(), Held::and))?;
-    Ok(kept(&sources, ts).map(|fx| (fx, false)))
+    Ok(kept(&sources, ts).map(|fx| (fx.into_iter().map(Some).collect(), false)))
 }
 
 /// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
 /// XML is copied to find out.
-pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, sources: &HashMap<String, Source>, alpha_mask: bool) -> bool {
-    let draws = |blurs| effects(filters, ts, metadata, blurs).is_some();
+pub(super) fn live(
+    filters: &[Arc<Filter>],
+    ts: Affine,
+    metadata: &RecordedFilters,
+    sources: &HashMap<String, Source>,
+    translucent: bool,
+    alpha_mask: bool,
+) -> bool {
+    let draws = |blurs| effects(filters, ts, metadata, translucent, blurs).is_some();
     draws(Blurs::Exact)
-        || alpha_mask && nearest_in_alpha_mask(filters, ts, metadata).is_some()
+        || alpha_mask && nearest_in_alpha_mask(filters, ts, metadata, translucent).is_some()
         || draws(Blurs::Nearest) && sources_kept(filters, ts, sources).is_none()
 }
 
 /// The nearest live effects when a shadow or glow has positive opacity and paints a color other than
 /// white. An alpha mask makes live shadows and glows white. An SVG Filters effect keeps its color.
-fn nearest_in_alpha_mask(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters) -> Option<Vec<Effect>> {
+fn nearest_in_alpha_mask(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, translucent: bool) -> Option<Steps> {
     let paints = |e: &Effect| match e.id.as_str() {
         "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow" => {
             let nonwhite = if e.params["shade"] == "darkness" {
@@ -707,7 +745,7 @@ fn nearest_in_alpha_mask(filters: &[Arc<Filter>], ts: Affine, metadata: &Recorde
         }
         _ => false,
     };
-    effects(filters, ts, metadata, Blurs::Nearest).filter(|fx| fx.iter().any(paints))
+    effects(filters, ts, metadata, translucent, Blurs::Nearest).filter(|fx| fx.iter().flatten().any(paints))
 }
 
 fn color(c: usvg::Color) -> Color {
@@ -896,10 +934,11 @@ fn live_length(v: f64, min: f64, max: f64, blurs: Blurs) -> Option<f64> {
 }
 
 /// The live effects for `filters` in the order they apply, mapped to the document by `ts`.
-/// `metadata` holds the values recorded by [`filter_metadata`], and `blurs` controls how to read
+/// `metadata` holds the values recorded by [`filter_metadata`], `translucent` says whether the art can
+/// be partly transparent ([`translucent`]), and `blurs` controls how to read
 /// what the effects don't draw. Returns `None` when the canvas
 /// cannot draw one of the effects.
-fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blurs: Blurs) -> Option<Vec<Effect>> {
+fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, mut translucent: bool, blurs: Blurs) -> Option<Steps> {
     let k = ts.determinant().abs().sqrt();
     let even = even_space(ts);
     let [a, b, c, d, _, _] = ts.as_coeffs();
@@ -920,7 +959,10 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
         let glow_gain = recorded.and_then(|m| m.glow_gain);
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
         let (id, params) = match eval(f, k, even, blurs, glow_gain)? {
-            V::Graphic => continue,
+            V::Graphic => {
+                out.push(None);
+                continue;
+            }
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": radius(sd)? })),
@@ -929,16 +971,14 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
             V::Feathered(sd) | V::RawFeather(sd) => ("stylize.feather", json!({ "radius": radius(sd)? })),
             V::WideFeathered(r) => ("stylize.feather", json!({ "radius": radius(r / 2.0)?, "wide": true })),
             V::Stack(layers) => match layers.as_slice() {
-                [V::Paint { shape, color, opacity, clipped: false }, V::Graphic]
-                    if !shape.inverted && !shape.normalized && !(blurs == Blurs::Exact && shape.moved && shape.dilated) =>
-                {
+                [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted && !shape.normalized => {
                     let (color, opacity) = paint(*color, *opacity);
-                    if shape.moved {
+                    if glows(*shape, translucent, blurs)? {
+                        ("stylize.outerGlow", json!({ "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode }))
+                    } else {
                         let v = along(shape.dx, shape.dy)?;
                         let p = json!({ "x": v.x, "y": v.y,"blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode });
                         ("stylize.dropShadow", p)
-                    } else {
-                        ("stylize.outerGlow", json!({ "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode }))
                     }
                 }
                 // A fixed subtraction before blur maps to Darkness; proportional intermediate
@@ -958,7 +998,54 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
             },
             _ => return None,
         };
-        out.push(Effect { id: id.into(), params, visible: true });
+        // An Inner Glow keeps the alpha of opaque art, and so does a shadow or glow at no opacity. The
+        // others paint soft edges.
+        translucent |= id != "stylize.innerGlow" && params["opacity"].as_f64() != Some(0.0);
+        out.push(Some(Effect { id: id.into(), params, visible: true }));
     }
     Some(out)
+}
+
+/// Is the live effect for `shape`, painted below the art, an Outer Glow? It is a Drop Shadow otherwise.
+/// A Drop Shadow follows the alpha of the art. An Outer Glow follows a solid silhouette and can't be
+/// moved. Over opaque art the two silhouettes are the same. `None` when neither effect draws
+/// the shape, unless `blurs` is [`Blurs::Nearest`].
+fn glows(shape: Shape, translucent: bool, blurs: Blurs) -> Option<bool> {
+    let glows = if translucent { shape.solid && shape.dx == 0.0 && shape.dy == 0.0 } else { !shape.moved };
+    let drawn = glows || !shape.dilated && !(translucent && shape.solid);
+    (drawn || blurs == Blurs::Nearest).then_some(glows)
+}
+
+/// Can the art in `g`, which the filters of `g` run on, be partly transparent? Art with a filter or a mask
+/// of its own, patterns, and images other than JPEGs count as such without a closer look. Smoothed
+/// edges don't count.
+pub(super) fn translucent(g: &usvg::Group) -> bool {
+    g.children().iter().any(|n| match n {
+        usvg::Node::Group(g) => {
+            let opacity = g.opacity().get();
+            opacity > 0.0 && (opacity < 1.0 || !g.filters().is_empty() || g.mask().is_some() || translucent(g))
+        }
+        usvg::Node::Path(p) => {
+            let fill = p.fill().is_some_and(|f| translucent_paint(f.paint(), f.opacity()));
+            p.is_visible() && (fill || p.stroke().is_some_and(|s| translucent_paint(s.paint(), s.opacity())))
+        }
+        usvg::Node::Image(i) => i.is_visible() && !matches!(i.kind(), usvg::ImageKind::JPEG(_)),
+        // The importer reads text itself. Its place is held by paths with its gradients, and its solid
+        // colors come in opaque, whatever `fill-opacity` it has.
+        usvg::Node::Text(_) => false,
+    })
+}
+
+/// Does `paint` at `opacity` paint partly transparent color? A pattern counts as doing so.
+fn translucent_paint(paint: &usvg::Paint, opacity: usvg::Opacity) -> bool {
+    let faded = |stops: &[usvg::Stop]| stops.iter().any(|s| s.opacity().get() < 1.0);
+    let opacity = opacity.get();
+    opacity > 0.0
+        && (opacity < 1.0
+            || match paint {
+                usvg::Paint::Color(_) => false,
+                usvg::Paint::LinearGradient(g) => faded(g.stops()),
+                usvg::Paint::RadialGradient(g) => faded(g.stops()),
+                usvg::Paint::Pattern(_) => true,
+            })
 }

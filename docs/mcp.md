@@ -3556,13 +3556,18 @@ symbol (named after its `data-name`, else its id) with an instance per `<use>`; 
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
-colour matrix multiplies partly transparent alpha by more than 1, or one with a blur radius over 1000 pt or a shadow moved
+colour matrix multiplies partly transparent alpha by more than 1, one that moves a solid silhouette of partly transparent
+art, or one with a blur radius over 1000 pt or a shadow moved
 more than 10,000 pt along an axis, is kept as an `svg.filter` effect when possible. SVGs shown as images cannot keep
-`svg.filter` effects. The approximation warning appears only when the importer falls back to the nearest live effect,
+`svg.filter` effects. The approximation warning appears when the importer falls back to the nearest live effect,
 including when that fallback leaves no effect.
 It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
-that no live effect draws exactly. A filter that cannot be imported is left out and listed in `warnings`.
-A blur that differs by direction gets an even blur, primitive cuts are dropped,
+that no live effect draws exactly. The warning also appears when a filter list needs more than four region cuts before
+its last filter. A filter that cannot be imported is left out and listed in `warnings`.
+A glow painted from the alpha of partly transparent art, not made solid, becomes a Drop Shadow with no offset, because
+an Outer Glow follows a solid silhouette.
+In a fallback, a blur that differs by direction gets an even blur, primitive cuts are dropped, a moved solid silhouette
+becomes a shadow of the art's own alpha,
 and radii and offsets stop at their limits. A Feather with a cut is left out if it cannot be kept as `svg.filter`.
 A colour matrix that boosts alpha usually gives 100% opacity. If it boosts a silhouette that export normalized
 with a recorded gain, the fallback leaves the filter out. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,

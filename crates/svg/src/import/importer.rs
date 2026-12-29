@@ -19,6 +19,10 @@ use vectorcraft_doc::SymbolBoxes;
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
 
+/// How many filters before the last one of an object cut what they paint at their regions. Each cut nests
+/// the art two groups deeper, and a document holds [`vectorcraft_doc::MAX_DEPTH`] levels.
+const MAX_STEP_CUTS: usize = 4;
+
 /// The warning for images whose pixels can't be read ([`Importer::with_pixels_checked`]).
 const UNREADABLE_PIXELS: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
 
@@ -96,35 +100,56 @@ fn can_whiten(n: &Node) -> bool {
         && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
 }
 
-/// Does a filter use a distinct translucent child anywhere inside this unclipped branch?
+/// Finds clip groups with effects of their own and filters wrapped around translucent children.
+/// The search stops at clip groups.
 fn has_retained_filter(n: &Node) -> bool {
-    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    let NodeKind::Group { children, clip } = &n.kind else { return false };
+    if *clip {
+        return !n.appearance.effects.is_empty();
+    }
     (!n.appearance.effects.is_empty() && matches!(children.as_slice(), [c] if c.opacity != 1.0)) || children.iter().any(|c| has_retained_filter(c))
+}
+
+/// The region of a filter or a mask, in its user space.
+fn region_rect(region: usvg::NonZeroRect) -> Rect {
+    Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64)
+}
+
+/// Does `painted` lie inside `region` (in the user space `ts` maps to the document)? True where `ts`
+/// flattens the region.
+fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
+    let r = region_rect(region);
+    let det = ts.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return true;
+    }
+    let to_user = ts.inverse();
+    let eps = 1e-6 * (1.0 + r.width().max(r.height()));
+    [(painted.x0, painted.y0), (painted.x1, painted.y0), (painted.x1, painted.y1), (painted.x0, painted.y1)].into_iter().all(|(x, y)| {
+        let p = to_user * Point::new(x, y);
+        p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
+    })
 }
 
 /// Bounds for a filter or mask region check. When measuring a retained translucent branch,
 /// grow the children's paint before applying the reach of the effects on their parent.
 fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, include_descendants: bool) -> Option<Rect> {
-    use vectorcraft_effects::RasterFx;
     let bounds = if include_descendants && matches!(n.kind, NodeKind::Group { clip: false, .. }) {
         let members = n.editing_children().iter().map(|c| (c.as_ref(), region_painted_bounds(c, symbols, glow_grow, true)));
         n.visual_of_measured_members(members, Some(symbols))
     } else {
         n.visual_bounds_with(symbols)
     }?;
-    // Descendants inside a clipping path are already bounded by it. The clip group can
-    // still carry its own effects when it is the input to a retained filter wrapper.
-    if !include_descendants && matches!(n.kind, NodeKind::Group { clip: true, .. }) {
-        return Some(bounds);
-    }
+    Some(effects_painted_bounds(&n.appearance.effects, bounds, glow_grow))
+}
+
+/// What `effects` paint, in order, over art that paints inside `bounds`.
+fn effects_painted_bounds(effects: &[vectorcraft_doc::Effect], bounds: Rect, glow_grow: f64) -> Rect {
+    use vectorcraft_effects::RasterFx;
     // As for export filter regions, an Outer Glow grows by a quarter of a raster pixel first.
     let pad = |effect: &RasterFx, bounds| effect.outset(bounds) + if matches!(effect, RasterFx::OuterGlow { .. }) { glow_grow } else { 0.0 };
-    let effects = vectorcraft_effects::raster_effects(&n.appearance.effects);
-    if !include_descendants {
-        let reach = effects.iter().map(|effect| pad(effect, bounds)).sum();
-        return Some(bounds.inflate(reach, reach));
-    }
-    Some(effects.iter().fold(bounds, |painted, effect| match effect {
+    vectorcraft_effects::raster_effects(effects).iter().fold(bounds, |painted, effect| match effect {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity == 0.0 => painted,
         RasterFx::DropShadow { dx, dy, blur, .. } => {
             let reach = 1.5 * blur;
             painted.union((painted + Vec2::new(*dx, *dy)).inflate(reach, reach))
@@ -133,7 +158,7 @@ fn region_painted_bounds(n: &Node, symbols: &SymbolBoxes, glow_grow: f64, includ
             let reach = pad(effect, painted);
             painted.inflate(reach, reach)
         }
-    }))
+    })
 }
 
 impl Importer {
@@ -801,16 +826,17 @@ impl Importer {
             }
             _ => (false, None),
         };
-        let effects = if white { vec![] } else { self.filter_effects(g, ts, &label) };
+        let steps = if white { vec![] } else { self.filter_effects(g, ts, &label) };
         // An empty candidate disappears in this pass. Record the filter before that so guide
         // discovery can tell whether the wrapper would fold if the child were reserved.
-        if self.discovering && id.is_empty() && !is_text && !effects.is_empty() {
+        if self.discovering && id.is_empty() && !is_text && steps.iter().any(Option::is_some) {
             self.imported_filters.insert(g as *const usvg::Group as usize);
         }
-        let mut children = match text.or(ready) {
+        let children = match text.or(ready) {
             Some(c) => c,
             None => self.children(g, ts),
         };
+        let (mut children, effects) = self.filter_steps(g, ts, &label, children, steps)?;
         let mut n = if let Some(cp) = self.clip(g) {
             // SVG filters before it clips: the effects go on the art inside the clip.
             if !effects.is_empty() {
@@ -873,18 +899,19 @@ impl Importer {
     /// document. Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs
     /// that differ by direction in the document, become Effect › SVG Filters effects that keep their
     /// XML. A filter that those can't keep, and a shadow or glow in an alpha mask, becomes the nearest
-    /// live effect, or none, with a warning.
-    fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Vec<vectorcraft_doc::Effect> {
+    /// live effect, or none, with a warning. Empty when the filters are left out.
+    fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> fx::Steps {
         let filters = g.filters();
         if filters.is_empty() {
             return vec![];
         }
-        if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata) {
+        let translucent = fx::translucent(g);
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata, translucent) {
             return effects;
         }
         let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
         let take = |held| self.filter_budget.take(held);
-        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, alpha_mask, take) {
+        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, translucent, alpha_mask, take) {
             Ok(imported) => imported,
             Err(_) if self.filter_budget.is_comparing() => return vec![],
             Err(past) => {
@@ -948,19 +975,80 @@ impl Importer {
         (children, count)
     }
 
-    /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the regions
-    /// of the filters it imported as effects: SVG 1.1 §15.5
-    /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
-    /// its region. A filter that didn't import (drawn without it) clips nothing.
-    fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
+    /// Did the filters of group `g`, whose user space `ts` maps to the document, become live effects?
+    fn filters_live(&self, g: &usvg::Group, ts: Affine) -> bool {
         let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
-        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources, alpha_mask) {
+        !g.filters().is_empty() && fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources, fx::translucent(g), alpha_mask)
+    }
+
+    /// The art of group `g` (whose user space `ts` maps to the document) and the effects still to go on it,
+    /// from its `children` and the effects its filters became. Each filter runs on what the region of the one
+    /// before it leaves, so where live effects paint outside a region, they go on a group of the
+    /// art in a clip group. [`Self::filter_regions`] cuts to the last region. The regions past
+    /// [`MAX_STEP_CUTS`] cut nothing, with a warning that names the art by `label`. `None` only past the
+    /// object limit.
+    fn filter_steps(
+        &mut self,
+        g: &usvg::Group,
+        ts: Affine,
+        label: &str,
+        children: Vec<Arc<Node>>,
+        steps: fx::Steps,
+    ) -> Option<(Vec<Arc<Node>>, Vec<vectorcraft_doc::Effect>)> {
+        let filters = g.filters();
+        if filters.len() < 2 || children.is_empty() || !self.filters_live(g, ts) {
+            return Some((children, steps.into_iter().flatten().collect()));
+        }
+        let glow_grow = self.glow_grow();
+        let mut art = Node::new(NodeId(0), NodeKind::Group { children, clip: false });
+        let mut painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true);
+        let mut cuts = 0;
+        for (at, (step, f)) in steps.into_iter().zip(filters).enumerate() {
+            if let Some(effect) = step {
+                painted = painted.map(|b| effects_painted_bounds(std::slice::from_ref(&effect), b, glow_grow));
+                art.appearance.effects.push(effect);
+            }
+            let last = at + 1 == filters.len();
+            if last || fx::is_function(f, &self.filter_sources) || painted.is_none_or(|b| fits_region(b, f.rect(), ts)) {
+                continue;
+            }
+            cuts += 1;
+            if cuts > MAX_STEP_CUTS {
+                continue;
+            }
+            art.id = self.alloc_id()?;
+            let cut = Arc::new(self.cut_to_region(art, f.rect(), ts)?);
+            art = Node::new(NodeId(0), NodeKind::Group { children: vec![cut], clip: false });
+            // The clip group can measure as the whole region, including empty space.
+            painted = painted
+                .zip(region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true))
+                .and_then(|(before, after)| before.overlaps(after).then(|| before.intersect(after)));
+            self.filter_wrappers.insert(g as *const usvg::Group as usize);
+        }
+        if cuts > MAX_STEP_CUTS {
+            self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+        }
+        let effects = std::mem::take(&mut art.appearance.effects);
+        let NodeKind::Group { children, .. } = art.kind else { return None };
+        Some((children, effects))
+    }
+
+    /// How far the silhouette of an Outer Glow grows: a quarter of a raster pixel.
+    fn glow_grow(&self) -> f64 {
+        18.0 / self.doc.raster_ppi()
+    }
+
+    /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the region
+    /// of the last of the filters it imported as effects: SVG 1.1 §15.5
+    /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
+    /// its region. [`Self::filter_steps`] cuts to those of the others. A filter that didn't import (drawn
+    /// without it) clips nothing, and neither does a CSS function ([`fx::is_function`]).
+    fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, n: Node) -> Option<Node> {
+        let Some(last) = g.filters().last().filter(|f| !fx::is_function(f, &self.filter_sources) && self.filters_live(g, ts)) else {
             return Some(n);
-        }
+        };
         let id = n.id;
-        for f in g.filters() {
-            n = self.region_clipped(n, f.rect(), ts)?;
-        }
+        let n = self.region_clipped(n, last.rect(), ts)?;
         if n.id != id {
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
         }
@@ -971,26 +1059,18 @@ impl Importer {
     /// the document), unless all it paints (its visual bounds, grown by the reach of its effects)
     /// lies inside the region. `None` only past the object limit.
     fn region_clipped(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
-        let r = Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64);
-        let det = ts.determinant();
-        if !det.is_finite() || det.abs() < 1e-12 {
+        // Effects on a separate child can reach beyond its visual box.
+        let painted = region_painted_bounds(&n, &self.doc.symbol_boxes(), self.glow_grow(), has_retained_filter(&n));
+        if painted.is_none_or(|b| fits_region(b, region, ts)) {
             return Some(n);
         }
-        let to_user = ts.inverse();
-        let eps = 1e-6 * (1.0 + r.width().max(r.height()));
-        let inside = |painted: Rect| {
-            [(painted.x0, painted.y0), (painted.x1, painted.y0), (painted.x1, painted.y1), (painted.x0, painted.y1)].into_iter().all(|(x, y)| {
-                let p = to_user * Point::new(x, y);
-                p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
-            })
-        };
-        let glow_grow = 18.0 / self.doc.raster_ppi();
-        // A separate translucent child's own effects can paint outside the region even
-        // if its visual box and the parent's reach fit.
-        if region_painted_bounds(&n, &self.doc.symbol_boxes(), glow_grow, has_retained_filter(&n)).is_none_or(inside) {
-            return Some(n);
-        }
-        let path = shapes::rectangle(r).transformed(ts);
+        self.cut_to_region(n, region, ts)
+    }
+
+    /// `n` in a clip group cut to `region`, in the user space `ts` maps to the document. `None` only past
+    /// the object limit.
+    fn cut_to_region(&mut self, n: Node, region: usvg::NonZeroRect, ts: Affine) -> Option<Node> {
+        let path = shapes::rectangle(region_rect(region)).transformed(ts);
         let clip = self.named("", NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false })?;
         self.named("", NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })
     }
