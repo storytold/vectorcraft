@@ -86,6 +86,7 @@ fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
     let mut count = 0usize;
     let mut shapes = vec![];
     for (i, n) in src.iter().enumerate() {
+        // test-lint: allow uncut-outline the group is made of whole shapes, and the masks around them stay around it
         let (mut path, rule) = b::node_outline(n).ok_or_else(|| bad("shaper.scribble", "use paths or compound paths"))?;
         count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
         if count > 4096 || path.subpaths.iter().flat_map(|s| &s.anchors).any(|a| !finite(a.p) || !finite(a.h_in) || !finite(a.h_out)) {
@@ -637,6 +638,7 @@ fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Resul
             editable(*id)
                 && st.doc.node(*id).is_some_and(|n| {
                     !matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
+                        // test-lint: allow uncut-outline this only asks whether the object is a path
                         && (n.extras().shaper.is_some() || b::node_outline(n).is_some())
                 })
         })
@@ -848,6 +850,7 @@ fn outline_at(d: &Document, selection: &vectorcraft_doc::Selection, point: Point
         }
         let picked = selection.contains(n.id) || selection.objects.iter().any(|id| d.parent_of(*id) == Some(n.id));
         let on_outline =
+            // test-lint: allow uncut-outline an original shape is picked by its outline where the result hides it too
             |s: &&Arc<Node>| b::node_outline(s).is_some_and(|(path, _)| path.nearest(point).is_some_and(|(_, _, _, _, dist)| dist <= tolerance));
         let source = if picked { sources(n).iter().rev().filter(|s| s.visible && !s.locked).find(on_outline).map(|s| s.id) } else { None };
         if let Some(source) = source {
@@ -885,6 +888,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .rev()
             .find(|n| {
+                // test-lint: allow uncut-outline an original shape is picked by its outline where the result hides it too
                 b::node_outline(n)
                     .is_some_and(|(path, _)| path.to_bezpath().winding(point) != 0 || path.nearest(point).is_some_and(|(_, _, _, _, d)| d < 6.0))
             })

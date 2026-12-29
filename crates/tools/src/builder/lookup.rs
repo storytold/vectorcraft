@@ -602,9 +602,11 @@ pub(super) fn live_paint_at_where(doc: &Document, p: Point, takes: impl Fn(NodeI
 }
 
 /// Whether `n` contributes an outline with at least one segment to Live Paint Make.
-/// A selected Live Paint group contributes its source paths.
+/// A selected Live Paint group contributes its source paths. A path that a clipping mask hides counts
+/// too, and Make gives an error when the masks hide every path.
 pub fn has_live_paint_outline(n: &Node) -> bool {
     let has_outline = |n: &Node| {
+        // test-lint: allow uncut-outline the panels ask on each frame, too often to cut every path to its masks
         visit_members(n, Take::Sources, &mut |leaf| node_outline(leaf).is_some_and(|(path, _)| path.subpaths.iter().any(|sp| sp.segment_count() > 0)))
     };
     if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| has_outline(c)) } else { has_outline(n) }
@@ -712,6 +714,7 @@ pub fn drawn_outlines(doc: &Document, leaves: &[&Node]) -> Vec<PathData> {
         }
         false
     };
+    // test-lint: allow uncut-outline a split cuts the whole outline, found by a click on the cut map
     leaves.iter().map(|l| if in_live_group(l.id) { None } else { node_outline(l) }.map_or_else(PathData::default, |o| o.0)).collect()
 }
 

@@ -791,10 +791,11 @@ pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Resul
     };
     let editable = st.editable_in_isolation();
     let mut out: Vec<(NodeId, PathData, FillRule)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in target_paths(st, &st.selection, area) {
         let compound = doc.parent_of(id).and_then(|p| doc.node(p)).filter(|p| area_compound(p) && editable(p.id));
         let target = compound.map_or(id, |c| c.id);
-        if out.iter().any(|t| t.0 == target) {
+        if !seen.insert(target) {
             continue;
         }
         let (pd, rule) = match compound.map(|c| &c.kind) {
