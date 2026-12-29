@@ -1309,6 +1309,104 @@ fn a_move_from_inside_still_lines_up_by_its_center() {
     assert!((a.x - b.x).abs() < 1e-9 && (a.y.max(b.y) - (200.0 + m.y)).abs() < 1e-9, "down to the bottom of the art: {a:?} {b:?}");
 }
 
+/// The labels among `guides`, and the ends of the lines (x and y of each) to a ten-thousandth.
+fn labels_and_lines(guides: &[Overlay]) -> (Vec<&str>, Vec<[f64; 4]>) {
+    let labels = guides.iter().filter_map(|o| if let Overlay::Label { text, .. } = o { Some(text.as_str()) } else { None });
+    let lines = guides.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some([a.x, a.y, b.x, b.y]) } else { None });
+    (labels.collect(), lines.map(|ends| ends.map(|v| (v * 1e4).round() / 1e4)).collect())
+}
+
+/// An ellipse centered on (300, 250), 200 pt wide and 300 pt high, and a 60 × 40 pt rectangle away from
+/// it whose top left corner is (620, 610): the document and the id of the rectangle.
+fn doc_with_ellipse_and_rect() -> (Document, NodeId) {
+    use craft_geom::shapes;
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let mut add = |path| {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    add(shapes::ellipse(Rect::new(200.0, 100.0, 400.0, 400.0)));
+    let id = add(shapes::rectangle(Rect::new(620.0, 610.0, 680.0, 650.0)));
+    (d, id)
+}
+
+/// #16613: a rectangle grabbed by its corner and dropped on an ellipse's center shows "center" and the
+/// lines through the center, with and without Shift and Snap to Pixel. Alignment Guides and Anchor/Path
+/// Labels each hide their part.
+#[test]
+fn a_corner_dropped_on_a_center_shows_the_lines_through_it() {
+    let (d, id) = doc_with_ellipse_and_rect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let lines = vec![[300.0, 100.0, 300.0, 400.0], [200.0, 250.0, 400.0, 250.0]];
+    let on = cx(&d, &s, &p);
+    for (what, c, want) in [
+        ("Snap to Pixel", ToolContext { snap_to_pixel: true, ..on }, (vec!["center"], lines.clone())),
+        ("no lines", ToolContext { alignment_guides: false, ..on }, (vec!["center"], vec![])),
+        ("no labels", ToolContext { anchor_path_labels: false, ..on }, (vec![], lines.clone())),
+        ("both on", on, (vec!["center"], lines)),
+    ] {
+        // Past the center by 1.5 pt on the line through it, which Shift keeps to.
+        let (corner, by) = (Point::new(620.0, 650.0), Vec2::new(-320.96, -401.2));
+        let mut snap = MoveSnap::by_anchor(&c);
+        for (shift, (m, guides)) in [(false, snap.snap(&c, corner, by, false)), (true, snap.snap_along(&c, corner, by, false))] {
+            assert!(moved_by(m, (-320.0, -400.0)), "{what}, shift {shift}: {m:?}");
+            assert_eq!(labels_and_lines(&guides), want, "{what}, shift {shift}");
+        }
+    }
+}
+
+/// A Shift move whose grabbed corner lands on a center stays there, whichever Smart Guides show, though
+/// a ruler guide runs 2 pt beside the far edge.
+#[test]
+fn a_shift_move_onto_a_center_ends_up_the_same_with_the_guides_off() {
+    let (mut d, id) = doc_with_ellipse_and_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 362.0));
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    for (alignment_guides, anchor_path_labels) in [(true, true), (true, false), (false, true), (false, false)] {
+        let c = ToolContext { alignment_guides, anchor_path_labels, ..cx(&d, &s, &p) };
+        let (m, _) = MoveSnap::by_anchor(&c).snap_along(&c, Point::new(620.0, 650.0), Vec2::new(-320.96, -401.2), false);
+        assert!(moved_by(m, (-320.0, -400.0)), "lines {alignment_guides}, labels {anchor_path_labels}: {m:?}");
+    }
+}
+
+/// #16613: the middle of the rectangle's top side on the ellipse's lowest anchor shows the lines the two
+/// share, across both; its corner below the ellipse's left side lines up with the box round the ellipse.
+#[test]
+fn a_side_dropped_on_an_ellipse_shows_the_lines_they_share() {
+    let (d, id) = doc_with_ellipse_and_rect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = cx(&d, &s, &p);
+    let (m, guides) = MoveSnap::by_edge(&c).snap(&c, Point::new(650.0, 610.0), Vec2::new(-349.0, -211.0), false);
+    assert!(moved_by(m, (-350.0, -210.0)), "{m:?}");
+    assert_eq!(labels_and_lines(&guides), (vec!["anchor"], vec![[300.0, 100.0, 300.0, 440.0], [200.0, 400.0, 400.0, 400.0]]));
+    let (m, guides) = MoveSnap::by_anchor(&c).snap(&c, Point::new(620.0, 610.0), Vec2::new(-419.0, -209.0), false);
+    assert!(moved_by(m, (-420.0, -210.0)), "{m:?}");
+    let (_, lines) = labels_and_lines(&guides);
+    assert!(matches!(lines[..], [[a, _, b, _], [_, y, _, z]] if (a, b, y, z) == (200.0, 200.0, 400.0, 400.0)), "{lines:?}");
+}
+
+/// Snap Moved Objects by Nearest Point: a corner that slides onto an anchor along the line the bounds are
+/// in line with shows that line once.
+#[test]
+fn a_corner_that_slides_onto_an_anchor_shows_their_line_once() {
+    let (mut d, id) = doc_with_ellipse_and_rect();
+    let (l, n) = (d.layers[0].id, d.alloc_id());
+    let ends = [Point::new(100.0, 700.0), Point::new(250.0, 760.0), Point::new(180.0, 900.0)];
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&ends, false));
+    d.insert(Some(l), 0, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = ToolContext { snap_moved_nearest: true, ..cx(&d, &s, &p) };
+    let (m, guides) = MoveSnap::new(&c).snap(&c, Point::new(650.0, 630.0), Vec2::new(-439.0, 251.0), false);
+    assert!(moved_by(m, (-440.0, 250.0)), "{m:?}");
+    assert_eq!(labels_and_lines(&guides), (vec!["anchor"], vec![[100.0, 900.0, 250.0, 900.0]]));
+}
+
 /// Snap Moved Objects by Nearest Point changes nothing for a selection pressed on an anchor or an
 /// edge: the pressed point lands, and no other point of the art does.
 #[test]

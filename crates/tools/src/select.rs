@@ -415,11 +415,19 @@ enum Held {
     Exact,
 }
 
-/// The guides of a selection in line, without their labels, and those where its art meets other art.
+/// The guides of a selection in line, without their labels and the lines that `met` draws too, and
+/// `met`, those where its art meets other art.
 fn with_touch(mut lined_up: Vec<Overlay>, met: Vec<Overlay>) -> Vec<Overlay> {
-    lined_up.retain(|o| !matches!(o, Overlay::Label { .. }));
+    lined_up.retain(|o| !matches!(o, Overlay::Label { .. }) && !met.iter().any(|m| runs_along(o, m)));
     lined_up.extend(met);
     lined_up
+}
+
+/// Does the line `o` lie on the upright or level line `along`, between its ends?
+fn runs_along(o: &Overlay, along: &Overlay) -> bool {
+    let (Overlay::Line { a, b, .. }, Overlay::Line { a: c, b: d, .. }) = (o, along) else { return false };
+    let on = Rect::from_points(*c, *d).inflate(PIXEL_ALIGNED, PIXEL_ALIGNED);
+    (c.x == d.x || c.y == d.y) && on.contains(*a) && on.contains(*b)
 }
 
 /// Do Smart Guides snap moved art tangent to other paths? Snap to Tangent and Snap Moved Objects
@@ -580,8 +588,7 @@ impl MoveSnap {
         if let (Some(t), Some(b)) = (targets, self.edges) {
             // The point the selection was grabbed by, near another object's anchor, box corner or
             // centre, lands on it, rather than the bounds lining up a little beside it (#955).
-            if t.has_point_near(start + d, cx.snap_tol()) {
-                let (q, ov) = t.snap_point(start + d, cx.snap_tol());
+            if let Some((q, ov)) = t.snap_held_point(start + d, b + d, cx.snap_tol()) {
                 d = q - start;
                 guides = ov;
                 taken = [true; 2];
@@ -595,7 +602,7 @@ impl MoveSnap {
                 let landed = match self.grip {
                     Grip::Point => None,
                     Grip::Edge => t.snap_held_onto_path(held, b + d, cx.snap_tol(), rulers),
-                    Grip::Anchor => t.snap_onto_path(held, cx.snap_tol(), rulers),
+                    Grip::Anchor => t.snap_onto_path(held, b + d, cx.snap_tol(), rulers),
                 };
                 if let Some((q, ov)) = landed {
                     // A ruler guide does not pull it off the path.
@@ -658,7 +665,7 @@ impl MoveSnap {
             && axes == [true; 2]
             && let Some(met) = t.moved_art_touching(art, to, &mut search)
         {
-            return Some(match t.snap_moved_anchor(art, d, reach, &mut search) {
+            return Some(match t.snap_moved_anchor(art, d, b + d, reach, &mut search) {
                 Some((way, ov)) => (d + way, ov),
                 None => (to, with_touch(guides.to_vec(), met)),
             });
@@ -680,7 +687,7 @@ impl MoveSnap {
             [false, true] => Vec2::new(1.0, 0.0),
             _ => return None,
         };
-        let (way, met) = t.snap_moved_art_along(art, to, free, cx.snap_tol(), &mut search)?;
+        let (way, met) = t.snap_moved_art_along(art, to, Some(b + to), free, cx.snap_tol(), &mut search)?;
         let landed = to + way;
         // The guides reach to where the selection ends up, unless it would line up elsewhere from there.
         let (again, ov, ..) = self.line_up(cx, targets, rulers, start, landed);
@@ -786,7 +793,7 @@ impl MoveSnap {
         if let Some(t) = points {
             let from = start + d;
             let tol = cx.tol(cx.snap_tolerance);
-            let (q, ov, hit) = t.snap_point_along_hit(from, u, tol);
+            let (q, ov, hit) = t.snap_point_along_hit(from, None, u, tol);
             if hit {
                 if cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Moving) {
                     return (q - start, ov);
@@ -797,7 +804,7 @@ impl MoveSnap {
         }
         if let (Some(t), Some(b)) = (targets, self.edges) {
             if t.has_point_near(start + d, cx.snap_tol()) {
-                let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
+                let (q, ov) = t.snap_point_along(start + d, Some(b + d), u, cx.snap_tol());
                 held_target = true;
                 d = q - start;
                 guides = ov;
@@ -809,7 +816,7 @@ impl MoveSnap {
             }
         }
         if let Some(t) = rulers {
-            let (q, ov, hit) = t.snap_point_along_hit(start + d, u, cx.snap_tol());
+            let (q, ov, hit) = t.snap_point_along_hit(start + d, None, u, cx.snap_tol());
             lined_up |= hit;
             if hit {
                 on_crossing = t.is_crossing(q, cx.snap_tol());
@@ -819,9 +826,7 @@ impl MoveSnap {
                     guides = ov;
                 }
                 held_target = true;
-            } else if guides.is_empty()
-                && let Some(b) = self.bounds
-            {
+            } else if !held_target && let Some(b) = self.bounds {
                 // Nothing else lined up: the bounds slide along the line onto a ruler guide, as
                 // they do without Shift (#4312).
                 let (adj, ov, hit) = t.slide_moved_along_to_rulers(start + d, b + d, u, cx.snap_tol(), (f64::NEG_INFINITY, f64::INFINITY));
@@ -839,7 +844,7 @@ impl MoveSnap {
                 let snapped = lined_up || d != unsnapped || held == Held::Exact;
                 let mut search = Search::new(cx.snap_tol(), landing);
                 let reach = search.reach(snapped.then(|| (d - unsnapped).hypot()));
-                if let Some((way, met)) = t.snap_moved_art_along(art, unsnapped, u, reach, &mut search) {
+                if let Some((way, met)) = t.snap_moved_art_along(art, unsnapped, self.edges.map(|e| e + unsnapped), u, reach, &mut search) {
                     held_target = true;
                     d = unsnapped + way;
                     guides = met;
@@ -867,8 +872,8 @@ impl MoveSnap {
 }
 
 /// The Smart Guides of a selection that Snap to Pixel has put on whole pixels: the label of the anchor,
-/// corner or center among `targets` that the point `at` it was grabbed by lies on. Without one, or
-/// with those labels off, the lines on whole pixels that its geometric bounds line up with among
+/// corner or center among `targets` that the point `at` it was grabbed by lies on, and the lines through
+/// it. Without one, or when neither shows, the lines on whole pixels that its geometric bounds line up with among
 /// `targets`, and those its `bounds`, or `at`, line up with among the ruler guides. A geometric edge
 /// between pixels lines up as well where the edge of `bounds` beside it (Use Preview Bounds) is on
 /// one. They move nothing.
@@ -877,11 +882,8 @@ fn pixel_guides(targets: Option<(&Targets, Rect)>, rulers: Option<&Targets>, bou
     if let Some((t, g)) = targets {
         let beside = |v: f64, sides: [(f64, f64); 2]| sides.iter().any(|(g, b)| (g - v).abs() <= PIXEL_ALIGNED && is_whole(*b));
         let t = t.on_pixels_or(|v| beside(v, [(g.x0, bounds.x0), (g.x1, bounds.x1)]), |v| beside(v, [(g.y0, bounds.y0), (g.y1, bounds.y1)]));
-        if t.has_point_near(at, PIXEL_ALIGNED) {
-            let label = t.snap_point(at, PIXEL_ALIGNED).1;
-            if !label.is_empty() {
-                return label;
-            }
+        if let Some((_, held)) = t.snap_held_point(at, g, PIXEL_ALIGNED).filter(|(_, held)| !held.is_empty()) {
+            return held;
         }
         (_, guides, taken) = t.snap_rects_axes(&[g], PIXEL_ALIGNED);
     }
