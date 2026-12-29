@@ -9144,25 +9144,29 @@ fn a_rasterize_image_has_room_for_letters_moved_by_nested_inline_symbols() {
     assert!(right < bar_end(3.0) + 1.0, "the image ends at {right}, more than a pixel past the snapped bar");
 }
 
-/// Inner Glow on a group clips type in a repeat and in a blend to the letters as drawn on whole
-/// pixels: letters between pixels give the pixels of the same letters at the whole pixels they are
-/// drawn on.
+/// Inner Glow and Feather on a group clip type in a repeat, a blend and an intertwine to the letters as
+/// drawn on whole pixels: letters between pixels give the pixels of the same letters at the whole pixels
+/// they are drawn on.
 #[test]
-fn inner_glow_on_a_group_clips_letters_in_copies_to_where_they_are_drawn() {
+fn effects_on_a_group_clip_letters_in_copies_to_where_they_are_drawn() {
+    use vectorcraft_doc::NodeKind;
+
     let _fonts = fonts_steady();
-    for blend in [false, true] {
-        let name = if blend { "a blend" } else { "a repeat" };
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    for (effect, copied) in [&glow, &feather].into_iter().flat_map(|effect| ["repeat", "blend", "intertwine"].map(|copied| (effect, copied))) {
+        let name = format!("{} on a group with a {copied}", effect.0);
         let draw = |x: f64, y: f64| {
             let mut d = type_page(Point::new(x, y), "H", false, &[]);
             let letter = Arc::clone(&d.layers[0].children().unwrap()[0]);
-            let copies = if blend {
-                let last = moved_by(&letter, 24.0, 0.0);
-                blended(&mut d, letter, last)
-            } else {
-                repeated(&mut d, letter, 24.0)
+            let last = moved_by(&letter, 24.0, 0.0);
+            let copies = match copied {
+                "repeat" => repeated(&mut d, letter, 24.0),
+                "blend" => blended(&mut d, letter, last),
+                _ => Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![letter, last] })),
             };
             Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = copies;
-            let d = in_group(d, ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})));
+            let d = in_group(d, effect.clone());
             Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Type)).pixels
         };
         let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
@@ -9172,28 +9176,39 @@ fn inner_glow_on_a_group_clips_letters_in_copies_to_where_they_are_drawn() {
     }
 }
 
-/// Inner Glow on type with a raster effect on a fill of its own clips to the letters as drawn on whole
-/// pixels.
+/// Inner Glow and Feather on type with a raster effect on a fill of its own clip to the letters and the
+/// underline as drawn on whole pixels.
 #[test]
-fn inner_glow_on_type_with_a_raster_effect_on_its_fill_clips_to_the_letters_as_drawn() {
-    use vectorcraft_doc::AppearanceItem;
+fn effects_on_type_with_a_raster_effect_on_its_fill_clip_to_the_type_as_drawn() {
+    use vectorcraft_doc::{AppearanceItem, NodeKind};
 
     let _fonts = fonts_steady();
     let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
-    let draw = |x: f64, y: f64| {
-        let mut d = type_page(Point::new(x, y), "H", false, std::slice::from_ref(&glow));
-        let letter = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
-        letter.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
-        let AppearanceItem::Fill(fill) = &mut letter.appearance.items[0] else { panic!("the first item is a fill") };
-        // The fill keeps its sharp edges.
-        fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 0}), visible: true }];
-        assert!(super::draws_type_rows(letter));
-        Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Type)).pixels
-    };
-    let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
-    assert!(most_off(&whole, &next) > 100, "the letters show");
-    let off = most_off(&between, &whole);
-    assert!(off <= 4, "a pixel is {off} levels off that of the letters as drawn");
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    for (effect, underline) in [(&glow, false), (&glow, true), (&feather, false), (&feather, true)] {
+        let name = format!("{}, underline {underline}", effect.0);
+        let draw = |x: f64, y: f64, anti_alias| {
+            let mut d = type_page(Point::new(x, y), "H", false, std::slice::from_ref(effect));
+            let letter = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+            let NodeKind::Text(t) = &mut letter.kind else { panic!("the letter is type") };
+            t.runs[0].style.underline = underline;
+            letter.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            let AppearanceItem::Fill(fill) = &mut letter.appearance.items[0] else { panic!("the first item is a fill") };
+            // The fill keeps its sharp edges.
+            fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 0}), visible: true }];
+            assert!(super::draws_type_rows(letter));
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(anti_alias)).pixels
+        };
+        let snapped = |x, y| draw(x, y, crate::AntiAlias::Type);
+        let (between, whole, next) = with_fonts_unchanged(|| (snapped(10.37, 40.61), snapped(10.0, 41.0), snapped(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 100, "{name}: the letters show");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letters as drawn");
+        // Type on whole pixels looks the same when nothing moves it there.
+        let still = with_fonts_unchanged(|| draw(10.0, 41.0, crate::AntiAlias::Art));
+        let off = most_off(&whole, &still);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the type without Type anti-aliasing");
+    }
 }
 
 /// One past the last row of `pixels`, 480 wide, with a pixel that `shows`.
@@ -9335,6 +9350,45 @@ fn an_outline_on_pixels_moves_type_with_a_raster_effect_on_its_fill() {
         assert!((moved - bar_end(11.0)).abs() < 1e-3, "on whole pixels the outline ends at {moved}");
         assert!((moved - end(&plain, crate::AntiAlias::Type)).abs() < 1e-3);
     });
+}
+
+/// The mask of type with a raster effect on a fill of its own has the underline too, in the place where
+/// the image draws it. A clipping path uses the glyphs alone.
+#[test]
+fn an_outline_on_pixels_keeps_the_underline_of_type_with_a_raster_effect_on_its_fill() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::{AppearanceItem, NodeKind};
+
+    let _fonts = fonts_steady();
+    let d = Document::new(60.0, 60.0);
+    let mut bar = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
+    bar.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let AppearanceItem::Fill(fill) = &mut bar.appearance.items[0] else { panic!("the first item is a fill") };
+    fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }];
+    let mut underlined = bar.clone();
+    let NodeKind::Text(t) = &mut underlined.kind else { panic!("the bar is type") };
+    t.runs[0].style.underline = true;
+    for anti_alias in ["art", "type"] {
+        let grid = (Affine::IDENTITY, if anti_alias == "type" { crate::AntiAlias::Type } else { crate::AntiAlias::Art });
+        let start = if anti_alias == "type" { 11.0 } else { 10.5 };
+        let mask = |n: &Node| crate::drawn_outline_on_pixels(&d, n, grid.0, grid.1).unwrap().0.bounding_box();
+        let (alone, both) = with_fonts_unchanged(|| (mask(&bar), mask(&underlined)));
+        assert!(both.y1 > alone.y1 + 0.5, "{anti_alias}: the mask ends at {}, without the underline at {}", both.y1, alone.y1);
+        assert!((both.x1 - bar_end(start)).abs() < 1e-3, "{anti_alias}: the underline ends at {}", both.x1);
+
+        let moved = |n: &Node| {
+            let mut n = n.clone();
+            let (id, params) = point_pixels(anti_alias, false);
+            n.appearance.effects = vec![
+                Effect { id: id.into(), params, visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
+            ];
+            let (outline, _) = crate::fx::placed_type_outline_on_pixels(&d.symbol_boxes(), &n, grid, true).unwrap();
+            outline.bounding_box()
+        };
+        let (alone, both) = with_fonts_unchanged(|| (moved(&bar), moved(&underlined)));
+        assert!((both.y1 - alone.y1).abs() < 1e-3, "{anti_alias}: a clipping path ends at {}, its glyphs at {}", both.y1, alone.y1);
+    }
 }
 
 /// Outer Glow follows the moved letters on their image grid. A later white Rasterize clips to its box.

@@ -879,6 +879,41 @@ impl Renderer {
         region
     }
 
+    /// The region of all that type `a` paints as its outlines on whole pixels in a drawing with the view
+    /// and edge smoothing `grid` ([`Self::type_rows_on_pixels`]): the letters, bars, frame and inline
+    /// graphics. `None` when the drawing does not put them there. It is kept for type without inline
+    /// graphics, whose symbols can change while `a` does not.
+    pub(crate) fn type_rows_region(&mut self, doc: &Document, a: &Arc<Node>, grid: (Affine, AntiAlias)) -> Option<Arc<(BezPath, FillRule)>> {
+        if !fx::snaps_type_rows(a, grid) {
+            return None;
+        }
+        let key = art_in_view(a, grid.0);
+        // The grid of `a` itself, which the region of its letters alone does not have
+        // ([`Self::drawn_clip_of`]).
+        let grids = MemberGrids::from([(art_in_type_grid(a, grid.0), grid)]);
+        if let Some((node, region, fallback, _, _, drawn)) = self.snapped_clips.get(&key, self.stamp)
+            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
+            && *drawn == grids
+        {
+            if *fallback {
+                effects::stroke::note_lobe_fallback();
+            }
+            return region.clone();
+        }
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| {
+            let art = self.type_rows_on_pixels(&doc.symbol_boxes(), a, grid)?;
+            self.clip_of(doc, &art)
+        });
+        let inlines = InlineSizes::of(doc, a);
+        if inlines.is_empty() {
+            let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
+            let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
+            let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + members;
+            self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback, inlines, grid.1, grids), bytes, self.stamp);
+        }
+        region
+    }
+
     /// `art` with its live type, at any depth of its groups, layers, blends, repeats and intertwines, as
     /// the glyph outlines that a drawing with the view and edge smoothing `grid` fills when it puts type
     /// on whole pixels ([`text_snap`]). `None` when no glyph of it moves. Of a clip group, only the

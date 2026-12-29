@@ -117,7 +117,10 @@ fn grown((before, r): (&[RasterFx], &Rasterize), b: Rect, live: &FindType, shows
     let line = 72.0 / symbols.document().raster_ppi();
     let cell = r.cell(line);
     let mut out = b;
+    // Each pass places the same inline symbols again, with the same room for their objects.
+    let placed = live.drawing.placed.get();
     for _ in 0..PASSES {
+        live.drawing.placed.set(placed);
         let area = spread(symbols, before, out);
         let image = r.image(area, line);
         // The part of the image where a letter still leaves room for what `before` paints around it.
@@ -417,6 +420,65 @@ mod tests {
             assert_eq!(generation_left(), Some(1));
             assert_eq!(generation_refusals(), refusals);
         });
+    }
+
+    /// An image that grows twice for a letter in nested inline symbols finds that letter each time, with
+    /// room for the objects of the symbols once.
+    #[test]
+    fn each_pass_has_the_same_room_for_inline_symbols() {
+        use craft_geom::{Point, shapes};
+        use serde_json::json;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::text::{InlineArt, TextRun};
+
+        if vectorcraft_text::CRAFT_FONTS.is_empty() {
+            eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+            return;
+        }
+        let mut doc = Document::new(60.0, 80.0);
+        let style = |size: f64| CharStyle { font_family: "Source Sans 3".into(), size, ..Default::default() };
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 50.0)), black));
+        let letter = TextObject::point(Point::new(0.51, 40.0), "H", style(33.0));
+        let mut art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(letter))));
+        for name in ["Letter", "Inner"] {
+            let group = Arc::new(Node::group(doc.alloc_id(), vec![Arc::clone(&square), art]));
+            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: group });
+            let style = style(doc.symbol_art_bounds(name).unwrap().height());
+            let mut t = TextObject::point(Point::new(0.51, 40.0), "", style.clone());
+            t.runs = vec![TextRun::inline(InlineArt::new(name), style)];
+            doc.resolve_text_inline(&mut t);
+            art = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))));
+        }
+        let effect = vectorcraft_doc::Effect {
+            id: RASTERIZE.into(),
+            params: json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type"}),
+            visible: true,
+        };
+        let fx = raster_effects_of(&[effect], 1);
+        let [RasterFx::Rasterize(raster)] = fx.as_slice() else { panic!("expected one Rasterize effect") };
+
+        let symbols = doc.symbol_boxes();
+        let placed = Cell::new(0);
+        let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed });
+        live.member(&art);
+        // The letter is narrower than the squares beside it, whose boxes are also given.
+        let mut right = f64::NEG_INFINITY;
+        live.moved(Affine::IDENTITY, &mut |b, depth| {
+            if depth == 2 && b.width() < 29.0 {
+                right = right.max(b.x1);
+            }
+        });
+        let objects = placed.get();
+        assert!(objects > 0 && right.is_finite(), "the letter is found in {objects} objects, up to {right}");
+
+        // The letter ends more than a pixel past the image, in the second column after it.
+        let b = Rect::new(0.0, 0.0, right.ceil() - 2.0, 80.0);
+        for used in [0, MAX_SYMBOL_NODES - objects] {
+            placed.set(used);
+            let end = grown((&[], raster), b, &live, &|_| true).x1;
+            assert!((end - right.ceil()).abs() < 1e-6, "with {used} objects used, the image ends at {end}, the letter at {right}");
+        }
     }
 
     /// The art of an instance that 9-slice guides cut is placed only where there is room for all the

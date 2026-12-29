@@ -17,7 +17,7 @@ use super::entries::{
     Shadow, ShadowEntry, StackPart, StagePlaces,
 };
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline, pixel_content_budget};
-use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
+use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted, snaps_type_rows};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, band_work_fallbacks, content_changing, doc_raster_ppi,
     draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, inner_glows_look_around,
@@ -1510,10 +1510,7 @@ impl Renderer {
     /// outlines are made again for the pixels of `f`, from the inks of `made_in`, the frame that `art`
     /// was made for.
     fn draw_snapped_fx_art(&mut self, ctx: &mut RenderContext, (made_in, f): (&Frame, &Frame), a: &Arc<Node>, art: &Arc<Node>) {
-        let snap = match &a.kind {
-            NodeKind::Text(t) if draws_type_rows(a) => f.text_snap(t).filter(|xf| vectorcraft_text::snaps_to_pixels(t, *xf)).map(|_| f.view),
-            _ => None,
-        };
+        let snap = snaps_type_rows(a, (f.view, f.opts.anti_alias)).then_some(f.view);
         if snap.is_none() {
             return self.drawing_made_art(|r| r.draw_fx_art(ctx, f, a, art));
         }
@@ -1897,6 +1894,14 @@ impl Renderer {
         self.make_fx_art_with(symbols, a, refresh, None)
     }
 
+    /// The outlines that a drawing with the view and edge smoothing `grid` draws type `a` as, on whole
+    /// pixels, with the bars, frame and inline graphics that it paints. `None` when it does not put them
+    /// there ([`snaps_type_rows`]).
+    pub(crate) fn type_rows_on_pixels(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, grid: LettersGrid) -> Option<Arc<Node>> {
+        let rows = effects::TypeRowLayout { ink_links: false, snap: Some(grid.0) };
+        snaps_type_rows(a, grid).then(|| self.make_fx_art_with(symbols, a, true, Some(rows)))
+    }
+
     /// [`Self::make_fx_art`], with the outlines of type `a` laid out as `rows` says
     /// ([`draws_type_rows`]).
     fn make_fx_art_with(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, refresh: bool, rows: Option<effects::TypeRowLayout>) -> Arc<Node> {
@@ -2171,6 +2176,9 @@ impl Renderer {
         let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
         if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() {
             return None;
+        }
+        if draws_type_rows(letters.art) {
+            return self.type_rows_region(doc, letters.art, grid);
         }
         self.clip_on_grid(doc, letters.art, Some(grid))
     }

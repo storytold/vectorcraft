@@ -1527,13 +1527,19 @@ fn outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::Anti
     let snapped = grid.and_then(|grid| {
         let mut r = Renderer::new();
         let art = Arc::new(n.clone());
-        // The art of type with raster effects on its fills and strokes is outlines already.
-        let art = if has_object_fx(n) && !draws_type_rows(n) { r.fx_art(symbols, &art, false) } else { art };
+        // The art of type with raster effects on its fills and strokes is outlines already. A clipping
+        // path uses its glyphs alone.
+        let rows = draws_type_rows(n);
+        if rows && !clip {
+            return r.type_rows_on_pixels(symbols, &art, grid).map(Arc::unwrap_or_clone);
+        }
+        let art = if has_object_fx(n) && !rows { r.fx_art(symbols, &art, false) } else { art };
         r.type_on_pixels(symbols, &art, grid)
     });
     match snapped {
         // The marks that copies carry are no part of the outline ([`art_outline`]).
         Some(snapped) => effects::clip_outline(&effects::without_carried_marks(&snapped)),
+        None if clip => effects::clip_outline(n),
         None => art_outline(symbols, n),
     }
 }
