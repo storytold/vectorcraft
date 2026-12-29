@@ -2,13 +2,12 @@
 //! (`Prefs::last_screen_export`): the choices its last export was accepted with. A document's own
 //! export settings (`document.exportSettings`) go over them.
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::super::Session;
-use super::screens::{PASSWORD_REQUIRED, remove_passwords};
+use super::screens::{PASSWORD_REQUIRED, readable_settings, remove_passwords};
 use crate::Prefs;
 
 /// The choices that are the window's alone: a document's export settings never hold them.
@@ -52,23 +51,16 @@ impl Session {
     /// (`name`, `counterStart`, `counterPer`, `date`).
     /// When no folder is picked and Export to the Document's Folder is on, the panel uses the
     /// document's folder when available.
-    pub fn screen_export_settings(&self) -> Cow<'_, Map<String, Value>> {
-        let own = self.active().map_or_else(|| Cow::Owned(Map::new()), |st| Cow::Borrowed(&st.doc.export_settings));
+    /// A value of a type that the export refuses is left out ([`readable_settings`]).
+    pub fn screen_export_settings(&self) -> Map<String, Value> {
+        let own = self.active().map(|st| readable_settings(st.doc.export_settings.clone())).unwrap_or_default();
         let has = |key: &str| own.get(key).is_some_and(|v| !v.is_null());
         let decided = |key: &str| GROUPS.iter().find(|group| group.contains(&key)).map_or_else(|| has(key), |group| group.iter().any(|k| has(k)));
-        let added: Vec<(String, Value)> = self
-            .prefs
-            .last_screen_export
-            .iter()
-            .filter(|(key, _)| !WINDOW_KEYS.contains(&key.as_str()) && !decided(key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        if added.is_empty() {
-            return own;
-        }
-        let mut all = own.into_owned();
+        let last = readable_settings(self.prefs.last_screen_export.clone());
+        let added: Vec<(String, Value)> = last.into_iter().filter(|(key, _)| !WINDOW_KEYS.contains(&key.as_str()) && !decided(key)).collect();
+        let mut all = own;
         all.extend(added);
-        Cow::Owned(all)
+        all
     }
 
     /// The folder of the active document's saved path, even if the folder is missing. Returns
@@ -151,6 +143,15 @@ mod tests {
         s
     }
 
+    /// The choices of the last export are read as those of a document are: without values of the wrong type.
+    #[test]
+    fn the_last_exports_values_of_the_wrong_type_are_left_out() {
+        let mut s = session();
+        s.prefs.last_screen_export = map(json!({"formats": [{"format": "eps", "suffix": 2, "flattener": 5}], "settings": {"png": "transparent"}}));
+        let shown = s.screen_export_settings();
+        assert_eq!((&shown["formats"], &shown["settings"]), (&json!([{"format": "eps"}]), &json!({})));
+    }
+
     #[test]
     fn a_document_without_settings_takes_the_last_exports_and_its_own_go_over_them() {
         let mut s = session();
@@ -158,7 +159,7 @@ mod tests {
             "tab": "assets", "documentFolder": true, "folder": "/last", "openLocation": false, "includeBleed": true,
             "folders": "format", "subfolders": false, "name": "<name>-#", "counterStart": 5, "formats": [{"format": "svg"}],
         })));
-        let shown = s.screen_export_settings().into_owned();
+        let shown = s.screen_export_settings();
         assert_eq!((&shown["openLocation"], &shown["folders"], &shown["counterStart"]), (&json!(false), &json!("format"), &json!(5)));
         assert_eq!(shown["formats"], json!([{"format": "svg"}]));
         assert!(!shown.contains_key("tab") && !shown.contains_key("documentFolder"), "{shown:?}");
@@ -167,7 +168,7 @@ mod tests {
         s.execute("assets.settings.set", &json!({"preset": "mobile", "subfolders": false})).unwrap();
         let st = s.active_mut().unwrap();
         std::sync::Arc::make_mut(&mut st.doc).export_settings.insert("name".into(), json!("<name>"));
-        let shown = s.screen_export_settings().into_owned();
+        let shown = s.screen_export_settings();
         assert_eq!((&shown["preset"], &shown["subfolders"], &shown["includeBleed"]), (&json!("mobile"), &json!(false), &json!(true)));
         for other in ["formats", "folders", "counterStart"] {
             assert!(!shown.contains_key(other), "{other} belongs to a choice the document has: {shown:?}");
