@@ -4,6 +4,11 @@
 //! build. A crate that no group names goes to the group that has [`Group::Rest`], so a new crate is
 //! tested without a change here.
 //!
+//! The job of a group with a [`GateGroup::split`] writes its tests to a nextest archive instead
+//! (`cargo xtask ci group <group> archive`) and runs only the doctests. The job `<group>-tests` then
+//! has one leg for each part of the split, which runs its share of the archive's tests
+//! (`cargo xtask ci group <group> part <n>`).
+//!
 //! Cargo resolves features over the packages a command selects. Every group therefore also selects
 //! the desktop app ([`APP`]), whose dependencies and dev-dependencies turn on the workspace's
 //! features, so each group compiles its dependencies as `cargo test --workspace` does and takes
@@ -14,45 +19,55 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::shards::{self, Group, Member, Targets};
+use crate::shards::{self, Group, Member, Part, Split, Targets};
 
-/// One test job of ci.yml.
+/// One build job of ci.yml.
 #[derive(Debug, Clone, Copy)]
 pub struct GateGroup {
     /// The id of the job, and the argument of `cargo xtask ci group`.
     pub name: &'static str,
-    /// The crates whose tests the job builds and runs.
+    /// The crates whose tests the job builds.
     pub group: Group,
+    /// The parts in which the job `<name>-tests` runs the tests. Without it the job `name` runs them.
+    pub split: Option<&'static Split>,
 }
+
+impl GateGroup {
+    /// The number of jobs that share the group's tests.
+    fn parts(&self) -> usize {
+        self.split.map_or(1, Split::parts)
+    }
+}
+
+/// The interface's tests, in two parts.
+static INTERFACE: Split = Split { crates: INTERFACE_CRATES, pinned: &[&[], &[]] };
+const INTERFACE_CRATES: &[&str] =
+    &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"];
+
+/// The engine's tests, in two parts.
+static ENGINE: Split = Split { crates: ENGINE_CRATES, pinned: &[&[], &[]] };
+const ENGINE_CRATES: &[&str] = &[
+    "vectorcraft-engine",
+    "vectorcraft-engine-test-support",
+    "vectorcraft-engine-tests-draw",
+    "vectorcraft-engine-tests-files",
+    "vectorcraft-engine-tests-paint",
+    "vectorcraft-engine-tests-session",
+];
 
 /// The groups in order. ci.yml's `shard-members` names their crates in the same order.
 ///
 /// In CI run 51994595077 of 2026-12-26 the library of vectorcraft-engine was ready after 10 minutes of
 /// the build, and that of vectorcraft-ui-egui 8 minutes later. Every group waits for the first when a
 /// change reaches it, and `interface` and `rest` also for the second.
+///
+/// In CI run 52601617968 of 2026-12-29 the tests took 29 minutes in `interface`, 34 in `engine` and 14
+/// in `rest`. By the times of their tests, the two parts of `interface` take about 14 and 15 minutes
+/// and those of `engine` about 19 and 17.
 pub const GATE_GROUPS: &[GateGroup] = &[
-    GateGroup {
-        name: "interface",
-        group: Group::Targets(&[(
-            Targets::All,
-            &["vectorcraft-ui-egui", "vectorcraft-ui-egui-tests-canvas", "vectorcraft-ui-egui-tests-dialogs", "vectorcraft-ui-egui-tests-panels"],
-        )]),
-    },
-    GateGroup {
-        name: "engine",
-        group: Group::Targets(&[(
-            Targets::All,
-            &[
-                "vectorcraft-engine",
-                "vectorcraft-engine-test-support",
-                "vectorcraft-engine-tests-draw",
-                "vectorcraft-engine-tests-files",
-                "vectorcraft-engine-tests-paint",
-                "vectorcraft-engine-tests-session",
-            ],
-        )]),
-    },
-    GateGroup { name: "rest", group: Group::Rest },
+    GateGroup { name: "interface", group: Group::Targets(&[(Targets::All, INTERFACE_CRATES)]), split: Some(&INTERFACE) },
+    GateGroup { name: "engine", group: Group::Targets(&[(Targets::All, ENGINE_CRATES)]), split: Some(&ENGINE) },
+    GateGroup { name: "rest", group: Group::Rest, split: None },
 ];
 
 /// The desktop app, which every group selects for its features.
@@ -64,6 +79,16 @@ fn find(name: &str) -> Result<usize, String> {
         let known: Vec<&str> = GATE_GROUPS.iter().map(|g| g.name).collect();
         format!("`{name}` is not a group of the gate; the groups are {} (xtask/src/gate_groups.rs)", known.join(", "))
     })
+}
+
+/// Part `index` (from 1, as the workflow passes it) of the tests of the group called `name`.
+pub fn part(name: &str, index: &str) -> Result<Part, String> {
+    const WHERE: &str = "xtask/src/gate_groups.rs › GATE_GROUPS";
+    let split = GATE_GROUPS[find(name)?].split.ok_or_else(|| format!("the tests of the group `{name}` run in one part ({WHERE})"))?;
+    match index.parse() {
+        Ok(index) if (1..=split.parts()).contains(&index) => Ok(Part { split, index }),
+        _ => Err(format!("`{index}` is not a part of the group `{name}`: it takes 1 to {} ({WHERE})", split.parts())),
+    }
 }
 
 /// The crates of each group of `groups`, after the checks of [`shards::assign`]: every named crate
@@ -94,8 +119,9 @@ pub fn check(name: &str) -> Result<Vec<Member>, String> {
 pub fn run() -> Result<(), String> {
     let names: Vec<&str> = GATE_GROUPS.iter().map(|g| g.name).collect();
     checked(&names)?;
-    for name in names {
-        println!("group {name}: tests of {}", shards::names(&assigned(name)?));
+    for group in GATE_GROUPS {
+        let parts = if group.split.is_some() { format!(", in {} parts", group.parts()) } else { String::new() };
+        println!("group {}: tests of {}{parts}", group.name, shards::names(&assigned(group.name)?));
     }
     println!("OK: every workspace member is tested in one group of ci.yml, with the features `cargo test --workspace` gives it.");
     Ok(())
@@ -233,8 +259,9 @@ fn field<'a, 'b>(job: &'a [&'b str], key: &str) -> &'a [&'b str] {
 
 /// Checks that ci.yml's `workflow` runs every group of `groups`. Each group has a job with its name
 /// as the id. Every job repeats the first job's env, outputs and steps. The steps list the groups'
-/// crates and names in order and use the job id to build and test its group.
-/// The `gate` job waits for every group.
+/// crates and names in order, with the number of parts of each, and use the job id to build and test
+/// its group. A group with a split has a job for its parts ([`parts_job`]). The `gate` and
+/// `earlier-names` jobs wait for every group and for every job of parts.
 fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
     const WHERE: &str = ".github/workflows/ci.yml does not match xtask/src/gate_groups.rs › GATE_GROUPS";
     let names: Vec<&str> = groups.iter().map(|g| g.name).collect();
@@ -249,36 +276,126 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
             return Err(format!("{WHERE}: the `{first}` job's shard-members\n  found:    {found:?}\n  expected: {expected:?}"));
         }
         let groups_line = format!("groups=({})", names.join(" "));
+        let parts_line = format!("parts=({})", groups.iter().map(|g| g.parts().to_string()).collect::<Vec<_>>().join(" "));
         for text in [
             groups_line.as_str(),
+            parts_line.as_str(),
             "command: cargo xtask ci group ${{ github.job }} build",
             "command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests",
+            "command: cargo xtask ci group ${{ github.job }} archive",
+            "name: tests-${{ github.job }}",
+            "command: cargo xtask ci group ${{ github.job }} doctests",
         ] {
             if !steps.iter().any(|l| l.trim() == text) {
                 return Err(format!("{WHERE}: the `{first}` job has no `{text}`"));
             }
         }
+        group_outputs(&reference).map_err(|e| format!("{WHERE}: the `{first}` job {e}"))?;
         for name in others {
             let copy = group_job(name)?;
-            for key in ["env", "outputs", "steps"] {
-                let expected = field(&reference, key);
-                let found = field(&copy, key);
-                for index in 0..expected.len().max(found.len()) {
-                    if expected.get(index) != found.get(index) {
-                        let expected = expected.get(index).copied().unwrap_or("<end of field>");
-                        let found = found.get(index).copied().unwrap_or("<end of field>");
-                        return Err(format!(
-                            "{WHERE}: the `{name}` job differs from `{first}` in `{key}`\n  found:    {found:?}\n  expected: {expected:?}"
-                        ));
-                    }
-                }
+            matching_group_fields(&reference, &copy).map_err(|e| format!("{WHERE}: the `{name}` job differs from `{first}` in {e}"))?;
+        }
+    }
+    let split: Vec<&GateGroup> = groups.iter().filter(|g| g.split.is_some()).collect();
+    for group in &split {
+        parts_job(workflow, group, split[0]).map_err(|e| format!("{WHERE}: {e}"))?;
+    }
+    let waited: Vec<String> = groups.iter().flat_map(|g| std::iter::once(g.name.to_owned()).chain(g.split.map(|_| parts_id(g)))).collect();
+    let waited = waited.join(", ");
+    for (id, texts) in [
+        ("gate", vec![format!("needs: [turn, start, {waited}]"), format!("for group in {}; do", names.join(" "))]),
+        ("earlier-names", vec![format!("needs: [turn, {waited}]")]),
+    ] {
+        let lines = job(workflow, id).unwrap_or_default();
+        if let Some(text) = texts.iter().find(|text| !lines.iter().any(|l| l.trim() == *text)) {
+            return Err(format!("{WHERE}: the `{id}` job has no `{text}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a group's job, with these `lines`, passes the results of its steps to the jobs that
+/// read them.
+fn group_outputs(lines: &[&str]) -> Result<(), String> {
+    for text in [
+        "      reached: ${{ steps.group.outputs.reached }}",
+        "      parts: ${{ steps.group.outputs.parts }}",
+        "      doctests: ${{ steps.doctests.outcome }}",
+        "      tests: ${{ steps.tests.outcome }}",
+        "      archive: ${{ steps.archive.outcome }}",
+    ] {
+        if !field(lines, "outputs").contains(&text) {
+            return Err(format!("has no `{}` output", text.trim()));
+        }
+    }
+    if !field(lines, "steps").windows(2).any(|step| step == ["      - name: Doctests", "        id: doctests"]) {
+        return Err("has no Doctests step with id `doctests`".into());
+    }
+    Ok(())
+}
+
+/// Checks that the job with the lines `copy` has the env, outputs and steps of the job `reference`.
+fn matching_group_fields(reference: &[&str], copy: &[&str]) -> Result<(), String> {
+    for key in ["env", "outputs", "steps"] {
+        let expected = field(reference, key);
+        let found = field(copy, key);
+        for index in 0..expected.len().max(found.len()) {
+            if expected.get(index) != found.get(index) {
+                let expected = expected.get(index).copied().unwrap_or("<end of field>");
+                let found = found.get(index).copied().unwrap_or("<end of field>");
+                return Err(format!("`{key}`\n  found:    {found:?}\n  expected: {expected:?}"));
             }
         }
     }
-    let gate = job(workflow, "gate").unwrap_or_default();
-    for text in [format!("needs: [turn, start, {}]", names.join(", ")), format!("for group in {}; do", names.join(" "))] {
-        if !gate.iter().any(|l| l.trim() == text) {
-            return Err(format!("{WHERE}: the `gate` job has no `{text}`"));
+    Ok(())
+}
+
+/// The id of the job that runs the parts of `group`'s tests.
+fn parts_id(group: &GateGroup) -> String {
+    format!("{}-tests", group.name)
+}
+
+/// Checks the job that runs the parts of `group`'s tests. It starts after the group job ends if
+/// that job uploaded its archive. Each matrix leg runs its part from the archive and must pass.
+/// The env and steps match the job for `first`, with the group's name substituted.
+fn parts_job(workflow: &str, group: &GateGroup, first: &GateGroup) -> Result<(), String> {
+    let (id, name, count) = (parts_id(group), group.name, group.parts());
+    let lines = job(workflow, &id).ok_or_else(|| format!("missing `{id}` job"))?;
+    let legs = (1..=count).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    // The whole field, because an `exclude` in the matrix would take a leg away.
+    let strategy = format!("    strategy:\n      fail-fast: ${{{{ github.event_name == 'pull_request' }}}}\n      matrix:\n        part: [{legs}]");
+    if field(&lines, "strategy").join("\n") != strategy {
+        return Err(format!("the `{id}` job's strategy is not\n{strategy}"));
+    }
+    let condition = format!(
+        "    if: >-\n      ${{{{ !cancelled() && needs.{name}.outputs.archive == 'success'\n      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}}}"
+    );
+    if field(&lines, "if").join("\n") != condition {
+        return Err(format!("the `{id}` job's condition is not\n{condition}"));
+    }
+    for text in [
+        format!("name: gate / {name} tests ${{{{ matrix.part }}}}/{count} (ubuntu-24.04)"),
+        format!("needs: [start, {name}]"),
+        format!("name: tests-{name}"),
+        format!(
+            "command: ${{{{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}}}cargo xtask ci group {name} part ${{{{ matrix.part }}}}"
+        ),
+    ] {
+        if !lines.iter().any(|l| l.trim() == text) {
+            return Err(format!("the `{id}` job has no `{text}`"));
+        }
+    }
+    let steps = field(&lines, "steps");
+    // The key can be the first of a step, after the dash.
+    let lenient = |l: &&&str| ["if:", "continue-on-error:"].iter().any(|key| l.trim().trim_start_matches("- ").starts_with(key));
+    if let Some(line) = steps.iter().chain(field(&lines, "continue-on-error")).find(lenient) {
+        return Err(format!("the `{id}` job can pass without its tests: `{}`", line.trim()));
+    }
+    let reference = job(workflow, &parts_id(first)).unwrap_or_default();
+    for key in ["env", "steps"] {
+        let expected: Vec<String> = field(&reference, key).iter().map(|l| l.replace(first.name, name)).collect();
+        if field(&lines, key) != expected {
+            return Err(format!("the `{id}` job differs from `{}` in `{key}`", parts_id(first)));
         }
     }
     Ok(())
@@ -341,9 +458,25 @@ mod tests {
     }
 
     #[test]
+    fn the_parts_of_a_group_share_its_tests_by_nextest_s_count() {
+        let counted = |group: &str, index: &str| part(group, index).unwrap().runs();
+        for group in ["interface", "engine"] {
+            // The two halves of one count, so each test is in one of them, and no other run.
+            assert_eq!(counted(group, "1"), [["--partition", "count:1/2", "--no-tests=pass"]]);
+            assert_eq!(counted(group, "2"), [["--partition", "count:2/2", "--no-tests=pass"]]);
+            for index in ["0", "3", "", "-1", "one"] {
+                let e = part(group, index).unwrap_err();
+                assert!(e.contains(&format!("`{index}` is not a part of the group `{group}`: it takes 1 to 2")), "{e}");
+            }
+        }
+        assert!(part("rest", "1").unwrap_err().contains("the tests of the group `rest` run in one part"));
+        assert!(part("motor", "1").unwrap_err().contains("`motor` is not a group"));
+    }
+
+    #[test]
     fn a_new_crate_goes_to_the_rest_and_a_renamed_one_fails() {
-        const NAMED: GateGroup = GateGroup { name: "named", group: Group::Targets(&[(Targets::All, &["b"])]) };
-        const REST: GateGroup = GateGroup { name: "rest", group: Group::Rest };
+        const NAMED: GateGroup = GateGroup { name: "named", group: Group::Targets(&[(Targets::All, &["b"])]), split: None };
+        const REST: GateGroup = GateGroup { name: "rest", group: Group::Rest, split: None };
         let names = |groups: Vec<Vec<Member>>| groups.iter().map(|g| shards::names(g)).collect::<Vec<_>>();
         let with = |packages: &[&str]| {
             let targets: &[(&str, &str)] = &[("lib", "l")];
@@ -425,7 +558,32 @@ mod tests {
             ),
             ("rest", "            (rest)\n", "            (other)\n", "the `rest` job differs from `interface` in `steps`"),
             ("gate", "for group in interface engine rest; do", "for group in interface rest; do", "the `gate` job has no `for group in"),
-            ("gate", "needs: [turn, start, interface, engine, rest]\n", "needs: [turn, start, interface, engine]\n", "the `gate` job has no `needs:"),
+            ("gate", ", engine, engine-tests, rest]\n", ", engine, rest]\n", "the `gate` job has no `needs:"),
+            ("earlier-names", ", engine, engine-tests, rest]\n", ", engine, rest]\n", "the `earlier-names` job has no `needs:"),
+            ("interface", "parts=(2 2 1)", "parts=(2 1 1)", "the `interface` job has no `parts=(2 2 1)`"),
+            ("interface", "ci group ${{ github.job }} archive\n", "ci group engine archive\n", "the `interface` job has no `command: cargo"),
+            ("interface-tests", "\n  interface-tests:\n", "\n  interface-runs:\n", "missing `interface-tests` job"),
+            ("engine-tests", "part: [1, 2]", "part: [1]", "the `engine-tests` job's strategy is not"),
+            ("engine-tests", "part: [1, 2]\n", "part: [1, 2]\n        exclude:\n          - part: 2\n", "the `engine-tests` job's strategy is not"),
+            ("engine-tests", "name: tests-engine\n", "name: tests-interface\n", "the `engine-tests` job has no `name: tests-engine`"),
+            ("engine-tests", "part ${{ matrix.part }}\n", "part 1\n", "the `engine-tests` job has no `command: ${{ github.event_name"),
+            ("engine-tests", "needs: [start, engine]", "needs: [start, interface]", "the `engine-tests` job has no `needs: [start, engine]`"),
+            (
+                "interface-tests",
+                "      - name: Tests\n",
+                "      - name: Tests\n        continue-on-error: true\n",
+                "the `interface-tests` job can pass without its tests: `continue-on-error: true`",
+            ),
+            (
+                "engine-tests",
+                "      - name: Tests\n",
+                "      - continue-on-error: true\n        name: Tests\n",
+                "the `engine-tests` job can pass without its tests: `- continue-on-error: true`",
+            ),
+            ("engine-tests", "needs.engine.outputs.archive == 'success'", "false", "the `engine-tests` job's condition is not"),
+            ("interface", "        id: doctests\n", "", "the `interface` job has no Doctests step with id `doctests`"),
+            ("interface", "      parts: ${{ steps.group.outputs.parts }}\n", "", "the `interface` job has no `parts:"),
+            ("engine-tests", "RUST_BACKTRACE: 1", "RUST_BACKTRACE: 0", "the `engine-tests` job differs from `interface-tests` in `env`"),
         ] {
             let at = lf.find(&format!("\n  {id}:\n")).unwrap();
             let changed = format!("{}{}", &lf[..at], lf[at..].replacen(from, to, 1));

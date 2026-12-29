@@ -69,10 +69,13 @@ commands:
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
-  ci group <group> [build | tests | clean]
+  ci group <group> [build | tests | archive | doctests | part <n> | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
-                  as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
-                  `build` only builds the tests, and `tests` runs them after that; with
+                  as ci.yml's jobs for it do, with the features `cargo test --workspace` gives them;
+                  `build` only builds the tests, and `tests` runs them after that; `archive` writes
+                  the built tests to the nextest archive $NEXTEST_ARCHIVE_FILE, and `doctests` runs
+                  the doctests, which the archive does not hold; `part` runs part <n> of the archive's
+                  tests, for a group that runs in parts (interface and engine); with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file,
                   and `clean` deletes the integration test executables the cache does not keep
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
@@ -402,7 +405,21 @@ fn nextest_tests(nextest: &dyn Fn(&str) -> Command, shown: &str, part: Option<sh
     let Some(part) = part else {
         return run(nextest("run"), &format!("cargo nextest run {shown}"));
     };
-    let mut c = nextest("list");
+    if part.has_pinned_tests() {
+        check_nextest_pins(nextest("list"), shown, part)?;
+    }
+    let mut result = Ok(());
+    for args in part.runs() {
+        let mut c = nextest("run");
+        c.args(&args);
+        let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+        result = result.and(run(c, &format!("cargo nextest run {shown} {quoted}")));
+    }
+    result
+}
+
+/// Checks that nextest lists every test pinned to this part.
+fn check_nextest_pins(mut c: Command, shown: &str, part: shards::Part) -> Result<(), String> {
     c.args(["--color", "never", "--message-format", "json"]);
     let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
     if !out.status.success() {
@@ -415,14 +432,7 @@ fn nextest_tests(nextest: &dyn Fn(&str) -> Command, shown: &str, part: Option<sh
             missing.join(", ")
         ));
     }
-    let mut result = Ok(());
-    for args in part.runs() {
-        let mut c = nextest("run");
-        c.args(&args);
-        let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
-        result = result.and(run(c, &format!("cargo nextest run {shown} {quoted}")));
-    }
-    result
+    Ok(())
 }
 
 /// The doctests, which nextest doesn't run.
@@ -620,29 +630,41 @@ fn cmd_ci_libraries(args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// `cargo xtask ci group <group> [build | tests | clean]`: a test job of ci.yml, for one group of
-/// xtask/src/gate_groups.rs. `build` runs the checks of [`gate_groups::check`] and builds the group's
-/// tests ([`group_build`]), with its units recorded for the cache (xtask/src/cache_units.rs), xtask's
-/// own build included, except the integration tests' executables. `tests` runs what
-/// was built, the i18n report for the interface, and the doctests, each even when the one before it
-/// fails. They select the packages and targets of the build, so they find every unit fresh. Without
-/// a word the command does both. `clean` deletes the integration test executables that `build` left
-/// out of the record, for the job that saves the cache; it is a command of its own, so that it also
-/// runs after a timeout has stopped `tests`.
+/// `cargo xtask ci group <group> [build | tests | archive | doctests | part <n> | clean]`: a job of
+/// ci.yml, for one group of xtask/src/gate_groups.rs. `build` runs the checks of
+/// [`gate_groups::check`] and builds the group's tests ([`group_build`]), with its units recorded for
+/// the cache (xtask/src/cache_units.rs), xtask's own build included, except the integration tests'
+/// executables. `tests` runs what was built, the i18n report for the interface, and the doctests, each
+/// even when the one before it fails. They select the packages and targets of the build, so they find
+/// every unit fresh. Without a word the command does both. `clean` deletes the integration test
+/// executables that `build` left out of the record, for the job that saves the cache; it is a command
+/// of its own, so that it also runs after a timeout has stopped `tests`.
+///
+/// A group whose tests run in parts has other words for what `tests` does. `archive` writes what was
+/// built to the nextest archive `NEXTEST_ARCHIVE_FILE`, `doctests` runs the doctests, and `part`
+/// runs one part from the archive on another machine ([`group_part`]).
 fn cmd_ci_group(args: &[&str]) -> Result<(), String> {
-    let (group, build, tests) = match *args {
-        [group] => (group, true, true),
-        [group, "build"] => (group, true, false),
-        [group, "tests"] => (group, false, true),
+    let (group, build, then) = match *args {
+        [group] => (group, true, Some(AfterBuild::Tests)),
+        [group, "build"] => (group, true, None),
+        [group, "tests"] => (group, false, Some(AfterBuild::Tests)),
+        [group, "archive"] => (group, false, Some(AfterBuild::Archive(group_archive_file(group, archive_file())?))),
+        [group, "doctests"] => (group, false, Some(AfterBuild::Doctests)),
+        [group, "part", index] => return group_part(group, index),
         [group, "clean"] => {
             gate_groups::assigned(group)?;
             cache_units::drop_kept_units();
             return Ok(());
         }
-        _ => return Err(format!("`ci group {}` is not a command: it takes a group, then `build`, `tests` or `clean`", args.join(" "))),
+        _ => {
+            return Err(format!(
+                "`ci group {}` is not a command: it takes a group, then `build`, `tests`, `archive`, `doctests`, `part <n>` or `clean`",
+                args.join(" ")
+            ));
+        }
     };
     let what = format!("ci group {group}");
-    if !has_nextest() {
+    if !matches!(then, Some(AfterBuild::Doctests)) && !has_nextest() {
         return Err(format!("{what}: cargo-nextest is not installed"));
     }
     let crates = if build { gate_groups::check(group)? } else { gate_groups::assigned(group)? };
@@ -656,13 +678,56 @@ fn cmd_ci_group(args: &[&str]) -> Result<(), String> {
         drop(lock);
         cache_units::keep_units(&built?)?;
     }
-    if !tests {
-        return Ok(());
+    then.map_or(Ok(()), |then| then.run(&selection, &meta))
+}
+
+/// What `ci group` does with the tests that its `build` built.
+enum AfterBuild {
+    /// Runs them, the i18n report and the doctests.
+    Tests,
+    /// Writes them to this nextest archive.
+    Archive(PathBuf),
+    /// Runs the doctests.
+    Doctests,
+}
+
+impl AfterBuild {
+    /// Does it for the tests of `selection`; `meta` is `cargo metadata`'s output.
+    fn run(self, selection: &Selection, meta: &serde_json::Value) -> Result<(), String> {
+        let doctests = || group_doctests(selection, &members_without_library(meta)).map_or(Ok(()), |(c, what)| run(c, &what));
+        match self {
+            AfterBuild::Tests => {
+                let ran = nextest_tests(&|sub: &str| group_nextest(sub, selection), &selection.shown(), None);
+                let report = group_i18n_report(selection).map_or(Ok(()), |(c, what)| run(c, &what));
+                ran.and(report).and(doctests())
+            }
+            AfterBuild::Archive(file) => {
+                let (c, what) = archive_command(selection, &file);
+                run(c, &what)
+            }
+            AfterBuild::Doctests => doctests(),
+        }
     }
-    let ran = nextest_tests(&|sub: &str| group_nextest(sub, &selection), &selection.shown(), None);
-    let report = group_i18n_report(&selection).map_or(Ok(()), |(c, what)| run(c, &what));
-    let doctests = group_doctests(&selection, &members_without_library(&meta)).map_or(Ok(()), |(c, what)| run(c, &what));
-    ran.and(report).and(doctests)
+}
+
+/// `file`, the [`archive_file`], for a command of the group called `group`, which cannot run without it.
+fn group_archive_file(group: &str, file: Option<PathBuf>) -> Result<PathBuf, String> {
+    file.ok_or_else(|| format!("ci group {group}: NEXTEST_ARCHIVE_FILE is not set (the workflow sets it)"))
+}
+
+/// `cargo xtask ci group <group> part <index>`: runs one part of the group's tests from the archive
+/// that `ci group <group> archive` wrote, which holds the crates that the pull request's selection
+/// kept. Part 1 of the interface also prints the i18n report, even when a test fails, if the archive
+/// has the tests of vectorcraft-ui-egui ([`i18n_report_archive`]). The checkout has to be at the path
+/// it had for the build: some tests read files at the path compiled into them.
+fn group_part(group: &str, index: &str) -> Result<(), String> {
+    let part = gate_groups::part(group, index)?;
+    let file = group_archive_file(group, archive_file())?;
+    eprintln!("ci group {group}: part {} of {}", part.index, part.split.parts());
+    let ran = archive_tests(&file, Some(part));
+    let reports = part.is_first() && part.split.crates.contains(&"vectorcraft-ui-egui");
+    let report = if reports { i18n_report_archive(&file) } else { Ok(()) };
+    ran.and(report)
 }
 
 /// What `ci group` builds and runs of a group's `crates`: those that are not in `skip` ([`selected`]),
@@ -1434,9 +1499,26 @@ mod tests {
 
     #[test]
     fn a_group_command_with_other_words_is_refused() {
-        let cases: [&[&str]; 3] = [&[], &["engine", "test"], &["engine", "build", "tests"]];
-        for args in cases {
+        for args in [&[][..], &["engine", "test"], &["engine", "build", "tests"], &["engine", "part"], &["engine", "part", "1", "2"]] {
             assert!(cmd_ci_group(args).unwrap_err().contains("is not a command"), "{args:?}");
+        }
+        assert!(cmd_ci_group(&["engine", "part", "3"]).unwrap_err().contains("`3` is not a part of the group `engine`"));
+        // `archive` and `part` need the path of the archive.
+        assert!(group_archive_file("engine", None).unwrap_err().contains("ci group engine: NEXTEST_ARCHIVE_FILE is not set"));
+        assert_eq!(group_archive_file("engine", Some("a.tar.zst".into())), Ok(PathBuf::from("a.tar.zst")));
+    }
+
+    #[test]
+    fn a_group_s_archive_holds_what_its_build_built() {
+        let meta = metadata().unwrap();
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        for group in ["interface", "engine"] {
+            let selection = group_selection(gate_groups::assigned(group).unwrap(), &[], &meta, "test").unwrap();
+            let (archive, _) = archive_command(&selection, Path::new("/archives/a.tar.zst"));
+            let all = args(&group_nextest("run", &selection));
+            // The selection of a run of every test, and nothing that leaves a test out.
+            let end = ["--archive-file", "/archives/a.tar.zst"].map(String::from);
+            assert_eq!(args(&archive), [&["nextest".to_owned(), "archive".to_owned()], &all[2..], &end[..]].concat(), "{group}");
         }
     }
 
@@ -1531,9 +1613,10 @@ mod tests {
             // `lint` also wait for `start`, which holds back a pull request's tests.
             assert_eq!((count(gate, "needs: turn"), count(gate, "needs: [turn, start]")), (1, gate_groups::GATE_GROUPS.len()));
             assert_eq!((count(font_tests, "needs: [turn, start]"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
-            // Each group's job, the lint job and the font tests.
+            // Each group's job, the jobs that run a group's tests in parts, the lint job and the font tests.
             let mut fonts: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("craft-fonts-ref: ")).collect();
-            assert_eq!(fonts.len(), gate_groups::GATE_GROUPS.len() + 2);
+            let split = gate_groups::GATE_GROUPS.iter().filter(|g| g.split.is_some()).count();
+            assert_eq!(fonts.len(), gate_groups::GATE_GROUPS.len() + split + 2);
             fonts.dedup();
             assert_eq!(fonts.len(), 1, "every job reads the same craft-fonts commit: {fonts:?}");
         }

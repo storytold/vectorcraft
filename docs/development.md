@@ -935,11 +935,16 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
 - On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in one job for each group of crates in
   `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui` and `-tests`), `engine`
   (`vectorcraft-engine` and its test crates) and `rest`, which has every crate that no other group
-  names. The job of `rest` is called `gate / build (ubuntu-24.04)`. Each job runs its tests as soon as
-  its own build ends. With the label `run-ci` a job tests the crates of its group that the changes reach,
-  and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all three
-  passed.
-- `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists
+  names. The job of `rest` is called `gate / build (ubuntu-24.04)` and runs its tests as soon as its
+  build ends. The `interface` and `engine` jobs run doctests and upload their other tests as a
+  [nextest archive](https://nexte.st/docs/ci-features/archiving/). After the group job ends, two jobs
+  each run half of the tests if the archive uploaded successfully. With the label `run-ci`, a job
+  tests the crates the pull request changes reach. The gate accepts a skipped test result for an
+  unreached group on a pull request. A reached split group must pass its doctests and both test
+  parts.
+- The archives are kept for one day. After that, "Re-run failed jobs" on a job that runs a part fails at
+  the download; re-run all jobs instead.
+- `cargo xtask ci group engine` builds and runs all tests of one group, and `cargo xtask shards` lists
   the groups and fails when `.github/workflows/ci.yml` does not match them. A new crate needs no change
   there: it is in `rest` until a group names it. A group that does not test the desktop app also
   selects the package `vectorcraft`, for its features, and builds none of the app's targets. So no

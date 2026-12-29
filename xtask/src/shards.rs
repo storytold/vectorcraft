@@ -171,6 +171,11 @@ pub struct Part {
 }
 
 impl Part {
+    /// Whether any tests are pinned to this part.
+    pub fn has_pinned_tests(&self) -> bool {
+        !self.split.pinned[self.index - 1].is_empty()
+    }
+
     /// The arguments `cargo nextest run` takes after the package and target selection, once for
     /// each run this part makes: the counted share (`--partition count:<k>/<n>`, with every
     /// pinned test filtered out when the split pins any), then the tests this part pins.
@@ -741,6 +746,13 @@ mod tests {
         static BARE: Split = Split { crates: &["a"], pinned: &[&[], &[]] };
         assert_eq!(Part { split: &BARE, index: 2 }.runs(), [vec!["--partition".to_owned(), "count:2/2".to_owned(), "--no-tests=pass".to_owned()]]);
         assert_eq!(share(&BARE, &tests).concat().len(), tests.len());
+    }
+
+    #[test]
+    fn only_the_part_with_pins_needs_to_list_tests() {
+        static MIXED: Split = Split { crates: &["a"], pinned: &[&["a::slow"], &[]] };
+        assert!(Part { split: &MIXED, index: 1 }.has_pinned_tests());
+        assert!(!Part { split: &MIXED, index: 2 }.has_pinned_tests());
     }
 
     #[test]
