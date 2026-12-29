@@ -8986,6 +8986,7 @@ fn flattening_regression_freeform_point_coverage_preserves_color_pass() {
                         color: Color::rgb8(200, 30, 30),
                         opacity,
                         spread: 1.0,
+                        selection_tag: 0,
                     }],
                     ..Default::default()
                 });

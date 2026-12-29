@@ -357,6 +357,7 @@ fn lerp_freeform(a: &Freeform, b: &Freeform, t: f64, tc: f32) -> Option<Freeform
         color: lerp_color(&x.color, &y.color, tc),
         opacity: lerp_f32(x.opacity, y.opacity, tc),
         spread: lerp_f32(x.spread, y.spread, tc),
+        selection_tag: 0,
     });
     Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode, clears_paper: near.clears_paper })
 }

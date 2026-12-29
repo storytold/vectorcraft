@@ -2481,6 +2481,7 @@ fn a_freeform_gradients_points_are_read() {
         color,
         opacity,
         spread,
+        selection_tag: 0,
     };
     let red = Color::rgb(1.0, 0.0, 0.0);
     assert_eq!(read.points, [point(0.25, 0.5, red, 1.0, 0.25), point(-0.5, 1.5, red, 0.5, 0.0), point(1.0, 0.0, ink.tinted(0.5), 1.0, 1.0)]);

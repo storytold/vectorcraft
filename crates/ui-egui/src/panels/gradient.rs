@@ -1698,15 +1698,29 @@ fn set_point(app: &mut VectorcraftApp, params: Value, phase: Live) {
     }
 }
 
+/// A panel editing the displayed point follows the new point on each paint when its index differs.
+pub(crate) fn point_edit_params(app: &VectorcraftApp, mut params: Value) -> Value {
+    if params["index"].as_u64().is_some_and(|index| app.session.added_freeform_point_tag(index as usize).is_some())
+        && let Some(params) = params.as_object_mut()
+    {
+        params.remove("index");
+    }
+    params
+}
+
 /// Edit a freeform point with the `paint.freeform.setPoint` params `params` (live while dragging) and return the edit's
 /// error. The edit joins the open preview of the same point, where it replaces the last edit if that set the same
 /// fields.
 pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
+    let params = point_edit_params(app, params);
     let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
     let previous = previous.filter(|(command, previous)| {
-        params["index"]
-            .as_u64()
-            .is_some_and(|index| matching_preview(command, previous, "paint.freeform.setPoint", index as usize, !app.session.fill_active))
+        let stroke = !app.session.fill_active;
+        if let Some(index) = params["index"].as_u64() {
+            matching_preview(command, previous, "paint.freeform.setPoint", index as usize, stroke)
+        } else {
+            point_preview_without_index(command, previous, stroke)
+        }
     });
     if let Some((command, previous)) = previous {
         let mut commands = if command == "command.batch" {
@@ -1724,6 +1738,19 @@ pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Valu
     } else {
         super::try_live_run(app, label, "paint.freeform.setPoint", params, phase)
     }
+}
+
+fn point_preview_without_index(command: &str, params: &Value, stroke: bool) -> bool {
+    if command == "command.batch" {
+        return params["commands"].as_array().is_some_and(|commands| {
+            commands
+                .iter()
+                .all(|entry| entry["command"].as_str().is_some_and(|command| point_preview_without_index(command, &entry["params"], stroke)))
+        });
+    }
+    command == "paint.freeform.setPoint"
+        && params["stroke"].as_bool().unwrap_or(false) == stroke
+        && ["index", "ids", "id", "item", "target", "typePath"].iter().all(|key| params.get(*key).is_none())
 }
 
 /// The proxy beside the Draw toggle of a freeform gradient, whose mode is `mode`.
@@ -1797,7 +1824,8 @@ fn point_fields(app: &mut VectorcraftApp, ui: &mut Ui, f: &Freeform, sel: Option
             if delete.clicked()
                 && let Some(i) = sel
             {
-                edit_point(app, "paint.freeform.deletePoint", json!({ "index": i }));
+                let params = point_edit_params(app, json!({ "index": i }));
+                edit_point(app, "paint.freeform.deletePoint", params);
             }
         });
     });

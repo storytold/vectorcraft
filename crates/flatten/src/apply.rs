@@ -8456,8 +8456,20 @@ mod tests {
                                     stop.opacity = 0.0;
                                 }
                                 g.freeform.as_mut().unwrap().points = vec![
-                                    FreeformPoint { at: craft_geom::Point::new(20.0, 50.0), color: Color::BLACK, opacity: 0.0, spread: 1.0 },
-                                    FreeformPoint { at: craft_geom::Point::new(80.0, 50.0), color: Color::BLACK, opacity, spread: 1.0 },
+                                    FreeformPoint {
+                                        at: craft_geom::Point::new(20.0, 50.0),
+                                        color: Color::BLACK,
+                                        opacity: 0.0,
+                                        spread: 1.0,
+                                        selection_tag: 0,
+                                    },
+                                    FreeformPoint {
+                                        at: craft_geom::Point::new(80.0, 50.0),
+                                        color: Color::BLACK,
+                                        opacity,
+                                        spread: 1.0,
+                                        selection_tag: 0,
+                                    },
                                 ];
                             }
                         }

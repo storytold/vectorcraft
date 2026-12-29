@@ -27,7 +27,7 @@ fn default_spread() -> f32 {
 }
 
 /// One colour point.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FreeformPoint {
     /// Position in the paint's space (document coordinates; text space for type runs).
     pub at: Point,
@@ -38,11 +38,20 @@ pub struct FreeformPoint {
     /// [`spread_scale`].
     #[serde(default = "default_spread")]
     pub spread: f32,
+    /// Session-only identity of a point added with the same edit on multiple paints.
+    #[serde(skip)]
+    pub selection_tag: u64,
+}
+
+impl PartialEq for FreeformPoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.color == other.color && self.opacity == other.opacity && self.spread == other.spread
+    }
 }
 
 impl FreeformPoint {
     pub fn new(at: Point, color: Color) -> Self {
-        Self { at, color, opacity: 1.0, spread: DEFAULT_SPREAD }
+        Self { at, color, opacity: 1.0, spread: DEFAULT_SPREAD, selection_tag: 0 }
     }
 }
 
@@ -419,6 +428,7 @@ impl Freeform {
             color: a.color.lerp_keep_model(&b.color, u),
             opacity: a.opacity + (b.opacity - a.opacity) * u,
             spread: a.spread + (b.spread - a.spread) * u,
+            selection_tag: 0,
         };
         let i = self.add_point(p);
         self.lines[line].insert(segment + 1, i);

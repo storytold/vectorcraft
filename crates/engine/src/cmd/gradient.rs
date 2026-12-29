@@ -386,6 +386,7 @@ pub struct StopOwner {
     painter: Option<&'static str>,
     /// The characters whose paint the proxy shows ([`Session::proxy_text_selection`]).
     characters: Option<(NodeId, usize, usize, bool)>,
+    freeform_mark: Option<(u64, u64)>,
 }
 
 /// Counts successful stop and midpoint selection commands on one gradient while this watch is held.
@@ -438,6 +439,7 @@ impl StopOwner {
             item: s.appearance_item(),
             painter: s.painting_tool(!s.fill_active),
             characters: s.proxy_text_selection(),
+            freeform_mark: None,
         }
     }
 
@@ -446,16 +448,31 @@ impl StopOwner {
         self.painter
     }
 
+    /// The point tag and its selection scope, stored only for a point added to several paints.
+    pub(crate) fn with_freeform_mark(mut self, mark: Option<(u64, u64)>) -> Self {
+        self.freeform_mark = mark;
+        self
+    }
+
+    pub(crate) fn freeform_mark(self) -> Option<(u64, u64)> {
+        self.freeform_mark
+    }
+
     /// Point count on this mark's paint, even when another proxy or object is active.
     pub(crate) fn freeform_point_count(self, s: &Session) -> Option<usize> {
+        Some(self.freeform_points(s)?.points.len())
+    }
+
+    /// Fitted points of the marked paint, including text frames and selected characters.
+    pub(crate) fn freeform_points(self, s: &Session) -> Option<vectorcraft_color::Freeform> {
         let st = s.docs.iter().find(|st| Some(st.uid) == self.doc)?;
         if let Some(scope) = self.characters {
-            return Some(super::freeform::characters_freeform(&st.doc, scope, !self.fill)?.0.points.len());
+            return super::freeform::characters_freeform(&st.doc, scope, !self.fill).map(|(points, _)| points);
         }
         let n = st.doc.node(self.source?)?;
         let frame = self.type_paths.then(|| super::typepath::shape_of(n)).flatten();
         let n = if self.type_paths { frame.as_ref()? } else { n };
-        Some(n.proxy_freeform(!self.fill, self.source_item)?.0.points.len())
+        n.proxy_freeform(!self.fill, self.source_item).map(|(points, _)| points)
     }
 
     /// Whether Undo or Redo in document `doc` puts back the gradient this stop is on: the gradient of an object in
