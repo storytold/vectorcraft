@@ -958,6 +958,51 @@ fn an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallbac
     assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws the type");
 }
 
+/// An edit that moves type of an installed font between frames keeps the copy the file carries with
+/// each of them. A frame with typed text that the copy lacks does not name it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_edited_thread_in_an_installed_font_keeps_the_copy_the_file_carries() {
+    use vectorcraft_text::{FontDb, test_fonts::limited_font};
+
+    // The font it adds stays installed for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_edited_thread_in_an_installed_font_keeps_the_copy_the_file_carries") {
+        return;
+    }
+    let family = "Thread Edited Fallback Fixture";
+    let story = "wide letters fill the frame ".repeat(12);
+    let (mut doc, a, b) = thread_with_named_carried_font(&story, family);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let db = FontDb::global();
+    assert_eq!(db.add_font(limited_font(family, "ThreadEditedFallbackFixture-Installed", " adefhilmnrstwz").unwrap()), 1);
+    assert!(db.overrides_file_font(family, "Regular"));
+    load::initialize_file_threads(&mut doc, false, true);
+    for id in [a, b] {
+        assert_eq!(imported_frame(&doc, id).file_fonts_in_use(), std::slice::from_ref(&font));
+    }
+
+    let before = doc.clone();
+    halve_frame(&mut doc, a);
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), story);
+    for id in [a, b] {
+        let frame = imported_frame(&doc, id);
+        assert_ne!(frame.plain_text(), imported_frame(&before, id).plain_text(), "the text of {id:?} changes");
+        assert!(!frame.plain_text().is_empty(), "{id:?} holds text");
+        assert_eq!(frame.file_fonts_in_use(), std::slice::from_ref(&font), "{id:?}");
+        assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws {id:?}");
+    }
+
+    // The copy has no z. The last frame takes it, and the first one is as it was.
+    let before = doc.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs.last_mut().unwrap().text.push('z');
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+    assert_eq!(imported_frame(&doc, b).plain_text(), format!("{}z", imported_frame(&before, b).plain_text()));
+    assert_eq!(imported_frame(&doc, b).file_fonts_in_use().len(), 0, "the copy has no z");
+    assert_eq!(imported_frame(&doc, a), imported_frame(&before, a));
+}
+
 /// A subset that has é only as a part of its éf ligature does not take a story with é alone from the
 /// subset that draws it.
 #[test]

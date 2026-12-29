@@ -1464,8 +1464,8 @@ struct Segment {
 }
 
 /// What the underline and strikethrough of a run on a line are drawn by: the [`FontFace::id`] of the
-/// run's first glyph there, and the height the glyph stands at. That has its Baseline Shift, and how
-/// far the font moves it from its letter when it is a mark.
+/// run's first glyph there, and the height of that glyph's pen. That has its Baseline Shift, and not
+/// how far the font moves a mark from its letter.
 type LinesBy = (u32, f64);
 
 impl Segment {
@@ -1491,7 +1491,7 @@ fn lines_by(lay: &vectorcraft_text::TextLayout, line: &vectorcraft_text::LineInf
     let mut out = Vec::with_capacity(line.glyph_end.saturating_sub(line.glyph_start));
     for (k, g) in lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default().iter().enumerate() {
         let marker = lay.marker_of(line.glyph_start + k).is_some();
-        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, g.xf.translation().y), |(.., by)| by);
+        let by = row.filter(|(run, m, _)| (*run, *m) == (g.run, marker)).map_or((g.font_id, (g.xf * g.pivot).y), |(.., by)| by);
         row = Some((g.run, marker, by));
         out.push(by);
     }

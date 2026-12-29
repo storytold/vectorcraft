@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::{Color, Paint};
 #[cfg(test)]
 use vectorcraft_doc::Node;
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
@@ -607,14 +608,26 @@ fn follow_unstyled(next: &mut CharStyle, cur: &CharStyle, para: Option<&str>, [w
 
 /// Give `st`, which applying a character style made of `cur`, the language and Character Alignment
 /// `cur` was made with, or the document's language ([`TypeStyles::unstyled`]), where that changed the
-/// attribute (`replaced`) and no style sets it.
+/// attribute (`replaced`) and no style sets it. Text in the default language that no style of `cur`
+/// gave it stays in it: it follows its styles as text in the document's language does.
 fn restore_unstyled(st: &mut CharStyle, cur: &CharStyle, styles: &TypeStyles, para: Option<&str>, replaced: impl Fn(&str) -> bool) {
     st.new_type = cur.new_type;
     for key in UNSTYLED.into_iter().filter(|k| replaced(k)) {
         if let Some(v) = styles.unstyled(para, st.style_name.as_deref(), key, &cur.new_type) {
             st.set_unstyled_attr(key, &v);
+            if key == UNSTYLED[0] && in_unstyled_default_language(cur, styles, para) {
+                st.language = None;
+            }
         }
     }
+}
+
+/// Is `cur`, in a paragraph in style `para`, in the default language with no style that gives a
+/// language, though it was not made with another one?
+fn in_unstyled_default_language(cur: &CharStyle, styles: &TypeStyles, para: Option<&str>) -> bool {
+    cur.language.is_none()
+        && cur.new_type.language.is_none()
+        && styles.unstyled(para, cur.style_name.as_deref(), UNSTYLED[0], &cur.new_type).is_some()
 }
 
 /// A paragraph's old style and its new one (`None`: `[Normal Paragraph Style]`).
@@ -1154,6 +1167,42 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
         return base;
     }
     with_attrs(&base, &normal, "text.create").unwrap_or(base)
+}
+
+/// The attributes that type put into a document without its formatting has: those of the document's
+/// `[Normal Character Style]` and `[Normal Paragraph Style]`, in the document's language.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlainType {
+    style: CharStyle,
+    pub(crate) para: ParaStyle,
+}
+
+impl PlainType {
+    /// The plain type of `d`. Attributes of `[Normal Paragraph Style]` that do not read leave the
+    /// defaults.
+    pub(crate) fn of(d: &Document) -> Self {
+        let para = style_attrs(d, true, NORMAL_PARA).and_then(|attrs| with_attrs(&ParaStyle::default(), &attrs, "edit.paste").ok());
+        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default() }
+    }
+
+    pub(crate) fn font_family(&self) -> &str {
+        &self.style.font_family
+    }
+
+    /// The character attributes with black for the paints, which are colors of the document. A paste
+    /// converts and relinks the colors of what it adds, so [`Self::paint`] sets them afterward.
+    pub(crate) fn unpainted(&self) -> CharStyle {
+        let black = |p: &Paint| if p.is_none() { Paint::None } else { Paint::solid(Color::BLACK) };
+        CharStyle { fill: black(&self.style.fill), stroke: black(&self.style.stroke), ..self.style.clone() }
+    }
+
+    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints.
+    pub(crate) fn paint(&self, t: &mut TextObject) {
+        for r in &mut t.runs {
+            r.style.fill.clone_from(&self.style.fill);
+            r.style.stroke.clone_from(&self.style.stroke);
+        }
+    }
 }
 
 /// Does `[Normal Character Style]`, or a character attribute of `[Normal Paragraph Style]`, give new

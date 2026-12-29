@@ -830,19 +830,28 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
     }
 }
 
-/// The canvas draws an underline from the first glyph of its run on the line, at the height that glyph
-/// stands at: a mark that the font moves from its letter takes the line with it.
+/// The canvas draws an underline from the first glyph of its run on the line, at the height of that
+/// glyph's pen: a mark that the font moves from its letter leaves the line where it is.
 #[test]
-fn an_underline_is_as_far_off_as_the_first_glyph_puts_it() {
+fn an_underline_is_as_far_off_as_the_first_glyphs_pen_puts_it() {
     let db = FontDb::global();
     let lined = CharStyle { underline: true, baseline_shift: 2.0, ..style() };
     for (text, bidi) in [("gypsy", false), ("\u{5D0}\u{5D1} abc", true)] {
         let t = TextObject::point(Point::new(20.0, 20.0), text, lined.clone());
         let mut lay = vectorcraft_text::layout(db, &t);
-        lay.glyphs[0].xf = Affine::translate((0.0, -3.0)) * lay.glyphs[0].xf;
-        let bars = vectorcraft_text::decorations(&lay, db, &t);
-        assert_eq!(bars.len(), 1, "{text}");
-        let top = craft_geom::kurbo::Shape::bounding_box(&bars[0].1).y0;
+        let top_of = |lay: &vectorcraft_text::TextLayout| {
+            let bars = vectorcraft_text::decorations(lay, db, &t);
+            assert_eq!(bars.len(), 1, "{text}");
+            craft_geom::kurbo::Shape::bounding_box(&bars[0].1).y0
+        };
+        let unmoved = top_of(&lay);
+        // The font raises the glyph by 3 pt from its pen.
+        let first = &mut lay.glyphs[0];
+        let pen = first.xf * first.pivot;
+        first.xf = Affine::translate((0.0, -3.0)) * first.xf;
+        first.pivot = first.xf.inverse() * pen;
+        let top = top_of(&lay);
+        assert!((top - unmoved).abs() < 1e-9, "{text}: {top}, {unmoved} without the move");
         let seg = if bidi { bidi_lines(&t, &lay).unwrap().1.remove(0).segs.remove(0) } else { text_lines(&t, &lay, false).remove(0).segs.remove(0) };
         let below = seg.decoration_metrics(&lined).unwrap().underline_offset * lined.size;
         assert!((seg.y - lined.baseline_shift + below - top).abs() < 1e-9, "{text}: {below} below the baseline for a line at {top}");

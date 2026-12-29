@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use craft_geom::Shape;
 use vectorcraft_color::{BlendMode, GradientGeom, GradientKind};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle};
+use vectorcraft_doc::{SERIES_GRAYS, SeriesStrokeStyle, TextObject};
 pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
@@ -1243,7 +1243,7 @@ fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
 /// paragraph formats the graph keeps for them are dropped, with the mark that its legend labels' fill is their own, and
 /// each label takes its kind's default character style, unscaled (keeping its rotation and the graph's slant), and default
 /// paragraph attributes, keeping its alignment and where it starts. A pie's legend label on a dark wedge is white, as a redraw
-/// sets it. The labels are RGB black and white until [`plain_label_colors`] gives them those of the document they go
+/// sets it. The labels are RGB black and white until [`plain_type_colors`] gives them those of the document they go
 /// into. Every other object in the graph goes to `other`. The rest of the graph's art, and what its labels say, stay
 /// as they are.
 pub fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
@@ -1306,13 +1306,16 @@ pub fn plain_labels(n: &mut Node, other: &dyn Fn(&mut Node)) {
     set_legend_fills(n, &on_dark, ColorMode::Rgb, |_, _| true);
 }
 
-/// Give the labels of each graph in `n` that [`plain_labels`] set the black and white of color mode `mode`, once a paste
-/// has converted the colors of `n`: a label that is still dark takes the black and a light one the white.
-pub fn plain_label_colors(n: &mut Node, mode: ColorMode) {
-    fn visit(n: &mut Node, labels: &HashSet<NodeId>, mode: ColorMode) {
-        if let NodeKind::Text(t) = &mut n.kind
-            && labels.contains(&n.id)
-        {
+/// Give the type in `n` that a paste reset its colors, once the paste has converted the colors of `n`. The labels of each
+/// graph that [`plain_labels`] set take the black and white of color mode `mode`: a label that is still dark takes the
+/// black and a light one the white. All other type goes to `paint`.
+pub fn plain_type_colors(n: &mut Node, mode: ColorMode, paint: &dyn Fn(&mut TextObject)) {
+    fn visit(n: &mut Node, labels: &HashSet<NodeId>, mode: ColorMode, paint: &dyn Fn(&mut TextObject)) {
+        if let NodeKind::Text(t) = &mut n.kind {
+            if !labels.contains(&n.id) {
+                paint(t);
+                return;
+            }
             for r in &mut t.runs {
                 r.style.fill = Paint::solid(if is_dark(&r.style.fill) { default_black(mode) } else { default_white(mode) });
             }
@@ -1320,14 +1323,10 @@ pub fn plain_label_colors(n: &mut Node, mode: ColorMode) {
         }
         let own: Option<HashSet<NodeId>> = n.extras().graph.as_deref().map(|g| own_labels(n, g).into_iter().map(|(id, _)| id).collect());
         for c in n.children_mut().into_iter().flatten() {
-            visit(Arc::make_mut(c), own.as_ref().unwrap_or(labels), mode);
+            visit(Arc::make_mut(c), own.as_ref().unwrap_or(labels), mode, paint);
         }
     }
-    let mut graphs = false;
-    n.walk(&mut |m| graphs |= m.extras().graph.is_some());
-    if graphs {
-        visit(n, &HashSet::new(), mode);
-    }
+    visit(n, &HashSet::new(), mode, paint);
 }
 
 /// Give each legend label of graph `n` in `on_dark` characters in color mode `mode`'s white (`true`) or black. White ones

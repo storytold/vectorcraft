@@ -610,7 +610,7 @@ impl TypeTool {
         if !quotes.closed_as_apostrophe(Some('a'), quotes.single[1], typed) {
             return None;
         }
-        let [before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
+        let [.., before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
         if !quotes.closed_as_apostrophe(before, quote, typed) {
             return None;
         }

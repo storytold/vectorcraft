@@ -14115,8 +14115,9 @@ The item is named `name`; without it, after the object, else after the first lin
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
 `library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
-its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
-paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
+its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the character and
+paragraph attributes of the document's [Normal Character Style] and [Normal Paragraph Style], in the document's language,
+no other styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
 text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
 object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
@@ -21608,7 +21609,8 @@ Objects pasted back into the document they were copied from use its composite fo
 the copy comes back by the same rules: under its own name, or a free name while other type in the document still names
 it. A symbol, pattern, brush or text style the document still has is used as it is, so a removed composite font that
 only its type names does not come back.
-`edit.pasteWithoutFormatting` sets the objects' own type in the default font instead and does not bring that type's
+`edit.pasteWithoutFormatting` sets the objects' own type in the character and paragraph attributes of the document's
+[Normal Character Style] and [Normal Paragraph Style] instead, its font and fill included, in the document's language, and does not bring that type's
 composite fonts; those that symbols, patterns and opacity masks use still come. The result reports `{ids, added, merged, renamed: [{kind, from,
 to}]}`, where a composite font's or such a family's `kind` is `compositeFont`.
 
@@ -27232,7 +27234,10 @@ the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a lin
 - `flLigatures` (default `false`): ff, fl and ffl become U+FB00, U+FB02 and U+FB04. The longest match is taken first.
 - `quotes` (default `true`): straight quotes become the Document Setup quotes. A `'` between two
   Latin, Greek, Cyrillic or Armenian letters, ligature characters included, is an apostrophe and becomes `’`; one after
-  the last letter of a word, or between letters of other scripts (`東'京`), becomes the closing single quote. With
+  the last letter of a word, or between letters of other scripts (`東'京`), becomes the closing single quote. After a
+  short Greek word that loses its last vowel (`απ'`, `κι'`, `σ'`, `αλλ'`) it is an apostrophe too, unless an opening
+  single quote stands right before the word, or the word is one letter and a single quote before it in the paragraph is
+  not closed. With
   straight single quotes picked in Document Setup it stays `'`. Quotes typed with Use Typographer's Quotes on follow
   the same rule: the closing quote becomes `’` when such a letter is typed after it. Where the closing single quote also
   closes double quotes, as in Bulgarian and Lithuanian, the typed one stays a quote: typing `a'b` gives `a“b`, and Smart
@@ -29512,7 +29517,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   does not set it, applied without `clearOverrides`, and a deleted style leave the characters as they are, as with the
   other attributes. A document keeps which characters have such a value; setting the attribute on them, to the same
   value too, makes it their own. A language that is the document's follows the styles also when it was set, and so does
-  English: USA, the default language, where no style sets a language.
+  English: USA, the default language, where no style sets a language. `clearOverrides` leaves type in English: USA as it
+  is, in `charStyle.apply` too.
 - A change of [Normal Character Style] or [Normal Paragraph Style] (`redefine`, `setAttrs`, `edit`, and for the
   character style `file.newProfiles.applyDefaults`) also reaches text in the other styles of its kind, for the
   attributes that those styles do not set. Attributes set on the text stay, as do character attributes set by the paragraph's style.
