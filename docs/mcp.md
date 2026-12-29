@@ -17061,6 +17061,7 @@ compared with the drag's steps, up to 1,023 steps. The straight-step fit gets a 
 A path that needs more points checked is rejected. Artwork thinner than the fidelity next to the cut's edge can come
 out differently. Otherwise, or left out, the cut runs along the points as given. The Eraser requests one screen pixel
 as its fit tolerance. These are VectorCraft's own rules. `fidelity` with `rect` is an error unless it is null.
+A narrow tip dragged along its long axis still cuts filled art and open paths.
 `tool.setOption {tool: "eraser"}` takes the same tip keys except `fidelity`, with `sizeVariation` from 0 to 1000.
 
 `path.blob` (the Blob Brush) takes the same six keys with the same modes and ranges, as the variation menus of Blob
@@ -17086,6 +17087,7 @@ Rotation or Stylus Wheel and a Variation above 0 records all the pen's readings,
 Pressure and a Variation above 0 records the pressure. Pressure is followed only when the pen pressed less than fully
 anywhere in the drag. The outlines and the release read the same rounded readings: tilt and rotation to 0.01°, pressure
 and the wheel to 0.001.
+A narrow stroke can merge into a touching blob of the same color while keeping its width.
 `tool.setOption {tool: "blobBrush"}` takes the same six keys.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every

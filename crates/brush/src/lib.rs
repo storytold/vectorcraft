@@ -164,6 +164,9 @@ impl Default for Calligraphic {
 }
 
 impl Calligraphic {
+    /// Smallest drawn nib diameter at 1 pt stroke weight.
+    pub const MIN_NIB_SIZE: f64 = 0.05;
+
     /// The ranges of angle (°), roundness (%) and size (pt), and the most each varies.
     pub const RANGES: [(f64, f64); 3] = [(-180.0, 180.0), (0.0, 100.0), (0.0, 1296.0)];
     pub const MAX_VARIATION: [f64; 3] = [180.0, 100.0, 1296.0];
@@ -186,7 +189,7 @@ impl Calligraphic {
         // Compare the angle offset and the roundness and size after their drawing limits apply.
         let angle = |by: f64| by;
         let roundness = |by: f64| Self::moved(1, self.roundness, by).clamp(1.0, 100.0);
-        let size = |by: f64| Self::moved(2, self.size, by).max(0.05);
+        let size = |by: f64| Self::moved(2, self.size, by).max(Self::MIN_NIB_SIZE);
         let values: [&dyn Fn(f64) -> f64; 3] = [&angle, &roundness, &size];
         let modes = self.modes();
         let changes = |i: usize| {

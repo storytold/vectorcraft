@@ -157,7 +157,7 @@ fn randomized(c: &Calligraphic, rng: &mut Rng) -> [f64; 3] {
         }
     }
     let [angle, round, size] = out;
-    [angle, round.clamp(1.0, 100.0), size.max(0.05)]
+    [angle, round.clamp(1.0, 100.0), size.max(Calligraphic::MIN_NIB_SIZE)]
 }
 
 /// The farthest the nib can paint past the path with any random values: half its largest size, as
@@ -166,7 +166,7 @@ pub(crate) fn random_reach(c: &Calligraphic, weight: f64) -> Option<f64> {
     let modes = c.modes();
     let ([.., varied], [.., mode]) = (c.variation, modes);
     let size = if mode == Variation::Fixed { c.size } else { c.size + varied.abs() };
-    modes.contains(&Variation::Random).then_some(size.max(0.05) * weight / 2.0)
+    modes.contains(&Variation::Random).then_some(size.max(Calligraphic::MIN_NIB_SIZE) * weight / 2.0)
 }
 
 /// The nib's angle, roundness and size where the pen recorded `pen`: each value on a mode that
@@ -181,7 +181,7 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
         *v = Calligraphic::moved(i, value, var * (2.0 * p - 1.0));
     }
     let [angle, round, size] = out;
-    [angle, round.clamp(1.0, 100.0), size.max(0.05)]
+    [angle, round.clamp(1.0, 100.0), size.max(Calligraphic::MIN_NIB_SIZE)]
 }
 
 /// The nib where the pen recorded `pen` on a stroke that takes its size from a width profile, before
