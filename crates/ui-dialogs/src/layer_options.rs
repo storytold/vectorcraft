@@ -615,8 +615,8 @@ impl StackDialog for LayerOptionsDialog {
     }
 }
 
-/// Runs the OK Layer Options filed: the command, once the isolation check passes. A refusal keeps the dialog open; any
-/// other command error goes to the status line and closes it.
+/// Runs the OK Layer Options filed: the command, once the isolation check passes. An invalid XML ID refusal keeps
+/// the dialog open for correction; any other command error goes to the status line and closes it.
 pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     // The closed dialog's answer was run when OK was filed.
@@ -645,9 +645,18 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if (cmd != "layer.setProps" || p != opening_params || !value.set.is_empty() || !targets_exist)
                 && let Err(e) = app.run(cmd, p)
             {
+                let invalid_xml_id = vectorcraft_engine::EngineError::BadParams {
+                    cmd: cmd.into(),
+                    msg: "Identify Objects By is XML ID: the name must be a valid XML ID (start with a letter, underscore or colon; no spaces)"
+                        .into(),
+                }
+                .to_string();
+                let refusal = (e == invalid_xml_id).then(|| Label::from(crate::i18n::msg(&e)));
                 app.status(e);
+                refusal.map_or(Ok(()), Err)
+            } else {
+                Ok(())
             }
-            Ok(())
         }
     };
     dialogs.with(|host| {

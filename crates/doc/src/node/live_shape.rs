@@ -674,6 +674,10 @@ pub struct Scaling {
     /// so no single angle describes them. Set for shear operations; every other transform tracks
     /// where it takes the object's x axis, as before.
     pub keep_box_angle: bool,
+    /// The content of an envelope made with a top object that has stayed upright so far, one saved
+    /// before top objects had corner axes ([`crate::live::CornerAxes`]), turns with it from
+    /// here on. Set for edits: art placed to be drawn, as a symbol's, keeps the look it had.
+    pub start_corner_axes: bool,
 }
 
 impl Scaling {

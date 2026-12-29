@@ -1491,9 +1491,8 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let doc = &st.doc;
     let kind = CropKind::of(format);
     let isolated = match kind {
-        CropKind::Plot | CropKind::Drawing => crop_by(doc, &ids, kind).map(|b| (cut_out(doc, &ids, b, "Selection"), b)),
         CropKind::Art => isolated(doc, &ids, "Selection", LinkBase::of(st)),
-        CropKind::Whole => OutputCrops::of(doc, &ids, LinkBase::of(st)).isolated_as(&ids, "Selection", kind),
+        CropKind::Plot | CropKind::Drawing | CropKind::Whole => OutputCrops::of(doc, &ids, LinkBase::of(st)).isolated_as(&ids, "Selection", kind),
     };
     let (mut d, bounds) = isolated
         .or_else(|| {
@@ -1894,13 +1893,9 @@ impl OutputCrops {
         self.isolated_as(ids, name, CropKind::Art)
     }
 
-    /// [`Self::isolated`] with the crop of `kind`. Plots and drawings are measured by the art as it is
-    /// held, without reading placed files back.
+    /// [`Self::isolated`] with the crop of `kind`.
     pub(super) fn isolated_as(&self, ids: &[NodeId], name: &str, kind: CropKind) -> Option<(Document, craft_geom::Rect)> {
-        let bounds = match kind {
-            CropKind::Plot | CropKind::Drawing => crop_by(&self.doc, ids, kind),
-            CropKind::Art | CropKind::Whole => self.crop_as(ids, kind),
-        }?;
+        let bounds = self.crop_as(ids, kind)?;
         Some((cut_out(&self.doc, ids, bounds, name), bounds))
     }
 }
