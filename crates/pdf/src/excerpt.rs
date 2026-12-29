@@ -148,7 +148,7 @@ fn version(file: Source<'_>) -> Option<&[u8]> {
 fn count_pages(file: Source<'_>) -> Step<usize> {
     version(file).ok_or(Stop::Whole)?;
     let table = Table::read(file, MAX_ENTRIES)?;
-    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: MAX_DECODED };
+    let mut objects = PageObjects { file, table: &table, packs: HashMap::new(), room: MAX_DECODED, list_room: MAX_DECODED };
     let catalog = objects.get(table.root)?;
     let (tree, 0) = catalog.pages.ok_or(Stop::Whole)? else { return Err(Stop::Whole) };
     Ok(pages(tree, |number| objects.get((number, 0)).map(|object| object.kind))?.len())
@@ -686,6 +686,12 @@ impl Object {
         value.refs(&[], &mut refs);
         Some(Self { kind, pages: reference(value, b"Pages"), refs: refs.into() })
     }
+
+    /// The bytes of its lists.
+    fn list_bytes(&self) -> usize {
+        let kids = if let Kind::Tree(kids) = &self.kind { size_of_val(&**kids) } else { 0 };
+        size_of_val(&*self.refs).saturating_add(kids)
+    }
 }
 
 type Objects = HashMap<u32, Object>;
@@ -811,29 +817,35 @@ impl Pack {
     }
 
     /// Reads one object at its index and verifies its number. An offset that `read` holds isn't read again,
-    /// however many numbers name it.
-    fn object(self, data: &[u8], index: &[(i64, usize)], number: u32, at: u32, read: &mut AtOffsets) -> Option<Object> {
+    /// however many numbers name it. One whose lists take more than the `room` left isn't held: every number
+    /// can have an offset of its own that leads to one long object.
+    fn object(self, data: &[u8], index: &[(i64, usize)], number: u32, at: u32, (read, room): (&mut AtOffsets, &mut usize)) -> Option<Object> {
         let &(own, offset) = index.get(usize::try_from(at).ok()?)?;
         if own != i64::from(number) {
             return None;
         }
-        let object = match read.entry(offset) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Object::of(&Lexer::at(data, self.first.checked_add(offset)?).object(0)?)?),
-        };
-        Some(object.clone())
+        if let Some(object) = read.get(&offset) {
+            return Some(object.clone());
+        }
+        let object = Object::of(&Lexer::at(data, self.first.checked_add(offset)?).object(0)?)?;
+        if let Some(left) = room.checked_sub(object.list_bytes()) {
+            *room = left;
+            read.insert(offset, object.clone());
+        }
+        Some(object)
     }
 
     /// Reads the objects `wanted`, by number and index, from the decoded stream.
     fn objects(self, data: &[u8], wanted: &[(u32, u32)]) -> Step<Vec<(u32, Object)>> {
         let index = self.index(data)?;
-        let mut read = AtOffsets::new();
+        // The caller keeps all of these objects.
+        let (mut read, mut room) = (AtOffsets::new(), usize::MAX);
         wanted
             .iter()
             .enumerate()
             .map(|(row, &(number, at))| {
                 check_row(row)?;
-                self.object(data, &index, number, at, &mut read).map(|object| (number, object)).ok_or(Stop::Whole)
+                self.object(data, &index, number, at, (&mut read, &mut room)).map(|object| (number, object)).ok_or(Stop::Whole)
             })
             .collect()
     }
@@ -894,8 +906,8 @@ struct DecodedPack {
 }
 
 impl DecodedPack {
-    fn object(&mut self, number: u32, at: u32) -> Option<Object> {
-        self.pack.object(&self.data, &self.index, number, at, &mut self.read)
+    fn object(&mut self, number: u32, at: u32, room: &mut usize) -> Option<Object> {
+        self.pack.object(&self.data, &self.index, number, at, (&mut self.read, room))
     }
 }
 
@@ -906,6 +918,8 @@ struct PageObjects<'a, 't> {
     packs: HashMap<u32, DecodedPack>,
     /// This limits how many more decoded stream bytes the cache can hold.
     room: usize,
+    /// The bytes that the lists of the objects held for all the streams may still take.
+    list_room: usize,
 }
 
 impl PageObjects<'_, '_> {
@@ -932,7 +946,7 @@ impl PageObjects<'_, '_> {
                 entry.insert(decoded)
             }
         };
-        decoded.object(number, index).ok_or(Stop::Whole)
+        decoded.object(number, index, &mut self.list_room).ok_or(Stop::Whole)
     }
 
     /// Reads the stream and its length object when the length is indirect.
