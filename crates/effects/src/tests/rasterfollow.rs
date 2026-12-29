@@ -5113,6 +5113,9 @@ fn crop_marks_leave_out_unpainted_characters_that_a_transform_moves() {
     }
 }
 
+/// Makes an object with the given effects.
+type Make<'a> = &'a dyn Fn(Vec<Effect>) -> Node;
+
 /// Crop Marks on an object with a 3D effect, on either side of that effect, go around the art that the
 /// effect builds, as later effects move it: around the original without the copies that a later effect
 /// makes, and around all the copies that an earlier one makes. So do those on a group that holds it.
@@ -5123,13 +5126,18 @@ fn crop_marks_go_around_the_art_of_a_3d_effect() {
     let copies = || transform(json!({"moveH": 300, "copies": 1}));
     let path = |effects: Vec<Effect>| square(398, effects);
     let holder = |effects: Vec<Effect>| group(399, vec![square(398, vec![])], effects);
-    let objects: [(&str, &str, &dyn Fn(Vec<Effect>) -> Node); _] =
+    let objects: [(&str, &str, Make); _] =
         [("path", "shaded", &path), ("group", "shaded", &holder), ("path", "rendered", &path), ("group", "rendered", &holder)];
+    // Turned about the vertical axis, the box shows its front and one side and keeps its height.
+    let turn = 30f64.to_radians();
+    let width = 50.0 * turn.cos() + 60.0 * turn.sin();
     for (kind, mode, object) in objects {
         let render = json!({"mode": mode, "quality": "low"});
-        let solid = || fx("threeD.extrude", json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": render}));
+        let solid = || fx("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 30, "rotationZ": 0, "render": render}));
         let built = crate::three_d_bounds_art_in(Some(&d), &object(vec![solid()])).unwrap().visual_bounds().unwrap();
-        assert!(built.width() > 60.0 && built.height() > 60.0, "the solid of the {kind} is drawn past the 50 pt square: {built:?}");
+        // Seam strokes and whole pixels reach a little past the faces.
+        let near = (built.width() - width).abs() < 2.0 && (built.height() - 50.0).abs() < 2.0;
+        assert!(near, "the {mode} solid of the {kind} is {built:?}, not {width} by 50 pt");
         let by = |x: f64| built + Vec2::new(x, 0.0);
         for (what, effects, want) in [
             ("after the 3D effect", vec![solid(), crop_marks()], built),
@@ -5147,8 +5155,41 @@ fn crop_marks_go_around_the_art_of_a_3d_effect() {
     }
 }
 
+/// Crop Marks on an object with two 3D effects go around the art of the one that is drawn: Revolve, or else
+/// the first one. The other one does not project that art again.
+#[test]
+fn crop_marks_go_around_the_one_3d_effect_that_an_object_draws() {
+    let d = Document::new(800.0, 800.0);
+    let revolve = || fx(crate::REVOLVE, json!({"render": {"mode": "shaded"}}));
+    let extrude = |depth: f64| fx("threeD.extrude", json!({"depth": depth, "rotationX": 0, "rotationY": 30, "rotationZ": 0}));
+    let path = |effects: Vec<Effect>| square(398, effects);
+    let holder = |effects: Vec<Effect>| group(399, vec![square(398, vec![])], effects);
+    let objects: [(&str, Make); _] = [("path", &path), ("group", &holder)];
+    for (kind, object) in objects {
+        for (what, first, second, drawn) in [
+            ("Revolve and Extrude", revolve(), extrude(200.0), revolve()),
+            ("Extrude and Revolve", extrude(200.0), revolve(), revolve()),
+            ("two Extrude effects", extrude(60.0), extrude(200.0), extrude(60.0)),
+        ] {
+            let built = crate::three_d_bounds_art_in(Some(&d), &object(vec![drawn])).unwrap().visual_bounds().unwrap();
+            let both = || vec![first.clone(), second.clone()];
+            let moved = vec![transform(json!({"moveH": 40}))];
+            for (effects, by) in [
+                ([vec![crop_marks()], both()].concat(), 0.0),
+                ([both(), vec![crop_marks()]].concat(), 0.0),
+                ([vec![crop_marks()], both(), moved].concat(), 40.0),
+            ] {
+                let marks = marks_in(&crate::crop_marks_art(Some(&d), &object(effects)).unwrap());
+                let want = framed(built + Vec2::new(by, 0.0), 1.0);
+                assert!(rects_near(&marks, &[want]), "{kind} with {what}, moved by {by}: {marks:?}, not {want:?}");
+            }
+        }
+    }
+}
+
 /// Crop Marks listed before copies stay around the original of an object that a fill's Revolve draws, with
-/// or without an Extrude & Bevel effect on the object, which that Revolve replaces.
+/// or without an Extrude & Bevel effect on the object or after the Revolve on the fill, which that Revolve
+/// replaces.
 #[test]
 fn crop_marks_follow_a_fill_revolve_before_object_copies() {
     let d = Document::new(800.0, 800.0);
@@ -5163,6 +5204,10 @@ fn crop_marks_follow_a_fill_revolve_before_object_copies() {
     let want = [framed(built, 1.0)];
     assert!(rects_near(&visible, &hidden), "marks with visible Extrude {visible:?} differ from marks with hidden Extrude {hidden:?}");
     assert!(rects_near(&visible, &want), "marks {visible:?} should surround the original at {want:?}");
+    let AppearanceItem::Fill(fill) = &mut n.appearance.items[0] else { panic!("expected a fill") };
+    fill.effects.push(fx("threeD.extrude", json!({"depth": 60})));
+    let on_fill = marks_in(&crate::crop_marks_art(Some(&d), &n).unwrap());
+    assert!(rects_near(&on_fill, &want), "marks {on_fill:?} with Extrude on the fill should surround the original at {want:?}");
 }
 
 /// Crop Marks on a symbol instance, and on a group that holds it, go around the symbol's clip group as the

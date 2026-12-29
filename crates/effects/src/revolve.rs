@@ -14,7 +14,7 @@ use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
     Build, Profile, Scope, built_group, is_container, members, object_profile, object_shapes, own_shape, past_effect, profile, reshape_members,
-    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder,
+    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder, without_shown_three_d,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, is_geometry, merged_params};
@@ -1432,7 +1432,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         // effects are told they sit on.
         let originals: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| crate::paints(i)).collect();
         let own = own_shape(n, path, rule, originals.iter().map(|i| (*i).clone()).collect())?;
-        remaining = crate::without_geometry(&own.ran, n.id.0);
+        remaining = without_shown_three_d(crate::without_geometry(&own.ran, n.id.0));
         // The object's Transform effects, applied to the shape above, transform the items' raster
         // effects too.
         let mut items = own.shape.items.clone();
@@ -1456,7 +1456,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                     continue;
                 }
                 if let Some((behind, mut image)) = image {
-                    let effects: Vec<Effect> = later.iter().filter(|e| !is_revolve(&e.id)).cloned().collect();
+                    let effects: Vec<Effect> = later.iter().filter(|e| !crate::is_three_d(&e.id)).cloned().collect();
                     for mut plane in behind {
                         Arc::make_mut(&mut plane).appearance.effects = effects.clone();
                         shadows.push(plane);
@@ -1468,12 +1468,12 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 if crate::solids::renders_wireframe(fx) {
                     let mut art = wire_art(n.id, [(p, rule)], p.bounds()?, fx, fx_options(fx))?;
                     Arc::make_mut(&mut art).appearance.effects =
-                        item.effects().iter().skip(index + 1).filter(|e| !is_revolve(&e.id)).cloned().collect();
+                        item.effects().iter().skip(index + 1).filter(|e| !crate::is_three_d(&e.id)).cloned().collect();
                     children.push(art);
                     continue;
                 }
                 let (mut art, kept) = object_surface(doc, n, &shape, fx, expand, later, &mut copies)?;
-                art.appearance.effects = item.effects().iter().skip(index + 1).filter(|e| !is_revolve(&e.id)).cloned().collect();
+                art.appearance.effects = item.effects().iter().skip(index + 1).filter(|e| !crate::is_three_d(&e.id)).cloned().collect();
                 if let Some(b) = p.bounds()
                     && let Some(mut shadow) = shadow_of(n.id, fx, p, item, b, rule_options(fx, rule), kept).ok()?
                 {
