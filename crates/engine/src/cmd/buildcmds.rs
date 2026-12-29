@@ -442,28 +442,82 @@ enum UnitPart {
 }
 
 /// Clipping path `mask`, showing its fills (`shown.0`) and its strokes (`shown.1`) or not, that clips to the
-/// same region: a fill or stroke whose geometry effect reshapes the region stays, without its paint.
+/// same region. In a group of the pieces that a clipping path paints ([`vectorcraft_doc::NodeExtras::clip_pieces`])
+/// each piece shows them or not. Art that paints nothing as a clipping path, such as any other group, stays
+/// as it is.
 fn mask_showing(mask: &Node, shown: (bool, bool)) -> Node {
-    let reshapes = |i: &AppearanceItem| vectorcraft_render::effects::has_geometry(i.effects());
-    let own_paint = matches!(mask.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    if own_paint && mask.appearance.items.iter().any(reshapes) {
-        let mut n = mask.clone();
-        for item in n.appearance.items.iter_mut().filter(|i| !if i.is_fill() { shown.0 } else { shown.1 }) {
-            *item.paint_mut() = Paint::None;
-            *item.overprint_mut() = false;
-            item.effects_mut().retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
-            match item {
-                AppearanceItem::Fill(f) => f.plate_source = None,
-                AppearanceItem::Stroke(s) => s.plate_source = None,
-            }
+    match &mask.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => piece_showing(mask, shown, Around::default()),
+        NodeKind::Group { clip: false, .. } if mask.extras().clip_pieces => piece_showing(mask, shown, Around::default()),
+        _ => mask.clone(),
+    }
+}
+
+/// The effects on the groups around a piece of a clipping path.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// A geometry effect, which can take the widths of the strokes.
+    reshaped: bool,
+    /// A Pathfinder effect, which can leave out what has no fill.
+    cut: bool,
+}
+
+/// [`mask_showing`] for `piece`, a clipping path that paints or a piece of one. When an effect of a fill or
+/// stroke or of a group around a path takes part in the region, the path's fills and strokes not shown stay
+/// in it without painting. The type path of type goes with the fills, as both paint behind the clipped art.
+fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
+    use vectorcraft_render::effects::{has_geometry, has_pathfinder};
+
+    if matches!(piece.kind, NodeKind::Group { clip: false, .. }) {
+        let around = Around { reshaped: around.reshaped || has_geometry(&piece.appearance.effects), cut: around.cut || has_pathfinder(piece) };
+        let mut n = piece.clone();
+        for child in n.children_mut().into_iter().flatten() {
+            *child = Arc::new(piece_showing(child, shown, around));
         }
         return n;
     }
-    match shown {
-        (true, true) => mask.clone(),
-        (true, false) => mask.only_fills(),
-        (false, true) => mask.only_strokes(),
-        (false, false) => mask.only_fills().only_strokes(),
+    let is_path = matches!(piece.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    if is_path && (around.reshaped || around.cut || piece.appearance.items.iter().any(|i| has_geometry(i.effects()))) {
+        let mut n = piece.clone();
+        for item in n.appearance.items.iter_mut().filter(|i| !if i.is_fill() { shown.0 } else { shown.1 }) {
+            stop_painting(item, around.cut);
+        }
+        return n;
+    }
+    let mut n = match shown {
+        (true, true) => piece.clone(),
+        (true, false) => piece.only_fills(),
+        (false, true) => piece.only_strokes(),
+        (false, false) => piece.only_fills().only_strokes(),
+    };
+    if shown.0
+        && let (NodeKind::Text(copy), NodeKind::Text(own)) = (&mut n.kind, &piece.kind)
+    {
+        copy.type_path_paint.clone_from(&own.type_path_paint);
+    }
+    n
+}
+
+/// Make `item` of a clipping path paint nothing and keep its part in the region. A stroke is hidden with
+/// its paint and width, which an Outline Stroke, Warp or Twist effect takes. With `cut`, a fill keeps its
+/// paint at 0% opacity, as Pathfinder's Remove Unpainted Artwork leaves out what has no visible fill.
+fn stop_painting(item: &mut AppearanceItem, cut: bool) {
+    *item.overprint_mut() = false;
+    item.effects_mut().retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
+    match item {
+        AppearanceItem::Fill(f) => {
+            f.plate_source = None;
+            if cut {
+                f.opacity = 0.0;
+            } else {
+                f.paint = Paint::None;
+            }
+        }
+        AppearanceItem::Stroke(s) => {
+            s.plate_source = None;
+            s.measure_in_clip_fill |= s.visible;
+            s.visible = false;
+        }
     }
 }
 
@@ -1124,6 +1178,85 @@ mod tests {
                 let copy = mask_showing(&mask, shown);
                 assert_eq!((copy.appearance.has_drawn_fill(), copy.appearance.has_drawn_stroke()), shown, "effect on {effect_on}");
                 assert!((region(&copy).x0 - 30.0).abs() < 1e-6, "effect on {effect_on}, {shown:?}: {:?}", region(&copy));
+            }
+        }
+    }
+
+    const SHOWN: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
+
+    /// The pieces that a clipping path paints, at every depth of their group, show only the fills or strokes
+    /// asked for and clip to the same region, also when an effect of the group or of a fill takes the
+    /// strokes' widths, or Divide leaves out what has no fill. A group that paints nothing as a clipping path
+    /// keeps the paint of its members.
+    #[test]
+    fn a_group_of_clipping_pieces_shows_fills_and_strokes_apart() {
+        use kurbo::Shape as _;
+
+        let outline = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 50.0, x + 100.0, 150.0));
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 20.0);
+        let part = Node::path(NodeId(1), outline(200.0), Appearance::default());
+        let mut compound = Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(part)], rule: FillRule::NonZero });
+        compound.appearance = look().into();
+        let nested = Node::group(NodeId(3), vec![Arc::new(compound)]);
+        let path = Node::path(NodeId(4), outline(50.0), look());
+        let plain = Node::group(NodeId(5), vec![Arc::new(path), Arc::new(nested)]);
+        let mut pieces = plain.clone();
+        pieces.extras_mut().clip_pieces = true;
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut outlined = pieces.clone();
+        outlined.appearance.effects.push(effect("path.outlineStroke", json!({})));
+        let mut divided = pieces.clone();
+        divided.appearance.effects.push(effect("pathfinder.divide", json!({"removeUnpainted": true})));
+        let mut path = Node::path(NodeId(4), outline(50.0), look());
+        path.appearance.items.iter_mut().find(|i| i.is_fill()).unwrap().effects_mut().push(effect("path.outlineStroke", json!({})));
+        let mut outlined_fill = Node::group(NodeId(5), vec![Arc::new(path)]);
+        outlined_fill.extras_mut().clip_pieces = true;
+        let region = |n: &Node| vectorcraft_render::effects::clip_outline(n).unwrap().0.bounding_box();
+        let drawn = |part: Option<Node>, draws: fn(&Appearance) -> bool| {
+            let mut found = false;
+            if let Some(part) = part {
+                part.walk(&mut |n| found |= draws(&n.appearance));
+            }
+            found
+        };
+        let masks = [
+            ("no effect", &pieces, 50.0, 300.0),
+            ("Outline Stroke on the group", &outlined, 40.0, 310.0),
+            ("Divide on the group", &divided, 50.0, 300.0),
+            ("Outline Stroke on a fill", &outlined_fill, 40.0, 160.0),
+        ];
+        for (what, mask, left, right) in masks {
+            for shown in SHOWN {
+                let copy = mask_showing(mask, shown);
+                let paint = copy.clip_paint();
+                let paints = (drawn(paint.fill, Appearance::has_drawn_fill), drawn(paint.stroke, Appearance::has_drawn_stroke));
+                assert_eq!(paints, shown, "{what}");
+                let b = region(&copy);
+                assert!((b.x0 - left).abs() < 0.05 && (b.x1 - right).abs() < 0.05, "{what}, {shown:?}: {b:?}");
+            }
+        }
+        assert_eq!(mask_showing(&plain, (false, true)), plain);
+    }
+
+    /// The type path of clipping type, on its own or as a piece, paints with the fills and not again with
+    /// the strokes.
+    #[test]
+    fn the_type_path_of_clipping_type_shows_with_its_fills() {
+        use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+
+        let black = || Paint::solid(Color::BLACK);
+        let style = CharStyle { fill: black(), stroke: black(), stroke_width: 1.0, ..Default::default() };
+        let mut text = TextObject::point(Point::ORIGIN, "Ab", style);
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)) };
+        text.type_path_paint = Some(Box::new(Appearance::basic(black(), Paint::None, 1.0)));
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let mut pieces = Node::group(NodeId(2), vec![Arc::new(text.clone())]);
+        pieces.extras_mut().clip_pieces = true;
+        for mask in [&text, &pieces] {
+            for shown in SHOWN {
+                let paint = mask_showing(mask, shown).clip_paint();
+                let paints = (paint.background.is_some(), paint.fill.is_some(), paint.stroke.is_some());
+                assert_eq!(paints, (shown.0, shown.0, shown.1), "{:?}", mask.id);
             }
         }
     }
