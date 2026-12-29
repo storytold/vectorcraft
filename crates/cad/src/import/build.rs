@@ -8,11 +8,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_dxf::model::EntityRecord;
-use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use kurbo::{BezPath, PathEl};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::node::MAX_READ_NODES;
+use vectorcraft_doc::node::SAVE_LIMITS;
 use vectorcraft_doc::source::{Chunks, need_memory};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
@@ -26,7 +25,7 @@ use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
 use super::xref::not_drawn;
 use crate::dwg::NO_MEMORY;
-use crate::{CAP_HEIGHT, MAX_NEST};
+use crate::{CAP_HEIGHT, MAX_NEST, cap_height};
 
 /// Points per millimetre.
 const PT_PER_MM: f64 = 72.0 / 25.4;
@@ -86,9 +85,6 @@ const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names for each 64 MB of it: the rest are left out";
 const TOO_LARGE_TO_SAVE: &str =
     "the drawing has more objects or path points than VectorCraft reads back from its own files: save a copy in another format, or import less of it";
-/// The object and anchor limits for a saved document in the web app. Desktop saves stay within
-/// the file's per-chunk limits, and opening them requires enough free memory for the read.
-const SAVE_BUDGET: Option<(usize, usize)> = if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, MAX_READ_ANCHORS)) } else { None };
 const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
 const UNCHECKED_COLUMNS: &str =
     "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all for each 64 MB of the drawing is";
@@ -789,7 +785,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// `fit_on_refusal`, a drawing that can't come in at that scale is fitted instead, and the reason
     /// is returned with it.
     pub fn run(self, layout: &LayoutDef, parts: &Parts<'_>, scale: (f64, f64), fit_on_refusal: bool) -> Result<Built, String> {
-        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_BUDGET)
+        self.run_with_save_budget(layout, parts, scale, fit_on_refusal, SAVE_LIMITS)
     }
 
     /// Builds the layout and warns when the finished document has more objects or anchors than
@@ -2345,16 +2341,18 @@ pub(super) fn family_of<'t>(t: &'t TextItem, styles: &'t HashMap<String, String>
 }
 
 /// The type `t` is set in, in the font `family`, at `s` points per drawing unit; its fill is the
-/// default.
+/// default. Its size is the one at which the capitals of the font the drawing names are as high as
+/// the drawing asks ([`cap_height`]); when that font is missing, the size the height is 0.7 of.
 fn char_style(t: &TextItem, family: Option<&str>, s: f64) -> CharStyle {
     let default = CharStyle::default();
-    CharStyle {
+    let mut style = CharStyle {
         font_family: family.map_or_else(|| default.font_family.clone(), str::to_string),
-        size: t.height / CAP_HEIGHT * s,
         h_scale: t.width * 100.0,
         leading: t.leading.map(|l| l * s),
         ..default
-    }
+    };
+    style.size = t.height / cap_height(&style) * s;
+    style
 }
 
 /// The length of `obj`'s longest line in its own space, laid out in its font.
@@ -2366,7 +2364,7 @@ fn longest_line(obj: &TextObject) -> f64 {
 /// The width in drawing units that `t`, set in the font `family`, comes in at; 0 for a height that
 /// is out of range.
 pub(super) fn text_width(t: &TextItem, family: Option<&str>) -> f64 {
-    // Measured at 10 pt, whatever the size of the drawing's units.
+    // Measured at about 10 pt, whatever the size of the drawing's units.
     let s = 10.0 * CAP_HEIGHT / t.height;
     if !(s > 0.0 && s.is_finite()) {
         return 0.0;
@@ -2500,6 +2498,9 @@ fn unique(base: &str, next: &mut HashMap<String, usize>, taken: &HashSet<String>
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::path::MAX_READ_ANCHORS;
+    use vectorcraft_doc::node::MAX_READ_NODES;
+
     use super::*;
 
     const EMPTY: &[u8] = b"  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
@@ -2712,7 +2713,7 @@ mod tests {
         assert!(built.document.native_read_size().1 > 1);
         assert!(built.warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
         // Desktop saves use the file's per-chunk limits.
-        assert_eq!(SAVE_BUDGET.is_none(), !cfg!(target_family = "wasm"));
+        assert_eq!(SAVE_LIMITS.is_none(), !cfg!(target_family = "wasm"));
         assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
     }
 

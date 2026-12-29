@@ -50,8 +50,9 @@ mod copies;
 pub use copies::copy_room_limited;
 pub(crate) use copies::take_copy;
 pub use copies::{
-    CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
-    path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
+    CopiesMade, CopyRoom, EffectCopies, copies_left_out, drawn_anchors, dropping_unused_copies, effect_copies_fit, gradient_lines, own_anchors,
+    paint_lines, path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies,
+    without_copy_room,
 };
 mod expand;
 mod mesh;
@@ -79,12 +80,14 @@ pub use expand::{
     counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
     expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
     expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, fits_copied_path, forget_generation_refusals,
-    generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
-    mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live,
-    undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work,
-    with_placement_work_limiting_copies, without_second_charge, work_left,
+    generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, is_warp_cell, mesh_piece_nodes, mesh_quad_nodes,
+    mesh_warp_cost, mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation,
+    subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work,
+    with_placement_work, with_placement_work_limiting_copies, without_second_charge, work_left,
 };
-pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
+pub use expand::{
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, grown_cell_overlap, shows_hidden_members, with_distorted_repeater_work,
+};
 pub(crate) use expand::{
     TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
     max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
@@ -1872,6 +1875,92 @@ mod tests {
                 let got = warp_piece_corners(&piece).unwrap();
                 let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
                 assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    /// A piece matches a cell, including when the whole group scales. Moving the image can leave a cell
+    /// under the clip, while shrinking the image about the clip's incenter makes the outline too large
+    /// to match.
+    #[test]
+    fn a_warp_cell_is_told_from_a_piece_whose_image_moved() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 400,
+            height: 400,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        let cells = 4;
+        for since in [Affine::IDENTITY, Affine::scale(0.1), Affine::scale(20.0)] {
+            let mut g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), None, None);
+            g.transform(since, true);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let clipped = warp_piece_corners(piece).unwrap();
+                let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                assert!(is_warp_cell(own, clipped), "{since:?}, piece {at}: {clipped:?}");
+                // Two cells to the right, the image is still under the two right columns.
+                let mut moved = own.clone();
+                moved.xf = own.xf * Affine::translate((200.0, 0.0));
+                let covered = at / 2 % cells >= 2;
+                assert_eq!(is_warp_cell(&moved, clipped), covered, "{since:?}, piece {at}: {clipped:?}");
+                let mut shrunk = own.clone();
+                shrunk.xf = shrink_about_incenter(clipped) * own.xf;
+                assert!(!is_warp_cell(&shrunk, clipped), "{since:?}, piece {at}: {clipped:?}");
+            }
+        }
+    }
+
+    /// Scales by 0.6 about the incenter of triangle `t`.
+    fn shrink_about_incenter(t: [Point; 3]) -> Affine {
+        let sides = [0, 1, 2].map(|i| t[(i + 1) % 3].distance(t[(i + 2) % 3]));
+        let perimeter: f64 = sides.iter().sum();
+        let center = t.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+        Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center)
+    }
+
+    /// Every piece of a distorted image's mesh gives the overlap the mesh was cut with, times the
+    /// scale of the group, for small cells and for thin ones whose growth is limited. A piece whose
+    /// image was shrunk about the incenter gives a larger overlap, and one whose image was moved by half a
+    /// cell gives none.
+    #[test]
+    fn pieces_grown_about_their_incenters_share_one_overlap() {
+        let cells = 8;
+        for height in [1.0, 0.01] {
+            let im = crate::ImageObject {
+                key: "pic".into(),
+                width: 100,
+                height: 100,
+                xf: Affine::scale_non_uniform(1.0, height),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            for scale in [0.1, 1.0, 2.0, 20.0] {
+                let mut g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
+                g.transform(Affine::scale(scale), true);
+                let pieces = g.children().unwrap();
+                assert_eq!(pieces.len(), 2 * cells * cells);
+                for (at, piece) in pieces.iter().enumerate() {
+                    let case = format!("height {height}, scale {scale}, piece {at}");
+                    let clipped = warp_piece_corners(piece).unwrap();
+                    let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                    let overlap = grown_cell_overlap(own, clipped).unwrap();
+                    assert!((overlap / scale - 0.5).abs() < 1e-6, "{case}: {overlap}");
+                    let mut shrunk = own.clone();
+                    shrunk.xf = shrink_about_incenter(clipped) * own.xf;
+                    let overlap = grown_cell_overlap(&shrunk, clipped).unwrap();
+                    assert!(overlap / scale > 0.75, "{case}, shrunk: {overlap}");
+                    let mut moved = own.clone();
+                    moved.xf = own.xf * Affine::translate((6.25, 0.0));
+                    assert_eq!(grown_cell_overlap(&moved, clipped), None, "{case}, moved");
+                }
             }
         }
     }
