@@ -507,6 +507,38 @@ fn compared(n: &Node, parent: Option<NodeId>, paths: Vec<BezPath>, next: &mut u6
     out
 }
 
+/// What [`letters_around`] gives.
+type Traced = Result<(Vec<BezPath>, inks::Groups, bool)>;
+
+/// The letters of the first ink in the trace `margin` that lie across the edge of `area`, placed by `xf`. What
+/// `alone`, the trace of the area alone, has of them is taken out of it: a letter cut off at a side of the area is
+/// read from the whole shape. There are none when the traces take different tones as the first ink.
+fn across_in_margin(margin: Traced, alone: &mut Traced, xf: Affine, area: Rect) -> Result<Vec<BezPath>> {
+    let (Ok((read, other, _)), Ok((letters, alone_other, _))) = (margin, alone) else { return Ok(vec![]) };
+    if other.light != alone_other.light {
+        return Ok(vec![]);
+    }
+    let mut across: Vec<BezPath> = read.into_iter().filter(|path| super::lies_across((xf * path.clone()).bounding_box(), area)).collect();
+    let mut points: Vec<(usize, kurbo::Point)> = letters.iter().enumerate().filter_map(|(i, path)| Some((i, inks::ink_point(path)?))).collect();
+    // The crossings are asked for from the top.
+    points.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
+    let mut held = vec![false; letters.len()];
+    for path in &across {
+        vectorcraft_doc::cancel::check()?;
+        let bounds = path.bounding_box();
+        let mut edges = InkEdges::new(path);
+        for (i, at) in points.iter().filter(|(_, at)| bounds.contains(*at)) {
+            if edges.crossings(at.y).filter(|x| *x < at.x).count() % 2 == 1 {
+                held[*i] = true;
+            }
+        }
+    }
+    let mut held = held.into_iter();
+    letters.retain(|_| held.next() != Some(true));
+    across.iter_mut().for_each(|path| path.apply_affine(xf));
+    Ok(across)
+}
+
 /// The letters of image `img` (object `n` of `d`) whose middle lies in `area` (document space), as
 /// [`letters`] gives them, to compare with fonts and not to set as type: their paint is the
 /// default one. Only the pixels under the area and a margin around it are traced, at the image's own
@@ -516,7 +548,8 @@ fn compared(n: &Node, parent: Option<NodeId>, paths: Vec<BezPath>, next: &mut u6
 /// are tried, up to [`MAX_MARGINS`], while either ink goes on past it, unless they hold more than is
 /// traced. Once the first ink stops, wider rounds update only the other ink's groups and stop if
 /// the crop swaps the tones assigned to the two inks or switches between silhouettes and two tones.
-/// When the first margin holds too much and no letter in the area is read, the area is traced alone.
+/// When the first margin holds too much and no letter in the area is read, the area is traced alone, and the
+/// shapes across its edge are those of the margin.
 /// Ink that still goes on past it, or that lies all around the area, is no letter.
 pub(super) fn letters_in_area(
     d: &Document,
@@ -570,11 +603,10 @@ pub(super) fn letters_in_area(
             Ok((read, ..)) => left_out && !read.iter().any(|p| area.contains((xf * p.clone()).bounding_box().center())),
         };
         if round == 0 && fits && around != seen && hidden {
-            margin_across.extend(
-                found.into_iter().flat_map(|(read, ..)| read).map(|path| xf * path).filter(|path| super::lies_across(path.bounding_box(), area)),
-            );
             left_out = false;
-            found = letters_around(&source, seen, seen, tr::MAX_PIXELS, paints_light, &mut left_out);
+            let mut alone = letters_around(&source, seen, seen, tr::MAX_PIXELS, paints_light, &mut left_out);
+            margin_across = across_in_margin(found, &mut alone, xf, area)?;
+            found = alone;
         }
         let (read, other, cut) = match found {
             Err(e) if round == 0 || matches!(e, EngineError::Cancelled) => return Err(e),

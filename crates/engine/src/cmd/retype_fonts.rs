@@ -499,13 +499,9 @@ pub(super) fn rank_pieces(
     read.extend(united.into_iter().filter_map(super::united::United::into_touching));
     let other_count = others.len();
     read.extend(across.into_iter().filter(|part| {
-        let letters = part.centered_letters(area);
-        if letters > room.pieces.saturating_sub(other_count) {
-            limited = true;
-            return false;
-        }
-        room.pieces -= letters;
-        true
+        let fits = room.take_beside(part.centered_letters(area), other_count);
+        limited |= !fits;
+        fits
     }));
     let super::touching::Separated { pieces, from, matches, mut outside, .. } = super::touching::separated(pieces, read, area);
     outside.retain(|i| *i < inside);

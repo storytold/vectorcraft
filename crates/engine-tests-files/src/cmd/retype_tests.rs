@@ -2062,6 +2062,36 @@ fn an_area_over_one_of_two_touching_letters_of_an_image_finds_it() {
     assert!(fonts.contains(&json!({"family": "Source Sans 3", "style": "Regular", "matched": 1})), "{r}");
 }
 
+/// The margin around the area holds more dots than are traced, all of them below the letters, so the area is
+/// traced alone. The o cut off at its side and the o read from the whole "do" are one letter.
+#[test]
+fn a_touching_letter_beside_a_crowded_image_counts_once() {
+    use kurbo::Shape;
+    use vectorcraft_trace::Raster;
+    let mut s = session();
+    let ink = touching_ink(&mut s, &["d", "o"]);
+    let (png, to_pixels) = drawn(&ink, 12.0, 12.0);
+    let word = Raster::decode_to_fit(&png).unwrap();
+    let (w, h) = (word.width, word.height);
+    let page = Raster::from_fn(w + 500, h + 400, |x, y| {
+        let dot = y >= h + 144 && x % 6 < 3 && y % 6 < 3;
+        if x < w && y < h {
+            word.pixel(x, y)
+        } else if dot {
+            [0, 0, 0, 255]
+        } else {
+            [255; 4]
+        }
+    });
+    let (_, img_xf) = placed_image(&mut s, &page.encode_png());
+    let b = ink.bounding_box();
+    let area = (img_xf * to_pixels).transform_rect_bbox(kurbo::Rect::new(b.x1 - 14.0, b.y0 - 2.0, b.x1 + 14.0, b.y1 + 2.0));
+    let r = s.execute("type.retypeScan", &json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]})).unwrap();
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"]), (&json!(1), &json!([0])), "{r}");
+    let fonts = r["groups"][0]["fonts"].as_array().unwrap();
+    assert!(fonts.contains(&json!({"family": "Source Sans 3", "style": "Regular", "matched": 1})), "{r}");
+}
+
 #[test]
 fn letters_that_overlap_deeply_stay_in_the_image() {
     use kurbo::Shape;

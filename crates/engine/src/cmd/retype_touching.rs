@@ -192,6 +192,15 @@ impl Room {
         self.pieces -= taken;
         taken
     }
+
+    /// Takes `letters` more pieces when the room holds all of them beside the `kept` pieces that are still to come.
+    pub(super) fn take_beside(&mut self, letters: usize, kept: usize) -> bool {
+        let fits = letters <= self.pieces.saturating_sub(kept);
+        if fits {
+            self.pieces -= letters;
+        }
+        fits
+    }
 }
 
 /// The unmatched parts of `s` that read as whole glyphs or touching letters, and whether a limit left some

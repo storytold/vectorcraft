@@ -486,6 +486,17 @@ fn area_counts_only_letters_centered_inside_it() {
 }
 
 #[test]
+fn letters_across_an_area_edge_leave_room_for_the_pieces_still_to_come() {
+    let mut room = Room::new(0);
+    room.pieces = 5;
+    // Two letters fit beside three pieces, and one more does not.
+    assert_eq!((room.take_beside(2, 3), room.pieces), (true, 3));
+    assert_eq!((room.take_beside(1, 3), room.pieces), (false, 3));
+    // A shape without a letter in the area takes nothing, also when more pieces are to come than fit.
+    assert_eq!((room.take_beside(0, 4), room.pieces), (true, 3));
+}
+
+#[test]
 fn a_cut_drops_small_contours_at_the_cut_and_keeps_the_dot_and_counter() {
     let mut path = BezPath::new();
     for b in [
