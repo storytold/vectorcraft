@@ -29,8 +29,57 @@ fn each_at<T: Copy>(parts: Vec<(Range<usize>, bool)>, closed: T, open: Vec<T>) -
     })
 }
 
-/// The most edges of a fill beside a click that are looked at one by one ([`StrokeLayer::hits_beside_edges`]).
+/// The most fill edges beside a click to test individually.
 const MOST_EDGES_BESIDE: usize = 16;
+
+/// The sides of the polygon around a click that stands for its tolerance ([`SideNear::lines`]). Its corners are
+/// the tolerance away, and the middles of its sides 0.98 times that.
+const PROBE_SIDES: u32 = 16;
+
+/// The stroke's fill side at a click and the fill edges within its tolerance.
+pub(crate) struct SideNear {
+    p: Point,
+    inside: bool,
+    in_fill: bool,
+    edges: Vec<(PathSeg, f64)>,
+}
+
+impl SideNear {
+    fn new(bp: &BezPath, rule: FillRule, (p, tol): (Point, f64), inside: bool) -> Self {
+        Self { p, inside, in_fill: fill_contains(bp, rule, p), edges: edges_near(bp, p, tol) }
+    }
+
+    fn keeps(&self, bp: &BezPath, rule: FillRule, at: Point) -> bool {
+        let in_fill = if at == self.p { self.in_fill } else { fill_contains(bp, rule, at) };
+        in_fill == self.inside
+    }
+
+    /// Does the stroke's side start next to this point on a fill edge?
+    fn starts(&self, bp: &BezPath, rule: FillRule, at: Point) -> bool {
+        (0..8_i32).any(|k| {
+            let off = Vec2::from_angle(f64::from(k) * std::f64::consts::FRAC_PI_4) * crate::stroke_geometry::PROBE_TOL;
+            self.keeps(bp, rule, at + off)
+        })
+    }
+
+    /// Does the stroke's side reach the click, a polygon corner, or a nearby edge?
+    fn near_side(&self, bp: &BezPath, rule: FillRule, tol: f64) -> bool {
+        self.in_fill == self.inside
+            || (0..PROBE_SIDES).any(|k| self.keeps(bp, rule, probe_corner(self.p, tol, k)))
+            || self.edges.iter().any(|(edge, t)| self.starts(bp, rule, edge.eval(*t)))
+    }
+
+    /// The polygon sides around the click and the straight fill edges within its tolerance.
+    fn lines(&self, tol: f64) -> impl Iterator<Item = Line> + '_ {
+        let p = self.p;
+        let around = (0..PROBE_SIDES).map(move |k| Line::new(probe_corner(p, tol, k), probe_corner(p, tol, k + 1)));
+        around.chain(self.edges.iter().filter_map(move |(edge, t)| line_beside(edge, *t, p, tol)))
+    }
+}
+
+fn probe_corner(p: Point, tol: f64, k: u32) -> Point {
+    p + Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(PROBE_SIDES)) * tol
+}
 
 /// The edges of the fill of `bp` within `tol` of `p`, each with its parameter nearest to `p`: no more than one
 /// past [`MOST_EDGES_BESIDE`].
@@ -155,6 +204,16 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
         out.push((at, dir, true));
     }
     out
+}
+
+/// Is `p` in one of the arrowhead outlines `heads` ([`StrokeLayer::head_outlines`]), or within `tol` of one?
+fn heads_paint_near(heads: &[BezPath], p: Point, tol: f64) -> bool {
+    heads.iter().any(|head| crate::stroke_geometry::paints_near(head, p, tol))
+}
+
+/// Does `line` meet one of the arrowhead outlines `heads` ([`StrokeLayer::head_outlines`])?
+fn heads_meet(heads: &[BezPath], line: Line) -> bool {
+    heads.iter().any(|head| crate::stroke_geometry::segment_meets_outline(head, line))
 }
 
 fn sample_profile(st: &StrokeLayer, profile: &WidthProfile, closed: bool, u: f64) -> (f64, f64) {
@@ -430,9 +489,12 @@ impl StrokeLayer {
                 }
             }
         }
-        for head in pieces.heads {
-            if !head.outline.elements().is_empty() {
-                out = out.union(head.outline.bounding_box());
+        // Heads cut to the inside of the fill stay in the path's bounds, which the box takes in already.
+        if self.open_side(bp) != Some(true) {
+            for head in pieces.heads {
+                if !head.outline.elements().is_empty() {
+                    out = out.union(head.outline.bounding_box());
+                }
             }
         }
         even.map_or(out, |e| out.union(e.inflate(side_max, side_max)))
@@ -440,7 +502,8 @@ impl StrokeLayer {
 
     /// The box this stroke paints along `bp`, whose geometric bounds are `bounds`: the bounds grown
     /// by the body's reach, with the tips of the miter spikes the limit keeps, the corners of
-    /// projecting caps and the outlines of the arrowheads. An open subpath
+    /// projecting caps and the outlines of the arrowheads. The heads of an inside stroke without a
+    /// brush add nothing when the path ends closed, since they are cut to its fill. An open subpath
     /// with butt caps does not reach past its ends, and a bevel does not reach round its corner
     /// ([`Self::body_along`]).
     pub fn bounds_on(&self, bp: &BezPath, bounds: Rect) -> Rect {
@@ -495,9 +558,10 @@ impl StrokeLayer {
 
     /// Does this stroke along `bp` (filled with `rule`) paint within `tol` of `p`? Inside and
     /// outside strokes of closed paths count on their own side only (and within `tol` of the
-    /// path); a width profile counts at the width of every segment that can reach `p`, as the
-    /// wider side of a farther one can paint past the nearest, and at every point of a bending
-    /// curve that `p` is straight across from ([`gap_across`]).
+    /// path), including the arrowheads on open subpaths of a path that ends closed; a width profile
+    /// counts at the width of every segment that can reach `p`, as the wider side of a farther one
+    /// can paint past the nearest, and at every point of a bending curve that `p` is straight
+    /// across from ([`gap_across`]).
     pub fn hits(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
         let reach = self.reach() + tol;
         if self.width.is_nan() || self.width <= 0.0 {
@@ -509,28 +573,86 @@ impl StrokeLayer {
         if !in_box && !self.draws_dots() {
             return false;
         }
-        if in_box && head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_contains(at, out, end, p, tol)) {
-            return true;
-        }
+        let near_head = in_box && head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_contains(at, out, end, p, tol));
         let (els, parts) = (bp.elements(), subpaths(bp));
         let pieces = std::cell::Cell::new(MOST_PIECES);
-        // Open subpaths kept on one side of the path are tested at `p` on that side only. The edges of the fill
-        // near `p` can cut off what they would paint within `tol` of it, so there they are tested without a
-        // tolerance, and then beside those edges.
+        // Open subpaths kept on one side of the path are tested at `p` on that side only, and so are the
+        // arrowheads on their ends. The edges of the fill near `p` can cut off what they would paint within
+        // `tol` of it, so there they are tested without a tolerance, and then beside those edges.
         let side = self.open_side(bp).filter(|_| parts.iter().any(|(_, closed)| !closed));
-        let beside = side.map(|inside| (inside, edges_near(bp, p, tol)));
+        if near_head && side.is_none() {
+            return true;
+        }
+        let beside = side.map(|inside| SideNear::new(bp, rule, (p, tol), inside));
         let open = match &beside {
             None => vec![(p, tol)],
-            Some((inside, _)) if fill_contains(bp, rule, p) != *inside => Vec::new(),
-            Some((_, edges)) => vec![(p, if edges.is_empty() { tol } else { 0.0 })],
+            Some(side) if side.in_fill == side.inside => vec![(p, if side.edges.is_empty() { tol } else { 0.0 })],
+            Some(_) => Vec::new(),
         };
+        if near_head && self.heads_hit_on_side(bp, rule, (p, tol), &self.head_outlines(bp), beside.as_ref()) {
+            return true;
+        }
         let mut places = each_at(parts, (p, tol), open);
         let painted = if in_box {
             self.hits_at(bp, rule, places, &pieces)
         } else {
             places.any(|(r, closed, (p, tol))| self.dot_contains(bp, rule, (&els[r], closed), p, tol))
         };
-        painted || beside.is_some_and(|(inside, edges)| self.hits_beside_edges(bp, rule, (p, tol), (inside, &edges), &pieces))
+        painted || beside.is_some_and(|side| self.hits_beside_edges(bp, rule, (p, tol), &side, &pieces))
+    }
+
+    /// The outlines of the arrowheads this stroke draws along `bp`, before an inside or outside stroke is
+    /// cut to its side of the fill. A custom head can have open contours, which are closed here as its fill
+    /// closes them.
+    fn head_outlines(&self, bp: &BezPath) -> Vec<BezPath> {
+        let heads = crate::arrow::stroke_pieces(bp, self).heads;
+        heads
+            .iter()
+            .filter(|head| !head.outline.elements().is_empty())
+            .map(|head| crate::hit::close_open_subpaths(&head.outline).into_owned())
+            .collect()
+    }
+
+    /// Do the heads paint within `tol` of `p` after clipping to the stroke's fill side?
+    /// Pass `side` when the nearby fill edges and the click's side are already known.
+    pub(crate) fn heads_hit_on_side(&self, bp: &BezPath, rule: FillRule, (p, tol): (Point, f64), heads: &[BezPath], side: Option<&SideNear>) -> bool {
+        if heads.is_empty() {
+            return false;
+        }
+        let local;
+        let side = match side {
+            Some(side) => side,
+            None => {
+                let Some(inside) = self.open_side(bp) else { return heads_paint_near(heads, p, tol) };
+                local = SideNear::new(bp, rule, (p, tol), inside);
+                &local
+            }
+        };
+        if side.edges.is_empty() {
+            return side.in_fill == side.inside && heads_paint_near(heads, p, tol);
+        }
+        if side.in_fill == side.inside && heads_paint_near(heads, p, 0.0) {
+            return true;
+        }
+        let rounding = tol.min(crate::stroke_geometry::PROBE_TOL);
+        if side.edges.len() > MOST_EDGES_BESIDE && tol > rounding {
+            return heads_paint_near(heads, p, tol) && side.near_side(bp, rule, tol);
+        }
+        // Each subpath gets its own nearest point so a nearer part that was clipped cannot hide another.
+        let nearest = heads.iter().flat_map(|head| {
+            subpaths(head).into_iter().filter_map(move |(r, _)| nearest_on_path(craft_geom::kurbo::segments(head.elements()[r].iter().copied()), p))
+        });
+        if nearest.filter(|at| at.distance(p) <= tol).any(|at| side.keeps(bp, rule, at)) {
+            return true;
+        }
+        if side.edges.iter().map(|(edge, t)| edge.eval(*t)).any(|at| heads_paint_near(heads, at, rounding) && side.starts(bp, rule, at)) {
+            return true;
+        }
+        tol > rounding
+            && side.lines(tol).any(|line| {
+                heads_meet(heads, line)
+                    && crate::stroke_geometry::probe_on_side(line, bp, rule, side.inside).0.into_iter().any(|part| heads_meet(heads, part))
+            })
     }
 
     /// Does this stroke along `bp` (filled with `rule`) paint any of the subpaths in `places` within the
@@ -669,23 +791,13 @@ impl StrokeLayer {
         false
     }
 
-    /// Does this stroke paint an open subpath kept on the side `inside` of `bp` ([`Self::open_side`]) within
-    /// `tol` of `p`, where `edges` of the fill are within `tol` too ([`edges_near`])? What an edge cuts off can
-    /// be nearer to `p` than what is left, so the distance to the whole stroke does not tell. Paint within
-    /// `tol` of `p` runs out of that distance, ends at an edge, or is all that a subpath paints. So these are
-    /// tested on the stroke's side: the sides of a polygon around `p`, with corners `tol` from it and the
-    /// middles of its sides 0.98 times that; the edges ([`line_beside`]); and the point up to `tol` from `p`
-    /// towards the nearest point of each subpath. With more than [`MOST_EDGES_BESIDE`] edges the distance to
-    /// the whole stroke decides where any of the stroke's side is near.
-    fn hits_beside_edges(
-        &self,
-        bp: &BezPath,
-        rule: FillRule,
-        (p, tol): (Point, f64),
-        (inside, edges): (bool, &[(PathSeg, f64)]),
-        pieces: &std::cell::Cell<usize>,
-    ) -> bool {
-        const SIDES: u32 = 16;
+    /// Do the open subpaths paint within `tol` of `p` on the stroke's side of nearby fill edges?
+    /// Test toward each subpath, along the edges, and around the tolerance polygon. With more than
+    /// [`MOST_EDGES_BESIDE`] edges, test the distance to the uncut stroke and whether its side is near.
+    fn hits_beside_edges(&self, bp: &BezPath, rule: FillRule, (p, tol): (Point, f64), side: &SideNear, pieces: &std::cell::Cell<usize>) -> bool {
+        if side.edges.is_empty() {
+            return false;
+        }
         // The open subpaths are as wide as the stroke of a closed path ([`Self::body_on`]), and [`Self::reach`]
         // of an inside one is less: a projecting cap and a miter go as far past it as past any other stroke.
         let miter = if self.join == LineJoin::Miter { self.miter_limit } else { 1.0 };
@@ -695,49 +807,34 @@ impl StrokeLayer {
             let bounds = segments(&els[r.clone()]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
             bounds.is_none_or(|b| b.inflate(reach, reach).contains(p))
         };
-        if edges.is_empty() {
-            return false;
-        }
         let open: Vec<_> = subpaths(bp).into_iter().filter(|(r, closed)| !closed && near(r)).map(|(r, _)| r).collect();
         let painted = |r: &Range<usize>, at: Point, tol: f64| self.hits_at(bp, rule, std::iter::once((r.clone(), false, (at, tol))), pieces);
         // The stroke is asked before the side everywhere, which takes in the whole path.
         let rounding = tol.min(crate::stroke_geometry::PROBE_TOL);
-        // A point of an edge counts where the side starts there: next to it in any direction.
-        let starts = |at: Point| {
-            (0..8_i32).any(|k| fill_contains(bp, rule, at + Vec2::from_angle(f64::from(k) * std::f64::consts::FRAC_PI_4) * 1e-6) == inside)
-        };
-        let corner = |k: u32| p + Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(SIDES)) * tol;
-        if edges.len() > MOST_EDGES_BESIDE && tol > rounding {
-            let near_side = || {
-                fill_contains(bp, rule, p) == inside
-                    || (0..SIDES).any(|k| fill_contains(bp, rule, corner(k)) == inside)
-                    || edges.iter().any(|(edge, t)| starts(edge.eval(*t)))
-            };
-            return open.iter().any(|r| painted(r, p, tol)) && near_side();
+        if side.edges.len() > MOST_EDGES_BESIDE && tol > rounding {
+            return open.iter().any(|r| painted(r, p, tol)) && side.near_side(bp, rule, tol);
         }
         let towards = |r: &Range<usize>| {
-            let points = segments(&els[r.clone()]).into_iter().map(|seg| seg.eval(nearest_point(&seg, p).t));
-            let nearest = points.min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p))).or_else(|| els[r.start].end_point())?;
+            let nearest = nearest_on_path(segments(&els[r.clone()]), p).or_else(|| els[r.start].end_point())?;
             let d = nearest.distance(p);
             Some(if d <= tol { nearest } else { p + (nearest - p) * (tol / d) })
         };
-        if open.iter().any(|r| towards(r).is_some_and(|at| painted(r, at, rounding) && fill_contains(bp, rule, at) == inside)) {
+        if open.iter().any(|r| towards(r).is_some_and(|at| painted(r, at, rounding) && side.keeps(bp, rule, at))) {
             return true;
         }
-        let on_edge = |at: Point| open.iter().any(|r| painted(r, at, rounding)) && starts(at);
-        if edges.iter().any(|(edge, t)| on_edge(edge.eval(*t))) {
+        let on_edge = |at: Point| open.iter().any(|r| painted(r, at, rounding)) && side.starts(bp, rule, at);
+        if side.edges.iter().any(|(edge, t)| on_edge(edge.eval(*t))) {
             return true;
         }
         if tol <= rounding {
             return false;
         }
-        let around = (0..SIDES).map(|k| Line::new(corner(k), corner(k + 1)));
-        let lines: Vec<Line> = around.chain(edges.iter().filter_map(|(edge, t)| line_beside(edge, *t, p, tol))).collect();
+        let lines: Vec<Line> = side.lines(tol).collect();
         let whole = lines.iter().flat_map(|line| open.iter().map(move |r| (r.clone(), false, *line)));
         if !self.probes_hit(bp, rule, whole, None) {
             return false;
         }
-        let parts = lines.iter().flat_map(|line| crate::stroke_geometry::probe_on_side(*line, bp, rule, inside).0);
+        let parts = lines.iter().flat_map(|line| crate::stroke_geometry::probe_on_side(*line, bp, rule, side.inside).0);
         self.probes_hit(bp, rule, parts.flat_map(|part| open.iter().map(move |r| (r.clone(), false, part))), None)
     }
 
@@ -762,21 +859,18 @@ impl StrokeLayer {
         (half, region.filter(|_| closed))
     }
 
-    /// The subpaths of `bp` (filled with `rule`) with the parts of `probe` that can cross what this stroke
-    /// paints along them: all of it, or for an open subpath kept on one side of `bp`
-    /// ([`Self::open_side`]) the parts on that side. The points are those where `probe` can only touch that
-    /// side, for [`Self::touched`].
-    fn probes(&self, bp: &BezPath, rule: FillRule, probe: Line) -> (impl Iterator<Item = (Range<usize>, bool, Line)>, Vec<Point>) {
-        let parts = subpaths(bp);
-        let (open, touches) = match self.open_side(bp) {
-            Some(inside) if parts.iter().any(|(_, closed)| !closed) => crate::stroke_geometry::probe_on_side(probe, bp, rule, inside),
+    /// The parts of `probe` that can cross what this stroke paints along the open subpaths of `bp` (filled with
+    /// `rule`): all of it, or for a stroke that keeps them on one side of `bp` ([`Self::open_side`]) the parts
+    /// on that side. The points are those where `probe` can only touch that side, for [`Self::touched`].
+    fn open_parts(&self, bp: &BezPath, rule: FillRule, probe: Line) -> (Vec<Line>, Vec<Point>) {
+        match self.open_side(bp) {
+            Some(inside) if subpaths(bp).iter().any(|(_, closed)| !closed) => crate::stroke_geometry::probe_on_side(probe, bp, rule, inside),
             _ => (vec![probe], Vec::new()),
-        };
-        (each_at(parts, probe, open), touches)
+        }
     }
 
     /// Does this stroke paint an open subpath of `bp` (filled with `rule`) at any of `touches`
-    /// ([`Self::probes`])? The points are on the edge of the stroke's side, but for rounding.
+    /// ([`Self::open_parts`])? The points are on the edge of the stroke's side, but for rounding.
     fn touched(&self, bp: &BezPath, rule: FillRule, touches: &[Point]) -> bool {
         let pieces = std::cell::Cell::new(MOST_PIECES_ALONG);
         let open = || subpaths(bp).into_iter().filter(|(_, closed)| !closed);
@@ -801,22 +895,41 @@ impl StrokeLayer {
             if !self.draws_dots() {
                 return false;
             }
-            let (mut probes, touches) = self.probes(bp, rule, probe);
-            return probes.any(|(r, closed, line)| self.dot_hits_segment(bp, rule, (&els[r], closed), line.p0, line.p1, &line))
+            let (open, touches) = self.open_parts(bp, rule, probe);
+            return each_at(subpaths(bp), probe, open)
+                .any(|(r, closed, line)| self.dot_hits_segment(bp, rule, (&els[r], closed), line.p0, line.p1, &line))
                 || self.touched(bp, rule, &touches);
         }
         if self.hits(bp, rule, a, 0.0) || self.hits(bp, rule, b, 0.0) {
             return true;
         }
-        if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_hits_segment(at, out, end, a, b, &probe)) {
+        let (open, touches) = self.open_parts(bp, rule, probe);
+        if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_hits_segment(at, out, end, a, b, &probe))
+            && self.heads_meet_on_side(bp, rule, probe, (&open, &touches))
+        {
             return true;
         }
-        let (probes, touches) = self.probes(bp, rule, probe);
-        self.probes_hit(bp, rule, probes, Some(probe)) || self.touched(bp, rule, &touches)
+        self.probes_hit(bp, rule, each_at(subpaths(bp), probe, open), Some(probe)) || self.touched(bp, rule, &touches)
+    }
+
+    /// Does `probe`, which runs through the space of an arrowhead of this stroke along `bp`, meet what is left
+    /// of the heads on the stroke's side of `bp` (filled with `rule`)? `parts` and `touches` are where `probe`
+    /// is on that side ([`Self::open_parts`]). Heads that are not cut to a side ([`Self::open_side`]) count
+    /// wherever their space is.
+    fn heads_meet_on_side(&self, bp: &BezPath, rule: FillRule, probe: Line, (parts, touches): (&[Line], &[Point])) -> bool {
+        let Some(inside) = self.open_side(bp) else { return true };
+        let heads = self.head_outlines(bp);
+        if !heads_meet(&heads, probe) {
+            return false;
+        }
+        let touched = |at: Point| heads_paint_near(&heads, at, crate::stroke_geometry::PROBE_TOL);
+        parts.iter().any(|part| heads_meet(&heads, *part))
+            || touches.iter().any(|at| touched(*at))
+            || crate::stroke_geometry::ends_at_side(probe, bp, rule, inside).any(touched)
     }
 
     /// Does this stroke along `bp` (filled with `rule`) paint any of the subpaths in `probes` anywhere along
-    /// the line given with it ([`Self::probes`])? The ends of `tested` were tested before.
+    /// the line given with it ([`Self::open_parts`])? The ends of `tested` were tested before.
     fn probes_hit(&self, bp: &BezPath, rule: FillRule, probes: impl Iterator<Item = (Range<usize>, bool, Line)>, tested: Option<Line>) -> bool {
         let els = bp.elements();
         let dash_caps = match self.cap {
@@ -1941,6 +2054,11 @@ fn nearest_on(seg: &PathSeg, p: Point) -> craft_geom::kurbo::Nearest {
     #[cfg(test)]
     SEGMENT_CHECKS.with(|checks| checks.set(checks.get() + 1));
     nearest_point(seg, p)
+}
+
+/// The nearest point of any of the subpath's segments.
+fn nearest_on_path(segs: impl IntoIterator<Item = PathSeg>, p: Point) -> Option<Point> {
+    segs.into_iter().map(|seg| seg.eval(nearest_point(&seg, p).t)).min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
 }
 
 /// The point of `seg` nearest to `p`. Close to an end with a handle on it, a curve moves so little that
@@ -4569,6 +4687,180 @@ mod tests {
                 (stroke(40.0, |s| (s.cap, s.align) = (LineCap::Butt, align)).bounds_on(&bp, bounds), bounds.inflate(grown, grown));
             let off = [found.x0 - expected.x0, found.y0 - expected.y0, found.x1 - expected.x1, found.y1 - expected.y1];
             assert!(off.into_iter().map(f64::abs).fold(0.0, f64::max) < 1e-9, "{align:?}, {grown} pt: {found:?}");
+        }
+    }
+
+    /// A 10 pt stroke with butt caps on the side `align`, with triangles 120 pt long and 120 pt wide on the ends
+    /// that `ends` names (start, end). They run on 60 pt past those ends.
+    fn with_triangles(align: StrokeAlign, ends: (bool, bool)) -> StrokeLayer {
+        stroke(10.0, |s| {
+            (s.cap, s.align, s.arrow_scale) = (LineCap::Butt, align, (300.0, 300.0));
+            (s.start_arrow, s.end_arrow) = (ends.0.then_some(Arrowhead::Triangle), ends.1.then_some(Arrowhead::Triangle));
+        })
+    }
+
+    /// The arrowhead of a line that runs 5 pt inside the top edge of a closed rectangle at the end of the path
+    /// is cut along that edge. Clicks on an inside or outside stroke hit the part that is left and miss the
+    /// rest. The box of an inside stroke stays in the path's bounds, and that of an outside one takes in the head.
+    #[test]
+    fn clicks_and_boxes_leave_out_the_part_of_an_arrowhead_that_the_fill_cuts_off() {
+        let line = polyline(&[(100.0, 0.0), (0.0, 0.0)]);
+        let rectangle = closed_polyline(&[(-200.0, -5.0), (300.0, -5.0), (300.0, 200.0), (-200.0, 200.0)]);
+        let joined = |parts: [&BezPath; 2]| BezPath::from_vec(parts.iter().flat_map(|part| part.elements().iter().copied()).collect());
+        let bp = joined([&line, &rectangle]);
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            let (st, what) = (with_triangles(align, (true, false)), format!("{align:?}"));
+            let drawn = crate::stroke_geometry::outline_region(&PathData::from_bezpath(&bp), FillRule::NonZero, &st).to_bezpath();
+            let (mut painted, mut bare) = (0, 0);
+            // The head's box, x 40 to 160 and y -60 to 60, and past it.
+            for (i, j) in (0..20_i32).flat_map(|i| (0..20_i32).map(move |j| (i, j))) {
+                let p = Point::new(30.0 + 7.3 * f64::from(i), -70.0 + 7.1 * f64::from(j));
+                // Points near an edge of the drawn stroke are left out.
+                if craft_geom::hit::stroke_contains(&drawn, 0.0, 0.6, p) {
+                    continue;
+                }
+                let inside = fill_contains(&drawn, FillRule::NonZero, p);
+                *(if inside { &mut painted } else { &mut bare }) += 1;
+                check_click(&bp, &st, (p.x, p.y), inside, &what);
+            }
+            assert!(painted > 30 && bare > 100, "{what}: {painted} painted, {bare} bare");
+            // A line across the lower half of the head, one across the upper half, and one through both.
+            let hits = |a: (f64, f64), b: (f64, f64)| st.hits_segment(&bp, FillRule::NonZero, a.into(), b.into());
+            assert_eq!(hits((20.0, 40.0), (180.0, 40.0)), align == StrokeAlign::Inside, "{what}: across the lower half");
+            assert_eq!(hits((20.0, -40.0), (180.0, -40.0)), align == StrokeAlign::Outside, "{what}: across the upper half");
+            assert!(hits((70.0, -90.0), (70.0, 90.0)), "{what}: through both halves");
+            let (bounds, found) = (bp.bounding_box(), st.bounds_on(&bp, bp.bounding_box()));
+            if align == StrokeAlign::Inside {
+                assert_eq!(found, bounds, "an inside stroke");
+            } else {
+                assert!((found.y0 + 60.0).abs() < 1e-9, "an outside stroke: {found:?}");
+            }
+        }
+        // Where the line ends the path, its stroke is centered and the whole head is drawn.
+        let open_end = joined([&rectangle, &line]);
+        for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+            // The end arrow is on the last subpath, which ends at (0, 0), and points to the left.
+            let st = with_triangles(align, (false, true));
+            for y in [-40.0, 40.0] {
+                check_click(&open_end, &st, (50.0, y), true, &format!("{align:?}, the line last"));
+            }
+            assert!((st.bounds_on(&open_end, open_end.bounding_box()).y0 + 60.0).abs() < 1e-9, "{align:?}, the line last");
+        }
+    }
+
+    /// A Tip-aligned arrowhead is cut to the stroke's side as well.
+    #[test]
+    fn clicks_miss_the_part_of_a_tip_aligned_arrowhead_that_the_fill_cuts_off() {
+        let mut bp = polyline(&[(200.0, 0.0), (0.0, 0.0)]);
+        let rectangle = closed_polyline(&[(-200.0, -5.0), (300.0, -5.0), (300.0, 200.0), (-200.0, 200.0)]);
+        bp.extend(rectangle.elements().iter().copied());
+        for (align, y) in [(StrokeAlign::Inside, 40.0), (StrokeAlign::Outside, -40.0)] {
+            let st = StrokeLayer { arrow_align: ArrowAlign::Tip, ..with_triangles(align, (true, false)) };
+            check_click(&bp, &st, (90.0, y), true, &format!("{align:?}: the part that is left"));
+            check_click(&bp, &st, (90.0, -y), false, &format!("{align:?}: the part cut off"));
+        }
+    }
+
+    /// Clicks near an edge of the fill that has no stroke of its own hit the arrowhead cut along it only within
+    /// their tolerance of what is left of the head.
+    #[test]
+    fn clicks_near_an_edge_hit_the_arrowhead_cut_along_it() {
+        // The head's tip is at y = -120, and the fill is cut off at y = -90, where the head is 30 pt wide.
+        let mut bp = polyline(&[(0.0, -60.0), (0.0, 200.0)]);
+        let open = polyline(&[(200.0, -90.0), (200.0, 300.0), (-200.0, 300.0), (-200.0, -90.0)]);
+        bp.extend(open.elements().iter().copied());
+        // The distant square makes inside alignment apply to the whole path.
+        let square = closed_polyline(&[(2000.0, 2000.0), (2100.0, 2000.0), (2100.0, 2100.0), (2000.0, 2100.0)]);
+        bp.extend(square.elements().iter().copied());
+        let st = with_triangles(StrokeAlign::Inside, (true, false));
+        for (p, painted) in [
+            ((0.0, -89.95), true),
+            ((0.0, -90.05), true),
+            ((10.0, -90.05), true),
+            ((0.0, -90.2), false),
+            ((0.0, -110.0), false),
+            ((20.0, -90.05), false),
+        ] {
+            assert_eq!(st.hits(&bp, FillRule::NonZero, Point::from(p), 0.1), painted, "{p:?}");
+        }
+        // At y = -90 the head spans x = -15 to 15. A line from below hits that span at the edge
+        // or 5e-7 pt short of it (PROBE_TOL is 1e-6). A 1 pt gap or x = 20 misses.
+        let outside = with_triangles(StrokeAlign::Outside, (true, false));
+        for (x, end, painted) in [(0.0, -90.0, true), (0.0, -90.0 + 5e-7, true), (0.0, -89.0, false), (20.0, -90.0, false)] {
+            let line = (Point::new(x, -80.0), Point::new(x, end));
+            assert_eq!(outside.hits_segment(&bp, FillRule::NonZero, line.0, line.1), painted, "to ({x}, {end})");
+        }
+    }
+
+    /// Past the limit on edges tested one by one, a hit needs a nearby head and a nearby kept fill side.
+    #[test]
+    fn clicks_near_many_edges_can_hit_only_the_arrowhead() {
+        let mut bp = polyline(&[(0.0, -60.0), (0.0, 200.0)]);
+        let open = polyline(&[(200.0, -90.0), (200.0, 300.0), (-200.0, 300.0), (-200.0, -90.0)]);
+        for _ in 0..18 {
+            bp.extend(open.elements().iter().copied());
+        }
+        let square = closed_polyline(&[(2000.0, 2000.0), (2100.0, 2000.0), (2100.0, 2100.0), (2000.0, 2100.0)]);
+        bp.extend(square.elements().iter().copied());
+        let st = with_triangles(StrokeAlign::Inside, (true, false));
+        let tol = 0.1;
+        for (x, painted) in [(0.0, true), (20.0, false)] {
+            // The 18 closing edges at y = -90 are 0.05 pt away. The stem ends 30.05 pt away in y,
+            // and the other bodies are farther. The head reaches the edge at x = 0, but stays
+            // within |x| <= 15.025 throughout the tolerance band in y.
+            let p = Point::new(x, -90.05);
+            assert!(edges_near(&bp, p, tol).len() > MOST_EDGES_BESIDE);
+            assert_eq!(st.hits(&bp, FillRule::NonZero, p, tol), painted, "{p:?}");
+        }
+        // The coincident fills cancel under EvenOdd, including where the uncut head covers the click.
+        assert!(!st.hits(&bp, FillRule::EvenOdd, Point::new(0.0, -90.05), tol));
+    }
+
+    /// A custom head whose outline is left open is filled as if it were closed, and clicks hit within their
+    /// tolerance of the side that closes it.
+    #[test]
+    fn clicks_hit_beside_the_open_side_of_a_custom_arrowhead() {
+        let mut bp = polyline(&[(0.0, 0.0), (100.0, 0.0)]);
+        let rectangle = closed_polyline(&[(-200.0, -200.0), (200.0, -200.0), (200.0, 200.0), (-200.0, 200.0)]);
+        bp.extend(rectangle.elements().iter().copied());
+        // The tip is at x = -60, and the open side runs along x = 60 from y = -60 to 60.
+        let outline = PathData::from_bezpath(&polyline(&[(4.0, 2.0), (0.0, 0.0), (4.0, -2.0)]));
+        let mut st = with_triangles(StrokeAlign::Inside, (true, false));
+        st.start_arrow = Some(Arrowhead::Custom(std::sync::Arc::new(crate::CustomArrowhead::new("Open".into(), outline))));
+        for (x, painted) in [(59.95, true), (60.05, true), (60.2, false)] {
+            assert_eq!(st.hits(&bp, FillRule::NonZero, Point::new(x, 40.0), 0.1), painted, "x = {x}");
+        }
+    }
+
+    /// A custom head without an outline draws nothing.
+    #[test]
+    fn an_empty_arrowhead_adds_no_hit_past_a_butt_cap() {
+        let mut bp = polyline(&[(0.0, 0.0), (100.0, 0.0)]);
+        let rectangle = closed_polyline(&[(-200.0, -200.0), (200.0, -200.0), (200.0, 200.0), (-200.0, 200.0)]);
+        bp.extend(rectangle.elements().iter().copied());
+        let mut st = with_triangles(StrokeAlign::Inside, (true, false));
+        let p = Point::new(-1.0, 0.0);
+        assert!(st.hits(&bp, FillRule::NonZero, p, 0.1));
+        st.start_arrow = Some(Arrowhead::Custom(std::sync::Arc::new(crate::CustomArrowhead::new("Empty".into(), PathData::default()))));
+        assert!(!st.hits(&bp, FillRule::NonZero, p, 0.1));
+    }
+
+    /// A click near a head of two bars hits the bar that is left where the fill cuts off the other, nearer one.
+    #[test]
+    fn clicks_hit_the_bar_that_is_left_past_the_one_the_fill_cuts_off() {
+        // The fill is cut off at y = -90, between the bars: one ends at y = -98.75, and the other is 120 pt wide
+        // from y = -76.25 on.
+        let mut bp = polyline(&[(0.0, -110.0), (0.0, 200.0)]);
+        let open = polyline(&[(200.0, -90.0), (200.0, 300.0), (-200.0, 300.0), (-200.0, -90.0)]);
+        bp.extend(open.elements().iter().copied());
+        let square = closed_polyline(&[(2000.0, 2000.0), (2100.0, 2000.0), (2100.0, 2100.0), (2000.0, 2100.0)]);
+        bp.extend(square.elements().iter().copied());
+        let st = StrokeLayer { start_arrow: Some(Arrowhead::DoubleBar), ..with_triangles(StrokeAlign::Inside, (true, false)) };
+        let tol = 14.5;
+        for (distance, painted) in [(0.99 * tol, true), (1.01 * tol, false)] {
+            // Straight out from the middle of a side of the polygon that the tolerance is tested along.
+            let p = Point::new(60.0, -76.25) - Vec2::from_angle(101.25_f64.to_radians()) * distance;
+            assert_eq!(st.hits(&bp, FillRule::NonZero, p, tol), painted, "{distance} pt from the bar");
         }
     }
 
