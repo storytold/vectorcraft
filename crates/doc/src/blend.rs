@@ -2473,11 +2473,17 @@ fn anchor_fractions(sp: &SubPath) -> Option<Vec<f64>> {
 /// that both land on one anchor are always merged before they can duplicate it.
 const ANCHOR_STATION_TOL: f64 = 1e-5;
 
+/// How far apart two station fractions can be and still merge into one cluster. A hair under twice
+/// [`ANCHOR_STATION_TOL`] so a cluster midpoint can never land exactly the snap distance from an
+/// anchor, where rounding between the measured positions and `fraction * total` could miss the snap
+/// and lose that anchor.
+const STATION_MERGE: f64 = 2.0 * ANCHOR_STATION_TOL * (1.0 - 1e-12);
+
 /// The fractions along two open contours where both need an anchor: the union of their own, clustered
 /// so a cluster never holds two anchors of the same key; `None` where either contour has no length
 /// or no safe station list exists.
 fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
-    const MERGE: f64 = 2.0 * ANCHOR_STATION_TOL;
+    const MERGE: f64 = STATION_MERGE;
     let mut tagged: Vec<(f64, bool)> =
         anchor_fractions(a)?.into_iter().map(|f| (f, false)).chain(anchor_fractions(b)?.into_iter().map(|f| (f, true))).collect();
     tagged.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -2508,12 +2514,12 @@ fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
 /// bounding box, before its station intervals are split. A segment's own control offset tends to
 /// `len/3·T` as its interval shrinks, which is exactly the canonical handle [`lerp_hermite`] uses,
 /// so refinement makes the steps approach the keys as `t -> 0` and `t -> 1`.
-const REFINE_HANDLE_TOL: f64 = 1e-3;
+const REFINE_HANDLE_TOL: f64 = 1e-4;
 /// Rounds of station refinement, bounding how many anchors a Hermite pair can grow.
-const REFINE_ROUNDS: usize = 4;
+const REFINE_ROUNDS: usize = 5;
 /// Refinement grows a pair's stations by at most this multiple of their first count, so preparing
 /// a blend stays bounded even on long paths; the contour budget still applies.
-const REFINE_GROWTH: usize = 16;
+const REFINE_GROWTH: usize = 32;
 
 /// The diagonal of `sp`'s control hull: the scale its reconstruction error is measured against.
 fn path_size(sp: &SubPath) -> f64 {
@@ -2529,28 +2535,34 @@ fn path_size(sp: &SubPath) -> f64 {
 /// there and otherwise the one ending there, matching how [`lerp_hermite`] reads handles.
 fn locate_on(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool) -> Option<(usize, f64)> {
     let segments = sp.segment_count();
+    if segments == 0 {
+        return None;
+    }
     let last = *positions.last()?;
     let s = s.clamp(0.0, last);
     let snap = ANCHOR_STATION_TOL * last;
-    for i in 0..segments {
-        let start = positions[i];
-        let end = positions.get(i + 1).copied().unwrap_or(last);
-        if (outgoing && (start - s).abs() <= snap) || (!outgoing && (end - s).abs() <= snap) {
-            return Some((i, if outgoing { 0.0 } else { 1.0 }));
+    // An anchor just behind `s` still counts as the station there; the first position at or after
+    // `s` is the segment boundary the Hermite handles read.
+    let edge = positions.partition_point(|&p| p < s - snap);
+    let boundary = positions.partition_point(|&p| p < s);
+    let near = |p: f64| (p - s).abs() <= snap;
+    if outgoing {
+        if edge < segments && near(positions[edge]) {
+            return Some((edge, 0.0));
         }
-        let len = (end - start).max(0.0);
-        if s > start && s < end {
-            let c = sp.segment(i);
-            let at = if len > 1e-12 { c.inv_arclen(s - start, arclen_accuracy(c)).clamp(0.0, 1.0) } else { 0.0 };
-            return Some((i, at));
-        }
-        if i + 1 == segments {
-            let c = sp.segment(i);
-            let at = if len > 1e-12 { c.inv_arclen((s - start).clamp(0.0, len), arclen_accuracy(c)).clamp(0.0, 1.0) } else { 0.0 };
-            return Some((i, at));
+    } else {
+        let j = edge.max(1);
+        if j <= segments && near(positions[j]) {
+            return Some((j - 1, 1.0));
         }
     }
-    None
+    let i = boundary.saturating_sub(1).min(segments - 1);
+    let start = positions[i];
+    let end = positions.get(i + 1).copied().unwrap_or(last);
+    let len = (end - start).max(0.0);
+    let c = sp.segment(i);
+    let at = if len > 1e-12 { c.inv_arclen((s - start).clamp(0.0, len), arclen_accuracy(c)).clamp(0.0, 1.0) } else { 0.0 };
+    Some((i, at))
 }
 
 /// The point and unit tangent of `sp` `s` along its length, `outgoing` at a shared station.
@@ -2626,13 +2638,13 @@ fn refine_stations(a: &SubPath, b: &SubPath, mut stations: Vec<f64>) -> Vec<f64>
         }
         added.retain(|&m| m > ANCHOR_STATION_TOL && m < 1.0 - ANCHOR_STATION_TOL);
         added.sort_by(f64::total_cmp);
-        added.dedup_by(|x, y| (*x - *y).abs() <= 2.0 * ANCHOR_STATION_TOL);
+        added.dedup_by(|x, y| (*x - *y).abs() <= STATION_MERGE);
         if added.is_empty() || stations.len() + added.len() > limit {
             break;
         }
         stations.extend(added);
         stations.sort_by(f64::total_cmp);
-        stations.dedup_by(|x, y| (*x - *y).abs() <= 2.0 * ANCHOR_STATION_TOL);
+        stations.dedup_by(|x, y| (*x - *y).abs() <= STATION_MERGE);
     }
     stations
 }
@@ -9651,8 +9663,11 @@ mod tests {
     fn steps_stay_single_curvature(a: &PathData, b: &PathData, ts: &[f64]) {
         let pair = PathPair::new(a, b, (None, None));
         // Station refinement splits a key's segments, so an arm is measured against the prepared
-        // keys it is drawn between, not the original cuts.
-        let floor = 0.5 * shortest_key_arm(&pair.a[0]).min(shortest_key_arm(&pair.b[0]));
+        // keys it is drawn between, not the original cuts; the original scale still bounds it so a
+        // single tiny split cannot neutralise the guard everywhere.
+        let original = shortest_key_arm(&a.subpaths[0]).min(shortest_key_arm(&b.subpaths[0]));
+        let prepared = shortest_key_arm(&pair.a[0]).min(shortest_key_arm(&pair.b[0]));
+        let floor = if original.is_finite() { (0.5 * prepared).max(0.05 * original) } else { 0.5 * prepared };
         for &t in ts {
             let sp = &pair.at(t).subpaths[0];
             for i in 0..sp.segment_count() {
@@ -9738,6 +9753,14 @@ mod tests {
             let drift = sample_distance(&pair.at(back).subpaths[0], &pair.b[0]);
             assert!(drift <= 1e-3 * size, "the step at {back} is {drift} from the last key, size {size}");
         }
+        // Right against the key the reconstruction reaches it: a tenth of the refinement
+        // tolerance in position, and its first handle is within 10% of the key's own.
+        let tiny = pair.at(1e-6).subpaths[0].clone();
+        let drift = sample_distance(&tiny, &pair.a[0]);
+        assert!(drift <= 1e-4 * size, "the step next to the key is {drift} away, size {size}");
+        let step_arm = (tiny.anchors[0].h_out - tiny.anchors[0].p).hypot();
+        let key_arm = (pair.a[0].anchors[0].h_out - pair.a[0].anchors[0].p).hypot();
+        assert!(step_arm >= 0.9 * key_arm, "the step handle {step_arm} does not reach the key's own {key_arm}");
     }
 
     /// A four-anchor arc blended to a two-point line, as in #12166's second demo: the line grows
@@ -9845,6 +9868,30 @@ mod tests {
                 want.p,
                 pair.a[0].anchors
             );
+        }
+    }
+
+    /// The review's self-blend: a very short first segment keeps its middle anchor and every step
+    /// draws the key exactly.
+    #[test]
+    fn self_blend_short_first_segment_keeps_its_curve() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let key = PathData::single(SubPath::new(
+            vec![
+                Anchor { p: at((0.0, 0.0)), h_in: at((0.0, 0.0)), h_out: at((0.0, 0.0)), kind: AnchorKind::Corner },
+                Anchor { p: at((0.001, 0.0)), h_in: at((0.001, 0.0)), h_out: at((0.001, 100.0)), kind: AnchorKind::Smooth },
+                Anchor { p: at((100.0, 0.0)), h_in: at((100.0, 100.0)), h_out: at((100.0, 0.0)), kind: AnchorKind::Smooth },
+            ],
+            false,
+        ));
+        let pair = PathPair::new(&key, &key, (None, None));
+        assert_eq!(pair.a[0].anchors.len(), 3, "the prepared key keeps its middle anchor: {:?}", pair.a[0].anchors);
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            assert_eq!(sp.anchors.len(), 3, "step at {t}");
+            for (got, want) in sample_subpath(sp, 64).iter().zip(sample_subpath(&pair.a[0], 64).iter()) {
+                assert!(got.distance(*want) <= 1e-9, "step at {t} changed the curve");
+            }
         }
     }
 
