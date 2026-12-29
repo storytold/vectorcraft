@@ -404,6 +404,11 @@ pub(crate) fn holds_reshaped_type_path(symbols: &SymbolBoxes, n: &Node) -> bool 
     Drawn::new(symbols).holds_reshaped_type_path(n)
 }
 
+/// Whether `n` or an object in it has a visible 3D effect, including in nested symbol art.
+pub(crate) fn holds_three_d(symbols: &SymbolBoxes, n: &Node) -> bool {
+    Drawn::new(symbols).art_holds(n, SymbolCheck::ThreeD, |c| crate::has_solid(c) || crate::has_revolve(c))
+}
+
 /// Does an instance in `n` show a symbol whose art a geometry or 3D effect in it changes, one on the
 /// painted type path of its type included?
 pub(crate) fn shows_reshaped_symbol(symbols: &SymbolBoxes, n: &Node) -> bool {
@@ -1147,6 +1152,8 @@ enum SymbolCheck {
     ProportionalEffects,
     /// Whether type in the art has a painted type path that its own effects reshape.
     ReshapedTypePath,
+    /// Whether an object in the art has a visible 3D effect.
+    ThreeD,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -1275,7 +1282,7 @@ impl PlacedNode {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 12]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 13]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,

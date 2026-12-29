@@ -573,7 +573,7 @@ fn copied_marks(d: &Document, n: &Node) -> Option<(Node, bool)> {
             let art = crate::evaluate_container(Some(d), &solids)?;
             return Some((marks_of_copies(&art, &solids, t)?, solids, t, None));
         }
-        let flat = crate::reshape::unprojected(&source).filter(|_| !draws_three_d(Some(d), &source))?;
+        let flat = crate::reshape::unprojected(&source).filter(|_| !crate::preview::holds_three_d(&d.symbol_boxes(), &source))?;
         let t = crate::reshape::copied_raster_at(&flat)?;
         let art = match flat.kind {
             NodeKind::SymbolInstance { .. } => crate::reshape::own_effects_art(Some(d), &flat)?,
@@ -614,9 +614,13 @@ fn path_reaches_past_horizon(path: &PathData, h: &Homography) -> bool {
 }
 
 /// Test paths (including carried mark lines) and the bounds corners of other leaves.
+/// A clipping path bounds what its group or layer draws.
 fn reaches_past_horizon(art: &Node, h: &Homography, symbols: &SymbolBoxes) -> bool {
     if !art.visible || art.is_guide() {
         return false;
+    }
+    if art.clips() {
+        return art.clipping_path().is_some_and(|clip| reaches_past_horizon(clip, h, symbols));
     }
     match &art.kind {
         NodeKind::Path { path, .. } => path_reaches_past_horizon(path, h),

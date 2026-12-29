@@ -17914,8 +17914,8 @@ all the copies when it is listed after it. The marks of an object with a 3D effe
 draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,
 and around all the copies that one listed before the 3D effect makes. The marks around each copy of type or a symbol
 instance in perspective are on the plane with the copy. Both are drawn above all the copies. When a copy or its marks
-reach past the horizon, or the copies with their marks go past the limits on what effects make, one set goes around
-the object without its copies.
+reach past the horizon, when a symbol in perspective holds an object with a 3D effect, or when the copies with their
+marks go past the limits on what effects make, one set goes around the object without its copies.
 One set of marks goes around what the geometry effects listed before Crop Marks draw, those of the object's fills, strokes
 and members, and those in the art of its symbol instances, included. Marks leave out characters without a paint beside a
 type path whose own effects change its shape, those in the art of a symbol instance included.

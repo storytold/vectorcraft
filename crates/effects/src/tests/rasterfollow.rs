@@ -5419,6 +5419,43 @@ fn each_copy_in_perspective_has_its_crop_marks_on_the_plane() {
     }
 }
 
+#[test]
+fn clipped_symbol_copies_keep_their_crop_marks_at_the_horizon() {
+    let mut d = Document::new(800.0, 800.0);
+    let copies = transform(json!({"moveH": -900, "copies": 1}));
+    let (n, mut clip) = instance(401, vec![crop_marks(), copies]);
+    *clip.appearance = Appearance::default();
+    clip.set_clipping_path(true);
+    let wide = Node::path(
+        NodeId(901),
+        shapes::rectangle(Rect::new(-200.0, -10.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let art = Node::new(NodeId(902), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(wide)], clip: true });
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+
+    // The copy's hidden edge is at x = -1050. Its clip starts at -860 and its marks at -887.
+    let flat = Rect::new(40.0, 40.0, 60.0, 60.0);
+    let want = [marks_on_plane(flat + Vec2::new(-900.0, 0.0)), marks_on_plane(flat)];
+    let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(n)).unwrap());
+    assert!(rects_near(&marks, &want), "{marks:?}, expected {want:?}");
+}
+
+#[test]
+fn a_nested_symbol_with_a_3d_effect_has_one_set_of_crop_marks_in_perspective() {
+    let mut d = Document::new(800.0, 800.0);
+    let (inner, mut art) = instance(402, vec![]);
+    art.appearance.effects.push(fx(crate::EXTRUDE, json!({"depth": 60, "rotationY": 30, "render": {"mode": "shaded"}})));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    d.symbols.push(Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(group(403, vec![inner], vec![])) });
+    let mut n = Node::new(NodeId(401), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
+    n.appearance.effects = vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1}))];
+
+    // The nested solid uses a single crop-mark frame around the original.
+    let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(n)).unwrap());
+    assert_eq!(marks.len(), 1, "{marks:?}");
+}
+
 /// Offset Path can take a copy past the horizon while its marks stay in front of it.
 #[test]
 fn a_copy_offset_past_the_horizon_leaves_one_set_of_crop_marks() {
