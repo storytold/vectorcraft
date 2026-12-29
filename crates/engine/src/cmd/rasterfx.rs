@@ -2505,9 +2505,11 @@ fn reserve_stage_images(
         if copies > budget.images.min(budget.placements) {
             return None;
         }
-        let (images, pixels, maps) = stage_raster_work(out, n, spot_plates);
+        let (images, masked, pixels, maps) = stage_raster_work(out, n, spot_plates);
         let images = copies.checked_mul(images as usize)?;
         budget.placements = budget.placements.checked_sub(images.checked_mul(maps)?)?;
+        // An opacity mask is an image of the same size, placed with the image it masks.
+        let images = images.checked_add(if masked && budget.inks { copies } else { 0 })?;
         budget.images = budget.images.checked_sub(images)?;
         budget.pixels = budget.pixels.checked_sub(pixels.checked_mul(images as u64)?)?;
     } else if is_container(n) && !builds_from_outlines(out, n) {
@@ -2532,20 +2534,23 @@ fn reserve_stage_members(
         .try_for_each(|child| reserve_stage_images(out, child, copies, spot_plates, budget))
 }
 
-/// The image count, pixels per image including earlier stages, and placements per image.
-fn stage_raster_work(out: &Document, n: &Node, spot_plates: Option<&BTreeSet<String>>) -> (u32, u64, usize) {
+/// The image count, whether an image of ink amounts can need an opacity mask besides
+/// ([`raster_images`]), pixels per image including earlier stages, and placements per image.
+fn stage_raster_work(out: &Document, n: &Node, spot_plates: Option<&BTreeSet<String>>) -> (u32, bool, u64, usize) {
     const MAX_NESTED_STAGES: usize = 8;
-    let images = |art: &Node| spots::Spots::for_plates(out, art, spot_plates).map_or(1, |s| s.images());
+    let images = |art: &Node, masked: bool| spots::Spots::for_plates(out, art, spot_plates).map_or((1, masked), |s| (s.images(), false));
     if let Some((mut art, r, maps)) = rasterize_effect_art(out, n)
         && let Some(pixels) = rasterize_pixels(out, &mut art, r)
     {
-        let count = if r.color_model == RasterColorModel::Document { images(&art) } else { 1 };
-        return (count, pixels.saturating_add(nested_stage_pixels(out, &art, MAX_NESTED_STAGES)), maps.as_ref().map_or(1, Vec::len));
+        let (count, masked) =
+            if r.color_model == RasterColorModel::Document { images(&art, out.color_mode == ColorMode::Cmyk && !r.white) } else { (1, false) };
+        return (count, masked, pixels.saturating_add(nested_stage_pixels(out, &art, MAX_NESTED_STAGES)), maps.as_ref().map_or(1, Vec::len));
     }
     let art = effect_art(out, n, false, false);
     let pixels = effect_pixels(out, &art, image_scale(out, n));
+    let (count, masked) = images(&art, inks::can_need_mask(out));
     // The fallback draws the outermost placed stage as well as the images nested in it.
-    (images(&art), pixels.saturating_add(nested_stage_pixels(out, &art, MAX_NESTED_STAGES + 1)), 1)
+    (count, masked, pixels.saturating_add(nested_stage_pixels(out, &art, MAX_NESTED_STAGES + 1)), 1)
 }
 
 /// Estimate each placed image on its own pixel grid before its Transform effects place it.
@@ -2858,6 +2863,7 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
 pub(super) fn flatten_raster_effects_in_rgb(doc: &Document) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
     report.stored.inks = false;
+    report.live_raster.inks = false;
     flatten_noting(doc, &mut report)
 }
 
@@ -3774,6 +3780,46 @@ mod tests {
         });
         assert_eq!(masks, [true]);
         assert!(report.recolored_symbols.is_empty());
+    }
+
+    /// A see-through image of ink amounts takes a second image and its pixels for its opacity mask, and
+    /// one placement. An image on white, and one in a file of RGB images, takes one image.
+    #[test]
+    fn staging_reserves_the_opacity_mask_of_an_image_of_ink_amounts() {
+        use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, Node};
+
+        for (mode, background, inks, made) in [
+            (ColorMode::Cmyk, "transparent", true, 2),
+            (ColorMode::Cmyk, "white", true, 1),
+            (ColorMode::Cmyk, "transparent", false, 1),
+            (ColorMode::Rgb, "transparent", true, 1),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.color_mode = mode;
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+            let mut stage = Node::path(doc.alloc_id(), square, Appearance::default_art());
+            stage.appearance.effects = vec![
+                Effect {
+                    id: "rasterize".into(),
+                    params: json!({"colorModel": "document", "background": background, "useDocumentResolution": false, "resolution": 72}),
+                    visible: true,
+                },
+                Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true },
+            ];
+            let report = super::FlattenReport::new(super::Which::All, &doc);
+            let left = |inks: bool| {
+                let mut budget = report.live_raster;
+                budget.inks = inks;
+                super::reserve_stage_images(&doc, &stage, 1, None, &mut budget).unwrap();
+                let full = report.live_raster;
+                (full.images - budget.images, full.pixels - budget.pixels, full.placements - budget.placements)
+            };
+            let case = format!("{mode:?}, {background}, ink amounts {inks}");
+            let (images, pixels, placements) = left(inks);
+            assert_eq!((images, placements), (made, 1), "{case}");
+            assert_eq!(pixels, left(false).1 * made as u64, "{case}");
+            assert!(pixels > 0, "{case}");
+        }
     }
 
     /// Past the export's image limit, a recolored instance is the group of its recolored art, whose

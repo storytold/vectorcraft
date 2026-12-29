@@ -1699,6 +1699,9 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     let mut inline = type_node(2, effects());
     let NodeKind::Text(t) = &mut inline.kind else { panic!("type") };
     t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Dot"), Default::default()));
+    let mut own = inline.clone();
+    own.appearance.effects.insert(0, recolor());
+    let own = Node::group(NodeId(1), vec![Arc::new(own)]);
     let inline = Node::group(NodeId(1), vec![Arc::new(inline)]);
 
     let around = |effects: Vec<Effect>| instance(9, effects).0;
@@ -1706,6 +1709,7 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     let cases = [
         ("a shadow around type with an inline graphic", shaded(), &inline, 1),
         ("a color adjustment around type with an inline graphic", around(vec![recolor()]), &inline, 0),
+        ("a shadow around type with an inline graphic and a color adjustment", shaded(), &own, 0),
         ("a shadow", shaded(), &art, 1),
         ("a shadow around a clip group", shaded(), &clipped, 1),
         ("a shadow around type without an image", shaded(), &plain, 0),

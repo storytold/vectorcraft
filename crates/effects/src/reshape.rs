@@ -5673,10 +5673,11 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
     let Some(ch) = n.children_mut() else { return };
     for (i, c) in ch.iter_mut().enumerate() {
         let clipping = clipping || Some(i) == clip;
+        let kept = keep_images.under(c);
         let art = match &c.kind {
             NodeKind::Text(_) if clipping => clipping_text_outline(c),
             NodeKind::Text(_)
-                if keep_images.keeps(c)
+                if kept.keeps(c)
                     && !c.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(is_visible_row_effect))
                     && (places_own_image(c) || inlines_place_images(doc, c)) =>
             {
@@ -5692,7 +5693,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
-            outline_type_in(doc, Arc::make_mut(c), clipping, (keep_images.under(c), keep_marked_frames));
+            outline_type_in(doc, Arc::make_mut(c), clipping, (kept, keep_marked_frames));
         }
         // The art of an object in an Intertwine group is raised where the object is.
         if raised.is_some() || !tiers.is_empty() {

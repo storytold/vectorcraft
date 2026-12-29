@@ -22051,11 +22051,12 @@ way, and neither is one that draws more than 8,009 objects or has a clipping pat
 effects move the art of its members, and only its own raster effects make an image. PDF export returns a warning with
 the number of objects past the limits. An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
 they are made of the art of its members and not of placed images. An object that holds an instance of a symbol whose
-art becomes an image still loses a 3D effect or Vector Bevel in exports. Crop Marks on an object that holds placed images stay
-where the canvas draws them. A color adjustment on a group, layer, symbol instance, blend, repeat or
-Intertwine group recolors the art before these images are made, so the white background of Rasterize stays white. The
-images in a symbol instance past the limits are made of its moved and recolored art. In the art of a
-symbol whose instances change parts of it, a color adjustment recolors the images instead, and a blend, repeat or
+art becomes an image still loses a 3D effect or Vector Bevel in exports. Crop Marks on an object that holds placed
+images stay where the canvas draws them, except those on a group in the art of a symbol, which can go around the images.
+A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
+images are made, so the white background of Rasterize stays white. The images in a symbol instance past the limits of
+images, places and pixels are made of its moved and recolored art. When the art of the instance exceeds the object
+limit, the images are made of the art of the symbol before it is recolored. In the art of a symbol whose instances change parts of it, a color adjustment recolors the images instead, and a blend, repeat or
 Intertwine group is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the
 object. When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the
 reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
