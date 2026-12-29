@@ -88,6 +88,14 @@ fn pdf_1_3_files_hold_opaque_art_of_knockout_and_isolated_groups() {
         for (what, d) in [("see-through", see_through), ("overprinting", overprinting)] {
             assert!(matches!(export(&d, &flat), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3")), "{place}: {what} art is refused");
         }
+        if place != "isolated layer" {
+            let isolated = stacked(place, &|n| {
+                n.isolate = true;
+                n.appearance.fill_mut().unwrap().overprint = true;
+            });
+            let refused = matches!(export(&isolated, &flat), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3"));
+            assert!(refused, "{place}: overprinting art that isolates blending is refused");
+        }
     }
 }
 
