@@ -143,8 +143,11 @@ pub fn recolor_with_mesh_sources(n: &mut Node, recolor: impl Fn(&mut Node)) {
     cuts.into_values().for_each(|(_, cutting)| cutting.finish());
 }
 
+/// The source that a mesh piece with this fill gets in place of its own.
+type ChangeSource<'a> = dyn FnMut(&FillLayer, Arc<MeshSource>) -> Option<Arc<MeshSource>> + 'a;
+
 /// Give the source of each mesh piece in `n` to `change`, and keep the one it returns.
-fn visit_mesh_sources(n: &mut Node, change: &mut dyn FnMut(&FillLayer, Arc<MeshSource>) -> Option<Arc<MeshSource>>) {
+fn visit_mesh_sources(n: &mut Node, change: &mut ChangeSource<'_>) {
     for item in &mut n.appearance.items {
         if let AppearanceItem::Fill(fill) = item
             && let Some(source) = fill.mesh_source.take()
