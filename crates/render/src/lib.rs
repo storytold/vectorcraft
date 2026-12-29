@@ -741,7 +741,7 @@ use frame::{
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
-pub use geometry::region_pixels;
+pub use geometry::{may_overlap, region_pixels};
 pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;

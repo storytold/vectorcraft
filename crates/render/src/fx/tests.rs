@@ -1845,6 +1845,59 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// An Inner Glow from the edge follows the outline of the area that is painted: where one closed line
+/// goes around a part of the object twice, that part shows no glow inside the object.
+#[test]
+fn an_edge_glow_leaves_the_overlap_of_a_line_with_itself_clear() {
+    use craft_geom::{PathData, SubPath};
+    // The square from 10 to 60, then around it the one from 10 to 90.
+    let corners = [(10.0, 10.0), (60.0, 10.0), (60.0, 60.0), (10.0, 60.0), (10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)];
+    let twice = PathData::new(vec![SubPath::polyline(&corners.map(Point::from), true)]);
+    let once = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+    assert_eq!(
+        [&once, &shapes::ellipse(Rect::new(10.0, 10.0, 90.0, 90.0)), &twice].map(|p| crate::may_overlap(&p.to_bezpath())),
+        [false, false, true]
+    );
+    let glow = |path: PathData| {
+        let mut d = Document::new(100.0, 100.0);
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let params = json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4});
+        n.appearance.effects = vec![Effect { id: "stylize.innerGlow".into(), params, visible: true }];
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        render(&d)
+    };
+    for (name, image) in [("once around", glow(once)), ("twice around", glow(twice))] {
+        for (x, y) in [(35, 35), (59, 35), (75, 75)] {
+            assert!(lum(image.pixel(x, y)) < 30, "{name}: ({x}, {y}) lies away from the edges: {:?}", image.pixel(x, y));
+        }
+        for (x, y) in [(10, 35), (89, 75)] {
+            assert!(image.pixel(x, y)[0] > 60, "{name}: ({x}, {y}) glows at the edge: {:?}", image.pixel(x, y));
+        }
+    }
+}
+
+/// De-Interlace draws the same lines at every zoom: the first line of the object, taken out, is a copy
+/// of the one below it, and nothing is painted on the line past the last one.
+#[test]
+fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
+    let d = doc_with(Rect::new(20.0, 21.0, 50.0, 41.0), Color::BLACK, vec![("video.deinterlace", json!({"eliminate": "even"}))]);
+    assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for zoom in [1, 8] {
+        let image = Renderer::new().render(&d, 100 * zoom, 100 * zoom, Affine::scale(f64::from(zoom)), &opts);
+        for line in 19..43 {
+            for y in line * zoom..(line + 1) * zoom {
+                let shown = lum(image.pixel(35 * zoom, y));
+                if (21..41).contains(&line) {
+                    assert!(shown < 30, "zoom {zoom}: line {line} is painted, {shown} at {y}");
+                } else {
+                    assert_eq!(shown, WHITE, "zoom {zoom}: line {line} is empty at {y}");
+                }
+            }
+        }
+    }
+}
+
 /// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
 /// outside the outline take some of the color and those just inside lose some.
 #[test]

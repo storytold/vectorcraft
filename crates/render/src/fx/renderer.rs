@@ -2710,9 +2710,9 @@ impl Renderer {
                     // Everything outside the shape, so the glow bleeds in from the edges.
                     let pad = blur * 2.0 + 4.0 * fr.own_px();
                     let around = clip.bounding_box().inflate(pad, pad);
-                    let subpaths = clip.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
-                    if clip_rule == FillRule::NonZero && subpaths > 1 {
-                        // Subpaths that overlap, as the places of an image can, are cut out as one.
+                    if clip_rule == FillRule::NonZero && crate::geometry::may_overlap(&clip) {
+                        // Subpaths that overlap, as the places of an image can, and a subpath that
+                        // overlaps itself are cut out as one.
                         c.fill_rect(&around);
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                         c.set_fill_rule(peniko::Fill::NonZero);

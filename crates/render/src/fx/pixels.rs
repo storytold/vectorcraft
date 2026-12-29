@@ -1722,7 +1722,7 @@ impl Renderer {
                         self.feather_pixels(pm, frame, (&g, rule), art, (radius / space.px, *wide));
                     }
                 }
-                RasterFx::Pixel(p) => p.apply(pm.data_as_u8_slice_mut(), wz, hz, space),
+                RasterFx::Pixel(p) => p.apply_to(pm.data_as_u8_slice_mut(), (wz, hz), space, Some(before)),
                 RasterFx::Rasterize(r) => {
                     let bitmap = transparent_bitmap(r);
                     let native = matches!((i, &grid), (0, SourceGrid::Image(..) | SourceGrid::Composed));

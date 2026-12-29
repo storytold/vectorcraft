@@ -943,8 +943,14 @@ impl PixelFx {
     }
 
     /// Run the effect on `data`, `w` × `h` premultiplied RGBA8 pixels lying in the document as
-    /// `space` says. Does nothing when the sizes don't match.
+    /// `space` says, of art that fills them. Does nothing when the sizes don't match.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace) {
+        self.apply_to(data, (w, h), space, None);
+    }
+
+    /// [`Self::apply`] for art that covers `bounds` (document units) of the pixels, where a border of
+    /// empty ones can lie around it: De-Interlace takes no line from outside them.
+    pub fn apply_to(&self, data: &mut [u8], (w, h): (usize, usize), space: &PixelSpace, bounds: Option<Rect>) {
         if let PixelFx::Svg(f) = self {
             return f.apply(data, w, h, space);
         }
@@ -1030,7 +1036,10 @@ impl PixelFx {
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
             }
-            PixelFx::DeInterlace { even, interpolate, basis } => video::deinterlace(px, w, h, &space.carried_lines(basis), even, interpolate),
+            PixelFx::DeInterlace { even, interpolate, basis } => {
+                let object = bounds.map(|b| (space.to_doc, b));
+                video::deinterlace(px, (w, h), &space.carried_lines(basis), object, even, interpolate);
+            }
             PixelFx::NtscColors => video::ntsc(px),
             PixelFx::Svg(_) => {}
         }
