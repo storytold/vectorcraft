@@ -2128,6 +2128,26 @@ fn shape_builder_closes_filled_open_paths() {
     assert_eq!(r["lines"].as_array().unwrap().len(), 1);
 }
 
+/// The fill of an open bow tie closes it, although the signed areas of its two lobes cancel: the lobe
+/// at the invisible closing edge is a region like the other one, and Fill Area copies it.
+#[test]
+fn shape_builder_closes_a_filled_bow_tie() {
+    let mut s = session();
+    let r = s.execute("path.create", &json!({"anchors": [{"x": 0, "y": 0}, {"x": 100, "y": 100}, {"x": 100, "y": 0}, {"x": 0, "y": 100}]})).unwrap();
+    let p = NodeId(r["id"].as_u64().unwrap());
+    set_fill(&mut s, p, Color::rgb(0.0, 1.0, 0.0));
+    let r = s.execute("shapeBuilder.regions", &json!({"ids": [p.0]})).unwrap();
+    let areas: Vec<f64> = r["regions"].as_array().unwrap().iter().map(|r| r["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 2, "{r}");
+    assert!(areas.iter().all(|a| (a - 2500.0).abs() < 1e-3), "{areas:?}");
+    assert_eq!(r["lines"], json!([]));
+    // A point in the lobe that the closing edge bounds.
+    let r = s.execute("shapeBuilder.copyRegion", &json!({"ids": [p.0], "point": [10, 50]})).unwrap();
+    assert!((area(&s, NodeId(r["id"].as_u64().unwrap())) - 2500.0).abs() < 1e-3);
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [p.0], "points": [[10, 50]]})).unwrap();
+    assert!((area(&s, NodeId(r["merged"].as_u64().unwrap())) - 2500.0).abs() < 1e-3);
+}
+
 /// Consider Open Filled Paths as Closed off: a filled open path is only an edge, as an unfilled
 /// one is, so it forms no region and a click inside it merges nothing.
 #[test]
