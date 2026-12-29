@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
+use craft_image_codecs::PngRestarts;
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::Inks;
 use vello_cpu::Pixmap;
@@ -301,7 +302,17 @@ pub(crate) struct ImageStore {
     bilevel: HashMap<ImageKey, bool>,
     /// The windows of tiles read from files that frames hold ([`Self::note_window`]).
     windows: Vec<Weak<Pixmap>>,
+    /// The places from which PNG files can be read without the rows above them, by the file's buffer, the
+    /// one used last at the end ([`Self::restarts`]). They come on top of the budget and take at most a
+    /// [`RESTARTS_SHARE`]th of it.
+    restarts: Vec<(Weak<Vec<u8>>, PngRestarts)>,
 }
+
+/// The most bytes of places kept of one PNG file: about 80 of them in an RGB image 10,000 pixels wide.
+pub(crate) const FILE_RESTARTS: usize = 8 << 20;
+
+/// What part of the budget the places of all files take at most.
+const RESTARTS_SHARE: usize = 16;
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
     pm.width() as usize * pm.height() as usize * 4
@@ -320,7 +331,36 @@ impl ImageStore {
             noted: 0,
             bilevel: HashMap::new(),
             windows: Vec::new(),
+            restarts: Vec::new(),
         }
+    }
+
+    /// The places known in the PNG `file` from which it can be read without the rows above them.
+    pub(crate) fn restarts(&self, file: &Arc<Vec<u8>>) -> PngRestarts {
+        self.restarts
+            .iter()
+            .find(|(of, _)| of.as_ptr() == Arc::as_ptr(file))
+            .map_or_else(|| PngRestarts::new(FILE_RESTARTS), |(_, known)| known.clone())
+    }
+
+    /// Keep the places `made` that a read of `file` knows, beside those that other reads have found, and
+    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`].
+    pub(crate) fn keep_restarts(&mut self, file: &Arc<Vec<u8>>, made: PngRestarts) {
+        let mut known = self.restarts(file);
+        known.merge(made);
+        self.restarts.retain(|(of, _)| of.strong_count() > 0 && of.as_ptr() != Arc::as_ptr(file));
+        if known.rows().next().is_some() {
+            self.restarts.push((Arc::downgrade(file), known));
+        }
+        self.drop_restarts();
+    }
+
+    /// Drop the places of the files read longest ago until the rest are within the [`RESTARTS_SHARE`].
+    fn drop_restarts(&mut self) {
+        let mut left = self.budget / RESTARTS_SHARE;
+        let kept =
+            self.restarts.iter().rev().take_while(|(_, places)| left.checked_sub(places.bytes()).inspect(|rest| left = *rest).is_some()).count();
+        self.restarts.drain(..self.restarts.len() - kept);
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -500,6 +540,7 @@ impl ImageStore {
     pub(crate) fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
         self.evict();
+        self.drop_restarts();
     }
 
     pub(crate) fn bytes(&self) -> usize {

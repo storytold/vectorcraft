@@ -735,7 +735,7 @@ fn tiles_are_drawn_when_the_preview_decode_is_refused_for_room() {
 
 #[test]
 fn tiles_need_room_for_accumulators_and_tint_tables() {
-    let file = pattern(9);
+    let file = Arc::new(pattern(9));
     with_allowance(ALLOWANCE, || {
         let sizes = paint::tiled_sizes(&file).unwrap();
         let scratch = sizes.copy_bytes - u64::from(sizes.reduced.0) * u64::from(sizes.reduced.1) * 4;
@@ -755,7 +755,7 @@ fn tiles_need_room_for_accumulators_and_tint_tables() {
 
 #[test]
 fn a_bilevel_scan_needs_room_for_a_full_width_accumulator() {
-    let file = pattern(8);
+    let file = Arc::new(pattern(8));
     let scan = |room| with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::rows_bilevel(&file, &[], paint::Stencil::Coverage)));
     assert_eq!(scan(560_000), None);
     assert_eq!(scan(650_000), Some(false));
@@ -765,7 +765,7 @@ fn a_bilevel_scan_needs_room_for_a_full_width_accumulator() {
 #[test]
 fn a_recolored_bilevel_scan_charges_the_files_pixels() {
     use vectorcraft_effects::render_allowance::{self, Allowance};
-    let file = plate(15);
+    let file = Arc::new(plate(15));
     let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": [[0, 0], [255, 0]] }), visible: true };
     let maps = [Arc::new(vectorcraft_effects::color_map(&[effect]).unwrap())];
     let pixels = u64::from(SIDE) * u64::from(SIDE);
@@ -792,7 +792,7 @@ fn a_binary_stencil_requires_binary_alpha() {
             let value = if is_black(x, y, 20) { 0 } else { 255 };
             image::Rgba(if (x, y) == (0, 0) { [255, 255, 255, alpha] } else { [value, value, value, 255] })
         });
-        let bytes = encoded(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png);
+        let bytes = Arc::new(encoded(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png));
         with_allowance(ALLOWANCE, || paint::rows_bilevel(&bytes, &[], paint::Stencil::Binary))
     };
     assert_eq!([scan(128), scan(0)], [Some(false), Some(true)]);
@@ -802,8 +802,8 @@ fn a_binary_stencil_requires_binary_alpha() {
 /// not from a file cut short above their end.
 #[test]
 fn tiles_end_with_the_image() {
-    let file = pattern(4);
-    let read = |bytes: &[u8], tiles: &[(u32, u32)]| {
+    let file = Arc::new(pattern(4));
+    let read = |bytes: &Arc<Vec<u8>>, tiles: &[(u32, u32)]| {
         let tiles: Vec<_> = tiles.iter().map(|tile| (1, *tile)).collect();
         with_allowance(ALLOWANCE, || paint::decode_tiles(bytes, &tiles, &[], None))
     };
@@ -811,10 +811,88 @@ fn tiles_end_with_the_image() {
     let last = made[0].sample(600, 600);
     assert_eq!((made[0].width(), made[0].height(), [last.r, last.g, last.b]), (601, 601, color(1200, 1200, 4)));
     assert!(read(&file, &[(1, 0)]).is_none(), "past the image");
-    assert!(read(&file[..file.len() / 2], &[(0, 0)]).is_none(), "cut short");
+    assert!(read(&Arc::new(file[..file.len() / 2].to_vec()), &[(0, 0)]).is_none(), "cut short");
     let token = vectorcraft_doc::cancel::CancelToken::new();
     token.cancel();
     assert!(vectorcraft_doc::cancel::scope(&token, None, || read(&file, &[(0, 0)])).is_none(), "canceled");
+}
+
+/// The rows of image files that `read` reads or passes over, and what it makes.
+fn rows_read<T>(read: impl FnOnce() -> T) -> (u64, T) {
+    let before = paint::ROWS_READ.get();
+    let made = read();
+    (paint::ROWS_READ.get() - before, made)
+}
+
+/// The color of each pixel of `tiles`.
+fn colors(tiles: &[Pixmap]) -> Vec<[u8; 4]> {
+    tiles.iter().flat_map(|pm| pm.data().iter().map(|p| [p.r, p.g, p.b, p.a])).collect()
+}
+
+/// Tiles at the bottom of a file that was read before are made without its upper rows, and have the pixels
+/// they have when it is read from the top. A read without room for the places it passes keeps none.
+#[test]
+fn a_later_read_of_tiles_starts_below_the_top_of_the_file() {
+    let (roomy, tight) = (64 << 20, 6_000_000);
+    let read = |file: &Arc<Vec<u8>>, room, tile| {
+        let tiles = || paint::decode_tiles(file, &[(0, tile)], &[], None).expect("read");
+        rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(room, tiles)))
+    };
+    let file = Arc::new(pattern(41));
+    let (all, _) = read(&file, tight, (0, 1));
+    assert_eq!(all, u64::from(SIDE));
+    let (again, from_top) = read(&file, roomy, (1, 1));
+    assert_eq!(again, all, "nothing was kept without room");
+    let (fewer, made) = read(&file, roomy, (1, 1));
+    assert!(fewer < all / 2, "{fewer} rows of {all}");
+    assert!(colors(&made) == colors(&from_top));
+    // Tiles above every place are read from the top.
+    let (top, _) = read(&file, roomy, (0, 0));
+    assert_eq!(top, u64::from(images::TILE));
+    assert_eq!(read(&Arc::new(pattern(41)), roomy, (1, 1)).0, all, "another buffer");
+}
+
+/// The places of all files stay within their part of the store's budget: those of the file read longest ago
+/// go first.
+#[test]
+fn places_in_files_stay_within_a_part_of_the_budget() {
+    let files = [44, 45].map(|mark| Arc::new(pattern(mark)));
+    let places = files.each_ref().map(|file| {
+        let made = with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, || paint::decode_tiles(file, &[(0, (1, 1))], &[], None)));
+        assert!(made.is_some());
+        images::store().restarts(file)
+    });
+    let bytes = places[0].bytes();
+    assert!(bytes > 0 && bytes <= images::FILE_RESTARTS);
+    let mut store = images::ImageStore::new(16 * bytes * 3 / 2);
+    for (file, places) in files.iter().zip(&places) {
+        store.keep_restarts(file, places.clone());
+        assert_eq!(store.restarts(file).bytes(), bytes);
+    }
+    assert_eq!(store.restarts(&files[0]).bytes(), 0, "read longest ago");
+    store.set_budget(16 * bytes - 1);
+    assert_eq!(store.restarts(&files[1]).bytes(), 0);
+}
+
+/// The tiles of a stack are made from the places kept in each of its files, and the frame's budget is
+/// charged for the rows below them.
+#[test]
+fn a_later_read_of_a_stack_starts_below_the_top_of_its_files() {
+    let files = [42, 43].map(|mark| paint::StackFile { bytes: Arc::new(pattern(mark)), recolor: Vec::new() });
+    let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
+    let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
+    let read = || {
+        let tiles = || paint::decode_stack_tiles(&files, &tints, 0, &[(1, 1)]).expect("read").into_iter().flatten().collect::<Vec<_>>();
+        rows_read(|| with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, tiles)))
+    };
+    assert_eq!(paint::first_row_read(&files[0].bytes, SIDE - 1), 0);
+    let (all, from_top) = read();
+    assert_eq!(all, 2 * u64::from(SIDE));
+    let first = paint::first_row_read(&files[0].bytes, images::TILE);
+    assert!((SIDE / 2..=images::TILE).contains(&first), "from row {first}");
+    let (fewer, made) = read();
+    assert_eq!(fewer, 2 * u64::from(SIDE - first));
+    assert!(colors(&made) == colors(&from_top));
 }
 
 /// An image that has to be decoded whole is, past the limit, when the free memory holds it.
