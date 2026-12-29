@@ -18824,7 +18824,8 @@ Save As step into it, that step makes each data set's file the document's own, a
 set to its own file. The result carries `warning` when every data set saves over the same file:
 with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print, Unembed or export step (PDF, EPS, DXF, Save for Web,
 Save for Office Documents, cut file, CSS, color table and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`.
-A `document.compare` step with a `diffPath` or a `file.package` step with a `folder` counts too.
+A `document.compare` step with a `diffPath` counts too. A `file.package` step with a `folder` (even an empty string)
+counts when it has a fixed `name` or Override Save leaves the data sets sharing the document's file name.
 A `links.unembed` step with a `path` always counts, although it fails for a later data set when the image is still
 linked to the file and no step embeds it again. The dialog shows the same
 warning. For a Data Sets source,

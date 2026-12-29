@@ -3889,7 +3889,11 @@ mod tests {
         assert!(!with(compare(json!({"path": "/x/a.png"}))), "the image at `path` is only read");
         let package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "file.package", "params": params}]});
         assert!(with(package(json!({"folder": "/x"}))), "each package replaces the last in its own folder");
+        assert!(with(package(json!({"folder": ""}))), "an empty folder still writes the package");
         assert!(!with(package(json!({}))), "without a folder the package data comes back");
+        let save_then_package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "document.save"}, {"command": "file.package", "params": params}]});
+        assert!(!with(save_then_package(json!({"folder": "/x"}))), "the redirected save gives each package its own name");
+        assert!(with(save_then_package(json!({"folder": "/x", "name": "Fixed"}))), "an explicit name keeps the package folder fixed");
     }
 
     /// For every engine command and param that name a write destination, the batch warns when the

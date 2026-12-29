@@ -762,7 +762,8 @@ const CUT_EXPORT: &str = "cut.export";
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents, Export Cut File, Export CSS, Save Color Table, Unembed or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
-/// a Compare with Image step that gives a `diffPath`; a Package step that gives a `folder`;
+/// a Compare with Image step that gives a `diffPath`; a Package step that gives a `folder` (even an empty string),
+/// unless it uses the document's name and Override Save gives each data set its own document file;
 /// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -802,7 +803,7 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "css.export" | COLOR_TABLE | "links.unembed" => path,
             // The picture of the differences from the image at `path`.
             "document.compare" => names(params.get("diffPath")),
-            "file.package" => names(params.get("folder")),
+            "file.package" => package_overwrites_one_file(&params, steps, save),
             "file.print" => path && params.get("maxPages").and_then(Value::as_u64) != Some(0),
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
@@ -811,6 +812,13 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             _ => false,
         }
     })
+}
+
+/// A package written to disk uses the same folder for each data set if its name is fixed or the document keeps its file name.
+fn package_overwrites_one_file(params: &Value, steps: &[Value], save: bool) -> bool {
+    params.get("folder").and_then(Value::as_str).is_some()
+        && super::super::package::check_name(params).is_ok()
+        && (params.get("name").and_then(Value::as_str).is_some() || !saves_move_to_each_file(steps, save))
 }
 
 /// Is `id` an export that writes a file at its `path`, which Override Export points into the
