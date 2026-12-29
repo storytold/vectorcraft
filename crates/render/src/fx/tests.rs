@@ -1877,21 +1877,73 @@ fn an_edge_glow_leaves_the_overlap_of_a_line_with_itself_clear() {
 }
 
 /// De-Interlace draws the same lines at every zoom: the first line of the object, taken out, is a copy
-/// of the one below it, and nothing is painted on the line past the last one.
+/// of the one below it, and nothing is painted on the line past the last one. The miter limit of a
+/// stroke, which could reach farther than its corners do, does not move the edges.
 #[test]
 fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
-    let d = doc_with(Rect::new(20.0, 21.0, 50.0, 41.0), Color::BLACK, vec![("video.deinterlace", json!({"eliminate": "even"}))]);
-    assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let effect = || vec![Effect { id: "video.deinterlace".into(), params: json!({"eliminate": "even"}), visible: true }];
+    let black = || Paint::solid(Color::BLACK);
+    // Each paints lines 21 to 40.
+    let area = Rect::new(20.0, 21.0, 50.0, 41.0);
+    let filled = |d: &mut Document| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(black(), Paint::None, 0.0));
+        n.appearance.effects = effect();
+        n
+    };
+    let plain_stroked =
+        |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(area.inflate(-0.5, -0.5)), Appearance::basic(black(), black(), 1.0));
+    let stroked = |d: &mut Document| {
+        let mut n = plain_stroked(d);
+        n.appearance.effects = effect();
+        n
+    };
+    let grouped = |d: &mut Document| {
+        let child = plain_stroked(d);
+        let mut n = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        n.appearance.effects = effect();
+        n
+    };
+    // A white stroke below a fill with the effect.
+    let fill_item = |d: &mut Document| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::default());
+        n.appearance.items = vec![
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0)),
+            AppearanceItem::Fill(FillLayer { effects: effect(), ..FillLayer::new(black()) }),
+        ];
+        n
+    };
+    // A level line whose stroke, 20 pt wide, has the effect.
+    let stroke_item = |d: &mut Document| {
+        let line = PathData::new(vec![SubPath::polyline(&[Point::new(20.0, 31.0), Point::new(50.0, 31.0)], false)]);
+        let mut n = Node::path(d.alloc_id(), line, Appearance::default());
+        n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer { effects: effect(), ..StrokeLayer::new(black(), 20.0) })];
+        n
+    };
+    let cases: [(&str, &dyn Fn(&mut Document) -> Node); 5] = [
+        ("a fill", &filled),
+        ("a fill and a stroke", &stroked),
+        ("a group", &grouped),
+        ("the effect on a fill", &fill_item),
+        ("the effect on a stroke", &stroke_item),
+    ];
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    for zoom in [1, 8] {
-        let image = Renderer::new().render(&d, 100 * zoom, 100 * zoom, Affine::scale(f64::from(zoom)), &opts);
-        for line in 19..43 {
-            for y in line * zoom..(line + 1) * zoom {
-                let shown = lum(image.pixel(35 * zoom, y));
-                if (21..41).contains(&line) {
-                    assert!(shown < 30, "zoom {zoom}: line {line} is painted, {shown} at {y}");
-                } else {
-                    assert_eq!(shown, WHITE, "zoom {zoom}: line {line} is empty at {y}");
+    for (name, make) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
+        let n = make(&mut d);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        for zoom in [1, 8] {
+            let image = Renderer::new().render(&d, 100 * zoom, 100 * zoom, Affine::scale(f64::from(zoom)), &opts);
+            for line in 19..43 {
+                for y in line * zoom..(line + 1) * zoom {
+                    let shown = lum(image.pixel(35 * zoom, y));
+                    if (21..41).contains(&line) {
+                        assert!(shown < 30, "{name}, zoom {zoom}: line {line} is painted, {shown} at {y}");
+                    } else {
+                        assert_eq!(shown, WHITE, "{name}, zoom {zoom}: line {line} is empty at {y}");
+                    }
                 }
             }
         }

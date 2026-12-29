@@ -1064,6 +1064,12 @@ pub(super) fn content_changing(fx: &&RasterFx) -> bool {
     matches!(fx, RasterFx::Feather { .. } | RasterFx::GaussianBlur { .. } | RasterFx::Pixel(_) | RasterFx::Rasterize(_))
 }
 
+/// Does one of `fx` read the bounds of what the content paints ([`super::entries::Content::bounds`]):
+/// Rasterize, whose image is made over them, or De-Interlace, whose picture ends at them?
+pub(super) fn reads_bounds(fx: &[RasterFx]) -> bool {
+    fx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_) | RasterFx::Pixel(PixelFx::DeInterlace { .. })))
+}
+
 /// Is the content drawn with hard edges for `chain` into a raster of pixels `px` wide (document
 /// units): does it go first through a Rasterize with anti-aliasing off whose pixels are no
 /// smaller? (Smaller ones show as the share of each raster pixel they cover, as smooth edges do.)

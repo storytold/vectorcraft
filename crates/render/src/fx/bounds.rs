@@ -899,8 +899,14 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
         let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
         return reshaped_box(&ig, item);
     }
+    painted_item_box(&g, item)
+}
+
+/// The box of what `item`, a fill or a stroke without brush art, paints along `path`, a stroke
+/// measured by the spikes and corners it draws. `None` for a path with no elements.
+pub(super) fn painted_item_box(path: &BezPath, item: &AppearanceItem) -> Option<Rect> {
     let one = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
-    drawn_box(&g, item_dots(item)).map(|b| one.stroked_bounds(b, || g.clone()))
+    drawn_box(path, item_dots(item)).map(|b| one.stroked_bounds(b, || path.clone()))
 }
 
 /// The box of what `g` draws before the strokes' reach ([`craft_geom::path::drawn_curve_bounds`]),

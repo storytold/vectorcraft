@@ -161,12 +161,16 @@ pub(super) fn deinterlace(
         }
         let target_cover = cover(q);
         let cap_sample = |(v, source_cover): ([u8; 4], f64)| {
-            if target_cover < 1.0 && source_cover > 0.0 {
-                let cap = (f64::from(v[3]) * (target_cover / source_cover).min(1.0)).round() as u8;
-                covering(v, out[3].max(cap))
-            } else {
-                v
+            if source_cover <= 0.0 {
+                return v;
             }
+            let share = target_cover / source_cover;
+            let v = if share > 1.0 + 1e-9 { grown(v, share.min(MOST_GROWTH)) } else { v };
+            if target_cover >= 1.0 {
+                return v;
+            }
+            let cap = (f64::from(v[3]) * share.min(1.0)).round() as u8;
+            covering(v, out[3].max(cap))
         };
         let above = sample(Point::new(q.x, q.y - line), k - 1.0).map(cap_sample);
         let below = sample(Point::new(q.x, q.y + line), k + 1.0).map(cap_sample);
@@ -210,6 +214,16 @@ pub(super) fn deinterlace(
             *out = covering(v, out[3]);
         }
     }
+}
+
+/// The most that [`grown`] raises a coverage: a pixel with its center inside the bounds of the art has at
+/// least a quarter of its box in them.
+const MOST_GROWTH: f64 = 4.0;
+
+/// The premultiplied color `v` covering `share` (1 or more) times as much of its pixel, up to all of it.
+fn grown(v: [u8; 4], share: f64) -> [u8; 4] {
+    let share = share.min(255.0 / f64::from(v[3].max(1)));
+    v.map(|c| (f64::from(c) * share).round() as u8)
 }
 
 /// A pixel of a [`KeptLine`] that holds paint.

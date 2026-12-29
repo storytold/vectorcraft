@@ -1931,16 +1931,16 @@ fn deinterlace_ends_at_the_bounds_of_the_art_at_every_pixel_size() {
         for px in [1.0, 0.125] {
             let origin = 1.0 - 2.0 * px;
             let (w, h) = ((bounds.width() / px) as usize + 4, (bounds.height() / px) as usize + 4);
-            let centre = |x: usize, y: usize| Point::new(origin + (x as f64 + 0.5) * px, origin + (y as f64 + 0.5) * px);
+            let center = |x: usize, y: usize| Point::new(origin + (x as f64 + 0.5) * px, origin + (y as f64 + 0.5) * px);
             let s = PixelSpace { to_doc: Affine::translate((origin, origin)) * Affine::scale(px), px, line: 1.0, ..space(w, h) };
             let mut d = image(w, h, |x, y| {
-                let p = centre(x, y);
+                let p = center(x, y);
                 if bounds.contains(p) { grey(40 * p.y as u8) } else { [0; 4] }
             });
             fx("video.deinterlace", json!({ "eliminate": eliminate })).apply_to(&mut d, (w, h), &s, Some(bounds));
             for y in 0..h {
                 for x in 0..w {
-                    let p = centre(x, y);
+                    let p = center(x, y);
                     let want = if bounds.contains(p) { grey(40 * held[p.y as usize - 1]) } else { [0; 4] };
                     assert_eq!(at(&d, w, x, y), want, "{eliminate}, {px}: {p:?}");
                 }
@@ -1987,7 +1987,20 @@ fn deinterlace_leaves_art_without_another_line() {
     }
 }
 
-/// A soft pixel at the edge of the art with its centre outside the bounds takes the color of the line
+/// A line inside the art is opaque when it copies a line that the art covers in part.
+#[test]
+fn deinterlace_fills_a_whole_line_from_a_partly_covered_one() {
+    let (w, h) = (2, 5);
+    // The art covers 70 percent of line 0.
+    let bounds = Rect::new(0.0, 0.3, 2.0, 5.0);
+    let mut d = image(w, h, |_, y| if y == 0 { [84, 84, 84, 179] } else { grey(40 * y as u8) });
+    fx("video.deinterlace", json!({"eliminate": "even"})).apply_to(&mut d, (w, h), &space(w, h), Some(bounds));
+    for x in 0..w {
+        assert_eq!([0, 1, 2, 3].map(|y| at(&d, w, x, y)), [[84, 84, 84, 179], grey(120), grey(80), grey(80)], "column {x}");
+    }
+}
+
+/// A soft pixel at the edge of the art with its center outside the bounds takes the color of the line
 /// inside, in its own column, and keeps its coverage.
 #[test]
 fn deinterlace_keeps_the_columns_of_soft_edges() {
@@ -2104,7 +2117,7 @@ fn deinterlace_copies_the_fractional_left_edge_in_its_own_column() {
     }
 }
 
-/// A soft pixel at the edge of the art with its centre outside the bounds takes the color of the line
+/// A soft pixel at the edge of the art with its center outside the bounds takes the color of the line
 /// inside and keeps its coverage.
 #[test]
 fn deinterlace_keeps_the_coverage_of_soft_edges() {

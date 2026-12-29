@@ -1,4 +1,4 @@
-use super::bounds::{apply_carrying, item_effects, item_raster};
+use super::bounds::{apply_carrying, item_effects, item_raster, painted_item_box};
 use super::entries::{
     Content, DocInputs, Drawn, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, StackPart, feather_outline, fx_raster_budget, raster_bytes,
 };
@@ -6,7 +6,7 @@ use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
     filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_grid, image_size, kept_image_owner, linear_key,
-    margin_view, note_band_work_fallback, paint_scaled, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color,
+    margin_view, note_band_work_fallback, paint_scaled, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_bounds, reads_whole_color,
     restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale,
     transparent_bitmap, view_margin,
 };
@@ -2239,6 +2239,11 @@ impl Renderer {
                     Some(art) => art.bounds.union(plain()),
                     None => plain(),
                 }
+            });
+            // Without a Rasterize, De-Interlace takes the box of the item at any scale of the frame.
+            let bounds = bounds.or_else(|| {
+                let read = reads_bounds(&rfx);
+                read.then(|| art.as_ref().map(|art| art.bounds).or_else(|| painted_item_box(ig, item))).flatten()
             });
             let reach = bounds.into_iter().chain(art.as_ref().map(|a| a.bounds)).fold(ib.inflate(outset, outset), |acc, b| acc.union(b));
             let brushed = art.as_ref().and_then(|a| a.outline.as_ref());
