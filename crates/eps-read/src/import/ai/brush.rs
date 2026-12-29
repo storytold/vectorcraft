@@ -211,8 +211,10 @@ pub(super) enum DraftKind {
         settings: Option<ArtSettings>,
         /// Whether the colorization was read. True for the older form.
         color_read: bool,
-        /// True when `settings` holds the other settings or the older form uses [`OLD_ART_DEFAULTS`],
+        /// True when [`parse_tool_object`] reads the settings or finds [`OLD_ART_DEFAULTS`],
         /// the remaining art slots are empty, and the other fields are plain.
+        /// [`settings_unread`] separately reports unread colorization, a `FoldAdjustment` of 0,
+        /// and guides that don't fit.
         all_read: bool,
     },
     /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%), its

@@ -27095,7 +27095,7 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
     for numbers in ["1 1 1 0 1 0 0 0 1 1 0 0 0 0 1", "1 0 2 0 1 1 1 0 1 1 0 1 1 1 1", "1 1 1 0 1 0 0 0 1 1 0 0 3 1 1"] {
         assert!(newer("Post art", numbers).is_empty(), "{numbers}");
     }
-    assert_eq!(notes("2 / Post art/ Post art/ / / / 0 0/ 0 1 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"), noted, "a second art slot");
+    assert!(notes("2 / Post art/ / / / / 0 1 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1").is_empty(), "the optional field is absent");
     let with_field = |extra: &str| notes(&format!("2 / Post art/ / / / / {extra} /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"));
     for extra in ["3 2/ 0 1", "0 x/ 0 1", "0/ 0 1", "0 0/ 0 1 / 3"] {
         assert_eq!(with_field(extra), noted, "{extra}: a field that isn't known");
@@ -27107,6 +27107,19 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
     assert!(older("1 1 1 0 1 0 0 0").is_empty(), "the older form at the default settings");
     let default = vectorcraft_brush::ArtBrush::default();
     assert_eq!((default.colorization, default.width), (vectorcraft_brush::Colorization::Tints, 100.0));
+}
+
+/// An Art brush that names art in a second slot opens with the art of its first and is noted.
+#[test]
+fn an_art_brush_uses_its_first_slot_and_notes_art_in_a_second_slot() {
+    let art = brush_art("Post art", 4.0) + &brush_art("Knot art", 6.0);
+    let params = "2 / Post art/ Knot art/ / / / 0 0/ 0 1 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1";
+    let r = read_ok(&format!("{art}{}{}", plugin_object(ART_BRUSH, "Ribbon", params), layer("")));
+    let notes: Vec<_> = r.warnings.into_iter().filter(|w| w.contains("Art brushes")).collect();
+    assert_eq!(notes, [brush::art_settings_unread_note(1)]);
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert_eq!(ribbon.art.geometric_bounds().map(|b| b.width()), Some(4.0));
 }
 
 /// Keeps the Art brush width and reports only the unread colorization.
