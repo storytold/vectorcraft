@@ -1548,8 +1548,40 @@ fn type_in_a_moved_group_with_a_fill_of_its_own_is_still_outlined() {
     assert!(type_origins(&bake_document(&doc_with(outer)).unwrap()).is_empty());
 }
 
-/// Stroked type in a group with a fill of its own, beside type that stays type in a moved group, has its
-/// fill and the own fill on the contours of the font and its stroke on the outside of the letters.
+/// A path in a group with a fill of its own that holds type keeps the place of its image, beside type that
+/// stays type in a group that a Transform effect moves or copies.
+#[test]
+fn an_image_in_a_painted_group_beside_type_that_stays_type_keeps_its_place() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    for copies in [0, 1] {
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let mut turned = Node::path(NodeId(55), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 120.0)), Appearance::default());
+        turned.appearance.items = vec![fill.clone()];
+        turned.appearance.effects = vec![fx(crate::RASTERIZE, json!({})), fx("distort.transform", json!({"rotate": 30}))];
+        let mut painted = Node::group(NodeId(53), vec![Arc::new(type_node(54)), Arc::new(turned)]);
+        painted.appearance.items.push(fill);
+        let mut g = type_group(vec![fx("distort.transform", json!({"moveH": 300, "copies": copies}))]);
+        g.children_mut().unwrap().push(Arc::new(painted));
+        let art = drawn_container_before_raster(&doc_with(g.clone()), &g).unwrap();
+        let (mut kept, mut images) = (0, vec![]);
+        art.walk(&mut |n| {
+            kept += usize::from(matches!(n.kind, NodeKind::Text(_)));
+            if n.appearance.effects.iter().any(|e| e.id == crate::RASTERIZE) {
+                images.push((n.id, n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            }
+        });
+        let made = copies + 1;
+        assert_eq!(kept, made, "the type that stays type, {copies} copies");
+        let image = (NodeId(55), vec![crate::RASTERIZE.to_string(), "distort.transform".to_string()]);
+        assert_eq!(images, vec![image; made], "{copies} copies");
+    }
+}
+
+/// Stroked type in a group with a fill of its own, beside type that stays type in a group that a Transform
+/// effect moves or copies, has its fill and the own fill on the contours of the font and its stroke on the
+/// outside of the letters.
 #[test]
 fn a_painted_group_beside_type_that_stays_type_keeps_the_contours_of_its_type() {
     fn contours(n: &Node, out: &mut Vec<usize>) {
@@ -1571,13 +1603,21 @@ fn a_painted_group_beside_type_that_stays_type_keeps_the_contours_of_its_type() 
     let crossed = vectorcraft_text::test_fonts::crossed_type(Point::new(100.0, 300.0), false, style).unwrap();
     let mut painted = Node::group(NodeId(53), vec![Arc::new(Node::new(NodeId(54), NodeKind::Text(Box::new(crossed))))]);
     painted.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
-    let mut g = type_group(vec![fx("distort.transform", json!({"moveH": 30}))]);
-    g.children_mut().unwrap().push(Arc::new(painted));
-    let d = bake_document(&doc_with(g)).unwrap();
-    assert_eq!(type_origins(&d), [(50.0, 60.0)]);
-    let mut out = vec![];
-    contours(&d.layers[0], &mut out);
+    let baked = |effect: serde_json::Value| {
+        let mut g = type_group(vec![fx("distort.transform", effect)]);
+        g.children_mut().unwrap().push(Arc::new(painted.clone()));
+        let d = bake_document(&doc_with(g)).unwrap();
+        let mut out = vec![];
+        contours(&d.layers[0], &mut out);
+        (type_origins(&d), out)
+    };
+    let (origins, out) = baked(json!({"moveH": 30}));
+    assert_eq!(origins, [(50.0, 60.0)]);
     assert_eq!(out, [1, 4, 2, 4], "the square, the fill and the stroke of the type, and the own fill");
+    // The copies of a path can be one path with the contours of each.
+    let (origins, out) = baked(json!({"moveH": 300, "copies": 1}));
+    assert_eq!(origins, [(20.0, 60.0), (320.0, 60.0)]);
+    assert_eq!(out.iter().sum::<usize>(), 22, "the contours of the original and of its copy: {out:?}");
 }
 
 #[test]

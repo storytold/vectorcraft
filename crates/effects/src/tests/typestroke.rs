@@ -917,20 +917,89 @@ fn copies_of_a_painted_group_keep_the_painted_contours_of_stroked_type() {
     }
 }
 
-/// The groups that keep their own fill where the type around them is about to be outlined: one that is a
-/// clipping path, and one with an effect on the fill.
+/// A painted group keeps its own fill live in the copies of a group that has a fill of its own, and in copies
+/// that Scale Strokes & Effects scales.
 #[test]
-fn a_clipping_group_and_one_with_an_effect_on_its_fill_keep_their_own_paint() {
+fn copies_with_own_paint_or_scaled_strokes_keep_the_paint_of_a_group_in_them() {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    // The different numbers of own fills and strokes that the objects with the id of the inner group have.
+    let kept = |own: Vec<AppearanceItem>, params: serde_json::Value| {
+        let text = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+        let between = Node::group(NodeId(9), vec![std::sync::Arc::new(grouped(text, vec![fill.clone()], vec![]))]);
+        let mut outer = Node::group(NodeId(10), vec![std::sync::Arc::new(between)]);
+        outer.appearance.items = own;
+        outer.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        let mut kept = std::collections::BTreeSet::new();
+        evaluate_container(None, &outer).unwrap().walk(&mut |n| {
+            if n.id == NodeId(8) {
+                kept.insert(n.appearance.items.len());
+            }
+        });
+        kept.into_iter().collect::<Vec<_>>()
+    };
+    // A group that is drawn first has no own fill left, and what the fill paints is a path with one.
+    assert_eq!(kept(vec![], serde_json::json!({"moveH": 300.0, "copies": 1})), [0, 1], "plain copies");
+    assert_eq!(kept(vec![fill.clone()], serde_json::json!({"moveH": 300.0, "copies": 1})), [1], "an own fill around them");
+    assert_eq!(kept(vec![], serde_json::json!({"moveH": 300.0, "copies": 1, "strokes": true})), [1], "Scale Strokes & Effects");
+}
+
+/// The own fills and strokes of a group leave out the frame and the graphics of plain type and of type with
+/// an effect that reshapes its letters or its own fill. They take those of type with an effect that makes
+/// pieces of its own.
+#[test]
+fn own_paint_takes_the_letters_alone_of_type_without_pieces_of_its_own() {
+    use crate::type_paths::LettersAlone;
+
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let none = || serde_json::json!({});
+    let on_type = |effects: Vec<Effect>| {
+        let text = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, "H", style(4.0));
+        let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(text)));
+        n.appearance.effects = effects;
+        n
+    };
+    let mut on_fill = on_type(vec![]);
+    let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    fill.effects_mut().push(effect("distort.roughen", serde_json::json!({"size": 1})));
+    on_fill.appearance.items = vec![fill];
+    // The last two columns: in the outlines for the own paint alone, and in those that are drawn.
+    for (what, n, for_paint, drawn) in [
+        ("plain", on_type(vec![]), true, false),
+        ("Roughen", on_type(vec![effect("distort.roughen", serde_json::json!({"size": 1}))]), true, true),
+        ("Roughen on an own fill", on_fill, true, false),
+        ("a 3D effect", on_type(vec![effect(EXTRUDE, none())]), false, false),
+        ("Revolve", on_type(vec![effect(REVOLVE, none())]), false, false),
+        ("Vector Bevel", on_type(vec![effect(vector_bevel::VECTOR_BEVEL, none())]), false, false),
+        ("a plug-in", on_type(vec![effect("plugin.test.effects.absent", none())]), false, false),
+        ("an effect on the drawn art", on_type(vec![effect("path.outlineStroke", serde_json::json!({"onArt": true}))]), false, false),
+    ] {
+        let group = Node::group(NodeId(8), vec![std::sync::Arc::new(n.clone())]);
+        let letters = LettersAlone::enter(&group);
+        assert_eq!(LettersAlone::takes(&n), drawn, "{what}, drawn");
+        {
+            let _filled = TypeOnOnePath::filled();
+            assert_eq!(LettersAlone::takes(&n), for_paint, "{what}, for the own paint");
+        }
+        drop(letters);
+    }
+}
+
+/// The groups that keep their own fill where the type around them is about to be outlined: one that is a
+/// clipping path, one with an effect on the fill, and one whose own Transform effect makes copies.
+#[test]
+fn a_clipping_group_and_ones_with_an_effect_on_the_fill_or_copies_keep_their_own_paint() {
     let text = || vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
     let plain = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
     let mut roughened = plain.clone();
     roughened.effects_mut().push(Effect { id: "distort.roughen".into(), params: serde_json::json!({"size": 1}), visible: true });
-    for (what, item, clips, kept) in [
-        ("two plain groups", &plain, false, [0, 0]),
-        ("the first one clips", &plain, true, [1, 0]),
-        ("an effect on the fill of the first one", &roughened, false, [1, 0]),
+    let copies = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 300.0, "copies": 1}), visible: true };
+    for (what, item, effects, clips, kept) in [
+        ("two plain groups", &plain, vec![], false, [0, 0]),
+        ("the first one clips", &plain, vec![], true, [1, 0]),
+        ("an effect on the fill of the first one", &roughened, vec![], false, [1, 0]),
+        ("copies of the first one", &plain, vec![copies], false, [1, 0]),
     ] {
-        let mut first = grouped(text(), vec![item.clone()], vec![]);
+        let mut first = grouped(text(), vec![item.clone()], effects);
         first.set_clipping_path(clips);
         let mut second = grouped(text(), vec![plain.clone()], vec![]);
         second.id = NodeId(9);

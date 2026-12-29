@@ -1199,6 +1199,29 @@ mod tests {
         }
     }
 
+    /// A path beside type in a group with a fill of its own keeps the place of its image in each copy that a
+    /// Transform effect makes of a group around that one, also when the copies carry a raster effect.
+    #[test]
+    fn copies_of_a_painted_group_of_type_turn_the_images_beside_the_type() {
+        let list = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+        let copies = || transform(json!({"moveH": 300, "copies": 1}));
+        let shadow = fx("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2}));
+        for (what, effects) in [("plain copies", vec![copies()]), ("copies with a shadow", vec![shadow, copies()])] {
+            let mut painted = group(json!({}), list(), fill(), vec![]);
+            painted.appearance.effects = vec![];
+            painted.appearance.items = vec![fill()];
+            let mut text = typed(&[("HI", Paint::solid(Color::rgb(0.0, 0.0, 1.0)))], vec![]);
+            text.id = NodeId(4);
+            painted.children_mut().unwrap().push(Arc::new(text));
+            let mut around = Node::group(NodeId(3), vec![Arc::new(painted)]);
+            around.appearance.effects = effects;
+            let art = drawn_container(None, &around).unwrap();
+            let images: Vec<_> = carrying(&art, crate::RASTERIZE).into_iter().map(|p| (p.id, ids(p))).collect();
+            let image = (NodeId(1), vec![crate::RASTERIZE, "distort.transform"]);
+            assert_eq!(images, [image.clone(), image], "{what}");
+        }
+    }
+
     #[test]
     fn a_groups_closed_fill_keeps_its_members_images_placed_at_the_image_limit() {
         let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 10, "copies": 7}))];

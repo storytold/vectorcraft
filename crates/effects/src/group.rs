@@ -4762,7 +4762,7 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
         // What the live members draw and the other members share one total of placed art.
         let _total = PlacedTotal::enter();
         if crate::type_paths::groups_paint_first(n) {
-            crate::member_images::without_places(|| paint_groups_of_type(doc, &mut source));
+            paint_groups_of_type(doc, &mut source);
         }
         source = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &source));
         crate::reshape::restore_clip_appearance(&mut source);
