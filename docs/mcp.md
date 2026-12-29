@@ -19898,8 +19898,9 @@ up to two decimals; on, they show and take whole percents, and a color the Color
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen; its Recent Files show as List or Grid, and the desktop app keeps the choice), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `panelDividers` (`gray`, the
-default, `tint` or `glow`: the look of the lines between the sections of panels; `tint` and `glow` use the accent color,
-and with high contrast the setting has no effect), `hideStatusBarSnapping` (off by
+default, `tint` or `glow`: the look of the lines between the sections of panels and between the groups of the toolbars,
+the Control bar, the Document Bar and the status bar, where `glow` is the plain line of `tint`; `tint` and `glow` use the
+accent color, and with high contrast the setting has no effect), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
 and Snapping menus), `showStatusBarTimings` (off by default: on, the status bar shows how long the last canvas render
 and the last interface frame took, and the frame rate, when it has room for them; `ui.inspect` gives these values in `perf` either way),
