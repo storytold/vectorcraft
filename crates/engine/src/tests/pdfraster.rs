@@ -442,8 +442,6 @@ fn guides_in_a_nested_symbol_apply_at_the_size_type_and_repeats_draw() {
         let beside = instance(&mut d, "Outer", Affine::IDENTITY);
         let id = beside.id;
         add(&mut d, beside);
-        let id =
-            d.layers[0].children().unwrap().iter().find(|n| n.id == id).map_or_else(|| d.layers[0].children().unwrap().last().unwrap().id, |n| n.id);
         let flat = crate::flatten_raster_effects(&d).unwrap();
         let symbol = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { String::new() };
         assert_ne!(symbol(flat.node(id).unwrap()), "Outer", "{what}: the instance beside it");
