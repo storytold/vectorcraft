@@ -3600,8 +3600,9 @@ mod placement_tests {
 
     #[test]
     fn a_copy_refusal_in_a_placement_room_refuses_the_limit_around_it() {
+        type Check = (fn(usize) -> bool, usize);
         let mut left = 10;
-        let checks: [(fn(usize) -> bool, usize); 2] = [(reserve_copy_work, 10 * COPY_WORK + 1), (fits_copied_path, 11)];
+        let checks: [Check; 2] = [(reserve_copy_work, 10 * COPY_WORK + 1), (fits_copied_path, 11)];
         for (check, subpaths) in checks {
             let whole = with_placement_work_limiting_copies(&mut left, || {
                 assert!(within_placement_room(5, || assert!(!check(subpaths))).is_none());
