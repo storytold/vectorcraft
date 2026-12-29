@@ -238,8 +238,11 @@ fn on_its_page(
         add_notes(&mut v.warnings, read.notes());
     }
     if let Some((left_empty, notes)) = on_layers {
-        let empty = if left_empty { EPS_LEFT_EMPTY } else { "" };
-        v.warnings.push(format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}{empty}"));
+        v.warnings.push(if left_empty {
+            format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}{EPS_LEFT_EMPTY}")
+        } else {
+            format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}")
+        });
         add_legacy_name_notes(&mut v.warnings, notes);
         return Ok(v);
     }
@@ -442,8 +445,11 @@ pub fn layered_ai_with_mismatch(
         let mut all = match on_layers {
             None => unread(warnings, why),
             Some(left_empty) => {
-                let empty = if left_empty { LEFT_EMPTY } else { "" };
-                warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{empty}"));
+                warnings.push(if left_empty {
+                    format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}")
+                } else {
+                    format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}")
+                });
                 warnings
             }
         };

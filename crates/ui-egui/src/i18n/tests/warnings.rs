@@ -1,0 +1,500 @@
+//! The warnings that opening, importing, exporting and other commands report, read from the sources for the list of
+//! untranslated messages ([`untranslated_report`]).
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The crates read besides [`MESSAGE_CRATES`]: they report warnings and no errors.
+const WARNING_ONLY_CRATES: &[&str] = &["cut"];
+
+/// What stands before a warning added to a list.
+const LIST_MARKERS: &[&str] = &[
+    "warnings.push(",
+    "warnings.extend(",
+    "warnings.insert(0, ",
+    "warnings = ",
+    "warning.get_or_insert(",
+    "warning = ",
+    "notes.push(",
+    "notes.extend(",
+    "notes.insert(0, ",
+    "notes = ",
+    "notes: Vec<String> = ",
+    "notes: Vec<_> = ",
+];
+
+/// What stands before warnings in a field or command reply, or before the type of a local that holds them.
+const FIELD_MARKERS: &[&str] = &["warnings: ", "warning: ", "[\"warning\"] = ", "[\"warnings\"] = "];
+
+/// What stands before a warning given to a helper.
+const CALL_MARKERS: &[&str] = &["warn(", "note(", "Note::loss(", "Note::setting("];
+
+/// Calls whose arguments are no warnings: tests of a text, separators, errors, checks, and the interface strings that
+/// [`tl_literals`] lists.
+const UNSHOWN_ARGUMENTS: &[&str] = &[
+    "tl!(",
+    "tl_later!(",
+    "tr(",
+    ".contains(",
+    ".starts_with(",
+    ".ends_with(",
+    ".strip_prefix(",
+    ".strip_suffix(",
+    ".split(",
+    ".split_once(",
+    ".find(",
+    ".replace(",
+    ".join(",
+    ".expect(",
+    ".get(",
+    "Err(",
+    "assert!(",
+    "assert_eq!(",
+    "panic!(",
+];
+
+/// The warnings in the sources of [`MESSAGE_CRATES`] and [`WARNING_ONLY_CRATES`] as catalog templates (see
+/// [`warnings_of`]).
+pub(super) fn warning_literals() -> BTreeSet<String> {
+    let names: Vec<&str> = MESSAGE_CRATES.iter().chain(WARNING_ONLY_CRATES).copied().collect();
+    warning_literals_in(&names)
+}
+
+/// The warnings of [`warning_literals`] in the crates `names` alone.
+fn warning_literals_in(names: &[&str]) -> BTreeSet<String> {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let sources: Vec<(usize, String)> = names
+        .iter()
+        .enumerate()
+        .flat_map(|(krate, name)| undo_sources(&crates.join(name).join("src")).into_iter().map(move |text| (krate, text)))
+        .collect();
+    warnings_of(&sources)
+}
+
+/// The warnings in `sources`, each one the number of its crate and its text without comments and test modules: the
+/// sentences in what is added to a list of warnings or given to a helper that adds it ([`LIST_MARKERS`],
+/// [`CALL_MARKERS`]), and those in a function that returns warnings ([`makes_warnings`]). A constant or a table stands for
+/// its text, a local for the value it was last given, and a call for the text its function returns.
+fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
+    let scan = Scan::new(sources);
+    let mut found = Found::default();
+    for (file, (_, text)) in sources.iter().enumerate() {
+        for expr in marked(text) {
+            scan.read(file, expr, true, &mut found);
+        }
+        for f in scan.fns.iter().filter(|f| f.file == file && makes_warnings(f)) {
+            scan.read(file, f.body, false, &mut found);
+        }
+    }
+    found.messages
+}
+
+/// The expressions at each of [`LIST_MARKERS`], [`FIELD_MARKERS`] and [`CALL_MARKERS`] in `text`, outside its literals.
+fn marked(text: &str) -> Vec<&str> {
+    let spans = literal_spans(text);
+    let at_call = |at: usize| !text[..at].ends_with(is_ident) && !text[..at].ends_with("fn ");
+    let lists = LIST_MARKERS.iter().flat_map(|m| text.match_indices(m));
+    let calls = CALL_MARKERS.iter().flat_map(|m| text.match_indices(m)).filter(|&(at, _)| at_call(at));
+    let fields = FIELD_MARKERS.iter().flat_map(|m| text.match_indices(m));
+    let shown = |&(at, _): &(usize, &str)| !within(&spans, at);
+    let whole = lists.chain(calls).filter(shown).map(|(at, m)| statement(&text[at + m.len()..]));
+    whole.chain(fields.filter(shown).filter_map(|(at, m)| arguments(&text[at + m.len()..]).first().copied())).collect()
+}
+
+/// Whether `f` returns warnings: its name is or ends in `warning`, `warnings`, `note` or `notes`, and it returns text.
+fn makes_warnings(f: &SourceFn) -> bool {
+    let last = f.name.rsplit('_').next().unwrap_or("");
+    ["warning", "warnings", "note", "notes"].contains(&last) && returns_text(f)
+}
+
+/// Whether `f` returns a string, a list of strings or a PDF export's `Note`.
+fn returns_text(f: &SourceFn) -> bool {
+    ["String", "str", "Note"].iter().any(|t| holds_ascii_word(f.returns, t))
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `at` is in one of `spans`, which are in order and do not overlap.
+fn within(spans: &[(usize, usize)], at: usize) -> bool {
+    let k = spans.partition_point(|&(start, _)| start <= at);
+    k > 0 && at < spans[k - 1].1
+}
+
+/// The values of constants by name, each with the number of the file that declares it.
+type Consts<'a> = BTreeMap<&'a str, Vec<(usize, &'a str)>>;
+
+/// The sources with what they declare.
+struct Scan<'a> {
+    sources: &'a [(usize, String)],
+    fns: Vec<SourceFn<'a>>,
+    /// The functions that return text, by crate and name, as positions in `fns`.
+    named: BTreeMap<(usize, &'a str), Vec<usize>>,
+    consts: Consts<'a>,
+}
+
+/// The messages found, and the expressions read, by their address and length, so that none is read twice.
+#[derive(Default)]
+struct Found {
+    messages: BTreeSet<String>,
+    read: BTreeSet<(usize, usize)>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(sources: &'a [(usize, String)]) -> Self {
+        let fns: Vec<SourceFn> = sources.iter().enumerate().flat_map(|(i, (_, text))| source_fns(i, text)).collect();
+        let mut named: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+        for (i, f) in fns.iter().enumerate().filter(|(_, f)| returns_text(f)) {
+            named.entry((sources[f.file].0, f.name)).or_default().push(i);
+        }
+        let mut consts = Consts::new();
+        for (file, (_, text)) in sources.iter().enumerate() {
+            for (name, value) in const_values(text) {
+                consts.entry(name).or_default().push((file, value));
+            }
+        }
+        Self { sources, fns, named, consts }
+    }
+
+    /// Adds the sentences of `expr`, a part of file `file`, to `found`, with those of the constants it names. With
+    /// `follow`, the locals and the functions it names are read too.
+    fn read(&self, file: usize, expr: &'a str, follow: bool, found: &mut Found) {
+        if !found.read.insert((expr.as_ptr() as usize, expr.len())) {
+            return;
+        }
+        let spans = literal_spans(expr);
+        let written = written_spans(expr, &spans);
+        let mut unshown = unshown_spans(expr, &spans);
+        let unread: Vec<_> = unshown.iter().chain(&spans).copied().collect();
+        unshown.extend(&written);
+        for (start, end, text) in joined_literals(expr, &spans) {
+            found.messages.extend(shown_text(expr, start, end, &text, &unshown));
+            unshown.push((start, end));
+        }
+        for &(start, end) in &spans {
+            if let Some(text) = leading_text(&expr[start..end]) {
+                found.messages.extend(shown_text(expr, start, end, &self.with_constants(file, text), &unshown));
+            }
+        }
+        for (at, name) in words(expr).filter(|&(at, _)| !holds(&unread, at)) {
+            if name.len() > 2 && !name.contains(|c: char| c.is_ascii_lowercase()) {
+                for (file, value) in self.values_of(file, name) {
+                    self.read(file, value, false, found);
+                }
+            } else if follow && !holds(&written, at) && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                self.follow(file, expr, at, name, found);
+            }
+        }
+    }
+
+    /// `text`, a literal of file `file`, with the text of each constant that it names in braces (`{TOO_DEEP}`) in place of the
+    /// name, as the message shows it.
+    fn with_constants(&self, file: usize, text: String) -> String {
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some((before, after)) = rest.split_once('{') {
+            let named = after.split_once('}').filter(|(name, _)| name.len() > 2 && name.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
+            let value = named.and_then(|(name, _)| self.values_of(file, name).first().and_then(|(_, value)| leading_text(value.trim_start())));
+            out += before;
+            match (named, value) {
+                (Some((_, after)), Some(value)) => {
+                    out += &as_literal_key(&value);
+                    rest = after;
+                }
+                _ => {
+                    out.push('{');
+                    rest = after;
+                }
+            }
+        }
+        out + rest
+    }
+
+    /// Reads what the word `name` at `at` of `expr` stands for: the function it calls, or the value of a local.
+    fn follow(&self, file: usize, expr: &'a str, at: usize, name: &str, found: &mut Found) {
+        let after = &expr[at + name.len()..];
+        if after.starts_with('(') {
+            let named = self.named.get(&(self.sources[file].0, name)).map_or(&[][..], Vec::as_slice);
+            // A name that many functions share, such as `name`, does not tell which one is called.
+            if named.len() < 3 {
+                let any_here = named.iter().any(|&i| self.fns[i].file == file);
+                for f in named.iter().map(|&i| &self.fns[i]).filter(|f| !any_here || f.file == file) {
+                    self.read(f.file, f.body, false, found);
+                }
+            }
+        } else if !after.starts_with(['!', ':']) && !expr[..at].ends_with('.') {
+            let text = self.sources[file].1.as_str();
+            let at = expr.as_ptr() as usize - text.as_ptr() as usize + at;
+            if let Some(value) = self.local_value(file, text, at, name) {
+                self.read(file, value, true, found);
+            }
+        }
+    }
+
+    /// The values of the constant `name` that file `file` can mean: its own, else those of its crate, else every one.
+    fn values_of(&self, file: usize, name: &str) -> Vec<(usize, &'a str)> {
+        let all = self.consts.get(name).map_or(&[][..], Vec::as_slice);
+        let pick = |keep: &dyn Fn(usize) -> bool| all.iter().copied().filter(|&(f, _)| keep(f)).collect::<Vec<_>>();
+        let own = pick(&|f| f == file);
+        let in_crate = if own.is_empty() { pick(&|f| self.sources[f].0 == self.sources[file].0) } else { own };
+        if in_crate.is_empty() { all.to_vec() } else { in_crate }
+    }
+
+    /// What the local `name` holds at `at` of `text`, file `file`'s: the value of the nearest `let` or `for` before it, in
+    /// the same function, whose pattern has the name.
+    fn local_value(&self, file: usize, text: &'a str, at: usize, name: &str) -> Option<&'a str> {
+        let starts = self.fns.iter().filter(|f| f.file == file).map(|f| (f.body.as_ptr() as usize - text.as_ptr() as usize, f.body.len()));
+        let start = starts.filter(|&(start, len)| (start..start + len).contains(&at)).map(|(start, _)| start).max()?;
+        let before = &text[start..at];
+        let mut bindings: Vec<(usize, &str)> = before.rmatch_indices("let ").chain(before.rmatch_indices("for ")).collect();
+        bindings.sort_unstable_by_key(|&(at, _)| std::cmp::Reverse(at));
+        bindings.into_iter().filter(|&(at, _)| !before[..at].ends_with(is_ident)).find_map(|(let_at, keyword)| {
+            let rest = &text[start + let_at + keyword.len()..];
+            let is_let = keyword == "let ";
+            let equals = if is_let { " = " } else { " in " };
+            let end = rest.find(equals)?;
+            if rest[..end].contains(';') || !words(&rest[..end]).any(|(_, word)| word == name) {
+                return None;
+            }
+            let value = &rest[end + equals.len()..];
+            let is_condition = ["if", "while", "&&"].iter().any(|k| before[..let_at].trim_end().ends_with(k));
+            Some(if is_let && !is_condition { statement(value) } else { before_block(value) })
+        })
+    }
+}
+
+/// The names of the constants and statics of `text` that hold strings, alone or in tables, with their values. A table of a
+/// type of its own, such as the options of an export format, holds other texts than warnings, and so does one string named
+/// `…_NOTES`, which describes a cutter.
+fn const_values(text: &str) -> Vec<(&str, &str)> {
+    let declared = text.match_indices("const ").chain(text.match_indices("static "));
+    declared
+        .filter(|&(at, _)| !text[..at].ends_with(is_ident))
+        .filter_map(|(at, keyword)| {
+            let rest = &text[at + keyword.len()..];
+            let (name, rest) = rest.split_at(rest.find(|c| !is_ident(c))?);
+            let (of, value) = statement(rest.strip_prefix(':')?).split_once('=')?;
+            let describes = name.ends_with("_NOTES") && of.trim() == "&str";
+            (holds_ascii_word(of, "str") && !describes).then_some((name, value))
+        })
+        .collect()
+}
+
+/// The words of `text`, literals included, with where each one starts.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split(|c| !is_ident(c)).filter(|word| !word.is_empty()).map(|word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+}
+
+/// `text` up to the block that follows the value of an `if let` or a `for`.
+fn before_block(text: &str) -> &str {
+    let spans = literal_spans(text);
+    let mut depth = 0usize;
+    for (at, c) in text.char_indices().filter(|&(at, _)| !within(&spans, at)) {
+        match c {
+            '{' if depth == 0 => return &text[..at],
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Whether `at` is in one of `spans`, which may overlap.
+fn holds(spans: &[(usize, usize)], at: usize) -> bool {
+    spans.iter().any(|&(start, end)| (start..end).contains(&at))
+}
+
+/// Where the arguments of each `call` in `expr` outside its literals start.
+fn calls_at(expr: &str, spans: &[(usize, usize)], call: &str) -> Vec<usize> {
+    let whole_name = |at: usize| call.starts_with('.') || !expr[..at].ends_with(is_ident);
+    expr.match_indices(call).filter(|&(at, _)| whole_name(at) && !within(spans, at)).map(|(at, m)| at + m.len()).collect()
+}
+
+/// The parts of `expr` that no warning shows: the arguments of [`UNSHOWN_ARGUMENTS`].
+fn unshown_spans(expr: &str, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let calls = UNSHOWN_ARGUMENTS.iter().flat_map(|call| calls_at(expr, spans, call));
+    calls.map(|at| (at, at + top_level(&expr[at..]).1)).collect()
+}
+
+/// The values that each `format!` in `expr` writes into its text. A literal there is a part of a warning; a constant can
+/// be a whole one (`format!("{}: {n}", TOO_DEEP)`).
+fn written_spans(expr: &str, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let values = |at: usize| {
+        let (commas, end) = top_level(&expr[at..]);
+        Some((at + commas.first()?, at + end))
+    };
+    calls_at(expr, spans, "format!(").into_iter().filter_map(values).collect()
+}
+
+/// The texts that a `concat!` in `expr` joins from literals, each with where the `concat!` starts and ends.
+fn joined_literals(expr: &str, spans: &[(usize, usize)]) -> Vec<(usize, usize, String)> {
+    let joined = expr.match_indices("concat!(").filter(|&(at, _)| !within(spans, at)).filter_map(|(at, m)| {
+        let args = &expr[at + m.len()..];
+        let parts: Option<String> = arguments(args).into_iter().filter(|arg| !arg.is_empty()).map(leading_text).collect();
+        Some((at, at + m.len() + top_level(args).1, parts?))
+    });
+    joined.collect()
+}
+
+/// The catalog template of `text`, the literal between `start` and `end` of `expr`, when a warning can show it: a
+/// sentence of three words or more, outside `unshown`, that is no pattern, no key and nothing that a value is compared with.
+fn shown_text(expr: &str, start: usize, end: usize, text: &str, unshown: &[(usize, usize)]) -> Option<String> {
+    let (before, after) = (expr[..start].trim_end(), expr[end..].trim_start());
+    let is_key = before.strip_suffix('[').is_some_and(|b| b.ends_with(is_ident)) || after.starts_with(':');
+    let is_pattern = after.starts_with("=>") || after.starts_with('|') || ["==", "!="].iter().any(|op| before.ends_with(op));
+    if holds(unshown, start) || is_key || is_pattern || !is_sentence(text) {
+        return None;
+    }
+    let formatted = before.ends_with("format!(") || holds_placeholder(text);
+    Some(if formatted { as_template(text) } else { as_literal_key(text) })
+}
+
+/// Whether `text` is one line with three words or more besides its placeholders, and no piece that another text goes on.
+fn is_sentence(text: &str) -> bool {
+    let mut in_name = false;
+    let outside = |c: char| {
+        in_name = c == '{' || (in_name && c != '}');
+        if in_name || c == '}' { ' ' } else { c }
+    };
+    let words: String = text.chars().map(outside).collect();
+    let is_word = |word: &&str| word.contains(char::is_alphabetic);
+    let is_piece = text.starts_with([' ', ',', ';', '.']) || text.ends_with([' ', '(']) || text.contains('\n');
+    !is_piece && words.split_whitespace().filter(is_word).count() >= 3
+}
+
+/// Whether `text` has a name in braces, which the code replaces with a value (`many.replace("{n}", …)`).
+fn holds_placeholder(text: &str) -> bool {
+    text.split('{').skip(1).any(|rest| rest.split_once('}').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(is_ident)))
+}
+
+/// The forms for one and for more of each `@msgplural` row that the bundled catalogs show, by language code.
+pub(super) fn plural_forms() -> BTreeMap<String, BTreeSet<String>> {
+    let catalog = shared();
+    let mut out = BTreeMap::new();
+    for (code, _, rows) in unpacked() {
+        if let Some(lang) = Lang::from_code(&code) {
+            out.insert(code, plural_forms_in(&catalog, lang, &rows));
+        }
+    }
+    out
+}
+
+/// The forms of each `@msgplural` row of `rows`, the text of the catalog of `lang`, that `catalog` has read: a row without
+/// a translation, or with a wrong template, shows nothing.
+fn plural_forms_in(catalog: &I18n, lang: Lang, rows: &str) -> BTreeSet<String> {
+    let sources = rows.lines().filter_map(|row| row.strip_prefix("@msgplural\t")?.split('\t').next()).map(unescaped);
+    let read = sources.filter(|source| catalog.get(lang, "@msgplural", source).is_some());
+    read.flat_map(|source| source.split('|').map(String::from).collect::<Vec<_>>()).collect()
+}
+
+/// The scan reads literals, constants, conditional branches, tables held by locals, loop lists, and `concat!` calls.
+/// It follows functions, helpers, fields, command reply assignments, and constants inserted into format strings.
+/// It skips interface strings, comparisons, other format arguments, sentence fragments, and unrelated tables.
+#[test]
+fn the_warning_scan_reads_each_way_a_warning_is_made() {
+    let reader = r##"
+const LENSES: &str = "lens fills were left out";
+const LAYERS: [(&str, &str); 1] = [("1 layer was left out", "{n} layers were left out")];
+const TOO_DEEP: &str = "groups nested too deep were left out";
+const CHOICES: &[Choice] = &[Choice { about: "write the file with its layers" }];
+fn read(out: &mut Drawing, n: usize) {
+    out.warnings.push(LENSES.into());
+    out.warnings.push(if n == 1 { format!("{n} clip was cut short") } else { format!("{n} clips were cut short") });
+    let notes = [(n > 2, "text paths were not read")];
+    out.read_warnings.extend(notes.iter().filter(|(on, _)| *on).map(|(_, w)| w.to_string()));
+    for w in ["page sizes were not read"] {
+        if !out.warnings.iter().any(|w| w.contains("pages of some other size")) {
+            out.warnings.push(w.into());
+        }
+    }
+    out.warn(concat!("list numbers ", "were not read"));
+    out.warnings.push(damaged(n));
+    out.warnings.push(format!("{}: {n}", TOO_DEEP));
+    out.warnings.push(format!("{TOO_DEEP} ({n})"));
+    reply["warning"] = serde_json::json!("some objects were measured by their bounding box");
+    out.warnings.extend(old.iter().filter(|w| !w.contains("the text of an old warning")).cloned());
+    out.log("no warning has this text");
+    note("tiles", tl!("The tiles overlap by this much"));
+}
+fn preview(n: usize) -> Opened {
+    let why = if n == 0 { "only the preview was read" } else { "only the first page was read" };
+    Opened { warnings: vec![why.into()], name: "a drawing of its own" }
+}
+fn damaged(n: usize) -> String {
+    let mut text = format!("page {n} is damaged: {}", if n > 1 { "it is not drawn" } else { "it is drawn in part" });
+    text.push_str(", and so are others");
+    text
+}
+fn layer_warnings(n: usize) -> Vec<String> {
+    LAYERS.iter().map(|(one, many)| if n == 1 { one.to_string() } else { many.replace("{n}", &n.to_string()) }).collect()
+}
+fn choice_note(kind: &str) -> Option<&'static str> {
+    match kind {
+        "a kind with a note" => Some("this choice is not kept"),
+        _ => CHOICES.first().map(|c| c.about),
+    }
+}
+"##;
+    // Another crate's constant of the same name does not replace the reader's own.
+    let writer = "const LENSES: &str = \"lens fills are written flat\";\nfn write(out: &mut Drawing) { out.note(LENSES); }\n";
+    let read = warnings_of(&[(0, reader.to_string())]);
+    let expected = [
+        "1 layer was left out",
+        "groups nested too deep were left out",
+        "groups nested too deep were left out ({n})",
+        "lens fills were left out",
+        "list numbers were not read",
+        "only the first page was read",
+        "only the preview was read",
+        "page sizes were not read",
+        "page {n} is damaged: {_1}",
+        "some objects were measured by their bounding box",
+        "text paths were not read",
+        "this choice is not kept",
+        "{n} clip was cut short",
+        "{n} clips were cut short",
+        "{n} layers were left out",
+    ];
+    assert_eq!(read.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+    let both = warnings_of(&[(0, reader.to_string()), (1, writer.to_string())]);
+    assert_eq!(both.difference(&read).collect::<Vec<_>>(), ["lens fills are written flat"]);
+}
+
+/// The untranslated report lists the warnings of the readers, the writers and the commands.
+#[test]
+fn untranslated_report_checks_import_and_export_warnings() {
+    let reported = reported_messages();
+    let listed = [
+        ("cad", "gradients are written as one colour, the average of their stops"),
+        ("cut", "opacity masks are not applied: the art they mask is cut whole"),
+        ("engine", vectorcraft_engine::cmd::bristle_strokes::WARNING),
+        ("eps-read", "small kana take the spacing of hiragana"),
+        ("import", "{n} adjustment layers were not applied"),
+        ("metafile", "character spacing was not applied"),
+        ("text-import", "the Word document's drawn shapes were left out"),
+    ];
+    for (krate, warning) in listed {
+        assert!(warning_literals_in(&[krate]).contains(warning), "{krate}: {warning}");
+        assert!(reported.contains(warning), "the report skips {krate}: {warning}");
+    }
+}
+
+/// Each form of a plural row counts as translated, so the report does not list the two sentences that the sources have.
+#[test]
+fn plural_forms_are_those_of_the_plural_rows() {
+    let forms = plural_forms();
+    let warnings = warning_literals_in(&["metafile"]);
+    for warning in ["{n} record of kinds VectorCraft doesn't read was skipped", "{n} records of kinds VectorCraft doesn't read were skipped"] {
+        assert!(warnings.contains(warning), "{warning}");
+        assert!(forms["es"].contains(warning), "{warning}");
+    }
+    assert!(!forms["es"].contains("character spacing was not applied"), "a warning without a plural row");
+
+    // A row without a translation shows nothing, so its forms still need one.
+    let rows = "@msgplural\t{n} clip|{n} clips\t{n} Clip|{n} Clips\n@msgplural\t{n} lens|{n} lenses";
+    let (catalog, _) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    assert_eq!(plural_forms_in(&catalog, de, rows).iter().collect::<Vec<_>>(), ["{n} clip", "{n} clips"]);
+}

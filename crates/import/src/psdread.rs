@@ -1122,12 +1122,11 @@ pub const CMYK_PROFILE_NOTE_PREFIX: &str = "the profile the file embeds can't be
 /// The warning for a document whose images carry no profile because the one it embeds can't be used
 /// for its `colors`, and `why`.
 fn left_out_note(colors: &str, why: &str) -> String {
-    let prefix = if colors == "CMYK" {
-        Cow::Borrowed(CMYK_PROFILE_NOTE_PREFIX)
+    if colors == "CMYK" {
+        format!("{CMYK_PROFILE_NOTE_PREFIX}{why}), so they show as those of a file without one")
     } else {
-        Cow::Owned(format!("the profile the file embeds can't be used for its {colors} colors ("))
-    };
-    format!("{prefix}{why}), so they show as those of a file without one")
+        format!("the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one")
+    }
 }
 
 /// A profile as a file, and as read.
