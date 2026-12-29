@@ -908,39 +908,123 @@ fn place_in_box(d: &mut Document, key: &str, x: f64, file: Document, art: Vec<No
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
 }
 
-/// An oversized placed file gives a warning even when its box is off the plot, whether placed directly,
-/// in a plain group, or in a symbol instance. It leaves the generation budget for the other files,
-/// whose measured art determines whether they are plotted.
+/// A file placed with its 10 pt box at `x`, 40, with `count` lines from 60 to 90 pt right of the left side of
+/// the box.
+fn placed_lines(d: &mut Document, key: &str, x: f64, count: usize) -> Node {
+    let mut file = Document::new(10.0, 10.0);
+    let art = (0..count).map(|_| stroked(&mut file, line((60.0, 5.0), (90.0, 5.0)), Color::BLACK)).collect();
+    place_in_box(d, key, x, file, art)
+}
+
+/// Puts an object into another one.
+type Holder = fn(&mut Document, Node) -> Node;
+
+fn in_group(d: &mut Document, n: Node) -> Node {
+    Node::group(d.alloc_id(), vec![Arc::new(n)])
+}
+
+fn in_symbol(d: &mut Document, n: Node) -> Node {
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "holder".into(), art: Arc::new(n) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
+}
+
+fn in_intertwine(d: &mut Document, n: Node) -> Node {
+    Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(n)] })
+}
+
+/// What can hold a placed file with too many objects.
+const HOLDERS: [(&str, Holder); 4] = [("direct", |_, n| n), ("group", in_group), ("symbol", in_symbol), ("intertwine", in_intertwine)];
+
+/// A placed file with too many objects gives a warning, with its box off the plot or on it, and leaves
+/// the objects that live art and placed files may make to the other files.
 #[test]
 fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
-    let lines = |d: &mut Document, key: &str, x: f64, count: usize| {
-        let mut file = Document::new(10.0, 10.0);
-        let art = (0..count).map(|_| stroked(&mut file, line((60.0, 5.0), (90.0, 5.0)), Color::BLACK)).collect();
-        place_in_box(d, key, x, file, art)
-    };
-    let alone = doc_with(|d| vec![lines(d, "on by itself", -35.0, 600)]);
+    let alone = doc_with(|d| vec![placed_lines(d, "on by itself", -35.0, 600)]);
     let want = plot(&alone, &opts(&alone));
-    type Holder = fn(&mut Document, Node) -> Node;
-    let cases: [(&str, Holder); 3] = [
-        ("direct", |_, n| n),
-        ("plain group", |d, n| Node::group(d.alloc_id(), vec![Arc::new(n)])),
-        ("symbol", |d, n| {
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "holder".into(), art: Arc::new(n) });
-            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
+    for (holder_name, holder) in HOLDERS {
+        for x in [-35.0, 20.0] {
+            let case = format!("{holder_name}, box at {x}");
+            let d = doc_with(|d| {
+                let large = placed_lines(d, "too many", x, 1_100);
+                let large = holder(d, large);
+                vec![placed_lines(d, "first off", -535.0, 600), large, placed_lines(d, "second off", -535.0, 600), placed_lines(d, "on", -35.0, 600)]
+            });
+            let out = plot(&d, &opts(&d));
+            let warned = |out: &HpglOutput| [LIVE_LEFT_OUT, FILES_LEFT_OUT].map(|limit| out.warnings.iter().any(|w| w == limit));
+            assert_eq!([warned(&out), warned(&want)], [[false, true], [false, false]], "{case}");
+            assert_eq!(text(&out).matches("PD").count(), 600, "{case}");
+            assert_eq!(out.bytes, want.bytes, "{case}");
+        }
+    }
+}
+
+/// A placed file with too many objects gives no warning where no plot would show it: hidden or at 0%
+/// opacity in a visible group, in a symbol without an instance, or in one with only a hidden instance.
+#[test]
+fn a_placed_file_with_too_many_objects_that_is_not_shown_gives_no_warning() {
+    let visible = |d: &mut Document| stroked(d, line((10.0, 20.0), (50.0, 20.0)), Color::BLACK);
+    let alone = doc_with(|d| vec![visible(d)]);
+    let want = plot(&alone, &opts(&alone));
+    let cases: [(&str, Holder); 4] = [
+        ("hidden in a group", |d, mut n| {
+            n.visible = false;
+            in_group(d, n)
+        }),
+        ("clear in a group", |d, mut n| {
+            n.opacity = 0.0;
+            in_group(d, n)
+        }),
+        ("symbol without an instance", |d, n| {
+            in_symbol(d, n);
+            Node::group(d.alloc_id(), vec![])
+        }),
+        ("hidden instance", |d, n| {
+            let mut n = in_symbol(d, n);
+            n.visible = false;
+            in_group(d, n)
         }),
     ];
     for (case, holder) in cases {
         let d = doc_with(|d| {
-            let large = lines(d, "too many", -35.0, 1_100);
-            let large = holder(d, large);
-            vec![lines(d, "first off", -535.0, 600), large, lines(d, "second off", -535.0, 600), lines(d, "on", -35.0, 600)]
+            let large = placed_lines(d, "not shown", 20.0, 1_100);
+            vec![holder(d, large), visible(d)]
         });
         let out = plot(&d, &opts(&d));
-        let warned = |out: &HpglOutput| [LIVE_LEFT_OUT, FILES_LEFT_OUT].map(|limit| out.warnings.iter().any(|w| w == limit));
-        assert_eq!([warned(&out), warned(&want)], [[false, true], [false, false]], "{case}");
-        assert_eq!(text(&out).matches("PD").count(), 600, "{case}");
-        assert_eq!(out.bytes, want.bytes, "{case}");
+        assert_eq!((&out.bytes, &out.warnings), (&want.bytes, &want.warnings), "{case}");
     }
+}
+
+/// A placed file with too many objects does not count as art off the artboard, alone or beside art that is
+/// plotted. One that would be plotted there counts.
+#[test]
+fn a_placed_file_with_too_many_objects_is_not_reported_as_off_the_artboard() {
+    for (holder_name, holder) in HOLDERS {
+        for (key, count, off) in [("off, too many", 1_100, false), ("off, few", 2, true)] {
+            for beside in [false, true] {
+                let case = format!("{holder_name}, {key}, beside plotted art: {beside}");
+                let d = doc_with(|d| {
+                    let file = placed_lines(d, key, -535.0, count);
+                    let mut nodes = vec![holder(d, file)];
+                    if beside {
+                        nodes.push(stroked(d, line((10.0, 20.0), (50.0, 20.0)), Color::BLACK));
+                    }
+                    nodes
+                });
+                let out = plot(&d, &opts(&d));
+                assert_eq!((out.empty, out.left_out), (!beside, LeftOut { off, ..LeftOut::default() }), "{case}");
+                assert_eq!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), !off, "{case}");
+            }
+        }
+    }
+}
+
+/// A placed file with too many objects, on the region asked for but past the plotter's range, is reported
+/// as not plotted and not as cut off by that range.
+#[test]
+fn a_placed_file_with_too_many_objects_past_the_plotter_range_is_not_cut_off() {
+    let d = doc_with(|d| vec![stroked(d, line((10.0, 20.0), (50.0, 20.0)), Color::BLACK), placed_lines(d, "past range", 650_000.0, 1_100)]);
+    let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+    assert_eq!((out.empty, out.warnings), (false, vec![FILES_LEFT_OUT.to_string()]));
 }
 
 /// A placed file whose art lies past its box on both sides of the artboard, but not on it, counts as art
@@ -959,27 +1043,20 @@ fn a_placed_file_with_its_box_and_art_on_two_sides_of_the_artboard_is_left_out()
 /// out.
 #[test]
 fn a_placed_file_plots_the_art_it_draws_past_its_box() {
-    type Holder = fn(&mut Document, Node) -> Node;
     let alone: Holder = |_, n| n;
     let cases: [(&str, Moved, Holder); 7] = [
         ("alone", Moved::Drawn, alone),
         ("effect", Moved::Effect, alone),
         ("symbol effect", Moved::SymbolEffect, alone),
-        ("group", Moved::Drawn, |d, n| Node::group(d.alloc_id(), vec![Arc::new(n)])),
-        ("intertwine", Moved::Effect, |d, n| {
-            let kind = NodeKind::Intertwine { children: vec![Arc::new(n)] };
-            Node::new(d.alloc_id(), kind)
-        }),
+        ("group", Moved::Drawn, in_group),
+        ("intertwine", Moved::Effect, in_intertwine),
         ("clip", Moved::Drawn, |d, n| {
             let clip = Node::path(d.alloc_id(), rect(-40.0, 30.0, 100.0, 60.0), Appearance::basic(Paint::None, Paint::None, 1.0));
             let mut g = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(n)]);
             g.set_clips(true);
             g
         }),
-        ("symbol", Moved::Drawn, |d, n| {
-            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "holder".into(), art: Arc::new(n) });
-            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
-        }),
+        ("symbol", Moved::Drawn, in_symbol),
     ];
     let plain = doc_with(|d| vec![stroked(d, line((25.0, 45.0), (55.0, 45.0)), Color::BLACK)]);
     let want = plot(&plain, &opts(&plain));

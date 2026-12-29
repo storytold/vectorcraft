@@ -117,7 +117,7 @@ const UNSORTED_INSIDE: &str = "the plot has too many paths to sort in full: the 
 const UNNESTED: &str = "the plot has too many paths to find in full which lie inside others: from the pen where that stopped, a path may be drawn before the paths inside it";
 const TOO_DEEP: &str = "symbols, blends, envelopes and repeats nested more than 8 deep were left out";
 const LIVE_LEFT_OUT: &str = "blends, envelopes and repeats make too many objects: the art past 4 million objects was left out";
-const FILES_LEFT_OUT: &str = "placed files with more than 4 million objects are not plotted";
+const FILES_LEFT_OUT: &str = "linked files with more than 4 million objects are not plotted";
 const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects: the instances past that were left out";
 
 /// The language written.
@@ -344,8 +344,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
             .collect();
         plots.push((lines, warnings, off_page));
     }
-    // An oversized file is not measured, so its art may lie on any plot.
-    if placed.any_oversized() {
+    // A file with too many objects is not measured, so its art may lie on any plot.
+    if placed.shows_oversized(&doc.symbol_boxes().quick()) {
         for (_, warnings, _) in &mut plots {
             warn(warnings, FILES_LEFT_OUT);
         }
@@ -730,7 +730,7 @@ impl<'a> Walk<'a> {
             off_page: false,
             off_boards: false,
             board_points: 0,
-            seen_symbols: left_out::SeenSymbols::new(left_out::MAX_INSTANCE_COPIES),
+            seen_symbols: left_out::SeenSymbols::new(left_out::MAX_INSTANCE_COPIES).with_files(Rc::clone(&placed)),
             in_type: false,
             origin: None,
             tolerance,
@@ -885,9 +885,10 @@ impl<'a> Walk<'a> {
     }
 
     /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard. The
-    /// art of a placed file with too many objects to be drawn is not measured, so that is not known of it.
+    /// art of a placed file with too many objects to be drawn is not measured, so it does not count
+    /// ([`left_out::draws`]).
     fn note_off(&mut self, n: &Node, b: Rect) {
-        if self.notes_off() && !self.never_fits(n) {
+        if self.notes_off() {
             let copies = self.seen_symbols.left.get();
             self.off_page = self.off_page || (!self.lies_on(n, b, self.page) && self.would_plot(n));
             if !self.off_boards && self.looks_past_page() {
@@ -1111,16 +1112,11 @@ impl<'a> Walk<'a> {
         placed.art_in(n, Some(self.doc))
     }
 
-    /// Is `n` a placed file with too many objects to be drawn ([`PlacedBoxes::never_fits`])?
-    fn never_fits(&self, n: &Node) -> bool {
-        matches!(&n.kind, NodeKind::PlacedDocument(p) if self.placed.never_fits(self.doc, p))
-    }
-
     /// The warning for live object or placed file `n` when it is left out before it is evaluated: once
     /// the budget is spent, nothing more is evaluated, and a placed file that exceeds the entire budget
-    /// spends none of it.
+    /// spends none of it, nor does an object that shows only such files.
     fn over_budget(&self, n: &Node) -> Option<&'static str> {
-        if self.never_fits(n) {
+        if self.placed.only_oversized(&self.symbols, n) {
             return Some(FILES_LEFT_OUT);
         }
         (self.generated >= max_generated()).then_some(LIVE_LEFT_OUT)
@@ -1223,7 +1219,8 @@ impl<'a> Walk<'a> {
     /// a line that crosses. The plot draws none of this art, so the walk keeps no lines. When no line
     /// crosses, the plot takes the walk's warnings of what shows without one: images, inline graphics
     /// and the raster effects that draw where the art does not. The walk spends limits of its own. Art
-    /// that a limit keeps it from walking counts as crossing.
+    /// that a limit keeps it from walking counts as crossing, except for placed files with too many
+    /// objects to be drawn, which every plot leaves out.
     fn art_past_range(&mut self, n: &Node) -> bool {
         if self.range_walking {
             // Inside such a walk, the art gives its warnings to that walk.
@@ -1242,7 +1239,7 @@ impl<'a> Walk<'a> {
         self.swap_spent();
         self.range_walking = false;
         let warned = |w: &str| walked.iter().any(|walked| walked == w);
-        let limits = [TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, FILES_LEFT_OUT, SYMBOLS_LEFT_OUT, vectorcraft_effects::ART_LEFT_OUT];
+        let limits = [TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT, vectorcraft_effects::ART_LEFT_OUT];
         let crosses = warned(OUT_OF_RANGE) || limits.into_iter().any(warned);
         if !crosses {
             for w in [IMAGES, INLINE_GRAPHICS, RASTER_FX].into_iter().filter(|w| warned(w)) {
