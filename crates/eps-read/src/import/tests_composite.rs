@@ -79,6 +79,23 @@ fn type42_descendants_draw_their_own_glyphs() {
 }
 
 #[test]
+fn an_unencoded_control_in_a_type42_descendant_only_moves_the_point() {
+    let fonts = fonts().replace("Encoding 2 /c02 put", "Encoding 2 /c02 put Encoding 4 /nope put");
+    let set = format!("{fonts} /Comp findfont 50 scalefont setfont 10 20 moveto");
+    for (code, want) in [("0003", 0), ("0004", 1), ("0001", 1)] {
+        let r = read(&format!("{set} <{code}> show"));
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, want, "{code}: {:?}", r.warnings);
+    }
+    let width = super::type42::advance(FONT, 0);
+    assert!(width > 0.0);
+    super::tests::check(&format!(
+        "{set} gsave nulldevice 10 20 moveto <0003> show currentpoint grestore pop {} sub abs 0.01 lt",
+        10.0 + 50.0 * width
+    ));
+}
+
+#[test]
 fn type42_descendants_measure_space_and_outline_their_glyphs() {
     let (_, wh) = glyph('H');
     let (_, wi) = glyph('I');

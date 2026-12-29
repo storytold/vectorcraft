@@ -15,7 +15,8 @@
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
-//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
+//! encoding pairs are decoded by that predefined CMap instead, and the font is `base`; characters in a
+//! CMap that can't be read are left out, with a warning. Strings in a
 //! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
 //! `TZ` gives no encoding pairs and has `useDefault` 0 are in that font's own encoding, GBK or Big5.
 
@@ -208,6 +209,8 @@ pub(super) struct LegacyText {
     rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
+    /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
+    unread_cmap: bool,
     /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -833,6 +836,8 @@ pub(super) struct TypeState {
     /// That font's CMap is read by a stand-in that may give other characters
     /// ([`predefined_cmap::read_by_near`]).
     near_cmap: bool,
+    /// That font's CMap, when it is one that can't be read ([`predefined_cmap::unread_text`]).
+    unread_cmap: Option<String>,
     /// The encoding strings in that font are in, when it is a plain Chinese font
     /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
     multibyte: Option<&'static encoding_rs::Encoding>,
@@ -866,6 +871,7 @@ impl Default for TypeState {
             font: None,
             cmap: None,
             near_cmap: false,
+            unread_cmap: None,
             multibyte: None,
             cmaps: vec![],
             tabs: None,
@@ -1312,11 +1318,13 @@ impl Reader<'_> {
                     // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
                     // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
                     let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| *n == alias && !te);
-                    let (name, cmap, multibyte) = match full.composite.as_ref().filter(|_| !reencoded) {
+                    let composite = full.composite.as_ref().filter(|_| !reencoded);
+                    let (name, cmap, multibyte) = match composite {
                         Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
                         None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
                     };
-                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
+                    st.near_cmap = composite.is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
+                    st.unread_cmap = composite.filter(|_| cmap.is_none()).map(|(_, cmap)| cmap.clone());
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
@@ -1521,7 +1529,14 @@ impl Reader<'_> {
         let Some(t) = self.text.as_mut() else { return };
         // Control codes are the same characters in the stand-in.
         t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
-        let decoded = self.type_state.decode(&bytes);
+        let decoded = match &self.type_state.unread_cmap {
+            Some(cmap) => {
+                let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
+                t.unread_cmap |= left_out;
+                text
+            }
+            None => self.type_state.decode(&bytes),
+        };
         self.add_chars(w == "TX", decoded);
     }
 
@@ -1706,6 +1721,12 @@ impl Reader<'_> {
     /// ([`LegacyText::keep_frame_transparency`]).
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
+        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
+        // what shows.
+        let shows = !(t.hidden || hidden) || self.in_mask();
+        if t.unread_cmap && shows {
+            self.warn_once_shown(super::super::super::text::UNREAD_CMAP);
+        }
         if t.runs.is_empty() {
             return Ok(());
         }
@@ -1742,9 +1763,7 @@ impl Reader<'_> {
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
-        // A copy on `%_` lines is not the type the document shows, but the art of an enabled opacity mask on them shapes
-        // what shows.
-        if !(t.hidden || hidden) || self.in_mask() {
+        if shows {
             let line_breaking = self.type_state.line_breaking
                 && t.runs.iter().any(|run| (t.clips || run_paints(run)) && run.text.chars().any(vectorcraft_text::is_east_asian_character));
             let notes = [
@@ -1757,7 +1776,7 @@ impl Reader<'_> {
                 self.warn_once_shown(note);
             }
             if t.near_cmap {
-                self.warn(super::super::super::text::NEAR_CMAP);
+                self.warn_once_shown(super::super::super::text::NEAR_CMAP);
             }
         }
         // A story that ends with a paragraph break has an empty last paragraph, which no character

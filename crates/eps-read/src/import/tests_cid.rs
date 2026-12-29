@@ -327,6 +327,23 @@ fn cids_mapped_past_the_last_glyph_take_cid_0() {
     }
 }
 
+/// A CID whose `CIDMap` entry is glyph 0 shows that glyph, the font's box for missing characters.
+#[test]
+fn cids_without_a_glyph_show_glyph_0() {
+    let font = cid2_font(&format!("<00000000{:04x}>", glyph('H').0));
+    let shown = |used: &str| {
+        let r = super::tests::read(&format!("{font}/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont 10 20 moveto {used}"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), Vec::<&String>::new(), "{used}");
+        paths(&r)
+    };
+    let boxed = shown("<0001> show");
+    assert_eq!(boxed.len(), 1, "{boxed:?}");
+    assert!(boxed[0].x0 > 10.0 && boxed[0].width() > 5.0 && boxed[0].height() > 25.0, "{boxed:?}");
+    assert_eq!(boxed, shown("<0000> show"));
+    assert_eq!(boxed, shown("<0001> false charpath fill"));
+    assert_eq!(shown("<00010002> show").len(), 2);
+}
+
 /// A glyph counts the elements of a `CIDMap` array it goes through, one operation for each 16, up to
 /// the string its CID is in: those after that string add nothing.
 #[test]
@@ -2255,15 +2272,61 @@ fn show_warns_for_a_space_from_a_stand_in_cmap() {
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NEAR_CMAP], "{:?}", r.warnings);
 }
 
-/// Saving over a file asks first when the document has characters that may differ from the file's,
-/// also those of an EPS file it places, and not when they were only measured.
+/// Characters left out because their CMap can't be read or because no font has a glyph for them warn of
+/// that where they would show: painted, or in an outline that is painted or clips. Elsewhere the warning
+/// says that they are only measured.
 #[test]
-fn characters_in_a_cmap_vectorcraft_lacks_are_a_loss_in_the_document() {
-    for warning in [super::text::NEAR_CMAP, super::text::UNMAPPED_CMAP] {
+fn characters_left_out_warn_of_a_loss_only_where_they_show() {
+    use super::text::{MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, UNSHOWN_CMAP, UNSHOWN_GLYPHS};
+    let set = "composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    let fonts = [
+        (format!("/X /GBT-H [/Ryumin-Light] {set}"), "2122", UNREAD_CMAP, UNSHOWN_CMAP),
+        (format!("/X /Identity-H [/NotInFile] {set}"), "0041", MISSING_CID_FONT, UNSHOWN_GLYPHS),
+        // The CID without a character is beside one that has one.
+        (format!("/X /Identity-H [/Ryumin-Light] {set}"), "0022ffff", MISSING_CID_FONT, UNSHOWN_GLYPHS),
+        (format!("{}/X /Identity-H [/TestCID2] {set}", cid2_font("<ffffffff>")), "0001", NO_NOTDEF, UNSHOWN_GLYPHS),
+    ];
+    for (set, hex, left_out, measured) in fonts {
+        for (used, warning) in [
+            (format!("<{hex}> show"), left_out),
+            (format!("<{hex}> stringwidth pop pop <{hex}> show"), left_out),
+            (format!("<{hex}> false charpath fill"), left_out),
+            (format!("<{hex}> false charpath clip newpath 0 0 90 90 rectfill"), left_out),
+            (format!("<{hex}> stringwidth pop pop"), measured),
+            (format!("<{hex}> false charpath newpath"), measured),
+            (format!("gsave nulldevice 10 20 moveto <{hex}> show grestore"), measured),
+            (format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> show"), measured),
+        ] {
+            let r = super::tests::read(&format!("{set} {used}"));
+            assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{used}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// Spaces and control codes in a CMap that can't be read give no warning.
+#[test]
+fn spaces_in_a_cmap_that_cannot_be_read_are_not_left_out() {
+    let set = "/X /GBT-EUC-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto";
+    for (hex, warnings) in [("20200d", vec![]), ("2041", vec![super::text::UNREAD_CMAP])] {
+        let r = super::tests::read(&format!("{set} <{hex}> show"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{hex}");
+    }
+}
+
+/// Saving over a file asks first when characters or glyphs it shows are left out of the document or may
+/// differ in it, also those of an EPS file it places, and not when they were only measured.
+#[test]
+fn characters_left_out_or_changed_are_a_loss_in_the_document() {
+    use super::text::{LOSSES, MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, TOO_MANY_TABLES, UNMAPPED_CMAP, UNREAD_CMAP};
+    let warnings = [MISSING_CID_FONT, NEAR_CMAP, NO_NOTDEF, OTHER_OUTLINES, TOO_MANY_TABLES, UNMAPPED_CMAP, UNREAD_CMAP];
+    assert_eq!(warnings.len(), LOSSES.len());
+    for warning in warnings {
         assert!(crate::is_loss(warning), "{warning}");
         assert!(crate::is_loss(&format!("a placed EPS file: {warning}")), "{warning}, in an EPS file it places");
     }
-    assert!(!crate::is_loss(super::text::UNSHOWN_CMAP));
+    for note in [super::text::UNSHOWN_CMAP, super::text::UNSHOWN_GLYPHS] {
+        assert!(!crate::is_loss(note), "{note}");
+    }
 }
 
 /// The CIDs a [`ParentCMap`](super::predefined_cmap::ParentCMap) gives the codes of a predefined
