@@ -834,7 +834,7 @@ The rule scans the whole repository and the normal run fails on every hit, inclu
 
 `older` of the row lists the places that were there before the row and still have to change, with their number in each function. Do not add to it. When a change removes such a place, lower the number, or remove the entry when no place is left; the rule reports a number that is too high.
 
-A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
+A caption counts when the next statement that uses the same `ui` gives the same text to a constructor, to `.label(…)` or to a function after its `ui`. The control can also be in a local that this statement shows, as in `let field = TextField::new(caption, …); field.show(ui);`, or in a local that is made from it, as in `let field = field.enabled(on);`. The rule compares `ui` by the name of the local. It treats `cells[0]` and `cells[1]` as the same `ui`. A colon at the end makes no difference. `FieldLayout::Above` places the caption of a `Field` over the control. A caption in a cell of its own in a `Grid` is not reported. The rule does not find a caption whose `Text` or response goes into a local, one at the end of a closure, one that is written in another way than the name of its control, or one whose `Text` is imported under another name.
 
 The rule checks shipped code by default. A row with `tests: true` includes test code and looks up names with the imports of all builds together.
 
@@ -1074,8 +1074,9 @@ long lists, many small records, one long value, nested groups, long names, one s
   as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
   every week.
 
-For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures and fonts are
-in `pictures.rs`) and a row to `cases.rs`, and run the command with the case's name. A document keeps
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` (pictures, fonts and
+materials are in `pictures.rs`, `.doc` files in `word.rs`, preset files in `presets.rs`) and a row to
+`cases.rs`, and run the command with the case's name. A document keeps
 PNG, JPEG, GIF and WebP pictures as their files have them, so the cases named "rows" of these formats
 also decode the pixels.
 

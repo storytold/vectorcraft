@@ -690,7 +690,12 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Nothing to set them on: the options new blends start with (easing is per blend).
         let d = s.prefs.blend_options.unwrap_or_default();
-        let spacing = spacing_param(p, C, d.spacing)?;
+        // Keep the stored spacing when the command edits other defaults.
+        let spacing = if ["spacing", "value", "steps", "distance", "smooth"].iter().any(|key| p.get(*key).is_some()) {
+            spacing_param(p, C, d.spacing)?
+        } else {
+            d.spacing
+        };
         let orientation = orientation_param(p, C, d.orientation)?;
         let rings = switch_or(p, "rings", d.rings, C)?;
         let stroke_edges = switch_or(p, "strokeEdges", d.stroke_edges, C)?;

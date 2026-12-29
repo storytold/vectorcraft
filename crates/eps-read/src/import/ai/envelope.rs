@@ -1201,6 +1201,15 @@ fn strokes_scale<'a>(effects: impl IntoIterator<Item = &'a Effect>) -> f64 {
     scale
 }
 
+/// A new renderer for one object or its drawn look, at most about 400 pixels a side ([`compare_scale`]).
+/// It draws on the calling thread: an import can make thousands of these, and starting worker threads
+/// for each takes longer than drawing.
+fn look_renderer() -> vectorcraft_render::Renderer {
+    let mut renderer = vectorcraft_render::Renderer::new();
+    renderer.threads = 0;
+    renderer
+}
+
 /// How `live` and `drawn`, drawn over `region` at `scale`, differ: the pixels that differ in
 /// lightness or colour, seen on white or on black (each is drawn on its own: white art shows only on
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
@@ -1210,8 +1219,8 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64, levels
     // Keep the same sampling as the page check: the drawn envelope may represent an
     // editable mask as an ordinary image with alpha.
     let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
-    let x = vectorcraft_render::Renderer::new().render_region_with(live, region, scale, &opts);
-    let y = vectorcraft_render::Renderer::new().render_region_with(drawn, region, scale, &opts);
+    let x = look_renderer().render_region_with(live, region, scale, &opts);
+    let y = look_renderer().render_region_with(drawn, region, scale, &opts);
     if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
         return None;
     }
@@ -3167,7 +3176,7 @@ fn least_part(whole: &Node, (count, member): Made<'_>, layer: NodeId, shared: &S
     let scale = compare_scale(all);
     let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
     let inked = |n: &Node, b: &Rect| {
-        let drawn = vectorcraft_render::Renderer::new().render_region_with(&alone(n, layer, shared), b.inflate(2.0, 2.0), scale, &opts);
+        let drawn = look_renderer().render_region_with(&alone(n, layer, shared), b.inflate(2.0, 2.0), scale, &opts);
         drawn.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 8).count()
     };
     let mut least = usize::MAX;
@@ -3337,7 +3346,7 @@ pub(super) fn compares(drawn: &Node, layer: NodeId) -> bool {
     let images = BTreeMap::new();
     let doc = alone(drawn, layer, &Shared { patterns: &[], images: &images, brushes: &[], ppi: 72.0 });
     let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
-    let pixels = vectorcraft_render::Renderer::new().render_region_with(&doc, region, compare_scale(region), &opts).pixels;
+    let pixels = look_renderer().render_region_with(&doc, region, compare_scale(region), &opts).pixels;
     pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 16)
 }
 

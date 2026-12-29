@@ -409,7 +409,7 @@ fn set_curve_normal_divisions(app: &mut VectorcraftApp, fields: &DialogFields) -
 /// The option rows of add-on tool `tool` with their current values.
 pub(crate) fn rows(app: &VectorcraftApp, tool: &str) -> ToolRows {
     let save = if tool == measure_inspect::ID { save_curve_normal_divisions } else { crate::dialogs::tool_options::set_options };
-    ToolRows { params: options_params(tool, general_lengths(app)), fields: options_fields(app, tool), save }
+    ToolRows::new(options_params(tool, general_lengths(app)), options_fields(app, tool), save)
 }
 
 /// Stores the number of divisions in `values`, a preference that `prefs.set` sets.

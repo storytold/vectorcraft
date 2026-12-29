@@ -931,14 +931,20 @@ pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
 }
 
-/// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in
-/// any case), the number after the last one tried, so a run of one name doesn't count up from 2
-/// again for each copy. Names only become taken meanwhile, so the result is the same.
-pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<String, usize>, taken: impl Fn(&str) -> bool) -> String {
+/// [`unique_name`] for names given one after another (an import): `next` keeps, per base, the number
+/// after the last one tried, so a run of one name doesn't count up from 2 again for each copy. `fold`
+/// gives the same text for names that `taken` doesn't tell apart: those are counted together. Names
+/// only become taken meanwhile, so the result is the same.
+pub(crate) fn unique_name_from(
+    base: &str,
+    next: &mut std::collections::HashMap<String, usize>,
+    fold: impl Fn(&str) -> String,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    let i = next.entry(base.to_lowercase()).or_insert(2);
+    let i = next.entry(fold(base)).or_insert(2);
     loop {
         let n = format!("{base} {i}");
         *i += 1;
