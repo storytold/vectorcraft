@@ -2,6 +2,39 @@ use super::*;
 use crate::tests::in_prophoto;
 
 #[test]
+fn hard_padding_keeps_stop_geometry_and_outer_ink() {
+    let bounds = Rect::new(0.0, 0.0, 120.0, 100.0);
+    let lead = GradientStop { swatch: Some("Ink".into()), opacity: 0.5, tint: 0.6, ..GradientStop::new(0.0, Color::WHITE) };
+    let tail = GradientStop { opacity: 0.25, ..GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0)) };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        let mut paint = GradientPaint::new(Gradient::new(
+            kind,
+            vec![lead.clone(), GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK), tail.clone()],
+        ));
+        let mut geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 0.7, focal: None };
+        if kind == GradientKind::Radial {
+            geom.set_focal(Some(Point::new(43.0, 54.0)));
+        }
+        paint.geom = Some(geom);
+        let padded = paint.with_hard_padding(bounds, 0.01).unwrap();
+        let drawn = padded.resolve(bounds);
+        let before = Point::new(35.0, 50.0);
+        let middle = Point::new(70.0, 50.0);
+        let after = Point::new(105.0, 50.0);
+        let at = |point| padded.gradient.sample(drawn.param_at(kind, point) as f32);
+        assert_eq!(at(middle), (Color::BLACK, 1.0));
+        assert_eq!(at(after), (tail.color, tail.opacity));
+        if kind == GradientKind::Linear {
+            assert_eq!(at(before), (lead.color, lead.opacity));
+            assert_eq!(padded.gradient.stops[0], lead);
+        }
+        assert_eq!(padded.gradient.stops.last().unwrap(), &tail);
+        let outer = f64::from(padded.gradient.stops[padded.gradient.stops.len() - 2].offset);
+        assert!((drawn.param_at(kind, geom.end) - outer).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn sample_endpoints_and_mid() {
     let g = Gradient::default();
     assert_eq!(g.sample(0.0).0.to_hex(), "#ffffff");

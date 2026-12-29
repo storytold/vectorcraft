@@ -1875,6 +1875,54 @@ impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
         Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
     }
+
+    /// Does the extent of an axial or radial gradient end at a color jump where it pads?
+    fn has_hard_padding(&self) -> bool {
+        let g = &self.gradient;
+        if g.is_spread() || !matches!(g.kind, GradientKind::Linear | GradientKind::Radial) {
+            return false;
+        }
+        let stops = &g.stops;
+        let first = matches!(stops.as_slice(), [a, b, ..] if a.offset == 0.0 && b.offset == 0.0);
+        let last = matches!(stops.as_slice(), [.., a, b] if a.offset == 1.0 && b.offset == 1.0);
+        (g.kind == GradientKind::Linear && first) || last
+    }
+
+    /// Represent a hard padded end as an explicit constant span for a shading that skips
+    /// zero-width intervals. The original transitions stay in place, and the outside color
+    /// keeps its opacity, swatch link and ink amounts. This is for drawing or export only.
+    pub fn with_hard_padding(&self, bounds: Rect, padding: f64) -> Option<Self> {
+        if !self.has_hard_padding() || !padding.is_finite() || padding <= 0.0 {
+            return None;
+        }
+        let g = &self.gradient;
+        let geom = self.resolve(bounds);
+        if !geom.length().is_finite() || geom.length() < 1e-9 {
+            return None;
+        }
+        let [first, second, ..] = g.stops.as_slice() else { return None };
+        let [.., before_last, last] = g.stops.as_slice() else { return None };
+        let lo = if g.kind == GradientKind::Linear && first.offset == 0.0 && second.offset == 0.0 { -padding } else { 0.0 };
+        let hi = if last.offset == 1.0 && before_last.offset == 1.0 { 1.0 + padding } else { 1.0 };
+        let span = hi - lo;
+        let geom = match g.kind {
+            GradientKind::Linear => GradientGeom { start: geom.start.lerp(geom.end, lo), end: geom.start.lerp(geom.end, hi), ..geom },
+            _ => geom.levels_scaled(g.kind, hi),
+        };
+        let mut out = self.clone();
+        for stop in &mut out.gradient.stops {
+            stop.offset = ((f64::from(stop.offset) - lo) / span) as f32;
+        }
+        if lo < 0.0 {
+            out.gradient.stops.insert(0, GradientStop { offset: 0.0, midpoint: half(), ..first.clone() });
+        }
+        if hi > 1.0 {
+            out.gradient.stops.push(GradientStop { offset: 1.0, ..last.clone() });
+        }
+        out.geom = Some(geom);
+        Some(out)
+    }
+
     /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
     pub fn contour(&self) -> Option<ContourGradient> {
         (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())

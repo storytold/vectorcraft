@@ -4693,7 +4693,8 @@ another form gives a warning:
 ```
 
 Spread (the Gradient panel's menu, beside a Repeats field) says what a linear, radial, conic or diamond gradient
-paints past the ends of its stops. `pad` (the default) carries the first and last colors on. `repeat` and `reflect`
+paints past the ends of its stops. `pad` (the default) carries the first and last colors on, including the outer
+stop when two linear stops share an end or two radial stops share the outer ring. `repeat` and `reflect`
 run the stops `repeats` times along the vector (1 to 100, VectorCraft's own limit; default 1) and keep going past
 both ends of it, `repeat` starting the stops again each time and `reflect` running every other run backwards. A
 radial or diamond gradient repeats in rings or squares out from its center (an off-center radial's rings grow about
