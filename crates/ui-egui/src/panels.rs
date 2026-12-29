@@ -75,7 +75,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, section, srgba, whole_steps};
+pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, picture_key, section, srgba, whole_steps};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
@@ -2734,6 +2734,8 @@ mod tests_effectedit;
 mod tests_links;
 #[cfg(test)]
 mod tests_menu_names;
+#[cfg(test)]
+mod tests_picture_key;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]

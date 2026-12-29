@@ -146,7 +146,7 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::color_key()).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::picture_key()).hash(&mut h);
             (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
@@ -161,12 +161,12 @@ impl Thumbs {
     }
 }
 
-/// [`Thumbs`] of document `doc` at `revision` and the current color context.
+/// [`Thumbs`] of document `doc` at `revision`, with the current color context and plug-ins.
 pub fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::color_key()), || Thumbs::of(doc)))
+    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::picture_key()), || Thumbs::of(doc)))
 }
 
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a

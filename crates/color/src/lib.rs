@@ -673,6 +673,23 @@ impl Paint {
             Paint::Pattern { pattern, .. } => format!("pattern {pattern}"),
         }
     }
+    /// [`Self::map_links`] with a gradient stop that prints its ink with process plates left in the color of that mix,
+    /// which is no tint of the ink.
+    pub fn map_links_keeping_mixes(&mut self, f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) {
+        let mixes: Vec<(usize, Color)> = match &*self {
+            Paint::Gradient(g) => {
+                let stops = g.gradient.stops.iter().enumerate();
+                stops.filter(|(_, s)| s.plates.is_some()).map(|(i, s)| (i, s.color)).collect()
+            }
+            _ => vec![],
+        };
+        self.map_links(f);
+        if let Paint::Gradient(g) = self {
+            for (i, color) in mixes {
+                g.gradient.stops[i].color = color;
+            }
+        }
+    }
     /// Apply `f` to the colours of this paint that can link to a swatch (a solid colour, each
     /// gradient stop) with their link and tint; `f` returns true when it changed them. A colour
     /// left without a link gets tint 1, and a stop left without one also loses its process plates and

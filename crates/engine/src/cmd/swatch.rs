@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Color Group",
             ["Window", "Swatches"],
             None,
-            "{group: colour group, colors: [colour] (hex, key, {c,m,y,k} or {l,a,b}; #rrggbbaa and #rgba are refused; the group's swatches take them in order, extra colours become new swatches, swatches past the end are removed; a null removes the swatch at that place; built-in swatches can't change; a color the swatch already has keeps its model, and a key that names the swatch's color, rounded to the key's steps, keeps the swatch's color unrounded), keepModel?: bool (as paint.setFill), rename?: new group name} rewrite a colour group as one undo step; art linked to its global swatches takes their new colours (and keeps its colour, unlinked, when its swatch goes) → {name, swatches: [names], relinked}",
+            "{group: colour group, colors: [colour] (hex, key, {c,m,y,k} or {l,a,b}; #rrggbbaa and #rgba are refused; the group's swatches take them in order, extra colours become new swatches, swatches past the end are removed; a null removes the swatch at that place; built-in swatches can't change; a color the swatch already has keeps its model, and a key that names the swatch's color, rounded to the key's steps, keeps the swatch's color unrounded), keepModel?: bool (as paint.setFill), rename?: new group name} rewrite a colour group as one undo step; art linked to its global swatches takes their new colours (and keeps its colour, unlinked, when its swatch goes), and art given a gradient swatch that goes or becomes a color keeps its gradient, unlinked → {name, swatches: [names], relinked}",
             has_doc,
             swatch_edit_group
         ),
@@ -1986,6 +1986,8 @@ pub(super) struct GroupEdit {
     name: String,
     swatches: Vec<String>,
     relinks: Vec<Relink>,
+    /// The gradient swatches removed or turned into a color.
+    ramps: HashSet<String>,
     removed: Vec<String>,
     relinked: usize,
 }
@@ -1996,10 +1998,13 @@ impl GroupEdit {
         if committed {
             s.record_swatch_replacements(&self.removed)?;
         }
-        if self.relinks.is_empty() {
-            return Ok(());
+        if !self.relinks.is_empty() {
+            map_default_paints(s, &mut |c, l, t| self.relinks.iter().any(|r| r.apply(c, l, t)))?;
         }
-        map_default_paints(s, &mut |c, l, t| self.relinks.iter().any(|r| r.apply(c, l, t)))
+        if !self.ramps.is_empty() {
+            map_default_paints_by(s, &mut |p| relink_ramp(p, &|n| self.ramps.contains(n), None))?;
+        }
+        Ok(())
     }
 
     /// How many paints linked to the group's swatches the rewrite changed.
@@ -2063,6 +2068,14 @@ pub(super) fn rewrite_group(
     let firsts = firsts_of_names(d, gi);
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let mut relinks = vec![];
+    // The gradient swatches that are removed or take a color: paints given their gradient drop the name.
+    let ramps: HashSet<String> = old
+        .iter()
+        .zip(&places)
+        .zip(&firsts)
+        .filter(|((w, place), first)| **first && place.is_some() && matches!(w.paint, Paint::Gradient(_)))
+        .map(|((w, _), _)| w.name.clone())
+        .collect();
     let old = std::mem::take(&mut d.swatch_groups[gi].swatches);
     // The swatches that stay, each with its new color (none for one kept as it is) and whether it is
     // the first of its name.
@@ -2128,9 +2141,12 @@ pub(super) fn rewrite_group(
     (g.name, g.swatches) = (name.clone(), swatches);
     let names = g.swatches.iter().map(|w| w.name.clone()).collect();
     drop_tint_sources(d);
-    let relinked = if relinks.is_empty() { 0 } else { map_swatch_links(d, &mut |c, l, t| relinks.iter().any(|r| r.apply(c, l, t))) };
+    let mut relinked = if relinks.is_empty() { 0 } else { map_swatch_links(d, &mut |c, l, t| relinks.iter().any(|r| r.apply(c, l, t))) };
+    if !ramps.is_empty() {
+        relinked += relink_ramps(d, &|n| ramps.contains(n), None);
+    }
     super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
-    Ok(GroupEdit { name, swatches: names, relinks, removed, relinked })
+    Ok(GroupEdit { name, swatches: names, relinks, ramps, removed, relinked })
 }
 
 fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {

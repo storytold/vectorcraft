@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Paint, cms};
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
@@ -191,8 +191,10 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
     PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
 }
 
-fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    let art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+/// `art` as a library holds it, unlinked from swatches and graphic styles, without what does not change its look.
+fn tile_art_for_comparison(art: &[Arc<Node>], doc: Option<&Document>) -> Vec<Arc<Node>> {
+    let mut art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+    art.iter_mut().for_each(|node| style_libs::unlink_art_with_inks(Arc::make_mut(node), doc));
     art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
 }
 
@@ -205,8 +207,8 @@ fn clipping_paths_on_top(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     art
 }
 
-fn same_tile_art(have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
-    tile_art_for_comparison(have) == tile_art_for_comparison(wanted)
+fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
+    tile_art_for_comparison(have, Some(d)) == tile_art_for_comparison(wanted, None)
 }
 
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing,
@@ -218,7 +220,7 @@ fn same_tile_art(have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
     let wanted = tile_options(def);
     let wanted_key = tile_key(&def.art);
-    let wanted_art = LazyCell::new(|| tile_art_for_comparison(&wanted_key));
+    let wanted_art = LazyCell::new(|| tile_art_for_comparison(&wanted_key, None));
     let (lacking, whole): (Vec<&PatternDef>, Vec<&PatternDef>) = d
         .patterns
         .iter()
@@ -228,19 +230,19 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) ->
     [whole, lacking].into_iter().find_map(|tiles| {
         let exact = tiles.iter().find(|p| tile_key(&p.art) == wanted_key);
         exact
-            .or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art)) == *wanted_art))
-            .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, same_tile_art)))
+            .or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art), Some(d)) == *wanted_art))
+            .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, |a, b| same_tile_art(d, a, b))))
             .copied()
     })
 }
 
 /// Does the document's tile `p` match library tile `def`, as [`matching_pattern`] compares them?
-fn same_tile(p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
+fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
     if p.art.len() != def.art.len() || tile_options(p) != tile_options(def) || !brushes.match_tile_names(&p.art, &def.art) {
         return false;
     }
     let (have, wanted) = (tile_key(&p.art), tile_key(&def.art));
-    have == wanted || same_tile_art(&have, &wanted) || same_wrapped_now(&have, &wanted, same_tile_art)
+    have == wanted || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b))
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
@@ -300,7 +302,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
     }
     let undo_before = s.doc()?.history.undo.len();
-    let (placed, changed, kept_shapes) = add_plain(s, &lib, &picked)?;
+    let colors = super::colormgmt::doc_cms(&s.doc()?.doc);
+    let (placed, changed, kept_shapes) = cms::with_active(colors, || add_plain(s, &lib, &picked))?;
     let mut out = json!({
         "library": shown_library_id(s, &info.id),
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
@@ -412,7 +415,7 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have
         let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
         let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern) else { continue };
         let Paint::Pattern { pattern: kept, .. } = have_item.paint() else { return false };
-        if !d.pattern(kept).is_some_and(|p| same_tile(p, def, brushes)) {
+        if !d.pattern(kept).is_some_and(|p| same_tile(d, p, def, brushes)) {
             return false;
         }
         pattern.clone_from(kept);
@@ -564,6 +567,11 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if check_tiles {
                     check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
                 }
+                cms::with_active(super::colormgmt::doc_cms(&loaded.doc), || {
+                    for node in library.patterns.iter_mut().flat_map(|p| &mut p.art) {
+                        style_libs::unlink_art_with_inks(Arc::make_mut(node), Some(&loaded.doc));
+                    }
+                });
                 warnings = loaded.take_library_notes();
                 Ok(library)
             }

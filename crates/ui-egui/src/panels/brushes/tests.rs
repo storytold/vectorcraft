@@ -694,6 +694,7 @@ fn square_document() -> VectorcraftApp {
 /// again. Symbol thumbnails are keyed the same way.
 #[test]
 fn previews_render_again_only_when_what_they_show_changes() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut t = Trial::of(square_document());
     let n = brushes(&t.app()).0.len();
     assert_eq!(rendered(&mut t), n, "the panel's first frames render every preview");
@@ -738,6 +739,7 @@ fn keyed() -> usize {
 /// Options works its preview's key out again only when its definition or the document changes.
 #[test]
 fn frames_after_the_first_serialise_and_hash_no_brush() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let app = square_document();
     let n = vectorcraft_brush::library(&app.session.active().unwrap().doc).len();
     let mut t = Trial::of(app);
@@ -855,6 +857,7 @@ fn png(rgb: [u8; 3]) -> Vec<u8> {
 fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     use vectorcraft_doc::pattern::{Overlap, TileType};
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind, Symbol};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = square_document();
     // Striped Ribbon brings Pinstripes.
     app.run("brush.addFromLibrary", json!({"library": "art-ribbons", "name": "Striped Ribbon"})).unwrap();

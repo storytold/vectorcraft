@@ -1024,6 +1024,21 @@ fn pattern_options_ok_leaves_corner_tiles_the_menus_were_not_set_to() {
     assert_eq!(def["inner_source"], json!("none"));
 }
 
+/// The pictures of a brush's art are made again when a plug-in, whose effect the art can hold, is installed or removed.
+#[test]
+fn the_pictures_of_a_brushs_art_follow_the_installed_plugins() {
+    use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+    let _steady = steady_plugins();
+    let source = ArtSource::of(app().session.active().unwrap());
+    let (before, id) = (source.picture_revision(), "test.ui.brush.art");
+    let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+    registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+    let installed = source.picture_revision();
+    assert!(registry::remove(id));
+    assert_ne!(installed, before, "the plug-in is installed");
+    assert_ne!(source.picture_revision(), installed, "the plug-in is removed");
+}
+
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.
 fn object_keys(ty: &str) -> Vec<String> {
     let source = ArtSource::of(app().session.active().unwrap());

@@ -1956,6 +1956,19 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
     let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
     assert_ne!(pattern_key(&cmyk, &other, "Gray", 24).expect("a key").0, b, "the swatch is keyed by the color settings");
+    // The art can hold plug-in effects, which draw nothing while their plug-in is not installed.
+    {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+        let _steady = steady_plugins();
+        let key = || pattern_key(&rgb, &cms, "Gray", 24).expect("a key").0;
+        let (before, id) = (key(), "test.ui.pattern.key");
+        let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed = key();
+        assert!(registry::remove(id));
+        assert_ne!(installed, before, "the swatch is keyed by the installed plug-ins");
+        assert_ne!(key(), installed, "removing the plug-in draws the swatch again");
+    }
     let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
     assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
@@ -1989,6 +2002,41 @@ fn a_library_panels_tiles_show_printable_colors_for_a_cmyk_document() {
     panel.frame();
     let after = assert_shown_printable(&mut panel, blue, 1);
     assert_ne!(after.to_hex(), before.to_hex(), "the other profile prints the blue differently");
+}
+
+/// A swatch library's tiles of a Lab spot color, its tint and a gradient linked to it show the color that the active
+/// document shows for it, in Lab values or in CMYK values, and follow the Spot Colors option.
+#[test]
+fn a_library_panels_tiles_show_a_lab_spot_as_the_document_does() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_library_panels_tiles_show_a_lab_spot_as_the_document_does") {
+        return;
+    }
+    // A blue that CMYK printing cannot show.
+    let lab = Color::Lab { l: 32.0, a: 79.0, b: -108.0 };
+    let cmyk = Document::cmyk_ink(lab);
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Lab Ink", "color": {"l": 32, "a": 79, "b": -108}, "spot": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink Tint", "swatch": "Lab Ink", "tint": 50})).unwrap();
+    let stops = json!([{"offset": 0, "swatch": "Lab Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("swatch.new", json!({"name": "Ink Ramp", "gradient": {"stops": stops}})).unwrap();
+    let names = ["Lab Ink", "Ink Tint", "Ink Ramp"];
+    let data = app.run("swatch.library.save", json!({"names": names, "name": "inks"})).unwrap()["data"].clone();
+    let library = app.run("swatch.library.load", json!({"data": data, "name": "inks.vcswatches"})).unwrap()["library"].clone();
+    app.run("window.swatchLibrary", json!({"library": library})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    // The spot color's tile and the first color of the gradient's, then the tint's tile.
+    let counts = |panel: &mut Panel| [lab, cmyk, lab.tinted(0.5), cmyk.tinted(0.5)].map(|color| previews_of(panel, color));
+    for use_lab in [true, false, true] {
+        panel.app().run("swatch.spotOptions", json!({ "useLab": use_lab })).unwrap();
+        panel.frame();
+        let want = if use_lab { [2, 0, 1, 0] } else { [0, 2, 0, 1] };
+        assert_eq!(counts(&mut panel), want, "Lab values {use_lab}");
+    }
 }
 
 /// A swatch library's tile of a gradient between two spot inks shows them printed over each other. The inks are the
@@ -2138,6 +2186,7 @@ fn a_library_panels_gradient_tile_mixes_evenly_between_two_names_of_one_ink() {
 #[test]
 fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     use crate::tests::panel_harness::Panel;
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
     app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
@@ -2167,6 +2216,7 @@ fn a_pattern_swatch_made_again_replaces_the_image_before() {
     use vectorcraft_doc::cmyk::{Inks, with_image_room};
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, NodeId, NodeKind};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
     d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 207, 37, 79].repeat(16)).unwrap()).unwrap());
@@ -2208,6 +2258,7 @@ fn the_panel_renders_a_pattern_swatch_again_after_its_gradients_spot_ink_changes
     use crate::tests::panel_harness::duotone;
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, NodeId};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let [warm, ink, duo] = duotone("Duotone");
     let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
