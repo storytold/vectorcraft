@@ -15189,11 +15189,13 @@ when a limit leaves out some of that art. Trap, and a live Pathfinder effect or 
 letters alone. Members of an expanded Intertwine that are raised over others in some areas stay in front there in Divide,
 Trim, Merge and Crop. When the raised objects are too complex to compare, or the shapes and those areas are too complex
 for one planar map, the operation reports an error that ends in "select fewer objects". Divide with open paths keeps the
-stacking order where cutting its pieces by those areas is too complex. If Divide with open paths gives the same pieces
-in the same order with and without the raised areas, the reply includes a `warning` that the raised objects may not be in front.
+stacking order where cutting its pieces by those areas is too complex, and the reply then includes a `warning` that the
+raised objects may not be in front.
 The panel turns on its Shape Modes, Trap and Repeat by the number of shapes that take part: hidden objects among several
-selected ones, objects that hold only hidden art, and a path, compound path or type that clips a group do not count, and
-a path that a group's Transform copies into separate shapes counts as two, except for Trap.
+selected ones, objects that hold only hidden art, and a path, compound path or type that clips a group do not count. The
+clipping path of a clipping layer with a live Pathfinder effect counts, as the effect takes it. Except for Trap, a path
+that a group's Transform copies into separate shapes counts as two, and so does a live object that it copies; a symbol
+instance in a group with geometry effects counts as the shapes of its symbol.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to
 it. A selected object that is hidden, that is inside a hidden group or layer, or that shows nothing

@@ -1,10 +1,10 @@
 //! What the Pathfinder panel's operations take from the selection: the inline graphics of type, the
 //! raised members of an expanded Intertwine, and how many shapes the panel counts.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Node, NodeKind, Symbol, TextObject, TextRun};
 use vectorcraft_engine::cmd::{OperandTaker, operand_count};
 
 use crate::*;
@@ -296,14 +296,19 @@ fn expanded_intertwine(s: &mut Session) -> NodeId {
 /// shows it, also in a group that a Transform effect makes twice as wide.
 #[test]
 fn a_raised_member_stays_in_front_where_it_is_raised() {
-    for op in ["divide", "trim", "merge"] {
+    for op in ["divide", "trim", "merge", "crop"] {
         for scale in [1.0, 2.0] {
             let mut s = session();
             let g = expanded_intertwine(&mut s);
             if scale > 1.0 {
                 transform(&mut s, g, json!({"scaleH": 100.0 * scale, "reference": 0}));
             }
-            select(&mut s, &[g]);
+            let mut selected = vec![g];
+            if op == "crop" {
+                // The shape in front crops the others and gives no piece.
+                selected.push(rect(&mut s, Rect::new(0.0, 0.0, 400.0, 200.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+            }
+            select(&mut s, &selected);
             let made = pieces(&mut s, op);
             let (back, front) = (area(&made, &red()), area(&made, &blue()));
             assert!((back - scale * 1_200.0).abs() < 1.0 && (front - scale * 1_200.0).abs() < 1.0, "{op} at {scale}: {back} and {front}");
@@ -323,6 +328,100 @@ fn divide_with_an_open_path_keeps_the_raised_area_without_warning() {
     let pieces = reply_pieces(&s, &reply);
     assert_area(area(&pieces, &red()), 1_200.0);
     assert_area(area(&pieces, &blue()), 1_200.0);
+}
+
+/// Divide with an open path gives no warning when a clipping path hides the raised area, as the stacking
+/// order is right then.
+#[test]
+fn divide_with_an_open_path_does_not_warn_about_a_clipped_raised_area() {
+    let mut s = session();
+    let g = expanded_intertwine(&mut s);
+    let mask = rect(&mut s, Rect::new(40.0, 72.0, 120.0, 200.0), Paint::None);
+    let clipped = made(&s.execute("object.clippingMask.make", &json!({"ids": [g.0, mask.0]})).unwrap());
+    let line = made(&s.execute("shape.line", &json!({"x1": 40, "y1": 80, "x2": 120, "y2": 80})).unwrap());
+    select(&mut s, &[clipped, line]);
+    let reply = s.execute("object.pathfinder.divide", &json!({})).unwrap();
+    assert!(reply.get("warning").is_none(), "{reply}");
+    let pieces = reply_pieces(&s, &reply);
+    assert_area(area(&pieces, &red()), 360.0);
+    assert_area(area(&pieces, &blue()), 720.0);
+}
+
+/// `op` on the selection stops with the error of a limit and records no undo step.
+#[track_caller]
+fn assert_past_a_limit(s: &mut Session, op: &str) {
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap_err().to_string();
+    assert!(error.ends_with("select fewer objects"), "{op}: {error}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{op}");
+}
+
+/// A raised area with too many segments, or with too many that cross for one planar map, stops the
+/// operation.
+#[test]
+fn a_raised_area_past_a_limit_stops_the_operation() {
+    /// Give the marked copies in `n` the raised area `area`.
+    fn raise_in(n: &mut Node, area: &PathData) {
+        let copied = n.extras().raised_copy.then(|| n.clipping_path_index().unwrap());
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+            let c = Arc::make_mut(c);
+            if copied == Some(i) {
+                *c.path_data_mut().unwrap() = area.clone();
+            } else {
+                raise_in(c, area);
+            }
+        }
+    }
+    // Points on a circle, each `turn` after the one before: a polygon, or a star of lines through the middle.
+    for (points, turn) in [(70_000, std::f64::consts::TAU / 70_000.0), (4_001, std::f64::consts::PI * 4_000.0 / 4_001.0)] {
+        let at = |i: i32| {
+            let (y, x) = (f64::from(i) * turn).sin_cos();
+            (80.0 + 30.0 * x, 60.0 + 30.0 * y)
+        };
+        let mut outline = kurbo::BezPath::new();
+        outline.move_to(at(0));
+        (1..points).for_each(|i| outline.line_to(at(i)));
+        outline.close_path();
+        let mut s = session();
+        let g = expanded_intertwine(&mut s);
+        edit(&mut s, g, |n| raise_in(n, &PathData::from_bezpath(&outline)));
+        select(&mut s, &[g]);
+        assert_past_a_limit(&mut s, "trim");
+    }
+}
+
+/// Type with inline graphics nested deeper than the canvas draws them stops the operation, alone and in a
+/// group that a Transform effect reshapes.
+#[test]
+fn inline_graphics_past_the_depth_limit_stop_the_operation() {
+    let mut s = session();
+    let text = type_with_square(&mut s, false);
+    let deepest = format!("Level {}", vectorcraft_doc::MAX_INLINE_DEPTH);
+    s.edit("test", |d, _| {
+        let mut inner = "Square".to_string();
+        for level in 1..=vectorcraft_doc::MAX_INLINE_DEPTH {
+            let style = CharStyle { size: 40.0, ..Default::default() };
+            let mut t = TextObject::point(craft_geom::Point::ORIGIN, "I", style.clone());
+            t.runs.push(TextRun::inline(InlineArt::new(inner.as_str()), style));
+            let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+            inner = format!("Level {level}");
+            d.symbols.push(Symbol { dynamic: false, name: inner.clone(), art });
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": deepest})).unwrap();
+    for reshaped in [false, true] {
+        let mut selected = text;
+        if reshaped {
+            selected = group(&mut s, &[text]);
+            transform(&mut s, selected, json!({"scaleH": 200.0, "reference": 0}));
+        }
+        select(&mut s, &[selected]);
+        for op in ["unite", "divide"] {
+            assert_past_a_limit(&mut s, op);
+        }
+    }
 }
 
 /// Of several selected objects the panel counts those that an operation takes.
@@ -364,6 +463,39 @@ fn the_separate_copies_of_a_groups_only_path_are_counted() {
             assert_area(area(&pieces(&mut s, "minusFront"), &red()), 5_000.0);
         }
     }
+}
+
+/// In a group with a Transform a symbol instance counts as the shapes of its symbol, with the copies that are
+/// separate shapes, and a live object that the Transform copies counts as two. Trap takes each as one shape.
+#[test]
+fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
+    let counts =
+        |s: &Session, g: NodeId| [OperandTaker::ShapeMode, OperandTaker::Trap].map(|taker| operand_count(&s.doc().unwrap().doc, &[g], taker));
+    for copies in [0, 1] {
+        let mut s = session();
+        let one = rect(&mut s, Rect::new(0.0, 0.0, 100.0, 100.0), red());
+        edit(&mut s, one, |n| n.appearance = Appearance::basic(red(), blue(), 2.0).into());
+        let instance = made(&s.execute("symbol.new", &json!({"ids": [one.0], "name": "One"})).unwrap());
+        let g = group(&mut s, &[instance]);
+        transform(&mut s, g, json!({"moveH": 50.0, "copies": copies}));
+        assert_eq!(counts(&s, g), [1 + copies, 1], "an instance with {copies} copies");
+
+        let ends = [200.0, 300.0].map(|x| rect(&mut s, Rect::new(x, 0.0, x + 20.0, 20.0), red()));
+        select(&mut s, &ends);
+        let blend = made(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap());
+        let g = group(&mut s, &[blend]);
+        transform(&mut s, g, json!({"moveV": 50.0, "copies": copies}));
+        assert_eq!(counts(&s, g), [1 + copies, 1], "a blend with {copies} copies");
+    }
+
+    let mut s = session();
+    let squares = [(0.0, red()), (50.0, blue())].map(|(x, fill)| rect(&mut s, Rect::new(x, 0.0, x + 100.0, 100.0), fill));
+    let instance = made(&s.execute("symbol.new", &json!({"ids": squares.map(|id| id.0), "name": "Two"})).unwrap());
+    let g = group(&mut s, &[instance]);
+    transform(&mut s, g, json!({"scaleH": 200.0, "reference": 0}));
+    assert_eq!(counts(&s, g), [2, 1], "a symbol of two squares");
+    select(&mut s, &[g]);
+    assert_area(area(&pieces(&mut s, "minusFront"), &red()), 10_000.0);
 }
 
 /// Type that clips a group is no shape of it.

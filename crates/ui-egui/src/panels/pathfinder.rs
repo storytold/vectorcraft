@@ -281,6 +281,38 @@ mod tests {
         states.get(&CommandRef::new("ui.pathfinder.trap")).is_some_and(CommandState::is_enabled)
     }
 
+    /// The Shape Modes, Trap and Repeat each count what takes part in their own operation. A hidden square
+    /// does not count. The copy that a group's Transform makes of its only square counts, except for Trap,
+    /// which works without that effect. A live compound shape still takes two selected objects.
+    #[test]
+    fn the_panel_counts_what_takes_part_in_each_operation() {
+        let on = |app: &VectorcraftApp| [operands(app) >= 2, trap_enabled(app), crate::menus::enabled(app, "pathfinder.repeat")];
+        let mut app = two_squares();
+        app.run("object.pathfinder.minusFront", json!({})).unwrap();
+        select_two_squares(&mut app, 110.0);
+        assert_eq!(on(&app), [true; 3], "two squares");
+
+        let squares = app.session.active().unwrap().selection.objects.clone();
+        app.session
+            .edit("Hide", |d, _| {
+                d.node_mut(squares[1]).unwrap().visible = false;
+                Ok(())
+            })
+            .unwrap();
+        app.run("select.set", json!({"ids": squares.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(crate::panels::selection_len(&app), 2, "the hidden square stays selected");
+        assert_eq!(on(&app), [false; 3], "one of the two is hidden");
+
+        app.run("select.set", json!({"ids": [squares[0].0]})).unwrap();
+        app.run("stroke.set", json!({"weight": 2})).unwrap();
+        let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+        let copy = json!({"moveH": 20, "copies": 1});
+        app.run("effect.apply", json!({"ids": [group], "effect": "distort.transform", "params": copy})).unwrap();
+        assert_eq!(on(&app), [true, false, true], "the only square of a group and its copy");
+        shape_mode(&mut app, "minusFront", ShapeMode::Subtract, false, true);
+        assert_eq!(compound_shapes(&app), 0, "one object makes no compound shape");
+    }
+
     /// The panel menu's Trap… is enabled for two objects and opens the Trap options; OK adds the
     /// trap above them as one selected group in one undo step.
     #[test]

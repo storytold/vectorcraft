@@ -13,9 +13,9 @@ use vectorcraft_flatten::outline::each_leaf;
 use vectorcraft_render::effects;
 
 use super::{
-    Clip, ClippedLeaf, Style, UNITE_RUN_PRECISION, clip_region, clipped, empty_operand, has_points, joined_type_area, last_operation,
-    leave_out_hidden, leaves, members, operand_path, operated_leaves, operates, reshaped_art, shape_members, shows_emptied_letters, shows_shape,
-    style_of, text_outline, type_operand, unclipping_shapes, unite_in_runs,
+    Clip, ClippedLeaf, Style, UNITE_RUN_PRECISION, clip_region, clipped, empty_operand, has_points, joined_type_area, last_operation, leaves,
+    members, operand_path, operated_leaves, operates, reshaped_art, shape_members, shows_emptied_letters, shows_shape, style_of, takes_part,
+    text_outline, type_operand, unclipping_shapes, unite_in_runs,
 };
 use crate::cmd::{EngineError, Result};
 
@@ -112,7 +112,8 @@ impl<'a> Operands<'a> {
     fn take_object(&mut self, n: &Node, graphics: &[Node], clip: Option<&Arc<Clip>>) -> Result<()> {
         if let NodeKind::Text(t) = &n.kind {
             let resolved = self.d.inline_resolved(t);
-            if self.graphics == Graphics::Joined && !graphics.is_empty() {
+            // Past the limits of its Pathfinder effect the letters are drawn as they are, and stay a shape of their own.
+            if self.graphics == Graphics::Joined && !graphics.is_empty() && !operates_on_letters(n) {
                 let letters = Node::path(n.id, text_outline(&resolved), Appearance::default());
                 let mut leaf = Node::path(n.id, joined_graphics(self.d, &letters, graphics)?, Appearance::default());
                 style_of(n).apply(&mut leaf);
@@ -201,12 +202,12 @@ fn shows_before_operation(d: &Document, n: &Node) -> bool {
 }
 
 const DIVIDE_RAISED_AREAS_WARNING: &str =
-    "the raised areas did not change the Divide result. Complex art with open paths may keep its original stacking order.";
+    "the art with open paths is too complex to cut by the raised areas, so the raised objects may not be in front in the Divide result.";
 
 /// The pieces that `op`, which is not Unite, leaves of `shapes`, with a warning if Divide with open paths
-/// gives the same pieces with and without the raised areas. `woven` has the
-/// [`vectorcraft_doc::NodeExtras::woven`] of each shape and `raised` the areas they name
-/// ([`Operands::raised`]).
+/// gives the same pieces as without the raised areas though these change what is in front
+/// ([`changes_front`]). `woven` has the [`vectorcraft_doc::NodeExtras::woven`] of each shape and `raised`
+/// the areas they name ([`Operands::raised`]).
 pub(super) fn pieces(
     op: PathfinderOp,
     shapes: &[po::Shape],
@@ -225,13 +226,44 @@ pub(super) fn pieces(
         let plain = po::try_pathfinder_with(op, shapes, precision).map_err(open_paths)?;
         let pieces = po::pathfinder_woven(op, shapes, &weaves, precision);
         let unchanged = plain.len() == pieces.len() && plain.iter().zip(&pieces).all(|(a, b)| a.key == b.key && a.rule == b.rule && a.path == b.path);
-        return Ok((pieces, unchanged.then_some(DIVIDE_RAISED_AREAS_WARNING)));
+        return Ok((pieces, (unchanged && changes_front(shapes, &weaves)).then_some(DIVIDE_RAISED_AREAS_WARNING)));
     }
     // Past the limit of one planar map the shapes would keep their stacking order.
     let areas = weaves.iter().flat_map(|w| &w.raised).map(|r| (&r.area, r.rule));
     let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).chain(areas).collect();
     po::try_boolean_n(&refs, |_| false).map_err(|e| format!("{e}; select fewer objects"))?;
     Ok((po::pathfinder_woven(op, shapes, &weaves, precision), None))
+}
+
+/// Do the raised areas of `weaves` put a shape with another key in front anywhere? Open contours cover
+/// nothing, as they only cut. Also true when the shapes are too complex to tell.
+fn changes_front(shapes: &[po::Shape], weaves: &[po::Weave]) -> bool {
+    /// The part of `weave` that shape `i` is in.
+    fn part(weave: &po::Weave, i: usize) -> Option<usize> {
+        let at = weave.parts.partition_point(|p| p.end <= i);
+        weave.parts.get(at).is_some_and(|p| p.contains(&i)).then_some(at)
+    }
+    let closed: Vec<PathData> = shapes.iter().map(|s| PathData::new(s.path.subpaths.iter().filter(|sp| sp.closed).cloned().collect())).collect();
+    let areas: Vec<(&po::Weave, &po::Raised)> = weaves.iter().flat_map(|w| w.raised.iter().map(move |r| (w, r))).collect();
+    let covers = closed.iter().zip(shapes).map(|(path, s)| (path, s.rule));
+    let refs: Vec<(&PathData, FillRule)> = covers.chain(areas.iter().map(|(_, r)| (&r.area, r.rule))).collect();
+    let key = |i: usize| shapes.get(i).map(|s| s.key);
+    let changed = |inside: &[usize]| {
+        let (cover, raised) = inside.split_at(inside.partition_point(|i| *i < shapes.len()));
+        let Some(&last) = cover.last() else { return false };
+        let mut front = last;
+        // The areas are back to front.
+        for (weave, r) in raised.iter().filter_map(|i| areas.get(i - shapes.len())) {
+            // A shape in front of all the parts stays in front, and a raised part keeps its own order.
+            if part(weave, front).is_some_and(|p| p != r.part)
+                && let Some(&top) = cover.iter().rev().find(|i| part(weave, **i) == Some(r.part))
+            {
+                front = top;
+            }
+        }
+        key(front) != key(last)
+    };
+    po::try_boolean_n(&refs, changed).map_or(true, |area| !area.is_empty())
 }
 
 /// The art of the inline graphics of `n`, back to front, with the opacity and blend mode of `n` on its
@@ -318,12 +350,13 @@ const MAX_COUNTED_GRAPHICS: usize = 256;
 /// How many shapes a Pathfinder operation takes from `n` selected alone: its shown leaf shapes, however
 /// deep its groups nest (an expanded stroke is a group inside the group, #1635). Inside a compound
 /// shape or an object with a Pathfinder or geometry effect, a blend, an envelope or another live object
-/// and a symbol instance count as one shape each, as the area or the effect takes the art they draw.
+/// and a symbol instance count as one shape each, as the area or the effect takes the art they draw. A
+/// symbol instance that only geometry effects take counts as the shapes of its symbol, except for Trap.
 /// The clipping path of a group or layer, a path, compound path or type, counts only when a Pathfinder
 /// effect of a clipping layer takes it. The effects are not evaluated: a shape that a Transform copies into
-/// separate shapes counts as two, except for Trap. Type counts as one shape with its inline graphics, or as
-/// one for its letters and those of the symbol of each graphic in `d` for a Pathfinder, and for a Shape Mode
-/// when its Pathfinder effects combine its letters.
+/// separate shapes counts as two, and so does a live object that it copies, except for Trap. Type counts as
+/// one shape with its inline graphics, or as one for its letters and those of the symbol of each graphic in
+/// `d` for a Pathfinder, and for a Shape Mode when its Pathfinder effects combine its letters.
 pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize {
     // Counted without copying the shapes: the panel asks every frame.
     struct Count<'a> {
@@ -333,12 +366,27 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
         copied: bool,
         /// Do inline graphics take part here?
         graphics: bool,
-        /// The symbols of the inline graphics around the shapes.
+        /// The symbols of the inline graphics and instances around the shapes.
         inside: Vec<&'a str>,
-        /// The inline graphics looked into.
+        /// The inline graphics and instances looked into.
         looked_at: usize,
     }
-    /// Count `leaf`, a leaf shape.
+    /// Count the shapes of the symbol `name`, which is drawn inside `around`.
+    fn count_symbol(name: &str, around: Option<&Around>, out: &mut Count) {
+        let d = out.d;
+        let Some(symbol) = d.symbol(name) else { return };
+        // Two shapes are enough for every operation, and the panel asks every frame. The art of a symbol can
+        // hold a graphic or an instance of the same symbol, which draws nothing.
+        if out.total >= 2 || out.looked_at >= MAX_COUNTED_GRAPHICS || out.inside.contains(&symbol.name.as_str()) {
+            return;
+        }
+        out.looked_at += 1;
+        out.inside.push(&symbol.name);
+        // Placement draws the symbol root even when its definition is hidden.
+        count(&symbol.art, true, around, true, out);
+        out.inside.pop();
+    }
+    /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
         if let NodeKind::Text(t) = &leaf.kind
             && out.graphics
@@ -346,23 +394,14 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
             && t.runs.iter().any(|r| r.inline.is_some())
         {
             out.total += usize::from(t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty()));
-            let d = out.d;
             let here = Around(leaf, around);
             let around = around.map(|_| &here);
-            for symbol in t.runs.iter().filter_map(|r| d.symbol(&r.inline.as_ref()?.symbol)) {
-                // Two shapes are enough for every operation, and the panel asks every frame.
+            for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                // Each name is looked up among all the symbols.
                 if out.total >= 2 || out.looked_at >= MAX_COUNTED_GRAPHICS {
                     return;
                 }
-                // Type in a symbol can hold a graphic of the same symbol, which draws nothing.
-                if out.inside.contains(&symbol.name.as_str()) {
-                    continue;
-                }
-                out.looked_at += 1;
-                out.inside.push(&symbol.name);
-                // Placement draws the symbol root even when its definition is hidden.
-                count(&symbol.art, true, around, true, out);
-                out.inside.pop();
+                count_symbol(&graphic.symbol, around, out);
             }
             return;
         }
@@ -380,6 +419,10 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
         let owners = || std::iter::once(leaf).chain(std::iter::successors(around, |a| a.1).map(|a| a.0));
         if !owners().any(|n| effects::geometry_makes_copies(&n.appearance.effects)) {
             return false;
+        }
+        // The art of a live object is not made here. It usually has several shapes or paints.
+        if !matches!(&leaf.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
+            return true;
         }
         let apart = |shape: &Node| owners().any(|n| effects::makes_separate_copies(&n.appearance.effects, shape));
         if !matches!(&leaf.kind, NodeKind::Text(_)) {
@@ -414,8 +457,13 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
                 }
                 out.graphics = kept;
             }
-            NodeKind::SymbolInstance { .. } if in_shape => out.total += 1,
-            _ if in_shape && vectorcraft_doc::live::is_live(n) => out.total += 1,
+            // Geometry effects and inline graphics take the shapes of the instance, and other effects its area.
+            NodeKind::SymbolInstance { symbol, .. } if in_shape && out.graphics => {
+                let here = Around(n, around);
+                count_symbol(symbol, around.map(|_| &here), out);
+            }
+            NodeKind::SymbolInstance { .. } if in_shape => count_leaf(n, around, out),
+            _ if in_shape && vectorcraft_doc::live::is_live(n) => count_leaf(n, around, out),
             _ => each_leaf(n, &mut |leaf| count_leaf(leaf, around, out)),
         }
     }
@@ -428,14 +476,34 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
 /// takes part ([`shape_count`]), or two when several do, which is enough for every operation. An object that
 /// is hidden, that is in a hidden group or layer, or that holds only hidden art takes no part.
 pub fn operand_count(d: &Document, selected: &[NodeId], taker: OperandTaker) -> usize {
-    let shown = |id: &&NodeId| {
-        let mut one = vec![**id];
-        leave_out_hidden(d, &mut one);
-        !one.is_empty()
-    };
-    let mut shown = selected.iter().filter(shown).filter_map(|id| d.node(*id));
+    // The panel asks every frame, so the objects after the second one that takes part are not looked up.
+    let mut shown = selected.iter().filter_map(|id| {
+        let place = d.index_path(*id)?;
+        d.node_at(&place).filter(|_| takes_part(d, &place))
+    });
     match (shown.next(), shown.next()) {
         (Some(only), None) => shape_count(d, only, taker),
         (first, _) => 2 * usize::from(first.is_some()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A raised area changes the front only where the raised shape and a shape of another key in front of
+    /// it overlap, and where no shape in front of both hides them.
+    #[test]
+    fn a_raised_area_changes_the_front_where_another_shape_was_in_front() {
+        let square = |x: f64, key| po::Shape::new(shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), FillRule::NonZero, key);
+        let changes = |shapes: &[po::Shape], area: Rect| {
+            let raised = vec![po::Raised { part: 0, area: shapes::rectangle(area), rule: FillRule::NonZero }];
+            changes_front(shapes, &[po::Weave { parts: vec![0..1, 1..2], raised }])
+        };
+        let overlap = Rect::new(20.0, 0.0, 40.0, 20.0);
+        let two = [square(0.0, 1), square(20.0, 2)];
+        assert_eq!([changes(&two, overlap), changes(&two, Rect::new(0.0, 0.0, 15.0, 20.0))], [true, false]);
+        assert_eq!([changes(&[square(0.0, 1), square(20.0, 1)], overlap), changes(&[square(0.0, 1), square(50.0, 2)], overlap)], [false; 2]);
+        assert!(!changes(&[square(0.0, 1), square(20.0, 2), square(10.0, 3)], overlap), "hidden by a third square");
     }
 }

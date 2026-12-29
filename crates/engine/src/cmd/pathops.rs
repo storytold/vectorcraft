@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?: [id…] (selected first; default: the selection), precision?: pt 0.001..10, removeRedundantPoints?: bool, removeUnpainted?: bool (default: the Pathfinder Options, see object.pathfinder.options; the values used join the journal entry), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} operate on the selected objects (back → front; a group, layer or compound shape with a live Pathfinder effect or a geometry effect such as a warp takes part as the shapes its effects leave; hidden objects take no part: a hidden member goes with the group it is in, and a selected object that is hidden or shows nothing because all its members are hidden stays as it is). When open paths are among them, the command stops with an error and leaves the art unchanged if the paths are too many or too complex to map. This happens when the paths it maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds. → {ids, warning?: a stroke outline was too complex to trim, or art with open paths was too complex to cut by the areas where members of an expanded Intertwine are raised, so these may not be in front}",
             has_selection,
             |s, p| run_pf(s, p, PathfinderOp::Divide)
         ),
@@ -378,11 +378,13 @@ fn gives_nothing_hidden(d: &Document, n: &Node) -> bool {
 /// lie in a hidden group or layer, or hold only hidden art ([`gives_nothing_hidden`]).
 fn leave_out_hidden(d: &Document, roots: &mut Vec<NodeId>) {
     let places = d.index_paths(roots.iter().copied());
-    roots.retain(|id| {
-        let Some(place) = places.get(id) else { return true };
-        let mut around = (1..place.len()).filter_map(|depth| d.node_at(place.get(..depth)?));
-        around.all(|n| n.visible) && d.node_at(place).is_none_or(|n| !gives_nothing_hidden(d, n))
-    });
+    roots.retain(|id| places.get(id).is_none_or(|place| takes_part(d, place)));
+}
+
+/// Does the object at `place` take part in an operation, in groups and layers that are all visible?
+fn takes_part(d: &Document, place: &[usize]) -> bool {
+    let mut around = (1..place.len()).filter_map(|depth| d.node_at(place.get(..depth)?));
+    around.all(|n| n.visible) && d.node_at(place).is_none_or(|n| !gives_nothing_hidden(d, n))
 }
 
 /// Does `leaf`, a leaf shape, have an anchor? Type counts as a shape whatever its characters are.
