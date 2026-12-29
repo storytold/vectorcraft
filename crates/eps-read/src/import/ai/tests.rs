@@ -26689,15 +26689,14 @@ fn the_brush_managers_order_gives_each_brushs_kind_in_order() {
     assert_eq!(brush::parse_brush_manager(" Some Other Plugin/ Thing/"), None);
 }
 
-/// A file's brushes replace the default ones, in the manager's order, with their values. A Pattern
-/// brush whose corner slots differ is left out (which is the outer corner's isn't known), with a note.
+/// A file's brushes replace the default ones, in the manager's order, with their values.
 #[test]
 fn a_files_brushes_come_in_with_their_values_in_the_panels_order() {
     let r = read_ok(&format!("{}{}", five_brushes(), layer(&(rect_path(0.0, 0.0, 10.0, 10.0) + "f\n"))));
     let lib = vectorcraft_brush::library(&r.doc);
     let names: Vec<&str> = lib.iter().map(|b| b.name.as_str()).collect();
-    assert_eq!(names, ["Mop", "Nib", "Spray", "Ribbon"], "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w == "brushes VectorCraft can't read yet were left out of the Brushes panel (1)"), "{:?}", r.warnings);
+    assert_eq!(names, ["Mop", "Nib", "Spray", "Ribbon", "Fence"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("left out of the Brushes panel")), "{:?}", r.warnings);
     use vectorcraft_brush::{BrushKind, Variation};
     let BrushKind::Calligraphic(c) = brush_named(&lib, "Nib") else { panic!("calligraphic") };
     assert_eq!((c.angle, c.roundness, c.size), (-10.0, 50.0, 4.0));
@@ -26774,10 +26773,11 @@ fn pattern_named<'a>(lib: &'a [vectorcraft_brush::Brush], name: &str) -> &'a vec
     }
 }
 
-/// A Pattern brush comes in with its side tile from the first slot, the art its second and third
-/// slots both name at both kinds of corner, its end tile from the fourth slot and its start tile from
-/// the fifth, at its scale and in Tints when its code says so. One whose corner slots differ, that
-/// names no side tile or that names a tile the file doesn't hold is left out with a note.
+/// A Pattern brush comes in with its side tile from the first slot, its outer corner tile from the
+/// second, its inner corner tile from the third, its end tile from the fourth and its start tile from
+/// the fifth, at its scale and in Tints when its code says so. A corner whose slot is empty has no
+/// tile, rather than the other corner's. A brush that names no side tile or that names a tile the file
+/// doesn't hold is left out with a note.
 #[test]
 fn a_pattern_brush_whose_tiles_are_known_comes_in() {
     let objects = [
@@ -26785,7 +26785,8 @@ fn a_pattern_brush_whose_tiles_are_known_comes_in() {
         plugin_object(PATTERN_BRUSH, "Plain", "1 / Post art/ / / / / 0 1 /  1 0 2 0 1 0 0 0"),
         plugin_object(PATTERN_BRUSH, "Pointer", "1 / Post art/ / / Tail art/ / 0 1 /  1 0 1 0 1 0 0 0"),
         plugin_object(PATTERN_BRUSH, "Mixed", "1 / Post art/ Knot art/ Head art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
-        plugin_object(PATTERN_BRUSH, "One corner", "1 / Post art/ / Knot art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "Outer only", "1 / Post art/ Knot art/ / / / 0 1 /  1 0 1 0 1 0 0 0"),
+        plugin_object(PATTERN_BRUSH, "Inner only", "1 / Post art/ / Knot art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
         plugin_object(PATTERN_BRUSH, "No side", "1 / / Knot art/ Knot art/ / / 0 1 /  1 0 1 0 1 0 0 0"),
         plugin_object(PATTERN_BRUSH, "Lost end", "1 / Post art/ / / Nowhere/ / 0 1 /  1 0 1 0 1 0 0 0"),
     ]
@@ -26793,8 +26794,9 @@ fn a_pattern_brush_whose_tiles_are_known_comes_in() {
     let art: String = [("Post art", 4.0), ("Knot art", 6.0), ("Tail art", 8.0), ("Head art", 10.0)].iter().map(|(n, s)| brush_art(n, *s)).collect();
     let r = read_ok(&format!("{art}{objects}{}", layer("")));
     let lib = vectorcraft_brush::library(&r.doc);
-    assert_eq!(lib.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Rail", "Plain", "Pointer"], "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.ends_with("Brushes panel (4)")), "{:?}", r.warnings);
+    let names: Vec<&str> = lib.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Rail", "Plain", "Pointer", "Mixed", "Outer only", "Inner only"], "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.ends_with("Brushes panel (2)")), "{:?}", r.warnings);
     let sizes = |p: &vectorcraft_brush::PatternBrush| {
         [Some(&p.side), p.outer_corner.as_ref(), p.inner_corner.as_ref(), p.start.as_ref(), p.end.as_ref()].map(|n| n.map(|n| tile_size(n).0))
     };
@@ -26807,6 +26809,75 @@ fn a_pattern_brush_whose_tiles_are_known_comes_in() {
     assert!((plain.scale - 200.0).abs() < 1e-9);
     assert_eq!(plain.colorization, vectorcraft_brush::Colorization::None, "the art keeps its colors");
     assert_eq!(sizes(pattern_named(&lib, "Pointer")), [Some(4.0), None, None, None, Some(8.0)], "an end tile and no start tile");
+    // (outer, inner) corners' own tiles and what a corner without one takes.
+    use vectorcraft_brush::CornerSource;
+    let bare = Some(CornerSource::None);
+    for (name, outer, inner, sources) in [
+        ("Rail", Some(6.0), Some(6.0), (None, None)),
+        ("Mixed", Some(6.0), Some(10.0), (None, None)),
+        ("Outer only", Some(6.0), None, (None, bare)),
+        ("Inner only", None, Some(6.0), (bare, None)),
+    ] {
+        let p = pattern_named(&lib, name);
+        let [_, got_outer, got_inner, ..] = sizes(p);
+        assert_eq!((got_outer, got_inner), (outer, inner), "{name}");
+        assert_eq!((p.outer_source, p.inner_source), sources, "{name}");
+    }
+}
+
+/// A Scatter, Art or Pattern brush whose colorization code is 3 comes in in Hue Shift with the key
+/// color of the field before its numbers: a gray by its amount of black, a CMYK or an RGB color. An
+/// Art brush keeps its other settings with it. A key color of another kind, with a value missing or
+/// outside 0 to 1, leaves the art's own colors.
+#[test]
+fn a_brush_in_hue_shift_comes_in_with_its_key_color() {
+    use brush::{DraftKind, Tool};
+    use vectorcraft_brush::Colorization;
+    let read = |tool: Tool, key: &str| {
+        let params = match tool {
+            Tool::Scatter => format!("2 /Dot art/ {key} / 3 1 1 0 1 1 0 0 0 0 0 0 0 0 0"),
+            Tool::Art => format!("2 / Ribbon art/ / / / / 0 0/ {key} /  1 3 2 0 1 0 1 0 2 2 0 0 0 0 1"),
+            _ => format!("2 / Post art/ / / / / 0 0/ {key} /  1 3 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0"),
+        };
+        match brush::parse_tool_object(tool, "Hue", &params).unwrap().kind {
+            DraftKind::Scatter { brush, .. } => brush.colorization,
+            DraftKind::Art { brush, settings, .. } => {
+                let read = brush.colorization != Colorization::None;
+                assert_eq!(
+                    (brush.width, brush.flip_across, settings.is_some()),
+                    if read { (200.0, true, true) } else { (100.0, false, false) },
+                    "{key}"
+                );
+                brush.colorization
+            }
+            DraftKind::Pattern { colorization, all_read, .. } => {
+                assert_eq!(all_read, colorization != Colorization::None, "{key}");
+                colorization
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    for (key, color) in [
+        ("0 0", Some(Color::gray(0.0))),
+        ("0 1", Some(Color::gray(1.0))),
+        ("0 0.25", Some(Color::gray(0.25))),
+        ("1 0 0.5 1 0.25", Some(Color::cmyk(0.0, 0.5, 1.0, 0.25))),
+        ("5 1 0.5 0", Some(Color::rgb(1.0, 0.5, 0.0))),
+        ("", None),
+        ("0", None),
+        ("5 1 0.5", None),
+        ("5 1 0.5 1.5", None),
+        ("5 -0.5 0 0", None),
+        ("3 1", None),
+    ] {
+        let want = color.map_or(Colorization::None, |key| Colorization::HueShift { key });
+        for tool in [Tool::Scatter, Tool::Art, Tool::Pattern] {
+            assert_eq!(read(tool, key), want, "{tool:?} {key:?}");
+        }
+    }
+    // More fields than the files have: which one is the key color isn't known.
+    let more = brush::parse_tool_object(Tool::Scatter, "Hue", "2 /Dot art/ 0 0/ 5 1 0 0 / 3 1 1 0 1 1 0 0 0 0 0 0 0 0 0").unwrap();
+    assert!(matches!(more.kind, DraftKind::Scatter { ref brush, .. } if brush.colorization == Colorization::None), "{more:?}");
 }
 
 /// Each tile of a Pattern brush comes in turned over from its section, as an Art brush's art does:
@@ -26894,14 +26965,22 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
         "1 0 0.5 0.25 1 0 0 0 0.5 0.5 0 0 0 0 0",
         "1 0 0.5 0 2 0 0 0 0.5 0.5 0 0 0 0 0",
         "1 0 0.5 0 1 1 0 0 0.5 0.5 0 0 0 0 0",
-        "1 2 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 4 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
         "1 0 0.5 0 1 0 0 0 0.5 0.8 0 0 0 0 0",
         "1 1 0.5 0 1 0 0 0",
     ] {
         assert_eq!(note(numbers, ""), noted, "{numbers}");
-        assert_eq!(note(numbers, "Post art"), None, "{numbers}: its corner slots differ, so it is left out");
+        assert_eq!(note(numbers, "Post art"), noted, "{numbers}: one corner tile");
+        assert_eq!(note(numbers, "Nowhere"), None, "{numbers}: the file doesn't hold its corner tile, so it is left out");
     }
-    for numbers in ["1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0", "1 1 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0", "1 0 0.5 0 1 0 0 0", "1 0 0.5"] {
+    for numbers in [
+        "1 0 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 1 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 2 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 3 0.5 0 1 0 0 0 0.5 0.5 0 0 0 0 0",
+        "1 0 0.5 0 1 0 0 0",
+        "1 0 0.5",
+    ] {
         assert_eq!(note(numbers, ""), None, "{numbers}");
     }
 }
@@ -26968,7 +27047,7 @@ fn a_brushs_art_brings_its_spot_colors_and_color_mode() {
     for ink in ["Post ink", "Knot ink", "Tail ink", "Head ink"] {
         assert!(r.doc.swatch(ink).is_some_and(|s| s.spot), "{ink}: {:?}", r.warnings);
     }
-    // Nor does art that only a brush left out uses (a Pattern brush whose corner slots differ).
+    // Nor does art that only a brush left out uses (a Pattern brush with tiles the file doesn't hold).
     let tile = "%AI8_BeginBrushPattern\n(Tile one)\n0 A\n0 1 1 0 (Fence ink) 0 x\n0 0 m\n4 0 L\n4 4 L\nf\n%AI8_EndBrushPattern\n";
     let r = read_ok(&format!("{tile}{}{}", plugin_object(PATTERN_BRUSH, "Fence", FENCE), layer("")));
     assert!(vectorcraft_brush::library(&r.doc).is_empty(), "{:?}", r.warnings);
@@ -27100,8 +27179,8 @@ fn a_brushs_art_places_a_version_7_patterns_tiles_with_its_operands() {
 }
 
 /// A Scatter brush whose 15 numbers start with 1 colors its art with Tints of the stroke, one whose
-/// 15 numbers start with 2 with Tints and Shades, and one whose 15 numbers start with 0, or with a
-/// code that isn't read, keeps the art's colors. The field before the art's name doesn't
+/// 15 numbers start with 2 with Tints and Shades, one whose 15 numbers start with 3 with Hue Shift, and
+/// one whose 15 numbers start with 0, or with a code that isn't read, keeps the art's colors. The field before the art's name doesn't
 /// count: a brush whose first field is 1 is read by its 15 numbers, and one with 8 numbers, as older
 /// files write their brushes, isn't read as a Scatter brush.
 #[test]
@@ -27115,7 +27194,8 @@ fn a_scatter_brush_in_tints_comes_in_tinted() {
         ("2", "1", Colorization::Tints),
         ("2", "0", Colorization::None),
         ("2", "2", Colorization::TintsAndShades),
-        ("2", "3", Colorization::None),
+        ("2", "3", Colorization::HueShift { key: Color::BLACK }),
+        ("2", "4", Colorization::None),
         ("1", "1", Colorization::Tints),
         ("1", "0", Colorization::None),
     ] {
