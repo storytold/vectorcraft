@@ -57,7 +57,7 @@ fn other_preview(app: &VectorcraftApp) -> bool {
 }
 
 /// The reductions besides those of a PNG-8 export, as (value, label).
-const MORE_REDUCTIONS: [(&str, &str); 2] = [("uniform", "Uniform"), ("document", "Document Swatches")];
+const MORE_REDUCTIONS: [(&str, &str); 2] = [("uniform", tl_later!("Uniform")), ("document", tl_later!("Document Swatches"))];
 
 /// The dialog's rows: colors only for a reduction that takes them, the amount only while dithering.
 fn rows() -> Vec<Param> {
@@ -68,13 +68,13 @@ fn rows() -> Vec<Param> {
         Param::new(
             "reduction",
             tl!("Reduction"),
-            ParamKind::choice(reductions.iter().map(|(id, l)| (id.to_string(), (*l).into())).collect(), Some("selective".into())),
+            ParamKind::choice(reductions.iter().map(|(id, l)| (id.to_string(), tl!(*l).into())).collect(), Some("selective".into())),
         ),
         Param::new("colors", tl!("Colors"), ParamKind::int(Some(least_colors("") as i64), Some(256), 256)).visible_when_in("reduction", with_colors),
         Param::new(
             "dither",
             tl!("Dither"),
-            ParamKind::choice(Dither::ALL.iter().map(|d| (d.id().to_string(), d.label().into())).collect(), Some("diffusion".into())),
+            ParamKind::choice(Dither::ALL.iter().map(|d| (d.id().to_string(), tl!(d.label()).into())).collect(), Some("diffusion".into())),
         ),
         Param::new("ditherAmount", tl!("Amount"), ParamKind::int(Some(0), Some(100), 100)).unit(UnitKind::Percent).visible_when_in("dither", dithers),
     ]
