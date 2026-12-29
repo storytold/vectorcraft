@@ -3090,24 +3090,57 @@ fn art_of_the_page_and_of_an_edited_mask_flatten_apart() {
 }
 
 /// On a knockout page, see-through art whose opacity defines its knockout shape shows the art below it.
-/// With `preserveAlpha`, its flat art does too, over selected art in a group with Knockout Group off.
+/// Its flat art does too, over selected art in a group with Knockout Group off or on, and so does that of
+/// a plain group that holds such art.
 #[test]
 fn flat_art_keeps_a_knockout_shape_that_follows_its_opacity() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for knockout in [Knockout::Off, Knockout::On] {
+        for grouped in [false, true] {
+            for preserve_alpha in [false, true] {
+                let case = format!("Knockout Group {knockout:?}, in a group {grouped}, preserveAlpha {preserve_alpha}");
+                let mut ids = vec![];
+                let mut s = session_with(|d| {
+                    d.page_knockout = true;
+                    let blue = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#0000ff", 1.0);
+                    let blue_id = blue.id;
+                    let mut red = solid_art(d, Rect::new(60.0, 60.0, 160.0, 90.0), "#ff0000", 0.5);
+                    red.knockout_shape = true;
+                    let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
+                    group.knockout = knockout;
+                    let red = if grouped { Node::group(d.alloc_id(), vec![Arc::new(red)]) } else { red };
+                    ids = vec![blue_id, red.id];
+                    vec![Arc::new(group), Arc::new(red)]
+                });
+                // On the blue art, the red art over it, and the red art alone.
+                let points = [(30.0, 50.0), (80.0, 75.0), (140.0, 75.0)];
+                assert_flattens(&mut s, &ids, &ids[1..], preserve_alpha, &points, &case);
+            }
+        }
+    }
+}
+
+/// In a knockout group, see-through art whose opacity defines its knockout shape shows the selected art
+/// below it, and so does its flat art when it flattens apart from that art.
+#[test]
+fn art_split_in_a_knockout_group_keeps_a_knockout_shape() {
     let _settings = settings_lock();
     let mut ids = vec![];
     let mut s = session_with(|d| {
-        d.page_knockout = true;
-        let blue = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#0000ff", 1.0);
-        let mut red = solid_art(d, Rect::new(60.0, 60.0, 160.0, 90.0), "#ff0000", 0.5);
+        let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+        let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
+        let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
         red.knockout_shape = true;
         ids = vec![blue.id, red.id];
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
-        group.knockout = vectorcraft_doc::Knockout::Off;
-        vec![Arc::new(group), Arc::new(red)]
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue), Arc::new(yellow), Arc::new(red)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        vec![Arc::new(group)]
     });
-    // On the blue art, the red art over it, and the red art alone.
-    let points = [(30.0, 50.0), (80.0, 75.0), (140.0, 75.0)];
-    assert_flattens(&mut s, &ids, &ids[1..], true, &points, "a knockout shape");
+    // The blue art, the yellow art, the red art over the blue art, and the red art alone.
+    let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 80.0)];
+    assert_flattens(&mut s, &ids, &ids[1..], false, &points, "a knockout group");
 }
 
 /// Art in a group with opacity, or in a layer with a Transform effect, below see-through art keeps the
