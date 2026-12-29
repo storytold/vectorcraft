@@ -1,10 +1,15 @@
 //! The inks that a piece of a gradient mesh mixes, kept for separations of art baked from the mesh.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use vectorcraft_color::{Color, Paint};
+
+use super::{AppearanceItem, FillLayer};
+use crate::live::GradientMesh;
+use crate::node::{Node, NodeId, NodeKind};
 
 /// The color of a corner of a mesh patch, the swatch it is linked to, and its tint.
 pub type MeshCorner = (Color, Option<String>, f32);
@@ -42,6 +47,119 @@ impl MeshInks {
     }
 }
 
+/// A gradient mesh that is cut into flat pieces, and the colors of the pieces that show.
+#[derive(Debug)]
+pub struct CutMesh {
+    pub mesh: GradientMesh,
+    colors: OnceLock<Vec<SourceInk>>,
+}
+
+/// A color and the swatch it is linked to.
+type SourceInk = (Color, Option<String>);
+
+impl CutMesh {
+    /// The colors that the pieces above 0% opacity have, each at least once.
+    pub fn colors(&self) -> &[SourceInk] {
+        self.colors.get().map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The mesh that a piece is cut from, which stays with the piece inside other generated art.
+#[derive(Clone, Debug)]
+pub struct MeshSource {
+    /// The color of the piece, as the mesh gave it.
+    shown: Color,
+    cut: Arc<CutMesh>,
+}
+
+impl MeshSource {
+    /// The mesh of a piece painted `paint`. `None` when `paint` is not the color that the mesh gave the
+    /// piece, as after an effect that shades it.
+    pub fn of(&self, paint: &Paint) -> Option<&Arc<CutMesh>> {
+        matches!(paint, Paint::Solid { color, .. } if *color == self.shown).then_some(&self.cut)
+    }
+}
+
+impl PartialEq for MeshSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.shown == other.shown && (Arc::ptr_eq(&self.cut, &other.cut) || self.cut.mesh == other.cut.mesh)
+    }
+}
+
+/// What the pieces of one mesh share during [`with_mesh_sources`].
+pub(crate) struct Cutting {
+    cut: Option<Arc<CutMesh>>,
+    colors: Vec<SourceInk>,
+}
+
+impl Cutting {
+    pub(crate) fn new(mesh: &GradientMesh) -> Self {
+        let cut = KEEP_MESH_SOURCES.get().then(|| Arc::new(CutMesh { mesh: mesh.clone(), colors: OnceLock::new() }));
+        Self { cut, colors: vec![] }
+    }
+
+    /// The source of a piece painted `paint` at `opacity`.
+    pub(crate) fn piece(&mut self, paint: &Paint, opacity: f32) -> Option<Arc<MeshSource>> {
+        let cut = self.cut.as_ref()?;
+        let Paint::Solid { color, swatch, .. } = paint else { return None };
+        if opacity > 0.0 && self.colors.last().is_none_or(|(last, link)| last != color || link != swatch) {
+            self.colors.push((*color, swatch.clone()));
+        }
+        Some(Arc::new(MeshSource { shown: *color, cut: Arc::clone(cut) }))
+    }
+
+    /// Gives the mesh the colors of its pieces, once all are made.
+    pub(crate) fn finish(self) {
+        if let Some(cut) = self.cut {
+            cut.colors.get_or_init(|| self.colors);
+        }
+    }
+}
+
+/// Recolor the art of `n` with `recolor`, which is also given the meshes that its pieces come from
+/// ([`MeshSource`]): the pieces then name their mesh in its new colors.
+pub fn recolor_with_mesh_sources(n: &mut Node, recolor: impl Fn(&mut Node)) {
+    let mut kept = false;
+    n.walk(&mut |c| kept |= c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.mesh_source.is_some())));
+    if !kept {
+        return recolor(n);
+    }
+    visit_mesh_sources(n, &mut |fill, source| source.of(&fill.paint).is_some().then_some(source));
+    recolor(n);
+    // The meshes in their new colors, by the address of the old one, which is held so that no other gets it.
+    let mut cuts: HashMap<usize, (Arc<CutMesh>, Cutting)> = HashMap::new();
+    visit_mesh_sources(n, &mut |fill, source| {
+        let (_, cutting) = cuts.entry(Arc::as_ptr(&source.cut).addr()).or_insert_with(|| {
+            let mut art = Node::new(NodeId(0), NodeKind::Mesh(source.cut.mesh.clone()));
+            recolor(&mut art);
+            let cut = match art.kind {
+                NodeKind::Mesh(mesh) => Some(Arc::new(CutMesh { mesh, colors: OnceLock::new() })),
+                _ => None,
+            };
+            (Arc::clone(&source.cut), Cutting { cut, colors: vec![] })
+        });
+        cutting.piece(&fill.paint, fill.opacity)
+    });
+    cuts.into_values().for_each(|(_, cutting)| cutting.finish());
+}
+
+/// The source that a mesh piece with this fill gets in place of its own.
+type ChangeSource<'a> = dyn FnMut(&FillLayer, Arc<MeshSource>) -> Option<Arc<MeshSource>> + 'a;
+
+/// Give the source of each mesh piece in `n` to `change`, and keep the one it returns.
+fn visit_mesh_sources(n: &mut Node, change: &mut ChangeSource<'_>) {
+    for item in &mut n.appearance.items {
+        if let AppearanceItem::Fill(fill) = item
+            && let Some(source) = fill.mesh_source.take()
+        {
+            fill.mesh_source = change(fill, source);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        visit_mesh_sources(Arc::make_mut(c), change);
+    }
+}
+
 /// Whether one of `corners` has a tint above 0 of a swatch that `linked` accepts.
 fn has_link(corners: &[MeshCorner], linked: impl Fn(&str) -> bool) -> bool {
     corners.iter().any(|(_, swatch, tint)| *tint > 0.0 && swatch.as_deref().is_some_and(&linked))
@@ -52,6 +170,20 @@ type HasPlate = Rc<dyn Fn(&str) -> bool>;
 
 thread_local! {
     static HAS_PLATE: RefCell<Option<HasPlate>> = const { RefCell::new(None) };
+    static KEEP_MESH_SOURCES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keep the source meshes of pieces made during `run` for PDF export.
+/// Nested scopes and unwinding restore the caller's state.
+pub fn with_mesh_sources<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEEP_MESH_SOURCES.set(self.0);
+        }
+    }
+    let _restore = Restore(KEEP_MESH_SOURCES.replace(true));
+    run()
 }
 
 /// Keep the inks of the mesh pieces made during `run` ([`crate::FillLayer::mesh_inks`]), for a

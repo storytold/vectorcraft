@@ -1434,16 +1434,16 @@ fn half_piece(d: &mut Document, key: &str, rgba: [u8; 4], masked: bool, mirrored
     (*pieces.children().unwrap()[usize::from(!mirrored)]).clone()
 }
 
-/// A blending warp piece whose opacity and mask define its knockout shape hides the lower piece under
-/// its whole triangle, and the export warns.
+/// A half-transparent blending warp piece whose opacity and mask define its knockout shape is drawn over
+/// what a mask of its own alpha leaves of the lower piece. That hides too much, and the export warns.
 #[test]
-fn a_blending_warp_piece_whose_opacity_defines_its_shape_hides_the_piece_below() {
+fn a_see_through_blending_warp_piece_whose_opacity_defines_its_shape_warns() {
     // The upper piece's blend mode, whether its opacity and mask define its shape, whether the export
     // warns, and the color where the pieces overlap.
     for (blend, as_shape, warns, want) in [
         (BlendMode::Normal, true, false, [128, 0, 100]),
         (BlendMode::Multiply, false, false, [255, 127, 127]),
-        (BlendMode::Multiply, true, true, [255, 127, 127]),
+        (BlendMode::Multiply, true, true, [128, 64, 113]),
     ] {
         let mut d = Document::new(100.0, 100.0);
         let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], false, false);
@@ -1520,6 +1520,418 @@ fn a_warp_piece_whose_opacity_defines_its_shape_knocks_out_by_its_own_alpha() {
                 }
             }
         }
+    }
+}
+
+/// Draws a knockout group of two pieces of mesh-warped images, `lower` and `upper`, and of a green
+/// square when `beside`, on the canvas and from the exported file, and compares both with `want`: the
+/// place of a pixel and its color.
+fn assert_pieces(mut d: Document, (lower, upper): (Node, Node), beside: bool, case: &str, want: &[(u32, u32, [u8; 3])]) {
+    let mut children = vec![lower.into(), upper.into()];
+    if beside {
+        let mut square = rect(Rect::new(90.0, 40.0, 98.0, 48.0), (0.0, 0.6, 0.0));
+        square.id = d.alloc_id();
+        children.push(square.into());
+    }
+    let mut group = Node::group(NodeId(0), children);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    for (what, drawn) in [("canvas", &d), ("file", &back)] {
+        let image = vectorcraft_testkit::raster::render_artboard(drawn);
+        for &(x, y, want) in want {
+            let got = image.over_white(x, y);
+            let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+            assert!(off <= Some(4), "{case}, beside {beside}, {what} at {x},{y}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+/// Opaque pieces of mesh-warped images with a blend mode do not blend with each other where they
+/// overlap: they are the elements of a PDF knockout group.
+#[test]
+fn blending_warp_pieces_knock_out_the_pieces_below() {
+    for (masked, beside) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], masked, true);
+        upper.blend = BlendMode::Multiply;
+        // Where the pieces overlap, and the lower piece alone.
+        let want = [(15, 50, [255, 0, 0]), (50, 85, [0, 0, 200])];
+        assert_pieces(d, (lower, upper), beside, &format!("masked {masked}"), &want);
+    }
+}
+
+/// Pieces that all have one blend mode blend with the art below the warped image and not with each other,
+/// on the canvas and in the PDF opened again. When the warped image is isolated, they do not blend with that
+/// art either, nor when it is over a green square in a knockout group that is isolated. The file has them in
+/// one group with that blend mode, and no PDF knockout group for a warped image that is alone.
+#[test]
+fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
+    for (isolated, over_square, alpha, upper_want, lower_want) in [
+        (false, false, 255, [200, 0, 0], [0, 200, 0]),
+        (false, false, 128, [227, 127, 0], [127, 227, 0]),
+        (true, false, 255, [200, 0, 200], [0, 200, 200]),
+        (true, false, 128, [227, 127, 100], [127, 227, 100]),
+        (true, true, 255, [200, 0, 200], [0, 200, 200]),
+    ] {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 100.0), (1.0, 1.0, 0.0)));
+            let mut lower = half_piece(&mut d, "lower", [0, 200, 200, alpha], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [200, 0, 200, alpha], masked, true);
+            (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+            let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            if over_square {
+                let mut square = rect(Rect::new(0.0, 0.0, 100.0, 100.0), (0.0, 0.6, 0.0));
+                (square.id, group.id) = (d.alloc_id(), d.alloc_id());
+                group = Node::group(NodeId(0), vec![square.into(), group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+            group.isolate = isolated;
+            add(&mut d, group);
+            let case = format!("isolated {isolated}, over a square {over_square}, alpha {alpha}, masked {masked}");
+            assert!(over_square || !text(&d).contains("/Ktrue"), "{case}");
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            for (what, drawn) in [("canvas", &d), ("file", &back)] {
+                let image = vectorcraft_testkit::raster::render_artboard(drawn);
+                // Where the pieces overlap, and the lower piece alone.
+                for (x, y, want) in [(15, 50, upper_want), (50, 85, lower_want)] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Beside another object, a piece over another is in the lower one's soft mask only when the image is
+/// partly transparent where they overlap: a mask over opaque pixels leaves a light line along the edge.
+#[test]
+fn opaque_warp_pieces_beside_another_object_take_no_soft_masks() {
+    for alpha in [255, 128] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut members = warped_pieces(&mut d, &image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, alpha])), false);
+        let mut square = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+        square.id = d.alloc_id();
+        members.push(square);
+        let mut group = Node::group(NodeId(0), members.into_iter().map(std::sync::Arc::new).collect());
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        assert_eq!(text(&d).contains("/Luminosity"), alpha < 255, "alpha {alpha}");
+    }
+}
+
+/// With downsampling on, a piece of an image with a half-transparent pixel away from the overlap stays in the
+/// soft mask of the piece below it: resampling can move that transparency.
+#[test]
+fn downsampling_keeps_soft_masks_for_warp_pieces_of_a_partly_transparent_image() {
+    let mut d = Document::new(20.0, 20.0);
+    let pixels = image::RgbaImage::from_fn(20, 20, |x, y| image::Rgba([0, 0, 200, if (x, y) == (19, 0) { 128 } else { 255 }]));
+    let mut members = warped_pieces(&mut d, &pixels, false);
+    let mut square = rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0));
+    square.id = d.alloc_id();
+    members.push(square);
+    let mut group = Node::group(NodeId(0), members.into_iter().map(std::sync::Arc::new).collect());
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    for (method, masked) in [(Downsample::None, false), (Downsample::Bicubic, true)] {
+        let mut options = PdfOptions::uncompressed();
+        let c = &mut options.settings.compression;
+        (c.color.downsample, c.gray.downsample, c.mono.downsample) = (method, method, method);
+        let file = String::from_utf8_lossy(&export(&d, &options).unwrap()).replace(' ', "");
+        assert_eq!(file.contains("/Luminosity"), masked, "resampled {masked}");
+    }
+}
+
+/// Beside a piece that blends, a half-transparent piece whose opacity and mask define its knockout
+/// shape still knocks out by its own alpha.
+#[test]
+fn a_warp_piece_knocks_out_by_its_own_alpha_beside_a_blending_one() {
+    let mut d = Document::new(100.0, 100.0);
+    let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], false, false);
+    let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 128], false, true);
+    upper.knockout_shape = true;
+    let mut corner = half_piece(&mut d, "corner", [0, 160, 0, 255], false, true);
+    corner.transform(craft_geom::Affine::translate((90.0, 90.0)), false);
+    corner.blend = BlendMode::Multiply;
+    let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into(), corner.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    for drawn in [&d, &back] {
+        let image = vectorcraft_testkit::raster::render_artboard(drawn);
+        vectorcraft_testkit::raster::assert_rgb(&image, 15, 50, [128, 0, 100], 4);
+        vectorcraft_testkit::raster::assert_rgb(&image, 95, 97, [0, 160, 0], 4);
+    }
+}
+
+/// A translucent piece away from an opaque blending overlap leaves the overlap in a PDF knockout
+/// group. When the blending overlap is translucent, soft masks handle the knockout.
+#[test]
+fn an_opaque_blending_warp_overlap_uses_a_pdf_knockout_group_beside_a_translucent_piece() {
+    for alpha in [255, 128] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, alpha], false, true);
+        upper.blend = BlendMode::Multiply;
+        let mut corner = half_piece(&mut d, "corner", [0, 160, 0, 128], false, true);
+        corner.transform(craft_geom::Affine::translate((90.0, 90.0)), false);
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into(), corner.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        assert_eq!(text(&d).contains("/Ktrue"), alpha == 255);
+        if alpha == 255 {
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            for drawn in [&d, &back] {
+                let image = vectorcraft_testkit::raster::render_artboard(drawn);
+                vectorcraft_testkit::raster::assert_rgb(&image, 15, 50, [255, 0, 0], 4);
+            }
+        }
+    }
+}
+
+/// A clipping stroke on a blending warp piece leaves the lower piece visible outside the upper triangle.
+#[test]
+fn a_blending_warp_piece_with_a_clipping_stroke_uses_soft_masks() {
+    for stroked in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 255, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], false, true);
+        upper.blend = BlendMode::Multiply;
+        if stroked {
+            let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 40.0).into();
+            clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+        }
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let bytes = export(&d, &PdfOptions::uncompressed()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).replace(' ', "").contains("/Ktrue"), !stroked);
+        if stroked {
+            // The matching blue stroke preserves the lower piece's color outside the outline, where
+            // a PDF knockout group would lighten it.
+            let (x, y) = (35, 75);
+            let canvas = vectorcraft_testkit::raster::render_artboard(&d);
+            let reopened = vectorcraft_testkit::raster::render_artboard(&import(&bytes).unwrap());
+            vectorcraft_testkit::raster::assert_rgb(&canvas, x, y, [0, 0, 255], 4);
+            vectorcraft_testkit::raster::assert_rgb(&reopened, x, y, [0, 0, 255], 4);
+        }
+    }
+}
+
+/// Beside a piece that blends, the stroke on the clipping path of a piece whose opacity and mask define
+/// its knockout shape erases the lower piece as much as it is painted. Only with an opaque stroke are
+/// the pieces a PDF knockout group.
+#[test]
+fn a_clipping_stroke_of_a_warp_piece_knocks_out_by_its_own_opacity() {
+    for (opacity, in_group, want) in [(1.0, true, [0, 255, 0]), (0.5, false, [0, 128, 128])] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 255, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], false, true);
+        upper.knockout_shape = true;
+        let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 40.0).into();
+        clip.appearance.stroke_mut().unwrap().opacity = opacity;
+        let mut corner = half_piece(&mut d, "corner", [0, 160, 0, 255], false, true);
+        corner.transform(craft_geom::Affine::translate((90.0, 90.0)), false);
+        corner.blend = BlendMode::Multiply;
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into(), corner.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let bytes = export(&d, &PdfOptions::uncompressed()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).replace(' ', "").contains("/Ktrue"), in_group, "stroke at {opacity}");
+        let back = import(&bytes).unwrap();
+        for drawn in [&d, &back] {
+            let image = vectorcraft_testkit::raster::render_artboard(drawn);
+            // Under the stroke, outside the upper triangle and inside the lower one.
+            vectorcraft_testkit::raster::assert_rgb(&image, 35, 75, want, 4);
+        }
+    }
+}
+
+/// A stack with at most one outline knockout stays within the comparison budget, even when every
+/// lower piece needs a soft mask containing the top triangle.
+#[test]
+fn overlapping_warp_pieces_with_at_most_one_outline_knockout_export_without_an_overlap_warning() {
+    for (count, top_by_outline) in [(8, true), (1100, true), (1100, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
+        piece.knockout_shape = true;
+        let piece = std::sync::Arc::new(piece);
+        let mut pieces = vec![piece; count];
+        std::sync::Arc::make_mut(&mut pieces[count - 1]).knockout_shape = !top_by_outline;
+        let mut group = Node::group(NodeId(0), pieces);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        let warned = r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES);
+        assert!(!warned, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {:?}", r.warnings);
+    }
+}
+
+/// The lower reaches share grid cells with distant silhouettes, so direct scans exhaust the budget.
+#[test]
+fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+
+    let mut d = Document::new(1200.0, 1200.0);
+    let mut lower = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
+    let mut upper = lower.clone();
+    lower.knockout_shape = true;
+    lower.transform(Affine::translate((110.0, 100.0)), false);
+    upper.knockout_shape = false;
+    upper.transform(Affine::scale(0.001), false);
+
+    // The corner boxes make the cells about 25 pt wide. The cells each lower reach visits list
+    // 1,098 silhouettes outside the reach, so scanning all 1,100 boxes costs less and exhausts the budget.
+    let lower = Arc::new(lower);
+    let mut pieces = vec![lower; 1100];
+    pieces.extend((0..1100).map(|i| {
+        let mut piece = upper.clone();
+        let at = match i {
+            0 => (0.0, 0.0),
+            1099 => (1150.0, 1150.0),
+            _ => (218.0 + f64::from((i - 1) % 9) * 0.5, 101.0 + f64::from((i - 1) / 9) * 0.8),
+        };
+        piece.transform(Affine::translate(at), false);
+        Arc::new(piece)
+    }));
+    let mut group = Node::group(NodeId(0), pieces);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES), "{:?}", r.warnings);
+}
+
+/// The thousands of pieces of an opaque distorted image are drawn without soft masks, except below the
+/// one whose image was moved, and without a warning.
+#[test]
+fn a_moved_piece_of_a_distorted_image_is_masked_without_an_overlap_warning() {
+    use craft_geom::{Affine, Point};
+    use std::sync::Arc;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    for moved in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        d.images.insert("pic".into(), ImageBlob::new("image/png", png.into_inner()));
+        let im =
+            ImageObject { key: "pic".into(), width: 64, height: 64, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(im)));
+        n.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(Point::from)).unwrap();
+        let mut art = vectorcraft_doc::image_quad::distorted_art(&n).unwrap();
+        if moved {
+            let mesh = Arc::make_mut(&mut art.children_mut().unwrap()[1]);
+            let piece = Arc::make_mut(mesh.children_mut().unwrap().last_mut().unwrap());
+            let image = Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+            let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+            im.xf = Affine::translate((-30.0, 0.0)) * im.xf;
+        }
+        add(&mut d, art);
+        assert_eq!(text(&d).contains("/Luminosity"), moved);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES), "moved {moved}: {:?}", r.warnings);
+    }
+}
+
+/// A piece whose image was moved off part of its triangle knocks out the piece below it over the whole
+/// triangle, also when it blends with the art below the group.
+#[test]
+fn a_warp_piece_with_a_moved_image_knocks_out_its_whole_triangle() {
+    for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        for (masked, beside) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut d = Document::new(100.0, 100.0);
+            let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], masked, true);
+            upper.blend = blend;
+            let image = if masked { &mut upper } else { std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[1]) };
+            let vectorcraft_doc::NodeKind::Image(im) = &mut image.kind else { panic!("the image") };
+            im.xf = craft_geom::Affine::translate((30.0, 0.0)) * im.xf;
+            // In the upper triangle left of its image and on it, and the lower piece alone.
+            let want = [(15, 50, [255, 255, 255]), (40, 50, [255, 0, 0]), (50, 85, [0, 0, 200])];
+            assert_pieces(d, (lower, upper), beside, &format!("{blend:?}, masked {masked}"), &want);
+        }
+    }
+}
+
+/// A piece whose opacity and mask define its knockout shape knocks out only what it paints, also when
+/// its image was moved off part of its triangle and it blends or has a brushed stroke on its clipping
+/// path. The lower piece shows where the image leaves the triangle uncovered, without a warning.
+#[test]
+fn a_moved_warp_piece_whose_opacity_defines_its_shape_knocks_out_what_it_paints() {
+    for (blend, masked, brushed) in
+        [(BlendMode::Normal, false, false), (BlendMode::Multiply, false, false), (BlendMode::Multiply, true, false), (BlendMode::Normal, false, true)]
+    {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], masked, true);
+        (upper.knockout_shape, upper.blend) = (true, blend);
+        let image = if masked { &mut upper } else { std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[1]) };
+        let vectorcraft_doc::NodeKind::Image(im) = &mut image.kind else { panic!("the image") };
+        im.xf = craft_geom::Affine::translate((30.0, 0.0)) * im.xf;
+        if brushed {
+            let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+            clip.appearance.items.push(brushed_square().appearance.items.pop().unwrap());
+        }
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let case = format!("{blend:?}, masked {masked}, brushed {brushed}");
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDES), "{case}: {:?}", r.warnings);
+        let back = import(&r.bytes).unwrap();
+        for (what, drawn) in [("canvas", &d), ("file", &back)] {
+            let image = vectorcraft_testkit::raster::render_artboard(drawn);
+            // In the upper triangle left of its image and on it, and the lower piece alone.
+            for (x, y, want) in [(15, 50, [0, 0, 200]), (40, 50, [255, 0, 0]), (50, 85, [0, 0, 200])] {
+                let got = image.over_white(x, y);
+                let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// Opaque pieces whose image was moved off part of their triangles knock out the fill of the clipping
+/// path they are in under the whole triangles.
+#[test]
+fn moved_warp_pieces_knock_out_a_clipping_path_fill() {
+    for masked in [false, true] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut pieces = warped_pieces(&mut d, &image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, 255])), masked);
+        for piece in &mut pieces {
+            let image = if masked { piece } else { std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]) };
+            let vectorcraft_doc::NodeKind::Image(im) = &mut image.kind else { panic!("the image") };
+            im.xf = craft_geom::Affine::translate((12.0, 0.0)) * im.xf;
+        }
+        let group = filled_clip(&mut d, pieces);
+        add(&mut d, group);
+        // Left of the image, and on it.
+        assert_drawn(&d, 5, [255; 3]);
+        assert_drawn(&d, 15, [0, 0, 200]);
+    }
+}
+
+/// A piece beside another, whose clipping path an Offset Path effect grows over it, knocks it out
+/// there.
+#[test]
+fn a_warp_piece_knocks_out_the_outline_its_effects_grow() {
+    for beside in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 0], false, true);
+        // 5 pt below the lower piece, and grown by 10 pt.
+        upper.transform(craft_geom::Affine::translate((0.0, 105.0)), false);
+        let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+        let offset = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10.0}), visible: true };
+        clip.appearance.effects.push(offset);
+        assert_pieces(d, (lower, upper), beside, "offset", &[(20, 97, [255, 255, 255]), (20, 85, [0, 0, 200])]);
     }
 }
 
