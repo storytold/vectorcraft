@@ -905,7 +905,7 @@ fn constrained_snap_crosses_angled_ruler_guides_within_their_span() {
         let targets = Targets::rulers(&cx(&d, &s, &paint));
         let dir = Vec2::new(1.0, 0.0);
         let p = crossing + dir * 3.0;
-        let (q, _) = targets.snap_point_along(p, dir, 2.0);
+        let (q, _) = targets.snap_point_along(p, None, dir, 2.0);
         let expected = if snaps { crossing } else { p };
         assert!(q.distance(expected) < 1e-9, "{crossing:?}, scoped: {scoped}, snapped to {q:?}");
     }
