@@ -359,6 +359,7 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
         }
         super::gradient_stop::forget_swatch_pick(app);
         crate::panels::swatches::forget_selected_swatches(app);
+        crate::panels::find_replace_art::forget_swatch_picks(app);
     }
     for change in changes {
         let uid = change.document;
@@ -706,12 +707,16 @@ fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: Pick
     Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
 }
 
-/// The swatch of the active document at `picked` in `view`, which the picker's view listed when it opened. `None` for a
-/// swatch of a library and for one that is gone.
-fn document_swatch(app: &VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<crate::color_fields::ColorPick> {
-    let (_, _, swatches) = view.get(picked.library).filter(|(key, ..)| key == swatchlib::DOCUMENT_SWATCHES)?;
-    let st = app.session.active()?;
-    crate::color_fields::ColorPick::swatch(st.uid, &st.doc, &swatches.get(picked.index)?.name, None)
+/// The swatch at `picked` in `view`, which the picker's view listed when it opened: linked to the swatch of the active
+/// document, or, for a swatch of a library and one that is gone, its color in its own model. `None` when `view` has no
+/// such swatch.
+fn swatch_pick(app: &VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<crate::color_fields::ColorPick> {
+    use crate::color_fields::ColorPick;
+
+    let (key, _, swatches) = view.get(picked.library)?;
+    let swatch = swatches.get(picked.index)?;
+    let of_document = app.session.active().filter(|_| key == swatchlib::DOCUMENT_SWATCHES);
+    of_document.and_then(|st| ColorPick::swatch(st.uid, &st.doc, &swatch.name, None)).or_else(|| swatch.paint.color().map(ColorPick::color))
 }
 
 /// Where the first swatch `name` of library `key` with colour `c` (compared as colour keys, as
@@ -1702,9 +1707,9 @@ fn finish(
             }
         }
         (Some(DialogResult::Ok(r)), _) => {
-            // A field of Find & Replace Art keeps the link to a swatch of the document.
+            // A field of Find & Replace Art keeps the link to a swatch of the document and the values of a library's.
             if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target
-                && let Some(pick) = r.swatch.and_then(|picked| document_swatch(app, &open.view, picked))
+                && let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, &open.view, picked))
             {
                 crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
                 return;

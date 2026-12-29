@@ -9694,8 +9694,11 @@ unselected. A match inside another match is selected with it. Select > Reselect 
 When an object to be removed has to stay, the reply adds `notRemoved`; with `invisible`, that leaves out the matches that
 are visible. `simplifyTolerance` is 0.0001 to 10000 pt. When rotation or scaling skips a match that holds hidden or locked art, it adds `notTransformed` even if another
 replacement changes the same match. Both lists contain `{id, reason}` entries. When nothing changes it records no undo
-step. `replaceColor` recolors the paint that the color filters name (both paints with `anyColor` or without a color
-filter), and `colorTarget` chooses the paints instead.
+step. `replaceColor` recolors the paints that match the color filters, or both paints without a color filter.
+`anyColor` compares the fill and the stroke, and only the ones that match are recolored: with a red fill and a blue
+stroke, `{anyColor: "#ff0000", replaceColor: "#00ff00"}` changes the fill alone. `colorTarget` chooses the fill, the
+stroke or both instead. A chosen paint that has a filter still has to match it, and one without a filter is recolored:
+with `fillColor` and `colorTarget: "both"`, the stroke changes too when the object has one.
 A specific `objectType` lets a replacement add a missing fill or stroke to an object that can carry an appearance.
 While guides are locked, a path made into a guide counts as locked in both commands.
 
@@ -9709,7 +9712,9 @@ part of the text, as `caseSensitive` and `wholeWord` set. A filter of the wrong 
 range, an unknown choice such as an `objectType`, and a color swatch that the document does not have are errors.
 
 `art.used` lists the colors, fonts, graphic styles, symbols, images and object names in the document, each with its
-`count` and the `ids` of the objects that use it. It leaves out hidden and locked art unless `hiddenLayers` or
+`count` and the `ids` of the objects that use it. The colors are those of fills and strokes, with the stops of
+gradients or the placed points of freeform ones, and of the points of gradient meshes. The color filters of `art.find`
+and `art.replace` compare solid paints only. `art.used` leaves out hidden and locked art unless `hiddenLayers` or
 `lockedLayers` is true.
 
 `select.same.textFillAndStrokeColor` (Select › Same › Text Fill & Stroke Color) selects the type objects that have

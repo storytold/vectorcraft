@@ -5,6 +5,7 @@
 //! Powered by the engine commands `art.find` (query/select) and `art.replace` (single-undo edit). The panel shows what
 //! the filters find as they change, and keeps the last search ([`Search`]) until something it reads changes.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft::behavior::{IconId, NavShape};
@@ -790,16 +791,22 @@ pub(crate) fn follow_swatch_edit(app: &mut VectorcraftApp, uid: u64, edit: &vect
     }
 }
 
-fn select_entries(empty_label: &str, items: &[String], current: &str) -> Vec<Entry<String>> {
-    let mut entries = vec![Entry::new(String::new(), empty_label.to_string())];
-    for item in items {
-        if !item.is_empty() && !entries.iter().any(|e| e.value().map(String::as_str) == Some(item.as_str())) {
-            entries.push(Entry::new(item.clone(), item.clone()));
-        }
+/// Keeps the color of each picked swatch without its swatch, after more swatch edits than the session keeps notices of:
+/// the picked name may belong to another swatch now.
+pub(crate) fn forget_swatch_picks(app: &mut VectorcraftApp) {
+    for row in &mut app.ui.find_replace_art_panel.conditions {
+        row.forget_swatches();
     }
-    let current = current.trim();
-    if !current.is_empty() && !entries.iter().any(|e| e.value().map(String::as_str) == Some(current)) {
-        entries.push(Entry::new(current.to_string(), current.to_string()));
+}
+
+/// The empty choice, each of `items` once in their order, and `current` when they lack it.
+fn select_entries(empty_label: &str, items: &[String], current: &str) -> Vec<Entry<String>> {
+    let mut listed = HashSet::from([""]);
+    let mut entries = vec![Entry::new(String::new(), empty_label.to_string())];
+    for item in items.iter().map(String::as_str).chain([current.trim()]) {
+        if listed.insert(item) {
+            entries.push(Entry::new(item.to_string(), item.to_string()));
+        }
     }
     entries
 }
