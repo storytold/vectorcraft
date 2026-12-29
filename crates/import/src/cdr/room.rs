@@ -323,16 +323,17 @@ pub(super) mod tests {
             (24, 163_831.0, 160_000.0, false, true),
         ] {
             let d = pages_with_a_line(pages, width, x, false);
-            let bytes = craft_cdr::write_cmx(&d, craft_cdr::Limits::default()).unwrap().bytes;
-            let mut b = Builder::new();
-            b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
-            assert_eq!(b.pages_cut || b.pages_enlarged, resized, "the import of {pages} pages of {width} pt");
             // Pages without a size of their own take the drawing's.
             let mut inherited = d.clone();
             inherited.page_size = Some((width, 100.0));
             inherited.pages.iter_mut().for_each(|p| p.size = None);
-            assert_eq!(cmx_pages_opened(d), CmxPages { whole, resized }, "{pages} pages of {width} pt, a line at {x}");
-            assert_eq!(cmx_pages_opened(inherited), CmxPages { whole, resized }, "{pages} pages, a drawing of {width} pt, a line at {x}");
+            for drawing in [d, inherited] {
+                let bytes = craft_cdr::write_cmx(&drawing, craft_cdr::Limits::default()).unwrap().bytes;
+                let mut b = Builder::new();
+                b.document(&craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap());
+                assert_eq!(b.pages_cut || b.pages_enlarged, resized, "the import of {pages} pages of {width} pt");
+                assert_eq!(cmx_pages_opened(drawing), CmxPages { whole, resized }, "{pages} pages of {width} pt, a line at {x}");
+            }
         }
     }
 

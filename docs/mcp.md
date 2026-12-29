@@ -25740,7 +25740,8 @@ app with at most 514,288 objects and 4,194,304 anchors. Art that crosses the edg
 1,000,000 objects and 16,000,000 points is still written, and the `warnings` say that parts of it are left out when it
 is opened again. The web app's lower limits are checked only for an export made in the web app. A page side that is
 shorter than 1 pt or longer than 163,830 pt in the file's 0.1 µm units is written at that length, and the `warnings`
-say that it opens again 1 pt or 163,830 pt long. A page side that rounds to 0 units is refused with a message.
+say that it opens again 1 pt or 163,830 pt long if the page fits. A page left out for lack of room gets only the
+partial-opening warning. A page side that rounds to 0 units is refused with a message.
 
 ## Printing
 

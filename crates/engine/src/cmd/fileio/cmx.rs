@@ -390,6 +390,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_page_side_that_rounds_to_zero_is_refused() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let rect = &mut doc.artboards[0].rect;
+        // This width rounds to zero in the file's 0.1 µm units.
+        rect.x1 = rect.x0 + 0.0001;
+        let err = encode(&doc, format("cmx").unwrap(), &json!({}), None).err().expect("the page side rounds to zero");
+        assert!(err.to_string().contains("past the page size limit"), "{err}");
+    }
+
     /// The export of pages that all fit, with art that crosses the right edge of each, has the warning when
     /// the art of the last page reaches past the document's range, and the import leaves only that out.
     #[test]
