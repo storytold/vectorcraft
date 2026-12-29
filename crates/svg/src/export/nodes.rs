@@ -3893,8 +3893,8 @@ impl Writer<'_> {
             self.warn_lost_blends(n, isolated);
         }
         self.warn_lost_item_blends(n, isolated);
-        // Brush art and inline graphics can be over the object's other paint.
-        self.lowest &= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+        // Brush art can be over the object's other paint. Type writes its frame first ([`Self::text_node`]).
+        self.lowest &= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         match &n.kind {
             NodeKind::Layer { template: true, .. } => {}
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {

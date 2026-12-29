@@ -1569,9 +1569,9 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `n`, or of its fill or stroke `item`,
-    /// outermost last effect. The outermost one takes `fade`, the opacity and
-    /// blend mode of `n` or the blend mode of `item` ([`Self::open_filter`]); it is left when no
-    /// filter is written. Each has the attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
+    /// outermost last effect. The outermost one takes `fade`, the opacity and blend mode of `n` or the
+    /// blend mode of `item` ([`Self::open_filter`]); it is left when no filter is written. Each has the
+    /// attribute `mixes` ([`Self::wrapper_mixes`]). Returns how many groups to close and whether a live
     /// SVG filter was written.
     pub(super) fn open_filters(&mut self, n: &Node, item: Option<&AppearanceItem>, fade: &mut Option<Props>, mixes: &str) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
