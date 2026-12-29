@@ -9681,6 +9681,42 @@ fn a_linked_image_in_the_documents_rgb_profile_has_an_srgb_preview() {
     }
 }
 
+/// The preview of a linked CMYK image that shows its inks through the profile its file embeds has the
+/// colors that profile gives them. Another one, and every one in a CMYK document, has those of the
+/// document's profile.
+#[test]
+fn a_linked_cmyk_image_has_a_preview_in_the_colors_it_shows() {
+    use vectorcraft_color::cms::{self, FOGRA52_CMYK};
+    use vectorcraft_doc::ColorMode;
+
+    let icc = cms::icc_bytes(FOGRA52_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(3, 2, [0, 255, 0, 0].repeat(6)).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+    let context = cms::for_document(None, None);
+    let through = |cms: &cms::Cms| cms.cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let (own, plain) = (through(&context.with_cmyk_icc(&icc).unwrap()), through(&context));
+    assert!(own.iter().zip(plain).any(|(a, b)| a.abs_diff(b) > 10), "the profiles differ: {own:?} and {plain:?}");
+    let cases = [(ColorMode::Rgb, true, own), (ColorMode::Rgb, false, plain), (ColorMode::Cmyk, true, plain)];
+    for (mode, embedded_profile, want) in cases {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.color_mode = mode;
+        let link = vectorcraft_doc::LinkInfo::new("/Users/someone/Job/magenta.tif");
+        let mut n = image_node(&mut doc, blob.clone(), (3, 2), Affine::scale(10.0), Some(link));
+        n.extras_mut().embedded_profile = embedded_profile;
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let p = cms::with_active(context.clone(), || private_data(&doc, &opts()).unwrap().0);
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let art = back.layers[0].children().unwrap();
+        let NodeKind::Image(im) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+        let file = craft_image_codecs::decode(&back.images[&im.key].bytes).unwrap();
+        let what = format!("{mode:?}, its own profile {embedded_profile}");
+        assert!(im.link.is_some(), "{what}");
+        let near = [0, 1, 2].map(|i| file.data()[i].abs_diff(want[i]) <= 2);
+        assert_eq!(near, [true; 3], "{what}: {:?}, not {want:?}", &file.data()[..3]);
+    }
+}
+
 /// A linked black-and-white image in a symbol's art is embedded as an image mask, still colorized.
 #[test]
 fn a_linked_colorized_image_in_a_symbol_is_embedded_in_its_color() {

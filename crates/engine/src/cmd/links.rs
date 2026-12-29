@@ -6798,6 +6798,10 @@ impl Session {
     pub fn prepare_embed(&self, p: &Value) -> Option<EmbedJob> {
         let st = self.active()?;
         let policies = fileio::ImagePolicies::of(&st.doc);
+        // Every image shows its file's own pixels, which the policies keep.
+        if policies.keep_all() && !st.doc.images.values().any(ImageBlob::is_proxy) {
+            return None;
+        }
         let doc = with_brush_art(&st.doc);
         let ids = embed_ids(st, &doc, p).ok()?;
         let images: Vec<Group> = groups_by_relative(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect();
