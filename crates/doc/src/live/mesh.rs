@@ -28,6 +28,10 @@ pub struct MeshPoint {
     /// Tint of the linked swatch (0..1; 1 without a link), as on a solid paint.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub tint: f32,
+    /// The inks mixed into the color ([`crate::symbol_overrides::with_source_inks`]). Export
+    /// diagnostics use them; documents do not save them.
+    #[serde(skip)]
+    pub source_inks: crate::PaintSources,
 }
 
 type CornerColor<'a> = (Color, Option<&'a str>, f32);
@@ -39,7 +43,7 @@ fn is_one(t: &f32) -> bool {
 impl MeshPoint {
     /// A point at `p` of `color`, not linked to a swatch.
     pub fn new(p: Point, color: Color, opacity: f32, handles: [Vec2; 4]) -> Self {
-        Self { p, color, opacity, handles, swatch: None, tint: 1.0 }
+        Self { p, color, opacity, handles, swatch: None, tint: 1.0, source_inks: None }
     }
     /// The point's colour and swatch link as a solid paint.
     pub fn paint(&self) -> Paint {
@@ -52,6 +56,14 @@ impl MeshPoint {
             self.color = *color;
             self.swatch = swatch.clone();
             self.tint = if swatch.is_some() { *tint } else { 1.0 };
+            self.source_inks = None;
+        }
+    }
+    /// The inks that the point shows, each with the swatch it prints above a tint of 0.
+    pub(crate) fn inks(&self) -> Vec<(Color, Option<String>)> {
+        match self.source_inks.as_deref() {
+            Some(inks) => inks.clone(),
+            None => vec![(self.color, self.swatch.clone().filter(|_| self.tint > 0.0))],
         }
     }
 }

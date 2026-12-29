@@ -1880,15 +1880,15 @@ impl Renderer {
         }
     }
 
-    /// Whether frame `f` of Separations Preview draws 3D art of the symbol named `symbol` that the
-    /// paints of its instance `n` change. The instance keeps its own colors then
-    /// ([`Self::separates_art`]): they reach the art before its 3D effects, and the placed art is
-    /// separated.
+    /// Whether frame `f` of Separations Preview draws art of the symbol named `symbol` that the paints of
+    /// its instance `n` change before it is separated: 3D art, whose effects shade those paints, or art
+    /// that the instance mixes its paints with. The instance keeps its own colors then
+    /// ([`Self::separates_art`]), and the placed art is separated.
     fn repaints_three_d(&mut self, f: &Frame, n: &Node, symbol: &str) -> bool {
         !f.opts.outline
             && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
             && crate::node_checks::repaints_symbol(n)
-            && self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol)
+            && (vectorcraft_doc::symbol_overrides::mixes_paints(n) || self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol))
     }
 
     fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {

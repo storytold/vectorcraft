@@ -29,6 +29,7 @@
 
 mod depth;
 mod layout;
+mod mesh_losses;
 mod plates;
 mod settings;
 mod tiles;
@@ -50,6 +51,8 @@ pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks,
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
+pub(crate) use mesh_losses::MESH_INKS_LOST;
+
 use crate::export::{Exporter, Sheet, Writer, grouping_masked_pages, leaving_out_undecodable};
 use crate::marks::PageBoxes;
 use crate::{AdvancedSettings, ColorConversion, CompressionSettings, OutputSettings, Overprint, PdfError, PdfSettings, ProfileInclusion};
@@ -70,7 +73,7 @@ pub fn print_holds_jpeg(image: &vectorcraft_doc::ImageBlob) -> bool {
 }
 
 const SEPARATION_PLACEMENT_WARNING: &str =
-    "Separation art exceeded the placement limits. Sampled Repeater colors or black overprints may be incorrect.";
+    "Separation art exceeded the placement limits. Sampled Repeater colors, partly stained symbols or black overprints may be incorrect.";
 
 /// A print job: the settings plus what one run decides.
 #[derive(Clone, Debug, Default)]
@@ -235,21 +238,31 @@ struct SeparationLosses {
     /// Placement expanded a distorted Repeater that baking left live, so the PDF writer no longer
     /// sees it ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
     undistorted: bool,
+    /// Art made of gradient meshes prints without a spot ink that the meshes mix
+    /// ([`MESH_INKS_LOST`]).
+    mesh_inks: bool,
 }
 
 impl SeparationLosses {
     fn warnings(self) -> Vec<String> {
         let placement = self.placement_limited.then_some(SEPARATION_PLACEMENT_WARNING);
         let distortion = self.undistorted.then_some(vectorcraft_effects::REPEATER_UNDISTORTED);
-        placement.into_iter().chain(distortion).map(str::to_owned).collect()
+        let mesh_inks = self.mesh_inks.then_some(MESH_INKS_LOST);
+        placement.into_iter().chain(distortion).chain(mesh_inks).map(str::to_owned).collect()
     }
 }
 
 /// Run `run`, which bakes effects of `doc` for a print job with `set`. In separations, the pieces
 /// that it cuts gradient meshes into keep the inks they mix ([`vectorcraft_doc::with_mesh_inks`]),
-/// for the plates to print.
+/// for the plates and the images of raster effects to print. For In-RIP Separations they also name
+/// those inks for the writers, which warn about the pieces that they write without them
+/// ([`vectorcraft_doc::symbol_overrides::with_source_inks`]).
 pub fn keeping_mesh_inks<T>(doc: &Document, set: &PrintSettings, run: impl FnOnce() -> T) -> T {
-    if set.output.mode == OutputMode::Separations { plates::with_mesh_plates(doc, set, run) } else { run() }
+    match set.output.mode {
+        OutputMode::Composite => run(),
+        OutputMode::Separations => plates::with_mesh_plates(doc, set, run),
+        OutputMode::InRip => vectorcraft_doc::symbol_overrides::with_source_inks(|| plates::with_mesh_plates(doc, set, run)),
+    }
 }
 
 /// The printed document and what its separation art lost.
@@ -263,22 +276,15 @@ fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>
     let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() };
+    vectorcraft_brush::scope_placed_brushes(&mut kept);
+    let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
     let separations = set.output.mode == OutputMode::Separations;
-    let bake = || {
-        vectorcraft_brush::scope_placed_brushes(&mut kept);
-        let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
-        let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
-        baked.unwrap_or(kept)
-    };
     // Composite pages keep the source meshes of baked pieces, for the plates of those that overprint.
-    // Keep their source inks too when the output device makes the plates.
-    let mut d = match set.output.mode {
-        OutputMode::Separations => bake(),
-        OutputMode::InRip => vectorcraft_doc::with_mesh_sources(|| vectorcraft_doc::symbol_overrides::with_source_inks(bake)),
-        OutputMode::Composite => vectorcraft_doc::with_mesh_sources(bake),
-    };
+    let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { vectorcraft_doc::with_mesh_sources(bake) };
+    let mut d = baked.unwrap_or(kept);
     composite_overprints(&mut d, set);
-    let losses = separation_overprint_black(&mut d, set);
+    let mut losses = separation_overprint_black(&mut d, set);
+    losses.mesh_inks = set.output.mode.separates() && mesh_losses::loses_mesh_inks(&d, set);
     (Cow::Owned(d), losses)
 }
 
@@ -415,14 +421,17 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
         }
     }
     let placement_limited = placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root));
-    SeparationLosses { placement_limited, undistorted: placing.undistorted }
+    SeparationLosses { placement_limited, undistorted: placing.undistorted, mesh_inks: false }
 }
 
-/// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
-/// its fill's stain or a generated Repeater color?
+/// Must the art of symbol instance `n` be placed before the inks are separated? A generated Repeater
+/// color replaces its paints, and a partial stain mixes with them in their own colors
+/// ([`vectorcraft_doc::symbol_overrides::mixes_paints`]). Overprint Black reads the paints that any
+/// fill or stroke change or stain gives the art.
 fn repaints(n: &Node, overprint_black: bool) -> bool {
+    use vectorcraft_doc::symbol_overrides;
     matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && (n.extras().repeater_color.is_some() || (overprint_black && vectorcraft_doc::symbol_overrides::repaints(n)))
+        && (n.extras().repeater_color.is_some() || symbol_overrides::mixes_paints(n) || (overprint_black && symbol_overrides::repaints(n)))
 }
 
 fn repeat_draws_copies(doc: &Document, repeat: &vectorcraft_doc::RepeatSpec) -> bool {
@@ -441,8 +450,9 @@ fn shown_for_placement(n: &Node, force: bool) -> bool {
     (n.visible || force) && !matches!(n.kind, NodeKind::Layer { template: true, .. })
 }
 
-/// Does `n`'s subtree hold a sampled Repeater, a repainting instance ([`repaints`]) or an instance of one of the
-/// symbols `holders`?
+/// Does `n`'s subtree hold a sampled Repeater, a repainting instance ([`repaints`]), a blend whose steps
+/// can stain an instance in part ([`vectorcraft_doc::symbol_overrides::blends_a_stain`]) or an instance of
+/// one of the symbols `holders`?
 fn holds_repaint(doc: &Document, n: &Node, holders: &HashSet<String>, overprint_black: bool) -> bool {
     holds_repaint_in(doc, n, holders, overprint_black, false, false)
 }
@@ -454,7 +464,8 @@ fn holds_repaint_in(doc: &Document, n: &Node, holders: &HashSet<String>, overpri
     if let NodeKind::Repeat(repeat) = &n.kind {
         return repeat_holds_repaint(doc, n, repeat, holders, overprint_black) && repeat_draws_copies(doc, repeat);
     }
-    repaints(n, overprint_black) || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol)) || {
+    let holder = matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if holders.contains(symbol));
+    holder || repaints(n, overprint_black) || vectorcraft_doc::symbol_overrides::blends_a_stain(n) || {
         // Generated Blend steps make their keys and interpolated group members visible.
         let blend_step = matches!(n.kind, NodeKind::Blend { .. }) || (blend_step && matches!(n.kind, NodeKind::Group { .. }));
         n.children().is_some_and(|c| c.iter().any(|c| holds_repaint_in(doc, c, holders, overprint_black, false, blend_step)))
@@ -772,14 +783,15 @@ impl Placing {
         self.check_limit(
             (self.budget > 0 && self.generation_left > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()),
         )?;
-        let source_count = self.heights.source_count(symbol, &sym.art);
+        let source = self.heights.source_for(symbol, &sym.art, n).clone();
+        let source_count = self.heights.source_count(symbol, &source);
         let slice = doc.symbol_slice_map(symbol, *xf);
         if slice.is_none() {
             self.check_limit((source_count as i128 <= self.budget).then_some(()))?;
         }
         let generation_left = self.check_limit(self.generation_left.checked_sub(source_count))?;
         self.generation_left = generation_left;
-        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&source, n);
         // Placing can split the repainted art at its slice guides. Charge the larger count
         // before cloning the placed art so a rejected instance still spends generation work.
         let most = slice.map_or(source_count as u64, |m| m.most_placed(&art, doc));

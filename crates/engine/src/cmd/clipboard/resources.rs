@@ -32,6 +32,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku, KinsokuSet, Node,
     NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, comparable_art, name_template_sources, name_template_sources_in,
 };
+use vectorcraft_flatten::loops::components;
 pub use vectorcraft_flatten::names::SymbolOptions;
 use vectorcraft_flatten::names::{could_be_legacy_plate_prefix, has_swatch_source_tag};
 pub(in crate::cmd) use vectorcraft_flatten::names::{numbered_swatch_copy, numbered_swatch_name};
@@ -1658,59 +1659,6 @@ fn uses_of(defs: &[Def<'_>], resources: &Defs<'_>) -> Vec<Vec<usize>> {
 /// that uses itself).
 fn loop_groups(rest: &[Def<'_>], resources: &Defs<'_>) -> Vec<(Vec<usize>, bool)> {
     components(&uses_of(rest, resources))
-}
-
-/// The strongly connected components of the graph `uses` (each node's successors), each after
-/// those it reaches: (nodes, in their order; true for a loop, two or more nodes or one that uses
-/// itself).
-fn components(uses: &[Vec<usize>]) -> Vec<(Vec<usize>, bool)> {
-    // Tarjan's algorithm, with an explicit stack of calls.
-    const NONE: usize = usize::MAX;
-    let (mut index, mut low, mut on) = (vec![NONE; uses.len()], vec![0; uses.len()], vec![false; uses.len()]);
-    let (mut stack, mut next, mut groups) = (vec![], 0, vec![]);
-    for root in 0..uses.len() {
-        if index[root] != NONE {
-            continue;
-        }
-        let mut calls: Vec<(usize, usize)> = vec![(root, 0)];
-        (index[root], low[root], on[root]) = (next, next, true);
-        next += 1;
-        stack.push(root);
-        while let Some(&(v, k)) = calls.last() {
-            if let Some(&w) = uses[v].get(k) {
-                if let Some(top) = calls.last_mut() {
-                    top.1 += 1;
-                }
-                if index[w] == NONE {
-                    (index[w], low[w], on[w]) = (next, next, true);
-                    next += 1;
-                    stack.push(w);
-                    calls.push((w, 0));
-                } else if on[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-                continue;
-            }
-            calls.pop();
-            if let Some(&(u, _)) = calls.last() {
-                low[u] = low[u].min(low[v]);
-            }
-            if low[v] == index[v] {
-                let mut group = vec![];
-                while let Some(w) = stack.pop() {
-                    on[w] = false;
-                    group.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                group.sort_unstable();
-                let looped = group.len() > 1 || uses[v].contains(&v);
-                groups.push((group, looped));
-            }
-        }
-    }
-    groups
 }
 
 /// The names in `d` that `looped` (a loop of definitions that use each other, [`loop_groups`])

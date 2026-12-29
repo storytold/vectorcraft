@@ -3261,8 +3261,9 @@ the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
 `opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
 Effects) of the fill or stroke row, the object, and its groups and layer recolor the color first, innermost first, as
-the canvas draws it, using each paint's own swatch link. A symbol stain replaces a solid paint with an unlinked
-color. `fix` answers a color that meets the level once the adjustments recolor it. With nothing selected, the
+the canvas draws it, using each paint's own swatch link. A full symbol stain gives a solid paint its own color and
+swatch link; a partial one mixes the two into a color that is linked only when both have one swatch. `fix` answers a
+color that meets the level once the adjustments recolor it. With nothing selected, the
 proxy shows the paint new art takes, and the color is drawn as a new path drawn now would draw it: with new art's
 appearance (its row's opacity, blend mode and adjustments), opacity and blend mode, inside the group or layer it would
 go into. A given `color` is drawn in Normal mode, at `opacity` or fully opaque, without adjustments.
@@ -14820,7 +14821,8 @@ blend that has the Repeater as a key makes new steps from the instances, as it d
 Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the
 boundary, unpainted, and the set.
 The effects of a Distorted Repeater stay live on the set, or on that clip group. A color sampled from the boundary becomes
-each instance's stain, which the Symbol Stainer changes and which, as every stain, draws in RGB. An instance that a stain
+each instance's stain, which the Symbol Stainer changes. A full stain draws and prints in its own color model and swatch;
+a partial one mixes with the art's color in the model they share, else in RGB. An instance that a stain
 does not color in full (gradients, patterns, images, brushes) or that has a stain or part changes keeps the sampled color,
 which stains do not change. In a knockout group, each instance knocks out as one object.
 Undo brings the Repeater back in one step. The command returns `ids`, the sets, which are then selected, and `symbols`,
@@ -22177,9 +22179,11 @@ no exception for the blending mode when every spot ink of the object prints on a
 exceptions stay. The images of such an object show its overprints: an overprinting fill, stroke or character leaves the
 spot inks below it, and one without process ink leaves the process colors below it. A solid tint of a spot ink still
 replaces the tint of that ink below it, and process colors the process colors below them. When a symbol instance
-gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. The color
-in the symbol's own art decides instead for an instance in a live blend or in a Repeater that samples its colors, and
-once the symbols of such instances in the object hold more than 200,000 objects together. Opacity masks inside the
+gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. A partial
+stain mixes the art into process colors, so no spot ink's image holds a part of it, unless the art and the stain are
+tints of one swatch: those stay in its ink. The color in the symbol's own art decides instead for an instance in a live
+blend or in a Repeater that samples its colors, and once the symbols of such instances in the object hold more than 200,000 objects together; a partial stain of such an
+instance mixes the amounts of each ink. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
 glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 

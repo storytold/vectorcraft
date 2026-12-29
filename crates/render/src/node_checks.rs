@@ -348,10 +348,15 @@ pub(crate) fn repaints_symbol(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::repaints(n))
 }
 
-/// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]).
+/// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]). A symbol instance
+/// that mixes its paints with those of its symbol
+/// ([`vectorcraft_doc::symbol_overrides::mixes_paints`]) counts as one, and so does a blend whose
+/// steps can stain an instance in part ([`vectorcraft_doc::symbol_overrides::blends_a_stain`]): their
+/// art too is made in its own colors and separated afterward.
 #[derive(Default)]
 pub(crate) struct HeldThreeD {
-    /// Whether the object, an object in it, or the type path of type in it has a 3D effect.
+    /// Whether the object, an object in it, or the type path of type in it has a 3D effect, or an
+    /// instance, also as a step of a blend, mixes its paints with those of its symbol.
     effect: bool,
     /// The names of the symbols that instances and inline graphics in it show.
     symbols: Vec<String>,
@@ -366,7 +371,8 @@ impl HeldThreeD {
     pub(crate) fn of(n: &Node) -> Self {
         let mut held = Self::default();
         n.walk(&mut |c| {
-            held.effect |= has_three_d(c) || type_path_has_three_d(c);
+            use vectorcraft_doc::symbol_overrides::{blends_a_stain, mixes_paints};
+            held.effect = held.effect || has_three_d(c) || type_path_has_three_d(c) || mixes_paints(c) || blends_a_stain(c);
             match &c.kind {
                 NodeKind::SymbolInstance { symbol, .. } => held.symbols.push(symbol.clone()),
                 NodeKind::Text(t) => held.symbols.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.clone()))),

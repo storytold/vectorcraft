@@ -4,7 +4,9 @@ use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::MeshInks;
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
+use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::overprint::DiscardWhite;
 
 use crate::spots::stops_need_color_mix;
@@ -51,6 +53,8 @@ pub struct Fill {
     blend: BlendMode,
     pub paint: Paint,
     pub overprint: bool,
+    /// The inks of a piece of a gradient mesh ([`super::FillLayer::mesh_inks`]).
+    pub(super) mesh_inks: Option<Arc<MeshInks>>,
     /// Whether it leaves the inks below it that it has none of ([`Builder::overprints`]).
     leaves_inks: bool,
     /// A gradient fill's colors and opacity in each of [`Self::planes`], mixed as the renderer
@@ -69,10 +73,18 @@ struct FillPlates {
     process_ramp: Option<Box<[Ramp; 2]>>,
     /// Its spot inks, as places in [`SpotInks::names`].
     spots: Vec<(usize, Tint)>,
-    /// What Registration in it prints on every spot plate.
-    registration: Option<Tint>,
+    /// The Registration in it.
+    registration: Option<Registered>,
     /// Whether its colors are mixes of its inks: those of a gradient around the hue wheel are not.
     by_plate: bool,
+}
+
+/// What a [`Fill`] with Registration in it prints.
+struct Registered {
+    /// The amount of Registration, which every plate prints.
+    tint: Tint,
+    /// The most that it prints of any ink without Registration.
+    beside: Tint,
 }
 
 /// How much of a spot ink a fill prints.
@@ -96,7 +108,12 @@ impl FillPlates {
     /// the ink and one in Registration, each gives its share of the ink.
     fn tint(&self, ink: usize, along: Option<f32>) -> f32 {
         let own = self.spots.iter().find(|(i, _)| *i == ink).map_or(0.0, |(_, tint)| tint.at(along));
-        (own + self.registration.as_ref().map_or(0.0, |tint| tint.at(along))).min(1.0)
+        (own + self.registered(along)).min(1.0)
+    }
+
+    /// How much Registration it prints, at place `along` of a gradient fill.
+    fn registered(&self, along: Option<f32>) -> f32 {
+        self.registration.as_ref().map_or(0.0, |r| r.tint.at(along))
     }
 }
 
@@ -108,13 +125,34 @@ pub(super) struct SpotInks<'a> {
     pub(super) placed: &'a BTreeMap<String, super::Swatch>,
     /// The spot inks that the output prints in process inks: they are not kept.
     pub(super) converted: &'a BTreeSet<String>,
+    /// Whether the output converts every spot ink, so that only Registration is kept.
+    pub(super) converts_all: bool,
     /// Whether an image of the group can hold spot plates.
     pub(super) images: bool,
-    /// The swatches of the kept inks found in the art.
+    /// The swatches of the kept inks: those of the output's own spot plates
+    /// ([`super::FlattenOptions::spot_plates`]), then the others found in the art.
     pub(super) names: Vec<String>,
+    /// How many of [`Self::names`] are the output's own spot plates. Registration prints on each.
+    pub(super) separated: usize,
+    /// Whether conflicting placed swatches left out a spot plate.
+    pub(super) conflicting_plates: bool,
 }
 
 impl SpotInks<'_> {
+    /// The name that the swatch at place `ink` of [`Self::names`] has in the flattened document
+    /// ([`crate::spots::output_name`]).
+    fn output_name(&self, ink: usize) -> &str {
+        crate::spots::output_name(self.doc, self.placed, &self.names[ink])
+    }
+
+    /// The places of the first two of the output's own spot plates that none of `inks` prints on: an ink
+    /// of a placed file can print on the plate of one of the document's swatches. Registration has the
+    /// same amount on all of them, and only an image can hold more than one.
+    fn unprinted(&self, inks: &BTreeSet<usize>) -> Vec<usize> {
+        let own: HashSet<&str> = inks.iter().map(|ink| self.output_name(*ink)).collect();
+        (0..self.separated).filter(|ink| !own.contains(self.output_name(*ink))).take(2).collect()
+    }
+
     /// The solid color of spot ink `name`, `None` when that is no spot ink.
     pub(super) fn color(&self, name: &str) -> Option<Color> {
         match self.placed.get(name) {
@@ -125,6 +163,9 @@ impl SpotInks<'_> {
 
     /// The place in [`Self::names`] of the ink of swatch `name`, `None` when it is no kept spot ink.
     fn index(&mut self, name: &str) -> Option<usize> {
+        if self.converts_all {
+            return None;
+        }
         if let Some(i) = self.names.iter().position(|n| n == name) {
             return Some(i);
         }
@@ -147,9 +188,44 @@ impl SpotInks<'_> {
     fn solid(&mut self, color: &Color, swatch: Option<&str>, tint: f32, cmyk: bool) -> Option<Box<FillPlates>> {
         let name = swatch?;
         let tint = Tint::Flat(amount(tint));
-        let (process, spots, registration) =
-            if name == REGISTRATION { (planes_of(color, cmyk), vec![], Some(tint)) } else { ([[1.0; 3]; 2], vec![(self.index(name)?, tint)], None) };
+        let (process, spots, registration) = if name == REGISTRATION {
+            (planes_of(color, cmyk), vec![], Some(Registered { tint, beside: Tint::Flat(0.0) }))
+        } else {
+            ([[1.0; 3]; 2], vec![(self.index(name)?, tint)], None)
+        };
         Some(Box::new(FillPlates { process, process_ramp: None, spots, registration, by_plate: true }))
+    }
+
+    /// [`Self::solid`] of a piece of a gradient mesh painted `paint`, whose patch mixes `inks`. A piece
+    /// with Registration in it only counts as one that can't be made plate by plate, where there is a
+    /// spot plate to print it on.
+    fn mesh(&mut self, inks: &MeshInks, paint: &Paint, cmyk: bool) -> Option<Box<FillPlates>> {
+        let (corners, weights) = inks.of(paint)?;
+        let white = if cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
+        let mut colors = corners.each_ref().map(|(color, name, tint)| (*color, name.as_deref(), *tint));
+        let mut spots: Vec<(usize, f32)> = vec![];
+        let mut registration = false;
+        for (corner, weight) in colors.iter_mut().zip(weights) {
+            let (_, Some(name), tint) = *corner else { continue };
+            registration |= name == REGISTRATION && tint > 0.0;
+            let Some(ink) = self.index(name) else { continue };
+            let printed = amount(tint) * weight;
+            match spots.iter_mut().find(|(i, _)| *i == ink) {
+                Some((_, sum)) => *sum += printed,
+                None => spots.push((ink, printed)),
+            }
+            *corner = (white, None, 1.0);
+        }
+        if registration && spots.is_empty() {
+            let names = self.doc.spot_ink_names();
+            spots.push((names.iter().find_map(|name| self.index(name))?, 0.0));
+        }
+        if spots.is_empty() {
+            return None;
+        }
+        let process = planes_of(&GradientMesh::mix_colors(colors, weights.map(f64::from)).0, cmyk);
+        let spots = spots.into_iter().map(|(ink, tint)| (ink, Tint::Flat(tint))).collect();
+        Some(Box::new(FillPlates { process, process_ramp: None, spots, registration: None, by_plate: !registration }))
     }
 
     /// [`Self::solid`] of gradient `g`. The inks of its stops mix evenly from stop to stop, or along
@@ -184,13 +260,19 @@ impl SpotInks<'_> {
             let mixed = Gradient::new(g.kind, curve.iter().map(mixed).collect());
             Ramp::new(&mixed, &|c| if let Color::Rgb { r, g, b } = *c { [r, g, b] } else { [0.0; 3] })
         };
-        let tint = |prints: &dyn Fn(usize, &GradientStop) -> bool| {
-            let g = recolored(&|i, s| Color::gray(if prints(i, s) { amount(s.tint) } else { 0.0 }));
+        let amounts = |of: &dyn Fn(usize, &GradientStop) -> f32| {
+            let g = recolored(&|i, s| Color::gray(amount(of(i, s))));
             Tint::Along(ramp(&g, &|c| c.to_rgb().map(|v| 1.0 - v)))
         };
+        let tint = |prints: &dyn Fn(usize, &GradientStop) -> bool| amounts(&|i, s| if prints(i, s) { s.tint } else { 0.0 });
         let used: BTreeSet<usize> = inks.iter().flatten().copied().collect();
         let spots = used.into_iter().map(|ink| (ink, tint(&|i, _| inks[i] == Some(ink)))).collect();
-        let registration = g.stops.iter().any(registered).then(|| tint(&|_, s| registered(s)));
+        let beside = |i: usize, s: &GradientStop| match inks[i] {
+            _ if registered(s) => 0.0,
+            Some(_) => s.plates.into_iter().flatten().fold(amount(s.tint), f32::max),
+            None => most_ink(&planes_of(&s.color, cmyk)),
+        };
+        let registration = g.stops.iter().any(registered).then(|| Registered { tint: tint(&|_, s| registered(s)), beside: amounts(&beside) });
         let white = if cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
         // A stop's process plates print with its spot tint.
         let process = recolored(&|i, s| match (inks[i], s.plates) {
@@ -211,36 +293,58 @@ fn amount(tint: f32) -> f32 {
     if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
 }
 
-/// The kept spot inks of the fills that paint in a region.
+/// The most ink of colors `planes` ([`planes_of`]) on one plate.
+fn most_ink(planes: &[[f32; 3]; 2]) -> f32 {
+    planes.iter().flatten().fold(0.0, |most, paper| most.max(1.0 - paper))
+}
+
+/// The kept spot inks and the Registration of the fills that paint in a region.
 pub(super) struct RegionSpots {
-    /// Their places in [`SpotInks::names`], ascending. At least one.
+    /// The places of those inks in [`SpotInks::names`], ascending.
     pub(super) inks: Vec<usize>,
+    /// Whether a fill there has Registration in it.
+    pub(super) registration: bool,
+    /// The places of the output's other spot plates, which print that Registration alone: at most two
+    /// ([`SpotInks::unprinted`]).
+    pub(super) others: Vec<usize>,
     /// Whether every blending mode ([`blends_inks`]) and gradient there works plate by plate.
     pub(super) by_plate: bool,
 }
 
 impl RegionSpots {
-    /// The spot inks in the region of `elems` that `sources` cover; `None` without any.
-    pub(super) fn of(elems: &[Elem], sources: &[usize]) -> Option<Self> {
-        fn visit(elems: &[Elem], sources: &[usize], inks: &mut BTreeSet<usize>, by_plate: &mut bool) {
+    /// The inks in `spots` and the Registration in the region of `elems` that `sources` cover; `None`
+    /// without either.
+    pub(super) fn of(elems: &[Elem], sources: &[usize], spots: &SpotInks) -> Option<Self> {
+        fn visit(elems: &[Elem], sources: &[usize], inks: &mut BTreeSet<usize>, found: &mut RegionSpots) {
             for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
                 let inside = |shape: &usize| sources.binary_search(shape).is_ok();
                 match &e.body {
                     Body::Fills { shape, fills } if inside(shape) => {
                         for f in fills.iter().filter(|f| f.opacity > 0.0) {
-                            *by_plate &= blends_inks(f.blend) && f.plates.as_ref().is_none_or(|p| p.by_plate);
+                            found.by_plate &= blends_inks(f.blend) && f.plates.as_ref().is_none_or(|p| p.by_plate);
+                            found.registration |= f.plates.as_ref().is_some_and(|p| p.registration.is_some());
                             inks.extend(f.plates.iter().flat_map(|p| &p.spots).map(|(i, _)| *i));
                         }
                     }
-                    Body::Group { clip, children } if clip.as_ref().is_none_or(inside) => visit(children, sources, inks, by_plate),
+                    Body::Group { clip, children } if clip.as_ref().is_none_or(inside) => visit(children, sources, inks, found),
                     _ => continue,
                 }
-                *by_plate &= blends_inks(e.blend);
+                found.by_plate &= blends_inks(e.blend);
             }
         }
-        let (mut inks, mut by_plate) = (BTreeSet::new(), true);
-        visit(elems, sources, &mut inks, &mut by_plate);
-        (!inks.is_empty()).then(|| RegionSpots { inks: inks.into_iter().collect(), by_plate })
+        let mut found = RegionSpots { inks: vec![], registration: false, others: vec![], by_plate: true };
+        let mut inks = BTreeSet::new();
+        visit(elems, sources, &mut inks, &mut found);
+        if found.registration {
+            found.others = spots.unprinted(&inks);
+        }
+        found.inks = inks.into_iter().collect();
+        (found.registration || !found.inks.is_empty()).then_some(found)
+    }
+
+    /// Whether the region has ink on a spot plate, which its composited color leaves out.
+    pub(super) fn has_plates(&self) -> bool {
+        !self.inks.is_empty() || !self.others.is_empty()
     }
 }
 
@@ -248,6 +352,29 @@ impl Fill {
     /// How much of spot ink `ink` it prints when it is a solid fill.
     pub(super) fn solid_tint(&self, ink: usize) -> f32 {
         self.plates.as_ref().map_or(0.0, |p| p.tint(ink, None))
+    }
+
+    /// How much Registration it prints when it is a solid fill.
+    pub(super) fn solid_registration(&self) -> f32 {
+        self.plates.as_ref().map_or(0.0, |p| p.registered(None))
+    }
+
+    /// The most that it prints of any ink without its Registration, at place `along` of a gradient
+    /// fill.
+    fn beside_registration(&self, along: Option<f32>) -> f32 {
+        let own = self.plates.as_deref();
+        if let Some(registered) = own.and_then(|p| p.registration.as_ref()) {
+            return registered.beside.at(along);
+        }
+        let (planes, ramp) = own.map_or((&self.planes, &self.ramp), |p| (&p.process, &p.process_ramp));
+        let process = match (ramp, along) {
+            (Some(ramps), Some(t)) => most_ink(&ramps.each_ref().map(|ramp| {
+                let [x, y, z, _] = ramp.at(t);
+                [x, y, z]
+            })),
+            _ => most_ink(planes),
+        };
+        own.into_iter().flat_map(|p| &p.spots).fold(process, |most, (_, tint)| most.max(tint.at(along)))
     }
 
     /// What a solid fill prints without its spot inks: C, M, Y and K in a CMYK document, else how
@@ -1002,6 +1129,11 @@ impl Builder<'_> {
                     let mut ramp = None;
                     let mut fills = vec![];
                     for item in shown() {
+                        // A piece in another color than its mesh gave it has the ink of that color.
+                        let mesh_inks = match item {
+                            super::AppearanceItem::Fill(f) => f.mesh_inks.as_ref().filter(|inks| inks.of(&f.paint).is_some()),
+                            super::AppearanceItem::Stroke(_) => None,
+                        };
                         let discard_white = self.overprints.as_ref().filter(|_| item.overprint() && item.blend() == BlendMode::Normal);
                         let leaves_inks = discard_white.is_some_and(|d| !d.discards(item.paint()));
                         let fill = |planes, ramp, plates| Fill {
@@ -1010,6 +1142,7 @@ impl Builder<'_> {
                             blend: item.blend(),
                             paint: item.paint().clone(),
                             overprint: item.overprint(),
+                            mesh_inks: mesh_inks.cloned(),
                             leaves_inks,
                             ramp,
                             plates,
@@ -1017,7 +1150,10 @@ impl Builder<'_> {
                         let cmyk = self.cmyk;
                         match item.paint() {
                             Paint::Solid { color, swatch, tint } => {
-                                let plates = self.spots.as_mut().and_then(|s| s.solid(color, swatch.as_deref(), *tint, cmyk));
+                                let plates = self.spots.as_mut().and_then(|s| match mesh_inks {
+                                    Some(inks) => s.mesh(inks, item.paint(), cmyk),
+                                    None => s.solid(color, swatch.as_deref(), *tint, cmyk),
+                                });
                                 fills.push(fill(self.planes(color), None, plates));
                             }
                             Paint::Gradient(g) if one_ramp && ramps(g) => {
@@ -1722,8 +1858,14 @@ fn unpremul(q: Px) -> Px {
 /// The first [`Composer::plane`] of the process inks alone.
 pub(super) const PROCESS_PLANE: usize = 2;
 
+/// The [`Composer::plane`] of a plate that only Registration prints on.
+pub(super) const REGISTRATION_PLANE: usize = 4;
+
+/// The [`Composer::plane`] of a plate that every ink prints on, but Registration.
+pub(super) const BESIDE_PLANE: usize = 5;
+
 /// The [`Composer::plane`] of the first of [`SpotInks::names`].
-pub(super) const SPOT_PLANE: usize = 4;
+pub(super) const SPOT_PLANE: usize = 6;
 
 /// Composites a solid or gradient region as the renderer composites pixels, with transparency,
 /// non-isolated, knockout and clip groups. Gradient colors are sampled at [`Composer::along`].
@@ -1733,8 +1875,9 @@ pub(super) struct Composer<'a> {
     /// The last solid or sampled gradient fill composited.
     pub(super) top: Option<&'a Fill>,
     /// What composites: the fills' [`Fill::planes`] as they show (0 and 1), the same planes of their
-    /// process inks alone ([`PROCESS_PLANE`] and the one after it), or from [`SPOT_PLANE`] on how
-    /// much paper each kept spot ink leaves bare, as a gray.
+    /// process inks alone ([`PROCESS_PLANE`] and the one after it), or how much paper they leave bare,
+    /// as a gray: with their Registration alone ([`REGISTRATION_PLANE`]), without it
+    /// ([`BESIDE_PLANE`]), or from [`SPOT_PLANE`] on with each kept spot ink.
     pub(super) plane: usize,
     /// The place along its stops (0..1) at which a gradient fill composites.
     pub(super) along: Option<f32>,
@@ -1791,10 +1934,13 @@ impl<'a> Composer<'a> {
                 (planes[k], f.opacity)
             }
         };
-        match self.plane.checked_sub(SPOT_PLANE) {
-            Some(ink) => ([1.0 - own.map_or(0.0, |p| p.tint(ink, self.along)); 3], opacity),
-            None => (color, opacity),
-        }
+        let ink = match self.plane {
+            ..REGISTRATION_PLANE => return (color, opacity),
+            REGISTRATION_PLANE => own.map_or(0.0, |p| p.registered(self.along)),
+            BESIDE_PLANE => f.beside_registration(self.along),
+            spot => own.map_or(0.0, |p| p.tint(spot - SPOT_PLANE, self.along)),
+        };
+        ([1.0 - ink; 3], opacity)
     }
 
     fn inside(&self, shape: usize) -> bool {
@@ -2172,7 +2318,16 @@ mod tests {
         let plates = |method, first, last: GradientStop| {
             let mut doc = super::super::Document::new(10.0, 10.0);
             doc.swatches.push(spot_swatch("Ink", first));
-            let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
+            let mut inks = SpotInks {
+                doc: &doc,
+                placed: &placed,
+                converted: &converted,
+                converts_all: false,
+                images: false,
+                names: vec![],
+                separated: 0,
+                conflicting_plates: false,
+            };
             let g = Gradient { method, ..Gradient::new(GradientKind::Linear, vec![ink(0.0, first, 1.0), last]) };
             inks.gradient(&g, false).unwrap()
         };
@@ -2215,7 +2370,16 @@ mod tests {
             let stop = |offset, color, name: &str| GradientStop { swatch: Some(name.into()), tint, ..GradientStop::new(offset, color) };
             let stops = vec![stop(0.0, Color::cmyk(1.0, 1.0, 1.0, 1.0), REGISTRATION), stop(1.0, gold, "Gold")];
             let g = Gradient { method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
-            let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
+            let mut inks = SpotInks {
+                doc: &doc,
+                placed: &placed,
+                converted: &converted,
+                converts_all: false,
+                images: false,
+                names: vec![],
+                separated: 0,
+                conflicting_plates: false,
+            };
             let plates = inks.gradient(&g, true).unwrap();
             for at in [0.0, 0.25, 0.5, 1.0] {
                 let got = plates.tint(0, Some(at));
@@ -2232,8 +2396,47 @@ mod tests {
         let placed =
             [("a", gold), ("b", gold), ("c", Color::cmyk(0.0, 0.5, 0.8, 0.1))].map(|(key, color)| (key.to_owned(), spot_swatch("Gold", color)));
         let (placed, converted) = (placed.into(), Default::default());
-        let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
+        let mut inks = SpotInks {
+            doc: &doc,
+            placed: &placed,
+            converted: &converted,
+            converts_all: false,
+            images: false,
+            names: vec![],
+            separated: 0,
+            conflicting_plates: false,
+        };
         assert_eq!(["a", "b", "c", "b"].map(|key| inks.index(key)), [Some(0), Some(0), Some(1), Some(0)]);
+    }
+
+    /// Registration prints by itself on the plates of the output that no art in the region prints on.
+    /// The ink of a placed file prints on the plate of the document's own swatch only when both are
+    /// the same. Two of those plates are listed however many there are.
+    #[test]
+    fn registration_beside_a_placed_ink_has_the_plates_that_ink_does_not_print_on() {
+        let gold = Color::cmyk(0.1, 0.3, 0.8, 0.0);
+        let mut doc = super::super::Document::new(10.0, 10.0);
+        let others =
+            [("Leaf", Color::cmyk(0.8, 0.0, 1.0, 0.2)), ("Sky", Color::cmyk(0.6, 0.1, 0.0, 0.0)), ("Shell", Color::cmyk(0.0, 0.7, 0.3, 0.0))];
+        doc.swatches.push(spot_swatch("Gold", gold));
+        doc.swatches.extend(others.map(|(name, color)| spot_swatch(name, color)));
+        let placed = [("a", gold), ("b", Color::cmyk(0.0, 0.5, 0.8, 0.1))].map(|(key, color)| (key.to_owned(), spot_swatch("Gold", color)));
+        let (placed, converted) = (placed.into(), Default::default());
+        let names = ["Gold", "Leaf", "Sky", "Shell"].map(str::to_owned).to_vec();
+        let mut inks = SpotInks {
+            doc: &doc,
+            placed: &placed,
+            converted: &converted,
+            converts_all: false,
+            images: true,
+            names,
+            separated: 4,
+            conflicting_plates: false,
+        };
+        for (key, others) in [("a", vec![1, 2]), ("b", vec![0, 1])] {
+            let ink = inks.index(key).unwrap();
+            assert_eq!(inks.unprinted(&BTreeSet::from([ink])), others, "{key}");
+        }
     }
 
     /// An opaque fill hides a gradient whose blend mode doesn't change smoothly, but not when it overprints

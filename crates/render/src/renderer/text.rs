@@ -4,20 +4,22 @@ use super::{
     holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
+use crate::frame::StainPaints;
 use crate::paint;
 use crate::text_geom::{GlyphPlacement, RunItems};
 use crate::thin::Outline;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 use std::borrow::Cow;
+use vectorcraft_color::Paint;
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 
 impl PlacedEntry {
-    /// Whether the placement still has the same source art, font inputs and retained stain.
-    fn matches_placement(&self, art: &Arc<Node>, plate_stain: Option<&vectorcraft_color::Paint>) -> bool {
+    /// Whether the placement still has the same source art, font inputs and stain paints.
+    fn matches_placement(&self, art: &Arc<Node>, stains: &StainPaints<&Paint>) -> bool {
         std::ptr::eq(self.art.as_ptr(), Arc::as_ptr(art))
             && self.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
-            && self.plate_stain.as_ref() == plate_stain
+            && self.stains.as_ref() == *stains
     }
 }
 
@@ -117,10 +119,10 @@ impl Renderer {
             return (place(art, xf, stroke_scale, inst), false);
         }
         let stain = stain_bits(inst.and_then(vectorcraft_brush::stain));
-        let plate_stain = inst.and_then(|i| i.extras().plate_stain.as_deref());
+        let stains = StainPaints::of(inst);
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), stroke_scale.map(f64::to_bits), stain);
         if let Some(e) = self.placed_arts.get(&key, self.stamp)
-            && e.matches_placement(art, plate_stain)
+            && e.matches_placement(art, &stains)
             && e.slice.is_none()
         {
             return match &e.placed {
@@ -129,7 +131,7 @@ impl Renderer {
             };
         }
         let placed = place(art, xf, stroke_scale, inst);
-        let inserted = self.keep_placed(key, art, &placed, None, plate_stain);
+        let inserted = self.keep_placed(key, art, &placed, None, &stains);
         (placed, inserted)
     }
 
@@ -154,7 +156,7 @@ impl Renderer {
     ) -> Option<(Arc<Node>, bool)> {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         let stain = stain_bits(vectorcraft_brush::stain(inst));
-        let plate_stain = inst.extras().plate_stain.as_deref();
+        let stains = StainPaints::of(Some(inst));
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), None, stain);
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
         let overridden = !inst.extras().symbol_overrides.is_empty()
@@ -164,7 +166,7 @@ impl Renderer {
         let mut keeps = kept_kind && !overridden && !fx::has_object_fx(art);
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
-            && e.matches_placement(art, plate_stain)
+            && e.matches_placement(art, &stains)
             && let (Some(PlacedSlice { map: was, most, patterns }), placed) = (e.slice.clone(), e.placed.clone())
             && was == *map
             && patterns.is_none_or(|p| p.same_patterns(&self.doc_inputs(doc)))
@@ -191,7 +193,7 @@ impl Renderer {
         self.note_symbols_admitted(most);
         let kept = keeps && {
             let patterns = fx::Reads::of(art).shows_definitions().then(|| self.doc_inputs(doc));
-            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }), plate_stain)
+            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }), &stains)
         };
         Some((placed, kept))
     }
@@ -199,22 +201,15 @@ impl Renderer {
     /// Keep `placed`, symbol art `art` as placed under `key` (through 9-slice guides when `slice`
     /// is given, see [`PlacedEntry::slice`]), unless `art` depends on the document
     /// ([`depends_on_document`]): then the entry records that it is placed again in every frame.
-    /// `plate_stain` is [`PlacedEntry::plate_stain`]. Whether `placed` is kept.
-    fn keep_placed(
-        &mut self,
-        key: PlacedKey,
-        art: &Arc<Node>,
-        placed: &Arc<Node>,
-        slice: Option<PlacedSlice>,
-        plate_stain: Option<&vectorcraft_color::Paint>,
-    ) -> bool {
+    /// `stains` is [`PlacedEntry::stains`]. Whether `placed` is kept.
+    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<PlacedSlice>, stains: &StainPaints<&Paint>) -> bool {
         let kept = (!depends_on_document(art)).then(|| placed.clone());
         let keeps = kept.is_some();
         let fonts = (keeps && holds_type(art)).then(vectorcraft_text::layout_inputs);
         // The bytes count the key and the entry, the art's allocation that the weak reference
         // keeps, and the kept art.
         let bytes = size_of::<(PlacedKey, PlacedEntry, Node)>() + kept.as_deref().map_or(0, lru::node_bytes);
-        let entry = PlacedEntry { art: Arc::downgrade(art), placed: kept, fonts, slice, plate_stain: plate_stain.cloned() };
+        let entry = PlacedEntry { art: Arc::downgrade(art), placed: kept, fonts, slice, stains: stains.cloned() };
         let inserted = self.placed_arts.insert(key, entry, bytes, self.stamp);
         keeps && inserted
     }
@@ -1089,5 +1084,38 @@ fn restore_row_paints(placed: &mut [AppearanceItem], source: &[AppearanceItem]) 
         for (row, raw) in placed.iter_mut().zip(source) {
             row.paint_mut().clone_from(raw.paint());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+    use crate::Renderer;
+
+    /// Placed symbol art is used again for the same stain, and not for a stain of the same color in
+    /// another swatch.
+    #[test]
+    fn placed_symbol_art_is_kept_for_each_swatch_of_a_stain() {
+        let mut r = Renderer::new();
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
+        let art = Arc::new(Node::group(NodeId(2), vec![Arc::new(square)]));
+        let [first, again, other] = ["Ink", "Ink", "Varnish"].map(|swatch| {
+            let stain = Paint::Solid { color: Color::rgb(0.0, 0.0, 1.0), swatch: Some(swatch.into()), tint: 1.0 };
+            let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            instance.appearance = Appearance::basic(stain, Paint::None, 0.0).into();
+            r.placed_art(&art, Affine::IDENTITY, None, Some(&instance)).0
+        });
+        assert!(Arc::ptr_eq(&first, &again), "the same stain");
+        let shown = [&first, &other].map(|art| match art.children().unwrap()[0].appearance.fill_paint() {
+            Paint::Solid { swatch, .. } => swatch,
+            paint => panic!("{paint:?}"),
+        });
+        assert_eq!(shown, [Some("Ink".to_owned()), Some("Varnish".to_owned())]);
     }
 }
