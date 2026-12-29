@@ -39,6 +39,7 @@ use vectorcraft_render::effects::addons::duotone::DUOTONE;
 
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
+use super::super::place::document::PastedFolders;
 use super::super::swatchlib::taken_names;
 use super::super::textstyles::same_def;
 use super::super::textwrap::AddedWrap;
@@ -2829,8 +2830,31 @@ impl Clipboard {
         Ok(links)
     }
 
-    /// Image blobs: a different blob under a key the document uses gets a new key.
+    /// The art of the objects here and of the definitions that a paste into `d` can add. The document's
+    /// own graph design of a name is always used, and pasted back into its own document (`same_doc`), so is
+    /// its symbol, pattern or brush.
+    fn art_to_add(&self, d: &Document, same_doc: bool) -> Vec<&Node> {
+        let mut art: Vec<&Node> = self.nodes.iter().collect();
+        let held: HashSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
+        art.extend(self.graph_designs.iter().filter(|g| !held.contains(g.name.as_str())).map(|g| &*g.art));
+        let held: HashSet<&str> = d.symbols.iter().filter(|_| same_doc).map(|s| s.name.as_str()).collect();
+        art.extend(self.symbols.iter().filter(|s| !held.contains(s.name.as_str())).map(|s| &*s.art));
+        let held: HashSet<&str> = d.patterns.iter().filter(|_| same_doc).map(|p| p.name.as_str()).collect();
+        art.extend(self.patterns.iter().filter(|p| !held.contains(p.name.as_str())).flat_map(|p| p.art.iter().map(|n| &**n)));
+        let library = if same_doc && !self.brushes.is_empty() { vectorcraft_brush::library(d) } else { vec![] };
+        let held: HashSet<&str> = library.iter().map(|b| b.name.as_str()).collect();
+        art.extend(self.brushes.iter().filter(|b| !held.contains(b.name.as_str())).flat_map(Brush::art));
+        art
+    }
+
+    /// Image blobs: a different blob under a key the document uses gets a new key. So does a placed file
+    /// under a key that shows an equal file in another folder, when the file links to files
+    /// ([`PastedFolders`]).
     fn import_images(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+        if self.images.is_empty() {
+            return Ok(());
+        }
+        let mut folders = PastedFolders::of(d, self.art_to_add(d, same_doc && !self.colors_converted));
         let mut destination_mappings = BTreeMap::<String, BTreeSet<BTreeMap<String, String>>>::new();
         if !used.mapped_images.is_empty() {
             super::super::links::visit_plate_images(d, |im| {
@@ -2860,14 +2884,22 @@ impl Clipboard {
                     })
                     .collect()
             });
-            let candidates =
-                image_copies(&d.images, key).filter(|k| final_mappings.as_ref().is_none_or(|maps| destination_mappings.get(*k) == Some(maps)));
+            let reusable = |k: &str| (reuse_source && k == key.as_str()) || d.images.get(k) == Some(blob);
+            let apart = folders.apart(key, blob, image_copies(&d.images, key).filter(|&k| reusable(k)));
+            let candidates = image_copies(&d.images, key)
+                .filter(|k| !apart.contains(*k))
+                .filter(|k| final_mappings.as_ref().is_none_or(|maps| destination_mappings.get(*k) == Some(maps)));
             let found = existing(key, candidates, reuse_source, |k| d.images.get(k) == Some(blob));
             let p = found.unwrap_or_else(|| {
                 let k = unique_name(key, |n| d.images.contains_key(n));
                 d.images.insert(k.clone(), blob.clone());
                 Placed::added(key, k)
             });
+            let stored = match &p {
+                Placed::Reused(k) | Placed::Renamed(k) => k,
+                Placed::Existing | Placed::Added => key,
+            };
+            folders.go_in(key, stored, blob);
             out.placed(Res::Image, key, &p);
         }
         Ok(())

@@ -884,6 +884,150 @@ fn a_document_with_one_key_for_two_folders_opens_with_a_key_for_each() {
     assert!(blobs.map(|blob| blob.bytes.clone()) == previews, "each folder's own preview");
 }
 
+/// Copies object `id` of the front document.
+fn copy(s: &mut Session, id: NodeId) {
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+}
+
+/// Pastes the one object copied and returns the placed document it holds.
+fn paste(s: &mut Session) -> (NodeId, PlacedDocument) {
+    let pasted = s.execute("edit.paste", &json!({})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    (id, placed(s, id))
+}
+
+/// Writes `bytes` as `card.vectorcraft` into folders a and b of `dir` and returns the two paths.
+fn two_cards(dir: &Folder, bytes: &[u8]) -> [String; 2] {
+    ["a", "b"].map(|folder| {
+        let card = dir.file(&format!("{folder}/card.vectorcraft"));
+        write(&card, bytes);
+        card
+    })
+}
+
+/// Places the two files `cards`, each in a new document, and pastes the second into the first's document
+/// twice. Returns the key of the placed files and the keys of the two pasted ones.
+fn pasted_from_another_folder(cards: &[String; 2]) -> (String, [String; 2]) {
+    let mut s = session();
+    let first = place(&mut s, &cards[0]);
+    let key = placed(&s, first).key;
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let second = place(&mut s, &cards[1]);
+    let copied = placed(&s, second);
+    assert_eq!(copied.key, key, "equal files");
+    let [a, b] = [0, 1].map(|i| s.docs[i].doc.images[&key].clone());
+    assert!(a == b, "the same content and preview");
+    copy(&mut s, second);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let pasted = [paste(&mut s).1, paste(&mut s).1];
+    assert_eq!([&pasted[0].link.path, &pasted[1].link.path], [&copied.link.path; 2]);
+    assert_eq!(placed(&s, first).key, key);
+    (key, pasted.map(|p| p.key))
+}
+
+/// Equal files in two folders whose linked image is missing in both have equal previews. One pasted into
+/// a document that shows the other gets a key of its own, as its links lead to another folder, and a
+/// second paste shares that key.
+#[test]
+fn a_pasted_placed_file_that_links_to_files_has_a_key_for_its_folder() {
+    let dir = Folder::new("placed-pasted-folder");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted into another folder's key", "photo.png"));
+    let (key, pasted) = pasted_from_another_folder(&cards);
+    let own = format!("{key} 2");
+    assert_eq!(pasted, [own.clone(), own]);
+}
+
+/// Equal files that link to no file share one key in a document they are pasted into.
+#[test]
+fn a_pasted_placed_file_without_links_shares_the_key_of_another_folder() {
+    let dir = Folder::new("placed-pasted-plain");
+    let plain = dir.file("plain.vectorcraft");
+    source(&plain, 40.0, 20.0, BLUE, 0);
+    let cards = two_cards(&dir, &std::fs::read(&plain).unwrap());
+    let (key, pasted) = pasted_from_another_folder(&cards);
+    assert_eq!(pasted, [key.clone(), key]);
+}
+
+/// A placed file copied, relinked to an equal file in another folder and pasted back shows the images of
+/// the folder it was copied with.
+#[test]
+fn a_placed_file_pasted_after_a_relink_shows_the_images_of_its_own_folder() {
+    let dir = Folder::new("placed-pasted-relinked");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted after a relink", "photo.png"));
+    let photos = [crate::tests_links::png(8, 4, RED), crate::tests_links::png(12, 6, BLUE)];
+    for (folder, photo) in ["a", "b"].into_iter().zip(&photos) {
+        write(&dir.file(&format!("{folder}/photo.png")), photo);
+    }
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let PlacedDocument { key, link, .. } = placed(&s, id);
+    copy(&mut s, id);
+    s.execute("links.relink", &json!({"ids": [id.0], "path": cards[1]})).unwrap();
+    assert_eq!(placed(&s, id).key, key, "no other object shows the key");
+    let (pasted, p) = paste(&mut s);
+    assert_eq!((p.link.path, p.key), (link.path, format!("{key} 2")));
+    assert_eq!([id, pasted].map(|id| photos_shown(&s, id, &photos)), [vec![1], vec![0]]);
+}
+
+/// A placed file pasted under a key of its own after a profile was assigned still has the preview it was
+/// copied with, and a save makes that again in the document's colors.
+#[test]
+fn a_save_makes_the_preview_of_a_placed_file_pasted_under_another_key_again() {
+    if !crate::tests::in_own_process("tests::placed_document::a_save_makes_the_preview_of_a_placed_file_pasted_under_another_key_again") {
+        return;
+    }
+    let (dir, other) = (Folder::new("placed-pasted-colors-first"), Folder::new("placed-pasted-colors-second"));
+    let (card, equal) = (dir.file("card.vectorcraft"), other.file("card.vectorcraft"));
+    card_with_image(&dir, &card, true);
+    std::fs::copy(&card, &equal).unwrap();
+    std::fs::copy(dir.file("inks.tif"), other.file("inks.tif")).unwrap();
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let key = placed(&s, id).key;
+    copy(&mut s, id);
+    s.execute("links.relink", &json!({"ids": [id.0], "path": equal})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::DEVICE_CMYK})).unwrap();
+    let own = paste(&mut s).1.key;
+    assert_eq!(own, format!("{key} 2"));
+    let d = &s.doc().unwrap().doc;
+    let old = d.images[&own].proxy.clone().unwrap();
+    let saved = cmd::links::with_previews_apart(d);
+    assert!(saved.images[&own].proxy.as_ref().is_some_and(|new| *new != old), "made again in the document's colors");
+    assert!(saved.images[&own].proxy == saved.images[&key].proxy, "equal images in both folders");
+}
+
+/// A symbol whose placed file was relinked after its instance was copied stays the document's own: a paste
+/// of the instance adds no image.
+#[test]
+fn a_pasted_instance_of_a_relinked_symbol_adds_no_placed_file() {
+    let dir = Folder::new("placed-pasted-symbol");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted in a symbol", "photo.png"));
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let art = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let instance = {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+        let (instance, layer) = (d.alloc_id(), d.layers[0].id);
+        let kind = NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY };
+        d.insert(Some(layer), 0, Node::new(instance, kind)).unwrap();
+        d.remove(id).unwrap();
+        instance
+    };
+    copy(&mut s, instance);
+    assert_eq!(s.clipboard.symbols.len(), 1);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.update_links(|link| link.path.clone_from(&cards[1]));
+    let mut paths = vec![];
+    d.visit_placed(|_, p| paths.push(p.link.path.clone()));
+    assert_eq!(paths, [cards[1].clone()]);
+    let keys: Vec<String> = d.images.keys().cloned().collect();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.images.keys().cloned().collect::<Vec<_>>(), keys);
+}
+
 /// A document in which each of `keys`, with the content `blob`, is placed from folder a and from folder b.
 fn placed_from_two_folders(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -> Document {
     let mut d = Document::new(100.0, 100.0);
