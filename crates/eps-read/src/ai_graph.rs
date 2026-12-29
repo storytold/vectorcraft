@@ -553,10 +553,7 @@ fn is_whole_box(path: &kurbo::BezPath, b: Rect) -> bool {
 /// and surely shows nowhere.
 pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, Window)> {
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
-    let clip = match &n.kind {
-        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),
-        _ => None,
-    };
+    let clip_at = n.clipping_path_index();
     // The box around the region, and whether the region fills it.
     let region = |c: &Node| match vectorcraft_effects::reshaped_clip_outline(c) {
         // The path's live effects reshape the region.
@@ -570,7 +567,7 @@ pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, 
             Some((b, vectorcraft_effects::geometric_clip_outline(c).is_some_and(|(path, _)| is_whole_box(&path, b))))
         }
     };
-    let inside = clip.map_or(window, |c| {
+    let inside = n.clipping_path().map_or(window, |c| {
         if !matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
             return Window { whole: Rect::ZERO, ..window };
         }
@@ -578,7 +575,7 @@ pub(crate) fn members(n: &Node, window: Window) -> impl Iterator<Item = (&Node, 
         Window { around: window.around.intersect(b), whole: if fills { window.whole.intersect(b) } else { Rect::ZERO } }
     });
     // The clipping path isn't cut by itself.
-    children.iter().enumerate().map(move |(i, c)| (&**c, if i == 0 && clip.is_some() { window } else { inside }))
+    children.iter().enumerate().map(move |(i, c)| (&**c, if clip_at == Some(i) { window } else { inside }))
 }
 
 /// Whether some of box `b` is inside `window` ([`members`]).
@@ -2803,6 +2800,48 @@ mod tests {
             let plot = Plot { rect: plot, zero: plot.y1 };
             assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red.clone(), 1.0)), "{what}");
         }
+    }
+
+    /// The marked clipping path of a group or layer gives the region wherever it is among the members, and it
+    /// is not cut itself. An open document keeps it on top of the art.
+    #[test]
+    fn a_clip_group_shows_its_art_in_its_clipping_path_in_either_order() {
+        use craft_geom::shapes;
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let plot = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut path = |p, stroke, width| Node::path(doc.alloc_id(), p, Appearance::basic(Paint::None, stroke, width));
+        let axis = path(shapes::line(Point::new(300.0, 100.0), Point::new(300.0, 250.0)), black.clone(), 1.0);
+        let [around, beside] = [Rect::new(250.0, 90.0, 320.0, 260.0), Rect::new(120.0, 120.0, 180.0, 180.0)].map(|r| {
+            let mut clip = path(shapes::rectangle(r), Paint::None, 1.0);
+            clip.set_clipping_path(true);
+            clip
+        });
+        let right = Edges { right: true, ..Edges::default() };
+        let plot = Plot { rect: plot, zero: plot.y1 };
+        for (region, clip, shown) in [("around the line", &around, true), ("beside the line", &beside, false)] {
+            for (order, members) in [("first", [clip, &axis]), ("last", [&axis, clip])] {
+                let what = format!("a region {region}, its path {order}");
+                let children = members.map(|n| std::sync::Arc::new(n.clone())).to_vec();
+                let group = Node::new(doc.alloc_id(), NodeKind::Group { children: children.clone(), clip: true });
+                let mut layer = Node::layer(doc.alloc_id(), "Axes", vectorcraft_doc::LayerColor::Preset(0));
+                layer.children_mut().unwrap().extend(children);
+                layer.set_clips(true);
+                for clipped in [group, layer] {
+                    let uncut: Vec<_> = members_uncut(&clipped);
+                    assert_eq!(uncut, [clip.id], "{what}");
+                    let art = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(clipped)]);
+                    let stroke = axis_stroke(&art, (plot, right), &|_| false, &|_| true);
+                    assert_eq!(stroke, shown.then(|| (black.clone(), 1.0)), "{what}");
+                    assert_eq!(draws_any(&art, plot.rect, right, &|_| false), shown, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The members of `n` that no clip cuts.
+    fn members_uncut(n: &Node) -> Vec<NodeId> {
+        members(n, UNCLIPPED).filter(|(_, window)| *window == UNCLIPPED).map(|(c, _)| c.id).collect()
     }
 
     /// An axis line that an opacity mask may hide, its own or that of the group it is in, doesn't count as drawn,

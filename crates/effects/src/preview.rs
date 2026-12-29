@@ -592,7 +592,7 @@ fn walk_shown_art(n: &Node, f: &mut impl FnMut(&Node)) {
 
 /// The [`art_members`] of `n` that can paint past it: the clipping path when `n` clips, else all.
 fn shown_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    art_members(n).iter().take(if n.clips() { 1 } else { usize::MAX })
+    n.clipping_path().map_or_else(|| art_members(n), std::slice::from_ref).iter()
 }
 
 /// Whether `n` has a visible effect, its own, on a fill or stroke of its own or on its type path
@@ -3654,6 +3654,21 @@ mod tests {
     /// Whether the sides of `a` and `b` are at the same places.
     fn same_box(a: Rect, b: Rect) -> bool {
         [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().fold(0.0, |far: f64, d| far.max(d.abs())) < 1e-6
+    }
+
+    /// Of the members of a clip group, only the clipping path can paint past it, below or above the art it clips.
+    #[test]
+    fn the_shown_art_of_a_clip_group_is_its_clipping_path() {
+        let mut members = two_squares();
+        Arc::make_mut(&mut members[1]).set_clipping_path(true);
+        let on_top = members.clone();
+        members.reverse();
+        for children in [members, on_top] {
+            let group = Node::new(NodeId(100), NodeKind::Group { children, clip: true });
+            let mut seen = vec![];
+            walk_shown_art(&group, &mut |n| seen.push(n.id.0));
+            assert_eq!(seen, [100, 102], "the clipping path at {:?}", group.clipping_path_index());
+        }
     }
 
     /// The Drop Shadow of a container with a 3D effect falls from the solids, listed before or after

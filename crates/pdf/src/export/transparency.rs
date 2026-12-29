@@ -262,7 +262,8 @@ std::thread_local! {
 /// members' brush art inside its path.
 fn paints_brushed_stroke(art: &Node, instance: &Node) -> bool {
     instance.extras().symbol_overrides.iter().filter(|o| o.stroke.as_ref().is_some_and(|paint| !paint.is_none())).any(|o| {
-        let clipped = || (0..o.path.len()).any(|at| o.path[at] != 0 && part(art, &o.path[..at]).is_some_and(Node::clips));
+        let clipped_in = |at: usize| part(art, &o.path[..at]).and_then(Node::clipping_path_index).is_some_and(|clip| clip != o.path[at] as usize);
+        let clipped = || (0..o.path.len()).any(clipped_in);
         part(art, &o.path).and_then(|n| n.appearance.stroke()).is_some_and(|stroke| stroke.visible && stroke.brush.is_some()) && !clipped()
     })
 }
@@ -735,8 +736,9 @@ impl<'s, 'a> Search<'s, 'a> {
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => false,
             // The clip keeps its members inside its path.
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
-                children.iter().take(if *clip { 1 } else { usize::MAX }).any(|c| self.outgrows_box(c))
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                let shown = n.clipping_path().map_or(children.as_slice(), std::slice::from_ref);
+                shown.iter().any(|c| self.outgrows_box(c))
             }
             NodeKind::SymbolInstance { symbol, .. } => {
                 self.symbol_outgrows_box(symbol) || self.ex.symbols.symbol(symbol).is_some_and(|sym| paints_brushed_stroke(&sym.art, n))
@@ -1959,8 +1961,15 @@ mod tests {
             (stroke.brush, stroke.visible) = (brush.map(Into::into), visible);
             Arc::new(Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (40.0, 0.0).into()), look))
         };
-        let clip_group = Node::new(NodeId(0), NodeKind::Group { children: vec![line(Some("Brush"), true), line(Some("Brush"), true)], clip: true });
-        let art = Node::group(NodeId(0), vec![line(Some("Brush"), true), line(None, true), line(Some("Brush"), false), Arc::new(clip_group)]);
+        let clip_group = |children| Arc::new(Node::new(NodeId(0), NodeKind::Group { children, clip: true }));
+        let clipping = {
+            let mut clip = line(Some("Brush"), true);
+            Arc::make_mut(&mut clip).set_clipping_path(true);
+            clip
+        };
+        let below = clip_group(vec![clipping.clone(), line(Some("Brush"), true)]);
+        let on_top = clip_group(vec![line(Some("Brush"), true), clipping]);
+        let art = Node::group(NodeId(0), vec![line(Some("Brush"), true), line(None, true), line(Some("Brush"), false), below, on_top]);
         let mut d = Document::new(100.0, 100.0);
         d.symbols.push(Symbol { dynamic: true, name: "Art".into(), art: Arc::new(art) });
         let set = crate::PdfSettings::default();
@@ -1975,6 +1984,8 @@ mod tests {
             ("a stroke paint on the hidden brushed stroke", vec![2], None, Some(black()), false),
             ("a stroke paint on the clipping path", vec![3, 0], None, Some(black()), true),
             ("a stroke paint on the clipped line", vec![3, 1], None, Some(black()), false),
+            ("a stroke paint on the clipping path on top", vec![4, 1], None, Some(black()), true),
+            ("a stroke paint on the line it clips", vec![4, 0], None, Some(black()), false),
             ("a stroke paint on no object", vec![9], None, Some(black()), false),
         ] {
             let mut n = instance();
@@ -1986,6 +1997,32 @@ mod tests {
         changed.appearance.set_fill(black());
         changed.extras_mut().repeater_color = Some(Box::new(black()));
         assert!(!outgrows(&changed), "a stain and a color");
+    }
+
+    /// The brush art of a clip group's clipping path can reach past the box, and that of the art it clips cannot,
+    /// whichever is on top.
+    #[test]
+    fn a_clip_group_outgrows_its_box_by_its_clipping_path_alone() {
+        let line = |paint: Paint, clipping: bool| {
+            let mut look = Appearance::basic(Paint::None, paint, 1.0);
+            look.stroke_mut().unwrap().brush = Some("Brush".into());
+            let mut n = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (40.0, 0.0).into()), look);
+            n.set_clipping_path(clipping);
+            Arc::new(n)
+        };
+        let d = Document::new(100.0, 100.0);
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let black = || Paint::solid(Color::BLACK);
+        for (name, clip, art, expected) in [("the clipping path", black(), Paint::None, true), ("the clipped art", Paint::None, black(), false)] {
+            let (clip, art) = (line(clip, true), line(art, false));
+            for children in [vec![clip.clone(), art.clone()], vec![art, clip]] {
+                let group = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
+                let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+                let at = group.clipping_path_index();
+                assert_eq!(search.outgrows_box(&group), expected, "brush art on {name}, at {at:?}");
+            }
+        }
     }
 
     #[test]

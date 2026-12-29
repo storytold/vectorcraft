@@ -310,22 +310,44 @@ fn a_plain_group_in_a_knockout_group_keeps_its_link() {
 /// The link of a clipping path without a fill or stroke is not written, so the group keeps one link.
 #[test]
 fn an_unpainted_clipping_path_does_not_split_the_link_of_its_group() {
-    for painted in [false, true] {
+    for (painted, on_top) in [(false, false), (false, true), (true, false)] {
         let mut d = Document::new(100.0, 40.0);
         let mut clip = square(&mut d, 5.0, INNER);
+        Arc::make_mut(&mut clip).set_clipping_path(true);
         if !painted {
             Arc::make_mut(&mut clip).appearance = Appearance::default().into();
         }
-        let members = vec![clip, square(&mut d, 5.0, ""), square(&mut d, 15.0, "")];
+        let mut members = vec![clip, square(&mut d, 5.0, ""), square(&mut d, 15.0, "")];
+        if on_top {
+            members.rotate_left(1);
+        }
         let mut g = Node::group(d.alloc_id(), members);
         g.set_clips(true);
         link(&mut g, OUTER);
         add(&mut d, g);
         let svg = export(&d, &ExportOptions::default());
         let want: &[&[&str]] = if painted { &[&[INNER], &[OUTER], &[OUTER]] } else { &[&[OUTER], &[OUTER]] };
-        assert_eq!(leads(&svg), want, "painted {painted}: {svg}");
-        assert_eq!(svg.matches("<a ").count(), if painted { 3 } else { 1 }, "painted {painted}: {svg}");
+        assert_eq!(leads(&svg), want, "painted {painted}, on top {on_top}: {svg}");
+        assert_eq!(svg.matches("<a ").count(), if painted { 3 } else { 1 }, "painted {painted}, on top {on_top}: {svg}");
     }
+}
+
+/// The lowest object that a clipping path on top of it clips keeps a link of its own.
+#[test]
+fn a_linked_group_under_its_clipping_path_keeps_its_link() {
+    let mut d = Document::new(100.0, 40.0);
+    let mut linked = Node::group(d.alloc_id(), vec![square(&mut d, 5.0, "")]);
+    link(&mut linked, INNER);
+    let mut clip = square(&mut d, 5.0, "");
+    let shape = Arc::make_mut(&mut clip);
+    shape.set_clipping_path(true);
+    shape.appearance = Appearance::default().into();
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(linked), square(&mut d, 15.0, ""), clip]);
+    g.set_clips(true);
+    link(&mut g, OUTER);
+    add(&mut d, g);
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(leads(&svg), [[INNER], [OUTER]], "{svg}");
 }
 
 /// The copies that a linked repeat makes of a linked object lead where the object does, and those of
