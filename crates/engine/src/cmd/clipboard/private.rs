@@ -40,6 +40,9 @@ const MAX_SIDE: u64 = 64 << 20;
 /// process.
 const MAX_DOCUMENT: u64 = 128 << 20;
 const CMD: &str = "clipboard.private";
+/// What Copy says when the art is more than this format or the clipboard takes.
+const TOO_MUCH_FOR_PRIVATE: &str =
+    "The art is too large to copy in VectorCraft's own format: a paste in another VectorCraft window may not be the same as the art";
 
 /// What a copy holds besides the document [`Clipboard::own_document`] makes.
 #[derive(Serialize, Deserialize)]
@@ -121,6 +124,11 @@ impl Clipboard {
     /// the objects share too many times ([`Self::check_mask_copies`]).
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_with_limit(super::process_tag(), max_bytes)
+    }
+
+    /// [`Self::to_private_bounded`], or the note of a Copy that goes without it.
+    pub fn private_or_note(&self, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
+        self.to_private_bounded(max_bytes).ok_or_else(|| self.mask_note().unwrap_or_else(|| TOO_MUCH_FOR_PRIVATE.to_string()))
     }
 
     fn private_with_limit(&self, process: Option<u64>, max_bytes: usize) -> Option<Vec<u8>> {
@@ -274,16 +282,21 @@ impl Clipboard {
 #[cfg(feature = "craft-objects")]
 impl Clipboard {
     /// The clipboard as the Craft apps' objects ([`OBJECTS`]): a craft-objects bundle of
-    /// [`objects::to_objects_with_limit`]. `None` when it can't be encoded, or when a paste would refuse it
+    /// [`objects::payload_or_note`]. `None` when it can't be encoded, or when a paste would refuse it
     /// under the clipboard's limits ([`craft_objects::Limits::DEFAULT`], which the paste decodes under).
     pub fn to_objects_bundle(&self) -> Option<Vec<u8>> {
-        self.to_objects_bundle_bounded(usize::MAX)
+        self.objects_bundle_or_note(usize::MAX).ok()
     }
 
-    /// Leaves out the bundle when its stored image members already exceed the offer limit.
-    pub fn to_objects_bundle_bounded(&self, offer_limit: usize) -> Option<Vec<u8>> {
-        let payload = objects::to_objects_with_limit(self, offer_limit)?;
-        craft_objects::bundle::encode(&payload, &craft_objects::Limits::DEFAULT).inspect_err(|e| log::warn!("clipboard craft-objects: {e}")).ok()
+    /// [`Self::to_objects_bundle`] of at most `offer_limit` bytes, or the note of a Copy that goes
+    /// without it.
+    pub fn objects_bundle_or_note(&self, offer_limit: usize) -> std::result::Result<Vec<u8>, String> {
+        let payload = objects::payload_or_note(self, offer_limit)?;
+        craft_objects::bundle::encode(&payload, &craft_objects::Limits::DEFAULT)
+            .inspect_err(|e| log::warn!("clipboard craft-objects: {e}"))
+            .ok()
+            .filter(|bundle| bundle.len() <= offer_limit)
+            .ok_or_else(|| objects::TOO_MUCH_FOR_OBJECTS.to_string())
     }
 
     /// The clipboard a copy of type `mime` (one of [`COPIES`](super::COPIES)) holds, and what the

@@ -1023,6 +1023,7 @@ impl Session {
                 || !Self::same_object_keys(prev_params, &recorded_params)
                 || prev_params.get("id") != recorded_params.get("id")
                 || prev_params.get("ids") != recorded_params.get("ids")
+                || prev_params.get("meshPoints") != recorded_params.get("meshPoints")
             {
                 return None;
             }

@@ -721,6 +721,26 @@ fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
     assert_eq!(lefts, [50.0, 50.0]);
 }
 
+/// A played fill of mesh points on art whose step did not run fills the selected art, and one whose step ran fills
+/// those points of the new mesh.
+#[test]
+fn a_played_fill_of_mesh_points_does_without_art_that_was_not_made() {
+    let mut s = session_with_doc();
+    let rectangle =
+        |mark: &str| json!({ "command": "shape.rectangle", "params": { "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": [mark] } });
+    let mesh = json!({ "command": "object.mesh.create", "params": { "rows": 1, "cols": 1 } });
+    let points = json!([{ "id": 0, "points": [1] }]);
+    let fill = json!({ "command": "paint.setFill",
+        "params": { "color": "#0000ff", "meshPoints": points, "pickedArt": { "/meshPoints/0/id": "rect:0/1" } } });
+    for (mark, colored) in [("rect", vec![1]), ("other", vec![0, 1, 2, 3])] {
+        s.replay("command.batch", &json!({ "commands": [rectangle(mark), mesh, fill] })).unwrap();
+        let st = s.active().unwrap();
+        let NodeKind::Mesh(m) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("not a mesh") };
+        let blue: Vec<usize> = m.points.iter().enumerate().filter(|(_, p)| p.color.to_hex() == "#0000ff").map(|(i, _)| i).collect();
+        assert_eq!(blue, colored, "{mark}");
+    }
+}
+
 #[test]
 fn committed_preview_batch_with_single_rotation_records_origin_rel() {
     let mut s = session_with_doc();
