@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them; path.join says which path is kept → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection, whose closed paths are skipped; a compound path ID expands to its open member paths; a path without an open subpath, or one listed twice, also as a member of a listed compound path, is an error)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open subpaths of the paths in ids or the selection (or both ends of a single one of three or more anchors, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them; path.join says which path is kept → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -2105,11 +2105,12 @@ pub(crate) fn compound_or_self(d: &Document, id: NodeId) -> NodeId {
 fn open_members(n: &Node) -> Vec<NodeId> {
     let NodeKind::Compound { children, .. } = &n.kind else { return vec![] };
     let open: Vec<NodeId> =
-        children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(|sp| !sp.closed))).map(|c| c.id).collect();
+        children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(joinable_subpath))).map(|c| c.id).collect();
     if open.is_empty() { children.first().map(|c| vec![c.id]).unwrap_or_default() } else { open }
 }
 
-/// The selected paths to join or average, resolving compound paths to their open member paths.
+/// The selected paths to join or average, resolving compound paths to their open member paths. A member
+/// selected along with its compound path is given once.
 fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut out = vec![];
@@ -2130,6 +2131,8 @@ fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
             _ => {}
         }
     }
+    let mut seen = BTreeSet::new();
+    out.retain(|id| seen.insert(*id));
     Ok(out)
 }
 
@@ -2932,6 +2935,11 @@ fn named_open_subpath(path: &PathData, id: NodeId, si: usize) -> Result<&SubPath
         .ok_or_else(|| EngineError::Other(format!("subpath {si} is not an open subpath of path {}", id.0)))
 }
 
+/// An error for `cmd` when one of the `paths` to join is listed twice.
+fn different_paths(paths: &[NodeId], cmd: &str) -> Result<()> {
+    if paths.iter().collect::<BTreeSet<_>>().len() == paths.len() { Ok(()) } else { Err(bad(cmd, "join two different paths")) }
+}
+
 /// The subpaths that `path.join {ids}` joins, `paths` being the paths the ids stand for: the two
 /// that `subpaths` names (of one path, or one of each of two; the same one twice is that one alone),
 /// else every open subpath. A path without an open subpath, and a named one that is not open, are errors.
@@ -2940,9 +2948,7 @@ fn subpaths_to_join(doc: &Document, paths: &[NodeId], subpaths: Option<(usize, u
     if paths.is_empty() {
         return Err(EngineError::Other("select paths to join".into()));
     }
-    if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
-        return Err(bad(C, "join two different paths"));
-    }
+    different_paths(paths, C)?;
     let Some((sa, sb)) = subpaths else {
         let mut open_subs = vec![];
         for &id in paths {
@@ -3495,10 +3501,38 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The paths that the `ids` of Average & Join stand for, a compound path standing for its open members.
+/// As in Join, a path listed twice is an error, and so is a path without an open subpath listed with
+/// others. One listed alone is left for [`average_join`] to refuse, as it refuses the selection of it.
+fn average_join_paths(doc: &Document, ids: &[NodeId], c: &str) -> Result<Vec<NodeId>> {
+    let mut paths = vec![];
+    for &id in ids {
+        let node = doc.node(id).ok_or_else(|| bad(c, format!("{} isn't a path", id.0)))?;
+        match &node.kind {
+            NodeKind::Path { .. } => paths.push(id),
+            NodeKind::Compound { .. } => {
+                let members = open_members(node);
+                if members.is_empty() && ids.len() > 1 {
+                    return Err(bad(c, "join needs open paths"));
+                }
+                paths.extend(members);
+            }
+            _ => return Err(bad(c, format!("{} isn't a path", id.0))),
+        }
+    }
+    different_paths(&paths, c)?;
+    let is_open = |id: NodeId| doc.node(id).and_then(Node::path_data).is_some_and(|path| path.subpaths.iter().any(joinable_subpath));
+    if paths.len() > 1 && !paths.iter().all(|&id| is_open(id)) {
+        return Err(bad(c, "join needs open paths"));
+    }
+    Ok(paths)
+}
+
 /// The two ends Average & Join brings together, and whether they were direct-selected: the two
-/// direct-selected anchors when they are open path ends; else, of the paths in `ids` or the
-/// selected ones, the nearest ends of their two open subpaths, or both ends of their one. `None` when there are no such two ends, or when they
-/// are the two ends of a line, which the midpoint would collapse.
+/// direct-selected anchors when they are open path ends; else, of the paths in `ids`
+/// ([`average_join_paths`]) or the selected ones, whose closed paths are skipped, the nearest ends of
+/// their two open subpaths, or both ends of their one. `None` when there are no such two ends, or when
+/// they are the two ends of a line, which the midpoint would collapse.
 fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<([End; 2], bool)>> {
     let st = s.doc()?;
     let doc = &st.doc;
@@ -3515,17 +3549,7 @@ fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<([End; 2]
     } else {
         let paths = match ids {
             None => selected_paths(s)?,
-            Some(ids) => {
-                let mut out = vec![];
-                for id in ids {
-                    match doc.node(id).map(|n| (n, &n.kind)) {
-                        Some((_, NodeKind::Path { .. })) => out.push(id),
-                        Some((n, NodeKind::Compound { .. })) => out.extend(open_members(n)),
-                        _ => return Err(bad(c, format!("{} isn't a path", id.0))),
-                    }
-                }
-                out
-            }
+            Some(ids) => average_join_paths(doc, &ids, c)?,
         };
         let open: Vec<(NodeId, usize, &SubPath)> = paths
             .iter()
