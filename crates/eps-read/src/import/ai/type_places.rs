@@ -142,9 +142,11 @@ pub fn type_gradient_places(look: GradientLook, effects: &[Effect], rows: &[Grad
     let mut at = Vec::with_capacity(rows.len());
     for (row, place) in shown.iter().zip(of_row) {
         // A Transform doesn't measure the outline of a stroke, which some strokes are drawn as, or, on one
-        // fill or stroke, what the others at the place draw.
+        // fill or stroke, what the others at the place draw. Fills beside strokes at the place of several
+        // rows are those of its fills, on the paths of the strokes ([`one_for_all`]).
         let shared = places.len() < shown.len() && row.effects.iter().any(transforms);
-        let unmeasured = shared || (!row.fill && place.fills > 0);
+        let outlined = if shown.len() == 1 { place.fills > 0 } else { place.fills == place.painted.len() };
+        let unmeasured = shared || (!row.fill && outlined);
         let before = match before_effects(place, effects, row.effects).filter(|(_, turned)| !(unmeasured && *turned)) {
             Some((paint, _)) => paint,
             None if !strokes && places.len() == 1 => place.paint.clone(),
@@ -415,6 +417,7 @@ mod tests {
             assert!((start + 25.0).abs() < 1e-9, "{start}");
         }
         assert_eq!(starts(&filled, one, &[false]), None);
+        assert_eq!(starts(&letters(vec![stroke(0.0)], vec![fill(0.0)]), one, &[false]), None);
         let moved = fx("distort.transform", serde_json::json!({"moveH": 30.0}));
         let start = starts(&filled, &[moved], &[false]).unwrap()[0];
         assert!((start + 30.0).abs() < 1e-9, "{start}");

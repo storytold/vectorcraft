@@ -18054,6 +18054,7 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
         ("a moved fill", vec![graded_fill(sunset())], vec![moved()]),
         ("a moved fill and stroke", vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![moved()]),
         ("a turned fill", vec![graded_fill(sunset())], vec![turned()]),
+        ("a turned fill and stroke", vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![turned()]),
         ("a turned stroke", vec![graded_stroke(sunset(), 2.0)], vec![turned()]),
         ("a fill turned by its own effect", vec![with_effect(graded_fill(sunset()), turned())], vec![]),
         ("moved after it is turned", vec![graded_fill(sunset())], vec![turned(), moved()]),
