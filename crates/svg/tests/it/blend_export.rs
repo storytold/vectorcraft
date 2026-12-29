@@ -1044,16 +1044,30 @@ fn a_translucent_top_element_blends_with_the_art_below_its_knockout_group() {
     assert!(within(got, [128, 255, 0], 3), "{got:?}\n{svg}");
 }
 
-/// A translucent or clipped group whose one member has a blend mode, and a translucent path whose one
-/// fill has one, blend with the art below: the blend mode is on the element that SVG isolates.
+/// A translucent or clipped group whose one member has a blend mode, and a translucent path or compound
+/// path whose one fill has one, blend with the art below: the blend mode is on the element that SVG
+/// isolates.
 #[test]
 fn the_one_blend_mode_in_an_object_that_svg_isolates_reaches_the_art_below() {
     // What holds the blue, and its color over the yellow.
-    for (case, want) in [("half group", [128, 128, 0]), ("clip group", [0, 0, 0]), ("half groups", [191, 191, 0]), ("half path", [128, 128, 0])] {
+    let cases = [
+        ("half group", [128, 128, 0]),
+        ("clip group", [0, 0, 0]),
+        ("half groups", [191, 191, 0]),
+        ("half path", [128, 128, 0]),
+        ("half compound", [128, 128, 0]),
+    ];
+    for (case, want) in cases {
         let r = Rect::new(0.0, 0.0, 20.0, 20.0);
         let mut d = Document::new(20.0, 20.0);
         let (yellow, mut object) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 0, 255]));
         if case == "half path" {
+            multiply_fills(&mut object);
+        } else if case == "half compound" {
+            let look = object.appearance.clone();
+            let kind = NodeKind::Compound { children: vec![object.into()], rule: craft_geom::FillRule::NonZero };
+            object = Node::new(d.alloc_id(), kind);
+            object.appearance = look;
             multiply_fills(&mut object);
         } else {
             object.blend = BlendMode::Multiply;
@@ -1085,13 +1099,27 @@ fn the_one_blend_mode_in_an_object_that_svg_isolates_reaches_the_art_below() {
     }
 }
 
+/// Type with the fills of `look`: its own, or with `framed` those of the frame it is set in.
+fn type_painted_as(d: &mut Document, r: Rect, look: &Node, framed: bool) -> Node {
+    let mut t = TextObject::point(Point::new(2.0, 15.0), "HH", CharStyle::default());
+    if framed {
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) };
+        t.type_path_paint = Some(Box::new(Appearance { items: look.appearance.items.clone(), ..Appearance::default() }));
+    }
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    if !framed {
+        n.appearance = look.appearance.clone();
+    }
+    n
+}
+
 /// Where the blend mode can't go on the element that SVG isolates, for the art beside it or an effect,
-/// the export warns. With Isolate Blending on, nothing is lost.
+/// or as type also paints its characters, the export warns. With Isolate Blending on, nothing is lost.
 #[test]
 fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
     let warning = "blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object";
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
-    for case in ["half group", "clip group", "shadowed group", "half path"] {
+    for case in ["half group", "clip group", "shadowed group", "half path", "half type", "half type in a frame"] {
         for isolate in [false, true] {
             let mut d = Document::new(20.0, 20.0);
             let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
@@ -1100,6 +1128,9 @@ fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
                 let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
                 top.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
                 top
+            } else if case.starts_with("half type") {
+                multiply_fills(&mut top);
+                type_painted_as(&mut d, r, &top, case == "half type in a frame")
             } else {
                 top.blend = BlendMode::Multiply;
                 let mut members = vec![top.into()];
@@ -1148,10 +1179,8 @@ fn a_blending_stroke_of_a_clipping_path_is_reported_only_where_it_is_isolated() 
     }
 }
 
-/// A clipping layer keeps the blend mode of its one object inside, with the warning, so that the file
-/// opens with its layers.
-#[test]
-fn a_clipping_layer_with_one_object_that_blends_comes_back_as_a_layer() {
+/// Cyan with Multiply in a clipping layer at `opacity`, over yellow in the layer below.
+fn clipping_layer_with_multiply(opacity: f32) -> Document {
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
     let mut d = Document::new(20.0, 20.0);
     let (yellow, mut cyan) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
@@ -1163,8 +1192,32 @@ fn a_clipping_layer_with_one_object_that_blends_comes_back_as_a_layer() {
     for n in [clip, cyan] {
         d.insert(Some(trim), usize::MAX, n).unwrap();
     }
-    d.node_mut(trim).unwrap().set_clips(true);
+    let layer = d.node_mut(trim).unwrap();
+    layer.set_clips(true);
+    layer.opacity = opacity;
+    d
+}
+
+/// A translucent clipping layer is written with the blend mode of its one object, so the file draws as
+/// the canvas does.
+#[test]
+fn a_translucent_clipping_layer_takes_the_one_blend_mode_in_it() {
+    let d = clipping_layer_with_multiply(0.5);
     let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+    let back = vectorcraft_svg::import(&svg).unwrap();
+    // Half of the green that cyan over yellow makes.
+    for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+        let got = image.over_white(10, 10);
+        assert!(within(got, [128, 255, 0], 3), "{what}: {got:?}\n{svg}");
+    }
+}
+
+/// A clipping layer at full opacity keeps the blend mode of its one object inside, with the warning, so
+/// that the file opens with its layers.
+#[test]
+fn a_clipping_layer_with_one_object_that_blends_comes_back_as_a_layer() {
+    let (warnings, svg) = lost_blends(&clipping_layer_with_multiply(1.0));
     assert_eq!(warnings, ["blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object"], "{svg}");
     let back = vectorcraft_svg::import(&svg).unwrap();
     let layers: Vec<_> = back.layers.iter().map(|l| (l.name.as_deref(), l.clips())).collect();
@@ -1206,7 +1259,7 @@ fn a_blending_stroke_in_a_translucent_group_keeps_its_brush_art_isolated() {
         assert!(!svg.contains("data-vc-blend-through"), "beside unpainted {beside_unpainted}: {svg}");
         // Half of the green that cyan over yellow makes.
         let back = vectorcraft_svg::import(&svg).unwrap();
-        for (what, image) in [("canvas", render_artboard(&d)), ("reopened", render_artboard(&back))] {
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
             let got = image.over_white(5, 10);
             assert!(within(got, [128, 255, 0], 3), "beside unpainted {beside_unpainted}, {what}: {got:?}\n{svg}");
         }

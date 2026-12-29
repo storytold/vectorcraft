@@ -936,12 +936,11 @@ fn shows_searched_art(n: &Node) -> bool {
 }
 
 /// Whether `n`, which isn't a group, can hold blend modes that SVG isolates with it: a path that isn't
-/// a guide, a compound path, or type or an instance that shows art by name.
+/// a guide, a compound path, type or a symbol instance.
 fn is_leaf_that_blends(n: &Node) -> bool {
     match n.kind {
         NodeKind::Path { guide, .. } => !guide,
-        NodeKind::Compound { .. } => true,
-        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => shows_searched_art(n),
+        NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => true,
         _ => false,
     }
 }
@@ -1786,8 +1785,9 @@ impl Writer<'_> {
     /// Object `n` with the blend mode that all the paint in it has ([`BlendsInside::sole`]) on `n`
     /// itself, when SVG isolates `n` and the canvas doesn't: that blend mode then reaches the art below
     /// in the file too. `None` for other objects, and for one with nothing below it (`isolated`). A
-    /// clipping layer keeps its blend modes inside: import takes a group with one for an object, not a
-    /// layer. So do a knockout group, which has a mark of its own, and the objects in SVG Source.
+    /// clipping layer at full opacity keeps its blend modes inside: import takes a group with one for an
+    /// object, not a layer. So do type, which paints its characters too, a knockout group, which has a
+    /// mark of its own, and the objects in SVG Source.
     fn with_sole_blend(&self, n: &Node, isolated: bool) -> Option<Node> {
         let holds = match n.kind {
             NodeKind::Layer { .. } => n.opacity < 1.0,
