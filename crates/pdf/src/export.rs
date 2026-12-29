@@ -251,6 +251,9 @@ pub(crate) struct Exporter<'a> {
     /// draws its objects in a knockout group, in an isolated transparency group, or in an object whose
     /// blend mode blends the inks below with themselves there.
     inkless_covers: bool,
+    /// Whether what is drawn is in an overprinting paint of an object whose blend mode blends the inks below
+    /// with themselves: a gradient without ink is written as a solid color there ([`Self::inkless_blend`]).
+    inkless_blends: bool,
     /// Whether this export is retrying with separate forms for streams with too many resources.
     split_resources: bool,
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out

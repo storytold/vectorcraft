@@ -21,7 +21,8 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
     "some overprinting gradients knock out the process inks below them: ones with colors that are written in RGB or Lab, ",
     "ones in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
     "ones in a fill or stroke below 100% opacity that are drawn as images or slices ",
-    "or in a clipped area, ones in the art of a brush stroke or in pattern tiles too large for PDF, where the stroke or fill is ",
+    "or in a clipped area, ones without ink that have see-through stops in an object with a blend mode, ",
+    "ones in the art of a brush stroke or in pattern tiles too large for PDF, where the stroke or fill is ",
     "below 100% opacity or a gradient in it covers other art of it, ",
     "ones with spot colors that are exported as images or without the spot inks, ",
     "ones with spot colors along a stroke, in the parts that are written without the spot ink, ",
@@ -680,13 +681,41 @@ impl Exporter<'_> {
         paint.into()
     }
 
+    /// The solid color of gradient `g`, opaque and without ink, in an overprinting paint of an object with a
+    /// blend mode ([`Self::inkless_blends`]). It keeps the inks below, which an image in a process color space
+    /// sets to none (ISO 32000-1, 8.6.7). `None` for any other gradient, and where an image knocks out.
+    pub(super) fn inkless_blend(&mut self, g: &vectorcraft_color::GradientPaint) -> Option<krilla::color::Color> {
+        if !self.inkless_blends || !self.image_keeps_inks_below() || self.prints_spot(&g.gradient) {
+            return None;
+        }
+        let cmyk = |c: &Color| matches!(c, Color::Cmyk { .. });
+        let points = g.freeform.as_ref().map(|f| &f.points).filter(|_| g.gradient.kind == GradientKind::Freeform && g.has_freeform_points());
+        let (inkless, inks) = match points {
+            Some(points) => (points.iter().all(|p| p.opacity >= 1.0 && paper(&p.color)), points.iter().any(|p| cmyk(&p.color))),
+            None => {
+                let stops = &g.gradient.stops;
+                let inkless = stops.iter().zip(g.gradient.drawn_stops()).all(|(s, draws)| s.opacity >= 1.0 && (!draws || self.inkless_stop(s)));
+                (inkless && !stops.is_empty(), stops.iter().any(|s| cmyk(&s.color)))
+            }
+        };
+        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        // An RGB document writes a gradient without a CMYK color in RGB. The output conversion can give a CMYK
+        // white ink.
+        let written_in_inks = inks || self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        (inkless && written_in_inks && self.process_inks([none]) == Some([false; 4])).then(|| self.solid(&none, None, 1.0))
+    }
+
     /// The stops of an inkless gradient that covers earlier art and fades: paper white with the opacity
-    /// of each stop.
+    /// of each stop. It sets every process plate, with a warning where the inks below should blend with
+    /// themselves ([`Self::inkless_blends`]).
     fn fading_cover(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
         if !g.stops.iter().any(|s| s.opacity < 1.0) {
             return None;
         }
         let color = self.inkless_cover()?;
+        if self.inkless_blends {
+            self.warn_gradient_knocks_out();
+        }
         Some(g.expanded_stops().into_iter().map(|(offset, _, opacity)| (offset, color.clone(), opacity)).collect())
     }
 
@@ -1768,7 +1797,9 @@ impl Exporter<'_> {
         // Each object of a non-isolated knockout group covers those before it and overprints what is
         // below the group.
         let covers = matches!(overprint, CellOverprint::Overprint(TileInks::Covered));
-        let outer_cover = std::mem::replace(&mut self.inkless_covers, covers);
+        // In an overprinting fill of an object with a blend mode, the inks below blend with themselves under
+        // the tiles too.
+        let outer_cover = std::mem::replace(&mut self.inkless_covers, covers || self.inkless_blends);
         if covers {
             cs.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
             self.masked = true;
@@ -2493,7 +2524,8 @@ impl Exporter<'_> {
     /// ([`crate::images::from_inks`]), as the Output settings convert them. Drawn where it overprints
     /// it uses the destination inks put down by its visible pixels and its drawn stop or point
     /// `colors` treated as opaque ([`process_image`]). An inkless image that covers earlier art
-    /// sets every plate. In PDF/A or when converted to RGB it knocks out, with a warning.
+    /// sets every plate, with a warning where the inks below should blend with themselves
+    /// ([`Self::inkless_blends`]). In PDF/A or when converted to RGB it knocks out, with a warning.
     fn ink_image(&mut self, inks: Vec<u8>, alpha: Vec<u8>, (cols, rows): (u16, u16), colors: &[u8]) -> Option<krilla::image::Image> {
         let (out, interpolate) = (self.out.clone(), self.interpolate);
         let convert = if self.convert { out.cmyk_pixels() } else { None };
@@ -2513,6 +2545,9 @@ impl Exporter<'_> {
             *used |= plate;
         }
         if used == [true; 4] || (self.inkless_covers && used == [false; 4]) {
+            if self.inkless_blends && used == [false; 4] {
+                self.warn_gradient_knocks_out();
+            }
             return crate::images::from_inks(converted.unwrap_or(inks), alpha, width, height, interpolate, None);
         }
         process_image(samples, used, alpha, (width, height), interpolate)

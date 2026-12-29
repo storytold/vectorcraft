@@ -1226,6 +1226,79 @@ fn an_overprinting_paint_of_a_blending_object_sets_only_its_own_inks() {
     }
 }
 
+/// An opaque gradient without ink is written as an image where it is dithered or freeform. In an overprinting
+/// fill of an object with a blend mode it is a solid color instead, because an image would knock out the inks
+/// below. One that fades knocks them out, with a warning.
+#[test]
+fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_object() {
+    let kind = |kind| paint(Gradient { kind, dither: true, ..ramp(NONE, NONE) });
+    let points = [30.0, 70.0].map(|at| FreeformPoint::new(Point::new(at, at), NONE));
+    let mut freeform = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(NONE, NONE) });
+    freeform.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+    let written = |own: &Paint, overprint: bool| {
+        let mut n = square(20.0, 60.0, own.clone());
+        n.appearance.fill_mut().unwrap().overprint = overprint;
+        n.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Cmyk);
+        add(&mut d, n);
+        export_with_report(&d, &options()).unwrap()
+    };
+    for (case, own) in [
+        ("linear", kind(GradientKind::Linear)),
+        ("radial", kind(GradientKind::Radial)),
+        ("conic", kind(GradientKind::Conic)),
+        ("diamond", kind(GradientKind::Diamond)),
+        ("freeform", Paint::Gradient(Box::new(freeform))),
+    ] {
+        let r = written(&own, true);
+        let pdf = text(&r);
+        assert!(pdf.contains("0 0 0 0 k") && !pdf.contains("/Subtype/Image"), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}: {:?}", r.warnings);
+        let pdf = text(&written(&own, false));
+        assert!(!pdf.contains("0 0 0 0 k") && pdf.contains("/Subtype/Image"), "{case}, knocks out: {pdf}");
+    }
+    for dither in [false, true] {
+        let mut fading = Gradient { dither, ..ramp(NONE, NONE) };
+        fading.stops[1].opacity = 0.0;
+        let r = written(&paint(fading), true);
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "dither: {dither}: {:?}", r.warnings);
+    }
+}
+
+/// The tiles of an overprinting fill take part in the blending of its object where they have no ink too.
+#[test]
+fn an_inkless_gradient_in_overprinting_tiles_takes_part_in_the_blending_of_the_object() {
+    let written = |blend: BlendMode| {
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(CYAN))), Arc::new(square(5.0, 4.0, paint(ramp(NONE, NONE))))];
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", art) });
+        let mut n = square(20.0, 60.0, pattern_paint("Tile"));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n.blend = blend;
+        add(&mut d, n);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        [pdf.contains("0 0 0 0 k"), pdf.contains("[/Separation/None")]
+    };
+    assert_eq!([BlendMode::Normal, BlendMode::Screen].map(written), [[false, true], [true, false]]);
+}
+
+/// The overprinting characters of an object with a blend mode set only the inks they put down.
+#[test]
+fn overprinting_type_of_a_blending_object_sets_only_its_own_inks() {
+    let written = |fill: Paint, overprint_fill: bool| {
+        let style = CharStyle { size: 40.0, fill, overprint_fill, ..Default::default() };
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "M", style))));
+        n.blend = BlendMode::Screen;
+        let mut d = magenta(ColorMode::Cmyk);
+        add(&mut d, n);
+        text(&export_with_report(&d, &options()).unwrap())
+    };
+    let cyan_alone = [true, false].map(|overprint| written(paint(ramp(CYAN, TINT)), overprint).contains(CYAN_ALONE));
+    let black_ink = [true, false].map(|overprint| written(Paint::solid(Color::gray(0.5)), overprint).contains("0 0 0 0.5 k"));
+    assert_eq!([cyan_alone, black_ink], [[true, false]; 2]);
+}
+
 /// An object with a blend mode in the art of an overprinting brush stroke blends in all its inks.
 #[test]
 fn a_gray_in_overprinting_brush_art_sets_every_ink_only_in_an_object_that_blends() {

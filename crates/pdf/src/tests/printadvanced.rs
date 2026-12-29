@@ -371,6 +371,44 @@ fn flattening_gets_the_answer_of_a_job_with_hidden_rows_and_nested_brush_names()
     assert_eq!(answers(&d), [true; 2], "the same brush overprints when the document stroke uses it directly");
 }
 
+/// Paint that is set to overprint and puts nothing down is not marked: a paint of None, a stroke without a
+/// width, a white that Discard White Overprint knocks out, and the members of a compound path, which its own
+/// fills and strokes paint.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_overprinting_rows_that_paint_nothing() {
+    let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let answers_with = |change: &dyn Fn(&mut Node)| {
+        let mut d = in_cmyk(overprinted());
+        let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        change(Arc::make_mut(&mut children[1]));
+        assert!(d.has_overprint(), "the document still has the overprint flag");
+        answers(&d)
+    };
+    let fill = |paint: Paint| move |n: &mut Node| n.appearance.fill_mut().unwrap().paint = paint.clone();
+    let stroke = |width: f64| {
+        move |n: &mut Node| {
+            n.appearance = Appearance::basic(Paint::None, black(), width).into();
+            n.appearance.stroke_mut().unwrap().overprint = true;
+        }
+    };
+    let compound = |overprint: bool| {
+        move |n: &mut Node| {
+            let mut own = n.appearance.clone();
+            own.fill_mut().unwrap().overprint = overprint;
+            let children = vec![Arc::new(Node { id: vectorcraft_doc::NodeId(900), ..n.clone() })];
+            n.kind = vectorcraft_doc::NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero };
+            n.appearance = own;
+        }
+    };
+    assert_eq!(answers_with(&fill(black())), [true; 2]);
+    assert_eq!(answers_with(&fill(Paint::None)), [false; 2], "a fill of None");
+    assert_eq!(answers_with(&fill(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)))), [false; 2], "a discarded white");
+    assert_eq!(answers_with(&stroke(2.0)), [true; 2]);
+    assert_eq!(answers_with(&stroke(0.0)), [false; 2], "a stroke without a width");
+    assert_eq!(answers_with(&compound(true)), [true; 2]);
+    assert_eq!(answers_with(&compound(false)), [false; 2], "only a member of the compound path is set to overprint");
+}
+
 #[test]
 fn a_lab_spot_ink_prints_with_its_lab_alternate_in_tagged_and_device_cmyk() {
     let lab = Color::Lab { l: 60.0, a: 40.0, b: 50.0 };

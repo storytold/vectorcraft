@@ -110,19 +110,22 @@ impl PaintOverprint {
     ) {
         let on = self.asked();
         let marked = on && mode_overprints(mode);
-        let (outer, outer_cover) = (ex.overprint_blends, ex.inkless_covers);
+        let outer = ex.overprint_blends;
+        let outer_inkless = (ex.inkless_covers, ex.inkless_blends);
         let blended = s.compositing().blends;
         // The mode of a fill or stroke around this one applies to the paints until a group or a soft mask is
         // opened in it, which blends as a whole: the paints in that keep the inks below them there.
         ex.overprint_blends = mode != BlendMode::Normal || (outer && (!on || blended));
         // The object's mode blends the inks below an overprinting paint with themselves, also where the paint
         // has no ink.
-        ex.inkless_covers |= on && blended && !ex.overprint_blends;
+        ex.inkless_blends |= on && blended && !ex.overprint_blends;
+        ex.inkless_covers |= ex.inkless_blends;
         match self {
             Self::Object(_) => ex.overprinting(s, marked, paint, draw),
             Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
         }
-        (ex.overprint_blends, ex.inkless_covers) = (outer, outer_cover);
+        ex.overprint_blends = outer;
+        (ex.inkless_covers, ex.inkless_blends) = outer_inkless;
     }
 
     /// The contour writer selects overprint after it knows which paint it will emit.
@@ -2565,6 +2568,15 @@ impl Exporter<'_> {
     /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
     #[inline(never)]
     fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
+        if let Some(color) = self.inkless_blend(g)
+            && let Some(path) = to_path(s, &area.to_path(0.1))
+        {
+            s.set_stroke(None);
+            s.set_fill(Some(Fill { paint: color.into(), opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+            s.draw_path(&path);
+            s.set_fill(None);
+            return;
+        }
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
         let drawn = !pixels && self.padded(s, g, bounds, area, page);
