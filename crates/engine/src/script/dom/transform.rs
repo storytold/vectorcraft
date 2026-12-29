@@ -192,7 +192,7 @@ fn fits(d: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, xf: Affine) 
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
     d.node(id).is_some_and(|n| {
         let mut n = n.clone();
-        n.transform(xf, false);
+        n.transform(xf, vectorcraft_doc::Scaling::default().for_edit());
         within(&n, &d.symbol_boxes())
     })
 }

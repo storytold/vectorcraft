@@ -407,15 +407,18 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
-    ("path.moveAnchors", "with", &["id", "anchors"]),
+    ("path.moveAnchors", "with", &["id", "anchors", "select", "outline"]),
     ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
-    ("object.nudge", "with", &["id", "anchors", "segments"]),
+    ("object.nudge", "with", &["id", "anchors", "segments", "select", "outline"]),
     ("object.nudge", "meshPoints", &["id", "index", "points"]),
     ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
+    ("path.setHandle", "follow", &["id", "anchors"]),
+    ("path.moveHandles", "follow", &["id", "anchors"]),
     ("path.removeAnchor", "with", &["id", "anchors"]),
     ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
+    ("path.reshapeSegment", "follow", &["id", "anchors"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or
