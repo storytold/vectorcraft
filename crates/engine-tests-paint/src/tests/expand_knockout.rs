@@ -31,6 +31,32 @@ fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()
 }
 
+fn change(s: &mut Session, id: NodeId, f: impl FnOnce(&mut Node)) {
+    s.edit("Change", |d, _| {
+        f(d.node_mut(id).unwrap());
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn select(s: &mut Session, ids: &[NodeId]) {
+    run(s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+}
+
+fn child_ids(n: &Node) -> Vec<NodeId> {
+    n.children().unwrap().iter().map(|c| c.id).collect()
+}
+
+/// Expand Appearance of object `id`, selected, or of layer `id`, targeted.
+fn expand(s: &mut Session, id: NodeId) -> Value {
+    if node(s, id).is_layer() {
+        run(s, "layer.target", json!({"id": id.0}));
+    } else {
+        select(s, &[id]);
+    }
+    run(s, "effect.expandAppearance", json!({}))
+}
+
 fn set_knockout(s: &mut Session, id: NodeId) {
     run(s, "transparency.set", json!({"ids": [id.0], "knockout": "on"}));
 }
@@ -49,24 +75,36 @@ fn differing(a: &Rendered, b: &Rendered) -> usize {
 /// A square of side `side` at (`at`, `at`) with a solid fill.
 fn square(s: &mut Session, at: u32, side: u32, color: Color) -> NodeId {
     let id = made(s, "shape.rectangle", json!({"x": at, "y": at, "width": side, "height": side}));
-    s.edit("Appearance", |d, _| {
-        d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(color), Paint::None, 0.0).into();
-        Ok(())
-    })
-    .unwrap();
+    change(s, id, |n| n.appearance = Appearance::basic(Paint::solid(color), Paint::None, 0.0).into());
     id
 }
 
 fn group(s: &mut Session, ids: &[NodeId]) -> NodeId {
-    run(s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+    select(s, ids);
     made(s, "object.group", json!({}))
 }
 
-/// A group of a red square from 10 to 110 and a blue one from 60 to 160, both at 50% opacity.
-fn translucent_pair(s: &mut Session) -> (NodeId, [NodeId; 2]) {
+/// A red square from 10 to 110 and a blue one from 60 to 160, both at 50% opacity.
+fn translucent_squares(s: &mut Session) -> [NodeId; 2] {
     let pair = [square(s, 10, 100, Color::rgb(1.0, 0.0, 0.0)), square(s, 60, 100, Color::rgb(0.0, 0.0, 1.0))];
     run(s, "transparency.set", json!({"ids": pair.map(|id| id.0), "opacity": 50}));
+    pair
+}
+
+/// A group of the [`translucent_squares`].
+fn translucent_pair(s: &mut Session) -> (NodeId, [NodeId; 2]) {
+    let pair = translucent_squares(s);
     (group(s, &pair), pair)
+}
+
+/// `art` in a clip group whose clipping path is a compound path: a square from 5 to 165 and a small one
+/// beside the art. Returns the clip group and the compound path.
+fn clipped_by_a_compound_path(s: &mut Session, art: NodeId) -> (NodeId, NodeId) {
+    let squares = [square(s, 5, 160, Color::BLACK), square(s, 185, 10, Color::BLACK)];
+    select(s, &squares);
+    let mask = made(s, "object.compoundPath.make", json!({}));
+    select(s, &[art, mask]);
+    (made(s, "object.clippingMask.make", json!({})), mask)
 }
 
 /// Give `id` a hard black Drop Shadow, 20 pt to the right and down.
@@ -88,14 +126,165 @@ fn an_expanded_knockout_groups_shadow_shows_through_its_members() {
     cast_shadow(&mut s, id);
     let before = render(&s);
     assert!(shadow_shows_through(&before));
+    let (layers, undo) = (s.doc().unwrap().doc.layers.clone(), s.doc().unwrap().history.undo.len());
     run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
     let n = node(&s, id);
     let [image, members] = n.children().unwrap().as_slice() else { panic!("the shadow and the members") };
     assert!(matches!(image.kind, NodeKind::Image(_)), "{}", image.kind_label());
     assert_eq!((n.knockout, members.knockout), (Knockout::Off, Knockout::On));
-    assert_eq!(members.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), pair);
+    assert_eq!(child_ids(members), pair);
     let diff = differing(&before, &render(&s));
     assert!(diff < 150, "{diff} pixels differ");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers, layers);
+}
+
+/// The steps of a blend knock each other out by its own setting or by that of the group around it.
+#[test]
+fn an_expanded_blends_shadow_shows_through_its_steps() {
+    for in_knockout_group in [false, true] {
+        let what = format!("in a knockout group: {in_knockout_group}");
+        let mut s = session();
+        let pair = translucent_squares(&mut s);
+        select(&mut s, &pair);
+        let id = made(&mut s, "object.blend.make", json!({"spacing": "steps", "steps": 1}));
+        cast_shadow(&mut s, id);
+        if in_knockout_group {
+            change(&mut s, id, |n| n.knockout = Knockout::Neutral);
+            let around = group(&mut s, &[id]);
+            set_knockout(&mut s, around);
+        } else {
+            change(&mut s, id, |n| n.knockout = Knockout::On);
+        }
+        let before = render(&s);
+        assert!(shadow_shows_through(&before), "{what}");
+        expand(&mut s, id);
+        let n = node(&s, id);
+        let [image, blend] = n.children().unwrap().as_slice() else { panic!("{what}: the shadow and the blend") };
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{what}: {}", image.kind_label());
+        assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{what}: {}", blend.kind_label());
+        let outer = if in_knockout_group { Knockout::Off } else { Knockout::Neutral };
+        assert_eq!((n.knockout, blend.knockout), (outer, Knockout::On), "{what}");
+        let diff = differing(&before, &render(&s));
+        assert!(diff < 150, "{what}: {diff} pixels differ");
+    }
+}
+
+#[test]
+fn an_expanded_knockout_layers_shadow_shows_through_its_members() {
+    let mut s = session();
+    let pair = translucent_squares(&mut s);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    change(&mut s, layer, |n| n.knockout = Knockout::On);
+    cast_shadow(&mut s, layer);
+    let before = render(&s);
+    assert!(shadow_shows_through(&before));
+    expand(&mut s, layer);
+    let n = node(&s, layer);
+    let [image, members] = n.children().unwrap().as_slice() else { panic!("the shadow and the members") };
+    assert!(matches!(image.kind, NodeKind::Image(_)), "{}", image.kind_label());
+    assert_eq!((n.knockout, members.knockout), (Knockout::Off, Knockout::On));
+    assert_eq!(child_ids(members), pair);
+    let diff = differing(&before, &render(&s));
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// A layer with a sublayer, a layer whose clipping path paints and a live group keep their members where
+/// they are: the image goes below them in the same knockout group.
+#[test]
+fn layers_of_layers_painted_clips_and_live_groups_keep_their_members_beside_the_shadow() {
+    for kind in ["layer with a sublayer", "layer with a painted clipping path", "Live Paint group"] {
+        let mut s = session();
+        let pair = translucent_squares(&mut s);
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let id = match kind {
+            "layer with a sublayer" => {
+                s.edit("Nest", |d, _| {
+                    let id = d.alloc_id();
+                    let n = d.node_mut(layer).unwrap();
+                    let mut sublayer = n.clone();
+                    sublayer.id = id;
+                    *n.children_mut().unwrap() = vec![Arc::new(sublayer)];
+                    Ok(())
+                })
+                .unwrap();
+                layer
+            }
+            "layer with a painted clipping path" => {
+                let mask = square(&mut s, 5, 160, Color::BLACK);
+                run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
+                change(&mut s, mask, |n| n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into());
+                layer
+            }
+            _ => {
+                select(&mut s, &pair);
+                made(&mut s, "livePaint.make", json!({}))
+            }
+        };
+        change(&mut s, id, |n| n.knockout = Knockout::On);
+        cast_shadow(&mut s, id);
+        let members = child_ids(&node(&s, id));
+        expand(&mut s, id);
+        let n = node(&s, id);
+        let image = &n.children().unwrap()[0];
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{kind}: {}", image.kind_label());
+        assert_eq!((n.knockout, &child_ids(&n)[1..]), (Knockout::On, members.as_slice()), "{kind}");
+    }
+}
+
+/// The stroke of a clipping path paints over the art of its clip group, which stays one element of the
+/// knockout group around it.
+#[test]
+fn an_expanded_clip_group_stays_one_element_with_its_clipping_paths_stroke() {
+    let mut s = session();
+    let (pair, _) = translucent_pair(&mut s);
+    let (clip, mask) = clipped_by_a_compound_path(&mut s, pair);
+    change(&mut s, mask, |n| {
+        let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+        stroked.stroke_mut().unwrap().opacity = 0.5;
+        n.appearance = stroked.into();
+    });
+    let around = group(&mut s, &[clip]);
+    set_knockout(&mut s, around);
+    let before = render(&s);
+    let [red, green, ..] = before.pixel(12, 50);
+    assert!(red > green, "the red square shows through the stroke: {red}, {green}");
+    expand(&mut s, clip);
+    let n = node(&s, clip);
+    let [inner, _stroke] = n.children().unwrap().as_slice() else { panic!("the clipped art and the stroke") };
+    assert_eq!((n.knockout, inner.clips(), inner.knockout), (Knockout::Off, true, Knockout::On));
+    let diff = differing(&before, &render(&s));
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
+/// The art of an opacity mask takes no part in a page that is a knockout group.
+#[test]
+fn brush_art_in_an_opacity_mask_takes_no_knockout_from_the_page() {
+    let mut s = session();
+    let brushed = |s: &mut Session, at: u32| {
+        let id = square(s, at, 30, Color::BLACK);
+        change(s, id, |n| n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into());
+        run(s, "brush.apply", json!({"name": "10 pt. Oval", "ids": [id.0]}));
+        id
+    };
+    let used = brushed(&mut s, 20);
+    let masked = square(&mut s, 100, 60, Color::BLACK);
+    let mask = brushed(&mut s, 115);
+    select(&mut s, &[masked, mask]);
+    run(&mut s, "transparency.makeOpacityMask", json!({}));
+    run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+    run(&mut s, "brush.delete", json!({"name": "10 pt. Oval", "expandStrokes": true}));
+    assert_eq!(node(&s, used).knockout, Knockout::Off, "the page makes the object an element of a knockout group");
+    let mut groups = vec![];
+    let masked = node(&s, masked);
+    masked.extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Group { .. }) {
+            groups.push(n.knockout);
+        }
+    });
+    assert!(!groups.is_empty(), "the stroke became the art of its brush");
+    assert_eq!(groups.iter().filter(|knockout| **knockout == Knockout::Off).count(), 0, "{groups:?}");
 }
 
 /// A group that is neutral to knockout takes it from the group around it or from the page, and so does its
@@ -177,19 +366,13 @@ fn expanding_a_knockout_group_with_a_shadow_names_the_members_that_expand() {
     let (id, [first, _]) = translucent_pair(&mut s);
     set_knockout(&mut s, id);
     cast_shadow(&mut s, id);
-    s.edit("Appearance", |d, _| {
-        let fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
-        d.node_mut(first).unwrap().appearance.items.push(AppearanceItem::Fill(fill));
-        Ok(())
-    })
-    .unwrap();
-    let mask = square(&mut s, 5, 160, Color::BLACK);
-    run(&mut s, "select.set", json!({"ids": [id.0, mask.0]}));
-    let clip = made(&mut s, "object.clippingMask.make", json!({}));
+    let green = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+    change(&mut s, first, |n| n.appearance.items.push(AppearanceItem::Fill(green)));
+    let (clip, mask) = clipped_by_a_compound_path(&mut s, id);
     run(&mut s, "effect.apply", json!({"ids": [mask.0], "item": null, "effect": "path.offsetPath", "params": {"offset": 3}}));
     let out = run(&mut s, "effect.expandAppearance", json!({"ids": [clip.0]}));
     let ids: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
-    assert!(ids.contains(&id) && ids.contains(&first), "{ids:?}");
+    assert_eq!([id, first, mask].map(|id| ids.contains(&id)), [true; 3], "{ids:?}");
     let images = ids.iter().filter(|id| matches!(node(&s, **id).kind, NodeKind::Image(_))).count();
     assert_eq!(images, 0, "{ids:?}");
 }
