@@ -743,17 +743,23 @@ fn pdf_resolution_cap_names_a_moved_object_only_on_the_artboard_it_moves_to() {
     }
 }
 
-/// A clip group shows its members where its effects put the clipping path, if any of it remains.
+/// A clip group shows its members inside the outline its clipping path's effects produce, whether
+/// the clipping path is a path or a group. An empty outline shows no members.
 #[test]
 fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_clipping_path() {
-    for (y, effect, params, shown) in [
-        (20.0, "distort.transform", json!({"moveV": 0}), [true, false]),
-        (20.0, "distort.transform", json!({"moveV": 200}), [false, false]),
-        (220.0, "distort.transform", json!({"moveV": 200}), [false, true]),
-        (20.0, "path.offsetPath", json!({"offset": -60}), [false, false]),
+    for (y, grouped, effect, params, shown) in [
+        (20.0, false, "distort.transform", json!({"moveV": 0}), [true, false]),
+        (20.0, false, "distort.transform", json!({"moveV": 200}), [false, false]),
+        (220.0, false, "distort.transform", json!({"moveV": 200}), [false, true]),
+        (20.0, false, "path.offsetPath", json!({"offset": -60}), [false, false]),
+        (20.0, true, "distort.transform", json!({"moveV": 200}), [false, false]),
+        (220.0, true, "distort.transform", json!({"moveV": 200}), [false, true]),
     ] {
         let mut d = two_wide_artboards();
         let mut clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 100.0), Color::BLACK);
+        if grouped {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        }
         clip.appearance.effects = vec![Effect { id: effect.into(), params: params.clone(), visible: true }];
         let strip = with(rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK), hard_blur());
         let id = strip.id;
@@ -764,7 +770,7 @@ fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_cl
             add(&mut d, beside);
         }
         let named = [0, 1].map(|artboard| capped_objects(&d, &[artboard], [id]) == [true]);
-        assert_eq!(named, shown, "a strip at {y} pt and a clipping path with {effect} {params}");
+        assert_eq!(named, shown, "a strip at {y} pt and a clipping path with {effect} {params}, grouped {grouped}");
     }
 }
 

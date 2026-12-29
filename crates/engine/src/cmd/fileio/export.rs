@@ -1318,26 +1318,25 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
-/// The parts of `regions` in the box of the clipping path `clip`, where its effects draw it. An empty
-/// list means the clip excludes all of `regions`. `None` for type, a group or a live object.
-fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Option<Vec<craft_geom::Rect>> {
-    let (mut paths, mut plain) = (true, true);
+/// The parts of `regions` inside the clipping path's bounds. Plain paths and compound paths use
+/// their visual bounds. Other clips use the bounds of the outline the PDF writer clips to.
+/// An empty result means the clip shows no members in `regions`.
+fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Vec<craft_geom::Rect> {
+    let mut plain = true;
     clip.walk(&mut |n| {
         let look = &n.appearance;
-        paths &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        plain &= look.effects.is_empty() && look.items.iter().all(|i| i.effects().is_empty());
+        plain &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && look.effects.is_empty()
+            && look.items.iter().all(|i| i.effects().is_empty());
     });
-    if !paths {
-        return None;
-    }
     let shape = if plain {
         clip.visual_bounds_with(symbols)
     } else {
         vectorcraft_render::effects::clip_outline(clip).map(|(outline, _)| kurbo::Shape::bounding_box(&outline))
     };
-    let Some(shape) = shape else { return Some(vec![]) };
+    let Some(shape) = shape else { return vec![] };
     let meets = |r: &&craft_geom::Rect| shape.x0 <= r.x1 && r.x0 <= shape.x1 && shape.y0 <= r.y1 && r.y0 <= shape.y1;
-    Some(regions.iter().filter(meets).map(|r| r.intersect(shape)).collect())
+    regions.iter().filter(meets).map(|r| r.intersect(shape)).collect()
 }
 
 /// Keep artwork that reaches any requested export region.
@@ -1399,21 +1398,21 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             let mut container = Node::clone(n);
             let children = container.children_mut()?;
             // A clip group shows its members inside its clipping path only.
-            let inside = clip.and_then(|at| clipped_regions(children.get(at)?, symbols, regions));
+            let inside = clip.and_then(|at| children.get(at)).map(|path| clipped_regions(path, symbols, regions));
             // The paint of a clipping path can reach past it, as a brush stroke does, and is masked too.
             let painted = clip.and_then(|at| children.get_mut(at)).is_some_and(|path| {
                 if path.visible && !reaches(path, symbols, regions, renderer, crop) {
                     // Zero opacity keeps the clipping geometry and excludes the path's paint.
                     Arc::make_mut(path).opacity = 0.0;
                 }
-                path.visible && (path.opacity > 0.0 || path.opacity.is_nan()) && path.appearance.items.iter().any(vectorcraft_render::effects::paints)
+                path.visible && (path.opacity > 0.0 || path.opacity.is_nan()) && vectorcraft_render::effects::clip_paints(path)
             });
-            let masked = if painted { regions } else { inside.as_deref().unwrap_or(regions) };
-            let regions = inside.as_deref().unwrap_or(regions);
+            let member_regions = inside.as_deref().unwrap_or(regions);
+            let masked = if painted { regions } else { member_regions };
             *children = children
                 .iter()
                 .enumerate()
-                .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) })
+                .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, member_regions, renderer, crop) })
                 .collect();
             let shows = plain_layer || children.len() > skipped;
             return shows.then(|| mask_kept(Arc::new(container), symbols, masked, renderer, crop));
@@ -1497,6 +1496,13 @@ fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths()
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
         assert_eq!(mask_counts(doc, group, 60.0), counts, "{what}");
     }
+
+    let mut doc = Document::new(100.0, 100.0);
+    let shape = square(&mut doc, 10.0, black());
+    let clip = Node::group(doc.alloc_id(), vec![Arc::new(shape)]);
+    let member = square(&mut doc, 12.0, black());
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    assert!(!mask_counts(doc, group, 60.0), "a group clips without painting");
 }
 
 /// The symbols made of changed instances hold a limited number of objects together. An instance past the
