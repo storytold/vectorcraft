@@ -491,6 +491,8 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::type_in_layer`] when it opened.
+    pub(super) type_in_layer: bool,
     /// [`Reader::skipped`] when it opened.
     pub(super) skipped: usize,
     /// [`Reader::left_out`] when it opened.

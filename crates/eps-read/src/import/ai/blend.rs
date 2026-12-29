@@ -668,9 +668,9 @@ pub const MAX_TYPED_BLENDS: usize = 256;
 /// The most text objects in the keys of all the blends that wait for their type.
 pub const MAX_KEY_SLOTS: usize = 1_000;
 
-/// A blend whose key objects hold type. The text document's type goes into the text slots after the
-/// layers are read, so the blend waits for that ([`TypedBlends::settle`]): its own art stays in the
-/// document, hidden, before its drawn steps.
+/// A blend whose key objects hold type, or whose drawn steps have text wrap options with type below
+/// them. The text document's type goes into the text slots after the layers are read, so the blend waits
+/// for that ([`TypedBlends::settle`]): its own art stays in the document, hidden, before its drawn steps.
 #[derive(Debug)]
 pub(crate) struct TypedBlend {
     /// The group of its key objects and spine.
@@ -680,7 +680,7 @@ pub(crate) struct TypedBlend {
     pub(super) record: Record,
     /// The parts of `edit`, by the ids they were read with.
     pub(super) roles: Roles,
-    /// The text slots in `edit`.
+    /// The text slots in `edit`: none in a blend that waits for the type below it only.
     pub(super) slots: Vec<NodeId>,
 }
 
@@ -698,15 +698,22 @@ pub struct TypedBlends {
 /// The live blends whose step count can change with their size (every spacing but Specified Steps),
 /// by id, each with its steps as the file draws them, in the units they were read in.
 #[derive(Debug, Default)]
-pub struct DrawnSteps(HashMap<NodeId, Vec<Arc<Node>>>);
+pub struct DrawnSteps(HashMap<NodeId, DrawnGroup>);
+
+#[derive(Debug)]
+pub(super) struct DrawnGroup {
+    pub(super) children: Vec<Arc<Node>>,
+    /// The live blend carries wrap options shared by the steps, and the group has none of its own.
+    pub(super) promoted_wrap: bool,
+}
 
 impl DrawnSteps {
     /// Remember the group `steps`, the drawn steps that live blend `blend` takes the place of.
-    pub(super) fn remember(&mut self, blend: &Node, steps: NodeKind) {
+    pub(super) fn remember(&mut self, blend: &Node, steps: NodeKind, promoted_wrap: bool) {
         if let (NodeKind::Blend { spec, .. }, NodeKind::Group { children, .. }) = (&blend.kind, steps)
             && !matches!(spec.spacing, BlendSpacing::Steps(_))
         {
-            self.0.insert(blend.id, children);
+            self.insert(blend.id, children, promoted_wrap);
         }
     }
 
@@ -716,13 +723,13 @@ impl DrawnSteps {
     }
 
     /// Remember `steps` for the live blend `blend`.
-    pub(super) fn insert(&mut self, blend: NodeId, steps: Vec<Arc<Node>>) {
-        self.0.insert(blend, steps);
+    pub(super) fn insert(&mut self, blend: NodeId, children: Vec<Arc<Node>>, promoted_wrap: bool) {
+        self.0.insert(blend, DrawnGroup { children, promoted_wrap });
     }
 
     /// The blends with their steps, the last one read first: a blend that is in the steps of another
     /// was read before it, so it comes after it.
-    pub(super) fn into_last_read_first(self) -> Vec<(NodeId, Vec<Arc<Node>>)> {
+    pub(super) fn into_last_read_first(self) -> Vec<(NodeId, DrawnGroup)> {
         let mut all: Vec<_> = self.0.into_iter().collect();
         all.sort_unstable_by_key(|(blend, _)| std::cmp::Reverse(*blend));
         all
@@ -730,18 +737,18 @@ impl DrawnSteps {
 
     /// Forget the steps of the blends that `keep` turns down.
     pub(super) fn retain(&mut self, keep: impl Fn(&[Arc<Node>]) -> bool) {
-        self.0.retain(|_, steps| keep(steps));
+        self.0.retain(|_, steps| keep(&steps.children));
     }
 
     /// The remembered steps: what is done to the document's objects once they are all read is done to
     /// these too.
     pub(crate) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
-        self.0.values().flatten()
+        self.0.values().flat_map(|steps| &steps.children)
     }
 
     /// [`Self::objects`], to change.
     pub(super) fn objects_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
-        self.0.values_mut().flatten()
+        self.0.values_mut().flat_map(|steps| &mut steps.children)
     }
 
     /// `n`, art of a symbol, with the drawn steps its blends become when it is drawn `k` times as large
@@ -785,7 +792,7 @@ impl DrawnSteps {
 
 /// What [`DrawnSteps::put_back`] puts back, and into what.
 struct PutBack<'a> {
-    steps: &'a HashMap<NodeId, Vec<Arc<Node>>>,
+    steps: &'a HashMap<NodeId, DrawnGroup>,
     /// How many times as large the art, and the masks that scale, are drawn.
     k: f64,
     own_size: bool,
@@ -831,7 +838,10 @@ impl PutBack<'_> {
         }
         if let Some(drawn) = drawn {
             // The keys leave with the steps laid out in them.
-            n.kind = NodeKind::Group { children: drawn.clone(), clip: false };
+            n.kind = NodeKind::Group { children: drawn.children.clone(), clip: false };
+            if drawn.promoted_wrap {
+                n.extras_mut().wrap = None;
+            }
             self.room.undo(&mark);
             self.walk_children(n, at);
             return true;
@@ -926,8 +936,9 @@ impl TypedBlends {
     /// that isn't a text slot is itself), if it is one. The live blend takes the place of the drawn
     /// steps under their id, with all they carry. A blend keeps its drawn steps where its keys or its
     /// steps hold threaded type, its steps an object bound to a variable or held by an Asset Export
-    /// asset, or area type wraps around it ([`wrapped_around`]). The blend's own art leaves the document
-    /// either way. Returns how many kept their drawn steps.
+    /// asset, or area type wraps around the drawn group, a part of it, or a group containing it.
+    /// Steps that share text wrap options with no area type to wrap give them to the live blend.
+    /// The blend's own art leaves the document either way. Returns how many kept their drawn steps.
     pub(crate) fn settle(self, doc: &mut Document, part_of: impl Fn(NodeId) -> Option<NodeId>) -> usize {
         let Self { blends, mut budget, grown } = self;
         if blends.is_empty() {
@@ -942,8 +953,7 @@ impl TypedBlends {
         doc.drop_lookup_cache();
         let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
         let exported: HashSet<NodeId> = doc.assets.iter().flat_map(|a| &a.nodes).copied().collect();
-        let steps_of: HashSet<NodeId> = blends.iter().map(|b| b.drawn).collect();
-        let wrapped = wrapped_around(doc, &|n| steps_of.contains(&n.id));
+        let sources: HashSet<NodeId> = vectorcraft_doc::text::wrap_ids_with_area_type_below(doc).collect();
         // The ids of the blends' own art that is no part of a live blend.
         let mut gone: HashSet<NodeId> = HashSet::new();
         let mut kept = 0;
@@ -951,14 +961,19 @@ impl TypedBlends {
             let own = taken.remove(&edit);
             let any_in = |n: &Node, found: &dyn Fn(NodeId) -> bool| n.children().into_iter().flatten().any(|c| any_node(c, &|n| found(n.id)));
             let live = own.as_deref().zip(doc.node(drawn)).and_then(|(own, steps)| {
-                if wrapped.contains(&drawn)
+                if (!sources.is_empty() && doc.ancestry(drawn).is_some_and(|ids| ids.iter().any(|id| sources.contains(id))))
                     || any_in(own, &|id| threaded.contains(&id))
-                    || any_in(steps, &|id| threaded.contains(&id) || exported.contains(&id) || doc.variables.bindings.contains_key(&id))
+                    || any_in(steps, &|id| {
+                        threaded.contains(&id) || exported.contains(&id) || sources.contains(&id) || doc.variables.bindings.contains_key(&id)
+                    })
                 {
                     return None;
                 }
+                let wrap = if has_wrap_options(steps) { Some(steps.found_text_wrap()?) } else { None };
                 let roles = roles.into_iter().filter_map(|(id, role)| Some((part_of(id)?, role))).collect();
-                live_blend(own, steps, &record, &roles, &mut budget).filter(|kind| same_steps_scaled(kind, grown.unwrap_or(1.0)))
+                live_blend(own, steps, &record, &roles, &mut budget)
+                    .filter(|kind| same_steps_scaled(kind, grown.unwrap_or(1.0)))
+                    .map(|kind| (kind, wrap))
             });
             if let Some(own) = &own {
                 own.walk(&mut |n| {
@@ -966,10 +981,13 @@ impl TypedBlends {
                 });
             }
             let Some(steps) = doc.node_mut(drawn) else { continue };
-            let Some(kind) = live else {
+            let Some((kind, wrap)) = live else {
                 kept += 1;
                 continue;
             };
+            if let Some(wrap) = wrap {
+                steps.extras_mut().wrap = Some(wrap);
+            }
             steps.kind = kind;
             for key in steps.children().into_iter().flatten() {
                 key.walk(&mut |n| {
@@ -982,43 +1000,44 @@ impl TypedBlends {
     }
 }
 
+/// Whether the drawn group or any wrap object within it has options.
+/// Look members can still be hidden when the blend is read.
+pub(super) fn has_wrap_options(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Layer { children, .. } => children.iter().any(|c| has_wrap_options(c)),
+        NodeKind::Group { children, .. } => node.extras().wrap.is_some() || children.iter().any(|c| has_wrap_options(c)),
+        _ => node.extras().wrap.is_some(),
+    }
+}
+
 /// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
-/// that has, when the layers also hold area type to wrap around them: any outside the innermost
-/// object with options around the picked one, also in another group with options. Area type keeps out
-/// of the outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+/// that has, when their layer also holds area type to wrap around them: any below the innermost
+/// object with options around the picked one, also in another group with options or in a key object
+/// of a blend. Area type keeps out of the outline of each step of a blend read as drawn, and out of
+/// the bounds of a live blend.
 pub fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
     #[derive(Default)]
     struct Found {
-        /// How many area type objects that have no text wrap options themselves were met.
-        texts: usize,
-        /// How many of them are in each object with options.
-        held: Vec<usize>,
-        /// The picked objects, each with the place in `held` of the innermost object with options.
-        picked: Vec<(NodeId, usize)>,
+        /// Whether the layer has area type without text wrap options of its own below the next object.
+        type_below: bool,
+        picked: HashSet<NodeId>,
     }
-    fn find(n: &Node, around: Option<usize>, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
-        let own = (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. })).then_some(out.held.len());
-        if own.is_some() {
-            out.held.push(0);
+    /// `wrapped`: does area type wrap around the innermost object with options that holds `n`?
+    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
+        let own = n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. });
+        let wrapped = if own { out.type_below } else { wrapped };
+        if wrapped && is(n) {
+            out.picked.insert(n.id);
         }
-        let around = own.or(around);
-        if let Some(at) = around
-            && is(n)
-        {
-            out.picked.push((n.id, at));
-        }
-        let before = out.texts;
-        out.texts += usize::from(own.is_none() && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
-        n.children().into_iter().flatten().for_each(|c| find(c, around, is, out));
-        let inside = out.texts - before;
-        if let Some(held) = own.and_then(|at| out.held.get_mut(at)) {
-            *held = inside;
-        }
+        out.type_below |= !own && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
+        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
     }
     let mut out = Found::default();
-    doc.layers.iter().for_each(|l| find(l, None, is, &mut out));
-    let Found { texts, held, picked } = out;
-    picked.into_iter().filter(|(_, at)| held.get(*at).is_some_and(|held| texts > *held)).map(|(id, _)| id).collect()
+    for layer in &doc.layers {
+        out.type_below = false;
+        find(layer, false, is, &mut out);
+    }
+    out.picked
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -3700,7 +3719,7 @@ mod tests {
     fn remembered_steps_come_out_last_read_first() {
         let mut steps = DrawnSteps::default();
         for id in [3, 1, 4, 2] {
-            steps.insert(NodeId(id), vec![]);
+            steps.insert(NodeId(id), vec![], false);
         }
         let order: Vec<u64> = steps.into_last_read_first().into_iter().map(|(blend, _)| blend.0).collect();
         assert_eq!(order, [4, 3, 2, 1]);
@@ -4843,15 +4862,39 @@ mod tests {
         }
     }
 
+    fn wrap_test_text(id: u64, area: bool) -> Node {
+        let mut text = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        if area {
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)) };
+        }
+        Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+    }
+
+    /// Adds a layer whose id is none of those the blend's parts use.
+    fn second_layer(doc: &mut Document) -> NodeId {
+        let id = NodeId(60);
+        doc.layers.push(Arc::new(Node::layer(id, "Second", vectorcraft_doc::LayerColor::Preset(1))));
+        id
+    }
+
     /// A waiting blend keeps its drawn steps, without its own art, where area type wraps around it (its
     /// steps, or a group round them, have text wrap options), and when it is to stay as drawn. Text
     /// wrap options without area type leave it live.
     #[test]
     fn a_waiting_blend_that_area_type_wraps_around_keeps_its_steps() {
-        for (wrap, area, as_drawn, live) in
-            [(true, true, false, false), (true, false, false, true), (false, true, false, true), (false, false, true, false)]
-        {
+        for (wrap, area, as_drawn, live) in [
+            (true, "below", false, false),
+            (true, "above", false, true),
+            (true, "another layer", false, true),
+            (true, "inside", false, true),
+            (true, "none", false, true),
+            (false, "below", false, true),
+            (false, "none", true, false),
+        ] {
             for in_group in [false, true] {
+                if area == "inside" && !in_group {
+                    continue;
+                }
                 let what = format!("wrap {wrap}, area type {area}, as drawn {as_drawn}, in a group {in_group}");
                 let (edit, mut drawn, roles) = two_type_keys("Word");
                 let options = wrap.then(Default::default);
@@ -4860,19 +4903,26 @@ mod tests {
                 }
                 let mut doc = Document::new(200.0, 100.0);
                 let layer = doc.layers[0].id;
-                if area {
-                    let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
-                    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)) };
-                    doc.insert(Some(layer), usize::MAX, Node::new(NodeId(40), NodeKind::Text(Box::new(t)))).unwrap();
+                if area == "below" {
+                    doc.insert(Some(layer), usize::MAX, wrap_test_text(40, true)).unwrap();
+                } else if matches!(area, "above" | "another layer") {
+                    doc.insert(Some(layer), usize::MAX, wrap_test_text(42, false)).unwrap();
                 }
                 let mut art = vec![edit, drawn];
                 if in_group {
+                    if area == "inside" {
+                        art.insert(0, wrap_test_text(40, true));
+                    }
                     let mut group = Node::group(NodeId(41), art.into_iter().map(Arc::new).collect());
                     group.extras_mut().wrap = options;
                     art = vec![group];
                 }
                 for n in art {
                     doc.insert(Some(layer), usize::MAX, n).unwrap();
+                }
+                if matches!(area, "above" | "another layer") {
+                    let layer = if area == "above" { layer } else { second_layer(&mut doc) };
+                    doc.insert(Some(layer), usize::MAX, wrap_test_text(40, true)).unwrap();
                 }
                 let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
                 let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
@@ -4885,9 +4935,86 @@ mod tests {
         }
     }
 
-    /// Area type wraps around an object with text wrap options when it is outside that object, also in a
-    /// group with options that holds both. It does not wrap around the group that holds it, nor around an
-    /// object with no options but the group's.
+    /// A waiting blend takes the text wrap options its drawn steps share. The steps stay where area
+    /// type wraps around them or only some of the steps have options.
+    #[test]
+    fn a_waiting_blend_takes_the_text_wrap_options_its_steps_share() {
+        let options = Some(vectorcraft_doc::TextWrap { offset: 3.0, invert: false });
+        for (steps, nested, area, live) in [
+            (5, false, "none", true),
+            (5, false, "below", false),
+            (5, true, "below", false),
+            (5, true, "above", true),
+            (5, true, "another layer", true),
+            (1, false, "none", false),
+            (1, true, "none", false),
+            (0, false, "below", true),
+        ] {
+            let what = format!("options on {steps} steps, nested {nested}, area type {area}");
+            let (edit, mut drawn, roles) = two_type_keys("Word");
+            assert_eq!(drawn.children().map(Vec::len), Some(5));
+            for step in drawn.children_mut().into_iter().flatten().take(steps) {
+                Arc::make_mut(step).extras_mut().wrap = options;
+                if nested {
+                    *step = Arc::new(Node::group(NodeId(step.id.0 + 100), vec![step.clone()]));
+                }
+            }
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            if area != "none" {
+                doc.insert(Some(layer), usize::MAX, wrap_test_text(40, area == "below")).unwrap();
+            }
+            for n in [edit, drawn] {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            if matches!(area, "above" | "another layer") {
+                let layer = if area == "above" { layer } else { second_layer(&mut doc) };
+                doc.insert(Some(layer), usize::MAX, wrap_test_text(41, true)).unwrap();
+            }
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
+            assert_eq!(TypedBlends { blends: vec![waiting], budget: 1000, grown: None }.settle(&mut doc, Some), usize::from(!live), "{what}");
+            let made = doc.node(NodeId(11)).unwrap();
+            assert_eq!(matches!(made.kind, NodeKind::Blend { .. }), live, "{what}");
+            assert_eq!(made.extras().wrap, options.filter(|_| live && steps > 0), "{what}");
+        }
+    }
+
+    /// Area type wraps around the objects with text wrap options above it in its layer, and around what a
+    /// group with options above it holds. It does not wrap around those below it or in another layer.
+    #[test]
+    fn area_type_wraps_around_the_objects_above_it_in_its_layer() {
+        for (area, in_group, wrapped) in [
+            ("below", false, vec![NodeId(41)]),
+            ("below", true, vec![NodeId(41)]),
+            ("above", false, vec![]),
+            ("above", true, vec![]),
+            ("another layer", false, vec![]),
+            ("another layer", true, vec![]),
+        ] {
+            let mut art = Node::path(NodeId(41), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            if in_group {
+                art = Node::group(NodeId(42), vec![Arc::new(art)]);
+            }
+            art.extras_mut().wrap = Some(Default::default());
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            let art_layer = if area == "another layer" { doc.add_layer(None) } else { layer };
+            let mut objects = vec![(art_layer, art), (layer, wrap_test_text(40, true))];
+            if area == "below" {
+                objects.reverse();
+            }
+            for (layer, n) in objects {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let found = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. }));
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), wrapped, "area type {area}, in a group {in_group}");
+        }
+    }
+
+    /// Area type wraps around an object with text wrap options above it, also in a group with options
+    /// that holds both. It does not wrap around the group that holds it, nor around an object with no
+    /// options but the group's.
     #[test]
     fn area_type_in_a_group_with_text_wrap_wraps_around_the_objects_there() {
         let wrap = |mut n: Node| {

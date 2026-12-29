@@ -1090,6 +1090,7 @@ impl<'a> Reader<'a> {
         let mut ids = HashMap::new();
         pair_ids(read_art, art, &mut ids, 0);
         for (blend, steps) in std::mem::take(&mut sub.drawn_steps).into_last_read_first() {
+            let super::super::blend::DrawnGroup { children: steps, promoted_wrap } = steps;
             let Some(blends) = ids.get(&blend).cloned() else { continue };
             let typed = steps.iter().any(|n| holds_text_slot(n, 0));
             let placed = self.placed_parts.as_ref();
@@ -1099,7 +1100,7 @@ impl<'a> Reader<'a> {
                 if barred || !holds_text_slot(art, 0) {
                     for blend in blends {
                         let copies = steps.iter().map(|step| Arc::new(self.doc.reid(step))).collect();
-                        self.barred_steps.insert(blend, copies);
+                        self.barred_steps.insert(blend, copies, promoted_wrap);
                     }
                 }
                 continue;
@@ -1114,7 +1115,7 @@ impl<'a> Reader<'a> {
                         Arc::new(copy)
                     })
                     .collect();
-                self.drawn_steps.insert(blend, copies);
+                self.drawn_steps.insert(blend, copies, promoted_wrap);
             }
         }
         // A symbol with type in its opacity masks is left out ([`Self::define_symbol`]), so a slot has

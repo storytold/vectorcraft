@@ -734,7 +734,7 @@ impl Node {
     }
 
     /// Does type find text wrap options in this object: its own, or those of a shown object in a group?
-    fn shows_text_wrap(&self) -> bool {
+    pub fn shows_text_wrap(&self) -> bool {
         self.visible
             && (self.extras().wrap.is_some()
                 || matches!(self.kind, NodeKind::Group { .. }) && self.children().into_iter().flatten().any(|c| c.shows_text_wrap()))

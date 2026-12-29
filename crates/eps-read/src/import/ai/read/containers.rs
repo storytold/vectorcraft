@@ -133,7 +133,11 @@ impl<'a> Reader<'a> {
             self.count_open_image();
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
+        // Type outside an opacity mask doesn't wrap around the mask's art.
+        let type_in_layer = self.type_in_layer;
+        self.type_in_layer &= !matches!(kind, Kind::Mask);
         self.frames.push(Frame {
+            type_in_layer,
             kind,
             children: Vec::new(),
             hidden,
@@ -1177,6 +1181,8 @@ impl<'a> Reader<'a> {
                 stand_ins.push(i);
             } else if painted > 0 {
                 self.shared_type_stand_ins.insert(k.id);
+            } else {
+                self.unpainted_type_groups.insert(k.id);
             }
         }
         for &(i, group) in &masks {
@@ -4078,6 +4084,7 @@ impl<'a> Reader<'a> {
     pub(super) fn end_mask(&mut self) -> Result<(), String> {
         self.end_path_quietly();
         let mut f = self.close("X+", |k| matches!(k, Kind::Mask))?;
+        self.type_in_layer = f.type_in_layer;
         self.closed_mask_notes = Some(f.notes);
         self.take_wraparound_looks(&mut f.children, &mut f.clips)?;
         // The mask's art is one level under the object it masks.
@@ -4734,10 +4741,18 @@ impl<'a> Reader<'a> {
         self.frames.iter().any(|f| matches!(f.kind, Kind::Mask))
     }
 
+    /// May the document have type below the object read next that can wrap around it: type read before it
+    /// ([`Self::type_in_layer`]), or the type of the wraparound text it is in, which can move below it
+    /// ([`Self::end_wraparound`])?
+    fn type_may_be_below(&self) -> bool {
+        self.type_in_layer || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Wrap))
+    }
+
     /// A blend's record read: the blend's own art (the group of its key objects and spine, on `%_`
     /// lines) and its drawn steps (the group after it) become one live blend, or, where they can't,
     /// the drawn steps stay, without the blend's own art drawn over them (see [`super::blend`]).
-    /// A blend whose key objects hold type waits for the type ([`Self::wait_for_key_type`]).
+    /// A blend whose key objects hold type, or whose steps type may wrap around, waits for the type
+    /// ([`Self::wait_for_key_type`]).
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
         let mut record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
@@ -4761,6 +4776,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.unread_blend_ended(false);
+        let type_below = self.type_may_be_below();
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
         // Text of an older format version with no art is neither: it leaves the document.
@@ -4787,28 +4803,41 @@ impl<'a> Reader<'a> {
         self.plugin_ended = None;
         // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
         let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
-        let mut budget = self.blend_budget;
-        let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
-        self.blend_budget = budget;
         let wraps = f.wraps.forget(drawn);
         let mut steps = f.children.remove(drawn);
-        remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
-        // The steps, or the blend in their place, go after text left out that followed them.
-        if wraps {
-            f.wraps.note(f.children.len());
-        }
+        let mut edit = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
         // A hidden blend's steps are hidden as one, and so is what its keys hold.
-        show_look_members(&mut steps, &self.own_states, &self.joined_hidden);
+        for art in [&mut steps, &mut edit] {
+            show_look_members(art, &self.own_states, &self.joined_hidden);
+        }
+        // A live blend has one set of text wrap options, and type wraps around its bounds: steps with
+        // several, or with some on a part of them, stay as drawn, and so do those that can't wait for the
+        // type below them, which may wrap around the outline of each.
+        let live = record.and_then(|record| {
+            let wrap = if crate::import::ai::blend::has_wrap_options(&steps) {
+                if type_below {
+                    return None;
+                }
+                Some(steps.found_text_wrap()?)
+            } else {
+                None
+            };
+            crate::import::ai::blend::live_blend(&edit, &steps, &record, roles, &mut self.blend_budget).map(|kind| (kind, wrap))
+        });
+        // The steps, or the blend in their place, go after text left out that followed them.
         match live {
-            Some(kind) => {
+            Some((kind, wrap)) => {
                 // The steps the blend lays out count as the objects they draw, as its drawn steps
                 // did (they were counted as read).
                 let mut blend = Node::new(self.doc.alloc_id(), kind);
                 (blend.name, blend.visible, blend.locked) = (steps.name.take(), steps.visible, steps.locked);
                 (blend.opacity, blend.blend, blend.isolate, blend.knockout, blend.knockout_shape) =
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
-                // Its note, URL and data (object tags) too.
+                // Its note, URL and data (object tags) too, and the text wrap options that the steps share.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                if wrap.is_some() {
+                    blend.extras_mut().wrap = wrap;
+                }
                 // On `%_` lines as its steps are, it is an object after its drawn look
                 // ([`Self::style_marker`]), and an object that comes in keeps what it holds. On plain
                 // lines, its keys are its own, not copies on `%_` lines that the `strip` of a look
@@ -4824,13 +4853,20 @@ impl<'a> Reader<'a> {
                     self.own_states.insert(blend.id, own);
                 }
                 super::perspective::take_plane(&mut blend, &steps);
-                self.drawn_steps.remember(&blend, steps.kind);
+                let promoted_wrap = wrap.is_some() && steps.extras().wrap.is_none();
+                self.drawn_steps.remember(&blend, steps.kind, promoted_wrap);
                 self.skipped += usize::from(in_compound);
+                if is_wrap_object(&blend) {
+                    f.wraps.note(f.children.len());
+                }
                 f.children.push(blend);
             }
             None => {
                 self.skipped += left;
                 self.partly_read.insert(steps.id);
+                if wraps {
+                    f.wraps.note(f.children.len());
+                }
                 f.children.push(steps);
                 self.warn(crate::import::ai::blend::DRAWN);
             }
@@ -4864,7 +4900,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The blend whose record was just read waits for the text document's type when its key objects
-    /// hold text slots ([`crate::import::ai::blend::TypedBlend`]): its own art stays, hidden, before
+    /// hold text slots ([`crate::import::ai::blend::TypedBlend`]), or when its drawn steps have text wrap
+    /// options and there is type below them that may wrap around each ([`Self::type_in_layer`]): its own art stays, hidden, before
     /// its drawn steps, and its record is taken. It waits on a layer, outside opacity masks, compound
     /// paths, wraparound text and dictionaries, when it holds no other blend that waits, its key
     /// objects no type that a look draws and none of its art an object the reader couldn't read, and
@@ -4900,7 +4937,8 @@ impl<'a> Reader<'a> {
             return false;
         }
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
-        if !self.blend_art.holds_type(edit) {
+        let wraps = self.type_in_layer && crate::import::ai::blend::has_wrap_options(steps);
+        if !wraps && !self.blend_art.holds_type(edit) {
             return false;
         }
         let mut look_type = false;
@@ -8800,6 +8838,29 @@ mod tests {
         assert!(reader.type_shape(&kids, &[0], false).is_some(), "in a group of a layer");
         reader.pattern = Some(super::super::types::PatternHead::default());
         assert!(reader.type_shape(&kids, &[0], false).is_none(), "directly in a pattern's art");
+    }
+
+    /// Type wraps around the art after it in its layer and in an opacity mask apart from the other. The type of
+    /// wraparound text may also move below the art before it there.
+    #[test]
+    fn type_of_a_layer_is_not_below_the_art_of_an_opacity_mask() {
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Layer(Box::default()), false).unwrap();
+        for (in_layer, in_mask) in [(false, true), (true, false)] {
+            reader.type_in_layer = in_layer;
+            reader.open(Kind::Obj(Box::default()), true).unwrap();
+            reader.open(Kind::Mask, true).unwrap();
+            assert!(!reader.type_may_be_below(), "type in the layer: {in_layer}");
+            reader.type_in_layer = in_mask;
+            assert_eq!(reader.type_may_be_below(), in_mask);
+            reader.end_mask().unwrap();
+            assert_eq!(reader.type_may_be_below(), in_layer);
+            reader.close("", |k| matches!(k, Kind::Obj(_))).unwrap();
+        }
+        reader.type_in_layer = false;
+        reader.open(Kind::Wrap, false).unwrap();
+        reader.open(Kind::Group, false).unwrap();
+        assert!(reader.type_may_be_below());
     }
 
     /// A filled path that winds with the letters of type, with the fill rule `rule`.

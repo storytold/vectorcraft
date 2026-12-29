@@ -1431,6 +1431,9 @@ struct Reader<'a> {
     wrapped_masks: HashMap<NodeId, NodeId>,
     /// The groups of wraparound text whose references don't reach all the type masks that went out of it.
     shared_type_stand_ins: HashSet<NodeId>,
+    /// The groups of wraparound text that keep other objects and whose type masks that went out of it paint nothing.
+    /// Hiding such a group leaves the masks clipping.
+    unpainted_type_groups: HashSet<NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
     layer_marks: HashMap<NodeId, LayerMark>,
     /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
@@ -1439,6 +1442,9 @@ struct Reader<'a> {
     /// The groups that stand for a layer's art or for a sublayer, as their marks say, while they may be
     /// Objects on Path groups ([`Self::waits_for_records`]).
     waiting_groups: HashMap<NodeId, LayerMark>,
+    /// Has the outermost open layer, or the open opacity mask, had type that can wrap around the objects above it:
+    /// area type, or a text slot, whose kind isn't known yet?
+    type_in_layer: bool,
     /// The transparency that each legacy text object in a compound path was painted with, or was given after the text that
     /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a
     /// group, the group's ([`Self::group_masked`]).
@@ -1912,9 +1918,11 @@ impl<'a> Reader<'a> {
             linked_clips: HashMap::new(),
             wrapped_masks: HashMap::new(),
             shared_type_stand_ins: HashSet::new(),
+            unpainted_type_groups: HashSet::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),
             waiting_groups: HashMap::new(),
+            type_in_layer: false,
             type_looks: HashMap::new(),
             masked_types: HashSet::new(),
             type_compounds: HashSet::new(),

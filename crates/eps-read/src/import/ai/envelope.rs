@@ -259,6 +259,11 @@ fn shown_paints<'a>(n: &'a Node, paints: &mut Vec<&'a Paint>) {
     }
 }
 
+/// What drawing `object` once with `appearance` takes ([`painted_parts`]).
+pub(super) fn painted_work(object: &Node, appearance: &Appearance) -> usize {
+    painted_parts(object, appearance, |dash| &dash.pattern)
+}
+
 /// What drawing path, compound path or group `n` once with `appearance` takes, with the copies that the
 /// Transforms of its fills and strokes make: the anchors of each
 /// outline that a fill or stroke paints, the entries of a stroke's dash pattern as often as it
