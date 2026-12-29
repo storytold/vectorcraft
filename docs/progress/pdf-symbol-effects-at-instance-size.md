@@ -7,6 +7,8 @@ PDF export makes the image of a shadow, glow, blur or other raster effect in a s
 - An instance's changes to a dynamic symbol now show in the images too. Its own color (the Symbol Stainer's) still doesn't.
 - The images of the symbol's art at its own size are made only when something still draws them.
 - An effect on an instance of a symbol with 9-slice guides goes around the art as the guides place it.
+- A Warp, Convert to Shape, Transform or other effect that takes the box of its art has the box it has on the canvas, around a group that holds such instances and around an instance whose symbol shows others. The instances in it get art at their size after the effect.
+- Type that shows a symbol inline keeps its layout, also when the symbol's art holds a turned instance.
 
 A symbol keeps its own art while something draws it: an instance (in a layer, an opacity mask, a live object, a pattern, a brush, a graph design or another symbol), an inline graphic in type, or a graphic or Map Art map on a 3D object, on a type path or in a graphic style. Select All Unused in the Symbols panel looks in the same places.
 

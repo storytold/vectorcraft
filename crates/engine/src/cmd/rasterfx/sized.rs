@@ -34,21 +34,21 @@ thread_local! {
 
 /// [`MAX_SIZED_OBJECTS`] and [`MAX_SIZED_ANCHORS`].
 #[cfg(not(test))]
-fn room() -> (usize, usize) {
+pub(super) fn room() -> (usize, usize) {
     (MAX_SIZED_OBJECTS, MAX_SIZED_ANCHORS)
 }
 
 /// [`ROOM`].
 #[cfg(test)]
-fn room() -> (usize, usize) {
+pub(super) fn room() -> (usize, usize) {
     ROOM.get()
 }
 
 /// `doc` with the instances of the symbols whose art has effects that become images for `report`, in
 /// that art or in the art of the symbols it places, as instances of art at their size. `None` when
 /// there are none. Instances in live objects and in groups that [`measures_members`], and the inline graphics
-/// of type, stay as they are.
-pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
+/// of type, stay as they are. `room` is how many more objects and anchors the art made may hold ([`room`]).
+pub(super) fn sized_symbols(doc: &Document, room: &mut (usize, usize), report: &mut FlattenReport) -> Option<Document> {
     let imaged = symbols_with(doc, &|n| needs_shown(n, report.which));
     if imaged.is_empty() {
         return None;
@@ -56,17 +56,17 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     let anchored = symbols_with(doc, &holds_anchored_paint);
     let holds_guides = symbols_with(doc, &|n| shows_guides(doc, n));
     let rescaled = rescaled_with_guides(doc, &holds_guides);
-    let (left, anchors_left) = room();
+    let (left, anchors_left) = *room;
     // Type can still show a deleted symbol inline, which draws nothing: no new symbol takes its name.
     let placed = placed_symbols(doc, vec![]);
     let mut names: HashSet<String> = placed.iter().cloned().collect();
     names.extend(doc.symbols.iter().map(|s| s.name.clone()));
     let mut sizing = Sizing {
         out: doc.clone(),
-        imaged,
         anchored,
         rescaled,
-        measured: measured_symbols(doc),
+        measured: measured_symbols(doc, &imaged),
+        imaged,
         keeps_sliced: false,
         names,
         clips: report.clips,
@@ -118,6 +118,7 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
     let undrawn = sizing.undrawn(placed);
     sizing.out.symbols.retain(|s| !undrawn.contains(&s.name));
     report.unsized_symbols |= sizing.cut;
+    *room = (sizing.left, sizing.anchors_left);
     // What only opacity masks show stays so at another size.
     let of_masks = sizing.made.iter().filter(|((symbol, ..), _)| report.mask_definitions.contains(symbol));
     let of_masks: Vec<String> = of_masks.filter_map(|(_, name)| name.clone()).collect();
@@ -189,9 +190,9 @@ fn measures_members(n: &Node) -> bool {
     is_container(n) && measures(n)
 }
 
-/// The symbols of `doc` whose art an instance that [`measures`] it draws, at any depth. The instances in
-/// that art stay as they are.
-fn measured_symbols(doc: &Document) -> HashSet<String> {
+/// The symbols of `doc` whose art an instance that [`measures`] it draws, at any depth, and holds instances
+/// of `imaged` symbols, which stay as they are in it.
+fn measured_symbols(doc: &Document, imaged: &HashSet<String>) -> HashSet<String> {
     let mut names = vec![];
     let patterns = doc.patterns.iter().flat_map(|p| &p.art);
     for n in doc.layers.iter().chain(patterns).chain(doc.symbols.iter().map(|s| &s.art)) {
@@ -203,12 +204,17 @@ fn measured_symbols(doc: &Document) -> HashSet<String> {
             }
         });
     }
-    let mut found = HashSet::new();
+    let (mut seen, mut found) = (HashSet::new(), HashSet::new());
     while let Some(name) = names.pop() {
         if let Some(s) = doc.symbols.iter().find(|s| s.name == name)
-            && found.insert(name)
+            && seen.insert(name)
         {
-            art_symbols(&s.art, &mut names);
+            let mut held = vec![];
+            art_symbols(&s.art, &mut held);
+            if held.iter().any(|name| imaged.contains(name)) {
+                found.insert(s.name.clone());
+            }
+            names.append(&mut held);
         }
     }
     found
