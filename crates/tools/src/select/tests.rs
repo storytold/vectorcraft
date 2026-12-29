@@ -82,11 +82,7 @@ fn shift_rotation_keeps_the_default_step_for_irregular_and_other_shapes() {
     let (doc, id) = crate::testutil::doc_with_live_rect();
     let mut selection = Selection::default();
     selection.set([id]);
-    assert_eq!(
-        crate::bbox::shift_rotation_step(&ToolContext { polygon_shift_rotation: true, ..cx(&doc, &selection, &paint()) }),
-        45.0,
-        "rectangle"
-    );
+    assert_eq!(crate::bbox::shift_rotation_step(&ToolContext { polygon_shift_rotation: true, ..cx(&doc, &selection, &paint()) }), 45.0, "rectangle");
 
     let shape = LiveShape::Star {
         r1: 60.0,
@@ -137,10 +133,8 @@ fn backquote_switches_between_pattern_and_polygon_shift_steps() {
     let start = box_.to_doc() * Point::new(box_.rect.x0 - 8.0, box_.rect.y0 - 8.0);
     let center = rotate_pivot(&cx, &box_);
     let to = center + (craft_geom::Affine::rotate(26.0_f64.to_radians()) * (start - center).to_point()).to_vec2();
-    let event = |kind, pos: Point, backquote, shift| PointerEvent {
-        backquote,
-        ..ev(kind, pos.x, pos.y).with_mods(Mods { shift, ..Mods::default() })
-    };
+    let event =
+        |kind, pos: Point, backquote, shift| PointerEvent { backquote, ..ev(kind, pos.x, pos.y).with_mods(Mods { shift, ..Mods::default() }) };
     let assert_preview = |tool: &str, actions: &[Action], backquote: bool, expected: f64| {
         let params = actions
             .iter()
@@ -176,11 +170,9 @@ fn backquote_switches_between_pattern_and_polygon_shift_steps() {
 
     // The mouse-up event can bring both modifiers, release both, or release Shift
     // while Backquote is still held. The last drag position stays the same.
-    for ((drag_backquote, drag_shift, drag_angle), (up_backquote, up_shift, up_angle)) in [
-        ((false, false, 26.0), (true, true, 45.0)),
-        ((true, true, 45.0), (false, false, 26.0)),
-        ((true, true, 45.0), (true, false, 26.0)),
-    ] {
+    for ((drag_backquote, drag_shift, drag_angle), (up_backquote, up_shift, up_angle)) in
+        [((false, false, 26.0), (true, true, 45.0)), ((true, true, 45.0), (false, false, 26.0)), ((true, true, 45.0), (true, false, 26.0))]
+    {
         for mut tool in tools() {
             tool.pointer(&cx, &event(PointerKind::Down, start, false, false));
             let drag = tool.pointer(&cx, &event(PointerKind::Drag, to, drag_backquote, drag_shift));

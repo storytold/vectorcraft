@@ -3750,8 +3750,7 @@ impl SelectionTool {
                     self.last_box_pos = None;
                     self.rotation_edges = RotationEdges::begin(cx);
                     self.rotation_level = LevelSnap::begin(cx, false);
-                    self.state =
-                        State::Rotating { center: rotate_pivot(cx, &bx), start: p, shift_step: shift_rotation_step(cx), offset: Vec2::ZERO };
+                    self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p, shift_step: shift_rotation_step(cx), offset: Vec2::ZERO };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }
                 None => {}

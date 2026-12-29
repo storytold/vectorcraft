@@ -306,15 +306,7 @@ mod tests {
         let stretched = add_shape(&mut doc, polygon(6, Affine::scale_non_uniform(2.0, 1.0)));
         let star = add_shape(
             &mut doc,
-            LiveShape::Star {
-                r1: 60.0,
-                r2: 30.0,
-                points: 5,
-                xf: Affine::IDENTITY,
-                radii: vec![],
-                kinds: vec![],
-                radii_relative: false,
-            },
+            LiveShape::Star { r1: 60.0, r2: 30.0, points: 5, xf: Affine::IDENTITY, radii: vec![], kinds: vec![], radii_relative: false },
         );
         let paint = crate::testutil::paint();
         let step = |ids: &[NodeId], enabled| {

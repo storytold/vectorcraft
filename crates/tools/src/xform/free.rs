@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
 
 use super::{BLUE, polygon, rect_corners};
-use crate::bbox::{DEFAULT_ROTATION_STEP, Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, shift_rotation_step};
+use crate::bbox::{
+    DEFAULT_ROTATION_STEP, Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, shift_rotation_step,
+};
 use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
 use crate::guides::level::LevelSnap;
