@@ -32371,6 +32371,84 @@ fn a_compared_group_in_a_mask_includes_its_members_masks() {
     assert_eq!((groups, images), (1, 16), "{notes:?}");
 }
 
+/// The three transformed photos in a group with a drop shadow take 128 page comparisons each.
+/// The next mask has room for 13 of its 14 transformed photos.
+#[test]
+fn photos_in_a_shadowed_group_in_a_mask_take_page_comparisons() {
+    let mut doc = Document::new(200.0, 100.0);
+    for i in 1..128 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    let bounds = doc.artboards[0].rect;
+    let below = square(&mut doc, bounds, SKY);
+    put(&mut doc, below);
+    let moved = |doc: &mut Document| warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+    let photos = (0..3).map(|_| moved(&mut doc)).collect();
+    let art = with_effects(group(&mut doc, photos, false), &[drop_shadow()]);
+    let masked = masked_square(&mut doc, art);
+    put(&mut doc, masked);
+    let photos = (0..14).map(|_| moved(&mut doc)).collect();
+    let art = group(&mut doc, photos, false);
+    let masked = masked_square(&mut doc, art);
+    put(&mut doc, masked);
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), "{:?}", out.warnings);
+    let (back, notes) = crate::ai_alone(&out.program).unwrap();
+    let art = back.layers[0].children().unwrap();
+    let shadowed = mask_art_in(&art[1]).unwrap();
+    assert!(shadowed.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"), "{notes:?}");
+    let live = |mask: &Node| {
+        let mut count = 0;
+        mask.walk(&mut |n| {
+            count += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.iter().any(|e| e.id == "distort.transform"));
+        });
+        count
+    };
+    assert_eq!((live(&shadowed), live(&mask_art_in(&art[2]).unwrap())), (3, 13), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("drawn look")), "{notes:?}");
+}
+
+/// A photo's shadow reaches one extra artboard. The photo itself takes 128 comparisons, leaving
+/// exactly enough for the 15 transformed photos in the mask.
+#[test]
+fn a_photo_shadow_takes_no_comparisons_on_pages_the_photo_does_not_reach() {
+    use serde_json::json;
+
+    let mut doc = Document::new(500.0, 100.0);
+    for i in 1..128 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    let beside = Rect::new(300.0, 0.0, 500.0, 100.0);
+    doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect: beside, ..doc.artboards[0].clone() });
+    let bounds = doc.artboards[0].rect;
+    let below = square(&mut doc, bounds, SKY);
+    put(&mut doc, below);
+    let moved = || fx("distort.transform", json!({"moveH": 20.0}));
+    let photo = warped_photo(&mut doc, vec![moved(), fx("stylize.dropShadow", json!({"x": 300.0, "y": 0.0, "blur": 0.0}))]);
+    put(&mut doc, photo);
+    let photos = (0..15).map(|_| warped_photo(&mut doc, vec![moved()])).collect();
+    let art = group(&mut doc, photos, false);
+    let masked = masked_square(&mut doc, art);
+    put(&mut doc, masked);
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), "{:?}", out.warnings);
+    let (back, notes) = crate::ai_alone(&out.program).unwrap();
+    let art = back.layers[0].children().unwrap();
+    let effects: Vec<_> = art[1].appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(effects, ["distort.transform", "stylize.dropShadow"], "{notes:?}");
+    let mask = mask_art_in(&art[2]).unwrap();
+    let mut live = 0;
+    mask.walk(&mut |n| {
+        live += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.iter().any(|e| e.id == "distort.transform"));
+    });
+    assert_eq!(live, 15, "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("drawn look")), "{notes:?}");
+}
+
 /// A document of `envelopes` envelopes, which take one of the reader's checks each, and above them an
 /// embedded photo with each of `images`.
 fn envelopes_and_photos(envelopes: usize, images: Vec<Vec<vectorcraft_doc::Effect>>) -> Document {

@@ -946,7 +946,7 @@ pub(super) struct Writer<'a> {
     /// for such objects written live.
     mask_pages: HashMap<NodeId, usize>,
     mask_comparisons_left: usize,
-    /// The reader compares these members and their masks as part of a group in a mask.
+    /// The reader counts these members and their masks in the page comparisons for their group.
     mask_members_compared_together: bool,
     /// The comparisons of paths (with a Warp or an effect on a fill or stroke) and type (with a Warp)
     /// with their drawn looks, once there is one ([`Self::path_reads`], [`Self::warp_reads`]).

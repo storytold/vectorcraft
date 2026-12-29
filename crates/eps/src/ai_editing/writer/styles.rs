@@ -1134,6 +1134,16 @@ fn drawn_box(n: &Node, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
     craft_geom::union_opt(n.visual_bounds_with(symbols), vectorcraft_render::effect_bounds(symbols, n))
 }
 
+/// The box the reader compares with pages for art on the layers. For an image, it leaves out the
+/// opacity mask and raster effects.
+fn comparison_box(n: &Node, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
+    if matches!(n.kind, NodeKind::Image(_)) {
+        drawn_box(&crate::import::without_raster_effects(n, &n.appearance), symbols)
+    } else {
+        drawn_box(n, symbols)
+    }
+}
+
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
 /// holds the texts already parsed. What geometry effects make for the comparison is taken from `work`. A
@@ -3403,12 +3413,12 @@ impl Writer<'_> {
         self.mask_comparisons_left = left.unwrap_or_else(|| self.warped_type_save().left_for_masks(typed));
     }
 
-    /// Take the comparisons with pages that the reader makes for `orig`, about to be written with its art
-    /// style, when it is an object in the art of an opacity mask on the layers ([`Self::mask_pages`]): how
-    /// many. `None`, with a warning, when there are too few left.
+    /// Take the page comparisons for the live style of `orig` in a layer's opacity mask, including
+    /// members of styled groups the reader does not compare as a whole. Definitions and drawn looks
+    /// take none. Return the count, or `None` with a warning if too few comparisons remain.
     fn take_mask_pages(&mut self, orig: &Node) -> Option<usize> {
-        let in_mask = self.mask_level == Some((self.hidden, self.nest)) && !self.in_definition() && !self.mask_members_compared_together;
-        let pages = self.mask_pages.get(&orig.id).copied().filter(|_| in_mask).unwrap_or(0);
+        let compared_here = !self.in_look && !self.in_definition() && !self.mask_members_compared_together;
+        let pages = self.mask_pages.get(&orig.id).copied().filter(|_| compared_here).unwrap_or(0);
         let Some(left) = self.mask_comparisons_left.checked_sub(pages) else {
             self.warn(MASK_COMPARISONS);
             return None;
@@ -3453,7 +3463,7 @@ impl Writer<'_> {
         let pages = self.compared_pages();
         let symbols = doc.symbol_boxes();
         let full = Affine::scale(self.canvas_scale);
-        let reach = |n: &Node| drawn_box(n, &symbols).map(|b| full.transform_rect_bbox(b));
+        let reach = |n: &Node| comparison_box(n, &symbols).map(|b| full.transform_rect_bbox(b));
         // An object on the layers that is in a graph written as a graph or in art cut to a clipping object
         // takes no check.
         let mut drawn_alone = HashSet::new();
@@ -3564,7 +3574,7 @@ impl Writer<'_> {
         if self.in_definition() || (self.hidden > 0 && !self.at_group()) || !n.visible {
             return 0;
         }
-        let Some(reach) = drawn_box(n, &self.doc.symbol_boxes()) else { return 0 };
+        let Some(reach) = comparison_box(n, &self.doc.symbol_boxes()) else { return 0 };
         crate::import::page_comparisons(&self.compared_pages(), Affine::scale(self.canvas_scale).transform_rect_bbox(reach))
     }
 
@@ -3577,7 +3587,7 @@ impl Writer<'_> {
         if self.hidden > 0 || !checked_image(orig) || crate::import::transform_copies(ap) > 0 || crate::import::stores_too_many(ap) {
             return 0;
         }
-        self.page_comparisons_of(&crate::import::without_raster_effects(orig, ap))
+        self.page_comparisons_of(orig)
     }
 
     /// Does the reader make as many comparisons with pages as `orig`, an image with a Warp or Transforms,
@@ -5208,8 +5218,8 @@ impl Writer<'_> {
             self.warn(super::on_path::ON_PATH);
         }
         let at_q = self.state;
-        // A group with Transform copies waits for a page comparison if the reader keeps its style.
-        // The reader then stops at the group. Its own mask is written outside this scope.
+        // The reader compares a group with Transform copies in a mask as a whole, including its
+        // members and their masks. The group's own mask is written outside this scope.
         let together = self.mask_members_compared_together;
         self.mask_members_compared_together |= self.mask_level.is_some_and(|(hidden, nest)| (hidden + 1, nest) == (self.hidden, self.nest))
             && self.mask_pages.contains_key(&orig.id)
