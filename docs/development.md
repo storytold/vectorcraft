@@ -825,6 +825,7 @@ When nothing the user can see is lost, or another command warned already, write 
 | The host services `reveal`, `open_file`, `open_file_url`, `open_in_photocraft` and `open_in_application`, the open and reveal functions of `craft::platform::open`, and `std::process::Command::new` in the interface | `io::reveal_path`, `io::open_in_app` or `io::open_original`, which refuse a control request |
 | `io::file_url` in `ui-egui` and `ui-dialogs`, for a file to open in the browser | `io::save::view_written` in `ui-egui`, which opens a written file only for a person; a dialog leaves the opening to `ui-egui` |
 | `RandomState::new`, `RandomState::default` of the standard library | `getrandom::fill` or `getrandom::u64`. In the web app `RandomState` has the same keys at each load, and it reports no error when the system has no random numbers |
+| `d.reid(node)` in the commands of the engine and in `crates/addons`, `crates/flatten` and `crates/graph` | `d.reid_with_connectors(node)`, `d.reid_connector_parts(parts)` for objects copied together or `d.reid_drawn(art)` for drawn art, which attach the connectors in the copy to the objects copied with them. Copies of one path, image or type object are in `keeps` |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 

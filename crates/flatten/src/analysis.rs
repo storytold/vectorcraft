@@ -2474,7 +2474,7 @@ fn outline_text_as(
             (art, text, dropped)
         }
     };
-    let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid_drawn(outlines) };
     let painted = if region { vec![] } else { vec![outlines.clone()] };
     finish(&mut outlines);
     let out = OutlinedInPlace { wrap_dropped, id: outlines.id, painted, moved: None };
@@ -3017,7 +3017,7 @@ fn settle_piece(
             sources.push((c.id, t.first_para_continues));
         }
     });
-    *piece = d.reid(piece);
+    *piece = d.reid_drawn(piece.clone());
     pair(piece, &mut sources.into_iter(), &mut out.copies);
     out.art.push(piece.id);
     Ok(())
@@ -3112,7 +3112,8 @@ fn outline_parts(
         } else if c.id == text.id {
             let region = clip_at == Some(i);
             let outlines = if region { None } else { outline(d, c) };
-            let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
+            let outlines = outlines.unwrap_or_else(|| Node::clone(c));
+            let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid_drawn(outlines) };
             // Lay out the text piece as part of the original paragraph.
             if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
                 t.first_para_continues = source.first_para_continues;

@@ -592,16 +592,26 @@ fn unit_contents(d: &mut Document, unit: NodeId, lists: Vec<(NodeId, Option<Vec<
             runs.entry(*g).or_insert((k, k)).1 = k;
         }
     }
-    let mut out = vec![];
+    // The members that stay are copied together, so a connector stays attached to one in another part.
+    // `order`: what each part made, and how many of the copies are its.
+    let mut stay: Vec<Arc<Node>> = vec![];
+    let mut order = vec![];
     for (k, part) in parts.into_iter().enumerate() {
         match part {
-            UnitPart::Made(list) => out.extend(list),
+            UnitPart::Made(list) => order.push((list, 0)),
             UnitPart::Kept(kept) => {
                 let paints = |g: NodeId| runs.get(&g).map_or((true, true), |(first, last)| (*first == k, *last == k));
                 let copies = clipped_copies(d, &kept, 0, &paints);
-                out.extend(copies.iter().map(|n| d.reid(n)));
+                order.push((vec![], copies.len()));
+                stay.extend(copies.into_iter().map(Arc::new));
             }
         }
+    }
+    let mut copies = d.reid_connector_parts(&stay).into_iter();
+    let mut out = vec![];
+    for (made, count) in order {
+        out.extend(made);
+        out.extend(copies.by_ref().take(count));
     }
     out
 }

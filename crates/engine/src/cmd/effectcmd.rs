@@ -2719,6 +2719,7 @@ fn expand_node_except(
     // An operation around the object takes the shapes from its art that it took from it live.
     let _marks = super::intertwine::marks_around(d, id);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
+    let next = d.peek_next_id();
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
@@ -2761,6 +2762,7 @@ fn expand_node_except(
             (id, m)
         }
     };
+    let first = out.len();
     out.extend(listed.into_iter().map(|(id, _)| id));
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
@@ -2771,10 +2773,50 @@ fn expand_node_except(
         }
         // The Pathfinder effects that are left tell where the copies of raised members stay marked.
         effects::settle_raised_copies(&mut m);
+        settle_expanded_connectors(d, &mut m, (at, next), &mut out[first..], skip);
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
     }
+}
+
+/// Attach the connectors in `m`, art that takes the place of object `at` of `d`, to the objects of `m`.
+/// Art of a symbol instance has the ids of the symbol's own art, which every other instance expands with
+/// too: here its objects get ids of their own, in `listed` as well. `next` is the next id of `d` from
+/// before `m` was made. Art with a random Transform effect left keeps its ids, which seed the effect. The
+/// ends whose ports the art has moved are detached ([`Document::release_moved_connector_ends`]).
+fn settle_expanded_connectors(d: &mut Document, m: &mut Node, (at, next): (NodeId, u64), listed: &mut [NodeId], skip: &mut AppearanceSkip) {
+    let mut linked = false;
+    m.walk(&mut |n| linked |= n.extras().connector.is_some());
+    if !linked {
+        return;
+    }
+    let mut own = HashSet::new();
+    if let Some(n) = d.node(at) {
+        n.walk(&mut |n| {
+            own.insert(n.id);
+        });
+    }
+    let mut borrowed = HashSet::new();
+    m.walk(&mut |n| {
+        if n.id.0 < next && !own.contains(&n.id) {
+            borrowed.insert(n.id);
+        }
+    });
+    if !borrowed.is_empty() && !has_seeded(m) {
+        let sampled = (!skip.sampled.is_empty()).then_some(&skip.sampled);
+        let mut renamed = vec![];
+        effects::fresh_ids_with(d, m, &mut borrowed, sampled, &mut |old, new| renamed.push((old, new)));
+        for &(old, new) in &renamed {
+            skip.copied(old, new);
+        }
+        let renamed: HashMap<NodeId, NodeId> = renamed.into_iter().collect();
+        for id in listed {
+            *id = renamed.get(id).copied().unwrap_or(*id);
+        }
+    }
+    d.release_moved_connector_ends(m);
+    d.note_links(m);
 }
 
 /// Clip group `group` of `d` with only its clipping path expanded ([`expanded_node`]): the art it

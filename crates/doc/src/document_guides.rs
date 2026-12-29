@@ -15,10 +15,15 @@ struct ConnectorScopes {
 }
 
 impl ConnectorScopes {
-    // Preorder positions place each subtree in a contiguous range.
+    // Preorder positions place each subtree in a contiguous range. The pieces that an object's art holds
+    // under the object's own ID count with it as one occurrence.
     fn index(&mut self, source: &Node, copy: &Node) {
         let at = self.subtree_ends.len();
-        self.occurrences.entry(source.id).or_default().push((at, copy.id));
+        let occurrences = self.occurrences.entry(source.id).or_default();
+        let inside_same = occurrences.last().is_some_and(|&(pos, _)| self.subtree_ends[pos] == 0);
+        if !inside_same {
+            occurrences.push((at, copy.id));
+        }
         self.subtree_ends.push(0);
         if let (Some(a), Some(b)) = (source.children(), copy.children()) {
             for (source, copy) in a.iter().zip(b) {
@@ -47,12 +52,50 @@ impl ConnectorScopes {
         found
     }
 
+    /// Points the connectors of `n`, a tree that kept its shape while some of its nodes got new IDs, at
+    /// the new IDs of their targets. `source` is the tree with the IDs from before. A target that is not
+    /// in the tree stays.
+    fn follow(&mut self, source: &Node, n: &mut Node) {
+        let at = self.next;
+        self.next += 1;
+        let kept_id = source.id == n.id;
+        restore_connector(source, n, |id| match self.occurrences.get(&id) {
+            None => Some(id),
+            Some(targets) => self.target(at, source.id, id).or_else(|| (kept_id && targets.iter().any(|&(_, new)| new == id)).then_some(id)),
+        });
+        let group = matches!(source.kind, NodeKind::Group { .. });
+        if group {
+            self.groups.push(at..self.subtree_ends[at]);
+        }
+        if let (Some(a), Some(b)) = (source.children(), n.children_mut()) {
+            for (source, n) in a.iter().zip(b) {
+                self.follow(source, Arc::make_mut(n));
+            }
+        }
+        if group {
+            self.groups.pop();
+        }
+    }
+
     fn target(&self, at: usize, wire: NodeId, target: NodeId) -> Option<NodeId> {
         let wires = self.occurrences.get(&wire)?;
         let targets = self.occurrences.get(&target)?;
         if wires.len() == 1 && targets.len() == 1 {
             return Some(targets[0].1);
         }
+        self.in_smallest_group(at, wires, targets).or_else(|| {
+            // Copies next to each other without a group each: the second connector goes with the second target.
+            if wires.len() != targets.len() {
+                return None;
+            }
+            let place = wires.partition_point(|&(pos, _)| pos <= at).checked_sub(1)?;
+            targets.get(place).map(|&(_, id)| id)
+        })
+    }
+
+    /// The target in the smallest group around the connector at `at` that holds one, when that group
+    /// holds the connector and the target once each.
+    fn in_smallest_group(&self, at: usize, wires: &[(usize, NodeId)], targets: &[(usize, NodeId)]) -> Option<NodeId> {
         let split = targets.partition_point(|&(pos, _)| pos < at);
         let before = split.checked_sub(1).and_then(|i| targets.get(i));
         let after = targets.get(split);
@@ -73,8 +116,13 @@ fn unique_in_group(occurrences: &[(usize, NodeId)], group: &Range<usize>) -> Opt
     (group.contains(&pos) && !occurrences.get(first + 1).is_some_and(|(pos, _)| group.contains(pos))).then_some(id)
 }
 
+/// Gives `copy` the connector of `source`, attached to what `target` has for each object. A copy that is
+/// no open path, such as the outline of the connector's stroke, is no connector.
 fn restore_connector(source: &Node, copy: &mut Node, target: impl Fn(NodeId) -> Option<NodeId>) -> bool {
     let Some(mut connector) = source.extras().connector else { return false };
+    if !copy.path_data().and_then(|path| path.subpaths.first()).is_some_and(|part| !part.closed) {
+        return false;
+    }
     let was_fully_bound = connector.start.is_some() && connector.end.is_some();
     for binding in [&mut connector.start, &mut connector.end] {
         *binding = binding.and_then(|mut b| {
@@ -1117,12 +1165,80 @@ impl Document {
         copies
     }
 
-    /// Give drawn art fresh IDs under `id`, resolving repeated connector targets within their groups.
+    /// Fresh-ID copies of `placed`, which holds one copy or more of `parts`, each with a node for every
+    /// part. The connectors in each copy are attached to its own objects, whatever IDs `placed` has: one that
+    /// `parts` has is attached as there, and one made in the placed copy, as brush art is, as in that copy.
+    pub fn reid_placed_parts(&mut self, parts: &[Arc<Node>], placed: Vec<Node>) -> Vec<Node> {
+        let count = parts.len().max(1);
+        let placed: Vec<_> = placed.into_iter().map(Arc::new).collect();
+        let mut copies = Vec::with_capacity(placed.len());
+        for sources in placed.chunks(count) {
+            let mut copy = self.reid_connector_parts(sources);
+            self.restore_copied_connectors(parts, &mut copy, false);
+            parts.iter().zip(&mut copy).for_each(|(part, copy)| self.restore_mask_connectors(part, copy));
+            copies.append(&mut copy);
+        }
+        copies
+    }
+
+    /// Attaches the connectors in the opacity-mask art of `copy` and of everything in it to the objects of
+    /// that art, as `source`, the same tree, has them ([`Self::release_moved_connector_ends`]).
+    fn restore_mask_connectors(&mut self, source: &Node, copy: &mut Node) {
+        if let Some(from) = source.extras().mask.as_deref()
+            && let Some(mask) = copy.extras_if_any().and_then(|extras| extras.mask.as_deref_mut())
+        {
+            let art = Arc::make_mut(&mut mask.art);
+            self.restore_drawn_connectors(Node::clone(&from.art), art);
+            self.release_moved_connector_ends(art);
+            self.restore_mask_connectors(&from.art, art);
+        }
+        if let (Some(from), Some(to)) = (source.children(), copy.children_mut()) {
+            for (from, to) in from.iter().zip(to) {
+                self.restore_mask_connectors(from, Arc::make_mut(to));
+            }
+        }
+    }
+
+    /// Give drawn art fresh IDs, with `id` for its root ([`Self::reid_drawn`]).
     pub fn reid_drawn_with_connectors(&mut self, art: Node, id: NodeId) -> Node {
+        self.drawn_copy(art, Some(id))
+    }
+
+    /// Give drawn art fresh IDs, resolving repeated connector targets within their groups. An end that is
+    /// not at its port is detached ([`Self::release_moved_connector_ends`]).
+    pub fn reid_drawn(&mut self, art: Node) -> Node {
+        self.drawn_copy(art, None)
+    }
+
+    /// Restores a drawn copy's connectors from a source with the same tree structure, pairing nodes
+    /// by position and using the copy's IDs for the targets.
+    pub fn restore_drawn_connectors(&mut self, source: Node, copy: &mut Node) {
+        self.restore_copied_connectors(&[Arc::new(source)], std::slice::from_mut(copy), true);
+    }
+
+    fn drawn_copy(&mut self, art: Node, id: Option<NodeId>) -> Node {
         let mut copy = self.reid(&art);
-        copy.id = id;
-        self.restore_copied_connectors(&[Arc::new(art)], std::slice::from_mut(&mut copy), true);
+        copy.id = id.unwrap_or(copy.id);
+        self.restore_drawn_connectors(art, &mut copy);
+        self.release_moved_connector_ends(&mut copy);
         copy
+    }
+
+    /// Runs `rename`, which gives nodes of `art` new IDs and keeps the shape of its tree, and points the
+    /// connectors in `art` at the new IDs of the objects they are attached to. Where an ID was repeated,
+    /// a connector stays attached to the one in the smallest group that holds both. Connectors in
+    /// opacity-mask art stay as `rename` leaves them.
+    pub fn with_connectors_kept(&mut self, art: &mut Node, rename: impl FnOnce(&mut Document, &mut Node)) {
+        let mut linked = false;
+        art.walk(&mut |n| linked |= n.extras().connector.is_some());
+        let before = linked.then(|| art.clone());
+        rename(self, art);
+        if let Some(before) = before {
+            let mut scopes = ConnectorScopes::default();
+            scopes.index(&before, art);
+            scopes.follow(&before, art);
+            self.connectors = true;
+        }
     }
 
     fn restore_copied_connectors(&mut self, parts: &[Arc<Node>], copies: &mut [Node], drawn: bool) {

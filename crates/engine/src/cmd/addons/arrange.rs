@@ -457,8 +457,9 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(n) = d.node(top).cloned() else { return Ok(vec![]) };
         let mut items = Vec::with_capacity(xfs.len());
         for (id, xf) in &xfs {
-            let mut c = d.reid(&n);
+            let mut c = d.reid_with_connectors(&n);
             transform_node(&mut c, *xf, sc, true);
+            d.release_moved_connector_ends(&mut c);
             items.push((*id, vec![c]));
         }
         let out: Vec<NodeId> = items.iter().flat_map(|(_, c)| c.iter().map(|n| n.id)).collect();

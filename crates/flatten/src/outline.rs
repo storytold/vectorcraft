@@ -229,7 +229,7 @@ pub fn outlined_stroke(
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
-        let art = d.reid(&art);
+        let art = d.reid_drawn(art);
         let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {

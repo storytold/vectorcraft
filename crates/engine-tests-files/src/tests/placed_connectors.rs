@@ -35,7 +35,7 @@ fn linked_squares(path: &str) -> [NodeId; 2] {
 }
 
 /// The connectors in the art of object `root`.
-fn connectors(s: &Session, root: NodeId) -> Vec<(NodeId, Connector)> {
+pub(super) fn connectors(s: &Session, root: NodeId) -> Vec<(NodeId, Connector)> {
     let mut found = vec![];
     s.doc().unwrap().doc.node(root).unwrap().walk(&mut |n| found.extend(n.extras().connector.map(|c| (n.id, c))));
     found

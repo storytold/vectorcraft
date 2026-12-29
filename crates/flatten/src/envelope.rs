@@ -77,6 +77,7 @@ pub fn envelope_art(
     // Outlined type repeats its object's id on its pieces.
     let masks = (!foreign.is_empty()).then(|| foreign.clone());
     fresh_ids_with(d, &mut g, &mut foreign, masks.as_ref(), &mut |_, _| {});
+    d.release_moved_connector_ends(&mut g);
     Ok(g)
 }
 

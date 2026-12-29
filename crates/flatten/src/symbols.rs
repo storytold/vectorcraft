@@ -177,7 +177,7 @@ pub fn expands_as_drawn(inst: &Node) -> bool {
 /// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). With `incomplete`, an
 /// instance stays when a geometry effect in the art drawn for it could not be applied in full, which
 /// `incomplete` is set for. The connectors in drawn art keep their paths and the attachments whose
-/// ports the art has at their ends ([`Document::release_moved_connector_ends`]). → whether it was
+/// ports the art has at their ends ([`Document::reid_drawn_with_connectors`]). → whether it was
 /// replaced; `None` when it does not fit.
 pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incomplete: Option<&mut bool>) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
@@ -204,7 +204,6 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incom
     let mut art = d.reid_drawn_with_connectors(art, id);
     art.visible = inst.visible;
     art.locked = inst.locked;
-    d.release_moved_connector_ends(&mut art);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
     note_dropped(wrap_dropped);
     Ok(Some(true))

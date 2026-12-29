@@ -13,14 +13,14 @@ use crate::Session;
 use crate::tests_links::{Folder, save, session};
 
 /// `art` is two squares and a connector from the first to the second.
-fn assert_joined(art: &[Arc<Node>]) {
+pub(super) fn assert_joined(art: &[Arc<Node>]) {
     let [a, b, wire] = art else { panic!("two squares and a connector: {art:?}") };
     let connector = wire.extras().connector.expect("a connector");
     assert_eq!([connector.start, connector.end].map(|end| end.map(|end| end.object)), [Some(a.id), Some(b.id)]);
 }
 
 /// Pattern "Joints" of `s`, whose tile is two squares and an elbow connector between them.
-fn add_joints(s: &mut Session) {
+pub(super) fn add_joints(s: &mut Session) {
     s.edit("Pattern", |d, _| {
         let tile = linked_nodes(d);
         add_pattern(d, PatternDef::new("Joints", tile));
@@ -30,13 +30,13 @@ fn add_joints(s: &mut Session) {
 }
 
 /// Two squares of `s` and an elbow connector between them.
-fn linked_objects(s: &mut Session) -> [NodeId; 3] {
+pub(super) fn linked_objects(s: &mut Session) -> [NodeId; 3] {
     let (a, b) = (square(s, 40.0, 40.0), square(s, 240.0, 180.0));
     [a, b, connect(s, a, b, "elbow")]
 }
 
 /// The connector in the art of `root` starts at a square that takes its end along.
-fn assert_follows(s: &mut Session, root: NodeId) {
+pub(super) fn assert_follows(s: &mut Session, root: NodeId) {
     let (wire, [start, _]) = attached(s, root);
     let before = anchors(s, wire);
     moved_right(s, start, 5.0);
@@ -84,7 +84,7 @@ fn a_connector_in_a_recolored_pattern_stays_attached() {
 }
 
 /// The first leg of the connector `wire`, which has four corners, slants by 30°.
-fn assert_slanted(s: &Session, wire: NodeId) {
+pub(super) fn assert_slanted(s: &Session, wire: NodeId) {
     let legs = anchors(s, wire);
     assert_eq!(legs.len(), 4, "{legs:?}");
     let first = legs[1] - legs[0];

@@ -950,7 +950,7 @@ fn reid_inline_art(d: &mut Document, n: &mut Node) -> Result<()> {
     if n.extras().inline_art {
         let baked = vectorcraft_render::effects::try_whole_effects(|| super::expand::bake_seeded(d, n));
         let art = baked.ok().flatten().ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
-        *n = d.reid(&art);
+        *n = d.reid_drawn(art);
         return Ok(());
     }
     for c in n.children_mut().into_iter().flatten() {
