@@ -3077,9 +3077,10 @@ pub(crate) fn keep_laid_out_space(n: &mut Node, own: &(Arc<str>, Box<Affine>)) {
     }
 }
 
-/// Add transform `a` of `n` to the [`crate::StrokeLayer::brush_space`] of its brushed strokes.
-pub(crate) fn move_brush_spaces(n: &mut Node, a: Affine) {
-    if brushed_strokes(n).any(|s| s.brush_space.is_some()) {
+/// Add transform `a` of `n` to the [`crate::StrokeLayer::brush_space`] of its brushed strokes, unless
+/// `sc` keeps those as they are ([`crate::Scaling::keep_brush_spaces`]).
+pub(crate) fn move_brush_spaces(n: &mut Node, a: Affine, sc: &crate::Scaling) {
+    if !sc.keep_brush_spaces && brushed_strokes(n).any(|s| s.brush_space.is_some()) {
         strokes_mut(n).filter_map(|s| s.brush_space.as_deref_mut()).for_each(|space| *space = a * *space);
     }
 }
