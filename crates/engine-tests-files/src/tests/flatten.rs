@@ -3041,20 +3041,23 @@ fn flat_art_keeps_a_knockout_shape_that_follows_its_opacity() {
 #[test]
 fn art_split_in_a_knockout_group_keeps_a_knockout_shape() {
     let _settings = settings_lock();
-    let mut ids = vec![];
-    let mut s = session_with(|d| {
-        let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
-        let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
-        let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
-        red.knockout_shape = true;
-        ids = vec![blue.id, red.id];
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue), Arc::new(yellow), Arc::new(red)]);
-        group.knockout = vectorcraft_doc::Knockout::On;
-        vec![Arc::new(group)]
-    });
-    // The blue art, the yellow art, the red art over the blue art, and the red art alone.
-    let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 80.0)];
-    assert_flattens(&mut s, &ids, &ids[1..], false, &points, "a knockout group");
+    // At 0% opacity the yellow art still removes the blue art below it.
+    for opacity in [1.0, 0.0] {
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+            let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", opacity);
+            let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
+            red.knockout_shape = true;
+            ids = vec![blue.id, red.id];
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue), Arc::new(yellow), Arc::new(red)]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            vec![Arc::new(group)]
+        });
+        // The blue art, the yellow art, the red art over the blue art, and the red art alone.
+        let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 80.0)];
+        assert_flattens(&mut s, &ids, &ids[1..], false, &points, &format!("yellow art at opacity {opacity}"));
+    }
 }
 
 /// Art in a group with opacity, or in a layer with a Transform effect, below see-through art keeps the
