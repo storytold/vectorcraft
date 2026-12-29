@@ -14240,7 +14240,9 @@ object does not pass art that it overlaps and that is not a target, nor the fill
 that it overlaps, and it does not leave or enter a clip group, a clipping layer, or a layer or group with opacity, a blend
 mode, an opacity mask, effects, a fill or a stroke, except that flat art of clipped objects can go outside their clipping
 path. The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
-blends with the art below it stays with that art in an isolated layer or group. Without `preserveAlpha`, the flat art has
+blends with the art below it stays with that art in an isolated layer or group, and so does an object under art there that
+is not a target and blends with it. With `preserveAlpha`, an object that blends does not blend with targets that it is
+flattened apart from. Without `preserveAlpha`, the flat art has
 the fills of the clipping paths around its objects in it, so it can go over them. When a group has no such place, the
 topmost objects that have one flatten together, drawn over the fills and over the art below in the same kind of layer as
 its own layers draw it (over nothing with `preserveAlpha`), and the others are flattened on their own. Objects over a fill
