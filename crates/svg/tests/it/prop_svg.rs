@@ -1,28 +1,16 @@
-//! SVG export/import properties: never panics, always re-imports, and plain art survives the round
-//! trip visually (render comparison with a perceptual tolerance).
+//! SVG export/import properties: import never panics, and plain art survives the round trip visually
+//! (render comparison with a perceptual tolerance). The documents that take the engine to build, a
+//! rich one and random ones, are in vectorcraft-engine-tests-files (`tests/svg_round_trips.rs`).
 
 use craft_geom::{PathData, Rect, shapes};
 use proptest::prelude::*;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::Appearance;
-use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, export, import};
-use vectorcraft_testkit::fixtures::{self, DocBuilder, art_nodes};
+use vectorcraft_svg::{ExportOptions, export, import};
+use vectorcraft_testkit::fixtures::{DocBuilder, art_nodes};
 use vectorcraft_testkit::invariants::check_document;
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
-use vectorcraft_testkit::strategies::{arb_closed_shape, arb_ops, arb_path_data};
-
-fn all_options() -> Vec<ExportOptions> {
-    let mut v = vec![];
-    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
-        for (minify, decimals, object_ids, responsive) in
-            [(false, 3, ObjectIds::LayerNames, false), (true, 1, ObjectIds::Minimal, true), (false, 7, ObjectIds::Unique, true)]
-        {
-            v.push(ExportOptions { artboard: Some(0), styling, decimals, object_ids, minify, responsive, ..Default::default() });
-        }
-    }
-    v.push(ExportOptions { artboard: None, ..Default::default() });
-    v
-}
+use vectorcraft_testkit::strategies::{arb_closed_shape, arb_path_data};
 
 fn arb_color() -> impl Strategy<Value = Color> {
     (0u8..=255, 0u8..=255, 0u8..=255).prop_map(|(r, g, b)| Color::rgb8(r, g, b))
@@ -30,21 +18,6 @@ fn arb_color() -> impl Strategy<Value = Color> {
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, failure_persistence: None, ..ProptestConfig::default() })]
-
-    /// Documents from random editing export (all option combos) and re-import to valid documents.
-    #[test]
-    fn random_documents_export_and_reimport(ops in arb_ops(5..40)) {
-        let mut s = fixtures::session();
-        for op in &ops {
-            let _ = op.apply(&mut s);
-        }
-        let d = s.doc().unwrap().doc.clone();
-        for o in all_options() {
-            let svg = export(&d, &o);
-            let back = import(&svg).map_err(|e| TestCaseError::fail(format!("{o:?}: {e}\n{svg}")))?;
-            check_document(&back).map_err(TestCaseError::fail)?;
-        }
-    }
 
     /// Solid-filled shapes look the same after export → import.
     #[test]
@@ -140,20 +113,6 @@ fn filled_ellipse_on_the_artboard_edge_survives_visually() {
     assert!(svg.contains("<ellipse "), "{svg}");
     let back = import(&svg).unwrap();
     assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.002);
-}
-
-#[test]
-fn rich_fixture_exports_with_all_options() {
-    let s = fixtures::rich_session();
-    let d = s.doc().unwrap().doc.clone();
-    for o in all_options() {
-        let svg = export(&d, &o);
-        let back = import(&svg).unwrap_or_else(|e| panic!("{o:?}: {e}"));
-        check_document(&back).unwrap();
-        if o.minify {
-            assert!(!svg.contains("\n  "), "minified output is indented");
-        }
-    }
 }
 
 #[test]

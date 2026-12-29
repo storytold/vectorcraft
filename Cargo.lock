@@ -9645,7 +9645,7 @@ dependencies = [
  "vectorcraft-eps-read",
  "vectorcraft-pdf",
  "vectorcraft-render",
- "vectorcraft-testkit",
+ "vectorcraft-testkit-core",
  "vectorcraft-text",
 ]
 
@@ -9676,7 +9676,7 @@ dependencies = [
  "vectorcraft-metafile",
  "vectorcraft-pdf",
  "vectorcraft-render",
- "vectorcraft-testkit",
+ "vectorcraft-testkit-core",
  "vectorcraft-text",
  "vectorcraft-trace",
 ]
@@ -9926,7 +9926,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-pdf",
- "vectorcraft-testkit",
+ "vectorcraft-testkit-core",
  "vectorcraft-text",
 ]
 
@@ -10019,7 +10019,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-plugins",
- "vectorcraft-testkit",
+ "vectorcraft-testkit-core",
  "vectorcraft-text",
  "vello_common",
  "vello_cpu",
@@ -10086,7 +10086,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-render",
- "vectorcraft-testkit",
+ "vectorcraft-testkit-core",
  "vectorcraft-text",
 ]
 
@@ -10095,18 +10095,29 @@ name = "vectorcraft-testkit"
 version = "0.25.3"
 dependencies = [
  "craft-geom",
- "craft-image-codecs",
- "craft-testkit",
- "fax",
- "kurbo 0.13.1",
  "proptest",
  "serde_json",
- "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-format",
+ "vectorcraft-testkit-core",
+]
+
+[[package]]
+name = "vectorcraft-testkit-core"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-testkit",
+ "fax",
+ "serde_json",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-format",
  "vectorcraft-render",
  "vectorcraft-svg",
+ "vectorcraft-text",
 ]
 
 [[package]]

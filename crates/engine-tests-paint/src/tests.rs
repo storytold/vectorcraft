@@ -38,6 +38,7 @@ mod eyedropper;
 mod focal;
 mod freeform;
 mod gradient;
+mod gradient_text;
 mod gradpanel;
 mod gradpresets;
 mod gradspan;

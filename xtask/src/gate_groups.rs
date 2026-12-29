@@ -28,10 +28,11 @@ pub struct GateGroup {
 /// The groups in order. ci.yml's `shard-members` names their crates in the same order.
 ///
 /// In CI run 51994595077 of 2026-12-26 the library of vectorcraft-engine was ready after 10 minutes of
-/// the build, and that of vectorcraft-ui-egui 8 minutes later. Every group waits for the first when a
-/// change reaches it (`formats` through vectorcraft-testkit, a dev-dependency of its crates), and
-/// `interface`, `interface-tests` and `rest` also for the second. The test executables of vectorcraft-engine's and vectorcraft-ui-egui's own unit tests are the
-/// largest, so each of the two crates has a group without its test crates.
+/// the build, and that of vectorcraft-ui-egui 8 minutes later. Every group but `formats` waits for the
+/// first when a change reaches it, and `interface`, `interface-tests` and `rest` also for the second.
+/// The crates of `formats` take their test helpers from vectorcraft-testkit-core, which does not need
+/// the engine. The test executables of vectorcraft-engine's and vectorcraft-ui-egui's own unit tests are
+/// the largest, so each of the two crates has a group without its test crates.
 pub const GATE_GROUPS: &[GateGroup] = &[
     GateGroup { name: "interface", group: Group::Targets(&[(Targets::All, &["vectorcraft-ui-egui"])]) },
     GateGroup {
@@ -55,7 +56,8 @@ pub const GATE_GROUPS: &[GateGroup] = &[
             ],
         )]),
     },
-    // None of these crates needs vectorcraft-ui-egui.
+    // Neither these crates nor their tests need vectorcraft-engine or vectorcraft-ui-egui. A test
+    // that needs a session is in a vectorcraft-engine-tests crate.
     GateGroup {
         name: "formats",
         group: Group::Targets(&[(
@@ -360,9 +362,10 @@ mod tests {
     }
 
     /// The jobs' build times depend on this: the unit tests of the two large crates build apart from
-    /// their test crates, and three of the groups do not wait for the library of vectorcraft-ui-egui.
+    /// their test crates, three of the groups do not wait for the library of vectorcraft-ui-egui, and
+    /// one of the three does not wait for the library of vectorcraft-engine either.
     #[test]
-    fn the_large_crates_have_groups_of_their_own_and_three_groups_do_not_compile_the_interface() {
+    fn the_large_crates_have_groups_of_their_own_and_other_groups_do_not_compile_them() {
         let (meta, _) = real();
         let names = |group: &str| assigned(group).unwrap().into_iter().map(|m| m.name).collect::<Vec<_>>();
         assert_eq!((names("engine"), names("interface")), (vec!["vectorcraft-engine".to_owned()], vec!["vectorcraft-ui-egui".to_owned()]));
@@ -371,6 +374,7 @@ mod tests {
             let tested = names(group);
             let compiled = compiled(&meta, &tested);
             assert!(compiled.contains("vectorcraft-doc") && !compiled.contains("vectorcraft-ui-egui"), "{group}: {compiled:?}");
+            assert_eq!(compiled.contains("vectorcraft-engine"), group != "formats", "{group}: {compiled:?}");
         }
     }
 
