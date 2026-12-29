@@ -263,7 +263,7 @@ pub fn outlined_stroke(
         let art = match ink_layers(d, &g.gradient, true) {
             Some(InkLayers { layers, opacity: None, .. }) if layers.len() == 1 => meshes(d, &layers[0]),
             Some(InkLayers { layers, opacity, .. }) => {
-                let mut part = |d: &mut Document, g: &Gradient| {
+                let part = |d: &mut Document, g: &Gradient| {
                     let art = meshes(d, g).into_iter().map(Arc::new).collect();
                     Node::group(d.alloc_id(), art)
                 };
