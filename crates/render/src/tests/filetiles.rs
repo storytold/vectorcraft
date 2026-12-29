@@ -511,13 +511,16 @@ fn stack_tiles_reject_invalid_or_canceled_reads() {
             let bottom = || paint::StackFile { bytes: bottom.bytes.clone(), recolor: Vec::new() };
             assert_eq!(read(&[bottom(), different], 1), None);
             assert_eq!(read(&[bottom(), short], 1), None);
+            let lower = |files: &[paint::StackFile]| paint::decode_stack_tiles(files, &tints, 0, &[(1, 1)]).map(|made| made.len());
+            let short = file(upper.bytes[..upper.bytes.len() / 2].to_vec());
+            assert_eq!(lower(&[bottom(), short]), None, "cut short above the tile");
             let files = [bottom(), upper];
-            assert_eq!(read(&files, 1), Some(1));
+            assert_eq!([read(&files, 1), lower(&files)], [Some(1); 2]);
             assert_eq!(read(&files, 17), None);
             assert!(!paint::stack_tiles_fit(&files, 17, &tiles));
             let token = vectorcraft_doc::cancel::CancelToken::new();
             token.cancel();
-            assert_eq!(vectorcraft_doc::cancel::scope(&token, None, || read(&files, 1)), None);
+            assert_eq!(vectorcraft_doc::cancel::scope(&token, None, || [read(&files, 1), lower(&files)]), [None; 2]);
         })
     });
 }
@@ -914,6 +917,42 @@ fn places_in_files_stay_within_a_part_of_the_budget() {
     store.keep_restarts(&small, one.clone());
     store.keep_restarts(&files[0], places[0].clone());
     assert_eq!((store.restarts(&small).bytes(), store.restarts(&files[0]).bytes()), (one.bytes(), 0));
+    // The one place of a file whose two are over the limit stays.
+    let part = Arc::new(pattern(50));
+    let read = |to| {
+        let dec = craft_image_codecs::PngDecodeRows::new_streaming(&part[..], &craft_image_codecs::Limits::default()).unwrap();
+        let mut rows = dec.seek_rows(0, &craft_image_codecs::PngRestarts::new(images::FILE_RESTARTS)).unwrap();
+        while rows.row() < to {
+            rows.skip_row().unwrap();
+        }
+        rows.restarts().clone()
+    };
+    let (first, both) = (read(SIDE / 2), read(SIDE));
+    assert!((1..bytes).contains(&first.bytes()) && both.bytes() == bytes);
+    store.keep_restarts(&part, first.clone());
+    store.keep_restarts(&part, both);
+    assert_eq!(store.restarts(&part).bytes(), first.bytes());
+}
+
+/// Rows between the wanted tiles are passed over, and one that can't be read there fails the read.
+#[test]
+fn tiles_with_rows_between_them_are_read_together() {
+    let height = 2 * images::TILE + 100;
+    let img = image::RgbImage::from_fn(700, height, |x, y| image::Rgb(color(x, y, 51)));
+    let file = encoded(image::DynamicImage::ImageRgb8(img), image::ImageFormat::Png);
+    let read = |file: &[u8]| {
+        let file = Arc::new(file.to_vec());
+        rows_read(|| with_allowance(ALLOWANCE, || paint::decode_tiles(&file, &[(0, (0, 0)), (0, (0, 2))], &[], None)))
+    };
+    let (rows, made) = read(&file);
+    assert_eq!(rows, u64::from(height));
+    for (tile, top) in made.expect("read").iter().zip([0, 2 * images::TILE]) {
+        let c = tile.sample(3, 60);
+        assert_eq!([c.r, c.g, c.b], color(3, top + 60, 51));
+    }
+    // The file is cut in the rows between the tiles.
+    let (rows, made) = read(&file[..file.len() * 7 / 10]);
+    assert!((u64::from(images::TILE)..2 * u64::from(images::TILE)).contains(&rows) && made.is_none(), "after {rows} rows");
 }
 
 /// The tiles of a stack are made from the places kept in each of its files, and the frame's budget is
@@ -929,14 +968,16 @@ fn a_later_read_of_a_stack_starts_below_the_top_of_its_files() {
     };
     let charged = || paint::stack_pixels_read(&files, (SIDE, SIDE), 0, &[(1, 1)]).unwrap() / u64::from(SIDE);
     let side = u64::from(SIDE);
-    assert_eq!((read(6_000_000).0, charged()), (2 * side, 2 * side));
+    let (rows, from_top) = read(6_000_000);
+    assert_eq!((rows, charged()), (2 * side, 2 * side));
     // One of the two files has places.
     let one = || paint::decode_tiles(&files[0].bytes, &[(0, (1, 1))], &[], None).is_some();
     assert!(with_allowance(ALLOWANCE, || paint::with_decode_room(64 << 20, one)));
     let half = charged();
     assert!((side..side * 3 / 2).contains(&half), "{half} rows");
-    let (rows, from_top) = read(64 << 20);
+    let (rows, made) = read(64 << 20);
     assert_eq!((rows, charged()), (half, 2 * (half - side)));
+    assert!(colors(&made) == colors(&from_top));
     let (rows, made) = read(64 << 20);
     assert_eq!(rows, 2 * (half - side));
     assert!(colors(&made) == colors(&from_top));

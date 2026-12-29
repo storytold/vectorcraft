@@ -344,13 +344,17 @@ impl ImageStore {
     }
 
     /// Keep the places `made` that a read of `file` knows, beside those that other reads have found, and
-    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`]. Places of one file that are
-    /// over it alone aren't kept.
+    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`]. When the places of `file` would
+    /// be over it alone, `made` isn't kept.
     pub(crate) fn keep_restarts(&mut self, file: &Arc<Vec<u8>>, made: PngRestarts) {
-        let mut known = self.restarts(file);
+        let before = self.restarts(file);
+        let mut known = before.clone();
         known.merge(made);
+        if known.bytes() > self.budget / RESTARTS_SHARE {
+            known = before;
+        }
         self.restarts.retain(|(of, _)| of.strong_count() > 0 && of.as_ptr() != Arc::as_ptr(file));
-        if (1..=self.budget / RESTARTS_SHARE).contains(&known.bytes()) {
+        if known.bytes() > 0 {
             self.restarts.push((Arc::downgrade(file), known));
         }
         self.drop_restarts();

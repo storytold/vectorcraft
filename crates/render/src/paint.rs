@@ -431,11 +431,13 @@ pub(crate) enum Stencil {
 }
 
 /// The rows of a PNG file from the last place known above the wanted ones on
-/// ([`crate::images::ImageStore::restarts`]), or from the top. The places this read passes are kept for the
-/// next one, also when it ends early.
+/// ([`crate::images::ImageStore::restarts`]), or from the top. The places this read passes can be kept for
+/// the next one, also when it ends early.
 struct SeekRows<'a> {
     file: &'a Arc<Vec<u8>>,
     rows: craft_image_codecs::PngSeekRows<&'a [u8]>,
+    /// Whether the places this read passes are kept.
+    keep: bool,
 }
 
 impl<'a> SeekRows<'a> {
@@ -446,7 +448,7 @@ impl<'a> SeekRows<'a> {
     fn open(file: &'a Arc<Vec<u8>>, dec: &craft_image_codecs::PngDecodeRows<&'a [u8]>, first: u32, keep: bool) -> Option<Self> {
         let known = crate::images::store().restarts(file);
         let rows = dec.seek_rows(first, &known).ok()?;
-        Some(Self { file, rows: if keep { rows } else { rows.without_saving() } })
+        Some(Self { file, rows: if keep { rows } else { rows.without_saving() }, keep })
     }
 
     /// Pass over the rows above `row`. `None` when one can't be read or after a cancel.
@@ -478,7 +480,9 @@ impl<'a> SeekRows<'a> {
 
 impl Drop for SeekRows<'_> {
     fn drop(&mut self) {
-        crate::images::store().keep_restarts(self.file, self.rows.restarts().clone());
+        if self.keep {
+            crate::images::store().keep_restarts(self.file, self.rows.restarts().clone());
+        }
     }
 }
 
