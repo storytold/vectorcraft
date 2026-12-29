@@ -347,9 +347,16 @@ pub(super) struct TileClips<'o> {
     reach: Rect,
     /// The tiles from which the last region was asked for on, each run a half of the one before, and the
     /// region in the pattern's space that they can reach.
-    runs: Vec<(Range<usize>, Rc<PathData>)>,
-    /// A cut failed: this tile and the ones after it use the regions already made.
-    failed: bool,
+    runs: Vec<TileRun>,
+}
+
+/// Tiles of [`TileClips`] and the region they are cut to.
+struct TileRun {
+    tiles: Range<usize>,
+    region: Rc<PathData>,
+    /// The region couldn't be cut down to these tiles, so it is that of the run around them, and it isn't
+    /// cut down further.
+    uncut: bool,
 }
 
 impl<'o> TileClips<'o> {
@@ -361,27 +368,26 @@ impl<'o> TileClips<'o> {
         if !reach.is_finite() || !region.to_bezpath().bounding_box().is_finite() {
             return None;
         }
-        Some(Self { offsets, reach, runs: vec![(0..offsets.len(), Rc::new(region.clone()))], failed: false })
+        Some(Self { offsets, reach, runs: vec![TileRun { tiles: 0..offsets.len(), region: Rc::new(region.clone()), uncut: false }] })
     }
 
     /// The region that tile `i` is cut to, in the pattern's space. The tiles are asked for in their order.
     fn at(&mut self, i: usize) -> Option<&PathData> {
-        while self.runs.len() > 1 && self.runs.last().is_some_and(|(run, _)| !run.contains(&i)) {
+        while self.runs.len() > 1 && self.runs.last().is_some_and(|run| !run.tiles.contains(&i)) {
             self.runs.pop();
         }
-        while !self.failed
-            && let Some((run, region)) = self.runs.last()
-            && run.len() > 1
+        while let Some(TileRun { tiles, region, uncut: false }) = self.runs.last()
+            && tiles.len() > 1
             && anchor_count(&region.subpaths) > SMALL_TILE_CLIP
         {
-            let mid = run.start + run.len() / 2;
-            let half = if i < mid { run.start..mid } else { mid..run.end };
-            match self.cut_down(region, half.clone()) {
-                Some(part) => self.runs.push((half, part)),
-                None => self.failed = true,
-            }
+            let mid = tiles.start + tiles.len() / 2;
+            let half = if i < mid { tiles.start..mid } else { mid..tiles.end };
+            let part = self.cut_down(region, half.clone());
+            let uncut = part.is_none();
+            let region = part.unwrap_or_else(|| region.clone());
+            self.runs.push(TileRun { tiles: half, region, uncut });
         }
-        self.runs.last().map(|(_, region)| &**region)
+        self.runs.last().map(|run| &*run.region)
     }
 
     /// The part of `region` that the tiles `run` can reach. Returns `None` if the cut fails or drops a contour.
@@ -1272,6 +1278,93 @@ mod tests {
         }
         assert!(painted > 3, "{painted} tiles compared with art");
         assert!(held < 12 * POINTS, "{held} points for {} tiles", offsets.len());
+    }
+
+    /// Where cutting the shape down to a half of the tiles would drop a contour, that half is cut to the
+    /// whole shape, and the other half still to the parts it reaches.
+    #[test]
+    fn a_contour_too_thin_to_keep_leaves_only_the_tiles_around_it_uncut() {
+        // A comb in each of eight tiles in a row, and beside the first one a contour thinner than what a cut keeps.
+        let comb = |tile: usize| {
+            let x = tile as f64 * 10.0;
+            let mut points: Vec<Point> =
+                (0..40).map(|i| Point::new(x + 1.0 + f64::from(i) * 0.2, if i % 2 == 0 { 2.0 } else { 4.0 + f64::from(i) * 0.05 })).collect();
+            points.extend([Point::new(x + 9.0, 9.0), Point::new(x + 1.0, 9.0)]);
+            SubPath::polyline(&points, true)
+        };
+        let thin = shapes::rectangle(Rect::new(0.5, 2.0, 0.5 + 4e-5, 8.0));
+        let shape = PathData::new((0..8).map(comb).chain(thin.subpaths).collect());
+        let offsets: Vec<Vec2> = (0..8).map(|i| Vec2::new(f64::from(i) * 10.0, 0.0)).collect();
+        let mut clips = TileClips::new(&shape, Rect::new(0.0, 0.0, 10.0, 10.0), &offsets).unwrap();
+        let whole = anchor_count(&shape.subpaths);
+        let held: Vec<usize> = (0..8).map(|i| anchor_count(&clips.at(i).unwrap().subpaths)).collect();
+        assert_eq!(held[..4], [whole; 4]);
+        assert!(held[4..].iter().max().is_some_and(|most| *most <= SMALL_TILE_CLIP), "{held:?}");
+        assert!(held[4..].iter().min().is_some_and(|least| *least > 0), "{held:?}");
+    }
+
+    /// Where a tile's art can paint outside its measured box, the shape isn't cut down to the tiles: with
+    /// hidden art, a placed file, type without measured letters, and type or symbols in a symbol.
+    #[test]
+    fn only_a_tile_that_paints_in_its_measured_box_gives_the_box_of_its_letters() {
+        use vectorcraft_doc::{Effect, LinkInfo, PlacedDocument, Symbol, TextObject};
+
+        let square = || {
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let within = |n: Node| Node::group(NodeId(2), vec![Arc::new(square()), Arc::new(n)]);
+        let ink = Rect::new(-1.0, -8.0, 21.0, 3.0);
+        let text = |measured: bool| {
+            let mut t = TextObject::point(Point::new(10.0, 20.0), "Ag", Default::default());
+            let bounds = Rect::new(0.0, -8.0, 20.0, 2.0);
+            t.cached_bounds = Some(bounds);
+            t.cached_ink = measured.then_some((bounds, Some(ink)));
+            Node::new(NodeId(3), NodeKind::Text(Box::new(t)))
+        };
+        let instance = |symbol: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut hidden = square();
+        hidden.visible = false;
+        let mut moved = text(true);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/tile.vectorcraft"),
+            key: "tile".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let mut add = |name: String, art: Node| doc.symbols.push(Symbol { name, art: Arc::new(art), dynamic: false });
+        add("Square".into(), square());
+        add("Type".into(), text(true));
+        // In an instance of `Nested 8`, the instance of `Square` is in nine symbols.
+        add("Nested 0".into(), instance("Square"));
+        for i in 1..=8 {
+            add(format!("Nested {i}"), instance(&format!("Nested {}", i - 1)));
+        }
+        let lettered = Some(ink + Vec2::new(10.0, 20.0));
+        for (what, n, known, letters) in [
+            ("a square", square(), true, None),
+            ("type", text(true), true, lettered),
+            ("a symbol", instance("Square"), true, None),
+            ("symbols in one another", instance("Nested 0"), true, None),
+            ("hidden art", hidden, false, None),
+            ("a placed file", Node::new(NodeId(5), NodeKind::PlacedDocument(Box::new(placed))), false, None),
+            ("type that isn't measured", text(false), false, None),
+            ("type an effect moves", moved, false, None),
+            ("type in a symbol", instance("Type"), false, None),
+            ("symbols too deep in one another", instance("Nested 8"), false, None),
+        ] {
+            let mut found = None;
+            assert_eq!(add_letters(&doc, &within(n), (false, 0), &mut HashSet::new(), &mut found), known, "{what}");
+            assert_eq!(found.is_some(), letters.is_some(), "{what}");
+            if let (Some(found), Some(letters)) = (found, letters) {
+                assert!(found.contains_rect(letters), "{what}: {found:?} around {letters:?}");
+            }
+        }
     }
 
     /// A marked clipping path above the art of its group cuts that art away as one below it does.

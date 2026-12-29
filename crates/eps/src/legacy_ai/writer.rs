@@ -49,6 +49,15 @@ fn written_as_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
 }
 
+/// Whether `n`, something in it or a type path of these has a visible raster effect.
+fn holds_raster_effects(n: &Node) -> bool {
+    use std::ops::ControlFlow;
+    let has = |n: &Node| {
+        vectorcraft_effects::has_raster_effects(n) || n.type_path_shape().is_some_and(|frame| vectorcraft_effects::has_raster_effects(&frame))
+    };
+    n.try_walk(&mut |n| if has(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
 fn has_transparency(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
@@ -468,19 +477,40 @@ impl<'a> Writer<'a> {
             vectorcraft_effects::raster_effects_draw(doc, n, drawn, left, &mut art)
         };
         own || n.type_path_shape().is_some_and(|frame| self.has_raster_effects(&frame))
-            || (vectorcraft_doc::live::is_live(n) && self.members_have_raster_effects(n))
+            || (vectorcraft_doc::live::is_live(n) && (self.members_have_raster_effects(n) || self.steps_have_raster_effects(n)))
     }
 
     /// [`Self::has_raster_effects`] for the art in `n`, part of a live object. Art that isn't written is
     /// passed over.
     fn members_have_raster_effects(&mut self, n: &Node) -> bool {
         let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
-        n.children().into_iter().flatten().any(|c| {
-            (c.visible || hidden)
-                && c.opacity > 0.0
-                && (self.has_raster_effects(c)
-                    || (matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.members_have_raster_effects(c)))
-        })
+        n.children().into_iter().flatten().any(|c| (c.visible || hidden) && self.member_has_raster_effects(c))
+    }
+
+    /// [`Self::has_raster_effects`] for `n`, art of a live object, and what is in it.
+    fn member_has_raster_effects(&mut self, n: &Node) -> bool {
+        n.opacity > 0.0
+            && (self.has_raster_effects(n)
+                || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.members_have_raster_effects(n)))
+    }
+
+    /// [`Self::has_raster_effects`] for the steps of `n`, when it is a blend: they are drawn also between
+    /// keys that are hidden or at 0% opacity, with the effects of those keys.
+    fn steps_have_raster_effects(&mut self, n: &Node) -> bool {
+        let NodeKind::Blend { children: keys, spec } = &n.kind else { return false };
+        // Steps are made only when a key can give them such an effect.
+        if !keys.iter().any(|key| holds_raster_effects(key)) {
+            return false;
+        }
+        let mut left = self.look_left;
+        let found = vectorcraft_effects::any_blend_step(keys, spec, &mut left, &mut |step, left| {
+            self.look_left = *left;
+            let found = self.member_has_raster_effects(step);
+            *left = self.look_left;
+            found
+        });
+        self.look_left = left;
+        found
     }
 
     /// One object (inside a container locked when `locked`).

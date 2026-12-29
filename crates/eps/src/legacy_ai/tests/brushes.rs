@@ -5,7 +5,10 @@ use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType, pattern_paint};
 use vectorcraft_doc::{Document, Node, NodeKind, RepeatSpec, Symbol};
 
-use super::{Affine, Arc, DEEP_ART, LegacyAiOptions, MAX_NEST, Paint, RASTER_FX, Rect, STROKES, Writer, export_legacy_ai, red, shape, shapes, write};
+use super::{
+    Affine, Arc, DEEP_ART, HiddenObjects, LegacyAiOptions, MAX_NEST, Paint, RASTER_FX, Rect, STROKES, Writer, export_legacy_ai, red, shape, shapes,
+    write,
+};
 use crate::brush_samples::{brushed, place, put, with_nibs};
 
 /// The live objects that [`live`] makes.
@@ -179,6 +182,42 @@ fn a_lost_shadow_in_a_sublayer_of_a_repeat_is_warned_about_only_when_it_draws() 
         put(&mut doc, outer);
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), warned, "{:?}", out.warnings);
+    }
+}
+
+/// The steps of a blend of repeats are drawn also between hidden repeats, which a file without hidden
+/// objects leaves out, and next to one at 0% opacity. They lose the shadow of the nearer repeat with a
+/// warning, unless they have no opacity.
+#[test]
+fn a_lost_shadow_on_the_steps_between_hidden_or_clear_live_objects_is_warned_about() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    for (visible, opacities, shadow, warned) in
+        [(false, [1.0, 1.0], true, true), (false, [1.0, 1.0], false, false), (true, [0.0, 1.0], true, true), (true, [0.0, 0.0], true, false)]
+    {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut keys = vec![];
+        for (at, opacity) in [0.0, 100.0].into_iter().zip(opacities) {
+            let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0 + at, 20.0, 40.0 + at, 40.0)), red(), Paint::None);
+            let mut key = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square)], 5.0, 5.0)));
+            key.visible = visible;
+            key.opacity = opacity;
+            // Only the first key has the shadow.
+            if at == 0.0 {
+                let mut effect = super::effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0}));
+                effect.visible = shadow;
+                key.appearance.effects.push(effect);
+            }
+            keys.push(Arc::new(key));
+        }
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..BlendSpec::default() };
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(blend)], 5.0, 5.0)));
+        put(&mut doc, repeat);
+        let options = LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() };
+        let out = export_legacy_ai(&doc, &options).unwrap();
+        let what = format!("visible: {visible}, opacities {opacities:?}, shadow: {shadow}");
+        assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), warned, "{what}: {:?}", out.warnings);
     }
 }
 
