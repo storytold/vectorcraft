@@ -27049,6 +27049,7 @@ and strikethrough bars, its strokes and its frame do not widen the clip. Letters
 wind in opposite directions, or of one that winds both ways and another, overlap, so spots open in the live type stay open. When such type paints, what it paints becomes
 art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
 group, the fills inside it behind the clipped art, and the strokes over it. The frame is a path, grouped with the type's effects when present.
+The fills and strokes of type without glyphs, underline or strikethrough bars add no object.
 `ids` then lists those pieces too. Non-projected clipping type with visible geometry effects of its own becomes
 paths of the letters of its runs, without its bars, that paint nothing and keep
 the type's id and its effects, live. Type in perspective that is not outlined on its plane becomes one path of the

@@ -1290,6 +1290,104 @@ fn outlining_a_hidden_clipping_frame_keeps_its_paint_hidden() {
     same_look("outlined hidden frame", &before, &picture(doc)).unwrap();
 }
 
+/// Take the underline and strikethrough of `t` off, which draw under spaces too.
+fn without_bars(t: &mut TextObject) {
+    for r in &mut t.runs {
+        (r.style.underline, r.style.strikethrough) = (false, false);
+    }
+}
+
+/// The number of groups in `n` that hold no objects.
+fn empty_groups(n: &Node) -> usize {
+    let mut empty = 0;
+    n.walk(&mut |c| empty += usize::from(c.children().is_some_and(|members| members.is_empty())));
+    empty
+}
+
+/// The fill and stroke of clipping type without letters add no object in Create Outlines and Flatten
+/// Transparency: the clip group keeps its two members, or becomes the type's painted frame and the clip group.
+#[test]
+fn outlining_clipping_type_without_letters_adds_no_empty_group() {
+    fn filled(t: &mut TextObject) {
+        painted(t);
+        without_bars(t);
+    }
+    fn filled_and_framed(t: &mut TextObject) {
+        framed(t);
+        without_bars(t);
+    }
+    let _fonts = adding_fonts();
+    let kinds: [(&str, Change, bool, Option<&str>); 3] =
+        [("filled", filled, false, None), ("framed", filled_and_framed, true, None), ("filled in a group", filled, false, Some("group"))];
+    for (name, change, frame, holder) in kinds {
+        for (flattens, effect) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("{name}, flattens {flattens}, effect {effect}");
+            let (mut s, mask) = type_clip(change, frame, holder, false);
+            let text = the_type(&s.doc().unwrap().doc);
+            s.execute("text.setText", &json!({"ids": [text.0], "text": "  "})).unwrap();
+            assert!(s.doc().unwrap().doc.node(text).unwrap().paints_as_clip(), "{what}: the spaces have a fill and a stroke");
+            if effect {
+                s.execute("effect.apply", &json!({"ids": [text.0], "effect": "distort.transform", "params": {"moveH": 30.0}, "item": null})).unwrap();
+            }
+            let before = picture(&s.doc().unwrap().doc);
+            if flattens {
+                s.execute("object.flattenTransparency", &json!({"ids": [mask.0], "textToOutlines": true})).unwrap();
+            } else {
+                create_outlines(&mut s, mask, &what);
+            }
+            let doc = &s.doc().unwrap().doc;
+            vectorcraft_testkit::invariants::check_document(doc).unwrap();
+            let n = doc.node(mask).unwrap();
+            assert!(outlined(n), "{what}");
+            assert_eq!(empty_groups(n), 0, "{what}");
+            assert_eq!((n.children().unwrap().len(), n.clips()), (2, !frame), "{what}");
+            same_look(&what, &before, &picture(doc)).unwrap();
+        }
+    }
+}
+
+/// A frame without letters in a painted story that clips adds no empty group when the story is
+/// outlined, and stays type, with its paint, when only the other frame is.
+#[test]
+fn outlining_a_clipping_story_with_a_frame_without_letters_adds_no_empty_group() {
+    let _fonts = adding_fonts();
+    let kinds: [(&str, Change); 2] = [("painted", painted), ("framed", framed)];
+    for (name, change) in kinds {
+        for how in ["clip group", "one frame", "flatten"] {
+            let what = format!("{name}, {how}");
+            let (mut s, mask, [first, blank]) = story_clip(change);
+            s.edit("Empty the second frame", |d, _| {
+                d.text_threads.clear();
+                let Some(NodeKind::Text(t)) = d.node_mut(blank).map(|n| &mut n.kind) else { panic!("type") };
+                without_bars(t);
+                for r in &mut t.runs {
+                    r.text = " ".into();
+                }
+                t.cached_bounds = None;
+                Ok(())
+            })
+            .unwrap();
+            assert!(s.doc().unwrap().doc.node(blank).unwrap().paints_as_clip(), "{what}: the spaces have a fill and a stroke");
+            let before = picture(&s.doc().unwrap().doc);
+            match how {
+                "clip group" => drop(create_outlines(&mut s, mask, &what)),
+                "one frame" => {
+                    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+                    s.execute("type.createOutlines", &json!({})).unwrap();
+                }
+                _ => drop(s.execute("object.flattenTransparency", &json!({"ids": [mask.0], "textToOutlines": true})).unwrap()),
+            }
+            let doc = &s.doc().unwrap().doc;
+            vectorcraft_testkit::invariants::check_document(doc).unwrap();
+            let mut left = vec![];
+            doc.walk(|n| left.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+            assert_eq!(left, if how == "one frame" { vec![blank] } else { vec![] }, "{what}");
+            assert_eq!(empty_groups(doc.node(mask).unwrap()), 0, "{what}");
+            same_look(&what, &before, &picture(doc)).unwrap();
+        }
+    }
+}
+
 #[test]
 fn creating_outlines_of_one_overlapping_clipping_frame_requires_all_linked_type() {
     let _fonts = adding_fonts();
