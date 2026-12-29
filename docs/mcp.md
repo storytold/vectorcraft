@@ -3568,7 +3568,7 @@ absolute paths) stay linked images (see Linked images); SVG files and `data:` SV
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
 A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
 a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
-the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
+the files in the filters of all objects take at most 64 MB for each chunk of the SVG (see the import limits below). A filter whose files are elsewhere, can't be read, aren't
 raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
 A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
 (`icons.svg#leaf`). A link without a fragment (`icon.svg`) shows the whole file, in the `width` and `height` of the
@@ -3593,6 +3593,18 @@ does not count toward the limit below. An image with `visibility="hidden"` is no
 be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
 other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
 others give no warning.
+An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of copied styles, 50,000,000 selector tests, 256 SVG
+images, 256 MB of filters copied into the objects' effects, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each chunk:
+64 MB of the SVG's text or 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
+for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. The style
+sheets of an SVG may have 4,000,000 parts (selectors, declarations and values) in all, and as many declarations when each counts once
+for every selector of its rule: a rule with 2,001 selectors and 2,000 declarations is past that. Each `style` attribute may have
+4,000,000 parts too. These two limits hold for a whole SVG, and an SVG image is counted alone. Installed memory or a container's memory limit can lower the element limit.
+Beyond one chunk's limits, only elements, objects made by converting patterns, masks, clip paths, filters, and markers, copied styles,
+and text or bytes kept in memory require free memory. Selector tests, the count of imported objects, and image counts use the
+per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
+`there isn't enough memory to read the file`, or an image or an object's filters are left out with a warning, or text shown through `<use>` elements comes in
+without the properties the `<use>` passes on, with a warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
@@ -4425,7 +4437,7 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty). Where a page paints shown layers in turns and their art overlaps, they stack in an order that
+(layers and sublayers that the pages mark but draw nothing in come in empty). Where a page paints shown layers in turns and their art overlaps, they stack in an order that
 keeps how it looks, with sublayers between the art of their layer; when no order of the shown layers does that, or there are too many objects
 to compare, they stay as marked and the import warns with the names of the layers. Hidden layers alone cause no new order and no warning:
 their art keeps its order only where the shown layers and the limit on comparisons allow it, so it can be stacked in another order than in
@@ -4434,6 +4446,9 @@ listed under one that is off, or that doesn't print, comes in on a layer of that
 Art that a group draws inside content that doesn't print comes in on a layer of that group that doesn't print.
 Where the file's layer order already lists that group under a visible layer that doesn't print, it comes in on the group's own sublayer there,
 which the layer round it keeps out of prints.
+Art that a membership dictionary shows comes in on the layer of the first group that is on in its visibility expression, where groups
+under a `/Not` don't count, or in its `/OCGs` when it has no valid expression. It stays on the layer of the art round it when no such
+group is on, and when its policy is `AnyOff` or `AllOff`.
 Art of a form or image whose own group (or membership dictionary) doesn't print comes in the same way, also when nothing
 round it is marked; one whose own group has a view state that is off comes in on the hidden layer of that group. One whose own
 group leaves it as the art round it shows and prints stays on that art's layer, and so does one that a membership dictionary
@@ -10596,7 +10611,8 @@ the area's corners reach along its line. An angled artboard guide that misses it
 one of its corners has no line to release and stays a ruler guide. `count` is the number of guides released. `skipped`
 counts selected or indexed ruler guides without a line to release. If the command skips guides and releases none, it
 returns an error that the selected guides have no line on their artboards to release. `index` and `ids` are refused while
-guides are locked. The release is one undo step, and the released paths are selected. With the Selection, Direct Selection or Group
+guides are locked. The release is one undo step, and the released paths are selected, except hidden or locked ones and, in
+isolation mode, those outside the isolated object. With the Selection, Direct Selection or Group
 Selection tool, a double-click with Cmd/Ctrl and Shift held releases the ruler guide or guide path under the pointer
 (`pointer_gesture` with a `doubleclick` event and `mods: {cmd: true, shift: true}`), unless guides are hidden or
 locked.
@@ -14366,10 +14382,13 @@ sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
-edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels, keep
-their fades. The rest of the art in the same image then has smooth edges too. When the command outlines type or replaces a symbol instance with its
-art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
-the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
+edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels or
+with an image as their opacity mask, keep their fades, also in the tiles of a pattern. A path or type that fades by an
+opacity mask still gets a hard edge. When a
+raster effect or image keeps its fade, the rest of the art in the same flattened image has smooth edges too. When the
+command outlines type or replaces a symbol instance with its art, type and instances on a perspective plane become the
+art drawn on the plane, their geometry effects applied before the projection. Type that is the clipping path of a group
+or layer, or in it, still clips by its glyph outlines alone
 (flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
 painted frame do not clip. What type that is itself the clipping path paints becomes art of that group or layer.
 When `textToOutlines` changes selected source text outside a clipping path in a Radial Repeat, Grid Repeat, or
@@ -14700,7 +14719,8 @@ Repeat Expand leaves nested Repeats live and keeps their placed samples through 
 If the edit's automatic Text Wrap passes exceed their shared work limit, the edit is refused and the previous artwork is restored.
 Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
 or with visible effects on their own fills or strokes stay linked, and so do those in a clipping path, where a symbol
-instance adds nothing to the region. Both commands return their IDs, including copies
+instance adds nothing to the region, and those in a group whose own fill or stroke would paint their art and can't
+become paths. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
 final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
 itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
@@ -15196,7 +15216,8 @@ A trap of one solid color into another only adds ink to the art it is made from.
 gray and has as much of one of its inks, the trap is a process color with the most of each ink that either has. Where
 that color is RGB or Lab, or the art below shows through its fill or object or Feather fades it, the trap leaves such an ink out. An object that another raster effect changes gets no solid trap on it, as its ink is not known. An edge where the trap adds nothing gets none: between yellow
 and a red with as much yellow, unless `reverseTraps` spreads the red, and one with paper white either way. A trap of an
-RGB or Lab color keeps its own color, because its plates depend on the conversion. On an object that overprints or that the art below shows through, a trap
+RGB or Lab color keeps its own color, because its plates depend on the conversion. A spot swatch named exactly `Cyan`,
+`Magenta`, `Yellow` or `Black` counts as that process ink at its tint, whatever color it has. On an object that overprints or that the art below shows through, a trap
 keeps clear of the objects below it that have more of an ink, and of those whose ink mixes there by Multiply or another
 blend mode or that a raster effect changes, but the command looks only at the selected ones. The command goes by the order of the objects also in an Intertwine group, and by the color of a fill without the color adjustments of the object. An object at 0% opacity takes no part. Isolate Blending is not
 taken into account: an object that overprints in a group with it counts as showing the art below that group, so a trap on it can be left out. The live effect doesn't tell apart what a group with opacity or a blend mode
@@ -15231,7 +15252,7 @@ With the effect, that is the one an Intertwine raises over the other wherever th
 in the stack.
 `reverseTraps` turns each of these around, but a color or gradient does not spread where it has a rich black along the
 edge. Two fills make no trap when they have the same colors along the edge, from the same swatches in the same
-amounts: a spot color still traps next to a process color that looks the same. With
+amounts: a spot color with a plate of its own still traps next to a process color that looks the same. With
 `trapsWithProcessColor` the spot color does not spread into such a color, as its process inks are there already. Two objects painted
 with one gradient at one place make none either, because the trap would have the colors that are there already. A conic
 gradient whose start ray runs along the edge is read on that ray. Objects without a fill or filled with
@@ -15757,7 +15778,12 @@ a shadow or outer glow has one, each fill and stroke becomes an object or an ima
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
 stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
 fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
-result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). When a Transform effect moves the image
+result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). `file.print` and EMF, WMF and PICT export give it
+too, and each output gives it only for images it writes: not for a symbol or pattern that nothing uses, nor for art on
+artboards it leaves out. Where letters that run opposite ways overlap, the outlines of type give each run of its own
+fills or strokes a path of its own. When these paths pass 2,000,000 path elements, its fills and strokes share the
+outline that strokes follow, and the area where the letters overlap can fill differently (also VectorCraft's own rule).
+When a Transform effect moves the image
 of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
 strokes, or a shadow or glow beside that image. When the copies of a live object carry raster effects, listed before the
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
@@ -15860,6 +15886,17 @@ The fills and strokes of a group or layer can paint other shapes once Object exp
 or live object in it. Expand then makes paths of them among the members first. When it can't, because the group is not
 selected or its effects reshape its members, those objects stay live: `leftLive` lists their IDs and `warning` gives the
 reason, which is the error when nothing else changes (VectorCraft's own rule).
+The commands that replace chosen objects do the same for each group or layer around one, selected or not:
+`symbol.breakLink`, `links.embed` for placed documents, `object.blend.expand`, `object.repeat.expand`, and
+`object.path.outlineStroke` and Expand's `stroke` for paths with strokes. The fills and strokes can't become paths when an
+effect reshapes the members of the group, when one of them has a Transform effect with random values, in a graph,
+Shaper or plug-in group, in a blend, in a dynamic symbol being edited while its instances have appearance changes, or when
+the paths would be more objects than a command can make. The objects then stay as they are: `leftLive` lists their IDs
+and `warning` (`warnings` of `links.embed`) gives the reason, which is the error when nothing else changes. In the stored art
+of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.embed` in stored art such as a symbol's,
+and `object.flattenTransparency` where it outlines strokes or takes objects apart, make the paths too, but replace the
+objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
+Hidden effects of the group stay on it, hidden.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -23223,7 +23260,7 @@ unit to the host's, as a symbol named after the reference; its layers, linetypes
 `<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
 renamed: art on it takes the layer of the insert that places the reference. References nest up to
 8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
-drawing, are not followed. There is no limit on the number of referenced drawings while there is free memory. A DWG still has an 8 GiB size limit.
+drawing, are not followed. There is no limit on the number of referenced drawings while there is free memory.
 Aliases share a read when they name the same version of a file. The entities of a large drawing are read again in batches for each alias. With less than about 2.5 GiB free, the next
 file can have what remains of 256 MiB for all of them, or one eighth of the free memory after reserving 512 MiB where that is more. The references of a drawing that is referenced again
 are followed again, up to 64 drawings and 256 lookups for the imported drawing and for each referenced file read; the rest are left out with a warning.
@@ -23267,11 +23304,13 @@ same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 6
 Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates (`.dwt`, format `dwt`) too, except
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
-a damaged file stops that copy, not the app; it gives up after 30 minutes. A drawing's DXF can take 8 GiB for
-each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused when it does not fit in the free memory, and one over 8 GiB is always refused. A DXF over 64 MiB goes to a temporary file, and the
+a damaged file stops that copy, not the app; it gives up after 30 minutes for each 512 MiB of the DWG. A drawing's DXF can take 8 GiB for
+each 512 MiB of the DWG, and one that would pass that is refused. A DWG over 512 MiB is refused if it doesn't fit in free memory with 512 MiB to spare.
+It is also refused if the amount of free memory can't be read. The reader skips any section larger than 1 GiB when unpacked.
+If the objects section exceeds that limit, the DWG is refused. A DXF over 64 MiB goes to a temporary file, and the
 conversion stops with an error when the disk of the temporary files has no room for it. Export to DWG refuses a DXF past the limit the free
-memory gives: a sixteenth of it, with the memory the program holds counted as free too, from 1 GiB to 8 GiB (1 GiB in
-32-bit builds). For export the free memory is read on Linux only, and on other systems the limit is 1 GiB. On every system the
+memory gives: a sixteenth of it, with the memory the program holds counted as free too, and at least 1 GiB (1 GiB in
+32-bit builds). For export the free memory is read on Linux, macOS and Windows, and on other systems the limit is 1 GiB. An exported DWG can take up to 2 GiB. On every system the
 environment variable `CADCRAFT_MEMORY_GB`, when set to a positive number, is the free memory in gigabytes to use for
 export, which then adds nothing for the memory the program holds. What the conversion skips (objects of types it can't
 read) is listed in `warnings`; the fills and
@@ -23518,8 +23557,9 @@ slices has an area, and `object.slice.combine` leaves a slice without an area as
 one. `object.slice.move` moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides
 is on; one in a group moves with its group. `object.slice.release` of one visible, unlocked layer leaves the layer
 targeted. In isolation mode a layer that is not inside the isolated layer is not targeted: only its visible, unlocked art
-inside the isolated layer ends up selected, and nothing does when a group is isolated. The slice of a symbol instance,
-or of a layer that holds one, covers the symbol's art.
+inside the isolated layer ends up selected, and nothing does when a group is isolated. A released object that is hidden,
+locked or outside the isolated object is not selected, and neither is the isolated group itself. The slice of a symbol
+instance, or of a layer that holds one, covers the symbol's art.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
@@ -24186,8 +24226,9 @@ picture" once for all such images.
 An import of an EMF, WMF, PICT or CGM file makes up to 1,048,576 objects for each 4 MB of the file, and reads up to
 16,777,216 pixels of brush tiles into patterns for each 4 MB. It leaves out the objects past the limit with a warning,
 and fills with a tile's average color past the limit of pixels. In the web app these limits hold for the whole file. The
-readers of these formats also have limits on what one file may hold, and a warning says when a file reached one. A file
-that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
+readers of these formats also have limits on what they read of one file, such as the number of records, and a warning
+says when a file reached one. These limits hold for each 4 MB too, and for the whole file in the web app and where the
+free memory can't be read. The limits on one record or one image are the same for a file of any size. A file that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
 a file of up to 64 MB in memory and reads a larger one from disk in parts. It reads a PICT file whole if its first
 bytes look like a FreeHand drawing. These limits are VectorCraft's own.
 
@@ -25750,14 +25791,13 @@ Their `warnings`, and those of `links.replaceEmbedded`, say when only the previe
 
 Affinity documents (`.af`, `.afdesign`, `.afphoto`, `.afpub`) open and place as editable art. These limits hold for each
 64 MB of the file. Each part allows 1 GB of unpacked data, with up to 256 MB in one entry, and 2 GB of layer pixels.
-The work of color and gradient overlays and the objects and pixels copied from master pages also have limits per part.
-The importer keeps 512 MB free before counting how many parts fit at 3 GB each. A file gets the limits of at least
+Each part also allows 500,000 layers, 16,777,216 characters of text, 262,144 table cells, and 16,777,216 decoded values
+in one document stream. An embedded document has its own stream. The work of color and gradient overlays and the objects and pixels copied from master pages also have limits per part.
+The importer keeps 512 MB free before counting how many parts fit at 4 GB each. A file gets the limits of at least
 one part. When the document is then refused for its size, the reason given with its embedded preview or in the error
 names the free memory. A document that opens without some of its art has a warning. A file that opens only as its
 embedded preview can't be placed. An import that runs out of memory fails with an error. Where free memory can't be
-read, and in the web app, the limits hold for the whole file. The whole file can contain at most 500,000 layers,
-16,777,216 characters of text and 262,144 table cells. Each document stream has a limit of 16,777,216 decoded values.
-An embedded document has its own stream and decoded-value limit.
+read, and in the web app, the limits hold for the whole file.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/poster.psd","options":{"ppi":300,"maxEditability":true}}}
@@ -28491,8 +28531,16 @@ tall is set at about 28.6 pt, and its font size stays 20 pt. With a font that ha
 em, the size measures the em box. Auto leading, tracking and kerning follow the em size the characters are set at (the
 Character panel's Leading field shows that Auto leading, and `type.step {attribute: "leading"}` starts from it);
 explicit leading and baseline shift stay in points, and an inline graphic keeps its size.
-SVG, PDF and legacy `.ai` export and the CSS Properties rules write the em size. DXF export writes 0.7 times the em
-size as each TEXT entity's height (group 40, the height of its capitals).
+SVG, PDF and legacy `.ai` export and the CSS Properties rules write the em size. DXF export writes the cap height
+of the run's font, at the em size, as each TEXT entity's height (group 40, the height of its capitals). That font
+is the one the document carries for the run, else the installed face of its family and style or the closest style
+of that family, for a composite font its base font; a character that another font draws for lack of a glyph does
+not change it. The height is 0.7 times the em size for a font that gives no cap height or one outside 0.1 to 2 em,
+and for a family that is missing (the font that stands in is not measured). DXF and DWG import read only the family
+a drawing names for its text, the default font when it names none. They set the text at the size at which the
+capitals of that family's installed Regular face, or of its closest style, are as high as the drawing asks, and at
+the size that height is 0.7 of when the family is missing. Type exported in another face of the family, or in a
+font the document carries, can therefore come back at another size.
 Saved only when not `emBox`. One undo step.
 
 ```json

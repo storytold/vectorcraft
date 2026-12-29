@@ -1714,8 +1714,8 @@ impl<'a> Reader<'a> {
 
     /// Apply the visible ones of `effects` that reshape paths to the geometry of path `n` → how its gradients follow each. The
     /// points that each takes or makes count toward [`Reader::reshaped_points`], at least [`INCOMPLETE_EFFECT_POINTS`] for one
-    /// that can't be applied in full. That one, or the first one past the limit of points, is left out with those after it on
-    /// the path, with a warning. Past the limit all later ones of the import are left out too.
+    /// that can't be applied in full. That one alone is left out, with a warning, and those after it apply to the path without
+    /// it. The first one past the limit of points is left out with all later ones of the import.
     fn reshape_path(&mut self, n: &mut Arc<Node>, effects: &[Effect]) -> Vec<vectorcraft_effects::Carry> {
         let NodeKind::Path { path, .. } = &n.kind else { return vec![] };
         if !vectorcraft_effects::has_geometry(effects) {
@@ -1739,13 +1739,17 @@ impl<'a> Reader<'a> {
                 self.reshaped_points.checked_sub(made.anchor_count().max(least))
             });
             self.reshaped_points = left.unwrap_or(0);
-            let Some(((made, carry), false)) = made.filter(|_| left.is_some()) else {
+            let Some(((made, carry), incomplete)) = made.filter(|_| left.is_some()) else {
                 self.warn(PATH_EFFECTS_LEFT_OUT);
                 break;
             };
+            step.pop();
+            if incomplete {
+                self.warn(PATH_EFFECTS_LEFT_OUT);
+                continue;
+            }
             shape = made;
             moves.push(carry);
-            step.pop();
         }
         if let NodeKind::Path { path, live, .. } = &mut Arc::make_mut(n).kind
             && *path != shape
@@ -6857,6 +6861,27 @@ mod tests {
                 assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]), "{more}");
                 assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT], "{more}");
             }
+        }
+    }
+
+    /// The effects listed after one that can't be applied in full still reshape the path, until the points run out.
+    #[test]
+    fn an_effect_on_a_single_path_that_cannot_be_applied_leaves_those_after_it() {
+        let (inner, direct) = nested_compound_with_effect();
+        let moving = inner.appearance.effects[0].clone();
+        let mut missing = moving.clone();
+        missing.id = "plugin.not-installed".into();
+        let first = [missing.clone(), moving.clone()];
+        let between = [moving.clone(), missing, moving];
+        for (effects, more, place) in [(&first[..], 4, 50.0), (&first[..], 3, 0.0), (&between[..], 8, 100.0), (&between[..], 7, 50.0)] {
+            let mut styled = inner.clone();
+            styled.appearance.effects = effects.to_vec();
+            let mut reader = Reader::new(&[]);
+            reader.reshaped_points = INCOMPLETE_EFFECT_POINTS + more;
+            let (outer, _) = reader.end_compound(vec![styled, direct.clone()], &GState::default(), false, false).unwrap();
+            assert_eq!(effects_and_places(&outer.unwrap()), (0, vec![(0, place), (0, 0.0)]), "{} {more}", effects.len());
+            assert_eq!(reader.reshaped_points, 0);
+            assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
         }
     }
 
