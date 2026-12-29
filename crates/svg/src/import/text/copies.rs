@@ -16,12 +16,12 @@ use super::super::unused_symbols::{ELSEWHERE, SHAPES, holding};
 use super::super::variables::content;
 use super::*;
 
-/// Most bytes of the elements copied for all `<use>` elements together (the file is untrusted). An
-/// element that would take the copies past it is shown as it is.
+/// Most bytes of the elements copied for all `<use>` elements together, for each chunk of the drawing being
+/// imported (the file is untrusted). An element that would take the copies past it is shown as it is.
 const MAX_COPIED: usize = 1 << 20;
 
 /// Most elements read to find whether a text in what a `<use>` shows differs there, for all `<use>`
-/// elements together.
+/// elements together, for each chunk of the drawing being imported.
 const MAX_READ: usize = 1 << 20;
 
 /// The warning about the elements no copy is made of because of a limit.
@@ -514,23 +514,26 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         let q = qualifier(self.svg, root)?;
         let range = c.range();
         let around = c.parent_element()?;
-        if self.read > MAX_READ {
+        if self.read > chunks::count(MAX_READ) {
             self.warn_of_limit();
             return None;
         }
         // Before its texts are built: one that can't be copied leaves the work to the others.
         let names = self.names(around);
-        let copied = self.copied.saturating_add(range.len()).saturating_add(names.unwrap_or(0));
+        let bytes = range.len().saturating_add(names.unwrap_or(0));
+        let copied = self.copied.saturating_add(bytes);
         let refused = if !holds(&root.range(), &range) || self.divided.contains(&c.id()) {
             Some(ENTITY)
         } else if self.has_sheets {
             Some(SHEETS)
         } else if names.is_none() {
             Some(REBOUND)
-        } else if copied > MAX_COPIED {
-            Some(LIMIT)
         } else {
-            None
+            let more = (bytes as u64).saturating_mul(chunks::WRITTEN_COPIES);
+            chunks::fits(copied as u64, MAX_COPIED as u64, more).err().map(|past| match past {
+                Past::Limit => LIMIT,
+                Past::Memory => NO_ROOM_FOR_INSTANCES,
+            })
         };
         if let Some(warning) = refused {
             self.refuse(cx, c, warning);
@@ -591,7 +594,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         let mut todo = vec![(c, Held::Shown)];
         while let Some((n, held)) = todo.pop() {
             self.read = self.read.saturating_add(1);
-            if self.read > MAX_READ {
+            if self.read > chunks::count(MAX_READ) {
                 self.warn_of_limit();
                 return None;
             }
@@ -659,5 +662,86 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
             let at = tag_name_end(self.svg, n);
             edits.push((at..at, format!(" id=\"{}\"", xml_escape(id))));
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+mod tests {
+    use vectorcraft_doc::source::with_free;
+
+    use super::*;
+
+    /// Whether a group is copied once `copied` bytes and `read` elements are spent, and the warning when it isn't.
+    fn copy_with_spent(chunks: usize, copied: usize, read: usize) -> (bool, Option<&'static str>) {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="g"><text y="9">x</text></g></defs><use href="#g" font-size="30"/></svg>"##;
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let group = xml.descendants().find(|n| n.has_tag_name("g")).unwrap();
+        let text = group.first_element_child().unwrap();
+        let use_node = xml.descendants().find(is_use).unwrap();
+        let cx = Ctx::new(&xml, 96.0);
+        let mut warnings = vec![];
+        let (pending, paints) = cx.build(&xml, text, "text", &mut warnings).unwrap();
+        let mut slots = TextSlots { prefix: "test-".into(), texts: vec![pending], ..TextSlots::default() };
+        let mut inst = Instances { paints: vec![paints], ..Instances::default() };
+        let mut edits = vec![];
+        let ids = first_ids(&xml);
+        let slot_of = HashMap::from([(text.id(), 0)]);
+        let mut uses = Uses {
+            svg,
+            style_xml: &xml,
+            cx: &cx,
+            copying: true,
+            has_sheets: false,
+            holders: HashSet::from([group.id()]),
+            left_out: LeftOut::of(&xml, &ids),
+            ids,
+            style_ids: first_ids(&xml),
+            styled: HashMap::from([(text.id(), text), (use_node.id(), use_node)]),
+            slot_of: &slot_of,
+            reader: Reader { slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
+            slots: &mut slots,
+            inst: &mut inst,
+            edits: &mut edits,
+            warnings: &mut warnings,
+            copies: HashMap::new(),
+            divided: HashSet::new(),
+            root_names: xml.root_element().namespaces().map(|n| (n.name(), n.uri())).collect(),
+            names: HashMap::new(),
+            copied,
+            read,
+            refused_work: 0,
+            refused_read: 0,
+            made: 0,
+        };
+        let copy = chunks::with_at_least(chunks as u64, || chunks::reading(svg, || uses.copy(&cx, use_node, group)));
+        assert_eq!(copy.is_some(), slots.has_copies);
+        (slots.has_copies, [LIMIT, NO_ROOM_FOR_INSTANCES].into_iter().find(|why| warnings.iter().any(|w| w == why)))
+    }
+
+    #[test]
+    fn copies_fit_within_the_byte_limit_for_each_chunk() {
+        with_free(Some(u64::MAX), None, || {
+            for chunks in [1, 2] {
+                let limit = chunks * MAX_COPIED;
+                assert_eq!(copy_with_spent(chunks, limit - 128, 0), (true, None));
+                assert_eq!(copy_with_spent(chunks, limit, 0), (false, Some(LIMIT)));
+            }
+        });
+        with_free(Some(0), None, || {
+            assert_eq!(copy_with_spent(2, MAX_COPIED - 128, 0), (true, None));
+            assert_eq!(copy_with_spent(2, MAX_COPIED, 0), (false, Some(NO_ROOM_FOR_INSTANCES)));
+        });
+    }
+
+    #[test]
+    fn copies_fit_within_the_traversal_limit_for_each_chunk() {
+        with_free(Some(u64::MAX), None, || {
+            for chunks in [1, 2] {
+                let limit = chunks * MAX_READ;
+                assert_eq!(copy_with_spent(chunks, 0, limit - 16), (true, None));
+                assert_eq!(copy_with_spent(chunks, 0, limit - 1), (false, Some(LIMIT)));
+            }
+        });
     }
 }
