@@ -855,8 +855,7 @@ impl Exporter<'_> {
     /// or overprint what is below it, also when it isolates blending.
     #[inline(never)]
     fn stack_in_flat_file(&self, elements: &[(&Node, Measured)]) -> bool {
-        let mixes = |c: &Node| self.mixes_below(&Node { isolate: false, ..c.clone() });
-        self.pdf13 && elements.iter().skip(1).all(|(c, _)| paints_as_shape(c) && !mixes(c))
+        self.pdf13 && elements.iter().skip(1).all(|(c, _)| paints_as_shape(c) && !self.mixes_below(c))
     }
 
     /// Whether the elements of a knockout group (with their boxes) are to be drawn through soft masks:
