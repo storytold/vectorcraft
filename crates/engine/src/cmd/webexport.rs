@@ -1372,7 +1372,7 @@ impl ImagesFolder {
 
 impl Drop for ImagesFolder {
     fn drop(&mut self) {
-        if self.made {
+        if self.made && crate::file_access::check_write(&self.path).is_ok() {
             // Fails, as it should, for a folder that holds a file.
             let _ = std::fs::remove_dir(&self.path);
         }
