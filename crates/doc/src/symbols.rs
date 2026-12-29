@@ -1356,9 +1356,28 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// [`pruned_drawn_art`], taking each group it copies from what these boxes may copy
-    /// ([`Self::may_copy`]). Groups past that keep their hidden members.
+    /// ([`Self::may_copy`]). Groups past that keep their hidden members. Returns `None` when the
+    /// pruned art has no geometric box.
     fn pruned(&self, art: &Node) -> Option<Node> {
-        without_undrawn_members([art], false, &|| self.may_copy(|| 1)).map(|[n]| n).filter(|n| n.geometric_bounds().is_some())
+        self.pruned_in(art, false).filter(|n| n.geometric_bounds().is_some())
+    }
+
+    /// Prunes `art` within the same copy allowance as [`Self::pruned`], keeping the result even
+    /// when it has no geometric box. `painted` marks art in a clipping path or in a group or layer
+    /// that paints its members along their shapes ([`without_undrawn_members`]).
+    pub(crate) fn pruned_in(&self, art: &Node, painted: bool) -> Option<Node> {
+        without_undrawn_members([art], painted, &|| self.may_copy(|| 1)).map(|[n]| n)
+    }
+
+    /// Reserves a temporary copy of `n` for a 9-slice cell, then charges the work of measuring it.
+    /// Boxes that measure drawn envelopes use the work allowance of [`Self::with_shrunk_grids`].
+    /// Other boxes use the geometric work allowance. This returns `None` if either reservation fails.
+    pub(crate) fn charge_cell(&self, n: &Node) -> Option<()> {
+        self.may_copy_art(n).then_some(())?;
+        if self.measures_drawn_envelopes() {
+            return self.charge_shrunk_copy(crate::pattern::placed_copy_work(&[Arc::new(n.clone())], self)).then_some(());
+        }
+        self.charge_geometric_work(placement_work(n, self.measures_exact_geometry(), true, self.charges_repeats()))
     }
 
     /// Gives these boxes what `other`, boxes of the same symbols, may still copy
@@ -2179,7 +2198,7 @@ impl<'a> SymbolBoxes<'a> {
         let [a, b, c, d, x, y] = xf.as_coeffs();
         let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         // The guides can shrink the middle of the art whatever the scale of `xf`.
-        let map = self.slice_map(name, linear);
+        let map = self.slice_map(name, linear).map(|map| map.for_geometric_box());
         let shrinks = if map.is_some() { Some(0.0) } else { crate::pattern::shrinking_scale(xf) };
         let (Some(least), Some(whole)) = (shrinks, self.symbol_art(name)) else { return bounds };
         let art = self.drawn_art(name, whole);
@@ -2212,6 +2231,7 @@ impl<'a> SymbolBoxes<'a> {
                     let (across, down) = self.shrunk_estimate(name, &art, linear, past);
                     return with_finite_sides(bounds.inflate(across, down));
                 }
+                let refused = self.copy_refused.replace(false);
                 // The guides place some objects whole by the cell of their center, hidden members
                 // included.
                 let placed = match map {
@@ -2221,7 +2241,6 @@ impl<'a> SymbolBoxes<'a> {
                     }
                     None => transformed(&art, linear),
                 };
-                let refused = self.copy_refused.replace(false);
                 let placed = placed.geometric(Some(self));
                 // A box that holds an estimate can be smaller with more work left, so it is not kept.
                 let exact = !self.copy_refused.get();
@@ -3026,6 +3045,7 @@ impl<'a> SymbolBoxes<'a> {
         let placed;
         let art = match map {
             Some(map) => {
+                let map = if visual { map } else { map.for_geometric_box() };
                 let most = self.in_art(|| map.most_placed_with(art, self));
                 if most > MAX_SYMBOL_NODES {
                     self.geometric_work.set(None);
@@ -3450,6 +3470,7 @@ impl<'a> SymbolBoxes<'a> {
     /// The box, in the frame `to_axes` maps the page to, of the region that clip group `mask` clips to
     /// once `map` places it. `None` when it shows nothing, and when the work runs out.
     fn measure_overlap(&self, mask: &Node, map: &NineSliceMap, to_axes: Affine) -> Option<Rect> {
+        let map = map.for_geometric_box();
         self.charge_geometric_work(self.in_art(|| map.most_placed_with(mask, self)))?;
         let placed = self.in_art(|| map.place_with(mask, self));
         self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.charges_repeats()))?;
@@ -7650,6 +7671,255 @@ mod tests {
                 assert!(same(got, want), "{place:?}, projected: {got:?}, not {want:?}");
             }
         }
+    }
+
+    fn gradient() -> Paint {
+        Paint::Gradient(Box::new(crate::color::GradientPaint::new(crate::color::Gradient::default())))
+    }
+
+    /// The guides draw these objects in clip groups whose clip paths take in the strokes, or place
+    /// them in one piece. The geometric box of the instance leaves the strokes out.
+    #[test]
+    fn the_geometric_box_of_sliced_art_that_hides_objects_leaves_out_strokes() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.patterns.push(crate::PatternDef::new("Symbols", vec![Arc::new(stamp)]));
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 40.0), 10.0);
+        let whole = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 40.0), 0.0);
+        let mut shaded = shown.clone();
+        shaded.appearance.set_fill(gradient());
+        let mut patterned = shown.clone();
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Symbols".into(), xf: Affine::IDENTITY });
+        let compound = NodeKind::Compound { children: vec![Arc::new(shown.clone())], rule: craft_geom::FillRule::NonZero };
+        let mut compound = Node::new(d.alloc_id(), compound);
+        compound.appearance = shaded.appearance.clone();
+        let mut level = shown.clone();
+        level.kind = Node::path(level.id, shapes::line(Point::new(0.0, 20.0), Point::new(80.0, 20.0)), Appearance::default()).kind;
+        let intertwined = |d: &mut Document, n: Node| {
+            let children = vec![Arc::new(n), Arc::new(hidden(whole.clone()))];
+            Node::new(d.alloc_id(), NodeKind::Intertwine { children })
+        };
+        let overlapping = intertwined(&mut d, shown);
+        let level = intertwined(&mut d, level);
+        let unstroked = Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 20.0), Point::new(80.0, 20.0)), Appearance::default());
+        let unstroked = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(unstroked)] });
+        // The guides lie at x 25 and 75, and the 50 pt between them grow to 150.
+        let cut = Rect::new(0.0, 0.0, 180.0, 40.0);
+        let cases = [
+            ("Gradient", shaded, cut),
+            ("Compound", compound, cut),
+            // The middle cell places all of it, since its pattern draws a symbol.
+            ("Pattern of a symbol", patterned, Rect::new(-50.0, 0.0, 190.0, 40.0)),
+            ("Intertwine", overlapping, cut),
+            ("Level line", level, Rect::new(0.0, 20.0, 180.0, 20.0)),
+            ("Unstroked level line", unstroked, Rect::new(0.0, 20.0, 180.0, 20.0)),
+        ];
+        for (name, art, expected) in cases {
+            symbol(&mut d, name, vec![art, hidden(whole.clone())]);
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            let n = instance(&mut d, name, Affine::scale_non_uniform(2.0, 1.0));
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+                let got = n.geometric_bounds_with(&boxes).unwrap();
+                assert!(near(got, expected), "{name}: {got:?}, not {expected:?}");
+            }
+        }
+    }
+
+    /// A stroked circle under a hidden object fills the same geometric box with a gradient as with a
+    /// solid fill, however the instance turns it.
+    #[test]
+    fn the_geometric_box_of_a_turned_sliced_symbol_does_not_depend_on_its_paint() {
+        let mut d = Document::new(400.0, 200.0);
+        let frame = hidden(rect(&mut d, Rect::new(90.0, 0.0, 100.0, 40.0), 0.0));
+        for (name, fill) in [("Solid", Paint::solid(Color::BLACK)), ("Gradient", gradient())] {
+            let look = Appearance::basic(fill, Paint::solid(Color::BLACK), 10.0);
+            let round = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(0.0, 0.0, 80.0, 40.0)), look);
+            symbol(&mut d, name, vec![round, frame.clone()]);
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+        }
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        for place in [Affine::IDENTITY, craft_geom::rotate_deg(30.0), Affine::scale_non_uniform(-1.0, 1.0)] {
+            let [solid, shaded] = ["Solid", "Gradient"].map(|name| {
+                let n = instance(&mut d, name, place * wide);
+                n.geometric_bounds_with(&d.symbol_boxes()).unwrap()
+            });
+            assert!(near(solid, shaded), "{place:?}: {shaded:?}, solid {solid:?}");
+        }
+    }
+
+    #[test]
+    fn a_gradient_in_a_collapsed_column_adds_no_geometric_bounds() {
+        let mut d = Document::new(400.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        let mut shaded = rect(&mut d, Rect::new(40.0, 15.0, 60.0, 40.0), 0.0);
+        shaded.appearance.set_fill(gradient());
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        symbol(&mut d, "Sliced", vec![shown, shaded, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        // Both outer columns shrink by half, and the middle column collapses at x = 12.5.
+        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(0.25, 1.0));
+        let got = n.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(near(got, Rect::new(0.0, 0.0, 5.0, 10.0)), "{got:?}");
+    }
+
+    #[test]
+    fn a_sliced_gradient_path_measures_its_rebuilt_live_corners() {
+        let mut d = Document::new(400.0, 200.0);
+        let points = [Point::new(10.0, 30.0), Point::new(50.0, 50.0), Point::new(10.0, 70.0)];
+        let base = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let shape = crate::LiveShape::Path { base, radii: vec![2.0, 5.0, 2.0], kinds: vec![], radii_relative: false };
+        let mut rounded = Node::path(d.alloc_id(), shape.to_path(), Appearance::basic(gradient(), Paint::None, 0.0));
+        let NodeKind::Path { live, .. } = &mut rounded.kind else { panic!("expected a path") };
+        *live = Some(Box::new(shape));
+
+        // The left column keeps its size and contains the base. The middle column stretches
+        // about x = 25 by a factor of 3 and contains the rounded tip.
+        let middle = Affine::translate((-50.0, 0.0)) * Affine::scale_non_uniform(3.0, 1.0);
+        let original = rounded.geometric_bounds().unwrap();
+        let rebuilt = transformed(&rounded, middle).geometric_bounds().unwrap();
+        let stretched = middle.transform_rect_bbox(original);
+        assert!(rebuilt.x1 > 25.0 && rebuilt.x1 < stretched.x1, "rebuilt {rebuilt:?}, stretched {stretched:?}");
+        let expected = Rect::new(original.x0, original.y0, rebuilt.x1, original.y1);
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        symbol(&mut d, "Sliced", vec![rounded, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(2.0, 1.0));
+        let got = n.geometric_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap();
+        assert!(near(got, expected), "{got:?}, expected {expected:?}");
+    }
+
+    /// A clip group whose contents are all hidden counts in the box of an Intertwine only when a group
+    /// around it paints along its frame.
+    #[test]
+    fn an_empty_clip_group_in_a_sliced_intertwine_counts_when_a_group_paints_it() {
+        let mut d = Document::new(400.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 40.0), 0.0);
+        let frame = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 40.0), 0.0);
+        let content = hidden(frame.clone());
+        let empty = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(content)], clip: true };
+        let empty = Node::new(d.alloc_id(), empty);
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(shown), Arc::new(empty)] });
+        let whole = hidden(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 40.0), 0.0));
+        for (name, stroke, right) in [("Plain", 0.0, 20.0), ("Painted", 4.0, 180.0)] {
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(intertwine.clone())]);
+            if stroke > 0.0 {
+                group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), stroke).into();
+            }
+            symbol(&mut d, name, vec![group, whole.clone()]);
+            d.set_symbol_nine_slice(name, Some(crate::SymbolNineSlice::default()));
+            let n = instance(&mut d, name, Affine::scale_non_uniform(2.0, 1.0));
+            let got = n.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+            assert!(near(got, Rect::new(0.0, 0.0, right, 40.0)), "{name}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_only_sliced_intertwine_adds_no_geometric_bounds() {
+        let mut d = Document::new(400.0, 200.0);
+        let left = Rect::new(5.0, 5.0, 20.0, 9.0);
+        let shown = rect(&mut d, left, 0.0);
+        let member = hidden(rect(&mut d, Rect::new(10.0, 5.0, 90.0, 35.0), 0.0));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 40.0), 0.0));
+        symbol(&mut d, "Sliced", vec![shown, intertwine, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(2.0, 1.0));
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+            let got = n.geometric_bounds_with(&boxes).unwrap();
+            assert!(near(got, left), "{got:?}, expected {left:?}");
+        }
+    }
+
+    fn sliced_grid(d: &mut Document) {
+        let tile = Arc::new(rect(d, Rect::new(0.0, 0.0, 10.0, 10.0), 10.0));
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![tile], 5.0, 5.0)));
+        let frame = hidden(rect(d, Rect::new(0.0, 0.0, 100.0, 40.0), 0.0));
+        symbol(d, "Sliced", vec![grid, frame]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+    }
+
+    /// A Grid keeps its spacing even when the guides stretch it to one side, so its lower tiles move
+    /// down into the room that its stroke leaves in the clip groups, and count there.
+    #[test]
+    fn the_geometric_box_of_a_grid_across_the_guides_holds_the_tiles_as_laid_out_again() {
+        let mut d = Document::new(400.0, 200.0);
+        sliced_grid(&mut d);
+        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(3.0, 1.0));
+        // The middle cell stretches by 5 across, from x -100, and the spacing grows by √5.
+        let gap = 5.0 * 5.0_f64.sqrt();
+        let right = -100.0 + 3.0 * 50.0 + 2.0 * gap;
+        let bottom = 3.0 * 10.0 + 2.0 * gap;
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+            let got = n.geometric_bounds_with(&boxes).unwrap();
+            assert!(got.x0.abs() < 1e-6 && got.y0.abs() < 1e-6 && (got.x1 - right).abs() < 1e-6, "{got:?}, right {right}");
+            assert!(got.y1 > 41.0 && got.y1 < bottom, "{got:?}, tiles to {bottom}");
+        }
+    }
+
+    #[test]
+    fn measuring_a_sliced_grid_requires_work_in_each_cell() {
+        let mut d = Document::new(400.0, 200.0);
+        sliced_grid(&mut d);
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let n = instance(&mut d, "Sliced", xf);
+        let boxes = d.symbol_boxes();
+        assert!(boxes.art("Sliced").is_some());
+        let art = boxes.symbol_art("Sliced").unwrap();
+        let map = boxes.slice_map("Sliced", xf).unwrap().for_geometric_box();
+        let pieces = boxes.in_art(|| map.most_placed_with(art, &boxes));
+        let authored = placement_work(art, false, true, false);
+        let before = boxes.geometric_work.get().unwrap();
+        assert!(n.geometric_bounds_with(&boxes).is_some());
+        let used = before - boxes.geometric_work.get().unwrap();
+        let placed = boxes.in_art(|| map.place_with(art, &boxes));
+        let placed = boxes.pruned(&placed).unwrap_or(placed);
+        let tree_work = placement_work(&placed, false, false, false);
+        assert!(used > authored + pieces + tree_work, "used {used}, before cell work {}", authored + pieces + tree_work);
+
+        let limited = d.symbol_boxes();
+        assert!(limited.art("Sliced").is_some());
+        limited.geometric_work.set(Some(authored + pieces + 1));
+        assert!(n.geometric_bounds_with(&limited).is_some());
+        assert!(limited.geometric_work_limit_hit());
+
+        let drawn_boxes = || {
+            let boxes = d.symbol_boxes().quick().with_drawn_envelopes();
+            assert!(boxes.art("Sliced").is_some());
+            boxes
+        };
+        let limited = drawn_boxes();
+        let art_work = crate::pattern::placed_copy_work(&[limited.drawn_art("Sliced", art)], &limited);
+        let pieces = map.most_placed_with(art, &limited);
+        limited.copies_left.set(Some(art_work + pieces));
+        assert!(n.geometric_bounds_with(&limited).is_some());
+        assert_eq!(limited.copies_left.get(), Some(0), "the initial placement reservation fits");
+        assert!(limited.shrunk_boxes.borrow().is_empty());
+
+        let full = drawn_boxes();
+        assert!(n.geometric_bounds_with(&full).is_some());
+        assert_eq!(full.shrunk_boxes.borrow().len(), 1);
+    }
+
+    /// Making room for the tiles of a Grid that the guides can shrink leaves out the stroke of the
+    /// gradient-filled path beside it.
+    #[test]
+    fn the_room_for_shrunk_grids_in_sliced_art_leaves_out_strokes() {
+        let mut d = Document::new(400.0, 200.0);
+        let whole = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let mut shaded = rect(&mut d, whole, 10.0);
+        shaded.appearance.set_fill(gradient());
+        let tile = Arc::new(rect(&mut d, Rect::new(40.0, 12.0, 42.0, 14.0), 0.0));
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![tile], 2.0, 2.0)));
+        symbol(&mut d, "Sliced", vec![shaded, grid]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let n = instance(&mut d, "Sliced", wide);
+        let boxes = d.symbol_boxes().quick().with_drawn_envelopes();
+        let got = n.geometric_bounds_with(&boxes).unwrap();
+        assert!(near(got, wide.transform_rect_bbox(whole)), "{got:?}");
+        assert_eq!(boxes.shrunk_boxes.borrow().len(), 1, "the art is placed to measure its Grid");
     }
 
     #[test]
