@@ -5756,7 +5756,7 @@ fn operations_in_a_symbol_that_remove_strokes_cut_the_same_shapes_with_the_raste
             let art = crate::reshape::as_art(Some(&doc), &instance, Some(&symbol)).unwrap();
             let mut sides = vec![];
             art.walk(&mut |n| {
-                if matches!(n.kind, NodeKind::Path { .. }) {
+                if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
                     sides.extend(n.geometric_bounds().map(|b| (b.x0, b.x1)));
                 }
             });
@@ -5787,7 +5787,7 @@ fn compound_shapes_and_opacity_masks_keep_their_shapes_in_an_instance_with_a_ras
         assert!(near(area, want), "the compound shape {when}: {area:?}");
         let mut boxes = vec![];
         drawn_mask(None, &mask).unwrap().walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
+            if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
                 boxes.extend(n.geometric_bounds());
             }
         });
