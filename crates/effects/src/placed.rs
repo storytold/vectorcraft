@@ -157,21 +157,35 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
 
 /// Places `n`, art read from a file, by `xf` as objects that a document keeps, with their effects as the
 /// canvas draws those of a placed document ([`live_art`]). `place` moves the art and scales the distances
-/// of its effects by the function it gets. `doc` has the resources that the art uses. Returns whether paths
+/// of its effects by the function it gets. `doc` has the resources that the art uses. `within` is the
+/// placed document that shows the art, when the effects around it or its own reshape the art: the effects
+/// in the art then follow those too ([`vectorcraft_doc::NodeExtras::placed_around`]). Returns whether paths
 /// became the art of their effects, whose pieces share ids.
-pub fn place_as_objects(n: &mut Node, doc: &Document, xf: Affine, place: impl FnOnce(&mut Node, fn(&mut Effect, f64))) -> bool {
+pub fn place_as_objects(
+    n: &mut Node,
+    doc: &Document,
+    xf: Affine,
+    within: Option<&Node>,
+    place: impl FnOnce(&mut Node, fn(&mut Effect, f64)),
+) -> bool {
     let linear = xf.with_translation(Vec2::ZERO);
-    if linear == Affine::IDENTITY || !holds_placeable_effect(n) {
+    let around = match within.map(|shown| (&shown.kind, shown.extras().placed_around.as_deref())) {
+        Some((NodeKind::PlacedDocument(p), around)) => Later::on_art(around.copied(), p, xf),
+        _ => Later::NONE,
+    };
+    let follows =
+        if around == Later::NONE { linear != Affine::IDENTITY && holds_placeable_effect(n) } else { holds_placeable_effect(n) || holds_placed(n) };
+    if !follows {
         place(n, crate::scale_effect);
         return false;
     }
-    let drawn = drawn_before_placement(n, doc, linear);
+    let drawn = if around == Later::NONE { drawn_before_placement(n, doc, linear) } else { None };
     let evaluated = drawn.is_some();
     if let Some(art) = drawn {
         *n = art;
     }
     place(n, scale_for_placement);
-    follow_placement(n, linear, Later::NONE);
+    follow_placement(n, linear, around);
     plain_transforms(n);
     evaluated
 }
@@ -586,18 +600,33 @@ impl Later {
     /// What the Transform effects around the placed document of `file` do to its art when another
     /// placed document shows it ([`Self::stored`]), in the coordinates of `file`.
     fn around(file: &FileArt<'_>) -> Self {
-        let Some([map, placed]) = file.around else { return Self::NONE };
-        let to_document = file.placed.xf.inverse();
-        let around = Self::new(seen_from(map, to_document * file.xf), seen_from(placed, to_document));
+        Self::on_art(file.around, file.placed, file.xf)
+    }
+
+    /// What `around`, the [`vectorcraft_doc::NodeExtras::placed_around`] of placed document `p`, does to
+    /// its art, in the coordinates of the file, whose art `xf` places.
+    fn on_art(around: Option<[Affine; 2]>, p: &PlacedDocument, xf: Affine) -> Self {
+        let Some([map, placed]) = around else { return Self::NONE };
+        let to_document = p.xf.inverse();
+        let around = Self::new(seen_from(map, to_document * xf), seen_from(placed, to_document));
         if around.file.is_finite() && around.placed.is_finite() { around } else { Self::NONE }
     }
 
     /// These effects, those around placed document `p` and its own in the art that another placed
     /// document shows, for [`vectorcraft_doc::NodeExtras::placed_around`]. `a` is the linear part
-    /// of that document's placement, which `p` has taken already.
-    fn stored(self, p: &PlacedDocument, a: Affine) -> Option<Box<[Affine; 2]>> {
-        let [file, placed] = [seen_from(self.file, a.inverse() * p.xf), seen_from(self.placed, p.xf)];
-        (self != Self::NONE && file.is_finite() && placed.is_finite()).then(|| Box::new([file, placed]))
+    /// of that document's placement, which `p` has taken already. `own` is what `p` has there in its
+    /// file: the art then follows both, that one first.
+    fn stored(self, p: &PlacedDocument, a: Affine, own: Option<[Affine; 2]>) -> Option<Box<[Affine; 2]>> {
+        if self == Self::NONE {
+            return own.map(Box::new);
+        }
+        let [mut file, placed] = [seen_from(self.file, a.inverse() * p.xf), seen_from(self.placed, p.xf)];
+        if let Some([own_file, own_placed]) = own
+            && own_placed.inverse().is_finite()
+        {
+            file = file * own_placed.inverse() * own_file;
+        }
+        (file.is_finite() && placed.is_finite()).then(|| Box::new([file, placed]))
     }
 
     /// These effects, whose `file` is in the coordinates of a file that `xf` places, for art that
@@ -849,7 +878,7 @@ pub(crate) fn follow_placement(n: &mut Node, a: Affine, up: Later) {
     let has_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
     let below = if has_effects { follow_look(&mut n.appearance, a, up, seed) } else { up };
     if let NodeKind::PlacedDocument(p) = &n.kind {
-        let around = below.stored(p, a);
+        let around = below.stored(p, a, n.extras().placed_around.as_deref().copied());
         n.extras_mut().placed_around = around;
     }
     // The type path of type is drawn with its own effects before those of the type.

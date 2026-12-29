@@ -4911,6 +4911,66 @@ fn transform_moves_in_nested_placed_documents_follow_the_transforms_around_them(
     }
 }
 
+/// A stretched document that shows another one in a turned group becomes objects. The document in it still
+/// follows the turn, as before, and also once the objects are saved and read back.
+#[test]
+fn a_nested_placed_document_follows_the_transforms_around_it_after_the_outer_one_becomes_objects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-nested-saved");
+    let effect = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    let mut d = Document::new(100.0, 50.0);
+    d.title = "placed-nested-saved-badge".into();
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    art.appearance.effects.push(effect(json!({"moveH": 5, "moveV": 0})));
+    let badge = dir.file("badge.vectorcraft");
+    write_with_effect(&badge, d, art, "path");
+
+    let mut s = session();
+    let id = place(&mut s, &badge);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    d.title = "placed-nested-saved-card".into();
+    let mut n = d.node(id).unwrap().clone();
+    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+    p.xf = craft_geom::Affine::translate((60.0, 40.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    group.appearance.effects.push(effect(json!({"rotate": 45})));
+    *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(group)];
+    let card = dir.file("card.vectorcraft");
+    write(&card, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    s.edit("Stretch", |d, _| {
+        let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("a placed document") };
+        p.xf = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    // The moves of the badge's art, and what the turn around the badge does.
+    let shown = |doc: &Document| {
+        let mut around = vec![];
+        doc.walk(|n| around.extend(matches!(n.kind, NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.as_deref().copied())));
+        let doc = doc.with_placed_art();
+        let mut moves: Vec<[f64; 2]> = vec![];
+        vectorcraft_render::effects::expand_live_deep(Some(&doc), doc.node(id).unwrap()).walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                moves.extend(n.appearance.effects.iter().map(|e| ["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap())));
+            }
+        });
+        (around, moves)
+    };
+    let objects = s.doc().unwrap().doc.clone();
+    let read = vectorcraft_format::load(&vectorcraft_format::save_file(&objects)).unwrap();
+    for (case, doc) in [("made", &*objects), ("read back", &read)] {
+        let (around, moves) = shown(doc);
+        assert!(matches!(around.as_slice(), [Some(_)]), "{case}: {around:?}");
+        let [[h, v]] = moves.as_slice() else { panic!("{case}: one move: {moves:?}") };
+        // The turn that stays on the group takes this move to where the file has it, stretched.
+        assert!((h - 12.5).abs() < 1e-6 && (v - 7.5).abs() < 1e-6, "{case}: {moves:?}");
+    }
+}
+
 /// Live evaluation gives a symbol of a placed document as its art when the art has a pattern fill
 /// or an unlinked opacity mask, or shows another symbol whose art has a shadow: at 160%, each
 /// takes the scale.

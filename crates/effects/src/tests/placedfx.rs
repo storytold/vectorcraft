@@ -79,7 +79,7 @@ fn placed_objects_keep_and_scale_their_hidden_effects() {
     moved.appearance.effects.push(hidden("distort.transform", json!({"moveH": 10})));
     let mut art = Node::group(NodeId(30), vec![Arc::new(turned), Arc::new(moved)]);
     let xf = Affine::scale_non_uniform(4.0, 1.0);
-    let evaluated = crate::place_as_objects(&mut art, &Document::new(120.0, 100.0), xf, |n, scale| {
+    let evaluated = crate::place_as_objects(&mut art, &Document::new(120.0, 100.0), xf, None, |n, scale| {
         place_art(n, xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
     });
     assert!(evaluated, "the turned triangle is the art of its effect");
@@ -673,6 +673,79 @@ fn a_shadow_before_a_random_transform_effect_follows_the_placement() {
             }
         }
     }
+}
+
+/// A placed document in a group with a Transform effect.
+fn placed_in_a_turned_group() -> Node {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/badge.vectorcraft"),
+        key: "badge".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::rotate(0.4),
+        placement: Default::default(),
+    };
+    let badge = Node::new(NodeId(2), vectorcraft_doc::NodeKind::PlacedDocument(Box::new(placed)));
+    let mut group = Node::group(NodeId(1), vec![Arc::new(badge)]);
+    group.appearance.effects.push(transform(json!({"rotate": 45})));
+    group
+}
+
+/// The only placed document in `group` ([`placed_in_a_turned_group`]).
+fn badge(group: &Node) -> &Node {
+    let [badge] = group.children().unwrap().as_slice() else { panic!("one member") };
+    badge
+}
+
+/// The art in `group` placed by `a`.
+fn placed_group(group: &Node, a: Affine) -> Node {
+    let mut group = group.clone();
+    vectorcraft_doc::pattern::place_art(&mut group, a, vectorcraft_doc::Scaling::default());
+    follow_placement(&mut group, a, Later::NONE);
+    group
+}
+
+/// Art that is made editable and then placed again: what the Transform effects do to a placed document
+/// in it is the same as when the art is placed once by both placements.
+#[test]
+fn a_placed_document_keeps_what_the_effects_around_it_do_when_it_is_placed_again() {
+    let group = placed_in_a_turned_group();
+    let (first, second) = (Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(1.0, 3.0));
+    let once = placed_group(&group, second * first);
+    let made = placed_group(&group, first);
+    let twice = placed_group(&made, second);
+    let around = |group: &Node| **badge(group).extras().placed_around.as_ref().unwrap();
+    assert!(around(&made)[0] != around(&made)[1], "the turn can't follow the stretch");
+    for (got, want) in around(&twice).into_iter().zip(around(&once)) {
+        assert_same(got, want, "placed twice");
+    }
+}
+
+/// The art of a placed document that becomes objects follows the effects around the document, when it is
+/// told which document shows it.
+#[test]
+fn objects_of_a_placed_document_follow_the_effects_around_it() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    let vectorcraft_doc::NodeKind::PlacedDocument(p) = &badge(&made).kind else { panic!("a placed document") };
+    let mut shadowed = Node::path(NodeId(3), triangle(10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({"x": 5, "y": 3, "blur": 4})));
+    let in_file = shadow_offset(&shadowed.appearance.effects, 3);
+    let turn = |group: &Node| crate::raster::transform_step(&group.appearance.effects[0], None).unwrap();
+    // The group turns the art of the file, and the placement then stretches it.
+    let want = Affine::scale_non_uniform(4.0, 1.0) * turn(&placed_in_a_turned_group()) * Affine::rotate(0.4) * in_file;
+    let drawn = |within: Option<&Node>| {
+        let mut n = shadowed.clone();
+        crate::place_as_objects(&mut n, &Document::new(120.0, 100.0), p.xf, within, |n, scale| {
+            place_art(n, p.xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
+        });
+        turn(&made) * shadow_offset(&n.appearance.effects, 3)
+    };
+    assert!((drawn(Some(badge(&made))) - want).hypot() < 1e-6, "{:?}, expected {want:?}", drawn(Some(badge(&made))));
+    assert!((drawn(None) - want).hypot() > 0.1, "the effects around the document change the shadow");
 }
 
 /// The offset of the first drop shadow that `effects`, those of object `seed`, draw.

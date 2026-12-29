@@ -134,8 +134,10 @@ fn files_below<'a>(
 
 /// Give the objects of `art` whose ids are in `own` new ids of `d`, and drop
 /// the references of connectors and dimensions to objects of the file, whose ids can name other
-/// objects in `d`. The other objects keep the ids of their file, which seed their random effects.
+/// objects in `d`. The objects with new ids keep the random values of their Transform effects. The other
+/// objects keep the ids of their file, which seed their random effects.
 fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
+    vectorcraft_doc::random_transform::settle_where(art, &|id| own.contains(&id));
     vectorcraft_render::effects::fresh_ids_with(d, art, &mut own.clone(), Some(own), &mut |_, _| {});
     each_mut(art, &mut |n| {
         if let Some(e) = n.extras_if_any() {

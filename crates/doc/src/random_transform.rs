@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::{Appearance, Effect, Node, NodeKind, RepeatKind, Shared};
+use crate::{Appearance, Effect, Node, NodeId, NodeKind, RepeatKind, Shared};
 
 /// The Transform effect's id.
 const TRANSFORM: &str = "distort.transform";
@@ -230,6 +230,15 @@ impl BlendRoom<'_> {
 /// object, which draws nothing unless it gives a contour or a clipping path its shape, and the
 /// sources of a repeat, whose copies are drawn with id 0.
 pub(crate) fn settle_deep(n: &mut Node, room: BlendRoom) {
+    settle_in(n, room, None);
+}
+
+struct Placement<'a> {
+    keep_blend: &'a dyn Fn(&Node) -> bool,
+    refused: Cell<bool>,
+}
+
+fn settle_in(n: &mut Node, room: BlendRoom, placement: Option<&Placement<'_>>) {
     settle_own(n);
     if matches!(n.kind, NodeKind::Repeat(_)) {
         return;
@@ -238,15 +247,90 @@ pub(crate) fn settle_deep(n: &mut Node, room: BlendRoom) {
         if !n.children().into_iter().flatten().any(|key| holds_random(key)) {
             return;
         }
-        let Some(group) = room.group(n) else { return };
+        let group = if placement.is_some_and(|p| (p.keep_blend)(n)) { None } else { room.group(n) };
+        let Some(group) = group else {
+            if let Some(p) = placement {
+                p.refused.set(true);
+            }
+            return;
+        };
         *n = group;
     }
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     let clip = n.clipping_path_index();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         let shapes = c.visible || compound || Some(i) == clip;
-        settle_deep(Arc::make_mut(c), if shapes { room } else { NO_ROOM });
+        settle_in(Arc::make_mut(c), if shapes { room } else { NO_ROOM }, placement.filter(|_| shapes));
     }
+}
+
+/// Give the random Transform effects of the objects in `art`, which are about to get other ids, the
+/// values that the objects take now ([`settle_deep`]), in opacity masks too. The blends that become
+/// groups for this spend from `remaining`. Returns whether a blend's random keys stayed live because
+/// its group could not be made or `keep_blend` kept it live.
+pub fn settle_before_new_ids(art: &mut [Arc<Node>], remaining: &mut usize, keep_blend: &dyn Fn(&Node) -> bool) -> bool {
+    let left = Cell::new(*remaining);
+    let charge = |count: usize| {
+        let rest = left.get().checked_sub(count);
+        left.set(rest.unwrap_or(left.get()));
+        rest.is_some()
+    };
+    let give_back = |count: usize| left.set(left.get().saturating_add(count));
+    let placement = Placement { keep_blend, refused: Cell::new(false) };
+    for n in art.iter_mut().filter(|n| shows_random(n)) {
+        settle_with_masks(Arc::make_mut(n), BlendRoom { charge: &charge, give_back: &give_back }, &placement);
+    }
+    *remaining = left.get();
+    placement.refused.get()
+}
+
+/// Give the random Transform effects of the objects in `n` whose ids `picks` takes, those in opacity masks
+/// too, the values that the objects take now ([`settle_own`]). The keys of a blend and the sources of a
+/// repeat stay: steps and copies are drawn with id 0.
+pub fn settle_where(n: &mut Node, picks: &dyn Fn(NodeId) -> bool) {
+    if picks(n.id) {
+        settle_own(n);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && shows_random(&mask.art)
+    {
+        settle_where(Arc::make_mut(&mut mask.art), picks);
+    }
+    if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| shows_random(c)) {
+        settle_where(Arc::make_mut(c), picks);
+    }
+}
+
+/// [`settle_deep`] for `n` and for the art of the opacity masks in it, but those in the sources of a
+/// repeat: their art has id 0 in the copies. In the steps of a blend it keeps its ids.
+fn settle_with_masks(n: &mut Node, room: BlendRoom, placement: &Placement<'_>) {
+    settle_in(n, room, Some(placement));
+    settle_masks(n, room, placement);
+}
+
+fn settle_masks(n: &mut Node, room: BlendRoom, placement: &Placement<'_>) {
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && shows_random(&mask.art)
+    {
+        settle_with_masks(Arc::make_mut(&mut mask.art), room, placement);
+    }
+    if matches!(n.kind, NodeKind::Repeat(_)) {
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| shows_random(c)) {
+        settle_masks(Arc::make_mut(c), room, placement);
+    }
+}
+
+/// Whether `n` or an object in it, opacity masks included, has a Transform effect that takes random
+/// shares.
+fn shows_random(n: &Node) -> bool {
+    let mut found = false;
+    crate::swatches::walk_with_masks(n, &mut |n| found |= is_random_here(n));
+    found
 }
 
 #[cfg(test)]
@@ -314,5 +398,54 @@ mod tests {
         assert!((num(&list[0]["params"], "moveH", 0.0) - 30.0 * share(7, 2)).abs() < 1e-9);
         assert_eq!((second, third), (&hidden, &plain));
         assert!(!holds_random(&n), "a hidden effect takes no shares");
+    }
+
+    /// Before art gets new ids, each object in it and in its opacity masks takes the shares of its own
+    /// id. A blend with random keys becomes a group when its objects fit the limit.
+    #[test]
+    fn art_settles_by_its_ids_before_it_gets_new_ones() {
+        let random = || vec![transform(json!({"moveH": 30, "random": true}))];
+        let moved = |n: &Node| (num(&n.appearance.effects[0].params, "moveH", 0.0), flag(&n.appearance.effects[0].params, "random", true));
+        let mut masked = square(8, random());
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(square(9, random()), true)));
+        let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(3), ..Default::default() };
+        let mut far = Node::path(NodeId(11), shapes::rectangle(Rect::new(40.0, 0.0, 50.0, 10.0)), Appearance::default());
+        far.appearance.effects = random();
+        let keys = vec![square(10, random()).into(), far.into()];
+        let blend = Node::new(NodeId(12), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        for (limit, keep_blend, blends) in [(100, false, false), (0, false, true), (100, true, true)] {
+            let mut art = [Arc::new(Node::group(NodeId(7), vec![masked.clone().into(), blend.clone().into()]))];
+            let mut remaining = limit;
+            assert_eq!(settle_before_new_ids(&mut art, &mut remaining, &|_| keep_blend), blends);
+            assert_eq!(remaining == limit, blends);
+            let [n, blended] = art[0].children().unwrap().as_slice() else { panic!("two members") };
+            assert_eq!(moved(n), (30.0 * share(8, 2), false));
+            assert_eq!(moved(&n.extras().mask.as_ref().unwrap().art), (30.0 * share(9, 2), false));
+            assert_eq!(matches!(blended.kind, NodeKind::Blend { .. }), blends, "limit {limit}");
+            assert_eq!(shows_random(blended), blends, "limit {limit}");
+        }
+        // The copies of a repeat are drawn with id 0, masks included.
+        let spec = crate::RepeatSpec::radial(vec![masked.into()], 3, None);
+        let repeat = Arc::new(Node::new(NodeId(13), NodeKind::Repeat(spec)));
+        let mut art = [repeat.clone()];
+        assert!(!settle_before_new_ids(&mut art, &mut 100, &|_| false));
+        assert_eq!(art, [repeat], "the sources of a repeat stay");
+    }
+
+    /// Only the objects that are picked settle, in opacity masks too, and the keys of a blend stay.
+    #[test]
+    fn picked_objects_settle_and_the_keys_of_a_blend_stay() {
+        let random = || vec![transform(json!({"moveH": 30, "random": true}))];
+        let mut masked = square(8, random());
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(square(9, random()), true)));
+        let keys = vec![square(10, random()).into(), square(11, random()).into()];
+        let blend = Arc::new(Node::new(NodeId(12), NodeKind::Blend { children: keys, spec: Box::default() }));
+        let mut group = Node::group(NodeId(7), vec![masked.into(), blend.clone()]);
+        settle_where(&mut group, &|id| id != NodeId(8));
+        let [masked, blended] = group.children().unwrap().as_slice() else { panic!("two members") };
+        assert!(is_random_here(masked), "object 8 is not picked");
+        let mask = &masked.extras().mask.as_ref().unwrap().art;
+        assert_eq!(num(&mask.appearance.effects[0].params, "moveH", 0.0), 30.0 * share(9, 2));
+        assert_eq!(blended, &blend);
     }
 }

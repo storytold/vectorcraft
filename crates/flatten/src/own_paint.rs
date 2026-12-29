@@ -97,6 +97,17 @@ impl PaintScope {
         self.painted
     }
 
+    /// Whether the object is drawn with the shape that it has, and not clipped by: no effect around it
+    /// reshapes it or builds a solid of it.
+    pub(crate) fn keeps_shapes(self) -> bool {
+        !(self.reshaped || self.solid || self.clipping)
+    }
+
+    /// Whether a group, layer or compound shape around the object takes its shapes.
+    pub(crate) fn takes_shapes(self) -> bool {
+        self.painted || self.shaped
+    }
+
     /// The scope of child `index` of `n`, which has this scope.
     pub fn child(self, n: &Node, index: usize) -> Self {
         self.member(n, n.clipping_path_index() == Some(index))
@@ -150,12 +161,12 @@ pub fn holds_live_effect(n: &Node) -> bool {
     (is_live(n) && n.appearance.effects.iter().any(shapes)) || n.children().into_iter().flatten().any(|c| holds_live_effect(c))
 }
 
-fn three_d(n: &Node) -> bool {
+pub(crate) fn three_d(n: &Node) -> bool {
     effects::has_solid(n) || effects::has_revolve(n)
 }
 
 /// Has `n` a geometry, 3D or Pathfinder effect? The operation of a compound shape is none.
-fn reshapes(n: &Node) -> bool {
+pub(crate) fn reshapes(n: &Node) -> bool {
     effects::has_geometry(&n.appearance.effects) || three_d(n) || (!n.is_compound_shape() && effects::has_pathfinder(n))
 }
 

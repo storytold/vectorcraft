@@ -75,13 +75,14 @@ pub struct Fitted {
 
 impl Fitted {
     /// [`crate::placed::adopt::adopt`] for the art `nodes` and the symbols its copies show.
-    pub fn adopt(&mut self, d: &mut Document, src: &Document, nodes: &mut Vec<Node>, cmd: &str) -> Result<()> {
+    /// Returns whether a copied definition has a blend whose random keys stayed live.
+    pub fn adopt(&mut self, d: &mut Document, src: &Document, nodes: &mut Vec<Node>, cmd: &str) -> Result<bool> {
         let art = nodes.len();
         nodes.append(&mut self.carriers);
-        crate::placed::adopt::adopt(d, src, nodes, cmd)?;
+        let (_, random_blend_refused) = crate::placed::adopt::adopt(d, src, nodes, cmd)?;
         let symbol = |n: Node| if let NodeKind::SymbolInstance { symbol, .. } = n.kind { symbol } else { String::new() };
         self.names = nodes.split_off(art).into_iter().map(symbol).collect();
-        Ok(())
+        Ok(random_blend_refused)
     }
 
     /// Point the instances in `nodes`, a copy of the art, at the symbols of placement `at`.

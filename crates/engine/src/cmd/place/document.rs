@@ -1414,6 +1414,7 @@ fn expand_copies(
     let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
+    let random_blend_refused = vectorcraft_flatten::placed::settle_random(&mut nodes);
     let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
@@ -1432,11 +1433,13 @@ fn expand_copies(
         copies.push((id, at, clip));
     }
     let mut fitted = super::symbols::fit_all(&mut src, &mut nodes, &placements, spent, cmd)?;
-    fitted.adopt(d, &src, &mut nodes, cmd)?;
+    let definition_blend_refused = fitted.adopt(d, &src, &mut nodes, cmd)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(&mut passes.warnings, random_blend_refused || definition_blend_refused);
     let mut dimensions = false;
     for node in &nodes {
         node.walk(&mut |n| dimensions |= n.extras().dimension.is_some());
     }
+    let fitted_objects: usize = nodes.iter().map(Node::count_with_masks).sum();
     // The depths at which the art is within the nesting caps.
     let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
@@ -1449,9 +1452,12 @@ fn expand_copies(
             children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
         }
         let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
-        let planned = art.count_with_masks();
-        let mut art = vectorcraft_engine_art::placed_as_objects(d, art, placements[at]);
-        // Paths whose effects can't follow the placement are the art of the effects now.
+        // The group, its clipping path and the art as read.
+        let planned = 1 + usize::from(clip.is_some()) + fitted_objects;
+        let (mut art, strokes_kept) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
+        vectorcraft_flatten::placed::note_strokes_kept(&mut passes.warnings, strokes_kept);
+        // Stretched strokes are outlines now, and paths whose effects can't follow the placement are the
+        // art of the effects.
         charge(id, art.count_with_masks().saturating_sub(planned))?;
         art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
@@ -1464,6 +1470,7 @@ fn expand_copies(
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));
         out.kind = art.kind;
+        out.drop_marks_of_other_kinds();
         if let Some(depth) = d.stored_depth(id)
             && !fits.contains(&depth)
             && !super::limit_placed(d, &mut out, depth, &mut passes.warnings)?

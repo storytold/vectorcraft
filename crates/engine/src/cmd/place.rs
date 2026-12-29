@@ -69,7 +69,7 @@ use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node
 pub(crate) use vectorcraft_engine_art::placed;
 pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
 use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
-pub(super) use vectorcraft_flatten::placed::{copies, holds_art};
+pub(super) use vectorcraft_flatten::placed::{copies, holds_art, settle_random};
 use vectorcraft_import::psdsource::PsdSource;
 use vectorcraft_pdf::CropTo;
 use vectorcraft_text_import::{doc, docx, rtf, text};
@@ -1221,7 +1221,8 @@ pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, plac
     }
     symbols::fit(&mut src, &mut nodes, m, cmd)?;
     s.edit(label, |d, sel| {
-        let node = placed(vector_group(d, *src, nodes, None, name, cmd)?, m);
+        let (group, _) = vector_group(d, *src, nodes, None, name, cmd)?;
+        let node = placed(group, m);
         let id = d.insert(parent, usize::MAX, node)?;
         sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
         Ok(id)
@@ -1715,8 +1716,9 @@ fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
     Some(n)
 }
 
-/// The art as one object of `d` (its resources added), at its natural size and position.
-fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
+/// The art as one object of `d` (its resources added), at its natural size and position, and whether a
+/// blend's random keys stayed live.
+fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<(Node, bool)> {
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
@@ -1756,16 +1758,16 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
         Art::Text(t) => story_node(d, t, l.natural)?,
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
         Art::Vector { src, nodes, clip } => {
-            let mut node = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
+            let (mut node, random_blend_refused) = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
             // The transfer modes of a QuickDraw picture mix its own drawings, not the art it is placed over.
             node.isolate = l.format.id == "pict" && blends(&node);
-            return Ok(node);
+            return Ok((node, random_blend_refused));
         }
     };
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(l.name);
-    Ok(node)
+    Ok((node, false))
 }
 
 /// Whether `node` or an object in it has a blending mode other than Normal.
@@ -1776,10 +1778,12 @@ fn blends(node: &Node) -> bool {
 }
 
 /// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
-/// when given. Its threaded frames are threads of `d` ([`copies`]).
-fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
+/// when given. Its threaded frames are threads of `d` ([`copies`]). Also returns whether a blend's
+/// random keys stayed live.
+fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<(Node, bool)> {
     super::colormgmt::place_colors(d, &mut src, &mut nodes);
-    adopt::adopt(d, &src, &mut nodes, cmd)?;
+    let random_blend_refused = settle_random(&mut nodes);
+    let (_, definition_blend_refused) = adopt::adopt(d, &src, &mut nodes, cmd)?;
     let (mut children, threads) = copies(d, &nodes, &src.text_threads);
     d.text_threads.extend(threads);
     if let Some(r) = clip {
@@ -1789,7 +1793,7 @@ fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip:
     // Clipping paths go on top of the art they clip, as in an opened document.
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     node.name = Some(name);
-    Ok(node)
+    Ok((node, random_blend_refused || definition_blend_refused))
 }
 
 /// `story` as area type of `d` filling `frame`, its pictures' symbols added to `d`. An error, with `d` as
@@ -2722,7 +2726,9 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             }
             None => None,
         };
-        let mut node = placed(build(d, loaded, link)?, m);
+        let (node, random_blend_refused) = build(d, loaded, link)?;
+        vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
+        let mut node = placed(node, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }

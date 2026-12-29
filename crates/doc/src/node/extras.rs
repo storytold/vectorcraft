@@ -420,7 +420,8 @@ pub struct NodeExtras {
     /// As a placed document in the art that another one shows, what the Transform effects around it
     /// and its own do to its art: the linear part of their map in the other document's file and of
     /// their map where that file is placed, both in this object's own coordinates. Live evaluation
-    /// sets it ([`crate::placed_document::FileArt::around`]); documents do not save it.
+    /// sets it ([`crate::placed_document::FileArt::around`]). It stays on a placed document in art that
+    /// was made editable, so files save it.
     pub placed_around: Option<Box<[Affine; 2]>>,
     /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
     /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]

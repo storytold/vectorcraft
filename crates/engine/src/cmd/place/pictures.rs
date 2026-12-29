@@ -76,7 +76,8 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
     let mut art = vec![];
     for Source { loaded, stored, .. } in pictures.art {
         let natural = stored.transform_rect_bbox(loaded.natural);
-        let node = placed(build(d, placeable(loaded)?, None)?, stored);
+        let (node, _) = build(d, placeable(loaded)?, None)?;
+        let node = placed(node, stored);
         let (boxes, mut extent) = (d.symbol_boxes(), natural);
         node.walk(&mut |n| {
             if let Some(bounds) = n.geometric_bounds_with(&boxes) {

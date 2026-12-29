@@ -61,6 +61,8 @@ pub fn envelope_art(
     // The ids that the objects of placed documents and symbols have in their files and symbols.
     let mut foreign = HashSet::new();
     if let Some(placed) = &placed {
+        // The objects with new ids below keep the random values that they were drawn with.
+        vectorcraft_doc::random_transform::settle_where(&mut g, &|id| id == NodeId(0) || !own.contains(&id));
         // The Transform effects left on the art can be edited now.
         plain_transforms(&mut g);
         crate::placed::adopt::copy_added(d, placed, &mut g);

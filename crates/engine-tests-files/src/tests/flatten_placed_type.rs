@@ -152,6 +152,159 @@ fn a_stretched_placed_document_keeps_its_transform_effects_as_objects() {
     }
 }
 
+const EMBED: &str = "links.embed";
+
+/// Commands that make objects of the art of a placed document without type. Expand then bakes the effects
+/// of the objects too.
+const TO_OBJECTS: [&str; 2] = ["object.expand", EMBED];
+
+/// Run `command`, one of [`TO_OBJECTS`], on the selected placed document `id`.
+fn to_objects(s: &mut Session, id: NodeId, command: &str) {
+    let params = if command == EMBED { json!({"ids": [id.0]}) } else { json!({"fill": false, "stroke": false}) };
+    s.execute(command, &params).unwrap();
+    assert_eq!(tally(doc(s)).placed, 0, "{command}");
+}
+
+/// The objects made of a placed document have the values that a random Transform effect gives the objects
+/// of the file: an object of the page, one in an opacity mask, one in a symbol and the keys of a blend.
+#[test]
+fn random_transforms_of_a_placed_document_keep_their_values_as_objects() {
+    use vectorcraft_doc::random_transform::{flag, num, share};
+
+    let _g = settings_lock();
+    let dir = Folder::new("placed-random-transform");
+    let src = dir.file("random.vectorcraft");
+    let mut in_file = vec![];
+    source(&src, "placed-random-transform", |d| {
+        let mut moved = |d: &mut Document, x: f64, paint: Paint| {
+            let mut n = filled(d, Rect::new(x, 30.0, x + 20.0, 60.0), paint);
+            let params = json!({"moveH": 40, "random": true});
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            in_file.push(40.0 * share(n.id.0, 2));
+            n
+        };
+        let plain = moved(d, 10.0, solid(BLUE));
+        let art = moved(d, 40.0, solid([255; 3]));
+        let mut masked = filled(d, Rect::new(40.0, 30.0, 100.0, 60.0), solid(RED));
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let art = moved(d, 90.0, solid(RED));
+        let symbol = instance(d, "Moved", art);
+        let keys = vec![Arc::new(moved(d, 110.0, solid(BLUE))), Arc::new(moved(d, 150.0, solid(RED)))];
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        vec![plain, masked, symbol, blend]
+    });
+    assert_eq!(in_file.len(), 5);
+    for command in TO_OBJECTS {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let before = picture(&s);
+        to_objects(&mut s, id, command);
+        assert_looks_like(&s, &before, command);
+        if command != EMBED {
+            continue;
+        }
+        let mut moves = vec![];
+        doc(&s).visit_stored(|n, _| {
+            for e in n.appearance.effects.iter().filter(|e| e.id == "distort.transform") {
+                assert!(!flag(&e.params, "random", false), "{} is still random", e.params);
+                moves.push(num(&e.params, "moveH", 0.0));
+            }
+        });
+        for want in &in_file {
+            assert!(moves.iter().any(|got| (got - want).abs() < 1e-6), "{want} is not in {moves:?}");
+        }
+    }
+}
+
+/// A stretched placed document draws its strokes stretched, and so do the objects made of it: a stroke of
+/// a path, a dashed one, that of a group and that in an opacity mask. The strokes of one scaled evenly stay
+/// strokes.
+#[test]
+fn a_stretched_placed_document_keeps_its_stretched_strokes_as_objects() {
+    let _g = settings_lock();
+    let dir = Folder::new("stretched-placed-strokes");
+    for kind in ["path", "dashed", "group", "mask"] {
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        source(&src, &format!("stretched-placed-stroke-{kind}"), |d| {
+            let mut n = frame(d);
+            match kind {
+                "dashed" => {
+                    let stroke = n.appearance.items.iter_mut().find_map(|i| match i {
+                        vectorcraft_doc::AppearanceItem::Stroke(st) => Some(st),
+                        _ => None,
+                    });
+                    stroke.unwrap().dash = Some(vectorcraft_doc::Dash { pattern: vec![30.0, 15.0], ..Default::default() });
+                }
+                "group" => {
+                    let look = std::mem::replace(&mut n.appearance, Appearance::basic(solid(BLUE), Paint::None, 0.0).into());
+                    n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                    n.appearance = look;
+                }
+                "mask" => {
+                    n.appearance = Appearance::basic(Paint::None, solid([255; 3]), 8.0).into();
+                    let mask = vectorcraft_doc::OpacityMask::new(n, true);
+                    n = filled(d, Rect::new(0.0, 0.0, 200.0, 100.0), solid(RED));
+                    n.extras_mut().mask = Some(Box::new(mask));
+                }
+                _ => {}
+            }
+            vec![n]
+        });
+        for (angle, sx, sy) in [(0, 50, 200), (30, 50, 200), (30, 60, 60)] {
+            for command in TO_OBJECTS {
+                let case = format!("{kind}, {command}, {angle}°, {sx}% × {sy}%");
+                let mut s = session();
+                let id = place(&mut s, &src);
+                s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+                s.execute("object.scale", &json!({"sx": sx, "sy": sy})).unwrap();
+                let before = picture(&s);
+                to_objects(&mut s, id, command);
+                assert_looks_like(&s, &before, &case);
+                let mut strokes = 0;
+                doc(&s).visit_stored(|n, _| strokes += usize::from(n.appearance.stroke().is_some_and(|st| st.visible && !st.paint.is_none())));
+                if sx != sy || command == EMBED {
+                    assert_eq!(strokes, usize::from(sx == sy), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Strokes stay live through an uneven stretch when an effect reshapes the placed document or a 3D
+/// effect reshapes the stroked path itself.
+#[test]
+fn a_reshaped_placed_document_keeps_its_strokes_as_objects() {
+    let _g = settings_lock();
+    let dir = Folder::new("reshaped-placed-strokes");
+    for own_3d in [false, true] {
+        let src = dir.file(&format!("frame-{own_3d}.vectorcraft"));
+        source(&src, &format!("reshaped-placed-stroke-{own_3d}"), |d| {
+            let mut n = frame(d);
+            if own_3d {
+                n.appearance.effects.push(Effect {
+                    id: "threeD.extrude".into(),
+                    params: json!({"depth": 20, "position": "isometricTop"}),
+                    visible: true,
+                });
+            }
+            vec![n]
+        });
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("object.scale", &json!({"sx": 50, "sy": 200})).unwrap();
+        if !own_3d {
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 15}})).unwrap();
+        }
+        let before = (!own_3d).then(|| picture(&s));
+        to_objects(&mut s, id, EMBED);
+        assert_eq!(tally(doc(&s)).strokes, 1, "3D effect on the path: {own_3d}");
+        if let Some(before) = before {
+            assert_looks_like(&s, &before, "reshaped");
+        }
+    }
+}
+
 #[test]
 fn flattening_placed_effects_uses_the_files_composite_font() {
     let _g = settings_lock();
