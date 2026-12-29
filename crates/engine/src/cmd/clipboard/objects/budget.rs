@@ -8,6 +8,7 @@ use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_doc::blend::{KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
+use vectorcraft_doc::pattern::in_one_color;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{BlendOrientation, BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind, RepeatKind, RepeatSpec, TextObject};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
@@ -85,6 +86,8 @@ struct Counted {
     uneven: bool,
     /// The object can be turned by another angle than quarter turns, or slanted.
     turned: bool,
+    /// The visible paints of the object can all have one color that a Repeater samples for a copy.
+    one_color: bool,
 }
 
 impl Counted {
@@ -93,7 +96,7 @@ impl Counted {
 
     /// An object where the copy has it, with the symbol art in it, and with `drawn` as a PNG draws it.
     fn object(drawn: bool) -> Self {
-        Self { drawn, own: false, scale: 0, smaller: false, uneven: false, turned: false }
+        Self { drawn, own: false, scale: 0, smaller: false, uneven: false, turned: false, one_color: false }
     }
 
     /// The same for art placed by `xf`.
@@ -132,6 +135,7 @@ impl Counted {
             smaller: self.smaller || other.smaller || self.scale != other.scale,
             uneven: self.uneven || other.uneven,
             turned: self.turned || other.turned,
+            one_color: self.one_color || other.one_color,
             ..self
         }
     }
@@ -145,6 +149,7 @@ impl Counted {
             smaller: self.smaller || copies.smaller || past || sum < -80,
             uneven: self.uneven || copies.uneven,
             turned: self.turned || copies.turned,
+            one_color: self.one_color || copies.one_color,
             ..self
         }
     }
@@ -289,7 +294,8 @@ impl SymbolBudget {
         let mut all = self.placed(doc, n, how);
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let art = self.art(doc, symbol, how.through(*xf));
+                let one_color = how.one_color || n.extras().repeater_color.is_some();
+                let art = self.art(doc, symbol, Counted { one_color, ..how.through(*xf) });
                 // Placing art through 9-slice guides keeps an instance in it whole.
                 all = art.saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
             }
@@ -340,14 +346,14 @@ impl SymbolBudget {
 
     /// How `repeat` places the copies of each object that it repeats, at the largest size that it gives one,
     /// found once while an object is counted. Only a Repeater makes copies of another size than the source,
-    /// and that changes only the steps of Blends.
+    /// which changes only the steps of Blends, or copies that draw one of its sources.
     fn copies_placed(&mut self, doc: &Document, repeat: &RepeatSpec, how: Counted) -> Arc<Vec<CopyPlacement>> {
         let address = std::ptr::from_ref(repeat) as usize;
         if let Some(placed) = self.copies_placed.get(&address) {
             return placed.clone();
         }
         let art = repeat.repeated();
-        let source = Counted { turned: repeat.turns_copies(), ..Counted::object(false) };
+        let source = Counted { turned: repeat.turns_copies(), one_color: repeat.samples_colors(), ..Counted::object(false) };
         let default_placement = CopyPlacement { how: source, copies: None };
         let repeater = matches!(repeat.kind, RepeatKind::Repeater(_));
         let shows_art = repeater && shows_counted_art(art);
@@ -356,7 +362,8 @@ impl SymbolBudget {
             return Arc::new(vec![default_placement; art.len()]);
         }
         let resizes = repeater && (holds_blend(art) || (shows_art && self.symbols_hold_blends(doc)));
-        let placed = if resizes { self.layout_copies(doc, repeat, source) } else { vec![default_placement; art.len()] };
+        let placed =
+            if resizes || repeat.draws_sources_apart() { self.layout_copies(doc, repeat, source) } else { vec![default_placement; art.len()] };
         let placed = Arc::new(placed);
         self.copies_placed.insert(address, placed.clone());
         placed
@@ -382,12 +389,10 @@ impl SymbolBudget {
                 *copies = copies.saturating_add(1);
             }
         }
-        // One sampled color makes Smooth Color space its steps by distance.
-        let source_scale = repeat.samples_colors().then_some(source);
         single
             .into_iter()
             .map(|(largest, copies)| CopyPlacement {
-                how: whole.0.into_iter().chain(largest).chain(source_scale).reduce(Counted::or).unwrap_or(source),
+                how: whole.0.into_iter().chain(largest).reduce(Counted::or).unwrap_or(source),
                 copies: Some(whole.1.saturating_add(copies)),
             })
             .collect()
@@ -467,17 +472,13 @@ impl SymbolBudget {
         if all == 0 {
             return 0;
         }
-        let scale = how.scale();
-        let steps = if scale < 1.0 || how.smaller || how.turned || (scale > 1.0 && matches!(spec.spacing, BlendSpacing::SmoothColor)) {
-            let placing = match how {
-                Counted { turned: true, .. } => KeyPlacing::Turned,
-                Counted { uneven: true, .. } => KeyPlacing::Uneven,
-                _ => KeyPlacing::Even,
-            };
-            most_blend_steps_at(keys, spec, scale, placing)
-        } else {
-            blend_steps_at(keys, spec, scale)
-        };
+        let mut steps = steps_as_placed(keys, spec, how);
+        if how.one_color && matches!(spec.spacing, BlendSpacing::SmoothColor) {
+            // Keys of one color space their steps by distance, which can give more of them than two colors.
+            for (made, other) in steps.iter_mut().zip(steps_as_placed(&in_one_color(keys), spec, how)) {
+                *made = other.max(*made);
+            }
+        }
         // A step can be smaller than the key it copies, and have other proportions.
         let copied = Counted { smaller: true, uneven: true, ..inside };
         let (mut between, mut heaviest) = (0_u64, 0);
@@ -537,6 +538,21 @@ impl SymbolBudget {
         self.counting.remove(symbol);
         self.arts.insert(key, art);
         art
+    }
+}
+
+/// The most steps that a Blend of `keys` makes between each pair of them where `how` places it.
+fn steps_as_placed(keys: &[Arc<Node>], spec: &BlendSpec, how: Counted) -> Vec<usize> {
+    let scale = how.scale();
+    if scale < 1.0 || how.smaller || how.turned || (scale > 1.0 && matches!(spec.spacing, BlendSpacing::SmoothColor)) {
+        let placing = match how {
+            Counted { turned: true, .. } => KeyPlacing::Turned,
+            Counted { uneven: true, .. } => KeyPlacing::Uneven,
+            _ => KeyPlacing::Even,
+        };
+        most_blend_steps_at(keys, spec, scale, placing)
+    } else {
+        blend_steps_at(keys, spec, scale)
     }
 }
 

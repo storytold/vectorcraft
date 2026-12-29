@@ -4192,29 +4192,71 @@ fn pngs_count_the_steps_of_a_blend_at_the_size_that_a_template_gives_it() {
     assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, "a Template");
 }
 
-/// A Repeater that samples colors counts at least as many steps as its source blend.
+/// Each copy of a Repeater that places its sources in turn counts the one that it draws, whether or not
+/// one of them holds a blend.
 #[test]
-fn pngs_count_the_steps_of_a_shrunken_blend_when_a_repeater_samples_colors() {
+fn pngs_count_the_one_source_that_each_repeater_copy_draws() {
+    use vectorcraft_doc::repeater_sources::SourceSelection;
+    use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
+
+    let doc = Clipboard::default().to_document();
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]));
+    let squares = Node::group(NodeId(3), (0..51_u32).map(|k| Arc::new(small_square(100 + u64::from(k), 4.0 * f64::from(k)))).collect());
+    let blended = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
+    // The blend counts as itself, two keys and 49 steps, and the group as itself and its members.
+    for (what, large) in [("squares", squares), ("a blend", blended)] {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(small_square(5, 0.0)), Arc::new(large)], boundary.clone());
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.source_selection = SourceSelection::Cycle;
+        let placements = spec.transforms_by_source(Some(&doc));
+        let [small, large] = [0, 1].map(|index| placements.iter().filter(|(_, source)| *source == Some(index)).count() as u64);
+        assert!(small > 0 && large > 0, "{what}: {small} and {large} copies");
+        assert_eq!(small + large, placements.len() as u64, "{what}");
+        let objects = 1 + small * (1 + 1) + large * (1 + 52) + 1;
+        assert!(objects > 512, "a PNG counts at least 512 objects");
+        assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, what);
+    }
+}
+
+/// Copies that a Repeater paints in one sampled color space the steps of a Smooth Color blend by distance,
+/// also when the blend is in a symbol.
+#[test]
+fn pngs_count_the_steps_by_distance_of_a_blend_in_one_sampled_color() {
     use vectorcraft_doc::repeater::BackdropMode;
     use vectorcraft_doc::{BlendSpacing, RepeatKind, RepeatSpec};
 
-    let white = path(2, shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), vec![fill(Paint::solid(Color::WHITE))]);
-    let source = Arc::new(blend(3, vec![small_square(1, 0.0), white], BlendSpacing::SmoothColor));
-    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]));
-    let doc = Clipboard::default().to_document();
-    let check = |content: f64, colorizer: BackdropMode, steps: u64| {
-        let mut spec = RepeatSpec::repeater(vec![source.clone()], boundary.clone());
+    // Bars 1 pt wide and 1,000 pt apart make 254 steps from black to white, and 999 in one color.
+    let bar = |id: u64, x: f64, color: Color| path(id, shapes::rectangle(Rect::new(x, 0.0, x + 1.0, 10.0)), vec![fill(Paint::solid(color))]);
+    let source = blend(3, vec![bar(1, 0.0, Color::BLACK), bar(2, 1000.0, Color::WHITE)], BlendSpacing::SmoothColor);
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(source.clone());
+    let mut instance = clip.nodes[0].clone();
+    let doc = clip.to_document();
+    let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-1200.0, -20.0, 2200.0, 30.0)), vec![]));
+    let repeater = |source: &Node, content: f64, colorizer: BackdropMode| {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], boundary.clone());
         let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
         grid.content = content;
         grid.backdrop.colorizer = colorizer;
         let copies = spec.transforms_by_source(Some(&doc)).len() as u64;
-        let objects = 1 + copies * (1 + 3 + steps) + 1;
-        assert!(objects > 512, "a PNG counts at least 512 objects");
-        assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, &format!("{content} percent"));
+        assert!(copies > 0);
+        (Node::new(NodeId(9002), NodeKind::Repeat(spec)), copies)
     };
-    // Smooth Color counts eight steps per point across the 20 pt between the keys.
-    check(100.0, BackdropMode::None, 160);
-    check(10.0, BackdropMode::BackdropContent, 160);
+    for (content, colorizer, steps) in
+        [(100.0, BackdropMode::None, 254), (100.0, BackdropMode::BackdropContent, 999), (10.0, BackdropMode::BackdropContent, 999)]
+    {
+        let (n, copies) = repeater(&source, content, colorizer);
+        // Each copy is a group of the blend, its keys and its steps. The boundary counts once.
+        assert_png_objects(&doc, &n, true, 1 + copies * (1 + 3 + steps) + 1, &format!("{content} percent, {steps} steps"));
+    }
+
+    // Each copy shows the instance, the blend, its keys and its steps.
+    let (n, copies) = repeater(&instance, 100.0, BackdropMode::BackdropContent);
+    assert_png_objects(&doc, &n, false, copies * (4 + 999), "an instance in a Repeater");
+
+    // An expanded copy keeps its color on the instance.
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    assert_png_objects(&doc, &instance, false, 4 + 999, "an instance with a sampled color");
 }
 
 /// Type "A" followed by an inline graphic of symbol "S0" at `size` points, placed by `xf`.
