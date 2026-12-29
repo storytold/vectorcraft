@@ -51,6 +51,8 @@ const MAX_LINES: usize = MAX_SIDE;
 const SHARED_TOLERANCE: f32 = 0.5 / 255.0;
 /// The most that mixing the corners of a patch in one ink rounds a channel by: some steps of an `f32`.
 const MIX_ROUNDING: f32 = 1e-5;
+/// Starts a link name that gives the kind of its color, `s` for a spot ink or `p`, before the name.
+const KIND_MARK: char = '\0';
 
 /// A patch as read: its place in the grid (`/P`), its corners and the anchors on its edges.
 #[derive(Debug, Clone)]
@@ -305,16 +307,16 @@ pub(super) struct MeshReader {
     named_inks: u32,
     /// The inks of the current `/CS` queued by corners of the current patch, one bit per ink.
     pending_named_inks: u32,
-    /// The inks of the current `/CS` that a corner links to at a 0% tint, one bit per ink.
-    zero_inks: u32,
-    /// The names, full colors, spot flags, and whether a corner has them at a 0% tint, queued across the
-    /// current patch's color spaces.
-    pending_named: Vec<(Arc<str>, Color, bool, bool)>,
+    /// The link names ([`Self::tell_kinds_apart`]), full colors, and spot flags queued across the current
+    /// patch's color spaces.
+    pending_named: Vec<(Arc<str>, Color, bool)>,
     /// The colors linked to by corners of kept patches, each name once as a spot ink and once as a
-    /// global process color, at a tint of 0 when a corner has it at a 0% tint and 1 otherwise.
+    /// global process color.
     pub named: Vec<Named>,
-    /// The place of each name in [`Self::named`], by the name and whether it is the spot ink.
-    linked: HashMap<(Arc<str>, bool), usize>,
+    /// The place in [`Self::named`] of the color of each link name.
+    pub linked: HashMap<Arc<str>, usize>,
+    /// Whether each name that a `/CS` links to is a spot ink's the first time.
+    first_kinds: HashMap<Arc<str>, bool>,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -338,10 +340,10 @@ impl MeshReader {
         match key.as_str() {
             "CS" => {
                 self.space = Space::read(value, names);
+                self.tell_kinds_apart();
                 self.space_ink_ids.fill(None);
                 self.named_inks = 0;
                 self.pending_named_inks = 0;
-                self.zero_inks = 0;
             }
             "Type" => self.kind = value.and_then(V::text),
             "Size" => self.size = pair(value),
@@ -358,12 +360,9 @@ impl MeshReader {
                             self.patch_linked_spot |= ink.spot;
                             let name = ink.link.clone()?;
                             let bit = 1 << at;
-                            let zero = tint <= 0.0;
-                            let queued = if zero { self.zero_inks } else { self.named_inks | self.pending_named_inks };
-                            if !self.links_dropped && queued & bit == 0 {
+                            if !self.links_dropped && (self.named_inks | self.pending_named_inks) & bit == 0 {
                                 self.pending_named_inks |= bit;
-                                self.zero_inks |= bit * u32::from(zero);
-                                self.pending_named.push((name.clone(), ink.color, ink.spot, zero));
+                                self.pending_named.push((name.clone(), ink.color, ink.spot));
                             }
                             Some((name, tint))
                         });
@@ -449,16 +448,31 @@ impl MeshReader {
         }
     }
 
+    /// Marks the links of the current `/CS` to a name that the mesh has first for a color of the other
+    /// kind with their kind ([`KIND_MARK`]), so corners of the two neither mix nor join as one ink. A name
+    /// that itself starts with the mark is marked too, so no two links read alike. [`settle_links`] gives
+    /// the points the name itself.
+    fn tell_kinds_apart(&mut self) {
+        let Space::Inks(inks) = &mut self.space else { return };
+        for ink in inks {
+            let Some(name) = &mut ink.link else { continue };
+            let first = *self.first_kinds.entry(name.clone()).or_insert(ink.spot);
+            if first != ink.spot || name.starts_with(KIND_MARK) {
+                let kind = if ink.spot { 's' } else { 'p' };
+                *name = format!("{KIND_MARK}{kind}{name}").into();
+            }
+        }
+    }
+
     /// Moves the colors queued by the current patch's corners to [`Self::named`].
     fn keep_pending_names(&mut self) {
-        for (name, color, spot, zero) in self.pending_named.drain(..) {
-            let at = *self.linked.entry((name.clone(), spot)).or_insert_with(|| {
-                self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
-                self.named.len() - 1
-            });
-            if let Some(named) = self.named.get_mut(at).filter(|_| zero) {
-                named.tint = 0.0;
+        for (link, color, spot) in self.pending_named.drain(..) {
+            if self.linked.contains_key(&link) {
+                continue;
             }
+            let name = link.strip_prefix(KIND_MARK).map_or(&*link, |marked| marked.get(1..).unwrap_or_default());
+            self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
+            self.linked.insert(link, self.named.len() - 1);
         }
     }
 
@@ -640,36 +654,22 @@ fn channel_gap(a: &Color, b: &Color) -> f32 {
 }
 
 /// Gives each linked point of `meshes` the exact color of its ink at its tint: a point added between
-/// corners has a mix of theirs, which rounds. `named` has the colors that the corners link to. When a
-/// name is both a spot ink's and a process color's, the nearer one is the point's, and a point that
-/// mixes the two has no link. A color of `named` at a tint of 0 goes to 1 when no point has a 0% tint of
-/// its name, as when the patches joined at a point that another one has at a tint.
-pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &mut [Named]) {
-    let mut inks: HashMap<&str, Vec<Color>> = HashMap::new();
-    for n in named.iter() {
-        inks.entry(n.name.as_str()).or_default().push(n.color);
-    }
-    let mut zero_tints: HashSet<&str> = HashSet::new();
+/// corners has a mix of theirs, which rounds. `named` has the colors that the corners link to, and
+/// `linked` the place there of each link name, which the points have in place of the swatch's. A color of
+/// `named` takes a tint of 0 when a point has it at a 0% tint.
+pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &mut [Named], linked: &HashMap<Arc<str>, usize>) {
     for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points) {
-        let Some(kinds) = p.swatch.as_deref().and_then(|name| inks.get(name)) else { continue };
-        let (color, tint) = (p.color, p.tint);
-        let nearest = kinds
-            .iter()
-            .map(|ink| ink.tinted(tint))
-            .filter(|ink| channel_gap(&color, ink) <= MIX_ROUNDING)
-            .min_by(|a, b| channel_gap(&color, a).total_cmp(&channel_gap(&color, b)));
-        if let Some(ink) = nearest {
-            p.color = ink;
-        } else if kinds.len() > 1 {
-            unlink(p);
+        let Some(at) = p.swatch.as_deref().and_then(|link| linked.get(link)) else { continue };
+        let Some(ink) = named.get_mut(*at) else { continue };
+        let color = ink.color.tinted(p.tint);
+        if channel_gap(&p.color, &color) <= MIX_ROUNDING {
+            p.color = color;
         }
-        let p: &'m MeshPoint = p;
-        zero_tints.extend(p.swatch.as_deref().filter(|_| p.tint <= 0.0));
-    }
-    drop(inks);
-    for n in named {
-        if !zero_tints.contains(n.name.as_str()) {
-            n.tint = 1.0;
+        if p.tint <= 0.0 {
+            ink.tint = 0.0;
+        }
+        if p.swatch.as_ref() != Some(&ink.name) {
+            p.swatch = Some(ink.name.clone());
         }
     }
 }
@@ -1037,11 +1037,13 @@ pub fn mesh_reads(record: &[u8], to_doc: Affine) -> Option<GradientMesh> {
             }
             Tok::Word(b"X!") => match (stack.last().and_then(V::text).as_deref(), m.take()) {
                 (Some("Mesh"), None) => m = Some(MeshReader::default()),
-                (Some("End"), Some(read)) => {
+                (Some("End"), Some(mut read)) => {
                     if read.unread || read.patches.is_empty() {
                         return None;
                     }
-                    return read.one_mesh().ok();
+                    let mut mesh = read.one_mesh().ok()?;
+                    settle_links([&mut mesh], &mut read.named, &read.linked);
+                    return Some(mesh);
                 }
                 _ => return None,
             },
@@ -1905,6 +1907,30 @@ mod tests {
             let mesh = reader.one_mesh().unwrap();
             assert_eq!((mesh.rows, mesh.cols), (1, 2));
             assert_eq!(reader.mixes_inks(), mixed);
+        }
+    }
+
+    /// Two patches side by side whose colors have one name don't join where one is a spot ink and the
+    /// other a process color, however close their colors are at the edge they share.
+    #[test]
+    fn patches_in_a_spot_ink_and_a_process_color_of_one_name_stay_separate() {
+        for (name, second, joins) in
+            [("Berry", "Spot", true), ("Berry", "Process", false), ("\0pBerry", "Spot", true), ("\0pBerry", "Process", false)]
+        {
+            let mut reader = MeshReader::default();
+            let mut entry = |v: V, key: &str| reader.entry(&[v, V::Name(key.into())], Affine::IDENTITY);
+            entry(nums(&[1.0, 2.0]), "Size");
+            for (left, kind) in [(0.0, "Spot"), (1.0, second)] {
+                entry(magenta_ink(name, kind), "CS");
+                entry(nums(&[0.0, left]), "P");
+                for (x, y) in [(left, 0.0), (left, 1.0), (left + 1.0, 1.0), (left + 1.0, 0.0)] {
+                    entry(nums(&[0.5, 1.0, x, y, x, y, 1.0, x, y, 1.0]), "N");
+                }
+                entry(V::Num(0.0), "E");
+            }
+            assert_eq!(reader.one_mesh().is_ok(), joins, "{name:?} {second}");
+            let kinds: Vec<(&str, bool)> = reader.named.iter().map(|n| (n.name.as_str(), n.spot)).collect();
+            assert_eq!(kinds, [(name, true), (name, false)][..if joins { 1 } else { 2 }], "{second}");
         }
     }
 
