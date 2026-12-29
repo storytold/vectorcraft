@@ -1183,8 +1183,14 @@ fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
 #[test]
 fn a_stroked_clipping_path_around_a_placed_file_with_too_many_objects_is_plotted() {
     let d = doc_with(|d| {
-        let large = placed_lines(d, "too many", 20.0, 1_100);
         let mut file = Document::new(10.0, 10.0);
+        let large = placed_lines(&mut file, "too many", 20.0, 1_100);
+        // Mounting the outer file reads the inner one again, under this name.
+        let NodeKind::PlacedDocument(p) = &large.kind else { panic!("a placed document") };
+        let mounted = vectorcraft_doc::PlacedDocument { key: format!("placed:hpgl-past-frame/{}", p.key), ..(**p).clone() };
+        let read = p.art_read(Some(&file)).0.expect("the inner file");
+        let art = (Document::clone(&read.doc), Node::clone(&read.art), read.frame);
+        vectorcraft_doc::placed_document::prime(&mounted, file.images[&p.key].bytes.clone(), art);
         let clip = stroked(&mut file, rect(60.0, 5.0, 90.0, 25.0), Color::BLACK);
         let mut group = Node::group(file.alloc_id(), vec![Arc::new(clip), Arc::new(large)]);
         group.set_clips(true);
