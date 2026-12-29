@@ -1387,6 +1387,51 @@ fn type_on_a_path_is_written_as_drawn() {
     assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), [None; 4], "{}", out.svg);
 }
 
+/// The layout adds tracking once after a character that All Caps shows as several, and a viewer draws
+/// each capital where the canvas does.
+#[test]
+fn tracked_capitals_of_one_character_are_drawn_where_the_canvas_draws_them() {
+    let caps = CharStyle { all_caps: true, tracking: 200.0, ..style(20.0) };
+    let d = area_doc(vec![run("H\u{df}n n", caps)], 280.0, Justify::Left);
+    let t = the_text(&d);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let canvas: Vec<Point> = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * g.xf * Point::ZERO).collect();
+    assert_eq!(canvas.len(), 5, "H, the two capitals and the two others");
+    let (_, faces) = canvas_glyph_positions(&d);
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let viewer: Vec<Point> = viewer_glyph_positions(&svg, &faces).into_iter().map(|(_, at, _)| at).collect();
+        assert_eq!(viewer.len(), canvas.len(), "{svg}");
+        assert!(viewer.iter().zip(&canvas).all(|(a, b)| a.distance(*b) < 0.05), "{viewer:?} vs {canvas:?}: {svg}");
+    }
+}
+
+/// On a path and beside right-to-left characters, the capitals before the last of one character are
+/// written without letter spacing too.
+#[test]
+fn tracked_capitals_of_one_character_have_one_letter_space() {
+    let caps = CharStyle { all_caps: true, tracking: 200.0, ..style(12.0) };
+    let on_path = path_doc(vec![run("a\u{df}b", caps.clone())], &level_path());
+    let bidi = area_doc(vec![run("\u{5d0}\u{5d1} ", style(12.0)), run("a\u{df}b", caps)], 280.0, Justify::Left);
+    // The spacing a `<tspan>` gives itself: the `<text>` has that of its first run.
+    for (d, expected) in [
+        (on_path, vec![("A", None), ("S", Some(0.0)), ("SB", None)]),
+        (bidi, vec![("\u{5d0}\u{5d1} ", None), ("A", Some(2.4)), ("S", None), ("SB", Some(2.4))]),
+    ] {
+        let svg = export(&d, &ExportOptions::default());
+        let written: Vec<(&str, Option<f64>)> = svg
+            .split("<tspan")
+            .skip(1)
+            .filter_map(|s| {
+                let (tag, rest) = s.split_once('>')?;
+                Some((rest.split_once("</tspan>")?.0, attr(tag, "letter-spacing")))
+            })
+            .filter(|(text, _)| !text.contains('<'))
+            .collect();
+        assert_eq!(written, expected, "{svg}");
+    }
+}
+
 /// A character drawn with a chosen glyph is written as outlines: a reader's `<text>` would draw the
 /// default glyph.
 #[test]

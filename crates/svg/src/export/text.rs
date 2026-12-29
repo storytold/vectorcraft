@@ -925,7 +925,8 @@ impl Writer<'_> {
                 attrs.push_str(&format!(" rotate=\"{}\"", self.num(-st.rotation)));
             }
             self.note_sources(&st.fill, &st.fill_source_inks);
-            let mut diff = run_diff(&base.props, self.char_props(st, base.space, seg.decoration_metrics(st), base.separate));
+            let props = self.char_props(st, base.space, seg.decoration_metrics(st), base.separate);
+            let mut diff = run_diff(&base.props, spaced_props(props, seg.unspaced));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
             write_run_language(&mut attrs, st);
@@ -1189,20 +1190,25 @@ impl Writer<'_> {
         let mut shift = 0.0;
         for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
-            let mut diff = run_diff(&base, self.char_props(&run.style, space, None, separate));
-            diff.extend(direction_props(&run.style));
-            let mut a = self.attrs(&diff);
-            write_run_language(&mut a, &run.style);
-            let text = xml_text(&shown_text(&run.text.replace('\n', " "), &run.style));
-            // As for straight text, only a run with characters in the file carries the space and its shift.
-            if !text.is_empty() {
-                let before = std::mem::take(&mut before);
-                if before != 0.0 && before.is_finite() {
-                    a.push_str(&format!(" dx=\"{}\"", self.num(before)));
+            let run_props = self.char_props(&run.style, space, None, separate);
+            let typed = run.text.chars().map(|c| if c == '\n' { ' ' } else { c });
+            let shown = typed.map(|c| shown_text(c.encode_utf8(&mut [0; 4]), &run.style));
+            for (text, unspaced) in capital_pieces(shown, &run.style) {
+                let mut diff = run_diff(&base, spaced_props(run_props.clone(), unspaced));
+                diff.extend(direction_props(&run.style));
+                let mut a = self.attrs(&diff);
+                write_run_language(&mut a, &run.style);
+                let text = xml_text(&text);
+                // As for straight text, only a run with characters in the file carries the space and its shift.
+                if !text.is_empty() {
+                    let before = std::mem::take(&mut before);
+                    if before != 0.0 && before.is_finite() {
+                        a.push_str(&format!(" dx=\"{}\"", self.num(before)));
+                    }
+                    a.push_str(&self.shift_dy(&mut shift, run.style.baseline_shift));
                 }
-                a.push_str(&self.shift_dy(&mut shift, run.style.baseline_shift));
+                s.push_str(&format!("<tspan{a}>{text}</tspan>"));
             }
-            s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
         s.push_str("</textPath></text>");
         (self.outer_xf, self.decimals) = (outer_xf, decimals);
@@ -1240,6 +1246,52 @@ fn lacks_printable_hyphen(g: &vectorcraft_text::PositionedGlyph) -> bool {
 fn shown_text(text: &str, st: &CharStyle) -> String {
     let shown: String = text.chars().filter(|c| *c != '\u{ad}').map(|c| st.digits.map(c)).collect();
     if st.all_caps { shown.to_uppercase() } else { shown }
+}
+
+/// Does style `st` draw capitals for All Caps with tracking or manual kerning after each character?
+fn tracked_capitals(st: &CharStyle) -> bool {
+    st.all_caps && st.tracking + st.kerning.unwrap_or(0.0) != 0.0
+}
+
+/// The byte of `shown`, what one character in style `st` is shown as, at which the last of its
+/// capitals starts, when tracked All Caps shows the character as several (`ß` as `SS`). The layout
+/// adds the tracking and manual kerning once, after them all, and a reader adds `letter-spacing`
+/// after each of them, so those before the last are written without it. `None` for other characters.
+fn last_capital(shown: &str, st: &CharStyle) -> Option<usize> {
+    if !tracked_capitals(st) {
+        return None;
+    }
+    shown.char_indices().rev().find(|(_, c)| !vectorcraft_text::is_mark(*c)).map(|(at, _)| at).filter(|at| *at > 0)
+}
+
+/// What the characters `shown` (each as [`shown_text`] gives it) of type in style `st` are written
+/// as: the text of each `<tspan>`, and whether that is without letter spacing ([`last_capital`]).
+/// Characters that show nothing give one empty text.
+fn capital_pieces(shown: impl Iterator<Item = String>, st: &CharStyle) -> Vec<(String, bool)> {
+    let mut out = vec![];
+    let mut piece = String::new();
+    for character in shown {
+        let whole = ("", character.as_str());
+        let (before, rest) = last_capital(&character, st).and_then(|at| character.split_at_checked(at)).unwrap_or(whole);
+        if !before.is_empty() {
+            out.push((std::mem::take(&mut piece), false));
+            out.push((before.to_string(), true));
+        }
+        piece.push_str(rest);
+    }
+    out.push((piece, false));
+    if out.len() > 1 {
+        out.retain(|(text, _)| !text.is_empty());
+    }
+    out
+}
+
+/// `props`, those of a run, for a segment of it: without letter spacing when it is `unspaced`.
+fn spaced_props(mut props: Props, unspaced: bool) -> Props {
+    if unspaced {
+        props.retain(|(k, _)| *k != "letter-spacing");
+    }
+    props
 }
 
 /// Does a character style scale its glyphs by different amounts across and up? The font size carries
@@ -1461,6 +1513,46 @@ struct Segment {
     marker: bool,
     /// What the canvas draws the run's underline and strikethrough on the line by.
     lines: Option<LinesBy>,
+    /// Whether the segment is written without letter spacing: the capitals before the last one that
+    /// All Caps shows a character as ([`last_capital`]).
+    unspaced: bool,
+    /// The characters of `text` that [`Self::split_capitals`] gives segments of their own.
+    capitals: Vec<Capitals>,
+}
+
+/// Where a [`Segment`] has the capitals of a character that All Caps shows as several
+/// ([`last_capital`]): the bytes of its text at which the first and the last of them start, and
+/// where the canvas draws the two.
+struct Capitals {
+    first: usize,
+    last: usize,
+    x: f64,
+    last_x: f64,
+}
+
+impl Capitals {
+    /// The capitals of the character `src` in style `st`, the first of `glyphs` (those from it on),
+    /// which starts at `x`. `None` for a character with one capital, for a cluster of several
+    /// characters and where the capitals don't have a glyph each.
+    fn of(glyphs: &[vectorcraft_text::PositionedGlyph], src: &str, st: &CharStyle, x: f64) -> Option<Self> {
+        let typed = |c: &char| *c != '\u{ad}' && !vectorcraft_text::is_mark(*c);
+        if !tracked_capitals(st) || src.chars().filter(typed).count() != 1 {
+            return None;
+        }
+        let shown = shown_text(src, st);
+        let last = last_capital(&shown, st)?;
+        let first = glyphs.first()?;
+        if glyphs.iter().take_while(|g| g.len > 0 && g.byte == first.byte).count() != shown.chars().count() {
+            return None;
+        }
+        let at = glyphs.get(shown.get(..last)?.chars().count())?;
+        Some(Self { first: 0, last, x, last_x: x + at.origin.x - first.origin.x })
+    }
+
+    /// These capitals after `len` more bytes of text.
+    fn after(self, len: usize) -> Self {
+        Self { first: self.first + len, last: self.last + len, ..self }
+    }
 }
 
 /// What the underline and strikethrough of a run on a line are drawn by: the [`FontFace::id`] of the
@@ -1480,6 +1572,32 @@ impl Segment {
             lines.underline_offset += (height - (self.y - st.baseline_shift)) / em;
         }
         Some(lines)
+    }
+
+    /// The segment as those it is written as: the capitals before the last of each of
+    /// [`Self::capitals`] are in one without letter spacing, and the last one starts another. Some
+    /// can be empty.
+    fn split_capitals(mut self) -> Vec<Self> {
+        let capitals = std::mem::take(&mut self.capitals);
+        if capitals.is_empty() {
+            return vec![self];
+        }
+        let text = std::mem::take(&mut self.text);
+        // Where each part starts, in the text and on the line, and whether it is without spacing.
+        let mut starts = vec![(0, self.x, false)];
+        starts.extend(capitals.iter().flat_map(|c| [(c.first, c.x, true), (c.last, c.last_x, false)]));
+        let end = (text.len(), self.x + self.advance * self.scale);
+        let ends = starts.iter().skip(1).map(|&(at, x, _)| (at, x)).chain([end]);
+        let part = |(&(from, x, unspaced), (to, until)): (&(usize, f64, bool), (usize, f64))| Self {
+            x,
+            text: text.get(from..to).unwrap_or_default().to_string(),
+            advance: (until - x) / self.scale,
+            brk: self.brk && to == text.len(),
+            unspaced,
+            capitals: vec![],
+            ..self
+        };
+        starts.iter().zip(ends).map(part).collect()
     }
 }
 
@@ -1678,11 +1796,14 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
             // stretching those characters to their width (`textLength`) stretches them alone.
             let marker = lay.marker_of(line.glyph_start + k).is_some();
             let tab_apart = piece == "\t" && (run.style.h_scale - run.style.v_scale).abs() > 1e-9;
+            let capitals = Capitals::of(glyphs.get(k..).unwrap_or_default(), &src, &run.style, x);
             match segs.last_mut() {
                 // The character a repeat mark is drawn as is a segment of its own, stretched to its width.
                 Some(last)
                     if last.run == g.run && !last.brk && !fresh && !moved && level && last.marker == marker && !tab_apart && repeat.is_none() =>
                 {
+                    let start = last.text.len();
+                    last.capitals.extend(capitals.map(|c| c.after(start)));
                     last.text.push_str(&piece);
                     last.advance += advance;
                     last.brk = brk;
@@ -1693,7 +1814,22 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
                         end_segment(last, tail, t, lay, &mut unkerned);
                     }
                     let lines = drawn_by.get(k).copied();
-                    segs.push(Segment { run: g.run, x, y, text: piece, advance, brk, turn_dy, scale, repeat_widen: widen, marker, lines });
+                    let capitals = Vec::from_iter(capitals);
+                    segs.push(Segment {
+                        run: g.run,
+                        x,
+                        y,
+                        text: piece,
+                        advance,
+                        brk,
+                        turn_dy,
+                        scale,
+                        repeat_widen: widen,
+                        marker,
+                        lines,
+                        unspaced: false,
+                        capitals,
+                    });
                 }
             }
             tail = set.filter(|_| !turned).map(|_| (g.byte, advance));
@@ -1701,7 +1837,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         if let Some(last) = segs.last_mut() {
             end_segment(last, tail, t, lay, &mut unkerned);
         }
-        segs.retain(|s| !s.text.is_empty());
+        let segs: Vec<Segment> = segs.into_iter().flat_map(Segment::split_capitals).filter(|s| !s.text.is_empty()).collect();
         if !segs.is_empty() {
             lines.push(Line { para, segs });
         }
@@ -2025,11 +2161,15 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
     let segs = line
         .chars
         .chunk_by(|a, b| a.1 == b.1)
-        .filter_map(|run| {
-            let text = run.iter().map(|c| c.2.as_str()).collect();
-            let run = run.first()?.1;
+        .filter_map(|chars| {
+            let run = chars.first()?.1;
+            Some((run, capital_pieces(chars.iter().map(|c| c.2.clone()), &t.runs.get(run)?.style)))
+        })
+        .flat_map(|(run, pieces)| pieces.into_iter().map(move |piece| (run, piece)))
+        .map(|(run, (text, unspaced))| {
             let lines = line.drawn_by.get(&run).copied().flatten();
-            Some(Segment { run, x, y: line.y, text, advance: 0.0, brk: false, turn_dy: None, scale: 1.0, repeat_widen: 0.0, marker: false, lines })
+            let (brk, turn_dy, scale, repeat_widen, marker) = (false, None, 1.0, 0.0, false);
+            Segment { run, x, y: line.y, text, advance: 0.0, brk, turn_dy, scale, repeat_widen, marker, lines, unspaced, capitals: vec![] }
         })
         .collect();
     BidiLine { segs, at: (x, line.y), anchor }
