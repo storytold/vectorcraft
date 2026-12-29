@@ -9,7 +9,8 @@ use vectorcraft_doc::{Effect, Knockout};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
-    PaintScope, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under, refuse_painted,
+    LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
+    refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
 use super::super::intertwine::marks_around;
@@ -349,7 +350,7 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = MOVE_SPINE_ANCHOR;
     let index = index_param(p, "anchor", C)?;
     let q = finite_point(p, C)?;
-    let handle = match crate::cmd::text_param(p, "handle", C)? {
+    let handle = match crate::cmd::recorded_text(p, "handle", C)? {
         None => None,
         Some("out") => Some(true),
         Some("in") => Some(false),
@@ -918,14 +919,17 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let ids = s.edit("Expand Blend", |d, sel| {
-        for b in &blends {
+    let (ids, left) = s.edit("Expand Blend", |d, sel| {
+        let (ids, left) = before_expanding(d, &blends)?;
+        for b in &ids {
             expand_blend(d, *b)?;
         }
-        sel.set(blends.iter().copied());
-        Ok(blends.clone())
+        sel.set(ids.iter().copied());
+        Ok((ids, left))
     })?;
-    Ok(ids_json(&ids))
+    let mut reply = ids_json(&ids);
+    report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+    Ok(reply)
 }
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping its id, name, visibility, lock,

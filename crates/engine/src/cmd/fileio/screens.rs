@@ -1332,7 +1332,7 @@ fn find_preset(s: &Session, name: &str) -> Option<ScreenExportPreset> {
 
 /// `p` over the settings of its `exportPreset`, when it names one (its own keys win).
 pub(super) fn with_preset(s: &Session, p: &Value) -> Result<Value> {
-    let Some(name) = crate::cmd::text_param(p, "exportPreset", C)? else { return Ok(p.clone()) };
+    let Some(name) = crate::cmd::recorded_text(p, "exportPreset", C)? else { return Ok(p.clone()) };
     let preset = find_preset(s, name).ok_or_else(|| bad(C, format!("no export preset `{name}` (see document.exportPresets.list)")))?;
     Ok(over_settings(preset.settings, p))
 }
@@ -1710,6 +1710,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
 /// preset or the remembered settings were laid under it) that the files the rows write don't read
 /// ([`unused_option_notes`]).
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     switch_or(asked, "acknowledgeLoss", false, C)?;
     if asked.get("openLocation").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(C, "`openLocation` is true or false"));
@@ -2165,6 +2166,7 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let ScreenExport { o, mut rows, naming, items, unused, crop_lobe_fallback, ungrown, link_paths, document_fonts: _document_fonts, .. } = export;
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let many_colors = share_pens(&mut rows, &items, base)?;
