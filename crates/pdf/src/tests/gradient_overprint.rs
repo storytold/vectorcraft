@@ -1292,7 +1292,7 @@ fn marked(mut n: Node) -> Node {
 /// prints every spot ink, also in Crop Marks. Art that the gradient does not reach over adds none.
 #[test]
 fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
-    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, append};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, append};
 
     let mut mesh = two_patches(&Paint::solid(YELLOW), &full("Other"), 1.0);
     if let NodeKind::Mesh(m) = &mut mesh.kind {
@@ -1324,8 +1324,8 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
     for (case, below, inks) in [
         ("a solid color", vec![square(0.0, 10.0, full("Under"))], vec![under]),
         ("a gradient", vec![square(0.0, 10.0, paint(spot_ramp("Under")))], vec![under]),
-        ("a pattern with an uncolorized brush", vec![square(0.0, 10.0, pattern_paint("Dots"))], vec![under]),
-        ("a pattern with a tinted brush", vec![square(0.0, 10.0, pattern_paint("Tinted dots"))], vec!["/Cyan/Magenta/Yellow/Black/Other"]),
+        ("a pattern", vec![square(0.0, 10.0, pattern_paint("Dots"))], vec![under]),
+        ("a pattern with a brushed stroke, which brush art leaves out", vec![square(0.0, 10.0, pattern_paint("Brushed dots"))], vec!["/Cyan"]),
         ("an ink only in a clear mesh patch", vec![mesh], vec![PROCESS]),
         ("an effect label matching a swatch name", vec![moved], vec![under]),
         ("a hidden object beside it", vec![part_hidden], vec![under]),
@@ -1340,14 +1340,12 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
         ("0% of the ink", vec![square(0.0, 10.0, Paint::Solid { color: NONE, swatch: Some("Under".into()), tint: 0.0 })], vec![]),
     ] {
         let mut d = art_over(below, square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under", "Other"]);
-        for (name, colorization, fill, tip) in
-            [("Dots", Colorization::None, full("Under"), Paint::solid(YELLOW)), ("Tinted dots", Colorization::Tints, Paint::None, full("Under"))]
-        {
+        let kind = BrushKind::Art(ArtBrush { art: square(0.0, 1.0, Paint::solid(YELLOW)), ..Default::default() });
+        append(&mut d, &[Brush { name: "Ribbon".into(), kind }]);
+        for (name, brush) in [("Dots", None), ("Brushed dots", Some("Ribbon".into()))] {
             let mut dot = square(1.0, 2.0, Paint::None);
-            dot.appearance = Appearance::basic(fill, full("Other"), 1.0).into();
-            dot.appearance.stroke_mut().unwrap().brush = Some(name.into());
-            let kind = BrushKind::Art(ArtBrush { art: square(0.0, 1.0, tip), colorization, ..Default::default() });
-            append(&mut d, &[Brush { name: name.into(), kind }]);
+            dot.appearance = Appearance::basic(full("Under"), Paint::solid(YELLOW), 1.0).into();
+            dot.appearance.stroke_mut().unwrap().brush = brush;
             d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new(name, vec![Arc::new(dot)]) });
         }
         d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square(0.0, 10.0, full("Under"))), dynamic: false });
@@ -1536,7 +1534,7 @@ fn a_covering_gradient_in_pdf_1_4_names_at_most_four_spot_inks() {
 fn image_pixels(pdf: &str) -> u64 {
     let sides = |key: &str| -> Vec<u64> {
         let digits = |rest: &str| rest.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>();
-        pdf.split(key).skip(1).filter_map(|rest| digits(rest).parse().ok()).collect()
+        pdf.split(key).skip(1).map(digits).filter(|d| !d.is_empty()).map(|d| d.parse().unwrap()).collect()
     };
     sides("/Width ").into_iter().zip(sides("/Height ")).map(|(w, h)| w * h).max().unwrap()
 }

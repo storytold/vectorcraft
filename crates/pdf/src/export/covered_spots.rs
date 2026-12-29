@@ -360,3 +360,42 @@ impl Exporter<'_> {
         (names, left_out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_brush::{ArtBrush, append};
+    use vectorcraft_color::{Color, Swatch};
+    use vectorcraft_doc::{Appearance, NodeId, PatternDef};
+
+    use super::*;
+
+    /// A brush that keeps its own colors prints the inks of its art, and one that recolors its art prints the
+    /// ink of the stroke. Both are found through a pattern whose tile holds the stroke.
+    #[test]
+    fn a_brushed_stroke_in_a_pattern_prints_the_inks_its_brush_draws() {
+        let square = |look: Appearance| Node::path(NodeId(0), shapes::rectangle(Rect::new(1.0, 1.0, 3.0, 3.0)), look);
+        let ink = |name: &str| Paint::Solid { color: Color::cmyk(0.0, 1.0, 0.0, 0.0), swatch: Some(name.into()), tint: 1.0 };
+        for (case, colorization, inks) in
+            [("the art's own colors", Colorization::None, ["Art"]), ("tints of the stroke", Colorization::Tints, ["Stroke"])]
+        {
+            let mut d = Document::new(100.0, 100.0);
+            for name in ["Art", "Stroke"] {
+                d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+            }
+            let art = square(Appearance::basic(ink("Art"), Paint::None, 0.0));
+            let kind = BrushKind::Art(ArtBrush { art, colorization, ..Default::default() });
+            append(&mut d, &[Brush { name: "Ribbon".into(), kind }]);
+            let mut dot = square(Appearance::basic(Paint::None, ink("Stroke"), 1.0));
+            dot.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
+            d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new("Dots", vec![Arc::new(dot)]) });
+
+            let covered = square(Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dots"), Paint::None, 0.0));
+            let settings = crate::PdfSettings::default();
+            let ex = Exporter::new(&d, &settings);
+            let mut spots = SpotInks::default();
+            let found = spots.art(&ex, [&covered]);
+            assert_eq!(*spots.named(found), inks, "{case}");
+        }
+    }
+}
