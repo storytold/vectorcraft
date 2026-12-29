@@ -75,6 +75,11 @@ fn art_bounds(doc: Option<&Document>, art: &Node) -> Option<Rect> {
     }
 }
 
+/// Does `n` have bounds in `doc` that Crop Marks can go around?
+pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
+    art_bounds(Some(doc), n).is_some()
+}
+
 /// The marks that the effects of `source`, those of an object listed before a Transform effect that
 /// makes copies, draw around `piece`, the art they make of the object: around what the piece
 /// paints, without the reach of its raster effects and the marks already in it, in the style of the
@@ -164,6 +169,15 @@ pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
         Some(marks) => Node::group(marks.id, vec![Arc::new(piece), Arc::new(marks)]),
         None => piece,
     }
+}
+
+/// `text`, the characters of type, with `frame`, its type path that only Crop Marks draw, as marks that
+/// they carry ([`with_marks`]). `frame` keeps its effects, which draw the marks, and has the id of
+/// `text`.
+pub(crate) fn with_frame_marks(text: Node, frame: Arc<Node>) -> Node {
+    let mut marks = Node::group(text.id, vec![frame]);
+    marks.name = Some(TrimMarks::GROUP_NAME.into());
+    with_marks(text, Some(marks))
 }
 
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the

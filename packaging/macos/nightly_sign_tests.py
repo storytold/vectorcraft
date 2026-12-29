@@ -193,7 +193,7 @@ class Fixture:
         checkout = self.root / "source"
         checkout.mkdir()
         notices = APP_NOTICES + tuple(name for name in OPTIONAL_NOTICES if (source / name).is_file())
-        for relative in (*notices, "packaging/env.sh", "packaging/nightly-common.sh", "packaging/nightly_paths.py",
+        for relative in (*notices, "packaging/env.sh", "packaging/build-stage.sh", "packaging/nightly-common.sh", "packaging/nightly_paths.py",
                          "packaging/macos/nightly.sh", "packaging/macos/nightly-lib.sh",
                          "packaging/macos/Info.plist.in", "packaging/macos/nightly_plist.py",
                          "assets/app-icon/vectorcraft-nightly.icns"):

@@ -6,7 +6,6 @@ use vectorcraft_color::MidpointCurve;
 
 use super::budget::svg_name;
 use super::linear_rgb::for_copies;
-use super::prepass::UNCLIPPED;
 use crate::export::{one_place, smooth_offset_decimals};
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
@@ -319,11 +318,6 @@ pub(super) fn aff(t: usvg::Transform) -> Affine {
     Affine::new([t.sx as f64, t.ky as f64, t.kx as f64, t.sy as f64, t.tx as f64, t.ty as f64])
 }
 
-/// Does group `g` leave its art as it is, but for a clip path (no mask, filter, opacity or blend)?
-pub(super) fn only_clips(g: &usvg::Group) -> bool {
-    g.mask().is_none() && g.filters().is_empty() && g.opacity().get() >= 1.0 && g.blend_mode() == usvg::BlendMode::Normal
-}
-
 pub(super) fn blend(b: usvg::BlendMode) -> BlendMode {
     use craft_svg::tree::usvg::BlendMode as B;
     match b {
@@ -418,33 +412,48 @@ const MAX_CLIP_READS: usize = 1024;
 pub(super) type ClipText<'a> = &'a dyn Fn(&usvg::Path, Affine) -> Option<Vec<(BezPath, FillRule)>>;
 
 /// The shapes of clip path `cp` on an element whose user space `ts` maps to the document, with the
-/// glyph outlines `text` gives for the text in it.
-pub(super) fn clip_shapes(cp: &usvg::ClipPath, ts: Affine, text: ClipText) -> Vec<(BezPath, FillRule)> {
+/// glyph outlines `text` gives for the text in it. Only child clips accepted by `clips` cut the shapes.
+pub(super) fn clip_shapes(cp: &usvg::ClipPath, ts: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> Vec<(BezPath, FillRule)> {
     let mut reads = MAX_CLIP_READS;
-    clip_shapes_depth(cp, ts, 0, &mut reads, text)
+    clip_shapes_depth(cp, ts, 0, &mut reads, text, clips)
 }
 
 /// Recursively collect shapes for `cp` in document space up to `MAX_CLIP_DEPTH`, and while `reads`
 /// are left.
-fn clip_shapes_depth(cp: &usvg::ClipPath, ts: Affine, depth: usize, reads: &mut usize, text: ClipText) -> Vec<(BezPath, FillRule)> {
+fn clip_shapes_depth(
+    cp: &usvg::ClipPath,
+    ts: Affine,
+    depth: usize,
+    reads: &mut usize,
+    text: ClipText,
+    clips: &dyn Fn(&usvg::ClipPath) -> bool,
+) -> Vec<(BezPath, FillRule)> {
     if depth > MAX_CLIP_DEPTH || *reads == 0 {
         return Vec::new();
     }
     *reads -= 1;
-    fn collect(g: &usvg::Group, m: Affine, depth: usize, reads: &mut usize, text: ClipText, out: &mut Vec<(BezPath, FillRule)>) {
+    fn collect(
+        g: &usvg::Group,
+        m: Affine,
+        depth: usize,
+        reads: &mut usize,
+        text: ClipText,
+        clips: &dyn Fn(&usvg::ClipPath) -> bool,
+        out: &mut Vec<(BezPath, FillRule)>,
+    ) {
         for c in g.children() {
             match c {
                 usvg::Node::Group(g) => {
                     let m_child = m * aff(g.transform());
-                    if let Some(child_cp) = g.clip_path().filter(|cp| cp.id() != UNCLIPPED) {
+                    if let Some(child_cp) = g.clip_path().filter(|cp| clips(cp)) {
                         let mut child_shapes = Vec::new();
-                        collect(g, m_child, depth + 1, reads, text, &mut child_shapes);
+                        collect(g, m_child, depth + 1, reads, text, clips, &mut child_shapes);
                         if !child_shapes.is_empty() {
-                            let clip_paths = clip_shapes_depth(child_cp, m_child, depth + 1, reads, text);
+                            let clip_paths = clip_shapes_depth(child_cp, m_child, depth + 1, reads, text, clips);
                             intersect_shapes(&child_shapes, &clip_paths, out);
                         }
                     } else {
-                        collect(g, m_child, depth, reads, text, out);
+                        collect(g, m_child, depth, reads, text, clips, out);
                     }
                 }
                 usvg::Node::Path(p) => match text(p, m) {
@@ -456,14 +465,14 @@ fn clip_shapes_depth(cp: &usvg::ClipPath, ts: Affine, depth: usize, reads: &mut 
         }
     }
     let mut shapes = Vec::new();
-    collect(cp.root(), ts * aff(cp.transform()), depth, reads, text, &mut shapes);
+    collect(cp.root(), ts * aff(cp.transform()), depth, reads, text, clips, &mut shapes);
     if !shapes.is_empty()
         && depth > 0
         && depth < MAX_CLIP_DEPTH
         && *reads > 0
         && let Some(parent_cp) = cp.clip_path()
     {
-        let parent_shapes = clip_shapes_depth(parent_cp, ts, depth + 1, reads, text);
+        let parent_shapes = clip_shapes_depth(parent_cp, ts, depth + 1, reads, text, clips);
         let mut intersected = Vec::new();
         intersect_shapes(&shapes, &parent_shapes, &mut intersected);
         shapes = intersected;
@@ -496,7 +505,7 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
 
 /// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave `art`,
 /// placed by `xf`, whole? (Only its bounds are checked: the box must be inside a clip shape.)
-pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, text: ClipText) -> bool {
+pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
     let Some(b) = art.visual_bounds() else { return false };
     if cp.clip_path().is_some() {
         return false;
@@ -504,7 +513,7 @@ pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, tex
     // Art touching the clip's edge isn't cut by it.
     let e = 1e-6 * (b.width() + b.height()).max(1e-9);
     let b = b.inflate(-e, -e);
-    let shapes = clip_shapes(cp, ts, text);
+    let shapes = clip_shapes(cp, ts, text, clips);
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
     corners.iter().all(|c| shapes.iter().any(|(s, _)| kurbo::Shape::contains(s, xf * *c)))
 }
@@ -569,10 +578,15 @@ mod tests {
             })
             .unwrap();
         let visits = std::cell::Cell::new(0usize);
-        let shapes = clip_shapes(cp, Affine::IDENTITY, &|_, _| {
-            visits.set(visits.get() + 1);
-            None
-        });
+        let shapes = clip_shapes(
+            cp,
+            Affine::IDENTITY,
+            &|_, _| {
+                visits.set(visits.get() + 1);
+                None
+            },
+            &|_| true,
+        );
         assert!(!shapes.is_empty());
         assert!(visits.get() <= 10 * MAX_CLIP_READS, "{} paths read", visits.get());
     }

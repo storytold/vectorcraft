@@ -15,6 +15,7 @@ use crate::clipping::as_clipping_path;
 use crate::outline::{
     assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
 };
+use crate::own_paint::PaintScope;
 
 /// The definition and placement of a visible pattern fill whose pattern `d` defines.
 pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a FillLayer, &'d PatternDef, Affine)> {
@@ -54,10 +55,11 @@ pub(crate) fn may_read_own_paint(n: &Node) -> bool {
     n.effects_as_group().iter().any(|e| e.visible && reads(&e.id))
 }
 
-/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
-/// to an image when the object is visible and an effect can read that paint ([`may_read_own_paint`]).
-pub fn discard_own_paint(n: &mut Node) -> Result<()> {
-    refuse_painted(n.visible && may_read_own_paint(n))?;
+/// [`clear_own_paint`] for `n`, a live object with `scope`, which does not draw its own paint. Clipboard
+/// expansion falls back to an image when the object shows and the faces of a 3D effect can follow that
+/// paint ([`PaintScope::reads_own_paint`]).
+pub fn discard_own_paint(n: &mut Node, scope: PaintScope) -> Result<()> {
+    refuse_painted(scope.shows(n) && scope.reads_own_paint(n))?;
     clear_own_paint(n);
     Ok(())
 }
