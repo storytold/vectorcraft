@@ -70,18 +70,14 @@ fn right_alt(pressed: bool) -> egui::Event {
 }
 
 /// An app whose script left "one two" in edit with "one" selected, after the frame that gets `events`, and the text's id.
-/// `after_pass` runs at the end of each pass of that frame. `shortcut` is a command and the shortcut set for it.
+/// `setup` runs before the app's first frame, and `after_pass` at the end of each pass of the frame with `events`.
 fn frame_of_first_text(
-    shortcut: Option<(&str, &str)>,
+    setup: impl FnOnce(&mut VectorcraftApp),
     events: Vec<egui::Event>,
     mut after_pass: impl FnMut(&VectorcraftApp, &egui::Context),
 ) -> (VectorcraftApp, u64) {
     let (mut app, _, _) = print_app(true);
-    if let Some((command, keys)) = shortcut {
-        let mut set = craft::keymap::Overrides::new();
-        assert!(set.insert(command, vec![keys.to_string()]));
-        app.shortcut_overrides = std::sync::Arc::new(set);
-    }
+    setup(&mut app);
     let ctx = app.ui_ctx().clone().unwrap();
     let input = |time: f64, events| {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));

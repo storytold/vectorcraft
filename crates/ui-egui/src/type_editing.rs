@@ -811,9 +811,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<e
 
 /// Types the text of the pass's events in the edited text, deletes there with Backspace and Delete, and runs the commands
 /// the pass's keys fired, in the order they came. The keys that type or delete run no command
-/// ([`crate::caches::CanvasCache::typed_first_text`]). Skips later text and deletions if the edit ends, a question has
-/// the keys, or a file dialog, the Command Palette, or the Home screen opens. Without text to type, the commands wait
-/// until the end of the pass.
+/// ([`crate::caches::CanvasCache::typed_first_text`]). Skips later text and deletions if the edit ends or a modal window
+/// ([`crate::panel_docking::modal_window_up`]), the Command Palette, or the Home screen opens. Without text to type, the
+/// commands wait until the end of the pass.
 fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let events = ctx.input(|i| i.events.clone());
     if !events.iter().any(|event| matches!(event, egui::Event::Text(_)) || deletion(event).is_some()) {
@@ -844,7 +844,7 @@ fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 fn accepts_first_text(app: &VectorcraftApp) -> bool {
-    app.session.tool_wants_text() && !app.modal_pending() && !app.ui.palette_open && !app.file_dialog_open() && app.ui.home.is_none()
+    app.session.tool_wants_text() && !crate::panel_docking::modal_window_up(app) && !app.ui.palette_open && app.ui.home.is_none()
 }
 
 /// Text or a deletion in the pass that starts an edit.
@@ -911,11 +911,8 @@ impl FirstInputs {
             }
         }
         let mut idle = idle_keys(placed, &typed);
-        for &place in silent {
-            if !idle.contains(&place) {
-                idle.push(place);
-            }
-        }
+        let known: HashSet<usize> = idle.iter().copied().collect();
+        idle.extend(silent.iter().copied().filter(|place| !known.contains(place)));
         FirstInputs { inputs, idle }
     }
 }
@@ -1130,6 +1127,17 @@ mod tests {
         let placed = [(0, press(A))];
         let found = FirstInputs::of(&[press(A), text("b")], &placed, &[1]);
         assert_eq!(found, FirstInputs { inputs: vec![(2, typed("b"))], idle: vec![0, 1] });
+
+        // Shift+Insert and Shift+Delete come as clipboard events with Shift held. A command at the place of no key event
+        // that is no clipboard command, or without Shift, came from text.
+        for (id, shift, place) in
+            [("edit.paste", true, Some(1)), ("edit.cut", true, Some(1)), ("edit.paste", false, None), ("view.pixelPreview", true, None)]
+        {
+            let mut fired = Fired::new(CommandRef::new(id), FireSource::Key, FirePhase::Press, 0.0);
+            fired.mods.shift = shift;
+            fired.place = Some(1);
+            assert_eq!(silent_place(&fired, &placed), place, "{id} {shift}");
+        }
     }
 
     #[test]
