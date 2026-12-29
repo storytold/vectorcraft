@@ -3361,46 +3361,81 @@ fn a_random_fill_stays_put_in_each_copy_beside_an_expanded_gradient() {
     }
 }
 
-/// The random Transform effect of a Repeater's boundary in an opacity mask keeps its values, with Random
-/// off, when the copies of a gradient fill expand.
-#[test]
-fn a_mask_with_a_random_repeater_boundary_keeps_its_shape_when_gradient_copies_expand() {
+/// The art of an opacity mask that moves by a random Transform effect.
+#[derive(Clone, Copy, Debug)]
+enum RandomMask {
+    RepeaterBoundary,
+    RepeatSource,
+    BlendKeys,
+}
+
+/// White mask art of `kind` over the squares of [`image_object`] and their copies 60 pt to the right.
+fn random_mask_art(d: &mut vectorcraft_doc::Document, kind: RandomMask) -> Node {
     use std::sync::Arc;
     use vectorcraft_doc::repeater::BoundaryDistortion;
-    use vectorcraft_doc::{Appearance, OpacityMask, RepeatKind, RepeatSpec};
-    use vectorcraft_render::effects::{is_id_seeded, new_effect};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
 
-    let copies = new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
-    let (mut s, id) = image_object(Painted::Gradient, &[], &[copies]);
-    s.edit("Opacity Mask", |d, _| {
-        let mut white_path = |rect| {
-            let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
-            Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(rect), white))
-        };
-        let tile = white_path(Rect::new(65.0, 68.0, 89.0, 92.0));
-        let boundary = white_path(Rect::new(65.0, 68.0, 190.0, 105.0));
-        let mut spec = RepeatSpec::repeater(vec![tile], boundary);
-        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
-        grid.distorted = true;
-        let effect = new_effect("distort.transform", &json!({"moveV": 24, "random": true})).unwrap();
-        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
-        let art = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
-        let mask = OpacityMask { linked: false, ..OpacityMask::new(art, true) };
-        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
-        Ok(())
-    })
-    .unwrap();
+    let random = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveV": 24, "random": true})).unwrap();
+    let mut white_path = |rect, effects| {
+        let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        n.appearance.effects = effects;
+        Arc::new(n)
+    };
+    let art = match kind {
+        RandomMask::RepeaterBoundary => {
+            let tile = white_path(Rect::new(65.0, 68.0, 89.0, 92.0), vec![]);
+            let boundary = white_path(Rect::new(65.0, 68.0, 190.0, 105.0), vec![]);
+            let mut spec = RepeatSpec::repeater(vec![tile], boundary);
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![random] }));
+            NodeKind::Repeat(spec)
+        }
+        RandomMask::RepeatSource => {
+            let source = white_path(Rect::new(85.0, 75.0, 110.0, 95.0), vec![random]);
+            NodeKind::Repeat(RepeatSpec::mirror(vec![source], 90.0, 20.0))
+        }
+        RandomMask::BlendKeys => {
+            let keys = [70.0, 150.0].map(|x| white_path(Rect::new(x, 75.0, x + 25.0, 95.0), vec![random.clone()]));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }
+        }
+    };
+    Node::new(d.alloc_id(), art)
+}
 
-    let before = render(&s);
-    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
-    assert_eq!(live_fills(&s), 0);
-    let expanded = selected(&s);
-    let mask = expanded.extras().mask.as_ref().unwrap();
-    let NodeKind::Repeat(spec) = &mask.art.kind else { panic!("expected a Repeater mask") };
-    let RepeatKind::Repeater(grid) = &spec.kind else { panic!("expected a Repeater") };
-    assert!(!is_id_seeded(&grid.boundary_distortion.as_ref().unwrap().effects[0]));
-    let off = differing(&before, &render(&s), 64);
-    assert!(off < 100, "{off} pixels differ");
+/// The opacity mask of a path stays as it is, with the ids and the random Transform effects of its art,
+/// when the copies that another Transform effect makes of the path become art: the canvas goes on
+/// drawing the same mask.
+#[test]
+fn a_mask_with_random_effects_stays_when_the_copies_under_it_become_art() {
+    let expand = json!({"object": false, "stroke": false, "steps": 64});
+    for (painted, command, params) in [(Painted::Gradient, "object.expand", expand), (Painted::Stroke, "object.path.outlineStroke", json!({}))] {
+        for kind in [RandomMask::RepeaterBoundary, RandomMask::RepeatSource, RandomMask::BlendKeys] {
+            let copies = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
+            let (mut s, id) = image_object(painted, &[], &[copies]);
+            s.edit("Opacity Mask", |d, _| {
+                let art = random_mask_art(d, kind);
+                let n = d.node_mut(id).unwrap();
+                // The canvas paints partly transparent copies one by one.
+                if let Some(AppearanceItem::Stroke(stroke)) = n.appearance.items.first_mut() {
+                    stroke.opacity = 0.5;
+                }
+                let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                n.extras_mut().mask = Some(Box::new(mask));
+                Ok(())
+            })
+            .unwrap();
+            let mask = node(&s, id).extras().mask.clone();
+            let before = render(&s);
+            run(&mut s, command, params.clone());
+            let art = selected(&s);
+            assert_ne!(art.id, id, "{command}, {kind:?}");
+            assert_eq!(art.extras().mask, mask, "{command}, {kind:?}");
+            let off = differing(&before, &render(&s), 64);
+            assert!(off < 100, "{command}, {kind:?}: {off} pixels differ");
+        }
+    }
 }
 
 /// A path in a knockout group is one element of it also after its gradient fill expands: a partly

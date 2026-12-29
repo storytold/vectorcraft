@@ -7,7 +7,7 @@ use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
-use vectorcraft_doc::random_transform::{is_random_here, settle_own};
+use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
@@ -228,37 +228,31 @@ fn expand_beside_images(
 }
 
 /// The art the canvas draws for path `l` through separate objects
-/// ([`reshape`](vectorcraft_render::effects::reshape)), with ids of its own. Random in a Transform effect
-/// takes its seed from the id, so the ones that the art keeps get the values they have on `l`, with Random
-/// off.
+/// ([`reshape`](vectorcraft_render::effects::reshape)), with ids of its own ([`with_own_ids`]).
 pub(crate) fn drawn_pieces(d: &mut Document, l: &Node) -> Option<Node> {
-    let mut art = vectorcraft_render::effects::reshape(Some(d), l, None)?;
-    settle_random(&mut art);
-    Some(d.reid(&art))
+    let art = vectorcraft_render::effects::reshape(Some(d), l, None)?;
+    Some(with_own_ids(d, art))
 }
 
-/// Gives the Transform effects with Random on in `n`, the objects in it and their opacity masks the values
-/// that they take by the ids, with Random off.
-pub(crate) fn settle_random(n: &mut Node) {
-    settle_own(n);
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && has_random(&mask.art)
-    {
-        settle_random(Arc::make_mut(&mut mask.art));
+/// `art`, which the canvas draws for a path or compound shape, with new ids so that it can take the
+/// place of that object. Random in a Transform effect takes its seed from the id, so the ones in the
+/// paths of `art` get the values they have there, with Random off. The opacity mask of `art` moves to
+/// the new art as it is, with the ids and the Random of its objects.
+pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
+    fn settle(n: &mut Node) {
+        settle_own(n);
+        // The members of a compound path draw nothing of their own.
+        if !matches!(n.kind, NodeKind::Compound { .. }) {
+            n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
+        }
     }
-    if matches!(n.kind, NodeKind::Compound { .. }) {
-        return;
+    let mask = art.extras_if_any().and_then(|e| e.mask.take());
+    settle(&mut art);
+    let mut own = d.reid(&art);
+    if mask.is_some() {
+        own.extras_mut().mask = mask;
     }
-    for c in n.children_mut().into_iter().flatten().filter(|c| has_random(c)) {
-        settle_random(Arc::make_mut(c));
-    }
-}
-
-/// Checks the branches that settling visits before it copies shared art.
-fn has_random(n: &Node) -> bool {
-    is_random_here(n)
-        || n.extras().mask.as_ref().is_some_and(|mask| has_random(&mask.art))
-        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().into_iter().flatten().any(|c| has_random(c)))
+    own
 }
 
 /// Path `l`, which its effects make into separate objects, as the art the canvas draws

@@ -16348,9 +16348,10 @@ shape keeps its gradient and pattern fills, which the compound shape does not pa
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. Copies that a Transform effect of the object
 makes and that the canvas paints one by one, such as copies with a gradient, a shadow or an opacity below 100, become
-separate objects, each with its own expanded fill. The expanded gradient or pattern fills of all the copies of one path
-can hold 4,000,000 objects together. A path past that limit keeps its gradient and pattern fills, with the warning
-for effects that could not be applied in full. With `fill: false` gradient and pattern fills stay live.
+separate objects, each with its own expanded fill. Gradient fills expand first and pattern fills after
+them. In each of these two steps, the expanded fills of all the copies of one path can hold 4,000,000 objects together.
+Copies that the first step made into separate objects count one by one in the second. The fills that a step would take
+past the limit stay, with the warning for effects that could not be applied in full. With `fill: false` gradient and pattern fills stay live.
 `object.expand.info` answers which options have something to expand in the selection
 (`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256

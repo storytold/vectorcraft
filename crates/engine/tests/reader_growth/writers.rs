@@ -27,6 +27,7 @@ use vectorcraft_doc::{
     StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::expand::FILLS_INCOMPLETE;
 use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
 use vectorcraft_render::effects::TILES_TOO_DETAILED;
@@ -390,7 +391,7 @@ fn expand_keeps_two_rasterized_fills_whose_placed_bands_exceed_the_object_limit(
         let state = s.doc().unwrap();
         if stays {
             let err = result.unwrap_err();
-            assert!(err.to_string().contains("a geometry effect could not be applied in full"), "{err}");
+            assert!(err.to_string().contains(FILLS_INCOMPLETE), "{err}");
             assert_eq!(state.doc.node(n.id), Some(&n));
         } else {
             assert!(!result.unwrap()["warning"].is_string());

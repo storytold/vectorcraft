@@ -1288,8 +1288,9 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
 /// The warning for paths that kept their gradient and pattern fills because a geometry effect could
 /// not be applied in full.
 const FILLS_LEFT: &str = "Expand left some gradient and pattern fills as they were because a geometry effect could not be applied in full";
-/// Expand's error when nothing else changes and such a path kept its fills.
-const FILLS_INCOMPLETE: &str = "Expand: a geometry effect could not be applied in full";
+/// Expand's error when nothing else changes and such a path kept its fills. Public for integration tests.
+#[doc(hidden)]
+pub const FILLS_INCOMPLETE: &str = "Expand: a geometry effect could not be applied in full";
 
 /// Add [`FILLS_LEFT`] to Expand's `result`, unless Expand Appearance gave the same reason there.
 fn add_fills_warning(result: &mut Value) {

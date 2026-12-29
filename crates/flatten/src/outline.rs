@@ -15,7 +15,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{
-    ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, settle_random, unexpanded_copy,
+    ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
 };
 use crate::wraps::note_dropped;
 
@@ -411,9 +411,7 @@ fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sour
     let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
     stand_in_once(&mut art, source);
     outline_member_strokes(d, brushes, &mut art)?;
-    // The fills that stay keep the random values they have on `source`.
-    settle_random(&mut art);
-    Ok(Some(d.reid(&art)))
+    Ok(Some(with_own_ids(d, art)))
 }
 
 /// [`outline_strokes`] of path `source`, which its Transform effects make into art of separate objects
@@ -629,7 +627,7 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid(&art)))
+    Ok(Some(with_own_ids(d, art)))
 }
 
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
