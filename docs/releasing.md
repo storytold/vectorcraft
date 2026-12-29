@@ -82,6 +82,37 @@ job at once.
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
 
+### Build stages
+
+By default a packaging script compiles, links and packages in one run. With `--stage <name>`
+(`-BuildStage <name>` in `package.ps1`) it runs a part of that, so several CI jobs can share one
+build. `packaging/linux/package.sh`, `packaging/macos/package.sh`, `packaging/windows/package.ps1`
+and the `nightly.sh` scripts take it.
+
+| Stage | What it does |
+|---|---|
+| `all` | everything (the default) |
+| `libraries` | compiles every crate except the programs |
+| `link` | builds the programs from the compiled crates |
+| `package` | packages the programs that `link` built |
+| `link-package` | `link`, then `package` |
+
+- For every stage except `all`, `CARGO_TARGET_DIR` must be an absolute path when it is set.
+  The `nightly.sh` scripts require an absolute `CARGO_TARGET_DIR` in every stage.
+- Every stage needs the same commit, version, build date, channel, fonts folder (`CRAFT_FONTS_DIR`)
+  and target. Set `VECTORCRAFT_BUILD_DATE` when the jobs can run on different days. A stage fails
+  when the stage before it has not finished in the target folder for the same values.
+- Between two jobs, hand over the target folder with its file times and permissions, and Cargo's
+  build folder when `build.build-dir` puts it elsewhere. The checkout and Cargo's home folder need
+  the same paths and file times in both jobs.
+- `link` and `link-package` fail when Cargo compiles a library crate again.
+- `package` fails when a program in the target folder changed after `link` built it. The stable packages still run
+  `cargo xtask font-folder`, which needs Rust.
+
+`packaging/stage-rustc.rs` is the rustc wrapper that leaves crates out or refuses them.
+`packaging/build-stage-tests.py` and `packaging/windows/build-stage-tests.ps1` run the scripts'
+stages on a small workspace.
+
 ### macOS
 
 `packaging/macos/package.sh` builds `aarch64-apple-darwin` and `x86_64-apple-darwin` with

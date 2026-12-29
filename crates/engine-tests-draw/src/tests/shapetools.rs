@@ -1136,9 +1136,13 @@ fn action_studio_links_a_batch_by_the_anchors_it_selects() {
         stroke_with(&mut s, "blobBrush", false, 100.0);
         let stroke = newest(&s);
         let picked = if of_stroke { stroke } else { seed };
+        let mut anchors = json!({"id": picked.0, "anchors": [[0, 0]]});
+        if let Some(mode) = mode {
+            anchors["mode"] = json!(mode);
+        }
         let steps = json!([
             {"command": "select.set", "params": {"ids": [stroke.0]}},
-            {"command": "select.anchors", "params": {"id": picked.0, "anchors": [[0, 0]], "mode": mode}},
+            {"command": "select.anchors", "params": anchors},
             {"command": "object.move", "params": {"dx": 40, "dy": 60}},
         ]);
         s.execute("command.batch", &json!({"commands": steps})).unwrap();
