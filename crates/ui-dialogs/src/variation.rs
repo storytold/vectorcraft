@@ -53,7 +53,7 @@ fn variation_rows(
 ) -> Response {
     let mode_at = fields.text(mode_key).and_then(Variation::parse).and_then(|m| offered.iter().position(|o| *o == m)).unwrap_or_default();
     let mode = offered.get(mode_at).copied().unwrap_or_default();
-    let entries: Vec<Entry<usize>> = offered.iter().enumerate().map(|(i, m)| Entry::new(i, m.label())).collect();
+    let entries: Vec<Entry<usize>> = offered.iter().enumerate().map(|(i, m)| Entry::new(i, tl!(m.label()))).collect();
     let (value, spread) = (fields.number(key).unwrap_or(range.0), fields.number(var_key).unwrap_or(0.0));
     let (mut set_value, mut set_mode, mut set_spread) = (None, None, None);
     let mut edits = EditEvents::new();
