@@ -16,7 +16,7 @@ use super::ImportOptions;
 use super::parts::{CANCELED, CHUNK_MEMORY, Parts, Room};
 use super::reader::Drawing;
 use crate::MAX_NEST;
-use crate::dwg::{NO_DISK, NO_MEMORY, TOO_LARGE};
+use crate::dwg::{NO_DISK, NO_MEMORY};
 
 /// The most referenced drawings one import reads where the free memory isn't known. Elsewhere only the
 /// references of a drawing that was followed before count, and this many are read for each drawing
@@ -412,7 +412,7 @@ impl<'o, 'r> Loader<'o, 'r> {
                 }
                 Ok(None) => return,
                 Err(why) if why == NO_MEMORY => format!(" {XREF_MEMORY}"),
-                Err(why) if why == NO_DISK || why == TOO_LARGE || why == SourceError::Changed.to_string() => format!(": {why}"),
+                Err(why) if why == NO_DISK || why == SourceError::Changed.to_string() => format!(": {why}"),
                 Err(_) => format!(" {NOT_A_DRAWING}"),
             },
             XrefFile::Unreadable { why, .. } => format!(": {why}"),
@@ -641,23 +641,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_oversized_dwg_reference_reports_the_size_limit() {
+    fn a_dwg_reference_that_does_not_fit_in_memory_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plan.dwg");
         std::fs::write(&path, b"AC1015").unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((8 << 30) + 1).unwrap();
-        let read = |stored: &str, _: Option<&str>, max: u64| {
+        let read = |stored: &str, _: Option<&str>, _| {
             let file = OpenFile::open(&path).unwrap();
-            assert!(file.len() <= max);
             XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
         };
         let xrefs = Xrefs { read: &read, ..Xrefs::none() };
         let options = ImportOptions::default();
-        with_free(Some(u64::MAX), None, || {
+        with_free(Some(8 << 30), None, || {
             let mut loader = Loader::new(&options, &xrefs, Room::default());
             loader.load(&[("PLAN".into(), "Plan".into(), Some("plan.dwg".into()), false)], Holder::default());
             assert!(loader.files.is_empty());
-            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg): {TOO_LARGE}: it is left out")]);
+            assert_eq!(loader.warnings, [format!("the external reference `Plan` (plan.dwg) {XREF_MEMORY}: it is left out")]);
         });
     }
 
