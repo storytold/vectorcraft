@@ -1787,5 +1787,11 @@ fn overprinting_grays_are_black_ink_in_cmyk_files() {
     assert_eq!(painted(&art(ColorMode::Rgb, true), json!({})), device_gray, "an RGB file");
     let to_cmyk = json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK}});
     assert_eq!(painted(&art(ColorMode::Rgb, true), to_cmyk), ink, "an RGB document converted to CMYK");
-    assert_eq!(painted(&art(ColorMode::Cmyk, true), json!({"output": {"profiles": "all"}})), [[0, 0]; 2], "tagged colors");
+    let tagged = json!({"output": {"profiles": "all"}});
+    assert_eq!(painted(&art(ColorMode::Cmyk, true), tagged.clone()), [[0, 0]; 2], "tagged colors");
+    // The gray keeps a gray profile there: in CMYK its fills would be `0 0 0 0.5 scn`.
+    let r = standard_pdf(&art(ColorMode::Cmyk, true), tagged);
+    let t = String::from_utf8_lossy(&r.bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(t.contains(" 0.5 scn ") && !t.contains("0 0 0 0.5 scn"), "{t}");
+    assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [1], "one gray profile");
 }
