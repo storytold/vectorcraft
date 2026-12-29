@@ -18911,7 +18911,7 @@ and more after it, as an artboard file has. So does a file named
 as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
 `folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
 one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
-step's `folder`. For
+step's `folder`, or the folder is there and the system cannot list it. For
 `document.exportForWeb.saveColorTable` and `links.unembed`, the file at `path` and files at that path with an extension
 the step can add count. Prints, font exports and `cut.export` count only by the file they name. A step that Override
 Save or Override Export points into the destination

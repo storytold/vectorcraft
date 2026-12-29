@@ -540,8 +540,20 @@ impl ExistingFile {
                 if crate::file_access::check_read(&folder.to_string_lossy()).is_err() {
                     return true;
                 }
-                let names = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
-                names.filter(|name| name.to_string_lossy().to_lowercase().ends_with(" folder")).map(|name| folder.join(name)).collect()
+                let entries = match std::fs::read_dir(&folder) {
+                    Ok(entries) => entries,
+                    // No folder there, so no package in it.
+                    Err(e) => return !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+                };
+                let mut packages = Vec::new();
+                for entry in entries {
+                    let Ok(entry) = entry else { return true };
+                    let name = entry.file_name();
+                    if name.to_string_lossy().to_lowercase().ends_with(" folder") {
+                        packages.push(folder.join(name));
+                    }
+                }
+                packages
             }
         };
         let holds = |dir: &Path| self.is_in(Some(dir), &(1..=1), &|_| true);
@@ -2984,6 +2996,23 @@ mod tests {
             assert_eq!(found, written, "{name}: {step}");
             std::fs::remove_file(&file).unwrap();
         }
+        // A package folder that is not there yet holds no package.
+        let notes = out.join("errors.txt");
+        std::fs::write(&notes, "kept").unwrap();
+        let later = package(json!({"folder": out.join("later").to_string_lossy()}));
+        assert!(!exports_write(&s, std::iter::once(&later), &notes));
+        // The system can refuse to list a folder too. A user that no permission stops lists it all the same.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::set_permissions(out.as_path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+            let listed = std::fs::read_dir(out.as_path()).is_ok();
+            let found = exports_write(&s, std::iter::once(&packed), &notes);
+            std::fs::set_permissions(out.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(found, !listed);
+        }
+        std::fs::remove_file(&notes).unwrap();
         // The export writes through a subfolder that is a link, and a link to a file it writes is that file.
         #[cfg(unix)]
         {
