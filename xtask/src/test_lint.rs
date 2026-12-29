@@ -255,6 +255,9 @@
 //!   quarter turn a little off ([`inexact_turn`]).
 //! - `silent-cut`: a reader of files that stops at a limit and does not say so ([`silent_cut`]).
 //!
+//! `member-id` also reads code that ships: a member of evaluated art that is told from the others by its id,
+//! which is 0 for every object that a live object makes ([`member_id`]).
+//!
 //! Three rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
 //!   ([`name_scan`]).
@@ -399,6 +402,7 @@ mod link_time;
 mod loaded;
 mod loops;
 mod lost_setting;
+mod member_id;
 mod memo;
 mod message_borrow;
 mod missing_field;
@@ -563,6 +567,7 @@ pub enum Rule {
     CountedRows,
     CopiedMessage,
     InexactTurn,
+    MemberId,
     SilentCut,
     SharedTest,
     PluginTime,
@@ -663,6 +668,7 @@ impl Rule {
         Rule::CountedRows,
         Rule::CopiedMessage,
         Rule::InexactTurn,
+        Rule::MemberId,
         Rule::SilentCut,
         Rule::SharedTest,
         Rule::PluginTime,
@@ -763,6 +769,7 @@ impl Rule {
             Rule::CountedRows => "counted-rows",
             Rule::CopiedMessage => "copied-message",
             Rule::InexactTurn => "inexact-turn",
+            Rule::MemberId => "member-id",
             Rule::SilentCut => "silent-cut",
             Rule::SharedTest => "shared-test",
             Rule::PluginTime => "plugin-time",
@@ -957,6 +964,9 @@ impl Rule {
             }
             Rule::InexactTurn => {
                 "use `craft_geom::rotate_deg(degrees)`, between two `Affine::translate` for a turn about a point: it is exact at a quarter turn, and gives the same transform as before at every other angle"
+            }
+            Rule::MemberId => {
+                "use `is_own_paint_art` or `painted_clip_inner` of `crates/effects`, which also tell the art with the id 0, or handle `NodeId(0)` in the function. If the art always has an id of its own, say so in an allow comment"
             }
             Rule::SilentCut => {
                 "add a warning, a note or an error where the rest is left out. If the function that calls this one gives it, or if nothing is lost, say so in an allow comment"
@@ -3865,6 +3875,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
+    hits.extend(member_id::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
     hits.extend(shared_test::hits(&file));
     hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));

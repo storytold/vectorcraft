@@ -428,6 +428,13 @@ pub(crate) fn copied_container_art(
         let (made, wrapped) = copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max, &room);
         max = max.at_least(made);
         if wrapped && let Some(children) = art.children_mut() {
+            // With the id 0, the effects that made the piece tell what is in it.
+            let made_piece = (n.id == NodeId(0)).then(|| {
+                let mut made = n.clone();
+                made.appearance.effects.truncate(t);
+                made
+            });
+            let made_piece = made_piece.as_ref();
             // The original is last, and each copy above it is mapped once more by `m`.
             let step = m.with_translation(craft_geom::Vec2::ZERO);
             let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
@@ -444,8 +451,8 @@ pub(crate) fn copied_container_art(
                     let copy = Arc::make_mut(c);
                     copy.appearance.effects = own.clone();
                     crate::raster::follow_contents(&mut copy.appearance.effects, a, Affine::IDENTITY, n.id.0);
-                    follow_carried(copy, &original, n.id, a);
-                    map_filters(copy, &original, n.id, xf);
+                    follow_carried(copy, &original, (n.id, made_piece), a);
+                    map_filters(copy, &original, (n.id, made_piece), xf);
                 }
             }
         }
@@ -490,15 +497,45 @@ pub(crate) fn copied_container_art(
     (art, with_adjustments(n.appearance.effects.get(..t).unwrap_or_default(), effects))
 }
 
-/// Give the members of `copy` with `id` (what the own fills and strokes of a group or layer paint,
-/// and the copies that an earlier copying Transform effect of it made, [`copied_container_art`]), at
-/// every depth below such members, the raster effects of the matching members of `original`, the
-/// piece `copy` was made from, and of their fills and strokes, made to follow `a`
-/// ([`crate::raster::follow_contents`]). The other effects of the fills and strokes stay as `copy`
+/// An object by its id and, for a group or layer with the id 0, that group with the effects that made the
+/// art it is looked for in.
+type Maker<'a> = (NodeId, Option<&'a Node>);
+
+/// The places of the members of `art` that are art of the object `id` itself and not one of its members:
+/// those with its id. The members of `made`, a group or layer with the id 0, can have that id too, so
+/// there they are the copies that its Transform effect made, a copy and its crop marks, what its own
+/// fills and strokes paint ([`crate::group::is_own_paint_art`]), and its clip group taken apart
+/// ([`painted_clip_inner`]).
+fn carried_members(art: &Node, (id, made): Maker) -> Vec<usize> {
+    let every = made.is_none_or(|made| crate::marks::copy_in_marks(art).is_some() || copied_container_raster_at(made).is_some());
+    let inner = if every { None } else { painted_clip_inner_at(art) };
+    let carried = |(i, c): &(usize, &Arc<Node>)| c.id == id && (every || inner == Some(*i) || crate::group::is_own_paint_art(c, id));
+    art.children().into_iter().flatten().enumerate().filter(carried).map(|(i, _)| i).collect()
+}
+
+/// `made` ([`Maker`]) with the effects that made each copy in `art`, when `art` holds the copies of its
+/// last copying Transform effect.
+fn before_copies(art: &Node, made: Option<&Node>) -> Option<Node> {
+    let made = made?;
+    let t = copied_container_raster_at(made).filter(|_| crate::marks::copy_in_marks(art).is_none())?;
+    let mut before = made.clone();
+    before.appearance.effects.truncate(t);
+    Some(before)
+}
+
+/// Give the members of `copy` that are art of `of` itself ([`carried_members`]: what the own fills and
+/// strokes of a group or layer paint, and the copies that an earlier copying Transform effect of it made,
+/// [`copied_container_art`]), at every depth below such members, the raster effects of the matching
+/// members of `original`, the piece `copy` was made from, and of their fills and strokes, made to follow
+/// `a` ([`crate::raster::follow_contents`]). The other effects of the fills and strokes stay as `copy`
 /// has them. The members match in order: `copy` has none of the guides of `original`.
-fn follow_carried(copy: &mut Node, original: &Node, id: NodeId, a: Affine) {
+fn follow_carried(copy: &mut Node, original: &Node, of: Maker, a: Affine) {
+    let places = carried_members(copy, of).into_iter().zip(carried_members(original, of));
+    let before = before_copies(original, of.1);
+    let (id, inside) = (of.0, before.as_ref().or(of.1));
     let (Some(ch), Some(was)) = (copy.children_mut(), original.children()) else { return };
-    for (c, w) in ch.iter_mut().filter(|c| c.id == id).zip(was.iter().filter(|w| w.id == id)) {
+    for (at, was_at) in places {
+        let (Some(c), Some(w)) = (ch.get_mut(at), was.get(was_at)) else { continue };
         let c = Arc::make_mut(c);
         c.appearance.effects = w.appearance.effects.clone();
         crate::raster::follow_contents(&mut c.appearance.effects, a, Affine::IDENTITY, id.0);
@@ -509,17 +546,17 @@ fn follow_carried(copy: &mut Node, original: &Node, id: NodeId, a: Affine) {
                 *e = f;
             }
         }
-        follow_carried(c, w, id, a);
+        follow_carried(c, w, (id, inside), a);
     }
 }
 
 /// Give `copy`, which a copying Transform effect made from `original` by `xf`, the SVG filters that
 /// `original` carries as its own effects, their user spaces mapped by `xf`
-/// ([`crate::svg_filter::map_user_space`]), and the same to the members of `copy` with `id` (the
-/// copies that an earlier copying Transform effect made), at every depth below such members. The
-/// members match in order, as in [`follow_carried`]. The filters start from their values on
-/// `original`, so Scale Strokes & Effects does not scale them a second time.
-fn map_filters(copy: &mut Node, original: &Node, id: NodeId, xf: Affine) {
+/// ([`crate::svg_filter::map_user_space`]), and the same to the members of `copy` that are art of `of`
+/// itself ([`carried_members`]: the copies that an earlier copying Transform effect made), at every depth
+/// below such members. The members match in order, as in [`follow_carried`]. The filters start from their
+/// values on `original`, so Scale Strokes & Effects does not scale them a second time.
+fn map_filters(copy: &mut Node, original: &Node, of: Maker, xf: Affine) {
     let is_filter = |e: &Effect| e.id == crate::SVG_FILTER;
     if original.appearance.effects.iter().any(is_filter) {
         for (e, was) in copy.appearance.effects.iter_mut().zip(&original.appearance.effects).filter(|(e, was)| is_filter(e) && is_filter(was)) {
@@ -527,9 +564,14 @@ fn map_filters(copy: &mut Node, original: &Node, id: NodeId, xf: Affine) {
             crate::svg_filter::map_user_space(e, xf);
         }
     }
+    let places = carried_members(copy, of).into_iter().zip(carried_members(original, of));
+    let before = before_copies(original, of.1);
+    let inside = (of.0, before.as_ref().or(of.1));
     let (Some(ch), Some(was)) = (copy.children_mut(), original.children()) else { return };
-    for (c, w) in ch.iter_mut().filter(|c| c.id == id).zip(was.iter().filter(|w| w.id == id)) {
-        map_filters(Arc::make_mut(c), w, id, xf);
+    for (at, was_at) in places {
+        if let (Some(c), Some(w)) = (ch.get_mut(at), was.get(was_at)) {
+            map_filters(Arc::make_mut(c), w, inside, xf);
+        }
     }
 }
 
@@ -7607,7 +7649,7 @@ fn copies_follow(copies: &mut [Arc<Node>], m: Affine, id: NodeId, live: Option<(
             follow_live_copy(Arc::make_mut(c), piece, id, a, earlier);
         }
         if let Some(piece) = filters {
-            map_filters(Arc::make_mut(c), piece, id, xf);
+            map_filters(Arc::make_mut(c), piece, (id, None), xf);
         }
     }
 }

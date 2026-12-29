@@ -722,6 +722,12 @@ A test that looks for `"keep the colors they were read with"` repeats a part of 
 
 The rule does not find a raw string (`r"…"`), a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
 
+### Members told by an id
+
+`member-id` reads the code of `crates/effects` and `crates/render/src/fx` that ships. It reports a closure that compares the id of each member of an object with an id from outside: `members.iter().filter(|c| c.id == group.id)`. The art that an effect makes of an object has the id of that object, but every object that a live object makes, such as a step of a blend, has the id 0, and so does each object in it. The comparison is then true for all of the members. Use `is_own_paint_art` or `painted_clip_inner`, which also tell the art with the id 0. The rule does not report a function that has `NodeId(0)` in it.
+
+When the art always has an id of its own, write `// test-lint: allow member-id <reason>` on the line above.
+
 ### Inexact turns and silent limits
 
 Two rules read the code that ships instead of the tests.

@@ -3777,6 +3777,7 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
         return;
     }
     apart.knockout = Knockout::Off;
+    // test-lint: allow member-id `n` is an object of a document, which has an id of its own
     if let Some(inner) = apart.children_mut().into_iter().flatten().find(|c| c.id == n.id && c.clips()) {
         Arc::make_mut(inner).knockout = Knockout::On;
     }

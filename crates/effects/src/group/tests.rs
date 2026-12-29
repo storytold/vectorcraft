@@ -13362,6 +13362,119 @@ fn a_groups_fill_leaves_out_the_open_paths_closed_after_copies_that_carry_a_shad
     }
 }
 
+/// `n` with the id 0 on every object, as in a step of a blend.
+fn as_step(mut n: Node) -> Node {
+    n.id = NodeId(0);
+    for c in n.children_mut().into_iter().flatten() {
+        *c = Arc::new(as_step(Node::clone(c)));
+    }
+    n
+}
+
+/// A Transform effect that scales by 200% and makes one copy.
+fn doubled_copy() -> Effect {
+    effect("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200, "copies": 1}))
+}
+
+fn feathered() -> Effect {
+    effect("stylize.feather", serde_json::json!({"radius": 5}))
+}
+
+/// The copies of a Shaper group are made about the shapes it draws, without its own fill, also with the id 0
+/// on every object, and when an earlier Transform effect has made copies.
+#[test]
+fn a_shaper_group_is_copied_about_its_shapes_with_the_id_zero_and_after_other_copies() {
+    for (what, effects) in [("one", vec![feathered(), doubled_copy()]), ("two", vec![doubled_copy(), feathered(), doubled_copy()])] {
+        let mut group = shaper_group(effects);
+        group.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        let t = group.appearance.effects.len() - 1;
+        assert_eq!(crate::reshape::copied_container_raster_at(&group), Some(t), "{what}: each copy carries the feather");
+        let [named, step] = [group.clone(), as_step(group)].map(|g| evaluate_container(None, &g).unwrap());
+        for (ids, art) in [("ids of their own", &named), ("the id 0", &step)] {
+            assert_eq!(art.children().unwrap().len(), 2, "{what}, {ids}: the group and its copy");
+        }
+        assert_eq!(step.geometric_bounds(), named.geometric_bounds(), "{what}");
+    }
+}
+
+/// Only the art of a group's own fills and strokes is given as theirs: not the members of a group with the
+/// id 0 on every object, not the copies that a Transform effect made, and not the crop marks of a copy.
+#[test]
+fn the_own_paint_of_a_group_is_told_from_its_members_copies_and_marks() {
+    let marks = || effect(crate::CROP_MARKS, serde_json::json!({}));
+    let mut group = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    group.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))))];
+    for (what, effects, copies) in [
+        ("no effect", vec![], 1),
+        ("copies without a raster effect", vec![doubled_copy()], 1),
+        ("copies with a feather", vec![feathered(), doubled_copy()], 2),
+        ("copies with crop marks", vec![marks(), doubled_copy()], 2),
+        ("copies of copies", vec![feathered(), doubled_copy(), marks(), doubled_copy()], 4),
+    ] {
+        group.appearance.effects = effects;
+        for (ids, g) in [("ids of their own", group.clone()), ("the id 0", as_step(group.clone()))] {
+            let art = evaluate_container(None, &g).unwrap();
+            let mut found = vec![];
+            each_own_paint_art(&g, &art, &mut |row, paint| {
+                let mut red = true;
+                paint.walk(&mut |n| red &= n.appearance.items.iter().all(|i| *i.paint() == Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+                found.push((row, red));
+            });
+            assert_eq!(found, vec![(0, true); copies], "{what}, {ids}");
+        }
+    }
+}
+
+/// A copy of a group carries the shadow of the group's own fill scaled with it, and the shadow of a member as
+/// a Transform effect that copies a group leaves it, also with the id 0 on every object.
+#[test]
+fn the_shadows_of_members_in_copies_do_not_follow_the_group_with_the_id_zero() {
+    let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+    let member = with_effect(Node::clone(&sq(1, 0.0, Color::BLACK)), shadow());
+    let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
+    let mut fill = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.effects = vec![shadow()];
+    group.appearance.items = vec![AppearanceItem::Fill(fill)];
+    group.appearance.effects = vec![feathered(), doubled_copy()];
+    let [named, step] = [group.clone(), as_step(group)].map(|g| {
+        let (mut of_members, mut of_fills) = (vec![], vec![]);
+        evaluate_container(None, &g).unwrap().walk(&mut |n| {
+            let shadows = |effects: &[Effect]| effects.iter().filter(|e| e.id == "stylize.dropShadow").map(|e| e.params.clone()).collect::<Vec<_>>();
+            of_members.extend(shadows(&n.appearance.effects));
+            of_fills.extend(n.appearance.items.iter().flat_map(|i| shadows(i.effects())));
+        });
+        (of_members, of_fills)
+    });
+    assert!(named.0.len() > 1 && named.1.len() > 1, "the member and the fill, in the group and its copy: {named:?}");
+    assert_eq!(step, named);
+}
+
+/// An open part of a member keeps its stroke in a group with the id 0 on every object whose copies carry a
+/// feather: only the group's own fills leave out what a later effect closes.
+#[test]
+fn an_open_part_of_a_member_keeps_its_stroke_with_the_id_zero() {
+    let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)).subpaths[0].clone();
+    let member = Node::path(NodeId(1), PathData::new(vec![square, line]), Appearance::default_art());
+    let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
+    let copied = effect("distort.transform", serde_json::json!({"moveV": 100, "copies": 1}));
+    group.appearance.effects = vec![feathered(), copied, offset_10()];
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let shown = d.with_open_fills_hidden_in(&group).into_owned();
+    let [named, step] = [shown.clone(), as_step(shown)].map(|g| {
+        let mut strokes = vec![];
+        evaluate_container(Some(&d), &g).unwrap().walk(&mut |n| {
+            if n.appearance.items.iter().any(|i| !i.is_fill()) {
+                strokes.extend(n.geometric_bounds().map(|b| b.x1 > 50.0));
+            }
+        });
+        strokes.into_iter().filter(|past_the_square| *past_the_square).count()
+    });
+    assert!(named > 1, "the line in the group and in its copy: {named}");
+    assert_eq!(step, named);
+}
+
 /// The fill of a group paints the closed subpath of a member with an open one where the effects of the
 /// group put it in the whole member: Roughen goes by the place of a subpath in its path.
 #[test]
