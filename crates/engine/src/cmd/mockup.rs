@@ -349,10 +349,13 @@ pub(crate) fn lay_masks(sent: &mut Node, known: &MaskMockups, canvas: CanvasKind
     .map_err(|e| bad(cmd, e))
 }
 
+/// The mesh to give a Mockup's envelope, `None` to leave it, or why its artwork can't be laid.
+type NewMesh = std::result::Result<Option<EnvelopeKind>, String>;
+
 /// Return the mesh that fits the surface of `n` in mask art, or `None` if `n` has no Mockup or its
 /// Mockup is unchanged from `old`. For a mesh-only change, return an error unless the new mesh
 /// fits the surface and repairs the stale mesh.
-fn mask_mesh(n: &Node, old: Option<&(&Node, &Node, &MockupSpec)>, canvas: CanvasKind) -> std::result::Result<Option<EnvelopeKind>, String> {
+fn mask_mesh(n: &Node, old: Option<&(&Node, &Node, &MockupSpec)>, canvas: CanvasKind) -> NewMesh {
     let Some((image, envelope, spec)) = parts(n) else { return Ok(None) };
     let sent = mesh_of(Some(envelope));
     let old =
@@ -375,11 +378,7 @@ fn holds_mockup(art: &Node) -> bool {
 
 /// Give each Mockup in `n`, mask art included, the mesh `mesh_for` has for it. `mesh_for` takes an
 /// object and, in mask art, the id of the object that has the mask (`masked` for `n` itself).
-fn lay_in(
-    n: &mut Node,
-    masked: Option<NodeId>,
-    mesh_for: &dyn Fn(&Node, Option<NodeId>) -> std::result::Result<Option<EnvelopeKind>, String>,
-) -> std::result::Result<(), String> {
+fn lay_in(n: &mut Node, masked: Option<NodeId>, mesh_for: &dyn Fn(&Node, Option<NodeId>) -> NewMesh) -> std::result::Result<(), String> {
     if let Some(mesh) = mesh_for(n, masked)?
         && let Some(envelope) = n.children_mut().and_then(|children| children.get_mut(1))
         && let NodeKind::Envelope { kind, .. } = &mut Arc::make_mut(envelope).kind
