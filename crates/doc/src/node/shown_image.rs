@@ -1,5 +1,5 @@
-//! Whether an object shows art that no 3D effect builds faces from: an image, at any depth, in the
-//! art of its symbols and placed documents too.
+//! Whether an object shows art that no 3D effect builds faces from: an image or a missing symbol, at any
+//! depth, in the art of its symbols and placed documents too.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use super::{Affine, Node, NodeKind, Rect};
 use crate::depth::MAX_DRAWN_DEPTH;
 use crate::placed_document::ReadDocument;
-use crate::{Document, PlacedDocument, SymbolNineSlice};
+use crate::{AppearanceItem, Document, PlacedDocument, Symbol, SymbolNineSlice};
 
 /// The most objects looked at for one object, the art of its symbols and placed documents counted at
 /// each place. The 3D effects refuse art that takes more steps than this.
@@ -94,6 +94,21 @@ struct Place<'a> {
     file: Option<&'a PlacedDocument>,
     /// From the art to the object.
     xf: Affine,
+    /// Is the art in an envelope with Distort Appearance?
+    bends: bool,
+    /// Is it in a group that such an envelope makes plain art of before it bends that? Instances of
+    /// missing symbols are left out of that art, so the 3D effects do not refuse it.
+    baked: bool,
+}
+
+impl Place<'_> {
+    /// The place of the art in `n`, which is at this place.
+    fn within(self, n: &Node) -> Self {
+        let bends = self.bends || matches!(&n.kind, NodeKind::Envelope { options, .. } if options.distort_appearance);
+        let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let bakes = self.bends && group && (has_visible_effects(n) || n.appearance.items.iter().any(paints));
+        Self { bends, baked: self.baked || bakes, ..self }
+    }
 }
 
 #[derive(Default)]
@@ -110,14 +125,27 @@ impl Node {
     /// Is this object an image that shows, or does it hold one at any depth? A clipping path around an
     /// image is compared by its box, so an image beside the path but inside its box counts. The art of
     /// symbols and placed documents counts as `doc` shows it, so a file that shows its saved preview is
-    /// an image. Art past the limits counts as one: the 3D effects refuse it too. A missing symbol and a
-    /// file that is not read yet are left out, and without `doc` all symbols and placed documents are.
+    /// an image. Art past the limits and a missing symbol count as one, inside a clipping path or not: the
+    /// 3D effects refuse them too, but for a symbol in art that an envelope bakes (`Place::baked`). A file
+    /// that is not read yet is left out, because an export can ask before it reads the files. Without `doc`
+    /// all symbols and placed documents are left out.
     pub(crate) fn shows_image_in(&self, doc: Option<&Document>) -> ShownImage {
         let mut search = Search::default();
-        let place = doc.map(|d| Place { host: d, symbols: d, file: None, xf: Affine::IDENTITY });
+        let place = doc.map(|d| Place { host: d, symbols: d, file: None, xf: Affine::IDENTITY, bends: false, baked: false });
         let shows = search.shows(self, place, None, 0);
         ShownImage { shows, looked: search.looked }
     }
+}
+
+/// Is `n` a compound shape with paint of its own, which a 3D effect builds from the area of its members?
+/// The members of one without paint count as those of a group.
+fn builds_area(n: &Node) -> bool {
+    n.is_compound_shape() && n.appearance.items.iter().any(paints)
+}
+
+/// Does `i` paint: is it visible, with a paint, and a stroke of a weight above 0?
+fn paints(i: &AppearanceItem) -> bool {
+    i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
 }
 
 fn has_visible_effects(n: &Node) -> bool {
@@ -152,6 +180,7 @@ impl Search {
         // Effects and perspective can move the art into the clip.
         let shown = shown.filter(|_| !has_visible_effects(n) && n.projection().is_none());
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+        let place = place.map(|place| place.within(n));
         match &n.kind {
             NodeKind::Image(_) => {
                 let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
@@ -159,18 +188,38 @@ impl Search {
             }
             NodeKind::SymbolInstance { symbol, xf } => place.is_some_and(|place| self.symbol_shows((symbol.as_str(), *xf), place, shown, depth)),
             NodeKind::PlacedDocument(p) => place.is_some_and(|place| self.file_shows(p, place, shown, depth)),
+            _ if builds_area(n) => place.is_some_and(|place| self.misses_symbol(n, place, depth)),
             _ => self.members_show(n, place, shown, depth),
         }
     }
 
-    /// [`Self::shows`] of the instance with matrix `xf` of the symbol `name`, at `place`.
-    fn symbol_shows(&mut self, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+    /// The symbol `name` of the art at `place`.
+    fn symbol<'a>(&mut self, name: &str, place: Place<'a>) -> Option<&'a Symbol> {
         // The symbols of a file stay the same as long as its read does.
         if std::ptr::eq(place.symbols, place.host) && !self.symbols.contains(name) {
             self.symbols.insert(name.to_owned());
             self.looked.push(Looked::symbol(place.host, name));
         }
-        let Some(def) = place.symbols.symbol(name) else { return false };
+        place.symbols.symbol(name)
+    }
+
+    /// Is the symbol of a visible instance in `n` missing? `n` is a compound shape at `place` that
+    /// [`builds_area`] is true of, or part of one. With a missing symbol no area is built from it. The
+    /// images in it add nothing to that area.
+    fn misses_symbol(&mut self, n: &Node, place: Place<'_>, depth: usize) -> bool {
+        self.objects += 1;
+        if self.objects > MAX_OBJECTS || depth > MAX_DRAWN_DEPTH {
+            return true;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none() && !place.baked,
+            _ => n.editing_children().iter().filter(|c| c.visible).any(|c| self.misses_symbol(c, place, depth + 1)),
+        }
+    }
+
+    /// [`Self::shows`] of the instance with matrix `xf` of the symbol `name`, at `place`.
+    fn symbol_shows(&mut self, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+        let Some(def) = self.symbol(name, place) else { return !place.baked };
         // 9-slice guides place the parts of the art apart.
         let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
         // An instance draws the root of the art even when that is hidden.
@@ -204,7 +253,7 @@ impl Search {
         }
     }
 
-    /// Does a visible member of `n` show an image? Its clipping path and compound shapes do not.
+    /// Does a visible member of `n` show an image? Its clipping path does not.
     fn members_show(&mut self, n: &Node, place: Option<Place<'_>>, shown: Option<Rect>, depth: usize) -> bool {
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
         let index = n.clipping_path_index();
@@ -212,7 +261,7 @@ impl Search {
         n.editing_children()
             .iter()
             .enumerate()
-            .filter(|(i, c)| c.visible && !c.is_guide() && index != Some(*i) && !c.is_compound_shape())
+            .filter(|(i, c)| c.visible && !c.is_guide() && index != Some(*i))
             .any(|(_, c)| self.shows(c, place, shown, depth + 1))
     }
 }

@@ -1858,6 +1858,70 @@ mod tests {
         }
     }
 
+    /// The 3D effect refuses art with an instance of a symbol that the document does not have, so the open
+    /// path loses its fill. A hidden instance is no part of that art. A painted compound shape is built from
+    /// the area of its members, for which only the symbols of its own instances have to be there. One
+    /// without paint is built as a group.
+    #[test]
+    fn a_missing_symbol_leaves_no_faces_to_join() {
+        let shape = |symbol: &str, look: Appearance| {
+            let mut shape = Node::group(NodeId(20), vec![Arc::new(path(21, &[true], filled())), Arc::new(instance(22, symbol, Affine::IDENTITY))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = look.into();
+            shape
+        };
+        let bare = Appearance::default;
+        let symbols = vec![
+            ("Plain", path(31, &[true], filled())),
+            ("Photo", picture(30)),
+            ("Holder", Node::group(NodeId(32), vec![Arc::new(instance(33, "Gone", Affine::IDENTITY))])),
+            ("Shape", shape("Holder", filled())),
+        ];
+        let d = with_symbols(doc(vec![]), symbols);
+        let mut hidden = instance(20, "Gone", Affine::IDENTITY);
+        hidden.visible = false;
+        for (what, member, joined) in [
+            ("a missing symbol", instance(20, "Gone", Affine::IDENTITY), false),
+            ("a missing symbol in the art of another", instance(20, "Holder", Affine::IDENTITY), false),
+            ("a hidden instance", hidden, true),
+            ("a missing symbol in a painted compound shape", shape("Gone", filled()), false),
+            ("a symbol in a painted compound shape", shape("Plain", filled()), true),
+            ("a symbol with an image in a painted compound shape", shape("Photo", filled()), true),
+            ("a symbol that misses another in a painted compound shape", shape("Holder", filled()), true),
+            ("a symbol whose art is that compound shape", instance(20, "Shape", Affine::IDENTITY), true),
+            ("a symbol in a compound shape without paint", shape("Plain", bare()), true),
+            ("a symbol with an image in a compound shape without paint", shape("Photo", bare()), false),
+            ("a symbol that misses another in a compound shape without paint", shape("Holder", bare()), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// An envelope with Distort Appearance makes plain art of a painted group before it bends that, without
+    /// the instances of missing symbols in it, so the 3D effect builds faces. Without the option, and from
+    /// an instance outside such a group, it does not.
+    #[test]
+    fn an_envelope_that_distorts_appearance_leaves_missing_symbols_out_of_painted_groups() {
+        let missing = || instance(22, "Gone", Affine::IDENTITY);
+        let mut painted = Node::group(NodeId(20), vec![Arc::new(path(21, &[true], filled())), Arc::new(missing())]);
+        painted.appearance = stroked().into();
+        let d = doc(vec![]);
+        for (what, member, distorts, joined) in [
+            ("a painted group", painted.clone(), true, true),
+            ("a painted group without Distort Appearance", painted, false, false),
+            ("an instance", missing(), true, false),
+        ] {
+            let mut n = solid_blend(member);
+            let members = n.children().unwrap().clone();
+            n.kind = envelope();
+            if let NodeKind::Envelope { content, options, .. } = &mut n.kind {
+                *content = members;
+                options.distort_appearance = distorts;
+            }
+            assert_eq!(open_member_keeps(&d, &n), joined, "{what}");
+        }
+    }
+
     /// An edit of only the symbol changes what the unchanged live object that shows it draws, also when the
     /// object was drawn before.
     #[test]

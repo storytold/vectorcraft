@@ -3744,12 +3744,13 @@ pub(crate) fn can_close(e: &vectorcraft_doc::Effect) -> bool {
     e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)
 }
 
-/// The members of the group or layer `n` whose own effects can close a subpath that its fill leaves
-/// out: not the clipping path of a clip group, nor the members that a Pathfinder operation joins.
-fn parted_members<'a>(doc: Option<&'a Document>, n: &'a Node) -> impl Iterator<Item = &'a Arc<Node>> {
+/// Is `test` true of a member of the group or layer `n` whose own effects can close a subpath that its
+/// fill leaves out? Not of the clipping path of a clip group, nor of the members that a Pathfinder
+/// operation joins. `test` goes first, because to know what an operation joins can take a search through
+/// the art of symbols and placed documents.
+fn any_parted_member(doc: Option<&Document>, n: &Node, test: impl Fn(&Node) -> bool) -> bool {
     let (members, clip_at) = if is_container(n) { (n.children(), n.clipping_path_index()) } else { (None, None) };
-    let parted = move |(i, c): &(usize, &Arc<Node>)| clip_at != Some(*i) && !open_fills::joins_members(doc, c);
-    members.into_iter().flatten().enumerate().filter(parted).map(|(_, c)| c)
+    members.into_iter().flatten().enumerate().any(|(i, c)| clip_at != Some(i) && test(c) && !open_fills::joins_members(doc, c))
 }
 
 /// Has an object in the group or layer `n`, or in a live object there, an effect that can close an
@@ -3763,7 +3764,7 @@ fn members_close(doc: Option<&Document>, n: &Node) -> bool {
         }
         found
     };
-    parted_members(doc, n).any(|c| closes(c) || in_live(c) || members_close(doc, c))
+    any_parted_member(doc, n, |c| closes(c) || in_live(c) || members_close(doc, c))
 }
 
 /// The counts of the art made so far, before members are evaluated that are evaluated once more for
@@ -3840,7 +3841,7 @@ fn closed_member_shapes(doc: Option<&Document>, n: &Node, owner: &Node, keep: fn
 /// becomes what they make of its closed subpaths ([`closed_art`]).
 fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
     fn within(doc: Option<&Document>, n: &Node) -> bool {
-        members_close(doc, n) || is_container(n) && (n.clips() || parted_members(doc, n).any(|c| within(doc, c)))
+        members_close(doc, n) || is_container(n) && (n.clips() || any_parted_member(doc, n, |c| within(doc, c)))
     }
     if !within(doc, n) {
         if let Some(art) = closed_art(doc, n) {
