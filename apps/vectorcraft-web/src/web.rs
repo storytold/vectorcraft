@@ -589,6 +589,7 @@ fn services(inbox: OpenInboxes, place_inbox: PlaceInbox, locks: Option<WebLocks>
         // Files dropped on the canvas to place.
         place_inbox: Some(place_inbox),
         recovery_store: Some(Arc::new(BrowserStore { locks })),
+        kept_fonts: Some(Rc::new(crate::font_store::BrowserFonts)),
         // File → Print: the browser's print dialog.
         print: Some(Box::new(BrowserPrint)),
         ..Default::default()
