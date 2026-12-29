@@ -7641,8 +7641,8 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
             return;
         }
         let Some(s) = doc.symbols.iter().find(|s| s.name == symbol).filter(|_| depth < vectorcraft_doc::depth::MAX_DEPTH) else { return };
-        // A plain instance stays when its symbol shows an object with a 3D effect.
-        if counts.visited > SYMBOL_ART_MAX_NODES || plain && crate::group::symbol_holds_three_d(doc, &s.art) {
+        // A plain instance stays when its symbol shows itself or an object with a 3D effect.
+        if counts.visited > SYMBOL_ART_MAX_NODES || plain && crate::group::keeps_plain_instances(doc, s) {
             return;
         }
         let nodes = s.art.count_with_masks() as u64;
