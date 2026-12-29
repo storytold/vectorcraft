@@ -1268,7 +1268,7 @@ fn print_keeps_a_hidden_symbol_root_visible_inside_its_recovered_file_clip() {
 
     let render = || {
         let (reply, art) = cmd::print::preview_with_art(&s, &json!({}), &mut cmd::print::PreviewArtCache::default()).unwrap();
-        let img = Renderer::new().render_region(&art, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, false);
+        let img = Renderer::new().render_region(&art.doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, false);
         (reply["warnings"].to_string().contains("linked image output as its preview"), img)
     };
     assert!(render().0, "the missing EPS uses its placeholder");

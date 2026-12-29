@@ -1,7 +1,7 @@
 //! The Find and Replace colors of a Color condition, beside each other with a button between them that exchanges them:
 //! each has a chip, a text field and an eyedropper. The one clicked or focused is the app's active color field
 //! ([`crate::color_fields`]), so the Swatch Strip and the Swatches panel give it their swatches. A click on the chip of
-//! the active color opens the Color Picker.
+//! the active color opens the Color Picker. A color or None dragged from a panel onto the chip or the text field sets it.
 
 use craft::behavior::{ColumnWidth, IconId};
 use craft::color_ui::ui::DropperButton;
@@ -15,6 +15,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus;
+use craft::ui::sections::DropAction;
 use craft::ui::style::{StyleCx, TypeRole};
 use craft::ui::text::TextField;
 use egui::{Rect, Ui};
@@ -25,6 +26,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 
 use super::ConditionRow;
 use crate::color_fields::{self, AreaOf, ColorField, ColorPick};
+use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, paint_preview};
 
 /// The width left over, also when it is less than a text field's own width.
@@ -47,17 +49,20 @@ const MIRRORED_LINE: [ColumnWidth; 2] = [REST, ColumnWidth::Content];
 pub(super) struct Live {
     active: Option<ColorField>,
     sampling: bool,
+    /// The uid and the revert count of the active document, which decide what drags the fields take.
+    document: Option<(u64, u64)>,
 }
 
 impl Live {
-    /// Reads the active field and eyedropper state.
+    /// Reads the active field, the eyedropper state and the active document.
     pub(super) fn of(app: &VectorcraftApp) -> Self {
-        Live { active: color_fields::active(app), sampling: color_fields::sampling(app) }
+        let document = app.session.active().map(|st| (st.uid, st.reverts));
+        Live { active: color_fields::active(app), sampling: color_fields::sampling(app), document }
     }
 }
 
 /// What the colors report in a pass.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum ColorAction {
     /// The field shows in this rect.
     Shown(ColorField, Rect),
@@ -67,6 +72,8 @@ pub(super) enum ColorAction {
     Sample(ColorField, bool),
     /// The Color Picker was asked for, to open on the color of the field, `None` for a field without one.
     OpenPicker(ColorField, Option<Color>),
+    /// A drag from a panel was dropped on the field.
+    Dropped(ColorField, Box<PanelDrag>),
 }
 
 impl ConditionRow {
@@ -185,15 +192,21 @@ fn side(ui: &mut Ui, row: &mut ConditionRow, replace: bool, mirrored: bool, live
         Row::new().fill_width().align(edge).show(ui, |ui, _| {
             Text::new(if replace { tl!("Replace:") } else { tl!("Find:") }).role(TypeRole::Caption).show(ui);
         });
-        Grid::new(if mirrored { &MIRRORED_LINE } else { &CHIP_LINE }).fill_width().show(ui, |ui, _| {
-            if mirrored {
-                text(ui, row, field, replace, actions);
-                chip(ui, row, field, live, actions);
-            } else {
-                chip(ui, row, field, live, actions);
-                text(ui, row, field, replace, actions);
-            }
+        let line = DropAction::<PanelDrag>::new(move |drag| color_fields::takes_drag(drag, live.document));
+        let line = line.sizing(Sizing::FillWidth).id_salt(("fra-drop", row.id, replace)).show(ui, |ui, _| {
+            Grid::new(if mirrored { &MIRRORED_LINE } else { &CHIP_LINE }).fill_width().show(ui, |ui, _| {
+                if mirrored {
+                    text(ui, row, field, replace, actions);
+                    chip(ui, row, field, live, actions);
+                } else {
+                    chip(ui, row, field, live, actions);
+                    text(ui, row, field, replace, actions);
+                }
+            });
         });
+        if let Some(drag) = line.output.dropped {
+            actions.push(ColorAction::Dropped(field, Box::new(drag)));
+        }
         Row::new().fill_width().align(edge).show(ui, |ui, _| {
             let label = if replace { tl!("Take the Replace color from the art") } else { tl!("Take the Find color from the art") };
             let on = live.sampling && live.active == Some(field);
@@ -256,6 +269,9 @@ fn text(ui: &mut Ui, row: &mut ConditionRow, field: ColorField, replace: bool, a
 pub(super) fn run(app: &mut VectorcraftApp, ui: &Ui, actions: Vec<ColorAction>) -> Result<(), String> {
     let mut opened = Ok(());
     for action in actions {
+        if !matches!(action, ColorAction::Shown(..)) {
+            ui.ctx().request_repaint();
+        }
         match action {
             ColorAction::Shown(field, rect) => color_fields::note_area(app, ui, AreaOf::Field(field), rect),
             ColorAction::Activate(field) => color_fields::activate(app, field),
@@ -263,9 +279,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &Ui, actions: Vec<ColorAction>) 
             ColorAction::OpenPicker(ColorField::FindReplaceArt { row, replace }, color) => {
                 opened = crate::dialogs::color_picker::open_for_find_replace_art(app, row, replace, color).map(drop);
             }
-        }
-        if !matches!(action, ColorAction::Shown(..)) {
-            ui.ctx().request_repaint();
+            ColorAction::Dropped(field, drag) => color_fields::take_drop(app, field, &drag),
         }
     }
     opened
