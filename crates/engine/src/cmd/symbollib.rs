@@ -18,9 +18,9 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, Symb
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices};
-use super::swatchlib::names_param;
+use super::swatchlib::recorded_names;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, number_or, recorded_switch_or, str_param, u64_req};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -1295,8 +1295,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.addFromLibrary";
     let (info, lib) = library_param(s, p, C)?;
-    let mut names = names_param(p, C)?;
-    names.extend(super::text_param(p, "name", C)?.map(str::to_string));
+    let mut names = recorded_names(p, C)?;
+    names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
     if let Some(n) = names.iter().find(|n| lib.symbol(n).is_none()) {
         return Err(bad(C, format!("no symbol `{n}` in `{}`", lib.name)));
     }
@@ -1304,7 +1304,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|n| seen.insert(n.clone()));
-    let place = bool_or(p, "place", false);
+    let place = recorded_switch_or(p, "place", false, C)?;
     if place && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no symbols to place", lib.name)));
     }
@@ -1410,7 +1410,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.saveLibrary";
     let st = s.doc()?;
     let name = super::trimmed_param(p, "name", C)?.map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = SymbolLibrary::from_document(&st.doc, &names_param(p, C)?, name).map_err(|e| bad(C, e))?;
+    let lib = SymbolLibrary::from_document(&st.doc, &recorded_names(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no symbols to save"));
     }
