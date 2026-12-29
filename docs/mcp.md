@@ -30805,7 +30805,7 @@ steps. A pattern fill or stroke against no paint switches halfway through the co
 one kind, and a solid color against a gradient, interpolate their colors with the color transition and their placement
 with the step's shape. A gradient placed on a key (with the Gradient tool, or by reflecting or rotating the key) keeps
 its offset from the key's center on the step, its angle turns the shorter way round and its length lies between
-the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Between opposite angles, the
+the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Between angles that are opposite to within 0.001°, the
 steps turn through the direction that points up the page, or to the right between an upward and a downward gradient,
 whichever key is in front. Two
 freeform gradients with the same number of points interpolate each point's place, color, opacity and spread, and a
