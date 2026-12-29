@@ -71,9 +71,14 @@ pub(crate) fn is_relative(fields: &DialogFields) -> bool {
 /// The key of the row that holds Transform's Scale, Move and Rotate groups.
 const TRANSFORM_ROW: &str = "transform";
 
-/// Transform: Transform Each's rows, the options, Copies, the reflections and the reference point.
+/// Transform: Transform Each's rows, the options, Copies, Stacking Order, the reflections and the reference point.
 pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let lengths = cx.lengths;
+    let stack_order: Vec<(String, Label)> = choices(&cx.id, "stackOrder")
+        .unwrap_or_default()
+        .iter()
+        .map(|(label, value)| ((*value).to_owned(), Label::from(crate::i18n::tr_ctx(crate::i18n::current(), "effect", label).to_string())))
+        .collect();
     vec![
         Param::custom(TRANSFORM_ROW, lbl!("Transform"), move |ui, fields, _| {
             transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT)
@@ -90,6 +95,7 @@ pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
         Param::new("patterns", lbl!("Transform Patterns"), ParamKind::bool(false)),
         Param::new("strokes", lbl!("Scale Strokes & Effects"), ParamKind::bool(false)),
         Param::new("copies", lbl!("Copies:"), ParamKind::int(Some(0), Some(1000), 0)),
+        Param::new("stackOrder", lbl!("Stacking Order:"), ParamKind::radio(stack_order, None)).options_in_row(),
         Param::new("reflectX", lbl!("Reflect X"), ParamKind::bool(false)),
         Param::new("reflectY", lbl!("Reflect Y"), ParamKind::bool(false)),
         Param::new("random", lbl!("Random"), ParamKind::bool(false)),

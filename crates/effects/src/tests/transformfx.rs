@@ -67,7 +67,7 @@ fn close(a: f64, b: f64) -> bool {
 #[test]
 fn the_options_default_to_what_the_effect_did_before() {
     let o = TransformOptions::of(&crate::merged_params("distort.transform", &json!({})));
-    assert_eq!(o, TransformOptions { objects: true, patterns: false, strokes: false });
+    assert_eq!(o, TransformOptions { objects: true, patterns: false, strokes: false, copies_above: false });
     assert!(!o.reach_appearance());
     // An old effect, with no options stored, still draws as geometry alone.
     let n = stroked(json!({"scaleH": 50, "scaleV": 50, "copies": 2}));
@@ -853,4 +853,47 @@ fn a_groups_copies_are_whole_only_when_nothing_inside_makes_more_art() {
         }),
         "an effect in an opacity mask"
     );
+}
+
+#[test]
+fn copies_above_stacks_each_copy_on_top_of_the_previous() {
+    let params = json!({"moveH": 25, "scaleH": 90, "scaleV": 90, "copies": 4, "stackOrder": "above"});
+    let n = filled_and_stroked(Paint::solid(Color::BLACK), params.clone());
+    assert!(has_transform_art(&n));
+    let art = reshape(None, &n, None).unwrap();
+    let paths = leaves(&art);
+    assert_eq!(paths.len(), 5, "the original and 4 copies");
+    // Original sits at the bottom (index 0); each subsequent copy sits above and smaller.
+    assert_eq!(paths[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0));
+    let widths: Vec<f64> = paths.iter().map(|p| p.geometric_bounds().unwrap().width()).collect();
+    assert!((0..4).all(|i| widths[i] > widths[i + 1]), "{widths:?}");
+    // Expand Appearance preserves the same order.
+    let expanded = expand_outlined(None, &n, None).unwrap();
+    let exp_paths = leaves(&expanded);
+    assert_eq!(exp_paths.len(), 5);
+    assert_eq!(exp_paths[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn a_groups_copies_above_are_whole_groups_on_top_of_the_original() {
+    let mut g = two_squares(json!({"scaleH": 95, "scaleV": 95, "copies": 5, "stackOrder": "above"}));
+    let mut guide = Node::path(NodeId(23), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    if let NodeKind::Path { guide: on, .. } = &mut guide.kind {
+        *on = true;
+    }
+    if let Some(members) = g.children_mut() {
+        members.push(std::sync::Arc::new(guide));
+    }
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let copies = art.children().unwrap();
+    assert_eq!(copies.len(), 6, "original group + 5 copied groups");
+    assert_eq!(copies[0].geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 220.0, 100.0), "original group at bottom");
+    let widths: Vec<f64> = copies.iter().map(|c| c.geometric_bounds().unwrap().width()).collect();
+    assert!((0..5).all(|i| widths[i] > widths[i + 1]), "{widths:?}");
+    let mut guides = 0;
+    art.walk(&mut |n| guides += usize::from(matches!(n.kind, NodeKind::Path { guide: true, .. })));
+    assert_eq!(guides, 1, "guide is not duplicated");
+    for c in &copies[1..] {
+        assert_eq!(c.children().map(Vec::len), Some(2), "each copy holds both squares without the guide");
+    }
 }

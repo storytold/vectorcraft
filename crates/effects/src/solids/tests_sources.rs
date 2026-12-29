@@ -1634,7 +1634,7 @@ fn a_warp_measures_the_strokes_that_transforms_before_it_scaled() {
 
     // A Transform that flattens the path leaves its strokes no width, unless it leaves the path alone.
     for (objects, want) in [(true, 0.0), (false, 1.0)] {
-        let options = crate::distort::TransformOptions { objects, patterns: false, strokes: true };
+        let options = crate::distort::TransformOptions { objects, patterns: false, strokes: true, copies_above: false };
         assert_eq!(crate::geometry::stroke_scale(Affine::scale_non_uniform(1.0, 0.0), options), want, "Transform Objects: {objects}");
     }
 
