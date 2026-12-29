@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{MaskId, Node, OpacityMask};
+use vectorcraft_doc::{MaskId, Node, NodeKind, OpacityMask};
 use vello_cpu::RenderContext;
 
 use crate::made_art::MadeArt;
