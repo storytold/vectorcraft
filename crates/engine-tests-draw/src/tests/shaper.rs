@@ -1127,6 +1127,59 @@ fn shaper_scribble_erases_a_visible_stroke_it_crosses_between_samples() {
     assert!(stroke(&s, g, 110.0, 50.0));
 }
 
+/// A scribble just outside a mask erases a visible stroke endpoint within tolerance between samples.
+#[test]
+fn shaper_scribble_reaches_a_clipped_stroke_endpoint_between_samples() {
+    let mut s = session();
+    let line = NodeId(s.execute("shape.line", &json!({"x1":20,"y1":50,"x2":130,"y2":50})).unwrap()["id"].as_u64().unwrap());
+    let mask = s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":100})).unwrap()["id"].as_u64().unwrap();
+    let clip = mask_art(&mut s, &[line], mask);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let v = s.execute("shaper.scribble", &json!({"points": [[100.05, 49.75], [100.05, 50.75]], "tolerance": 0.1})).unwrap();
+    assert_eq!(v["strokes"], json!(1), "{v}");
+}
+
+/// Both Shaper commands refuse a non-boolean outline setting without changing the document, selection, isolation, or undo history.
+#[test]
+fn shaper_commands_refuse_an_invalid_outline_setting() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    let g = scribble(&mut s, &[[25.0, 20.0], [30.0, 25.0]]);
+    let clip = masked_to_120(&mut s, &[g]);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let st = s.doc().unwrap();
+    let before = (st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len());
+    for outline in [json!("false"), json!(1), Value::Null] {
+        for (command, params) in [
+            ("shaper.scribble", json!({"points": [[0, 20], [0, 25]], "outline": outline})),
+            ("shaper.select", json!({"point": [0, 20], "outline": outline})),
+        ] {
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("`outline` must be true or false"), "{command}: {error}");
+            let st = s.doc().unwrap();
+            assert_eq!((st.doc.clone(), st.selection.clone(), st.isolation, st.history.step(), st.history.undo.len(), st.history.redo.len()), before);
+        }
+    }
+}
+
+/// Turning off a layer's Preview lets a scribble reach art that a clip group in the layer would hide.
+#[test]
+fn shaper_scribble_reaches_clipped_art_when_layer_preview_is_off() {
+    let mut s = session();
+    let art = rectangle(&mut s, 50.0, "#ff0000");
+    masked_to_120(&mut s, &[art]);
+    let params = json!({"points": [[130, 30], [140, 40]], "ids": [art.0]});
+    let missed = s.execute("shaper.scribble", &params).unwrap();
+    assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
+
+    let layer = s.doc().unwrap().doc.default_layer().unwrap();
+    s.execute("layer.setProps", &json!({"id": layer.0, "preview": false})).unwrap();
+    let reached = s.execute("shaper.scribble", &params).unwrap();
+    assert_eq!(reached["regions"], json!(1), "{reached}");
+    assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
+}
+
 /// The fill of an open path is reached where a mask shows it and hides the whole outline.
 #[test]
 fn shaper_scribble_erases_the_visible_fill_of_an_open_triangle() {

@@ -3,7 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use craft_geom::{BezPath, PathData, Point, Rect, Shape as _};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape as _};
 use kurbo::{Line, ParamCurve as _, PathSeg};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 use vectorcraft_doc::{Document, Node, NodeId};
@@ -39,34 +39,23 @@ pub(super) struct Gesture<'a> {
 }
 
 impl Gesture<'_> {
-    /// Does the gesture, whose parts that `masks` show are `stretches`, cross `path` where it shows, or
-    /// does `path` show within the tolerance of a sample?
-    fn nears_outline(&self, masks: &AncestorClips, path: &PathData, stretches: &[Vec<Point>]) -> Result<bool> {
-        if crosses_outline(path, self.area, stretches) {
-            return Ok(true);
+    /// Tests the polyline and its samples against the map with the same tolerance.
+    fn hits(&self, map: &BuilderMap) -> Touched {
+        let tolerance = Some(self.tolerance);
+        let mut hits = map.hits_along(self.points, tolerance);
+        for point in self.samples {
+            hits.add(map.hit(*point, tolerance));
         }
-        let path = shown_path(masks, path, self.area, "shaper.scribble")?;
-        let Some(near) = path.bounds().map(|r| r.inflate(self.tolerance, self.tolerance)) else { return Ok(false) };
-        Ok(self
-            .samples
-            .iter()
-            .any(|p| near.overlaps(Rect::from_points(*p, *p)) && path.nearest(*p).is_some_and(|(.., distance)| distance <= self.tolerance)))
+        hits
     }
-}
 
-/// Does one of `stretches`, the parts of a gesture that show, cross `path`? `area` is the box around the
-/// gesture. A crossing shows, as the stretch does.
-fn crosses_outline(path: &PathData, area: Rect, stretches: &[Vec<Point>]) -> bool {
-    let lines: Vec<_> =
-        stretches.iter().flat_map(|s| s.iter().zip(s.iter().skip(1))).map(|(&a, &b)| (Line::new(a, b), Rect::from_points(a, b))).collect();
-    !lines.is_empty()
-        && path.to_bezpath().segments().any(|seg| {
-            let bounds = seg.bounding_box();
-            bounds.overlaps(area)
-                && lines
-                    .iter()
-                    .any(|(line, rect)| bounds.overlaps(*rect) && seg.intersect_line(*line).iter().any(|hit| (0.0..=1.0).contains(&hit.segment_t)))
-        })
+    /// Whether the gesture reaches the part of the outline that the masks show.
+    fn nears_outline(&self, masks: &AncestorClips, path: &PathData, rule: FillRule, parts: &mut usize) -> Result<bool> {
+        let path = shown_path(masks, path, self.area, "shaper.scribble", parts)?;
+        let Some(bounds) = path.bounds() else { return Ok(false) };
+        let map = BuilderMap { lines: vec![(craft_pathops::Shape::new(path, rule, 0), bounds)], ..Default::default() };
+        Ok(!self.hits(&map).lines.is_empty())
+    }
 }
 
 /// The clipping masks around objects of a document, read once for all the objects of one container.
@@ -83,6 +72,7 @@ pub(super) struct MasksAround<'a> {
 }
 
 impl<'a> MasksAround<'a> {
+    /// Prepares to look up clipping masks in `doc` with the given hit options.
     pub(super) fn new(doc: &'a Document, opt: HitOptions) -> Self {
         Self { doc, opt, masks: vec![], at: HashMap::new(), stretches: HashMap::new() }
     }
@@ -96,6 +86,7 @@ impl<'a> MasksAround<'a> {
         })
     }
 
+    /// Returns the masks around `id`, empty when nothing clips the object.
     pub(super) fn of(&mut self, id: NodeId) -> Option<&AncestorClips> {
         let i = self.index(id);
         self.masks.get(i)
@@ -106,11 +97,12 @@ impl<'a> MasksAround<'a> {
     /// others can be shapes that cut it.
     pub(super) fn reached(&mut self, near: Vec<(NodeId, Rect)>, gesture: &Gesture<'_>) -> Result<Vec<NodeId>> {
         let mut containers = HashSet::new();
+        let mut parts = 0;
         for (id, part) in &near {
             let parent = self.doc.parent_of(*id);
             if !containers.contains(&parent)
                 && let Some(n) = self.doc.node(*id)
-                && self.show_near(n, *part, gesture)?
+                && self.show_near(n, *part, gesture, &mut parts)?
             {
                 containers.insert(parent);
             }
@@ -122,7 +114,7 @@ impl<'a> MasksAround<'a> {
     /// shape of `n`, or does an outline of `n` show within its tolerance? `near` is the part of the box
     /// around `n` that the gesture comes near. The gesture has to be the same in each call. Without
     /// masks the answer is yes.
-    fn show_near(&mut self, n: &Node, near: Rect, gesture: &Gesture<'_>) -> Result<bool> {
+    fn show_near(&mut self, n: &Node, near: Rect, gesture: &Gesture<'_>, parts: &mut usize) -> Result<bool> {
         let i = self.index(n.id);
         let Some(masks) = self.masks.get(i).filter(|m| !m.is_empty()) else { return Ok(true) };
         if !masks.may_show(near) {
@@ -134,13 +126,13 @@ impl<'a> MasksAround<'a> {
         };
         if let Some(sources) = super::source_group(n).and_then(Node::children) {
             for source in sources {
-                if reaches_source(source, masks, gesture, stretches)? {
+                if reaches_source(source, masks, gesture, stretches, parts)? {
                     return Ok(true);
                 }
             }
             return Ok(false);
         }
-        reaches_source(n, masks, gesture, stretches)
+        reaches_source(n, masks, gesture, stretches, parts)
     }
 
     /// The masks around source shapes, given the object of the document that each one comes from.
@@ -151,13 +143,13 @@ impl<'a> MasksAround<'a> {
 }
 
 /// Tests the source fill and outline against the gesture.
-fn reaches_source(source: &Node, masks: &AncestorClips, gesture: &Gesture<'_>, stretches: &[Vec<Point>]) -> Result<bool> {
-    // test-lint: allow uncut-outline the stretches are visible and the sample test clips the outline
-    let Some((path, _)) = b::node_outline(source) else { return Ok(false) };
-    if holds_any(source, &path, stretches) {
+fn reaches_source(source: &Node, masks: &AncestorClips, gesture: &Gesture<'_>, stretches: &[Vec<Point>], parts: &mut usize) -> Result<bool> {
+    // test-lint: allow uncut-outline the stretches are visible and the stroke test clips the outline
+    let Some((path, rule)) = b::node_outline(source) else { return Ok(false) };
+    if holds_any(source, &path, rule, stretches) {
         return Ok(true);
     }
-    gesture.nears_outline(masks, &path, stretches)
+    gesture.nears_outline(masks, &path, rule, parts)
 }
 
 /// The clipping masks around the source shapes of a planar map.
@@ -194,21 +186,17 @@ impl SourceMasks {
     /// tolerance.
     pub(super) fn strokes_along(&self, map: &BuilderMap, gesture: &Gesture<'_>) -> Result<Touched> {
         let shown = (!self.masks.iter().all(AncestorClips::is_empty)).then(|| self.shown_strokes(map, gesture.area)).transpose()?;
-        let map = shown.as_ref().unwrap_or(map);
-        let mut hits = map.hits_along(gesture.points, Some(gesture.tolerance));
-        for point in gesture.samples {
-            hits.add(map.hit(*point, Some(gesture.tolerance)));
-        }
-        Ok(hits)
+        Ok(gesture.hits(shown.as_ref().unwrap_or(map)))
     }
 
     /// Clips lines and edges, preserving their indices.
     fn shown_strokes(&self, map: &BuilderMap, area: Rect) -> Result<BuilderMap> {
-        let cut = |pieces: &[(craft_pathops::Shape, Rect)]| -> Result<_> {
+        let mut parts = 0;
+        let mut cut = |pieces: &[(craft_pathops::Shape, Rect)]| -> Result<_> {
             let mut pieces = pieces.to_vec();
             for (piece, _) in &mut pieces {
                 if let Some(masks) = self.of.get(piece.key as usize).and_then(|k| self.masks.get(*k)) {
-                    piece.path = shown_path(masks, &piece.path, area, "shaper.scribble")?;
+                    piece.path = shown_path(masks, &piece.path, area, "shaper.scribble", &mut parts)?;
                 }
             }
             Ok(pieces)
@@ -218,18 +206,19 @@ impl SourceMasks {
 }
 
 /// The parts of `path` that `masks` show, each an open subpath, from its segments whose box meets `area`.
-/// More than [`MAX_PARTS`] are an error of `command`. Without masks it is the whole path.
-fn shown_path(masks: &AncestorClips, path: &PathData, area: Rect, command: &str) -> Result<PathData> {
+/// Counts the parts toward a shared limit of [`MAX_PARTS`]. Without masks it returns the whole path.
+fn shown_path(masks: &AncestorClips, path: &PathData, area: Rect, command: &str, count: &mut usize) -> Result<PathData> {
     if masks.is_empty() {
         return Ok(path.clone());
     }
     let mut shown = BezPath::new();
     let parts = path.to_bezpath();
     let parts = parts.segments().filter(|seg| seg.bounding_box().overlaps(area)).flat_map(|seg| masks.clip_segment(seg));
-    for (index, part) in parts.enumerate() {
-        if index >= MAX_PARTS {
+    for part in parts {
+        if *count >= MAX_PARTS {
             return Err(bad(command, TOO_MANY_OUTLINE_PARTS));
         }
+        *count += 1;
         shown.move_to(part.start());
         shown.push(part.as_path_el());
     }
@@ -274,15 +263,13 @@ fn shown_stretches(masks: &AncestorClips, pts: &[Point]) -> Result<Vec<Vec<Point
 }
 
 /// Tests whether the source encloses a point of a visible stretch.
-fn holds_any(source: &Node, path: &PathData, stretches: &[Vec<Point>]) -> bool {
+fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Point>]) -> bool {
     if stretches.is_empty() {
         return false;
     }
     let mut path = path.clone();
     close_filled_subpaths(source, &mut path);
-    let Some(bounds) = path.bounds() else { return false };
-    let path = path.to_bezpath();
-    stretches.iter().flatten().any(|p| bounds.contains(*p) && path.winding(*p) != 0)
+    stretches.iter().flatten().any(|p| b::path_contains(&path, rule, *p))
 }
 
 /// Move the first point of `stretch` [`INSIDE`] along it, unless it is `end`, an end of the whole polyline.
@@ -305,13 +292,14 @@ pub(super) fn outline_distance(masks: &AncestorClips, source: &Node, point: Poin
         return Ok(distance(&path));
     }
     let area = Rect::from_points(point, point).inflate(tolerance, tolerance);
-    Ok(distance(&shown_path(masks, &path, area, "shaper.select")?))
+    let mut parts = 0;
+    Ok(distance(&shown_path(masks, &path, area, "shaper.select", &mut parts)?))
 }
 
 /// Whether `point`, which the masks around the Shaper Group show, lies in source shape `source`.
 pub(super) fn covers(source: &Node, point: Point) -> bool {
     // test-lint: allow uncut-outline the caller has found that the masks show the point
-    b::node_outline(source).is_some_and(|(path, _)| path.to_bezpath().winding(point) != 0)
+    b::node_outline(source).is_some_and(|(path, rule)| b::path_contains(&path, rule, point))
 }
 
 #[cfg(test)]
@@ -360,10 +348,42 @@ mod tests {
         let points: Vec<_> = (0..=MAX_PARTS + 1).map(|i| Point::new(if i % 2 == 0 { -5.0 } else { 105.0 }, 50.0)).collect();
         let path = PathData::single(SubPath::polyline(&points, false));
         let far = Rect::new(45.0, 55.0, 55.0, 65.0);
-        assert!(shown_path(&masks, &path, far, "shaper.select").unwrap().subpaths.is_empty());
+        assert!(shown_path(&masks, &path, far, "shaper.select", &mut 0).unwrap().subpaths.is_empty());
         let near = Rect::new(45.0, 45.0, 55.0, 55.0);
-        let refused = shown_path(&masks, &path, near, "shaper.select").unwrap_err();
+        let refused = shown_path(&masks, &path, near, "shaper.select", &mut 0).unwrap_err();
         assert!(refused.to_string().contains(TOO_MANY_OUTLINE_PARTS), "{refused}");
+    }
+
+    /// Lines and edges of one scribble share the limit on clipped outline parts.
+    #[test]
+    fn clipped_strokes_share_the_outline_part_limit() {
+        let masks = SourceMasks { masks: vec![masked_by(square(0.0))], of: vec![0] };
+        let points: Vec<_> = (0..=MAX_PARTS / 3 + 1).map(|i| Point::new(if i % 2 == 0 { -5.0 } else { 105.0 }, 50.0)).collect();
+        let path = PathData::single(SubPath::polyline(&points, false));
+        let bounds = path.bounds().unwrap();
+        let piece = (craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds);
+        let map = BuilderMap { lines: vec![piece.clone(), piece.clone()], edges: vec![piece], ..Default::default() };
+        let area = Rect::new(45.0, 45.0, 55.0, 55.0);
+        let Err(refused) = masks.shown_strokes(&map, area) else { panic!("the strokes exceed the shared limit") };
+        assert!(refused.to_string().contains(TOO_MANY_OUTLINE_PARTS), "{refused}");
+    }
+
+    /// A scribble inside the hole of a masked Even-Odd compound path misses its fill and outline.
+    #[test]
+    fn a_scribble_in_a_masked_even_odd_hole_misses() {
+        let masks = masked_by(square(0.0));
+        let inner = craft_geom::shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0));
+        let children =
+            vec![Arc::new(Node::path(NodeId(2), square(0.0), Default::default())), Arc::new(Node::path(NodeId(3), inner, Default::default()))];
+        let source = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        let points = [Point::new(45.0, 50.0), Point::new(55.0, 50.0)];
+        let area = Rect::from_points(points[0], points[1]).inflate(0.1, 0.1);
+        let gesture = Gesture { points: &points, samples: &points, tolerance: 0.1, area };
+        let stretches = shown_stretches(&masks, &points).unwrap();
+        assert_eq!(stretches, [points.to_vec()]);
+        assert!(!reaches_source(&source, &masks, &gesture, &stretches, &mut 0).unwrap());
+        assert!(!covers(&source, points[0]));
+        assert!(covers(&source, Point::new(10.0, 50.0)));
     }
 
     /// A polyline that leaves a mask and comes back gives a stretch for each part that shows. The ends

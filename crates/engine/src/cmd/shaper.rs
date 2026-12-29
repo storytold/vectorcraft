@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shaper",
             [],
             None,
-            "{points: [[x,y]…], ids?: [id…] (default: two or more selected objects as-is, even outside isolation, else nearby art within isolation), tolerance?: pt (4), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing)} what a clipping mask around the art hides counts as empty canvas; interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable; in Construction mode or with an original source isolated, the enclosing Shaper Group is replaced and source isolation ends; isolated compound members are refused, isolate the whole compound first → {id, regions, strokes}",
+            "{points: [[x,y]…], ids?: [id…] (default: two or more selected objects as-is, even outside isolation, else nearby art within isolation), tolerance?: pt (4), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing)} clipping masks hide art; visible strokes within tolerance can be reached across the mask edge; interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable; in Construction mode or with an original source isolated, the enclosing Shaper Group is replaced and source isolation ends; isolated compound members are refused, isolate the whole compound first → {id, regions, strokes}",
             has_doc,
             scribble
         ),
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Shaper Face",
             [],
             None,
-            "{point: [x,y], source?: bool, tolerance?: pt (3), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing)} a click where a clipping mask around the group hides it does not reach the group; click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals; in any other isolation mode, only groups in the isolated object are selected → {id}",
+            "{point: [x,y], source?: bool, tolerance?: pt (3), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing)} clipping masks hide art; visible outlines within tolerance can be reached across the mask edge; click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals; in any other isolation mode, only groups in the isolated object are selected → {id}",
             has_doc,
             select
         ),
