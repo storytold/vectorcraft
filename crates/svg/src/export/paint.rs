@@ -2114,28 +2114,27 @@ pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
 /// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
 /// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
 fn wide_feather_filter(radius: f64) -> String {
-    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
-    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+    let [edge, soft] = crate::import::WIDE_FEATHER_STEPS;
+    let levels = |(share, slope, intercept): (f64, f64, f64), name: &str| {
         format!(
             "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
-            sd(2.0 * sigma),
+            sd(2.0 * share * radius),
             fmt_num(slope, 4),
             fmt_num(intercept, 4)
         )
     };
-    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
-    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+    let (edge, soft) = (levels(edge, "edge"), levels(soft, "soft"));
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     format!("{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>")
 }
 
 /// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
 /// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
-/// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
-/// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too.
 fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
-    use vectorcraft_effects::RasterFx;
+    use vectorcraft_effects::{RasterFx, pixel::WIDE_FEATHER_BLUR};
     match f {
+        RasterFx::Feather { radius, wide: true } => 3.0 * WIDE_FEATHER_BLUR * radius,
         RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
         _ => 0.0,
     }
