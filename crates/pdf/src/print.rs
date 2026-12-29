@@ -13,8 +13,8 @@
 //!   around the artboard on the paper, at the paper's scale.
 //! - Output: composite, or separations, one page per ink that prints ([`print_inks`]) in the
 //!   gray of its coverage (overprints honored, every spot color or chosen ones as process if
-//!   asked), emulsion down
-//!   (mirrored), negative (inverted).
+//!   asked), or In-RIP Separations, one composite CMYK page with its spot inks that the output
+//!   device separates; emulsion down (mirrored), negative (inverted).
 //! - Colour management: the printer profile composite colours are converted to (and
 //!   separations separate with), the rendering intent, and whether CMYK colours keep their
 //!   numbers.
@@ -34,7 +34,7 @@ mod settings;
 mod tiling;
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, Rect, Vec2};
@@ -42,22 +42,31 @@ use serde::Serialize;
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::marks::PrinterMarks;
 use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_overprints, clear_overprints, darken_overprints};
-use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{document_inks, print_inks};
+pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks, separate_flattened_images, with_own_mask_art};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
-use crate::export::{Exporter, Sheet, Writer, leaving_out_undecodable};
+use crate::export::{Exporter, Sheet, Writer, grouping_masked_pages, leaving_out_undecodable};
 use crate::marks::PageBoxes;
-use crate::{AdvancedSettings, ColorConversion, CompressionSettings, OutputSettings, Overprint, PdfError, PdfSettings};
+use crate::{AdvancedSettings, ColorConversion, CompressionSettings, OutputSettings, Overprint, PdfError, PdfSettings, ProfileInclusion};
 use depth::PlacementDepth;
 use layout::Layout;
 use plates::Separator;
 
 /// Most pages of a job, copies and inks included.
 pub const MAX_PAGES: usize = 2000;
+
+/// Whether a PDF print job can hold the data of `image` as it is, damaged or not: a JPEG whose
+/// headers read up to and including its scan's, with no more pixels than are written. A job that
+/// separates or converts the colors writes the data of one it can't decode. A JPEG cut off before
+/// the scan has no [`header_size`](vectorcraft_doc::ImageBlob::header_size) and is left out.
+pub fn print_holds_jpeg(image: &vectorcraft_doc::ImageBlob) -> bool {
+    matches!(image.mime.as_str(), "image/jpeg" | "image/jpg")
+        && image.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= crate::images::max_embed_pixels())
+}
 
 const SEPARATION_PLACEMENT_WARNING: &str =
     "Separation art exceeded the placement limits. Sampled Repeater colors or black overprints may be incorrect.";
@@ -77,9 +86,16 @@ pub struct PrintOptions {
     pub postscript: bool,
     /// The job goes to a print queue, which puts each page on the paper as it is (macOS does
     /// not turn a landscape page to the paper): a page whose paper the layout turned to landscape
-    /// is written upright, the art turned a quarter anticlockwise, as a printer driver turns a
-    /// landscape job. Paper that is wide in Portrait, and transverse pages, stay as they are.
+    /// is turned back to the paper's own shape, the art a quarter anticlockwise, as a printer driver
+    /// turns a landscape job. Letter is written upright, and paper that is itself wide (a 4 × 2 in
+    /// label) wide. Paper that is wide in Portrait, and transverse pages, stay as they are.
     pub for_printer: bool,
+    /// How composite PDF output writes the colors of a CMYK document that has no printer profile.
+    pub colors: DocumentColors,
+    /// With [`DocumentColors::Srgb`], write pure CMYK black, black ink alone at 100%, as RGB black
+    /// (Appearance of Black › Printing / Exporting). Images, and art written as pixels, convert
+    /// through the profile either way.
+    pub rich_black: bool,
 }
 
 /// A printed job.
@@ -164,7 +180,8 @@ struct Job<'a> {
     inks: Vec<PrintInk>,
     /// Every ink of the document, the spot inks printing as process included.
     document_inks: Vec<PrintInk>,
-    /// The inks that print (indices into `inks`): each a plate.
+    /// The inks that print (indices into `inks`): each a plate. None with [`OutputMode::InRip`],
+    /// whose plates the output device makes.
     plates: Vec<usize>,
     /// One copy's pages: (layout, plate).
     sheets: Vec<(usize, Option<usize>)>,
@@ -202,18 +219,61 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     prepare_printed_document(doc, set).0
 }
 
-/// The printed document and whether a placement limit left separation art live.
-fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, bool) {
+/// [`printed_document`], with warnings about what its art lost, which a job that prints the copy
+/// cannot find in it.
+pub fn printed_document_noting<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, Vec<String>) {
+    let (printed, losses) = prepare_printed_document(doc, set);
+    (printed, losses.warnings())
+}
+
+/// What preparing separation art could not print as it draws.
+#[derive(Clone, Copy, Default)]
+struct SeparationLosses {
+    /// A placement limit left art live ([`SEPARATION_PLACEMENT_WARNING`]).
+    placement_limited: bool,
+    /// Placement expanded a distorted Repeater that baking left live, so the PDF writer no longer
+    /// sees it ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
+    undistorted: bool,
+}
+
+impl SeparationLosses {
+    fn warnings(self) -> Vec<String> {
+        let placement = self.placement_limited.then_some(SEPARATION_PLACEMENT_WARNING);
+        let distortion = self.undistorted.then_some(vectorcraft_effects::REPEATER_UNDISTORTED);
+        placement.into_iter().chain(distortion).map(str::to_owned).collect()
+    }
+}
+
+/// Run `run`, which bakes effects of `doc` for a print job with `set`. In separations, the pieces
+/// that it cuts gradient meshes into keep the inks they mix ([`vectorcraft_doc::with_mesh_inks`]),
+/// for the plates to print.
+pub fn keeping_mesh_inks<T>(doc: &Document, set: &PrintSettings, run: impl FnOnce() -> T) -> T {
+    if set.output.mode == OutputMode::Separations { plates::with_mesh_plates(doc, set, run) } else { run() }
+}
+
+/// The printed document and what its separation art lost.
+fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
+    keeping_mesh_inks(doc, set, || prepare_art(doc, set))
+}
+
+fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
-    let mut kept = doc.clone();
+    let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
-    vectorcraft_brush::scope_placed_brushes(&mut kept);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() };
+    let separations = set.output.mode == OutputMode::Separations;
+    let bake = || {
+        vectorcraft_brush::scope_placed_brushes(&mut kept);
+        let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
+        let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
+        baked.unwrap_or(kept)
+    };
+    // Keep the source inks of baked mesh pieces when the output device makes the plates.
+    let mut d = if set.output.mode == OutputMode::InRip { vectorcraft_doc::symbol_overrides::with_source_inks(bake) } else { bake() };
     composite_overprints(&mut d, set);
-    let placement_limited = separation_overprint_black(&mut d, set);
-    (Cow::Owned(d), placement_limited)
+    let losses = separation_overprint_black(&mut d, set);
+    (Cow::Owned(d), losses)
 }
 
 /// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
@@ -221,7 +281,8 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
 /// The caller must render raster effects first, as for [`printed_document`], and render the
 /// returned document with character overprints enabled.
 pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
-    let printed = printed_document(doc, set);
+    let print = || vectorcraft_effects::keeping_spot_blends(|| printed_document(doc, set));
+    let printed = plates::with_mesh_plates(doc, set, print);
     Separator::new(&printed, set, false).plate(ink)
 }
 
@@ -232,22 +293,32 @@ pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Documen
 /// knocking out ([`OverprintBlack::default`]). Art that overprints already keeps doing so. A
 /// generated Repeat copy or symbol instance that repaints its art is judged by the paints it prints with
 /// ([`place_repainted_instances`]).
-fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
-    if set.output.mode != OutputMode::Separations {
-        return false;
+fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> SeparationLosses {
+    if !set.output.mode.separates() {
+        return SeparationLosses::default();
     }
-    let placement_limited = place_repainted_instances(doc, set.output.overprint_black);
+    let losses = place_repainted_instances(doc, set.output.overprint_black);
     if !set.output.overprint_black {
-        return placement_limited;
+        return losses;
     }
-    let mut spots = doc.spot_names();
-    spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
+    let spots = overprint_black_spots(doc);
     let op = OverprintBlack::default();
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
-    placement_limited
+    // Stored also when only its symbols and patterns changed, so that it draws with them.
+    let placed = plates::used_placed_art_with_brushes(doc);
+    doc.change_placed_art(placed, |_, art| {
+        op.apply_deep(art, &spots);
+    });
+    losses
+}
+
+fn overprint_black_spots(doc: &Document) -> Vec<String> {
+    let mut spots = doc.spot_names();
+    spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
+    spots
 }
 
 /// Replace each symbol instance in `doc`'s layers and patterns whose own fill or stroke changes
@@ -260,23 +331,42 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
 /// Once the layers and patterns, with the art placed for symbols already, hold
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
-/// Returns whether a limit prevented placement.
-fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> bool {
-    place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize)
+/// Returns whether a limit prevented placement and whether placement lost a Repeater's distortion.
+/// Art from placed files the layers show, including through brushes, counts as more layers.
+fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> SeparationLosses {
+    let placed = plates::used_placed_art_with_brushes(doc);
+    let layers = doc.layers.len();
+    doc.layers.extend(placed.iter().map(|(_, art)| art.clone()));
+    let losses = place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize);
+    for ((key, before), art) in placed.into_iter().zip(doc.layers.split_off(layers)) {
+        if !Arc::ptr_eq(&before, &art) {
+            doc.set_placed_art(&key, art);
+        }
+    }
+    losses
 }
 
-fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, limit: usize) -> bool {
+fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, limit: usize) -> SeparationLosses {
     let holders = repainting_symbols(doc, overprint_black);
     let patterns = || doc.patterns.iter().flat_map(|p| p.art.iter());
     if holders.is_empty()
         && !doc.layers.iter().any(|n| holds_repaint(doc, n, &holders, overprint_black))
         && !patterns().any(|n| holds_repaint_in(doc, n, &holders, overprint_black, true, false))
     {
-        return false;
+        return SeparationLosses::default();
     }
+    // Placed art can have another box, and the type that shows a symbol inline keeps its layout.
+    doc.keep_inline_sizes_of(&doc.clone());
     let held: i128 = doc.layers.iter().map(|n| n.count_with_masks() as i128).sum();
-    let mut placing =
-        Placing { holders, overprint_black, heights: PlacementDepth::of(doc), budget: limit as i128 - held, generation_left: limit, limited: false };
+    let mut placing = Placing {
+        holders,
+        overprint_black,
+        heights: PlacementDepth::of(doc),
+        budget: limit as i128 - held,
+        generation_left: limit,
+        limited: false,
+        undistorted: false,
+    };
     let mut counted_patterns = PatternCharges::default();
     let mut refused_definitions = HashSet::new();
     // Placement can expose new instances, patterns or inline graphics. Revisit the drawing
@@ -318,7 +408,8 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
             break;
         }
     }
-    placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root))
+    let placement_limited = placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root));
+    SeparationLosses { placement_limited, undistorted: placing.undistorted }
 }
 
 /// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
@@ -394,6 +485,9 @@ struct Placing {
     generation_left: usize,
     /// Whether a limit left any required art live.
     limited: bool,
+    /// Whether an arrangement was expanded with a distorted Repeater that baking left live
+    /// ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
+    undistorted: bool,
 }
 
 #[derive(Default)]
@@ -633,15 +727,23 @@ impl Placing {
         let limit = self.generation_left.min(usize::try_from(self.budget.max(0)).unwrap_or(usize::MAX));
         self.check_limit((limit > 0 && level.is_none_or(|at| at <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         let mut generation_left = limit;
+        // The group that replaces the live object is no longer drawn as live art, whose groups the PDF
+        // writer paints, so the groups in it are painted here. The object stays live when that does
+        // not fit.
         let expanded = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-            vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)
+            let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
+            vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
         });
         self.generation_left -= limit - generation_left;
-        let (mut g, used) = self.check_limit(expanded)?;
-        let left = self.budget - used as i128;
+        let mut g = self.check_limit(expanded)?;
+        let left = self.budget - g.count_with_masks() as i128;
         self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
-        g.appearance.effects = n.appearance.effects.clone();
+        self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
+        g.take_effects_as_group(n);
+        if vectorcraft_effects::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
+            g.knockout = vectorcraft_doc::Knockout::Off;
+        }
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.budget = left;
         Some(g)
@@ -690,7 +792,7 @@ impl Placing {
         // each other out.
         g.knockout = vectorcraft_doc::Knockout::Off;
         g.knockout_shape = n.knockout_shape;
-        g.appearance.effects = n.appearance.effects.clone();
+        g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
         g.extras_mut().mask = n.extras().mask.clone();
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
@@ -701,61 +803,114 @@ impl Placing {
 
 /// Overprinting fills and strokes in composite output: discarded (they knock out) or simulated
 /// (drawn with Darken, as Overprint Preview shows them), or preserved. Simulation keeps the
-/// character flags for text rendering. Separations always honour them.
+/// character flags for text rendering, and opacity masks draw without overprints, so theirs keep
+/// their blending modes. Separations always honour them.
 fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let how = set.advanced.overprints;
-    if set.output.mode == OutputMode::Separations || how == PrintOverprints::Preserve {
+    if set.output.mode.separates() || how == PrintOverprints::Preserve {
         return;
     }
+    let source = (how == PrintOverprints::Simulate).then(|| doc.clone());
     let discard_white = DiscardWhite::of(doc);
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
     let nodes = doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
-    for n in nodes {
+    let apply = |n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>| {
         if how == PrintOverprints::Simulate {
-            darken_overprints(n, &discard_white, &doc.images);
+            darken_overprints(n, &discard_white, images);
             clear_appearance_overprints(n);
         } else {
             clear_overprints(n);
         }
+    };
+    for n in nodes {
+        apply(n, &doc.images);
+    }
+    let placed = plates::used_placed_art_with_brushes(doc);
+    doc.change_placed_art(placed, |doc, n| apply(n, &doc.images));
+    if let Some(source) = source {
+        plates::keep_mask_definitions(&source, doc);
     }
 }
 
-/// How composite output writes colours: converted to the printer profile (CMYK colours keep
-/// their numbers with Preserve CMYK Numbers), overprints kept unless discarded or simulated.
-fn composite_pdf(set: &PrintSettings) -> (OutputSettings, AdvancedSettings) {
+/// Whether composite PDF output of `doc` with `set` writes every color as plain sRGB
+/// ([`DocumentColors::Srgb`]).
+fn writes_plain_srgb(doc: &Document, set: &PrintSettings, colors: DocumentColors) -> bool {
+    colors == DocumentColors::Srgb
+        && set.output.mode == OutputMode::Composite
+        && doc.color_mode == ColorMode::Cmyk
+        && set.color.profile.trim().is_empty()
+}
+
+/// How composite output writes the colors of `doc`, a document as [`printed_document`] gives it:
+/// converted to the printer profile (CMYK colours keep their numbers with Preserve CMYK Numbers),
+/// or, in a CMYK document without one, as `colors` says (`overprints`: whether what prints
+/// overprints). Overprints are kept unless they are discarded or simulated, or the colors are
+/// written as sRGB. The page of [`OutputMode::InRip`] is in the CMYK numbers it separates into
+/// already ([`plates::in_rip_document`]): only its images are converted, to a CMYK profile, and its
+/// overprints are kept. [`print_inner`] has its CMYK images separated again without Preserve CMYK
+/// Numbers.
+fn composite_pdf(doc: &Document, set: &PrintSettings, colors: DocumentColors, overprints: bool) -> (OutputSettings, AdvancedSettings) {
     let profile = set.color.profile.trim();
-    let output = if profile.is_empty() {
-        OutputSettings::default()
-    } else {
+    if set.output.mode == OutputMode::InRip {
+        let destination = if cms::profile(profile).is_some_and(|p| p.kind == ProfileKind::Cmyk) { profile.to_string() } else { String::new() };
+        let output = OutputSettings { conversion: ColorConversion::PreserveNumbers, destination, ..Default::default() };
+        return (output, AdvancedSettings { overprint: Overprint::Preserve, ..Default::default() });
+    }
+    let plain_srgb = writes_plain_srgb(doc, set, colors);
+    let keeps_overprints = set.advanced.overprints == PrintOverprints::Preserve && !plain_srgb;
+    let output = if !profile.is_empty() {
         let conversion = if set.color.preserve_numbers { ColorConversion::PreserveNumbers } else { ColorConversion::Destination };
         OutputSettings { conversion, destination: profile.to_string(), ..Default::default() }
+    } else if plain_srgb {
+        OutputSettings { conversion: ColorConversion::Destination, destination: cms::SRGB.into(), ..Default::default() }
+    } else if doc.color_mode != ColorMode::Cmyk || colors != DocumentColors::Profile {
+        OutputSettings::default()
+    } else if keeps_overprints && overprints {
+        // Nonzero overprint mode covers device CMYK only: an ICC-based color would knock out the
+        // inks it has none of.
+        let output_intent = crate::output::document_cms(doc).0.settings().cmyk.clone();
+        OutputSettings { output_intent, ..Default::default() }
+    } else {
+        OutputSettings { profiles: Some(ProfileInclusion::All), ..Default::default() }
     };
-    let overprint = if set.advanced.overprints == PrintOverprints::Preserve { Overprint::Preserve } else { Overprint::Discard };
+    let overprint = if keeps_overprints { Overprint::Preserve } else { Overprint::Discard };
     (output, AdvancedSettings { overprint, ..Default::default() })
 }
 
 /// Whether printing `doc` with `set` puts its CMYK colours on the plates of their own numbers:
-/// separations with Preserve CMYK Numbers, composite PostScript (`postscript`), which prints the
+/// separations with Preserve CMYK Numbers, composite PostScript (no `colors`), which prints the
 /// document's colours, and composite PDF as [`crate::keeps_process_numbers`] says for the printer
-/// profile.
-pub fn prints_process_numbers(doc: &Document, set: &PrintSettings, postscript: bool) -> bool {
-    if set.output.mode == OutputMode::Separations {
+/// profile, or for `colors` without one.
+pub fn prints_process_numbers(doc: &Document, set: &PrintSettings, colors: Option<DocumentColors>) -> bool {
+    if set.output.mode.separates() {
         return set.color.preserve_numbers;
     }
-    if postscript {
-        return true;
-    }
-    let (output, advanced) = composite_pdf(set);
+    let Some(colors) = colors else { return true };
+    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_overprint());
     crate::keeps_process_numbers(doc, &PdfSettings { output, advanced, ..Default::default() })
 }
 
-/// The spot inks of `doc` that printing with `set` puts on the process plates: those separations
-/// convert to process. Composite output keeps them as spot inks.
-pub fn spots_printed_as_process(doc: &Document, set: &PrintSettings) -> BTreeSet<String> {
-    if set.output.mode != OutputMode::Separations {
-        return BTreeSet::new();
+/// Whether printing `doc` with `set` as a PDF whose colors are `colors` prints the spot plates of its
+/// images: separations do, and a composite page does as [`crate::keeps_spot_plates`] says.
+pub fn prints_spot_plates(doc: &Document, set: &PrintSettings, colors: DocumentColors) -> bool {
+    if set.output.mode.separates() {
+        return true;
     }
-    plates::converted_spots(doc, set)
+    let (output, advanced) = composite_pdf(doc, set, colors, doc.has_overprint());
+    crate::keeps_spot_plates(doc, &PdfSettings { output, advanced, ..Default::default() })
+}
+
+/// The spot inks of `doc` that printing with `set` puts on the process plates: those separations
+/// convert to process. Composite output keeps them as spot inks (PostScript has no `colors`),
+/// except where `colors` converts every color to sRGB.
+pub fn spots_printed_as_process(doc: &Document, set: &PrintSettings, colors: Option<DocumentColors>) -> BTreeSet<String> {
+    if set.output.mode.separates() {
+        return plates::converted_spots(doc, set);
+    }
+    if colors.is_some_and(|colors| writes_plain_srgb(doc, set, colors)) {
+        return doc.spot_ink_names();
+    }
+    BTreeSet::new()
 }
 
 /// What of `doc` prints on pages of its own: each artboard printed (its rect), or all the art
@@ -780,16 +935,14 @@ pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;
-        let (doc, placement_limited) = prepare_printed_document(doc, set);
-        Self::from_printed_document(doc, placement_limited, set, postscript)
+        let (doc, losses) = prepare_printed_document(doc, set);
+        Self::from_printed_document(doc, losses, set, postscript)
     }
 
-    fn from_printed_document(doc: Cow<'a, Document>, placement_limited: bool, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
-        let (mut warnings, mut setting_notes) = (vec![], vec![]);
-        if placement_limited {
-            warnings.push(SEPARATION_PLACEMENT_WARNING.into());
-        }
-        let separations = set.output.mode == OutputMode::Separations;
+    fn from_printed_document(doc: Cow<'a, Document>, losses: SeparationLosses, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
+        let (mut warnings, mut setting_notes) = (losses.warnings(), vec![]);
+        let separations = set.output.mode.separates();
+        let in_rip = set.output.mode == OutputMode::InRip;
         if postscript && !separations && !set.color.profile.trim().is_empty() {
             setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".into());
         }
@@ -797,11 +950,15 @@ impl<'a> Job<'a> {
         let (document_inks, more) = if separations { document_inks(&doc, set) } else { Default::default() };
         setting_notes.extend(more);
         let inks: Vec<PrintInk> = document_inks.iter().filter(|i| !i.convert_to_process).cloned().collect();
-        let plates: Vec<usize> = (0..inks.len()).filter(|i| inks[*i].print).collect();
-        let printed: Vec<Option<usize>> = if separations { (0..plates.len()).map(Some).collect() } else { vec![None] };
-        if printed.is_empty() {
+        let mut plates: Vec<usize> = (0..inks.len()).filter(|i| inks[*i].print).collect();
+        if separations && plates.is_empty() {
             return Err(PdfError::BadSetting("output.inks: no ink is set to print".into()));
         }
+        if in_rip {
+            // The output device makes the plates from one composite page.
+            plates.clear();
+        }
+        let printed: Vec<Option<usize>> = if separations && !in_rip { (0..plates.len()).map(Some).collect() } else { vec![None] };
         // Counted before the sheets are made: layouts times inks can be far more than the limit.
         if layouts.len().saturating_mul(printed.len()).saturating_mul(set.copies as usize) > MAX_PAGES {
             return Err(PdfError::BadSetting(format!("the job would print more than {MAX_PAGES} pages")));
@@ -813,7 +970,12 @@ impl<'a> Job<'a> {
         if separations && doc.color_mode == ColorMode::Rgb {
             warnings.push("the document is RGB: separations convert its colours to CMYK with the colour settings".into());
         }
-        if !postscript && separations && set.output.inks.iter().any(|i| i.frequency.is_some() || i.angle.is_some()) {
+        if !postscript && in_rip {
+            setting_notes.push(
+                "only PostScript output asks the output device for In-RIP Separations: PDF output prints one composite page with its spot inks"
+                    .into(),
+            );
+        } else if !postscript && separations && set.output.inks.iter().any(|i| i.frequency.is_some() || i.angle.is_some()) {
             setting_notes.push("ink frequencies and angles are not written as halftone screens yet: the output device's screens apply".into());
         }
         if separations && set.advanced.print_as_bitmap {
@@ -929,8 +1091,8 @@ impl PreviewMarkJob {
             return Ok(None);
         }
         settings.check()?;
-        let (prepared, placement_limited) = prepare_printed_document(doc, settings);
-        let job = Job::from_printed_document(Cow::Owned(prepared.into_owned()), placement_limited, settings, false)?;
+        let (prepared, losses) = prepare_printed_document(doc, settings);
+        let job = Job::from_printed_document(Cow::Owned(prepared.into_owned()), losses, settings, false)?;
         Ok(Some(Self { job, settings: settings.clone() }))
     }
 
@@ -955,7 +1117,10 @@ fn marks_for_sheet(job: &Job<'_>, set: &PrintSettings, marks: &vectorcraft_doc::
     let (l, plate) = sheets.nth(index.min(sheets.len().saturating_sub(1)))?;
     let l = &job.layouts[*l];
     let ink = job.ink(*plate);
-    let mut art = marks_art(&job.doc, marks, l, ink, &job.doc.title, vectorcraft_doc::metadata::output_time())?;
+    // An In-RIP page has no color bar patches for the spot inks that print as process.
+    let in_rip = (set.output.mode == OutputMode::InRip).then(|| plates::without_converted_spots(&job.doc, set));
+    let doc = in_rip.as_ref().unwrap_or(&job.doc);
+    let mut art = marks_art(doc, marks, l, ink, &job.doc.title, vectorcraft_doc::metadata::output_time())?;
     if let Some(ink) = ink {
         Separator::new(&job.doc, set, false).node(&ink.name, &mut art);
     }
@@ -1020,10 +1185,14 @@ impl PlannedSheet {
 /// A laid-out job: the documents it draws, its sheets and the order they print in.
 #[derive(Debug)]
 pub struct PrintPlan<'a> {
-    /// The document as it prints: live effects applied, the layers that print.
+    /// The document as it prints: live effects applied, the layers that print. With
+    /// [`OutputMode::InRip`], in the CMYK amounts it separates into, its spot inks kept.
     pub doc: Cow<'a, Document>,
     /// With separations, one grey document per ink that prints (its coverage).
     pub plates: Vec<Document>,
+    /// With [`OutputMode::InRip`], every ink the output device can make a plate for, printed or
+    /// not; empty for the other modes.
+    pub device_inks: Vec<PrintInk>,
     /// One copy's sheets.
     pub sheets: Vec<PlannedSheet>,
     /// Every page in print order, copies included: indices into `sheets`.
@@ -1045,19 +1214,20 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len())
-        .filter_map(|p| job.ink(Some(p)))
-        .map(|i| sep.plate_cancellable(&i.name))
-        .collect::<Result<_, _>>()
-        .map_err(|_| PdfError::Cancelled)?;
+    let inks: Vec<_> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).collect();
+    let process_images = sep.psd_process_images(inks.iter().filter(|i| !i.spot).map(|i| i.name.as_str())).map_err(|_| PdfError::Cancelled)?;
+    let plates: Vec<Document> = inks.into_iter().map(|i| sep.plate_cancellable(&i.name, &process_images)).collect::<Result<_, _>>()?;
     let marks = crate::printer_marks(&set.marks);
+    let in_rip = (set.output.mode == OutputMode::InRip).then(|| plates::in_rip_document(&job.doc, set));
+    let device_inks = if in_rip.is_some() { job.inks.clone() } else { vec![] };
+    let printed = in_rip.as_ref().unwrap_or(&job.doc);
     let sheets = job
         .sheets
         .iter()
         .filter_map(|(l, plate)| {
             let l = job.layouts.get(*l)?;
             let ink = job.ink(*plate);
-            let art = marks_art(&job.doc, &marks, l, ink, &title, created).map(|mut art| {
+            let art = marks_art(printed, &marks, l, ink, &title, created).map(|mut art| {
                 if let Some(ink) = ink {
                     sep.node(&ink.name, &mut art);
                 }
@@ -1079,19 +1249,23 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
             };
             // Only the paper the layout turned: custom paper can be wide in Portrait.
             let turned = l.orientation.landscape() && !set.transverse;
-            Some(if opts.for_printer && turned { upright(sheet) } else { sheet })
+            Some(if opts.for_printer && turned { turned_back(sheet) } else { sheet })
         })
         .collect();
     let order = job.order(set);
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
-    Ok(PrintPlan { plates, sheets, order, title, created, warnings: job.warnings, setting_notes: job.setting_notes, doc: job.doc })
+    let mut warnings = job.warnings;
+    warnings.extend(sep.image_warning.get().map(str::to_owned));
+    let doc = in_rip.map_or(job.doc, Cow::Owned);
+    Ok(PrintPlan { plates, device_inks, sheets, order, title, created, warnings, setting_notes: job.setting_notes, doc })
 }
 
-/// Landscape sheet `s` upright on the paper ([`PrintOptions::for_printer`]): a page wider than
-/// tall turns a quarter anticlockwise, its top to the paper's left edge.
-fn upright(mut s: PlannedSheet) -> PlannedSheet {
+/// Sheet `s`, whose paper the layout turned to landscape, back on the paper as it is
+/// ([`PrintOptions::for_printer`]): a quarter anticlockwise, its top to the paper's left edge. A
+/// square one stays.
+fn turned_back(mut s: PlannedSheet) -> PlannedSheet {
     let (w, h) = s.size;
-    if w <= h {
+    if w == h {
         return s;
     }
     // y down: the top-right corner (w, 0) goes to the top-left, the top-left to the bottom-left.
@@ -1107,8 +1281,16 @@ fn upright(mut s: PlannedSheet) -> PlannedSheet {
 pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfError> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (report, fallback) =
-        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))));
+    let (report, fallback) = crate::output::in_document_spaces(doc, || {
+        with_lobe_fallback(|| {
+            craft::pdf::write::guard(|| {
+                leaving_out_undecodable(doc, |left_out| {
+                    let mut overprints = None;
+                    grouping_masked_pages(|masked| print_inner(doc, opts, left_out, masked, &mut overprints))
+                })
+            })
+        })
+    });
     let mut report = report?;
     if fallback {
         report.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -1116,37 +1298,86 @@ pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfErro
     Ok(report)
 }
 
-fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<String>) -> Result<PrintReport, PdfError> {
+/// `None` when the job must be drawn again: with more pages grouped (`masked`), or, with
+/// `overprints` set to whether the sheets overprint, because the document's flags said otherwise
+/// (a flag on art that doesn't print, or one in a brush) and the colors are written another way.
+fn print_inner(
+    doc: &Document,
+    opts: &PrintOptions,
+    left_out: &mut HashSet<String>,
+    masked: &mut HashSet<usize>,
+    overprints: &mut Option<bool>,
+) -> Result<Option<PrintReport>, PdfError> {
     let plan = plan(doc, opts)?;
     let doc = &*plan.doc;
     let separations = opts.settings.output.mode == OutputMode::Separations;
+    let expected = overprints.unwrap_or_else(|| doc.has_overprint());
     // Plates are greys already: only composite colours go to the printer profile.
-    let (output, advanced) = if separations { Default::default() } else { composite_pdf(&opts.settings) };
+    let (output, advanced) = if separations { Default::default() } else { composite_pdf(doc, &opts.settings, opts.colors, expected) };
+    let plain_rgb = writes_plain_srgb(doc, &opts.settings, opts.colors);
     let compression = CompressionSettings { compress_text: !opts.uncompressed, ..Default::default() };
     let pdf = PdfSettings { compression, output, advanced, ..Default::default() };
     let mut w = Writer::new(doc, &pdf, &plan.title, plan.created, !separations && doc.color_mode == ColorMode::Cmyk)?;
+    w.masked_pages = masked.clone();
+    if opts.settings.output.mode == OutputMode::InRip
+        && let Some(out) = Arc::get_mut(&mut w.out)
+    {
+        out.separate_images(opts.settings.color.intent, !opts.settings.color.preserve_numbers);
+    }
     // One exporter per ink (one for composite), each drawing its own document.
     let mut exporters: Vec<Exporter> =
         if separations { plan.plates.iter().map(|d| Exporter::new(d, &pdf)).collect() } else { vec![Exporter::new(doc, &pdf)] };
     for ex in &mut exporters {
         ex.non_printing = true;
-        ex.intent = opts.settings.color.intent;
+        // The intent is the printer profile's: an sRGB job converts with the color settings', as the
+        // canvas and the job's images do.
+        if !plain_rgb {
+            ex.intent = opts.settings.color.intent;
+        }
         // The writer's colour output: the printer profile's conversion.
         ex.out = w.out.clone();
+        ex.plain_rgb = plain_rgb;
+        ex.rich_black = plain_rgb && opts.rich_black;
+        // Only the document's own profile asks to include profiles ([`composite_pdf`]).
+        ex.ink_colors = plain_rgb || pdf.output.profiles.is_some();
         // Composite output keeps overprints as the Advanced option says (plates darken them).
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
         // Draw overprinting characters with the same blend as their appearance rows.
-        ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
+        ex.darken_overprints =
+            separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate);
+        // Composite output shows the RGB and Lab stops of a spot gradient as they are. A file that the
+        // output device separates keeps the inks.
+        ex.shown_colors = opts.settings.output.mode == OutputMode::Composite;
         ex.left_out = left_out.clone();
+        if opts.settings.output.mode == OutputMode::InRip {
+            ex.brush_colors = doc.brush_plate.as_ref();
+        }
+        // With a flattener preset, `doc` was flattened for the job before it came here.
+        ex.flattened = !opts.settings.advanced.flattener_preset.trim().is_empty();
     }
     for &i in &plan.order {
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
+        // The output device would make the plates without the image, or from its RGB preview.
+        if opts.settings.output.mode == OutputMode::InRip && ex.lacks_inks {
+            return Err(PdfError::NoPlateMemory);
+        }
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if w.masked_pages.len() > masked.len() {
+        *masked = w.masked_pages;
+        return Ok(None);
+    }
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
+    // Settled by the first drawing, so the job is drawn again for this once at most.
+    if overprints.is_none() {
+        *overprints = Some(overprinted);
+        if !separations && overprinted != expected && composite_pdf(doc, &opts.settings, opts.colors, overprinted).0 != pdf.output {
+            return Ok(None);
+        }
+    }
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
         w.absorb(ex);
@@ -1166,7 +1397,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
             setting_notes.push(m);
         }
     }
-    Ok(PrintReport { bytes, pages: plan.order.len(), warnings, setting_notes })
+    Ok(Some(PrintReport { bytes, pages: plan.order.len(), warnings, setting_notes }))
 }
 
 /// The printer's marks of page `l` (`None` without marks), with its page information: the
@@ -1245,7 +1476,7 @@ mod repeater_review_tests {
             let user_id = user.id;
             doc.insert(doc.default_layer(), usize::MAX, user).unwrap();
 
-            assert!(!place_repainted_instances(&mut doc, false));
+            assert!(!place_repainted_instances(&mut doc, false).placement_limited);
             if use_as == "instance" {
                 let placed = doc.node(user_id).unwrap();
                 let art = &placed.children().expect("printed symbol art")[0];
@@ -1258,6 +1489,38 @@ mod repeater_review_tests {
             }
             assert!(matches!(doc.node(hidden_id).unwrap().kind, NodeKind::Repeat(_)));
         }
+    }
+
+    /// The group that separations make of a repainting Repeater leaves out the Repeater's visible
+    /// Pathfinder effect and keeps the hidden one. A real group around a Repeater keeps its effect.
+    #[test]
+    fn separations_do_not_combine_a_repeaters_art_by_its_pathfinder_effect() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, Effect, RepeatKind, RepeatSpec};
+
+        let effect = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let effects = vec![effect("pathfinder.add", true), effect("pathfinder.divide", false)];
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(square(doc.alloc_id()))], Arc::new(square(doc.alloc_id())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("Repeater") };
+        grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        let repeater = |doc: &mut Document| Node::new(doc.alloc_id(), NodeKind::Repeat(repeat.clone()));
+
+        let member = Arc::new(repeater(&mut doc));
+        let objects = [repeater(&mut doc), Node::group(doc.alloc_id(), vec![member])];
+        let ids = objects.map(|mut n| {
+            n.appearance.effects = effects.clone();
+            let id = n.id;
+            doc.insert(doc.default_layer(), usize::MAX, n).unwrap();
+            id
+        });
+
+        assert!(!place_repainted_instances(&mut doc, false).placement_limited);
+        let [placed, group] = ids.map(|id| doc.node(id).unwrap());
+        assert!(matches!(placed.kind, NodeKind::Group { .. }), "the art is placed");
+        assert_eq!(placed.appearance.effects, effects[1..]);
+        assert_eq!(group.appearance.effects, effects, "a real group");
     }
 
     #[test]
@@ -1283,13 +1546,14 @@ mod repeater_review_tests {
         let id = printed.id;
         doc.insert(doc.default_layer(), usize::MAX, printed).unwrap();
 
-        assert!(!place_repainted_instances_bounded(&mut doc, false, 2), "unused definitions cannot trigger a placement limit");
+        assert!(!place_repainted_instances_bounded(&mut doc, false, 2).placement_limited, "unused definitions cannot trigger a placement limit");
         assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &unused_tile));
         assert!(Arc::ptr_eq(&doc.symbols[0].art, &inline_art), "the unused pattern's inline reference cannot require placement");
 
         doc.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Label"));
-        assert!(place_repainted_instances_bounded(&mut doc, false, 2), "the printed inline art cannot fit the same placement limit");
-        assert!(!place_repainted_instances(&mut doc, false));
+        let losses = place_repainted_instances_bounded(&mut doc, false, 2);
+        assert!(losses.placement_limited, "the printed inline art cannot fit the same placement limit");
+        assert!(!place_repainted_instances(&mut doc, false).placement_limited);
         assert!(matches!(doc.symbols[0].art.kind, NodeKind::Group { .. }), "the printed pattern's inline art must be placed");
         assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &unused_tile), "an unrelated pattern stays live");
     }
@@ -1399,8 +1663,40 @@ mod repeater_review_tests {
 
         let expanded = vectorcraft_effects::expanded_live_group_bounded(Some(&doc), &repeat, 1000).unwrap().0;
         assert!(PlacementDepth::of(&doc).deepest(&doc, &expanded, 1) > MAX_DRAWN_DEPTH, "the fourth inline branch is too deep in isolation");
-        assert!(!place_repainted_instances(&mut doc, true), "the printed layer already used one inline expansion");
+        assert!(!place_repainted_instances(&mut doc, true).placement_limited, "the printed layer already used one inline expansion");
         assert!(matches!(doc.symbols[index].art.kind, NodeKind::Group { .. }), "the Repeater was placed for separations");
+    }
+
+    /// The copies of a Repeater placed for separations never knock each other out, as on the canvas,
+    /// and neither do the solids of its 3D effect.
+    #[test]
+    fn a_placed_repeaters_copies_never_knock_each_other_out() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, Knockout, RepeatKind, RepeatSpec};
+
+        for visible in [true, false] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = |id, size| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+            let (mark, boundary) = (shape(doc.alloc_id(), 5.0), shape(doc.alloc_id(), 20.0));
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(mark)], Arc::new(boundary));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("Repeater") };
+            grid.clipped = false;
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            let id = doc.alloc_id();
+            let mut repeat = Node::new(id, NodeKind::Repeat(spec));
+            repeat.knockout = Knockout::On;
+            let mut effect = vectorcraft_effects::new_effect(vectorcraft_effects::EXTRUDE, &serde_json::json!({})).unwrap();
+            effect.visible = visible;
+            repeat.appearance.effects.push(effect);
+            doc.insert(doc.default_layer(), usize::MAX, repeat).unwrap();
+
+            assert!(!place_repainted_instances(&mut doc, true).placement_limited);
+            let group = doc.node(id).unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
+            assert_eq!(group.appearance.effects.len(), 1);
+            assert_eq!(group.knockout, Knockout::Off, "3D effect visible: {visible}");
+        }
     }
 
     #[test]
@@ -1442,6 +1738,7 @@ mod repeater_review_tests {
                 budget: 1000,
                 generation_left: usize::MAX,
                 limited: false,
+                undistorted: false,
             };
             depth::SUMMARIES.with(|count| count.set(0));
             let roots = placing.heights.definition_roots().to_vec();
@@ -1488,6 +1785,7 @@ mod repeater_review_tests {
             budget: cost as i128,
             generation_left: cost,
             limited: false,
+            undistorted: false,
         };
         assert!(!placing.definitions(&mut doc, &[DefinitionRoot::Pattern(0, 0)]));
         assert_eq!(placing.budget, cost as i128, "discarded art does not take retained capacity");
@@ -1569,8 +1867,15 @@ mod repeater_review_tests {
         let heights = PlacementDepth::of(&doc);
         let old_depth = heights.deepest(&doc, &doc.layers[0], 1);
         assert_eq!(old_depth, MAX_DRAWN_DEPTH + usize::from(!fits));
-        let mut placing =
-            Placing { holders: HashSet::new(), overprint_black: true, heights, budget: 1000, generation_left: usize::MAX, limited: false };
+        let mut placing = Placing {
+            holders: HashSet::new(),
+            overprint_black: true,
+            heights,
+            budget: 1000,
+            generation_left: usize::MAX,
+            limited: false,
+            undistorted: false,
+        };
         let place = |placing: &mut Placing, doc: &mut Document| placing.definitions(doc, &test_definition_roots(doc, inline));
         if independent {
             use vectorcraft_color::{Color, Paint};
@@ -1653,6 +1958,7 @@ mod repeater_review_tests {
             budget: 0,
             generation_left: usize::MAX,
             limited: false,
+            undistorted: false,
         };
         assert!(placing.subtree(&doc, &n, Some(1)).is_none());
         assert!(placing.limited, "a sampled Repeater left live must flag the placement limit");
@@ -1696,6 +2002,7 @@ mod repeater_review_tests {
                 budget,
                 generation_left: usize::MAX,
                 limited: false,
+                undistorted: false,
             };
             assert!(placing.subtree(&doc, &outer, Some(1)).is_none());
             assert!(!placing.limited, "a hidden Repeat source cannot require placement");
@@ -1710,6 +2017,53 @@ mod repeater_review_tests {
         );
         assert!(vectorcraft_doc::live::expand_live(&blend).iter().any(|n| n.visible && colors_repeater_copies(n)));
         assert!(holds_repaint(&doc, &blend, &HashSet::new(), false), "a Blend step can make its hidden key visible");
+    }
+
+    /// Separations place a blend whose key holds a stained symbol as a plain group. The first step
+    /// between that key, a clipping group, and a path is the clipping group with the path's fill as
+    /// its own, which is art in the group placed. With room for one object less, the blend stays live
+    /// and the limit is flagged.
+    #[test]
+    fn the_paint_of_a_placed_blends_steps_is_made_within_the_placement_budget() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId, Symbol};
+        let mut doc = Document::new(200.0, 40.0);
+        let square = |id: u64, x: f64, fill: Paint| {
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        doc.symbols.push(Symbol { name: "Square".into(), dynamic: false, art: square(901, 10.0, Paint::solid(Color::gray(0.5))) });
+        let mut stained = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        stained.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let mut window = Node::group(NodeId(903), vec![square(904, 10.0, Paint::None), Arc::new(stained)]);
+        window.set_clips(true);
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let children = vec![Arc::new(window), square(905, 150.0, blue.clone())];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let blend = Arc::new(Node::new(NodeId(906), NodeKind::Blend { children, spec }));
+        let place = |room: usize| {
+            let mut placing = Placing {
+                holders: HashSet::new(),
+                overprint_black: true,
+                heights: PlacementDepth::of(&doc),
+                budget: i128::from(vectorcraft_doc::MAX_SYMBOL_NODES),
+                generation_left: room,
+                limited: false,
+                undistorted: false,
+            };
+            let placed = placing.subtree(&doc, &blend, Some(1));
+            (placed, room - placing.generation_left, placing.limited)
+        };
+        let (placed, spent, limited) = place(1000);
+        assert!(!limited);
+        let placed = placed.unwrap();
+        let step = &placed.children().unwrap()[1];
+        assert!(!vectorcraft_effects::has_plain_group_paint(step), "the step has no fill left of its own");
+        assert!(step.children().unwrap().iter().any(|c| c.appearance.fill_paint() == blue), "its fill is art among its members");
+        let (placed, _, limited) = place(spent);
+        assert!(placed.is_some() && !limited, "the blend and the paint of its steps fit exactly");
+        let (placed, _, limited) = place(spent - 1);
+        assert!(placed.is_none() && limited);
     }
 
     #[test]
@@ -1750,6 +2104,7 @@ mod repeater_review_tests {
             budget: i128::from(repeat_cost),
             generation_left: usize::MAX,
             limited: false,
+            undistorted: false,
         };
         let placed = placing.subtree(&doc, &group, Some(1)).unwrap();
         let children = placed.children().unwrap();
@@ -1802,9 +2157,9 @@ mod repeater_review_tests {
         assert!(source_count > held, "a failed first attempt would exhaust generation capacity");
         let limit = held + repeat_cost + source_count;
         let mut short = doc.clone();
-        assert!(place_repainted_instances_bounded(&mut short, true, limit - 1));
+        assert!(place_repainted_instances_bounded(&mut short, true, limit - 1).placement_limited);
         assert!(matches!(short.node(instance_id).unwrap().kind, NodeKind::SymbolInstance { .. }));
-        assert!(!place_repainted_instances_bounded(&mut doc, true, limit));
+        assert!(!place_repainted_instances_bounded(&mut doc, true, limit).placement_limited);
         assert!(matches!(doc.node(instance_id).unwrap().kind, NodeKind::Group { .. }));
         assert!(PlacementDepth::of(&doc).definition_roots().is_empty());
     }
@@ -1837,5 +2192,46 @@ mod repeater_review_tests {
         assert!(warned(&set), "separation preview warns when the arrangement cannot be placed");
         let opts = PrintOptions { settings: set, ..Default::default() };
         assert!(plan(&doc, &opts).unwrap().warnings.iter().any(|w| w == SEPARATION_PLACEMENT_WARNING));
+    }
+
+    /// Separations expand a Repeater with sampled colors before the PDF writer sees it, so the
+    /// print job itself says that it lost its distortion.
+    #[test]
+    fn separations_warn_of_a_sampled_distorted_repeater_that_stays_live() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::repeater::{BackdropMode, BoundaryDistortion};
+        use vectorcraft_doc::{Appearance, Effect, NodeId, RepeatKind, RepeatSpec};
+        use vectorcraft_effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id, size| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(901, 10.0)], square(902, 50.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+        grid.distorted = true;
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true }];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        let repeater = Node::new(NodeId(900), NodeKind::Repeat(spec));
+        let warned = |doc: &Document, mode| {
+            let mut set = PrintSettings::default();
+            set.output.mode = mode;
+            let opts = PrintOptions { settings: set, ..Default::default() };
+            print(doc, &opts).unwrap().warnings.iter().filter(|w| *w == REPEATER_UNDISTORTED).count()
+        };
+        let mut tiled = doc.clone();
+        let layer = doc.default_layer().unwrap();
+        doc.insert(Some(layer), usize::MAX, repeater.clone()).unwrap();
+        for mode in [OutputMode::Composite, OutputMode::Separations] {
+            assert_eq!(warned(&doc, mode), 0, "{mode:?}: the Repeater fits in the allowance");
+            assert_eq!(with_repeater_allowance(0, || warned(&doc, mode)), 1, "{mode:?}: the Repeater prints undistorted");
+        }
+        // In the art of a pattern that prints, and not in one that no object uses.
+        tiled.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(repeater)]));
+        let mut shape = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+        let layer = tiled.default_layer().unwrap();
+        tiled.insert(Some(layer), usize::MAX, shape.clone()).unwrap();
+        assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 0, "an unused pattern prints nothing");
+        shape.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        *tiled.node_mut(NodeId(910)).unwrap() = shape;
+        assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 1, "the pattern's Repeater prints undistorted");
     }
 }

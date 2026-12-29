@@ -1,8 +1,8 @@
 # VectorCraft Roadmap
 
-**Stage: alpha** · next: beta, ~8 points (ready for real work ~67% → ~75%, and reliable `.ai` exchange) and ~170–270 h away
+**Stage: alpha.** The last scored assessment put readiness for real work at ~75%. Beta still needs the [beta list](docs/gaps.md), reliable `.ai` exchange included, estimated at ~170–270 h of work.
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-08 · **Change:** minor (Tamil (`ta`) catalog complete under the translation tests, AI-assisted, reviewed by native speakers; the web build fetches Noto Sans Tamil when the interface needs it; previously: Upcoming: G11 names what is left (#864's unit preference, #885), not the fixed Shape Builder regions and Asset Export borders, with docs/roadmap.md's 6–13 h, and the Essentials row names Shape Builder's remaining depth, #8314; previously: G5: built-in Neon & Glow graphic style library (Cyan Neon, Magenta Laser, Amber Tube, Electric Lime, Pulse Violet, Cobalt Phosphor); G5 estimate unchanged (3–13 h); previously: Tech Circuit brush library, G5; previously: docs tidy-up, no content change: stray notes at the top moved into the revision table; scores and estimates unchanged; previously minor: Raster effects 85% → 88%, gallery thumbnails and in-dialog preview in; headline numbers unchanged; Symbols area ~87% → ~88%: dynamic instance parts take opacity, blend, gradient and pattern on the canvas; G5 docs sync for Overlap and Pattern auto corners; previously minor: Tools stays beside the canvas with left-side panels; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Compound Shapes add-on, beyond Illustrator; scores and estimates unchanged; Contour add-on, beyond Illustrator; scores and estimates unchanged; new gradients follow document color mode; scores and estimates unchanged) · **Target:** Adobe Illustrator 2026 (30.x)
+> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-23 · **Change:** minor (scores and hours from the scored pass of 2026-12-23: breadth ~99%, depth ~89%, ready for real work ~71%; previously: Tamil (`ta`) catalog complete under the translation tests, AI-assisted, reviewed by native speakers; the web build fetches Noto Sans Tamil when the interface needs it; previously: Upcoming: G11 names what is left (#864's unit preference, #885), not the fixed Shape Builder regions and Asset Export borders, with docs/roadmap.md's 6–13 h, and the Essentials row names Shape Builder's remaining depth, #8314; previously: G5: built-in Neon & Glow graphic style library (Cyan Neon, Magenta Laser, Amber Tube, Electric Lime, Pulse Violet, Cobalt Phosphor); G5 estimate unchanged (3–13 h); previously: Tech Circuit brush library, G5; previously: docs tidy-up, no content change: stray notes at the top moved into the revision table; scores and estimates unchanged; previously minor: Raster effects 85% → 88%, gallery thumbnails and in-dialog preview in; headline numbers unchanged; Symbols area ~87% → ~88%: dynamic instance parts take opacity, blend, gradient and pattern on the canvas; G5 docs sync for Overlap and Pattern auto corners; previously minor: Tools stays beside the canvas with left-side panels; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Compound Shapes add-on, beyond Illustrator; scores and estimates unchanged; Contour add-on, beyond Illustrator; scores and estimates unchanged; new gradients follow document color mode; scores and estimates unchanged) · **Target:** Adobe Illustrator 2026 (30.x)
 
 VectorCraft is a clean-room, open-source, pure-Rust reimplementation of the Adobe Illustrator workflow. It runs
 on macOS, Windows, Linux, FreeBSD and the web (WASM), and agents can drive all of it over MCP, the CLI and a JSON
@@ -10,31 +10,51 @@ control channel. This page is the summary; the evidence is in [`docs/target-app-
 and the work list in [`docs/gaps.md`](docs/gaps.md).
 
 **Why alpha:** the core workflows exist end to end (drawing and path editing, Pathfinder, paint and appearance,
-type, SVG/PDF/EPS, print, export) and feature depth is ~79%, but a professional can't yet switch: Illustrator's
-own `.ai` files open with a wrong layer structure in real cases and are saved back with an editing copy that
-keeps live effects only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), and writes live objects as their art, the interaction details have never been checked side by side, and some machines fail to start the
-app. Beta needs those closed (the beta list in [gaps.md](docs/gaps.md)). It passes the core-workflow
+type, SVG/PDF/EPS, print, export) and feature depth is ~98%, but a professional can't yet switch. Some
+Illustrator `.ai` files open with the wrong layer structure. On save, the editing copy keeps live effects
+where supported and writes some live objects as drawn art. See [file format limits](docs/file-format-parity.md).
+Interaction details still need side-by-side checks, and some machines fail to start the app. Beta needs those closed (the beta list in [gaps.md](docs/gaps.md)). It passes the core-workflow
 gate: all six core workflows (path drawing and editing, paint and style, type, layers/artboards/export, print
 production, file exchange) work end to end on macOS with save and reopen, and only the last is partial, without
 blocking it ([Alpha gate](docs/roadmap.md#alpha-gate)).
 
 > **Gujarati status (2026-11-14, #6613):** 4,673 catalog rows: the original 4,286 remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages: 4,946 `@msg` and 56 `@msgplural` rows (2026-12-02); with 155 menu, label and undo rows added the same day the catalog has 10,890 rows; all machine-assisted, native review pending; `gu` is in `COMPLETE_MESSAGES`. The pinned CI/release fonts include Noto Sans Gujarati as an optional `Gujr` fallback, and since 2026-12-02 the web build fetches it when the interface needs it (`crates/text/web-fonts.txt`, `demand`), so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not. Scores and estimates unchanged.
 
+## Current status review (2026-12-22 UTC)
+
+Seven of nine tracked feature requests are closed; the transparency grid
+default visibility and full SVG/XML editing requests remain partially
+implemented. Recent main merges include the standalone Quick Actions panel,
+canvas context Expand actions, guide-label color in Properties, and raster font
+ranking in Retype. The [feature review](docs/target-app-parity.md#current-status-review-2026-12-28)
+identifies each issue and its associated merged or open pull request. The
+[open work snapshot](docs/roadmap.md#open-work-snapshot-2026-12-22-utc) records
+the first-party PRs that were in review at that time.
+
+Feature depth and readiness below come from the scored pass of 2026-12-28, and
+breadth from the one of 2026-12-23. The scores count a feature as
+finished when its code is written, also while its pull request is open, and
+when it is being built for 0.28.0, so a build can lack it. A documented behavior that VectorCraft replaces with a rule
+of its own counts as finished too. The hours to beta and the
+hours per audience date from 2026-10-10; the full row was lowered on 2026-12-27
+for the finished raster effects work and no longer holds generative AI. The nine-request closure count
+measures a different set of features.
+
 ## Headline numbers
 
 | | Value | Kind |
 |---|---|---|
-| **Feature breadth** (Illustrator's menu items, tools, effects, formats exist) | **~96%** | measured in part: menu items 815/816 wired (99.9%), tools 91/92, Illustrator effects 50/50, Photoshop effects 57/57, 3D 4/4 plus 3 Classic (initial types, graphics on the Materials page (#6960), no base materials) |
-| **Feature depth** (weighted by use, scored by behaviour) | **~79%** | estimated |
+| **Feature breadth** (Illustrator's menu items, tools, effects, formats exist) | **~99%** | measured in part: menu items 816/816 wired (100%), tools 91/92, Illustrator effects 50/50, Photoshop effects 57/57, 3D 4/4 plus 3 Classic (with graphics (#6960) and base materials on the Materials page) |
+| **Feature depth** (weighted by use, scored by behaviour) | **~98%** (97.7%) | estimated, ~96% with generative AI at 0%; [named missing features only](docs/target-app-parity.md#how-this-was-measured-2026-10-10) |
 | **To beta** | **~170–270 h** one agent · ~50–80 h with 4–6 agents | estimated |
-| **To full parity** | **~360–590 h** one agent · ~95–165 h with 4–6 agents | estimated |
+| **To full parity** | **~250–440 h** one agent · ~65–125 h with 4–6 agents | estimated; Turntable views have no estimate |
 
 **Readiness by audience** (all estimated; method in [target-app-parity.md](docs/target-app-parity.md#ready-for-real-work)):
 
 | Audience | Ready % | Opus 5.5 agent hours to ~95% (one agent) | With 4–6 agents | Work that dominates |
 |---|---:|---:|---:|---|
-| **Full Illustrator** (ready for real work; decides the stage) | **~67%** (62–72%) | **~340–560 h** | ~95–160 h | the mainstream work below, plus 3D (50–85 h), raster effects (23–39 h), advanced type (20–28 h), generative AI (30–60 h), localization (50–85 h) and ecosystem |
-| **Mainstream illustrator** | **~65%** (60–70%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
+| **Full Illustrator** (ready for real work; decides the stage) | **~75%** (70–80%) | **~290–470 h** | ~80–135 h | the mainstream work below, plus 3D (50–85 h), raster effects (4–10 h), advanced type (20–28 h), localization (50–85 h) and ecosystem. The 3D and advanced type hours are the 2026-10-10 estimates. The [area table](docs/target-app-parity.md#feature-areas) has lower ones. |
+| **Mainstream illustrator** | **~75%** (70–80%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
 | **Essentials user** | **~77%** (72–82%) | **~60–105 h** | ~25–45 h | launch and stability on Windows (20–35 h), the Windows print crashes (#8021, #9261), help articles and onboarding (8–15 h), basic QA (10–15 h), Shape Builder depth (4–8 h; #937's reproduced case is fixed, unconfirmed on the reporter's file), UI polish |
 
 Hours are Opus 5.5 agent wall-clock hours, calibrated from this repo's merged-PR timestamps (e.g. 0.7–1.2 h per
@@ -46,16 +66,16 @@ everything is measured from our code against Illustrator's public documentation.
 
 | Dimension | % | One agent (h) | Doc |
 |---|---:|---:|---|
-| Features (depth) | 79% | 220–360 | [target-app-parity.md](docs/target-app-parity.md) |
+| Features (depth, with generative AI) | 95.8% | 138–268 | [target-app-parity.md](docs/target-app-parity.md) |
 | UI/UX fidelity | 60% | 70–110 | [ui-parity.md](docs/ui-parity.md) |
-| File formats | 75% | 15–30 | [file-format-parity.md](docs/file-format-parity.md) |
+| File formats | 95% | 10–19 | [file-format-parity.md](docs/file-format-parity.md) |
 | Hardware (GPU, pen, touch, displays) | 45% | 25–45 | [hardware-parity.md](docs/hardware-parity.md) |
 | Localization (12 key languages) | 87% (measured) | 50–85 | [localization-parity.md](docs/localization-parity.md) |
 | Performance | ~60% | 15–25 | [gaps.md › G15](docs/gaps.md#g15-performance-budgets-and-a-gpu-renderer) |
 | Stability | ~55% | 30–50 | [gaps.md › G10](docs/gaps.md#g10-launch-and-stability-on-real-machines) |
 | Platforms | 82% | 15–25 | [gaps.md › G8](docs/gaps.md#g8-hardening-at-scale) |
 | Ecosystem and plug-ins | 30% | 30–60 | [gaps.md › G17](docs/gaps.md#g17-ecosystem-third-party-plug-ins) |
-| AI features (generative) | 0% | 30–60 + owner decision | [gaps.md › G18](docs/gaps.md#g18-generative-ai-features) |
+| AI features (generative) | 0% | not estimated | [gaps.md › G18](docs/gaps.md#g18-generative-ai-features) |
 | Agent automation | beyond Illustrator | — | [mcp.md](docs/mcp.md) |
 
 The dimension hours overlap (feature rows hold some UI, format and AI work), so they don't add up to the total.
@@ -64,29 +84,29 @@ The dimension hours overlap (feature rows hold some UI, format and AI work), so 
 
 | Area | % | One agent (h) |
 |---|---:|---:|
-| Selection, transform & align | 86% | 4–6 |
-| Drawing tools | 88% | 8–13 |
-| Path operations, Pathfinder, Shape Builder, Live Paint | 85% | 4–8 |
-| Colour, swatches, gradients, patterns, mesh, recolor | 92% | 4–7 |
-| Strokes, brushes, width profiles | 90% | 8–15 |
-| Appearance, transparency, graphic styles, masks | 97% | 1–2 |
-| Live vector effects | 90% | 4–8 |
-| Raster effects (Effect Gallery) — [effects-parity.md](docs/effects-parity.md) | 55% | — |
-| 3D and Materials | ~35% | 30–55 |
-| Type core — [type-parity.md](docs/type-parity.md) | 83% | 14–19 |
-| Type advanced (CJK, spelling, Touch Type) | 60% | 20–28 |
-| Symbols, blends, envelopes, Repeat, perspective | 90% | 4–7 |
-| Image Trace, graphs, image tools | 78% | 5–8 |
-| Layers, artboards, document setup | 82% | 5–8 |
-| View & navigation | 80% | 9–14 |
-| Guides, grids, smart guides, snapping | 80% | 4–7 |
-| File formats — [file-format-parity.md](docs/file-format-parity.md) | 75% | 10–20 |
-| Export for Screens, Asset Export, slices | 87% | 2–4 |
-| Print, colour management, separations | 80% | 2–4 |
-| Automation (Actions, Variables, scripting) | 80% | 8–14 |
-| UI chrome (panels, Properties, preferences) | 80% | 13–20 |
-| Libraries, Links, Package | 82% | 2–3 |
-| Generative AI | 0% | 30–60 |
+| Selection, transform & align | 100% | 3–6.5 |
+| Drawing tools | 100% | 6–11 |
+| Path operations, Pathfinder, Shape Builder, Live Paint | 100% | 4–8.5 |
+| Colour, swatches, gradients, patterns, mesh, recolor | 98.5% | 4–7.5 |
+| Strokes, brushes, width profiles | 100% | 4–9 |
+| Appearance, transparency, graphic styles, masks | 100% | 1.5–3.5 |
+| Live vector effects | 99.9% | 2–5 |
+| Raster effects (Effect Gallery) — [effects-parity.md](docs/effects-parity.md) | 85% | 4–10 |
+| 3D and Materials | 80.5% | 20–37 |
+| Type core — [type-parity.md](docs/type-parity.md) | 99% | 9–15 |
+| Type advanced (CJK, spelling, Touch Type) | 98.8% | 11–20 |
+| Symbols, blends, envelopes, Repeat, perspective | 99.5% | 3–7 |
+| Image Trace, graphs, image tools | 95.5% | 6–13 |
+| Layers, artboards, document setup | 100% | 3–6 |
+| View & navigation | 99.3% | 5–9 |
+| Guides, grids, smart guides, snapping | 100% | 2.5–4.5 |
+| File formats — [file-format-parity.md](docs/file-format-parity.md) | 95% | 10–19 |
+| Export for Screens, Asset Export, slices | 99.7% | 4–9 |
+| Print, colour management, separations | 99.8% | 8–17 |
+| Automation (Actions, Variables, scripting) | 97% | 12–24 |
+| UI chrome (panels, Properties, preferences) | 97% | 11–17 |
+| Libraries, Links, Package | 99% | 5–9 |
+| Generative AI | 0% | not estimated |
 
 Weights, evidence and the missing items per area: [target-app-parity.md](docs/target-app-parity.md#feature-areas).
 
@@ -120,7 +140,7 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 1. **Interaction-fidelity pass** (G1), tool by tool from [ui-parity.md](docs/ui-parity.md): 60–90 h.
 2. **`.ai` files from real users** (G9): layer structure, guides, speed: 10–20 h.
 3. **Launch and stability on real machines** (G10): 20–35 h.
-4. **Core-tool correctness** (G11: the unit preference reverting to points, #864, SVG export units fixed; a Transform effect in a fill's or stroke's own effects (#5221, #885), Shape Builder regions and Asset Export borders are fixed): 6–13 h.
+4. **Core-tool correctness** (G11: SVG export units (#864), a Transform effect in a fill's or stroke's own effects (#5221, #885), Shape Builder regions and Asset Export borders are fixed): 6–13 h.
 5. **Then:** type core and advanced type (G4), the Illustrator 2026 additions (G13), 3D (G3). The Effect Gallery's filter thumbnails and in-dialog preview are in (G2).
 
 ## Progress log

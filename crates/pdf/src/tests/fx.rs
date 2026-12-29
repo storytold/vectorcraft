@@ -52,6 +52,74 @@ fn type_path_stack_effects_are_reported() {
     assert!(!hidden.warnings.iter().any(|w| w.contains("raster effects")), "{:?}", hidden.warnings);
 }
 
+/// A live effect or a compound shape in a pattern's tile or in an opacity mask is written, in a PDF
+/// file and in a print job, as what it draws: as in the document that holds that art as plain paths.
+#[test]
+fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{live_art, masked, tiled};
+    let printed = |d: &Document| {
+        let opts = PrintOptions { created: Some(0), uncompressed: true, ..Default::default() };
+        String::from_utf8_lossy(&print(d, &opts).unwrap().bytes).into_owned()
+    };
+    for (what, art) in live_art() {
+        let mut scratch = Document::new(200.0, 200.0);
+        scratch.raise_next_id(10_000);
+        let drawn = Arc::new(vectorcraft_effects::bake_art(&mut scratch, &art).unwrap_or_else(|| panic!("{what} is live")));
+        let (tiles, mask) = (tiled(art.clone()), masked(art));
+        let mut plain_tiles = tiles.clone();
+        plain_tiles.patterns[0].art = vec![drawn.clone()];
+        let mut plain_mask = mask.clone();
+        let square = mask.layers[0].children().unwrap()[0].id;
+        plain_mask.node_mut(square).unwrap().extras_mut().mask.as_mut().unwrap().art = drawn;
+        for (place, live, plain) in [("a tile", tiles, plain_tiles), ("a mask", mask, plain_mask)] {
+            assert!(super::uncompressed(&live) == super::uncompressed(&plain), "{what} in {place}: the PDF file");
+            assert!(printed(&live) == printed(&plain), "{what} in {place}: the print job");
+        }
+    }
+}
+
+/// Crop Marks on a type frame that nothing paints are written around the frame, behind type that clips
+/// and behind type that does not. A hidden effect writes none.
+#[test]
+fn crop_marks_of_an_unpainted_type_frame_are_written() {
+    use vectorcraft_doc::marks::{CROP_MARKS, MarkStyle, TrimMarks};
+
+    let frame = Rect::new(60.0, 60.0, 140.0, 140.0);
+    let marks = TrimMarks::of(MarkStyle::Roman);
+    let ends = frame.inflate(marks.offset + marks.length, marks.offset + marks.length);
+    for (clips, marked) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(Point::ZERO, "H", CharStyle { fill: Paint::None, ..CharStyle::default() });
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+        let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+        look.effects.push(Effect { id: CROP_MARKS.into(), params: serde_json::json!({}), visible: marked });
+        t.type_path_paint = Some(Box::new(look));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        if clips {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), look);
+            n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(art)], clip: true });
+        }
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 0, n).unwrap();
+        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        let mut strokes: Option<Rect> = None;
+        for l in &back.layers {
+            l.walk(&mut |n| {
+                if n.appearance.painted_strokes().next().is_some() {
+                    strokes = craft_geom::union_opt(strokes, n.geometric_bounds());
+                }
+            });
+        }
+        let what = format!("clips: {clips}, marks: {marked}: {strokes:?}");
+        assert_eq!(strokes.is_some(), marked, "{what}");
+        if let Some(b) = strokes {
+            let past = [(b.x0, ends.x0), (b.y0, ends.y0), (b.x1, ends.x1), (b.y1, ends.y1)].map(|(a, b)| (a - b).abs());
+            assert!(past.into_iter().fold(0.0, f64::max) < 0.1, "{what}, want {ends:?}");
+        }
+    }
+}
+
 /// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a
 /// red fill and 'g' for a green stroke, each with whether a clip group clips it. Clipping paths
 /// themselves are left out.

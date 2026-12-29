@@ -52,7 +52,7 @@ the host Flatpak interface, and read-only access to the shared version choices.
 
 | Platform | Artifacts | Built on |
 |---|---|---|
-| macOS 11+ (universal: Apple silicon and Intel) | `vectorcraft-<v>-macos-universal.dmg`, `vectorcraft-cli-<v>-macos-universal.zip` | `macos-15` |
+| macOS 11+ (Apple silicon, Intel, and universal) | `vectorcraft-<v>-macos-<arch>.dmg`, `vectorcraft-cli-<v>-macos-<arch>.zip` | `macos-15` |
 | Windows x64 | `vectorcraft-<v>-windows-x64.msi`, `vectorcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
 | Windows x86 (32-bit) | `vectorcraft-<v>-windows-x86.msi`, `vectorcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
 | Windows on ARM64 | `vectorcraft-<v>-windows-arm64.msi`, `vectorcraft-<v>-windows-arm64-portable.zip` | `windows-latest` (cross-compiled) |
@@ -63,6 +63,8 @@ the host Flatpak interface, and read-only access to the shared version choices.
 | Flatpak x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
 | FreeBSD 15.1+ x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `vectorcraft-web-<v>.zip`, a static site (see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 `vectorcraft --version` and `vectorcraft-cli --version` print the version from `Cargo.toml`.
 
@@ -94,6 +96,9 @@ The build option is in
   formats and is an alternate for the others. A test keeps the list in step with the engine's
   `OPEN_EXTS`. AppKit hands the files to the app as open-document events, which
   `apps/vectorcraft/src/open_documents.rs` opens like files named on the command line.
+- **AppleScript:** `scripting.sh` puts the dictionary `VectorCraft.sdef` in `Contents/Resources` and
+  checks it with `xmllint` against the system's DTD. `verify.sh` checks the app in the DMG the same
+  way. The Nightly bundle has no dictionary, because the ArtCraft Launcher does not accept the file.
 - **Signing** goes inside-out with the hardened runtime and a secure timestamp: the executable
   first, then the bundle, with no `--deep` on the final signature. The entitlements
   (`entitlements.plist`) are deliberately empty.
@@ -132,7 +137,9 @@ to the target triple, so host build scripts aren't affected.
   `vectorcraft-cli.exe`, which it runs from its own folder. The MSI writes the handler's
   registration under `Software\Classes` in the installation's scope and removes it on uninstall;
   in the portable folder, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the
-  current user.
+  current user. The handler makes no thumbnails while `ExplorerAppIcon` (`REG_DWORD`) in
+  `HKEY_CURRENT_USER\Software\VectorCraft` is 1. The app writes that value for Preferences › File
+  Handling › Show App Icon Instead of Artwork in File Explorer, and uninstalling leaves it.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
@@ -150,9 +157,11 @@ to the target triple, so host build scripts aren't affected.
   sandbox has no folder "beside the app", so a Flatpak install always uses its own config folder.
 - `vectorcraft.wxs` (WiX) is a dual-scope package (per-user by default into
   `%LOCALAPPDATA%\Programs\ArtCraft\VectorCraft`, per-machine into `Program Files\ArtCraft\VectorCraft` (`Program Files (x86)` for the 32-bit build),
-  see `packaging/windows/INSTALLATION.md`) with a Start Menu shortcut
+  see `packaging/windows/INSTALLATION.md`) with a plain (not advertised) Start Menu shortcut
+  that shows the icon in `vectorcraft.exe`
   and an App Paths entry (Win+R `vectorcraft`). Same-version upgrades are allowed, so release
-  candidates replace each other.
+  candidates replace each other. An update keeps the shortcuts, so a taskbar pin stays, and an update
+  that fails puts the old version back.
 - Double-clicking the MSI opens a setup wizard (WixUI_InstallDir without the licence page; the scope page appears only for a new full-UI install, not for
   maintenance, uninstall or reduced and silent runs):
   a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for
@@ -184,8 +193,8 @@ to the target triple, so host build scripts aren't affected.
 AppStream metainfo, the MIME type for VectorCraft documents, the icons and the licence files.
 
 **Document types.** The desktop entry's `MimeType` lists every format File › Open reads but PSD,
-PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, CDR, CMX, PICT and
-`.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
+PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, CDR, CMX, PICT
+and `.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
 files are listed too.
 `ai.storyteller.vectorcraft.mime.xml` declares the types that shared-mime-info lacks: VectorCraft
 documents and templates, `.ait` templates, Affinity files (`application/x-affinity`), `.dws` and

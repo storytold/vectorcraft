@@ -413,6 +413,27 @@ fn a_typed_value_leaves_no_third_point() {
     assert_eq!(size_shown(&t.overlays(&cx)).as_deref(), Some("D: 100.00 pt"), "the label by the pointer");
 }
 
+/// Select All and Cut's emptying act on the open box only: with the box closed they change nothing. Select All makes the
+/// next digit replace the typed diameter; emptying it lets the pointer size the circle again.
+#[test]
+fn select_all_and_clear_edit_only_the_open_box() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    assert!(!t.value_box_edit(&cx, ValueEdit::SelectAll) && !t.value_box_edit(&cx, ValueEdit::Clear), "no box");
+    click(&mut t, &cx, (300.0, 300.0));
+    step(&mut t, &cx, (400.0, 300.0));
+    keys(&mut t, &cx, &["40"]);
+    assert!(t.value_box_edit(&cx, ValueEdit::SelectAll));
+    keys(&mut t, &cx, &["6"]);
+    assert!((preview(&t.overlays(&cx)).unwrap().width() - 6.0).abs() < 1e-9);
+    assert!(t.value_box_edit(&cx, ValueEdit::Clear));
+    assert!(!t.values.is_typed() && t.value_box_open());
+    assert!((preview(&t.overlays(&cx)).unwrap().width() - 100.0).abs() < 1e-9, "the pointer sizes it again");
+    assert!(!t.value_box_edit(&cx, ValueEdit::Clear), "nothing left to empty");
+}
+
 /// Emptying a typed diameter during a held second drag keeps the dragged point with dragThird off.
 #[test]
 fn emptying_a_value_during_a_second_drag_keeps_the_dragged_point() {

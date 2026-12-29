@@ -104,7 +104,7 @@ const fn live(name: &'static str, make: fn(&mut Harness)) -> Change {
 }
 
 /// What the Tools rail shows that can change with no input at the dock, one thing at a time.
-const CHANGES: [Change; 35] = [
+const CHANGES: [Change; 37] = [
     once("the tool", |h| h.app.select_tool("pencil")),
     once("a tool of a group that shows another", |h| h.app.select_tool("star")),
     once("the tool a slot showed last", |h| h.app.ui.tools_last_used.set(slot_id("pen"), "addAnchor".into())),
@@ -126,6 +126,8 @@ const CHANGES: [Change; 35] = [
     once("the group labels", |h| pref(h, "toolGroupLabels", json!(true))),
     once("the density", |h| run(h, "window.toolbarCompact", json!({"on": true}))),
     once("the tool icons", |h| pref(h, "uiToolIcons", json!("current"))),
+    moving("the tool icon size", |h| pref(h, "toolIconSize", json!("large"))),
+    moving("the tool icon size set back", |h| pref(h, "toolIconSize", json!("regular"))),
     once("the language", |h| pref(h, "interfaceLanguage", json!("de"))),
     once("the language set back", |h| pref(h, "interfaceLanguage", json!("en"))),
     once("a tool taken off the toolbar", |h| run(h, "toolbar.removeTool", json!({"tool": "curvature"}))),
@@ -160,11 +162,41 @@ fn idle_passes_and_canvas_moves_replay_the_tool_rail() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// A plug-in another test installs while the rail's runs are counted does not run it: the install waits until the window
+/// is dropped.
+#[test]
+fn a_plugin_another_test_installs_waits_for_the_counted_window() {
+    use vectorcraft_plugins::{registry, steady, wat as tpl};
+    let id = "test.ui.rail.steady";
+    let mut h = settled();
+    let revision = registry::revision();
+    let installing = std::thread::spawn(move || {
+        let module = tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#);
+        registry::install_bytes(&wat::parse_str(module).unwrap()).map(|_| ()).unwrap();
+    });
+    let asked = || steady::change_asked(installing.thread().id()) || installing.is_finished();
+    vectorcraft_testkit::wait_until("the install to ask for its change", asked);
+    // A thread's first guard waits for a change that can start, so an install the window did not hold back has ended
+    // here.
+    let guard = steady::steady_plugins();
+    let runs = rail_runs_in(&mut h, |h| h.frames(5));
+    let during = registry::revision();
+    drop(guard);
+    drop(h);
+    installing.join().unwrap();
+    assert!(registry::remove(id), "the plug-in is installed once the window is dropped");
+    assert_eq!((runs, during), (0, revision), "the rail replays, and the plug-ins hold still");
+}
+
 /// Each change of what the rail shows runs it in the next frame and changes its picture, and the rail then replays,
 /// showing what a fresh run shows. Every change that fails is reported.
 #[test]
 fn each_change_of_what_the_rail_shows_runs_it() {
     let mut h = settled();
+    // The Properties panel shows the option rows of the active tool, and rows shown for the first time take a second pass
+    // of the frame to be laid out. With the panel closed, each frame has the one pass whose runs count here.
+    run(&mut h, "window.panel.close", json!({"panel": "properties"}));
+    h.frames(12);
     let mut wrong = Vec::new();
     for change in CHANGES {
         let before = picture(&h, "tools");
@@ -179,6 +211,26 @@ fn each_change_of_what_the_rail_shows_runs_it() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// At each Tool Icon Size, in one and two columns, a rail that ran for new colors replays as a fresh run shows it. The
+/// run lays the wells and the color chips out anew and the fresh run replays them, and the enlarged buttons under them
+/// keep their ids in both.
+#[test]
+fn a_replayed_rail_of_enlarged_tools_shows_what_a_fresh_run_shows() {
+    let mut h = settled();
+    for double in [false, true] {
+        run(&mut h, "window.toolbarColumns", json!({"double": double}));
+        for (size, color) in [("large", "#20c040"), ("extraLarge", "#c02080"), ("regular", "#3050f0")] {
+            pref(&mut h, "toolIconSize", json!(size));
+            h.frames(12);
+            run(&mut h, "paint.setFill", json!({"color": color}));
+            assert!(rail_runs_in(&mut h, |h| h.frames(1)) > 0, "{size}, double {double}: the new fill runs the rail");
+            h.frames(12);
+            assert_eq!(rail_runs_in(&mut h, |h| h.frames(3)), 0, "{size}, double {double}: the rail replays");
+            compare_with_a_fresh_run(&mut h);
+        }
+    }
 }
 
 /// Holding Space or Cmd/Ctrl over the canvas borrows a tool for the canvas only: the rail goes on marking the active
@@ -305,6 +357,378 @@ fn docked_toolbars_and_strips_replay_until_the_tool_changes() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// The best contrast against the panel of an edge the last frame drew around the button named `name`; `None` when the
+/// button has no edge. A stroke in the color of the button's own fill is no edge: a look without one paints it.
+fn edge_contrast(h: &Harness, name: &str) -> Option<f64> {
+    use craft::theme::{ColorToken, Rgba, contrast_ratio};
+    let cell = h.icon(name).unwrap_or_else(|| panic!("{name} is drawn"));
+    let panel = Env::of_root(&h.ctx).tokens.tokens().color(ColorToken::SurfacePanel);
+    let plates: Vec<_> = crate::tests_labels::flat_painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(r) => Some(r),
+            _ => None,
+        })
+        .filter(|r| cell.expand(1.0).contains_rect(r.rect) && r.rect.contains_rect(cell.shrink(cell.width() / 4.0)))
+        .collect();
+    plates
+        .iter()
+        .filter(|r| r.stroke.width > 0.0 && r.stroke.color.a() > 0)
+        .filter(|r| plates.iter().all(|plate| plate.fill != r.stroke.color))
+        .map(|r| contrast_ratio(Rgba::rgb(r.stroke.color.r(), r.stroke.color.g(), r.stroke.color.b()), panel))
+        .max_by(f64::total_cmp)
+}
+
+/// With User Interface › Contrast at High the active tool, and a toggle that is on in a panel, have an edge that stands
+/// apart from the panel on a light and on a dark interface, and the other tools have none. At Standard, before High and
+/// after it, neither has one (#14214).
+#[test]
+fn high_contrast_puts_an_edge_around_the_active_tool() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    let least = non_text_contrast_min(Contrast::High);
+    let mut h = settled();
+    h.app.ui.view.guides = true;
+    h.app.select_tool("pencil");
+    for brightness in ["mediumLight", "dark"] {
+        pref(&mut h, "uiBrightness", json!(brightness));
+        pref(&mut h, "uiContrast", json!("standard"));
+        h.frames(12);
+        for on in ["Pencil Tool", "Hide Guides"] {
+            assert_eq!(edge_contrast(&h, on), None, "{brightness}: {on} at Standard");
+        }
+
+        pref(&mut h, "uiContrast", json!("high"));
+        h.frames(12);
+        assert_eq!(pressed_tools(&h, "tools"), ["Pencil Tool"]);
+        for on in ["Pencil Tool", "Hide Guides"] {
+            let ratio = edge_contrast(&h, on).unwrap_or_else(|| panic!("{brightness}: {on} has an edge at High"));
+            assert!(ratio >= least, "{brightness}: the edge of {on} is {ratio:.2}:1 against the panel, below {least}:1");
+        }
+        assert_eq!(edge_contrast(&h, "Rectangle Tool"), None, "{brightness}: a tool that is not active at High");
+    }
+}
+
+/// In a column collapsed to icons, High contrast puts the same edge around the icon of the open panel, and none around
+/// the others.
+#[test]
+fn high_contrast_puts_an_edge_around_the_open_panels_icon() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    let mut h = settled();
+    pref(&mut h, "uiBrightness", json!("mediumLight"));
+    run(&mut h, "window.collapseDock", json!({"collapsed": true}));
+    h.frames(1);
+    h.f7();
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the Layers flyout is open");
+    assert_eq!(edge_contrast(&h, "layers"), None, "the open panel's icon at Standard");
+
+    pref(&mut h, "uiContrast", json!("high"));
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the flyout stays open");
+    let ratio = edge_contrast(&h, "layers").expect("the open panel's icon has an edge at High");
+    assert!(ratio >= non_text_contrast_min(Contrast::High), "the icon's edge is {ratio:.2}:1 against the panel");
+    assert_eq!(edge_contrast(&h, "swatches"), None, "the icon of a closed panel at High");
+}
+
+/// With Contrast at System the interface takes the system's contrast and follows it as it changes, with no preference
+/// changed: the edges of the active tool, of a toggle that is on in a panel and of the open panel's icon come and go
+/// with it. Standard and High keep their look whatever the system asks for.
+#[test]
+fn system_contrast_follows_the_systems_setting() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    use craft::ui::testing::style::report_os_contrast;
+    let least = non_text_contrast_min(Contrast::High);
+    let edged = |h: &Harness, on: &str| edge_contrast(h, on).is_some_and(|ratio| ratio >= least);
+    let mut h = settled();
+    h.app.ui.view.guides = true;
+    h.app.select_tool("pencil");
+    pref(&mut h, "uiBrightness", json!("mediumLight"));
+    pref(&mut h, "uiContrast", json!("system"));
+    h.frames(12);
+    for on in ["Pencil Tool", "Hide Guides"] {
+        assert_eq!(edge_contrast(&h, on), None, "{on} while the system gives no answer");
+    }
+    for (asked, high) in [(Contrast::High, true), (Contrast::Standard, false), (Contrast::High, true)] {
+        report_os_contrast(&h.ctx, asked);
+        h.frames(12);
+        assert_eq!(h.app.session.prefs.ui_contrast, "system");
+        for on in ["Pencil Tool", "Hide Guides"] {
+            if high {
+                assert!(edged(&h, on), "{on} with the system at {asked:?}");
+            } else {
+                assert_eq!(edge_contrast(&h, on), None, "{on} with the system at {asked:?}");
+            }
+        }
+        assert_eq!(edge_contrast(&h, "Rectangle Tool"), None, "a tool that is not active with the system at {asked:?}");
+    }
+
+    pref(&mut h, "uiContrast", json!("standard"));
+    h.frames(12);
+    assert_eq!(edge_contrast(&h, "Pencil Tool"), None, "Standard with the system at High");
+    report_os_contrast(&h.ctx, Contrast::Standard);
+    pref(&mut h, "uiContrast", json!("high"));
+    h.frames(12);
+    assert!(edged(&h, "Pencil Tool"), "High with the system at Standard");
+
+    pref(&mut h, "uiContrast", json!("system"));
+    run(&mut h, "window.collapseDock", json!({"collapsed": true}));
+    h.frames(1);
+    h.f7();
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the Layers flyout is open");
+    assert_eq!(edge_contrast(&h, "layers"), None, "the open panel's icon with the system at Standard");
+    report_os_contrast(&h.ctx, Contrast::High);
+    h.frames(12);
+    assert!(edged(&h, "layers"), "the open panel's icon with the system at High");
+}
+
+/// The names screen readers read for the toolbars that hold a button named `tool` in the last frame, sorted.
+fn rails_with(h: &Harness, tool: &str) -> Vec<String> {
+    use egui::accesskit::{Node, NodeId, Role};
+    let nodes: std::collections::HashMap<NodeId, &Node> = h.nodes.iter().map(|(id, node)| (*id, node)).collect();
+    let holds = |rail: &Node| {
+        let mut open = rail.children().to_vec();
+        while let Some(id) = open.pop() {
+            let Some(node) = nodes.get(&id) else { continue };
+            if node.role() == Role::Button && node.label() == Some(tool) {
+                return true;
+            }
+            open.extend_from_slice(node.children());
+        }
+        false
+    };
+    let rails = nodes.values().filter(|node| node.role() == Role::Toolbar && holds(node));
+    let mut names: Vec<String> = rails.map(|node| node.label().unwrap_or_default().to_owned()).collect();
+    names.sort();
+    names
+}
+
+/// The Tools panel, a toolbar made with New Toolbar and a strip torn off either of them each have a name of their own
+/// for screen readers: the toolbar the one the user gave it, a strip its group's, after the group's first tool. The dock
+/// names their panels the same.
+#[test]
+fn each_rail_has_its_own_name() {
+    use crate::toolbar::strip_id;
+    let mut h = settled();
+    // The Tools panel has neither the Artboard tool nor the Slice tool.
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"}));
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    run(&mut h, "window.floatTools", json!({"tool": "artboard", "floating": true, "toolbar": "Mine"}));
+    h.frames(15);
+    assert_eq!(rails_with(&h, "Selection Tool"), ["Tools"]);
+    assert_eq!(rails_with(&h, "Add Anchor Point Tool"), ["Pen Tool Group"], "only the Pen strip shows the group's other tools");
+    assert_eq!(rails_with(&h, "Slice Tool"), ["Artboard Tool Group"], "only the Artboard strip shows the group's other tool");
+    assert_eq!(rails_with(&h, "Artboard Tool"), ["Artboard Tool Group", "Mine"], "the toolbar and its strip");
+
+    let mine = Owner::Toolbar(h.app.ui.custom_toolbars.first().expect("the toolbar is made").id);
+    let specs = Specs::of(&h.app, false);
+    let panels = [Owner::Tools.panel(), mine.panel(), strip_id(&Owner::Tools, "pen"), strip_id(&mine, "artboard")];
+    assert_eq!(panels.map(|panel| specs.label(&panel)), ["Tools", "Mine", "Pen Tool Group", "Artboard Tool Group"]);
+}
+
+/// A strip's name holds its first tool's name in the UI language, as the tool's button does, and differs from the
+/// button's name.
+#[test]
+fn a_strip_is_named_in_the_ui_language() {
+    use crate::i18n::{Lang, LangExt as _, set_current};
+    let strip = Owner::Strip(Box::new(Owner::Tools), "pen".into());
+    let name = |lang| {
+        set_current(lang);
+        strip.name(&|_| None).expect("the Pen tool has a name")
+    };
+    let german = name(Lang::from_code("de").expect("German is offered"));
+    let button = tl!("Pen Tool").to_string();
+    assert_ne!(button, "Pen Tool");
+    assert!(german.contains(&button), "{german} names {button}");
+    assert_ne!(german, button, "the strip and its tool button have different names");
+    assert_eq!(name(Lang::EN), "Pen Tool Group");
+}
+
+/// A docked toolbar, which replays while nothing it shows changed, takes its new name when it is renamed. The version
+/// the dock replays it by holds the name.
+#[test]
+fn a_renamed_docked_toolbar_is_read_by_its_new_name() {
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"}));
+    run(&mut h, "window.toolbar.dock", json!({"name": "Mine"}));
+    h.frames(15);
+    assert_eq!(rails_with(&h, "Pen Tool"), ["Mine", "Tools"]);
+    assert_eq!(rail_runs_in(&mut h, |h| h.frames(5)), 0, "the toolbar and the Tools panel replay");
+    let mine = Owner::Toolbar(h.app.ui.custom_toolbars.first().expect("the toolbar is made").id);
+    let version = |h: &Harness| crate::toolbar::rail_version(&h.app, &h.ctx, &mine).expect("a toolbar with no commands replays");
+    let before = version(&h);
+    run(&mut h, "window.toolbar.rename", json!({"name": "Mine", "to": "Pens"}));
+    assert_ne!(version(&h), before, "the rail's version holds its name");
+    h.frames(2);
+    assert_eq!(rails_with(&h, "Pen Tool"), ["Pens", "Tools"]);
+}
+
+/// A toolbar that is gone has no name, and a strip whose key names no tool has the name of the toolbar it was torn off.
+#[test]
+fn a_rail_with_no_name_of_its_own_falls_back_to_its_toolbar() {
+    let toolbar = |id: u32| (id == 1).then(|| "Mine".to_owned());
+    assert_eq!(Owner::Toolbar(2).name(&toolbar), None);
+    let strip = |owner| Owner::Strip(Box::new(owner), "noSuchTool".into());
+    assert_eq!(strip(Owner::Tools).name(&toolbar).as_deref(), Some("Tools"));
+    assert_eq!(strip(Owner::Toolbar(1)).name(&toolbar).as_deref(), Some("Mine"));
+    assert_eq!(strip(Owner::Toolbar(2)).name(&toolbar), None);
+}
+
+/// The floating window of the Pen group's strip and the rects of the tool buttons drawn inside it in the last frame,
+/// top to bottom and left to right.
+fn pen_strip(h: &Harness) -> (Rect, Vec<Rect>) {
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "pen");
+    let window = crate::panel_docking::layout_of(&h.app.ui).location(&strip).ok().and_then(|l| l.floating).expect("the Pen strip floats");
+    let buttons = h.nodes.iter().filter_map(|(_, node)| {
+        let b = node.bounds()?;
+        let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+        let tool = vectorcraft_tools::catalog::all_tools().any(|tool| node.label() == Some(tl!(tool.label)));
+        (tool && node.role() == egui::accesskit::Role::Button && window.contains(rect.center())).then_some(rect)
+    });
+    let mut buttons: Vec<Rect> = buttons.collect();
+    buttons.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+    (window, buttons)
+}
+
+/// How many tools the Tools panel's Pen group has.
+fn pen_tools(h: &Harness) -> usize {
+    crate::toolbar::slots(&h.app).iter().find(|(_, tools)| tools.first() == Some(&"pen")).expect("the toolbar has a Pen group").1.len()
+}
+
+/// Whether `buttons` lie side by side in one row, left to right, without overlapping, inside `window`.
+fn in_one_row(window: Rect, buttons: &[Rect]) -> bool {
+    buttons.windows(2).all(|pair| (pair[0].top() - pair[1].top()).abs() < 0.5 && pair[0].right() <= pair[1].left())
+        && buttons.iter().all(|b| window.contains_rect(*b))
+}
+
+/// Whether `buttons` lie one under another in one column, top to bottom, without overlapping, inside `window`.
+fn in_one_column(window: Rect, buttons: &[Rect]) -> bool {
+    buttons.windows(2).all(|pair| (pair[0].left() - pair[1].left()).abs() < 0.5 && pair[0].bottom() <= pair[1].top())
+        && buttons.iter().all(|b| window.contains_rect(*b))
+}
+
+/// The floating window of the toolbar called Mine at `steps` columns, and the rects and ids of its buttons `names`.
+fn mine_at(h: &mut Harness, steps: u16, names: &[&str]) -> (Rect, Vec<Rect>, Vec<egui::accesskit::NodeId>) {
+    let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar is made").id);
+    let ctx = h.app.ui_ctx.clone();
+    let widen = Action::set_column_steps(panel.clone(), steps);
+    crate::panel_docking::apply(&mut h.app, ctx.as_ref(), vec![widen]).expect("the toolbar takes the columns");
+    h.frames(15);
+    let window = crate::panel_docking::layout_of(&h.app.ui).location(&panel).ok().and_then(|l| l.floating).expect("the toolbar floats");
+    let button = |name: &str| {
+        let shown = h.nodes.iter().find_map(|(id, node)| {
+            let b = node.bounds()?;
+            let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+            (node.label() == Some(name) && node.role() == egui::accesskit::Role::Button && window.contains(rect.center())).then_some((rect, *id))
+        });
+        shown.unwrap_or_else(|| panic!("{name} shows in {window:?}"))
+    };
+    let (rects, ids) = names.iter().map(|name| button(name)).unzip();
+    (window, rects, ids)
+}
+
+/// A toolbar made with New Toolbar that holds icon buttons widens until its tools, the Edit Toolbar button, its command
+/// buttons and the + button are one row, with tools and without; narrow, the command buttons and the + button stand
+/// under the rail's own. The buttons are the same size and keep their ids, and with them the keyboard focus, at every
+/// width. A command button that shows a label keeps a line of its own.
+#[test]
+fn a_toolbar_of_commands_widens_to_one_row() {
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    for command in ["object.group", "object.ungroup"] {
+        run(&mut h, "toolbar.addCommand", json!({"command": command, "toolbar": "Mine"}));
+    }
+    let commands = ["Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
+    let (window, row, wide) = mine_at(&mut h, 4, &commands);
+    assert!(in_one_row(window, &row), "commands alone are one row: {window:?} {row:?}");
+    assert!(row.iter().all(|button| button.size() == row[0].size()), "the buttons are the same size: {row:?}");
+    let (window, square, two) = mine_at(&mut h, 2, &commands);
+    assert!(in_one_row(window, &square[1..3]), "in two columns the commands share a line: {window:?} {square:?}");
+    assert!(square[3].top() >= square[2].bottom(), "and the + button follows them on the next: {square:?}");
+    let (window, column, narrow) = mine_at(&mut h, 1, &commands);
+    assert!(in_one_column(window, &column), "narrow, they are one column: {window:?} {column:?}");
+    assert!(wide == two && two == narrow, "the buttons keep their ids at every width: {wide:?} {two:?} {narrow:?}");
+
+    run(&mut h, "toolbar.addTool", json!({"tool": "zoom", "toolbar": "Mine"}));
+    let all = ["Zoom Tool", "Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
+    let (window, row, _) = mine_at(&mut h, 5, &all);
+    assert!(in_one_row(window, &row), "the commands follow the tool in one row: {window:?} {row:?}");
+
+    run(&mut h, "toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Group"}));
+    let (_, labeled, _) = mine_at(&mut h, 5, &all);
+    assert!(labeled[2].top() >= labeled[1].bottom(), "a button with a label stands under the tools: {labeled:?}");
+    assert!((labeled[3].top() - labeled[4].top()).abs() < 0.5, "the + button shares the line of the icon before it: {labeled:?}");
+}
+
+/// With User Interface › Torn-Off Tool Groups in a Row on, a group torn off the Tools panel opens as one row of its
+/// tools in a window wider than it is tall; off, as one column. A strip already open keeps its layout when the
+/// preference changes, and the next tear-off follows the preference.
+#[test]
+fn a_torn_off_group_opens_in_a_row_under_the_preference() {
+    let mut h = settled();
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    h.frames(15);
+    let (window, column) = pen_strip(&h);
+    assert_eq!(column.len(), pen_tools(&h), "the Pen strip shows its group's tools: {column:?}");
+    assert!(in_one_column(window, &column), "off, the strip is a column: {window:?} {column:?}");
+    let last = column[column.len() - 1];
+    assert!(window.bottom() - last.bottom() < last.height(), "the window ends under the last tool, with no empty room: {window:?} {last:?}");
+
+    pref(&mut h, "toolStripsInRow", json!(true));
+    h.frames(15);
+    let (window, kept) = pen_strip(&h);
+    assert_eq!(kept.len(), column.len(), "the open strip keeps its tools");
+    assert!(in_one_column(window, &kept), "the open strip keeps its column: {kept:?}");
+
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": false}));
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    h.frames(15);
+    let (window, row) = pen_strip(&h);
+    assert_eq!(row.len(), column.len(), "the row shows every tool of the group");
+    assert!(in_one_row(window, &row), "on, the strip is a row: {window:?} {row:?}");
+    assert!(window.width() > window.height(), "the window fits the row: {window:?}");
+
+    // Off again, the row stays, also when it hides and shows with the Tools panel; a new tear-off is a column.
+    pref(&mut h, "toolStripsInRow", json!(false));
+    for shown in [false, true] {
+        crate::toolbar::set_shown(&mut h.app, shown);
+        h.frames(15);
+    }
+    let (window, kept) = pen_strip(&h);
+    assert_eq!(kept.len(), row.len(), "the row keeps its tools");
+    assert!(in_one_row(window, &kept), "the open strip keeps its row: {window:?} {kept:?}");
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": false}));
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    h.frames(15);
+    let (window, column) = pen_strip(&h);
+    assert_eq!(column.len(), row.len(), "the column shows every tool of the group");
+    assert!(in_one_column(window, &column), "off again, a new strip is a column: {window:?} {column:?}");
+}
+
+/// A group dragged off its flyout by the tear-off bar follows the preference too, and the strip follows the held press.
+#[test]
+fn a_group_dragged_off_its_flyout_opens_in_a_row_under_the_preference() {
+    let mut h = settled();
+    pref(&mut h, "toolStripsInRow", json!(true));
+    h.frames(2);
+    let pen = h.named("Pen Tool", egui::accesskit::Role::Button).expect("the Tools panel shows the Pen tool").center();
+    h.frame(vec![Event::PointerMoved(pen), button(pen, true)]);
+    h.frames(20);
+    h.frame(vec![button(pen, false)]);
+    h.frames(2);
+    let bar = h.named("Tear Off Group", egui::accesskit::Role::Button).expect("the held press opens the flyout").center();
+    let drop = h.canvas().center();
+    h.drag(bar, drop);
+    h.frames(15);
+    let (window, row) = pen_strip(&h);
+    assert_eq!(row.len(), pen_tools(&h), "the strip shows its group's tools: {row:?}");
+    assert!(in_one_row(window, &row), "the strip is a row: {window:?} {row:?}");
+    assert!(window.distance_to_pos(drop) < row[0].height(), "the strip follows the press to {drop:?}: {window:?}");
+}
+
 /// After each of a long series of changes in a mixed order, the replayed rail is what a fresh run shows, in every frame:
 /// with the replay audit on, a frame that would replay the rail runs it too and compares the two.
 #[test]
@@ -322,7 +746,7 @@ fn a_replayed_rail_shows_what_a_fresh_run_shows_after_mixed_changes() {
     for step in 0..80 {
         for _ in 0..=pick(2) {
             let on = pick(2) == 1;
-            let change = pick(16);
+            let change = pick(17);
             match change {
                 0 | 1 => h.app.select_tool(["pencil", "star", "rectangle", "pen", "zoom", "selection", "eyedropper"][pick(7)]),
                 2 => run(&mut h, "paint.setFill", json!({"color": (["#20c040", "#c02080", "#3050f0"][pick(3)])})),
@@ -338,6 +762,7 @@ fn a_replayed_rail_shows_what_a_fresh_run_shows_after_mixed_changes() {
                 12 => pref(&mut h, "interfaceLanguage", json!(["de", "en", "fr"][pick(3)])),
                 13 => h.app.session.last_solid = vectorcraft_color::Color::rgb(pick(10) as f32 / 10.0, 0.6, 0.9),
                 14 => pref(&mut h, "uiToolIcons", json!(["current", "classic"][pick(2)])),
+                15 => pref(&mut h, "toolIconSize", json!(["regular", "large", "extraLarge"][pick(3)])),
                 _ => h.app.ui.tools_last_used.set(slot_id("pen"), ["pen", "addAnchor", "deleteAnchor"][pick(3)].into()),
             }
         }

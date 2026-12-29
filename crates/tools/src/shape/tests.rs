@@ -316,6 +316,31 @@ fn check_drawing_spacing_gesture(id: &str) {
     }
 }
 
+/// A drawn rectangle spaces itself evenly with guide objects until the guides are hidden, before
+/// the press or during the drag.
+#[test]
+fn drawing_spacing_leaves_hidden_guide_objects_alone() {
+    let (a, b) = (Rect::new(220.0, 300.0, 260.0, 380.0), Rect::new(280.0, 300.0, 320.0, 380.0));
+    let mut doc = doc_holding_paths([craft_geom::shapes::rectangle(b)]);
+    add_guide_object(&mut doc, craft_geom::shapes::rectangle(a));
+    let (selection, paint) = (Selection::default(), paint());
+    let shown = ToolContext { drawing_spacing_guides: true, ..cx(&doc, &selection, &paint) };
+    let hidden = guides_hidden(&shown);
+    let raw = Point::new(201.0, 369.0);
+    for press in [&shown, &hidden] {
+        let mut tool = ShapeTool::new("rectangle");
+        tool.pointer(press, &PointerEvent::new(PointerKind::Down, 130.0, 311.0));
+        let mut right = |drag: &ToolContext| {
+            let [x, _, w, _] = previewed_box(&tool.pointer(drag, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y)));
+            x + w
+        };
+        let expected = if press.guides_visible { 200.0 } else { raw.x };
+        assert!((right(press) - expected).abs() < 1e-9);
+        assert!((right(&hidden) - raw.x).abs() < 1e-9, "hidden during the drag");
+        assert!((right(&shown) - 200.0).abs() < 1e-9, "20 pt from the guide object, as it is from the rectangle");
+    }
+}
+
 #[test]
 fn drawing_a_rectangle_snaps_its_moving_edge_to_an_equal_gap() {
     check_drawing_spacing_gesture("rectangle");
@@ -1321,6 +1346,43 @@ fn a_line_from_one_circle_to_another_lands_on_their_common_tangent() {
     assert!(t.tangent_line.line().is_none() && t.overlays(&c).is_empty());
 }
 
+/// A line's ends move onto the common tangent of two circles only while neither is a guide object
+/// hidden with the guides, before the press or during the drag.
+#[test]
+fn a_line_takes_no_tangent_of_hidden_guide_objects() {
+    let (left, right) = (circle(Point::new(100.0, 250.0), 40.0), circle(Point::new(300.0, 250.0), 60.0));
+    let (s, p) = (Selection::default(), paint());
+    let (press, to) = (Point::new(100.0, 210.0), Point::new(294.5, 190.9));
+    let begin = |down: &ToolContext| {
+        let mut t = ShapeTool::new("lineSegment");
+        t.pointer(down, &PointerEvent::new(PointerKind::Down, press.x, press.y));
+        t.pointer(down, &PointerEvent::new(PointerKind::Drag, 200.0, 200.0));
+        t
+    };
+    let tangent = |t: &mut ShapeTool, drag: &ToolContext| {
+        t.pointer(drag, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        t.tangent_line.line().is_some()
+    };
+    for (art, guide, destination) in [(&left, &right, true), (&right, &left, false)] {
+        let mut d = doc_with_paths(vec![art.clone()]);
+        add_guide_object(&mut d, guide.clone());
+        let shown = cx(&d, &s, &p);
+        let hidden = guides_hidden(&shown);
+        let mut t = begin(&shown);
+        assert!(tangent(&mut t, &shown));
+        assert!(!tangent(&mut t, &hidden), "hidden during the drag");
+        assert!(tangent(&mut t, &shown), "shown again during the drag");
+        let mut t = begin(&hidden);
+        assert!(!tangent(&mut t, &hidden), "hidden before the press");
+        assert_eq!(tangent(&mut t, &shown), destination, "shown during the drag");
+    }
+    // Nor does a hidden guide object nearer the press than a circle of the art take its place.
+    let mut d = doc_with_paths(vec![circle(Point::new(100.0, 250.0), 40.5), right]);
+    add_guide_object(&mut d, left);
+    let hidden = guides_hidden(&cx(&d, &s, &p));
+    assert!(tangent(&mut begin(&hidden), &hidden));
+}
+
 /// The tangent of a turned ellipse and a circle, against the ellipse's own closed form: the
 /// support value of the ellipse x = c + M u (|u| = 1) along n is c · n + |Mᵀ n|, touched at
 /// c + M Mᵀ n / |Mᵀ n|; the outer tangents are the n where it equals the circle's c₂ · n + r.
@@ -1457,6 +1519,27 @@ fn a_line_near_the_second_path_takes_the_tangent_touching_it_nearest() {
     assert!((a - on_a).hypot() < 0.15 && (b - on_b).hypot() < 0.15, "{a:?} {b:?}, want {on_a:?} {on_b:?}");
 }
 
+/// The common tangent of a circle and an ellipse that a blend draws turned touches the ellipse where
+/// it is drawn, whichever of the two the line starts on.
+#[test]
+fn a_line_takes_the_tangent_of_a_turned_blend_key_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = doc_with_paths(vec![circle(Point::new(300.0, 100.0), 40.0)]);
+    // Stored 80 wide and 40 high about (100, 100), drawn 40 wide and 80 high.
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(60.0, 80.0, 140.0, 120.0));
+    let key = Node::path(d.alloc_id(), ellipse, Appearance::default_art());
+    add_turned_blend_key(&mut d, key);
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let (on_ellipse, on_circle) = (Point::new(100.0, 60.0), Point::new(300.0, 60.0));
+    // 30° round from the top of each.
+    let (from_ellipse, from_circle) = (Point::new(110.0, 100.0 - 20.0 * 3f64.sqrt()), Point::new(280.0, 100.0 - 20.0 * 3f64.sqrt()));
+    for (press, start, end) in [(from_ellipse, on_ellipse, on_circle), (from_circle, on_circle, on_ellipse)] {
+        let ((a, b), _) = line_drag(&c, press, Point::new(200.0, 50.0), end + Vec2::new(0.4, 0.4), Mods::default());
+        assert!((a - start).hypot() < 0.05 && (b - end).hypot() < 0.05, "{a:?} {b:?}, want {start:?} {end:?}");
+    }
+}
+
 /// No tangent snap when the second path bends inward somewhere (a crescent), or when the press
 /// snapped to an anchor of other art lying beside the first circle: the start stays where the
 /// press put it.
@@ -1543,12 +1626,12 @@ fn a_shape_tool_drags_the_selected_shapes_widgets() {
     }
     // Line Segment draws from a widget, as it always did.
     let mut t = ShapeTool::new("lineSegment");
-    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::Crosshair);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::LineSegment);
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 130.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
     // A whole live ellipse's pie widgets sit 12 px right of (300, 150).
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert_eq!(t.cursor(&c, Point::new(312.0, 150.0), Mods::default()), Cursor::ArrowHollow);
@@ -1598,7 +1681,7 @@ fn a_shape_tool_drags_a_polygons_side_widget() {
         assert!(!t.busy(), "{tool}");
     }
     let mut t = ShapeTool::new("lineSegment");
-    assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::Crosshair);
+    assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::LineSegment);
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, w.at.x, w.at.y));
     let a = t.pointer(&c, &down(25.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
@@ -1665,7 +1748,7 @@ fn hidden_shape_widgets_do_not_answer_a_shape_tool() {
     let xf = Affine::translate((100.0, 100.0));
     let p = paint();
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1721,7 +1804,7 @@ fn a_tool_switch_cancels_a_widget_drag() {
     };
     let xf = Affine::translate((100.0, 100.0));
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1837,7 +1920,7 @@ fn a_double_click_on_a_corner_widget_shows_the_transform_panel() {
     let mut t = ShapeTool::new("rectangle");
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y)).is_empty());
     // A live ellipse's pie widget, 12 px right of (300, 150), is not a corner widget.
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert!(double_click(&mut t, &c, Point::new(312.0, 150.0)).iter().all(Vec::is_empty));
@@ -1949,6 +2032,32 @@ fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
         let shown =
             t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
         assert_eq!(shown, ticks, "{ticks_on}");
+    }
+}
+
+/// #13044: with Smart Guides › Level Guides While Rotating on, a shape tool's turn from a corner of
+/// the selection's box that comes near putting a side of the selected triangle level takes that
+/// turn and shows a line through the side; off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(28f64.to_radians()) * (outside - centre).hypot();
+    let level = -(30f64.atan2(100.0).to_degrees());
+    for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+        let c = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, lines, "{on}");
     }
 }
 

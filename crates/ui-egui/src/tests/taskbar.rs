@@ -20,183 +20,9 @@ use crate::canvas::task_bar::{Offer, chip_paints, images_with_other_art, offered
 use crate::dialogs::simplify_slider::StripKind;
 use crate::{VectorcraftApp, canvas};
 
-/// The bar's access name, as the framework's `TaskBar` gives it.
-pub(crate) const BAR: &str = "Contextual Task Bar";
+mod replay;
 
-/// The room of a canvas fixture.
-const CANVAS_ROOM: Vec2 = vec2(1000.0, 700.0);
-
-/// An app shown in a framework fixture. The fixture's closure owns what it shows, so the app lives in
-/// an `Rc<RefCell<..>>` that [`driven`] moves it into and back out of.
-pub(crate) struct Rig {
-    app: Rc<RefCell<VectorcraftApp>>,
-    /// The fixture, for the input a test sends beyond a click.
-    pub(crate) fx: Fixture,
-}
-
-impl Rig {
-    /// The shown app, for commands and reads between frames.
-    pub(crate) fn app(&self) -> RefMut<'_, VectorcraftApp> {
-        self.app.borrow_mut()
-    }
-
-    /// Runs the commands the frames since the last call fired, as the window runs them, and gives the fixture the
-    /// app's input for the next frame.
-    pub(crate) fn run_fired(&mut self) {
-        crate::testing::fixture_input(&mut self.app.borrow_mut(), &mut self.fx);
-    }
-
-    /// Frames until the app is at rest, with the commands they fired run.
-    fn settle(&mut self) -> &mut Fixture {
-        self.run_fired();
-        self.fx.settle();
-        self.run_fired();
-        &mut self.fx
-    }
-
-    /// The node named `name` once the frames have settled.
-    pub(crate) fn target(&mut self, name: &str) -> Option<Target> {
-        self.settle().by_label(name)
-    }
-
-    /// Clicks the node named `name`.
-    pub(crate) fn click(&mut self, name: &str) {
-        self.click_with(name, Modifiers::NONE);
-    }
-
-    /// Clicks the node named `name` with `mods` held.
-    pub(crate) fn click_with(&mut self, name: &str, mods: Modifiers) {
-        let target = self.target(name).unwrap_or_else(|| panic!("no node named {name:?}"));
-        self.fx.hold(mods).click(&target).hold(Modifiers::NONE);
-        self.settle();
-    }
-
-    /// The runs of text the latest frame painted, with their rects.
-    fn texts(&mut self) -> Vec<(String, Rect)> {
-        self.settle().texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
-    }
-
-    /// Where `text` is painted: a run of it, or a field's value painted as its number with the unit as the next run
-    /// on its row ("10 pt" as "10" then "pt").
-    fn painted(&mut self, text: &str) -> Vec<Rect> {
-        let texts = self.texts();
-        let unit_after = |r: &Rect, unit: &str| {
-            texts
-                .iter()
-                .filter(|(_, u)| u.left() >= r.right() && (u.center().y - r.center().y).abs() < 4.0)
-                .min_by(|a, b| a.1.left().total_cmp(&b.1.left()))
-                .is_some_and(|(t, _)| t == unit)
-        };
-        // "10 pt" and "360°": the number, then its unit.
-        let split = text.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ',' | '-'))).map(|i| (&text[..i], text[i..].trim()));
-        let parts = split.filter(|(number, unit)| !number.is_empty() && !unit.is_empty());
-        texts.iter().filter(|(t, r)| t == text || parts.is_some_and(|(number, unit)| t == number && unit_after(r, unit))).map(|(_, r)| *r).collect()
-    }
-
-    fn has_text(&mut self, text: &str) -> bool {
-        !self.painted(text).is_empty()
-    }
-
-    fn count_text(&mut self, text: &str) -> usize {
-        self.painted(text).len()
-    }
-
-    /// Clicks the first painted run of `text`, or with `last` the last: an open list is painted after the
-    /// closed menu that shows the same name.
-    fn click_text(&mut self, text: &str, last: bool) {
-        let centers: Vec<Pos2> = self.painted(text).iter().map(Rect::center).collect();
-        let at = if last { centers.last() } else { centers.first() };
-        let at = *at.unwrap_or_else(|| panic!("no `{text}` painted"));
-        self.fx.click_at(at);
-        self.settle();
-    }
-
-    /// Where the field painted right of `label`, on its row, centers.
-    fn field_after(&mut self, label: &str) -> Pos2 {
-        let texts = self.texts();
-        let l = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no `{label}` in {texts:?}")).1;
-        texts
-            .iter()
-            // Tops, not centres: a label's painted rect can reach below its row.
-            .filter(|(_, r)| r.left() > l.right() && (r.top() - l.top()).abs() < 8.0)
-            .min_by(|a, b| a.1.left().total_cmp(&b.1.left()))
-            .unwrap_or_else(|| panic!("no field after `{label}` in {texts:?}"))
-            .1
-            .center()
-    }
-
-    /// Types `value` into the field painting `field` and presses Enter.
-    fn type_into(&mut self, field: &str, value: &str) {
-        // The first in reading order: the frame paints the fields in an order of its own.
-        let first = self.painted(field).into_iter().min_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
-        let at = first.unwrap_or_else(|| panic!("no `{field}` painted")).center();
-        self.enter_value(at, value);
-    }
-
-    fn enter_value(&mut self, at: Pos2, value: &str) {
-        self.fx.click_at(at);
-        // A click on a field that already has the keyboard (a popover gives its first field the keyboard as it
-        // opens) places the caret: the whole field is selected, so the text typed replaces it.
-        self.fx.key(Key::A, Modifiers::COMMAND);
-        self.fx.type_text(value);
-        self.fx.key(Key::Enter, Modifiers::NONE);
-        self.settle();
-    }
-}
-
-/// Shows `show` in a fixture of `room` for the length of `f`; the test keeps its own `app`.
-pub(super) fn driven<R>(app: &mut VectorcraftApp, room: Vec2, show: fn(&mut VectorcraftApp, &mut Ui), f: impl FnOnce(&mut Rig) -> R) -> R {
-    let held = Rc::new(RefCell::new(std::mem::replace(app, VectorcraftApp::new(Session::new(), Default::default()))));
-    let shown = Rc::clone(&held);
-    let mut fx = Fixture::new(move |ui| show(&mut shown.borrow_mut(), ui));
-    fx.room(room);
-    crate::testing::install(fx.ctx());
-    // The window's dialog host is the fixture's, as a real window's frame gives the app its context.
-    held.borrow_mut().adopt_context(fx.ctx());
-    let mut rig = Rig { app: held, fx };
-    rig.run_fired();
-    let out = f(&mut rig);
-    rig.run_fired();
-    let Rig { app: held, fx } = rig;
-    drop(fx);
-    *app = Rc::into_inner(held).expect("the fixture's closure is gone").into_inner();
-    out
-}
-
-/// [`driven`] on the canvas.
-pub(crate) fn on_canvas<R>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Rig) -> R) -> R {
-    driven(
-        app,
-        CANVAS_ROOM,
-        |app, ui| {
-            canvas::show(app, ui);
-        },
-        f,
-    )
-}
-
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
-fn id(v: serde_json::Value) -> u64 {
-    v["id"].as_u64().unwrap()
-}
-
-fn kind(app: &VectorcraftApp, id: u64) -> NodeKind {
-    app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind.clone()
-}
-
-fn select(app: &mut VectorcraftApp, ids: &[u64]) {
-    app.run("select.set", json!({"ids": ids})).unwrap();
-}
-
-/// Clicks the canvas's node named `name`.
-pub(crate) fn click(app: &mut VectorcraftApp, name: &str) {
-    on_canvas(app, |rig| rig.click(name));
-}
+include!("../tests/support/tests/taskbar.rs");
 
 /// The bar's offer once the canvas is laid out.
 pub(crate) fn offer(app: &mut VectorcraftApp) -> Option<Offer> {
@@ -218,12 +44,6 @@ fn offers(o: &Offer, what: &str) -> bool {
 
 fn names_of(o: &Offer) -> Vec<&str> {
     o.actions.iter().map(|a| a.0).chain(o.chips.iter().map(|c| c.id(o.shape.is_some()))).chain(o.listed.iter().filter_map(|l| l.1)).collect()
-}
-
-/// Turns the bar's action or chip `action` on or off (`window.taskBar.actions`).
-fn show_action(app: &mut VectorcraftApp, action: &str, visible: bool) {
-    let r = app.run("window.taskBar.actions", json!({"action": action, "visible": visible})).unwrap();
-    assert_eq!(r, json!({"action": action, "visible": visible}));
 }
 
 /// A table row: a setup, and what the bar then offers (`None`: no bar).
@@ -290,28 +110,8 @@ fn check(rows: Vec<Row>) {
     }
 }
 
-fn two_shapes(app: &mut VectorcraftApp) -> [u64; 2] {
-    let a = id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 120, "height": 100})).unwrap());
-    let b = id(app.run("shape.ellipse", json!({"x": 70, "y": 60, "width": 50, "height": 50})).unwrap());
-    [a, b]
-}
-
 fn open_line(app: &mut VectorcraftApp) -> u64 {
     id(app.run("path.create", json!({"anchors": [{"x": 50, "y": 200}, {"x": 150, "y": 80}, {"x": 250, "y": 200}]})).unwrap())
-}
-
-fn compound(app: &mut VectorcraftApp) -> u64 {
-    let ids = two_shapes(app);
-    select(app, &ids);
-    id(app.run("object.compoundPath.make", json!({})).unwrap())
-}
-
-fn clipping_group(app: &mut VectorcraftApp) -> u64 {
-    let ids = two_shapes(app);
-    select(app, &ids);
-    let g = id(app.run("object.clippingMask.make", json!({})).unwrap());
-    select(app, &[g]);
-    g
 }
 
 /// Type on a path, along an open line or around a closed circle.
@@ -328,54 +128,6 @@ fn thread(app: &mut VectorcraftApp, t: u64) {
     select(app, &[t, frame]);
     app.run("text.thread.create", json!({})).unwrap();
     select(app, &[t]);
-}
-
-/// Places a 2 by 2 pixel image from `dir` and returns its id.
-fn place_image(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
-    place_tile(app, dir, false)
-}
-
-/// Places a 2 by 2 pixel image from `dir`, `link`ed or embedded, and returns its id.
-fn place_tile(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder, link: bool) -> u64 {
-    let raw = [0u8, 128, 255, 255].repeat(4);
-    let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
-    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-    let path = dir.file("tile.png", &png);
-    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.run("file.place", json!({"path": path, "link": link})).unwrap();
-    let img = app.session.active().unwrap().selection.objects[0].0;
-    assert!(matches!(kind(app, img), NodeKind::Image(im) if im.link.is_some() == link));
-    img
-}
-
-/// Gives `app` a file service that can ask for a file, as the desktop's does, and returns it.
-fn can_pick(app: &mut VectorcraftApp) -> std::sync::Arc<craft::host::ScriptedFiles> {
-    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
-    crate::tests::picks::install_files(app, files.clone());
-    files
-}
-
-/// Saves a document holding a rectangle in `dir`, places it linked in the document that was active and
-/// returns the placed document's id.
-fn place_document(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
-    let path = dir.join("badge.vectorcraft").to_string_lossy().into_owned();
-    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    app.run("document.save", json!({ "path": path })).unwrap();
-    app.run("file.close", json!({})).unwrap();
-    app.run("file.place", json!({"path": path, "link": true})).unwrap();
-    let placed = app.session.active().unwrap().selection.objects[0].0;
-    assert!(matches!(kind(app, placed), NodeKind::PlacedDocument(_)));
-    placed
-}
-
-/// An image selected with a new ellipse.
-fn image_with_art(app: &mut VectorcraftApp) {
-    let dir = crate::tests_folder::Folder::new("ui-taskbar-rows");
-    let img = place_image(app, &dir);
-    let shape = id(app.run("shape.ellipse", json!({"x": 150, "y": 100, "width": 60, "height": 60})).unwrap());
-    select(app, &[img, shape]);
 }
 
 /// Whether the bar offers Make Clipping Mask, worked out by counting the selected images: some of
@@ -403,17 +155,6 @@ fn anchors(app: &VectorcraftApp, id: u64) -> Vec<craft_geom::Anchor> {
     }
 }
 
-fn live(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::LiveShape {
-    match kind(app, id) {
-        NodeKind::Path { live: Some(l), .. } => *l,
-        k => panic!("not a live shape: {k:?}"),
-    }
-}
-
-fn locked(app: &VectorcraftApp, id: u64) -> bool {
-    app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked
-}
-
 /// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows.
 const SHAPE_TOOLS: [(&str, &str); 5] = [
     ("rectangle", "Rectangle Properties:"),
@@ -439,31 +180,6 @@ fn drag_with(app: &mut VectorcraftApp, tool: &str, from: (f64, f64), to: (f64, f
         rig.fx.release_at(b);
         shown_mid_drag
     })
-}
-
-/// Point type "Hello" at 20 pt, made with `tool` and edited by it as after a click with it.
-fn edited_type(app: &mut VectorcraftApp, tool: &str) -> u64 {
-    app.run("tool.select", json!({ "tool": tool })).unwrap();
-    let t = id(app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap());
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    assert!(crate::panels::character::text_editing(app).is_some(), "{tool} edits the type");
-    t
-}
-
-/// The size of each run of type `t`, with its text.
-fn sizes(app: &VectorcraftApp, t: u64) -> Vec<(String, f64)> {
-    match kind(app, t) {
-        NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.size)).collect(),
-        k => panic!("{k:?}"),
-    }
-}
-
-/// Type selected with the Selection tool, so the bar shows its Font Size beside the font controls; its id.
-fn type_with_a_size_list(app: &mut VectorcraftApp) -> u64 {
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let t = id(app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap());
-    select(app, &[t]);
-    t
 }
 
 /// Opens the bar's Font Size presets with Alt+Down in the size field.
@@ -912,6 +628,33 @@ fn tools_offer_their_bar_or_none() {
         &["fill", "stroke", "recolor", "lock", "duplicate", "editPath", "offsetPath", "simplify", "smooth"],
     ));
     rows.push(row("the Smooth tool with a path and a line", smooth(|p, l, _| vec![p, l]), &["fidelity"], &[]));
+    // The Free Transform and Dimension tools' bars show the tool's own options for any selection. The Objects on Path
+    // tool shows none for art that is not an Objects on Path group.
+    const OPTION_BARS: [(&str, &[&str]); 3] =
+        [("freeTransform", &["constrain", "transformMode"]), ("dimension", &["dimensionType", "dimensionToolOptions"]), ("objectsOnPath", &[])];
+    for (tool, options) in OPTION_BARS {
+        for (what, pick) in picks {
+            let case = format!("the {tool} tool with {what}");
+            let setup = move |app: &mut VectorcraftApp| {
+                let s = scene(app);
+                app.run("tool.select", json!({ "tool": tool })).unwrap();
+                select(app, &pick(&s));
+            };
+            if what == "nothing" || options.is_empty() {
+                rows.push(without(case, setup));
+            } else {
+                rows.push(
+                    row(
+                        case,
+                        setup,
+                        options,
+                        &["fill", "stroke", "recolor", "lock", "duplicate", "editPath", "group", "detachFromPath", "expandObjectsOnPath"],
+                    )
+                    .fonts(false),
+                );
+            }
+        }
+    }
     // A blank canvas offers Draw and Place Image under a selection tool; ruler guides are not artwork.
     for tool in ["selection", "directSelection", "groupSelection"] {
         rows.push(row(
@@ -1237,85 +980,6 @@ fn rearrange_is_not_placed_by_a_press_on_a_panel_over_the_canvas() {
     assert_eq!(undo_steps(&app), steps + 1);
 }
 
-#[test]
-fn clicking_an_action_runs_it() {
-    let mut app = app();
-    let line = id(app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap());
-    select(&mut app, &[line]);
-    click(&mut app, "Join");
-    assert!(matches!(kind(&app, line), NodeKind::Path { path, .. } if path.is_closed()));
-    click(&mut app, "Edit Path");
-    assert_eq!(app.session.tool_id(), "directSelection");
-    assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(line)]);
-
-    let mut app = self::app();
-    compound(&mut app);
-    click(&mut app, "Release Compound Path");
-    let st = app.session.active().unwrap();
-    assert_eq!(st.selection.objects.len(), 2, "the paths come apart, selected");
-    assert!(st.selection.objects.iter().all(|i| matches!(st.doc.node(*i).unwrap().kind, NodeKind::Path { .. })));
-
-    let mut app = self::app();
-    let g = clipping_group(&mut app);
-    click(&mut app, "Release Clipping Mask");
-    assert!(app.session.active().unwrap().doc.node(NodeId(g)).is_none(), "the generated wrapper is removed");
-    app.run("edit.undo", json!({})).unwrap();
-    assert!(matches!(kind(&app, g), NodeKind::Group { clip: true, .. }));
-
-    let mut app = self::app();
-    image_with_art(&mut app);
-    click(&mut app, "Make Clipping Mask");
-    let st = app.session.active().unwrap();
-    assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::Group { clip: true, .. }));
-}
-
-/// A selected placed document's Edit Original opens its file as a document of its own, and Embed embeds it with the
-/// Links panel's report; a linked image's Embed embeds its pixels.
-#[test]
-fn the_link_actions_run_on_the_selected_file() {
-    let dir = crate::tests_folder::Folder::new("ui-taskbar-link-actions");
-    let mut app = app();
-    let placed = place_document(&mut app, &dir);
-    let tabs = app.session.documents().len();
-    click(&mut app, "Edit Original");
-    assert_eq!(app.session.documents().len(), tabs + 1, "the placed file opens in a tab of its own");
-    app.run("file.close", json!({})).unwrap();
-    select(&mut app, &[placed]);
-    click(&mut app, "Embed");
-    assert!(app.session.active().unwrap().doc.node(NodeId(placed)).is_none_or(|n| !matches!(n.kind, NodeKind::PlacedDocument(_))));
-    assert!(app.ui.status.starts_with("Embedded 1 linked file"), "the Links panel's report: {}", app.ui.status);
-
-    let mut app = self::app();
-    let img = place_tile(&mut app, &dir, true);
-    click(&mut app, "Embed");
-    assert!(matches!(kind(&app, img), NodeKind::Image(im) if im.link.is_none()));
-    assert_eq!(app.ui.status, "Embedded 1 image");
-}
-
-/// Relink… opens the Links panel's Relink dialog on the selected image, linked or embedded, or placed document.
-#[test]
-fn relink_opens_the_relink_dialog_on_the_selected_file() {
-    let dir = crate::tests_folder::Folder::new("ui-taskbar-relink");
-    let relink_ids = |app: &VectorcraftApp| {
-        crate::tests::picks::open_dialogs(app)
-            .into_iter()
-            .find(|d| d.key.as_deref() == Some("relink"))
-            .and_then(|d| d.fields)
-            .map(|f| f["ids"].clone())
-    };
-    for (case, linked) in [("a linked image", Some(true)), ("an embedded image", Some(false)), ("a placed document", None)] {
-        let mut app = app();
-        can_pick(&mut app);
-        let id = match linked {
-            Some(link) => place_tile(&mut app, &dir, link),
-            None => place_document(&mut app, &dir),
-        };
-        assert_eq!(relink_ids(&app), None, "{case}: no Relink dialog before the click");
-        click(&mut app, "Relink…");
-        assert_eq!(relink_ids(&app), Some(json!([id])), "{case}: Relink opens on the selected object");
-    }
-}
-
 /// The early-exit walk gives the count's answer for every selection: empty, one object, paths only,
 /// images only, images with paths or type, an id selected twice, anchors picked out, and ids with no
 /// object.
@@ -1421,9 +1085,19 @@ fn direct_selection_smooth_opens_the_smooth_slider() {
         if name != "Smooth" {
             continue;
         }
-        // Confirmed, the slider smooths the path as one undo step, which is not the anchor convert.
+        // Opening Smooth starts at level 0 (untouched), so confirming immediately records no undo step.
         on_canvas(&mut app, |rig| {
             rig.click(name);
+            rig.fx.key(Key::Enter, Modifiers::NONE);
+            rig.fx.settle();
+            assert!(!is_open(&rig.app(), name), "Enter closes the {name} slider");
+        });
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "confirming at level 0 records no undo step");
+        assert_eq!(anchors(&app, line), before, "opening and confirming at level 0 leaves the path untouched");
+        // After applying Auto-Smooth and confirming, the slider smooths the path as one undo step.
+        on_canvas(&mut app, |rig| {
+            rig.click(name);
+            rig.click("Auto-Smooth");
             rig.fx.key(Key::Enter, Modifiers::NONE);
             rig.fx.settle();
             assert!(!is_open(&rig.app(), name), "Enter keeps the {name} slider's result");
@@ -1435,229 +1109,6 @@ fn direct_selection_smooth_opens_the_smooth_slider() {
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(anchors(&app, line), before, "undo restores the path");
     }
-}
-
-/// A basic shape shows Shape Properties in place of Lock, under its own heading; the button doesn't
-/// lock the shape.
-#[test]
-fn a_basic_shape_shows_its_properties_in_place_of_lock() {
-    let mut app = app();
-    let shapes = [
-        (id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Rectangle Properties:"),
-        (id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Ellipse Properties:"),
-        (id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap()), "Polygon Properties:"),
-        (id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40})).unwrap()), "Star Properties:"),
-    ];
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    for (shape, heading) in shapes {
-        select(&mut app, &[shape]);
-        on_canvas(&mut app, |rig| {
-            assert!(!rig.has_text(heading), "the popup starts closed");
-            rig.click("Shape Properties");
-            assert!(rig.has_text(heading), "{heading}");
-        });
-        assert!(!locked(&app, shape), "the button doesn't lock the shape");
-    }
-}
-
-/// The popup's fields edit the shape through `object.setLiveShape`, and Undo restores it.
-#[test]
-fn the_shape_properties_popup_edits_the_shape() {
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let corners = |app: &VectorcraftApp, id: u64| match live(app, id) {
-        vectorcraft_doc::LiveShape::Rectangle { radii, .. } => radii,
-        l => panic!("{l:?}"),
-    };
-    let rect = id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60, "radius": 10})).unwrap());
-    select(&mut app, &[rect]);
-    let edit = |app: &mut VectorcraftApp, field: &str, value: &str| {
-        on_canvas(app, |rig| {
-            rig.click("Shape Properties");
-            rig.type_into(field, value);
-        })
-    };
-    edit(&mut app, "10 pt", "20");
-    assert_eq!(corners(&app, rect), [20.0; 4]);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(corners(&app, rect), [10.0; 4]);
-
-    let ellipse = id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap());
-    select(&mut app, &[ellipse]);
-    let pie = |app: &VectorcraftApp| match live(app, ellipse) {
-        vectorcraft_doc::LiveShape::Ellipse { pie, .. } => pie,
-        l => panic!("{l:?}"),
-    };
-    edit(&mut app, "360°", "180");
-    assert_eq!(pie(&app), (0.0, 180.0));
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(pie(&app), (0.0, 360.0));
-
-    let polygon = id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap());
-    select(&mut app, &[polygon]);
-    let sides = |app: &VectorcraftApp| match live(app, polygon) {
-        vectorcraft_doc::LiveShape::Polygon { sides, .. } => sides,
-        l => panic!("{l:?}"),
-    };
-    edit(&mut app, "6", "5");
-    assert_eq!(sides(&app), 5);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(sides(&app), 6);
-
-    let star = id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 7})).unwrap());
-    select(&mut app, &[star]);
-    let star_shape = |app: &VectorcraftApp| match live(app, star) {
-        vectorcraft_doc::LiveShape::Star { r1, r2, points, .. } => (points, r1, r2),
-        l => panic!("{l:?}"),
-    };
-    let undo = app.session.active().unwrap().history.undo.len();
-    edit(&mut app, "7", "9");
-    assert_eq!(star_shape(&app), (9, 40.0, 20.0), "Points");
-    on_canvas(&mut app, |rig| {
-        rig.click("Shape Properties");
-        let ratio = rig.field_after("Ratio");
-        rig.enter_value(ratio, "0.25");
-    });
-    assert_eq!(star_shape(&app), (9, 40.0, 10.0), "Ratio");
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2, "one undo step each");
-    app.run("edit.undo", json!({})).unwrap();
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(star_shape(&app), (7, 40.0, 20.0));
-}
-
-/// The popup stays open while a polygon's Corner dropdown is open, so a corner type can be picked from it.
-#[test]
-fn the_shape_properties_popup_keeps_its_corner_dropdown() {
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let polygon = id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap());
-    select(&mut app, &[polygon]);
-    on_canvas(&mut app, |rig| {
-        rig.click("Shape Properties");
-        rig.click_text("Round", false);
-        assert!(rig.has_text("Polygon Properties:") && rig.has_text("Chamfer"), "the popup and its dropdown");
-        rig.click_text("Chamfer", false);
-    });
-    let vectorcraft_doc::LiveShape::Polygon { kinds, .. } = live(&app, polygon) else { panic!("not a polygon") };
-    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == craft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
-}
-
-/// A rectangle's Corner menu in the popup sets the kind of all four corners in one undo step while
-/// Corner Radius is linked; picking the kind they already have adds no step. Unlinked, each corner's
-/// menu sets that corner alone.
-#[test]
-fn the_shape_properties_popup_changes_a_rectangle_corner_type() {
-    use craft_geom::shapes::CornerKind::{Chamfer, Round};
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
-    let rect = id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60, "radius": 10})).unwrap());
-    select(&mut app, &[rect]);
-    let kinds = |app: &VectorcraftApp| match live(app, rect) {
-        vectorcraft_doc::LiveShape::Rectangle { kinds, radii, .. } => (kinds, radii),
-        l => panic!("{l:?}"),
-    };
-    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
-    on_canvas(&mut app, |rig| {
-        rig.click("Shape Properties");
-        let before = steps(&rig.app());
-        rig.click_text("Round", false);
-        rig.click_text("Chamfer", true);
-        assert_eq!(kinds(&rig.app()), ([Chamfer; 4], [10.0; 4]), "all four corners, radii kept");
-        assert_eq!(steps(&rig.app()), before + 1, "one undo step");
-        // The list is open: its Chamfer row shows as well as the closed menu's, and the pick closes it.
-        rig.click_text("Chamfer", false);
-        assert_eq!(rig.count_text("Chamfer"), 2);
-        assert!(rig.has_text("Inverted Round"));
-        rig.click_text("Chamfer", true);
-        // The closed list fades out on the clock.
-        rig.fx.advance(1.0);
-        assert!(!rig.has_text("Inverted Round"), "the pick closes the list");
-        assert_eq!(steps(&rig.app()), before + 1, "the same kind adds no undo step");
-
-        rig.app().run("prefs.set", json!({"key": "singleCornerRadius", "value": false})).unwrap();
-        assert_eq!(rig.count_text("Chamfer"), 4);
-        // The first menu is the top left corner's.
-        rig.click_text("Chamfer", false);
-        rig.click_text("Round", true);
-        assert_eq!(kinds(&rig.app()), ([Round, Chamfer, Chamfer, Chamfer], [10.0; 4]));
-        assert_eq!(steps(&rig.app()), before + 2);
-        rig.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(kinds(&rig.app()).0, [Chamfer; 4]);
-    });
-}
-
-/// The Transform panel in a room `width` points wide.
-fn on_transform<R>(app: &mut VectorcraftApp, width: f32, f: impl FnOnce(&mut Rig) -> R) -> R {
-    driven(
-        app,
-        vec2(width, 700.0),
-        |app, ui| {
-            crate::panels::transform::show(app, ui);
-        },
-        f,
-    )
-}
-
-/// With several rectangles selected, the linked Corner menu sets the kind on every corner of each of
-/// them, also when the rectangle the panel shows already has it, and leaves a selected polygon as it is.
-#[test]
-fn the_linked_corner_menu_sets_every_selected_rectangle() {
-    use craft_geom::shapes::CornerKind::{Chamfer, Round};
-    let mut app = app();
-    app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
-    let a = id(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 60, "radius": 8})).unwrap());
-    let b = id(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 80, "height": 60, "radius": 8})).unwrap());
-    let polygon = id(app.run("shape.polygon", json!({"cx": 200, "cy": 200, "radius": 40, "sides": 6})).unwrap());
-    app.run("object.setLiveShape", json!({"ids": [a], "kind": "chamfer"})).unwrap();
-    select(&mut app, &[a, b, polygon]);
-    let kinds = |app: &VectorcraftApp, id: u64| match live(app, id) {
-        vectorcraft_doc::LiveShape::Rectangle { kinds, .. } => kinds,
-        l => panic!("{l:?}"),
-    };
-    let steps = app.session.active().unwrap().history.undo.len();
-    on_transform(&mut app, 300.0, |rig| {
-        rig.click_text("Chamfer", false);
-        rig.click_text("Chamfer", true);
-    });
-    assert_eq!((kinds(&app, a), kinds(&app, b)), ([Chamfer; 4], [Chamfer; 4]));
-    let vectorcraft_doc::LiveShape::Polygon { kinds: sides, .. } = live(&app, polygon) else { panic!("not a polygon") };
-    assert!(sides.iter().all(|k| *k == Round), "the polygon keeps its corners: {sides:?}");
-    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1, "one undo step");
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(kinds(&app, b), [Round; 4]);
-}
-
-/// Unlinked, a corner's radius field rounds that corner of each selected rectangle and leaves a
-/// selected polygon as it is.
-#[test]
-fn an_unlinked_corner_radius_leaves_other_selected_shapes() {
-    let mut app = app();
-    app.run("prefs.set", json!({"key": "singleCornerRadius", "value": false})).unwrap();
-    let rect = id(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 60, "radius": 7})).unwrap());
-    let polygon = id(app.run("shape.polygon", json!({"cx": 200, "cy": 200, "radius": 40, "sides": 6})).unwrap());
-    select(&mut app, &[rect, polygon]);
-    // The top left corner's field is the first that shows the radius.
-    on_transform(&mut app, 300.0, |rig| rig.type_into("7 pt", "15"));
-    let vectorcraft_doc::LiveShape::Rectangle { radii, .. } = live(&app, rect) else { panic!("not a rectangle") };
-    assert_eq!(radii, [15.0, 7.0, 7.0, 7.0]);
-    let vectorcraft_doc::LiveShape::Polygon { radii, .. } = live(&app, polygon) else { panic!("not a polygon") };
-    assert!(radii.iter().all(|r| *r == 0.0), "the polygon keeps its corners: {radii:?}");
-}
-
-/// Unlinked, the four corner rows keep their Corner menus inside a panel at its narrowest.
-#[test]
-fn the_unlinked_corner_menus_fit_a_narrow_panel() {
-    let mut app = app();
-    app.run("prefs.set", json!({"key": "singleCornerRadius", "value": false})).unwrap();
-    let rect = id(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 60, "radius": 8})).unwrap());
-    app.run("object.setLiveShape", json!({"ids": [rect], "kind": "invertedRound"})).unwrap();
-    select(&mut app, &[rect]);
-    let width = 220.0;
-    let texts = on_transform(&mut app, width, |rig| rig.texts());
-    let menus: Vec<_> = texts.iter().filter(|(t, _)| t.starts_with("Inverted")).collect();
-    assert_eq!(menus.len(), 4, "{texts:?}");
-    assert!(menus.iter().all(|(_, r)| r.right() <= width), "{menus:?}");
 }
 
 /// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill, Stroke and Shape Properties
@@ -1740,73 +1191,71 @@ fn shape_tool_bar_retargets_after_another_shape_and_undo() {
     assert_eq!(app.session.tool_id(), "directSelection");
 }
 
-/// The Smooth tool's Fidelity field sets the tool's Fidelity, and Tool Options… opens the tool's
-/// options.
-#[test]
-fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
-    let mut app = app();
-    let path = id(app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 120, "height": 80})).unwrap());
-    select(&mut app, &[path]);
-    app.run("tool.select", json!({"tool": "smooth"})).unwrap();
-    on_canvas(&mut app, |rig| {
-        assert!(rig.target("Tool Options…").is_some() && rig.target("More Options").is_some());
-        let field = rig.field_after("Fidelity:");
-        rig.enter_value(field, "7");
-    });
-    assert_eq!(app.session.tool_options()["fidelity"].as_f64(), Some(7.0));
-    assert_eq!(app.session.tool_id(), "smooth");
-    assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(path)], "the selection is kept");
-    on_canvas(&mut app, |rig| {
-        rig.click("Tool Options…");
-        let open = rig.app().dialogs().map(|d| d.with(|host| host.open_dialogs())).unwrap_or_default();
-        assert!(open.iter().any(|d| d.key.as_deref() == Some(crate::dialogs::freehand::KIND)), "the Smooth tool's options");
-    });
+/// Two squares on a line's path: their Objects on Path group, which is selected, and the squares.
+fn objects_on_path(app: &mut VectorcraftApp) -> (u64, [u64; 2]) {
+    let line = id(app.run("shape.line", json!({"x1": 40, "y1": 120, "x2": 300, "y2": 120})).unwrap());
+    let square = |app: &mut VectorcraftApp, x: u32| id(app.run("shape.rectangle", json!({"x": x, "y": 40, "width": 20, "height": 20})).unwrap());
+    let members = [square(app, 60), square(app, 120)];
+    select(app, &members);
+    (id(app.run("object.objectsOnPath.attach", json!({"path": line})).unwrap()), members)
 }
 
-/// The Smooth tool's Fidelity field sets the tool's Fidelity only once a typed value is committed: while it is typed
-/// and after Escape the tool keeps its Fidelity, and Enter sets it without an undo step.
+/// Between the clicks that place a dimension the Dimension tool shows no bar. Choosing the tool again drops the
+/// clicks, and the bar is back.
 #[test]
-fn the_smooth_tools_fidelity_is_set_only_when_the_typed_value_is_committed() {
+fn the_dimension_tool_has_no_bar_between_its_clicks() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut app = app();
-    let path = id(app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 120, "height": 80})).unwrap());
-    select(&mut app, &[path]);
-    app.run("tool.select", json!({"tool": "smooth"})).unwrap();
-    app.run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 2.5}})).unwrap();
-    let undo = app.session.active().unwrap().history.undo.len();
-    on_canvas(&mut app, |rig| {
-        let field = rig.field_after("Fidelity:");
-        rig.fx.click_at(field);
-        rig.fx.key(Key::A, Modifiers::COMMAND);
-        rig.fx.type_text("7");
-        rig.settle();
-        assert_eq!(rig.app().session.tool_options()["fidelity"].as_f64(), Some(2.5), "a value being typed leaves the tool");
-        rig.fx.key(Key::Escape, Modifiers::NONE);
-        rig.settle();
-        assert_eq!(rig.app().session.tool_options()["fidelity"].as_f64(), Some(2.5), "Escape leaves the tool's Fidelity");
-        rig.enter_value(field, "7");
-    });
-    assert_eq!(app.session.tool_options()["fidelity"].as_f64(), Some(7.0), "Enter sets it");
-    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    assert!(offer(&mut app).is_some(), "the bar shows before the first click");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        canvas::dispatch(&mut app, &PointerEvent::new(kind, 20.0, 20.0), vectorcraft_engine::ViewInfo::default());
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    assert!(!app.session.active().unwrap().selection.is_empty(), "the rectangle stays selected");
+    assert!(offer(&mut app).is_none(), "no bar between the clicks");
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    assert!(offer(&mut app).is_some(), "the bar is back");
 }
 
-/// The Smooth tool's "Fidelity:" label is a framework text in the bar: a label node in the access tree, drawn on one
-/// line with its baseline on the Fidelity field's.
+/// The Objects on Path tool's bar offers Expand for a selected Objects on Path group, and Detach once an object of the
+/// group is chosen. Detach takes that object off the path, Expand ends the group's link to its path, and Tool
+/// Options… opens the tool's options.
 #[test]
-fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
+fn the_objects_on_path_bar_detaches_expands_and_opens_tool_options() {
     let mut app = app();
-    let path = id(app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 120, "height": 80})).unwrap());
-    select(&mut app, &[path]);
-    app.run("tool.select", json!({"tool": "smooth"})).unwrap();
+    let (group, members) = objects_on_path(&mut app);
+    app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+    select(&mut app, &[group]);
+    let o = offer(&mut app).expect("the bar shows");
+    assert!(shows(&o, "Expand") && !shows(&o, "Detach"), "no object is chosen: {:?}", names_of(&o));
     on_canvas(&mut app, |rig| {
-        let fx = rig.settle();
-        let tree = fx.tree();
-        let labels = tree.with_role(craft::ui::contract::Role::LABEL);
-        assert!(labels.iter().any(|key| tree.name_of(*key) == Some("Fidelity:")), "the label is in the access tree");
-        let run = |text: &str| fx.texts().iter().find(|t| t.text == text).cloned().unwrap_or_else(|| panic!("no `{text}` painted"));
-        let (label, value) = (run("Fidelity:"), run(&crate::tests::regional_text("2.50 px")));
-        assert!(label.rect.height() < 2.0 * value.rect.height(), "the label is one line: {:?}", label.rect);
-        assert!((label.baseline - value.baseline).abs() <= 1.0, "the label sits on the field's baseline: {label:?} {value:?}");
+        click_in_bar(rig, "Tool Options…");
+        assert!(dialog_open(rig, crate::dialogs::objects_on_path_options::KIND), "the Objects on Path tool's options");
     });
+    let on_path = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.doc.node(NodeId(group)).and_then(|g| g.extras().objects_on_path.as_deref().map(|r| r.members.iter().map(|m| m.id.0).collect::<Vec<_>>()))
+    };
+    assert_eq!(on_path(&app), Some(members.to_vec()));
+
+    let mut app = self::app();
+    let (group, members) = objects_on_path(&mut app);
+    app.run("object.objectsOnPath.selectMember", json!({"member": members[0]})).unwrap();
+    app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+    on_canvas(&mut app, |rig| click_in_bar(rig, "Detach"));
+    let st = app.session.active().unwrap();
+    let left = st.doc.node(NodeId(group)).unwrap().extras().objects_on_path.as_deref().map(|r| r.members.iter().map(|m| m.id.0).collect::<Vec<_>>());
+    assert_eq!(left, Some(vec![members[1]]), "the chosen square is off the path");
+    assert_eq!(st.selection.objects, [NodeId(members[0])], "the detached square is selected");
+
+    select(&mut app, &[group]);
+    on_canvas(&mut app, |rig| click_in_bar(rig, "Expand"));
+    let linked = app.session.active().unwrap().doc.node(NodeId(group)).is_some_and(|g| g.extras().objects_on_path.is_some());
+    assert!(!linked, "the group no longer follows its path");
 }
 
 /// After a switch to another document and back, the task bar shows the actions for the active
@@ -1834,6 +1283,242 @@ fn the_task_bar_follows_the_active_document() {
     assert!(!locked(&app, rect), "the button doesn't lock the shape");
 }
 
+/// The layers of [`windows_and_bar`]: the first window, the second window and the bar.
+fn window_and_bar_layers() -> [egui::LayerId; 3] {
+    ["First", "Second", "Task Bar"].map(|name| egui::LayerId::new(egui::Order::Middle, egui::Id::unique(name)))
+}
+
+/// The [`window_and_bar_layers`] from back to front.
+fn window_and_bar_order(panel: &crate::tests::panel_harness::Panel) -> Vec<egui::LayerId> {
+    let layers = window_and_bar_layers();
+    panel.ctx().memory(|m| m.layer_ids().filter(|layer| layers.contains(layer)).collect())
+}
+
+/// Two floating windows, the second in front, and a bar over parts of both that shows once the cell is set.
+fn windows_and_bar() -> (crate::tests::panel_harness::Panel, Rc<std::cell::Cell<bool>>) {
+    let WindowsAndBar { panel, visible, .. } = windows_and_bar_in(None);
+    (panel, visible)
+}
+
+/// The windows and the bar of [`windows_and_bar_in`].
+struct WindowsAndBar {
+    panel: crate::tests::panel_harness::Panel,
+    /// Whether the bar shows.
+    visible: Rc<std::cell::Cell<bool>>,
+    /// Whether the second window shows.
+    second_open: Rc<std::cell::Cell<bool>>,
+    /// The names of the windows whose control was clicked, in order.
+    clicked: Rc<std::cell::RefCell<Vec<&'static str>>>,
+}
+
+/// [`windows_and_bar`] with the layer the bar's canvas is drawn in (none: the main window's).
+fn windows_and_bar_in(host: Option<egui::LayerId>) -> WindowsAndBar {
+    let [first, second, bar] = window_and_bar_layers();
+    let visible = Rc::new(std::cell::Cell::new(false));
+    let show_bar = visible.clone();
+    let second_open = Rc::new(std::cell::Cell::new(true));
+    let show_second = second_open.clone();
+    let clicked = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let clicks = clicked.clone();
+    let mut was_visible = false;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), move |_, ui| {
+        if show_bar.get() {
+            let pressed = canvas::task_bar::pressed_layer(ui.ctx());
+            let shown = egui::Area::new(bar.id).order(bar.order).fixed_pos(egui::pos2(250., 200.)).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(300., 80.), egui::Sense::click());
+            });
+            let host = host.unwrap_or(ui.layer_id());
+            canvas::task_bar::place_among_windows(ui.ctx(), shown.response.layer_id, host, !was_visible, pressed);
+        }
+        was_visible = show_bar.get();
+        for (name, layer, at) in [("First", first, egui::pos2(50., 50.)), ("Second", second, egui::pos2(150., 100.))] {
+            if layer == second && !show_second.get() {
+                continue;
+            }
+            egui::Window::new(name).id(layer.id).fixed_pos(at).fixed_size(vec2(250., 180.)).show(ui.ctx(), |ui| {
+                // One control fills the window.
+                if ui.allocate_exact_size(vec2(240., 150.), egui::Sense::click()).1.clicked() {
+                    clicks.borrow_mut().push(name);
+                }
+            });
+        }
+    });
+    panel.room(CANVAS_ROOM).frame();
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![first, second]);
+    WindowsAndBar { panel, visible, second_open, clicked }
+}
+
+/// A newly visible bar stays below the floating windows in the order the user left them.
+#[test]
+fn dialogs_keep_their_order_when_the_task_bar_appears() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (mut panel, visible) = windows_and_bar();
+    // Press the exposed part of the first window to bring it above the second.
+    panel.click_at(egui::pos2(80., 80.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![second, first]);
+    visible.set(true);
+    panel.frame();
+    panel.frame();
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![bar, second, first]);
+    // A later press on the exposed part of the bar brings it to the front.
+    panel.click_at(egui::pos2(500., 240.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![second, first, bar]);
+}
+
+/// A press in the frame the bar appears, or in the next one, brings the rear window it hits above the other window and
+/// the bar. The first frame of a new bar measures it unseen, so a press where it will show leaves it below the windows
+/// until a frame has drawn it. The next press brings it above both.
+#[test]
+fn a_press_while_the_task_bar_appears_keeps_its_target_in_front() {
+    let [first, second, bar] = window_and_bar_layers();
+    let (rear_window, bar_only) = (egui::pos2(80., 80.), egui::pos2(500., 240.));
+    for (frames_before, at, expected) in [
+        (0, rear_window, vec![bar, second, first]),
+        (1, rear_window, vec![bar, second, first]),
+        (1, bar_only, vec![bar, first, second]),
+        (2, bar_only, vec![first, second, bar]),
+    ] {
+        let (mut panel, visible) = windows_and_bar();
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        panel.click_at_next_frame(at);
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert_eq!(window_and_bar_order(&panel), expected, "press at {at:?} after {frames_before} frames of the bar");
+    }
+}
+
+/// A press on a window at the place where a bar that was in front returns in the same frame goes to the window.
+#[test]
+fn a_press_where_the_task_bar_returns_goes_to_the_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    let WindowsAndBar { mut panel, visible, clicked, .. } = windows_and_bar_in(None);
+    visible.set(true);
+    panel.frame();
+    panel.frame();
+    panel.click_at(egui::pos2(500., 240.));
+    panel.frame();
+    assert_eq!(window_and_bar_order(&panel), vec![first, second, bar]);
+    visible.set(false);
+    panel.frame();
+    panel.frame();
+    visible.set(true);
+    assert!(clicked.borrow().is_empty());
+    // The second window and the returning bar both cover this point.
+    panel.click_at_next_frame(egui::pos2(300., 240.));
+    for _ in 0..3 {
+        panel.frame();
+    }
+    assert_eq!(*clicked.borrow(), ["Second"], "the window's control takes the click");
+    assert_eq!(window_and_bar_order(&panel), vec![bar, first, second]);
+}
+
+/// A window the app brings to the front in the frame the bar appears, or in the next one, goes above the other window.
+#[test]
+fn a_window_raised_while_the_task_bar_appears_comes_to_the_front() {
+    let [first, second, bar] = window_and_bar_layers();
+    for frames_before in [0, 1] {
+        let (mut panel, visible) = windows_and_bar();
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        // The raise counts for the frame that runs next, as one made while it runs does.
+        panel.ctx().move_to_top(first);
+        panel.frame();
+        assert_eq!(window_and_bar_order(&panel), vec![bar, second, first], "raised after {frames_before} frames of the bar");
+    }
+}
+
+/// The bar of a document in a floating window stays right above that window: it goes below the windows in front, and a
+/// press that brings its window to the front leaves the bar over it.
+#[test]
+fn the_task_bar_of_a_floating_window_stays_right_above_that_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    for (host, expected) in [(first, vec![first, bar, second]), (second, vec![first, second, bar])] {
+        let WindowsAndBar { mut panel, visible, .. } = windows_and_bar_in(Some(host));
+        visible.set(true);
+        for frame in 0..3 {
+            panel.frame();
+            assert_eq!(window_and_bar_order(&panel), expected, "frame {frame} of the bar over {host:?}");
+        }
+        // Only the first window covers this point.
+        panel.click_at(egui::pos2(80., 80.));
+        panel.frame();
+        let pressed = if host == first { vec![second, first, bar] } else { vec![second, bar, first] };
+        assert_eq!(window_and_bar_order(&panel), pressed, "the first window pressed, the bar over {host:?}");
+    }
+}
+
+/// A press on the bar of a document in a floating window brings that window to the front, below its bar.
+#[test]
+fn a_press_on_the_task_bar_of_a_floating_window_raises_that_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    // Only the bar covers this point.
+    let at = egui::pos2(500., 240.);
+    for (host, other) in [(first, second), (second, first)] {
+        let WindowsAndBar { mut panel, visible, .. } = windows_and_bar_in(Some(host));
+        visible.set(true);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.ctx().layer_id_at(at), Some(bar));
+        panel.click_at(at);
+        panel.frame();
+        assert_eq!(window_and_bar_order(&panel), vec![other, host, bar], "the bar over {host:?} pressed");
+    }
+}
+
+/// A window that closes in the frame the bar appears, or in the next one, takes no more presses after that frame.
+#[test]
+fn a_window_that_closes_while_the_task_bar_appears_stays_closed() {
+    let [_, second, _] = window_and_bar_layers();
+    // Only the second window covers this point.
+    let at = egui::pos2(380., 120.);
+    for frames_before in [0, 1] {
+        let WindowsAndBar { mut panel, visible, second_open, .. } = windows_and_bar_in(None);
+        assert_eq!(panel.ctx().layer_id_at(at), Some(second));
+        visible.set(true);
+        for _ in 0..frames_before {
+            panel.frame();
+        }
+        second_open.set(false);
+        panel.frame();
+        assert_ne!(panel.ctx().layer_id_at(at), Some(second), "closed after {frames_before} frames of the bar");
+    }
+}
+
+/// A bar that comes back after the Home screen, which draws no canvas, goes below the floating windows too.
+#[test]
+fn the_task_bar_returns_below_the_windows_after_the_home_screen() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        canvas::show(app, ui);
+        egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+        });
+    };
+    driven(&mut app, CANVAS_ROOM, show, |rig| {
+        assert!(rig.target(BAR).is_some(), "the bar initially shows");
+        let home = crate::menus::home_key(&rig.app());
+        rig.app().ui.home = Some(home);
+        assert!(rig.target(BAR).is_none(), "the Home screen shows no bar");
+        rig.app().ui.home = None;
+        assert!(rig.target(BAR).is_some(), "the bar shows with the canvas");
+        let front = rig.fx.ctx().memory(|m| {
+            m.layer_ids().filter(|layer| layer.order == egui::Order::Middle && m.areas().visible_last_frame(layer)).last().map(|layer| layer.id)
+        });
+        assert_eq!(front, Some(egui::Id::unique("Floating window")), "the window is in front");
+    });
+}
+
 /// Draw (Pencil) switches to the Pencil tool; Place Image is offered beside it.
 #[test]
 fn the_blank_canvas_bar_draws_with_the_pencil_and_places_an_image() {
@@ -1845,74 +1530,25 @@ fn the_blank_canvas_bar_draws_with_the_pencil_and_places_an_image() {
     assert_eq!(app.session.tool_id(), "pencil");
 }
 
-/// The bar's Font Size sets the characters a Type tool selects, one undo step; with type selected it
-/// sets every selected type object, as the Character panel's does.
+/// A second view of the same document has its own bar. Its chip must not inherit the first view's open palette.
 #[test]
-fn the_task_bars_font_size_sets_what_the_character_panel_would() {
-    let mut app = app();
-    let t = edited_type(&mut app, "type");
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
-    on_canvas(&mut app, |rig| rig.type_into("20 pt", "30"));
-    assert_eq!(sizes(&app, t), [("He".to_string(), 30.0), ("llo".to_string(), 20.0)]);
-    // Mixed sizes leave the field blank, as in the Character panel.
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 5}));
-    let blank = on_canvas(&mut app, |rig| !rig.has_text("20 pt") && !rig.has_text("30 pt"));
-    assert!(blank, "mixed sizes leave the field blank");
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(sizes(&app, t), [("Hello".to_string(), 20.0)]);
-
-    let mut app = self::app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let a = id(app.run("text.create", json!({"x": 60, "y": 80, "text": "Hello", "size": 20})).unwrap());
-    let b = id(app.run("text.create", json!({"x": 60, "y": 160, "text": "World", "size": 20})).unwrap());
-    select(&mut app, &[a, b]);
-    on_canvas(&mut app, |rig| rig.type_into("20 pt", "14"));
-    assert_eq!(sizes(&app, a), [("Hello".to_string(), 14.0)]);
-    assert_eq!(sizes(&app, b), [("World".to_string(), 14.0)]);
-}
-
-/// At a caret, with no characters selected, the bar's Font Size sets the edited type as the Character
-/// panel's does, and the characters typed next take it.
-#[test]
-fn the_task_bars_font_size_at_a_caret_sets_what_is_typed_next() {
-    let mut app = app();
-    let t = edited_type(&mut app, "type");
-    app.session.set_tool_option("select", &json!({"start": 5, "end": 5}));
-    assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(t), 5, 5)), "a caret after the type");
-    on_canvas(&mut app, |rig| rig.type_into("20 pt", "30"));
-    app.session.tool_typed_text("!", app.view_info()).unwrap();
-    assert_eq!(sizes(&app, t), [("Hello!".to_string(), 30.0)]);
-}
-
-/// The Type tool's Fill chip makes the Fill active and keeps the type in edit.
-#[test]
-fn the_type_tools_fill_chip_activates_the_fill() {
-    let mut app = app();
-    edited_type(&mut app, "type");
-    app.session.fill_active = false;
-    click(&mut app, "Fill");
-    assert!(app.session.fill_active, "the Fill is active");
-    assert!(crate::panels::character::text_editing(&app).is_some(), "the type is still edited");
-}
-
-/// A click on the Stroke chip brings the Stroke proxy forward and shows Swatches, as a click on the
-/// Fill chip does for the Fill proxy.
-#[test]
-fn the_task_bar_shows_a_stroke_chip_beside_fill() {
+fn the_task_bar_paint_palette_stays_with_its_originating_view() {
     let mut app = app();
     let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
-    app.run("paint.setFill", json!({"ids": [r], "color": "#cc3322"})).unwrap();
-    app.run("paint.setStroke", json!({"ids": [r], "color": "#2244cc"})).unwrap();
     app.select_tool("selection");
     select(&mut app, &[r]);
-    for (chip, fill_active) in [("Stroke", false), ("Fill", true)] {
-        app.run("window.panel.close", json!({"panel": "swatches"})).unwrap();
-        assert!(!crate::panel_docking::showing(&app.ui, "swatches"));
-        app.session.fill_active = !fill_active;
-        click(&mut app, chip);
-        assert_eq!(app.session.fill_active, fill_active, "the {chip} proxy is in front");
-        assert!(crate::panel_docking::showing(&app.ui, "swatches"), "{chip} shows Swatches");
-    }
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        let first = crate::doc_windows::current(&rig.app()).unwrap();
+        rig.app().run("window.newWindow", json!({})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the second view has a bar");
+        assert!(rig.app().ui.paint_popover.is_none());
+        crate::doc_windows::show_window(&mut rig.app(), first);
+        assert!(rig.target("Fill").is_some(), "the first view's bar returns");
+        assert!(rig.app().ui.paint_popover.is_none(), "its old palette stays closed");
+    });
 }
 
 /// The Fill and Stroke chips show the paints the proxies show: a group's painted art, and "?" where
@@ -2098,42 +1734,6 @@ fn bar_action_ids_are_distinct() {
     assert_eq!(runs.len(), canvas::TASK_BAR_ACTIONS.len());
 }
 
-/// An action the bar does not have, a missing one, or a `visible` that is not true, false or null is an
-/// error and changes nothing.
-#[test]
-fn bar_actions_refuse_bad_params() {
-    let mut app = app();
-    show_action(&mut app, "group", false);
-    for p in [json!({"action": "teleport"}), json!({}), json!({"action": 3}), json!({"action": "unite", "visible": "yes"})] {
-        assert!(app.run("window.taskBar.actions", p.clone()).is_err(), "{p}");
-    }
-    let err = app.run("window.taskBar.actions", json!({"action": "teleport"})).unwrap_err();
-    assert!(err.contains("imageTrace") && err.contains("shapeProperties"), "{err}");
-    assert_eq!(app.ui.task_bar_hidden_actions.iter().map(String::as_str).collect::<Vec<_>>(), ["group"]);
-    assert_eq!(crate::menus::checked(&app, "window.taskBar.actions", &json!({"action": "teleport"})), Some(false));
-}
-
-/// The actions that are off are kept with the preferences. Ids the bar does not have are dropped, a
-/// value that is not a list turns none off, and older preferences without it show every action.
-#[test]
-fn bar_actions_are_kept_with_the_preferences() {
-    let mut app = app();
-    show_action(&mut app, "unite", false);
-    show_action(&mut app, "recolor", false);
-    let mut prefs = serde_json::to_value(&app.ui).unwrap();
-    let back: crate::state::UiState = serde_json::from_value(prefs.clone()).unwrap();
-    let ids = |ui: &crate::state::UiState| ui.task_bar_hidden_actions.iter().cloned().collect::<Vec<_>>();
-    assert_eq!(ids(&back), ["recolor", "unite"]);
-    prefs["task_bar_hidden_actions"] = json!(["unite", "teleport", 7, "fill"]);
-    assert_eq!(ids(&serde_json::from_value(prefs.clone()).unwrap()), ["fill", "unite"], "ids the bar does not have are dropped");
-    prefs["task_bar_hidden_actions"] = json!("unite");
-    assert!(ids(&serde_json::from_value(prefs.clone()).unwrap()).is_empty(), "a value that is not a list turns none off");
-    prefs.as_object_mut().unwrap().remove("task_bar_hidden_actions");
-    assert!(ids(&serde_json::from_value(prefs).unwrap()).is_empty(), "older preferences show every action");
-    app.run("window.taskBar.resetActions", json!({})).unwrap();
-    assert_eq!(serde_json::to_value(&app.ui).unwrap()["task_bar_hidden_actions"], json!([]), "none off");
-}
-
 /// More › Bar Actions and Reset Bar Actions are rows of the bar's More menu; Reset Bar Actions shows
 /// an action that was turned off again. The Bar Actions rows run `window.taskBar.actions`, whose
 /// effect `an_action_turned_off_leaves_the_bar_and_stays_in_its_menu` covers.
@@ -2152,31 +1752,6 @@ fn more_options_bar_actions_turns_an_action_off_and_on() {
     });
     assert!(app.ui.task_bar_hidden_actions.is_empty(), "{:?}", app.ui.task_bar_hidden_actions);
     assert!(shows(&offer(&mut app).unwrap(), "Offset Path"));
-}
-
-/// The title of the command `id`.
-pub(crate) fn command_title(id: &str) -> &'static str {
-    crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or_else(|| panic!("no command {id}"))
-}
-
-/// The bar's More Options button, its grip and its menu's rows read in title case, as the rows of the
-/// bar's own Bar Actions and the commands Pin and Reset run do, and Pin Bar Position pins the bar.
-#[test]
-fn more_options_rows_read_as_their_commands() {
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let line = id(app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap());
-    select(&mut app, &[line]);
-    on_canvas(&mut app, |rig| {
-        assert!(rig.target("Move Bar").is_some(), "the grip");
-        rig.click("More Options");
-        let (pin, reset) = (command_title("window.taskBar.pin"), command_title("window.taskBar.reset"));
-        for row in ["Hide Bar", pin, reset] {
-            assert!(rig.target(row).is_some(), "More Options lists {row}");
-        }
-        rig.click(pin);
-    });
-    assert!(app.ui.task_bar_place.place.pinned, "Pin Bar Position pins the bar");
 }
 
 /// Outside English, a bar's word takes VectorCraft's translation where its catalog has one and the framework's
@@ -2352,6 +1927,31 @@ fn every_action_the_bar_offers_can_be_turned_off() {
             &["fidelity", "smoothToolOptions"],
         ),
         (
+            "the Free Transform tool",
+            Box::new(|app| {
+                two_shapes(app);
+                app.run("tool.select", json!({"tool": "freeTransform"})).unwrap();
+            }),
+            &["constrain", "transformMode"],
+        ),
+        (
+            "the Dimension tool",
+            Box::new(|app| {
+                two_shapes(app);
+                app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+            }),
+            &["dimensionType", "dimensionToolOptions"],
+        ),
+        (
+            "the Objects on Path tool",
+            Box::new(|app| {
+                let (_, members) = objects_on_path(app);
+                app.run("object.objectsOnPath.selectMember", json!({"member": members[0]})).unwrap();
+                app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+            }),
+            &["objectsOnPathToolOptions", "detachFromPath", "expandObjectsOnPath"],
+        ),
+        (
             "the Artboard tool",
             Box::new(|app| {
                 app.run("artboard.new", json!({"x": 420, "y": 0, "width": 200, "height": 200})).unwrap();
@@ -2382,124 +1982,5 @@ fn every_action_the_bar_offers_can_be_turned_off() {
         // The bar still shows, with More Options, where Bar Actions turns them back on.
         let more = on_canvas(&mut app, |rig| rig.target(BAR).is_some() && rig.target("More Options").is_some());
         assert!(more, "{case}: the bar still shows its More Options");
-    }
-}
-
-/// The bar's edge is the framework's accent edge: one outline in the accent border color on the floating surface's
-/// corners, in place of the surface's own border.
-#[test]
-fn the_bar_is_outlined_in_the_accent_on_its_surface() {
-    use craft::theme::Tokens;
-    use craft::ui::runtime::env::Env;
-    use craft::ui::style::{UiTokens, rgba_color};
-
-    let mut tokens = None;
-    crate::testing::ui_context().run_ui(Default::default(), |ui| tokens = Some(Tokens::clone(Env::of(ui).tokens.tokens()))).textures_delta.clear();
-    let tokens = tokens.expect("the frame ran");
-    let accent = rgba_color(tokens.color.accent.border);
-    let corners = UiTokens::corner(tokens.shape.radius.window);
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let ids = two_shapes(&mut app);
-    select(&mut app, &ids);
-    let (bar, outlines) = on_canvas(&mut app, |rig| {
-        let bar = rig.target(BAR).expect("the bar shows").rect;
-        let around = |r: Rect| r.expand(1.0).contains_rect(bar) && bar.expand(1.0).contains_rect(r);
-        let outlines: Vec<_> = rig
-            .fx
-            .frame_shapes()
-            .into_iter()
-            .filter_map(|shape| match shape {
-                egui::Shape::Rect(drawn) if drawn.stroke.width > 0.0 && around(drawn.rect) => {
-                    Some((drawn.rect, drawn.stroke.color, drawn.corner_radius))
-                }
-                _ => None,
-            })
-            .collect();
-        (bar, outlines)
-    });
-    assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
-    let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
-    assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
-    // The outline lies on the bar's surface rect, which the surface rounds to whole pixels.
-    let off = (edged.0.min - bar.min).abs().max_elem().max((edged.0.max - bar.max).abs().max_elem());
-    assert!(off <= 0.5, "the accent outline {:?} lies on the bar's surface {bar:?}, off by {off}", edged.0);
-    assert_eq!(outlines.len(), 1, "the accent outline replaces the surface's own border, so the bar has one edge: {outlines:?}");
-}
-
-/// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
-/// on the left side of the window.
-#[test]
-fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let rect = id(app.run("shape.rectangle", json!({"x": 240, "y": 120, "width": 120, "height": 80, "radius": 10})).unwrap());
-    select(&mut app, &[rect]);
-    on_canvas(&mut app, |rig| {
-        let button = rig.target("Shape Properties").expect("Shape Properties button");
-        assert!(button.rect.left() > 100.0, "taskbar button {:?} sits past the left edge", button.rect);
-        rig.click("Shape Properties");
-        let headings = rig.painted("Rectangle Properties:");
-        assert_eq!(headings.len(), 1, "Rectangle Properties heading appears once: {headings:?}");
-        let heading = headings[0];
-        assert!(
-            heading.bottom() <= button.rect.top() + 2.0 || heading.top() >= button.rect.bottom() - 2.0,
-            "popover {heading:?} opens above or below {:?}",
-            button.rect
-        );
-        assert!(
-            (heading.center().x - button.rect.center().x).abs() < 200.0 && heading.left() > 40.0,
-            "popover {heading:?} anchors horizontally near {:?}, not on the left side",
-            button.rect
-        );
-    });
-}
-
-/// On a canvas too narrow for its row, the bar for selected point type wraps inside the canvas: it stays clear of
-/// both scroll bars and keeps a gap from the canvas's left edge. The bar for a selection larger than the view, at
-/// the bottom of the canvas, stays above the horizontal scroll bar.
-#[test]
-fn the_task_bar_stays_clear_of_the_scroll_bars_and_the_canvas_edge() {
-    let mut app = app();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let t = id(app.run("text.create", json!({"x": 60, "y": 120, "text": "Hello", "size": 20})).unwrap());
-    let large = id(app.run("shape.rectangle", json!({"x": -3000, "y": -3000, "width": 6000, "height": 6000})).unwrap());
-    for (case, selected) in [("point type", t), ("a rectangle larger than the view", large)] {
-        select(&mut app, &[selected]);
-        let (bar, vertical, horizontal) = driven(
-            &mut app,
-            vec2(520.0, 600.0),
-            |app, ui| {
-                canvas::show(app, ui);
-            },
-            |rig| {
-                let bar = rig.target(BAR).expect("the bar shows").rect;
-                let vertical = rig.target("Vertical scroll bar").expect("the vertical scroll bar shows").rect;
-                let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
-                (bar, vertical, horizontal)
-            },
-        );
-        assert!(bar.right() <= vertical.left(), "{case}: the bar {bar:?} reaches over the vertical scroll bar {vertical:?}");
-        assert!(bar.bottom() <= horizontal.top(), "{case}: the bar {bar:?} reaches over the horizontal scroll bar {horizontal:?}");
-        assert!(bar.left() > horizontal.left(), "{case}: the bar {bar:?} touches the canvas's left edge at {}", horizontal.left());
-    }
-}
-
-/// Floating controls disappear when the scroll bars leave no canvas area and return after the canvas grows.
-#[test]
-fn floating_controls_return_after_the_canvas_has_no_usable_area() {
-    for (tool, control) in
-        [("selection", BAR), ("quickPen", "Quick Pen"), ("contour", "Bake"), ("freeTransform", "Perspective Distort"), ("dimension", "Tool Options…")]
-    {
-        let mut app = app();
-        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
-        app.select_tool(tool);
-        on_canvas(&mut app, |rig| {
-            assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
-            rig.fx.room(vec2(8.0, 8.0));
-            assert!(rig.target(control).is_none(), "{tool}: no control reaches into the scroll bar strips");
-            rig.fx.room(CANVAS_ROOM);
-            assert!(rig.target(control).is_some(), "{tool}: the control returns when there is room again");
-        });
     }
 }

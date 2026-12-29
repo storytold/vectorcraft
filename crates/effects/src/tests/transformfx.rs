@@ -1,13 +1,14 @@
 //! The Transform effect's Transform Objects, Transform Patterns and Scale Strokes & Effects
 //! options (#885).
 
-use craft_geom::{Affine, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::arrow::stroke_pieces;
+use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, Node, NodeId, NodeKind};
 
 use crate::distort::{TransformOptions, transform_map, transform_move};
-use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape};
+use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape, transform_places};
 
 fn transform(params: Value) -> Effect {
     Effect { id: "distort.transform".into(), params, visible: true }
@@ -111,6 +112,54 @@ fn each_copy_scales_its_stroke_once_more() {
     assert!(!has_transform_art(&plain));
 }
 
+/// The places of an object are where its art draws it, the original first and each copy with its
+/// stroke's weight: about the reference point, and for a second Transform about all that the first draws.
+#[test]
+fn transform_places_are_where_the_art_draws_each_copy() {
+    let first = json!({"scaleH": 50, "rotate": 90, "moveH": 30, "reference": 0, "copies": 2, "strokes": true});
+    let second = json!({"scaleH": 150, "scaleV": 120, "reflectX": true, "copies": 1, "strokes": true});
+    let once = json!({"scaleH": 50, "scaleV": 50, "moveV": 30, "strokes": true});
+    let kept = json!({"scaleH": 50, "scaleV": 50, "moveH": 40, "copies": 3, "objects": false, "strokes": true});
+    // About a corner of the box of art that a placement turned.
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let turned = json!({"rotate": 45, "scaleH": 50, "reference": 0, "copies": 2, "strokes": true, "referenceMap": [cos, sin, -sin, cos]});
+    for (list, count) in [(vec![first.clone()], 3), (vec![first, second], 6), (vec![once], 1), (vec![kept], 1), (vec![turned], 3)] {
+        let mut n = stroked(json!({}));
+        n.appearance.effects = list.iter().cloned().map(transform).collect();
+        let art = reshape(None, &n, None).unwrap();
+        let in_order = |mut rows: Vec<[f64; 5]>| {
+            rows.sort_by(|a, b| a.iter().zip(b).map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+            rows
+        };
+        // Adding zero makes a negative zero sort as zero.
+        let row = |b: Rect, width: f64| [b.x0, b.y0, b.x1, b.y1, width].map(|v| (v * 1e6).round() / 1e6 + 0.0);
+        let drawn = in_order(leaves(&art).iter().map(|p| row(p.geometric_bounds().unwrap(), stroke_of(p).0)).collect());
+        assert!(transform_places(&n, count - 1).is_none(), "more than are asked for: {list:?}");
+        let places = transform_places(&n, count).unwrap();
+        assert_eq!(places.len(), count, "{list:?}");
+        let placed = in_order(places.iter().map(|(map, by)| row(n.path_data().unwrap().transformed(*map).bounds().unwrap(), 2.0 * by)).collect());
+        assert_eq!(placed, drawn, "{list:?}");
+    }
+}
+
+/// The copies of a group are placed where its Transform only moves them, whether patterns and strokes
+/// go along or not, and nothing is placed where another effect reshapes it.
+#[test]
+fn transform_places_of_a_group_are_known_for_moves() {
+    let places = |effects: Vec<Effect>| {
+        let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(stroked(json!({})))]);
+        g.appearance.effects = effects;
+        transform_places(&g, 3).map(|p| p.iter().map(|(map, by)| (map.translation().x, map.translation().y, *by)).collect::<Vec<_>>())
+    };
+    for on in [false, true] {
+        let params = json!({"moveH": 3, "moveV": 4, "copies": 2, "patterns": on, "strokes": on});
+        assert_eq!(places(vec![transform(params)]), Some(vec![(0.0, 0.0, 1.0), (3.0, 4.0, 1.0), (6.0, 8.0, 1.0)]), "{on}");
+    }
+    assert_eq!(places(vec![transform(json!({"moveH": 3, "rotate": 10, "copies": 2}))]), None);
+    let twist = Effect { id: "distort.twist".into(), params: json!({"angle": 30}), visible: true };
+    assert_eq!(places(vec![transform(json!({"moveH": 3})), twist]), None);
+}
+
 #[test]
 fn transform_objects_off_keeps_the_geometry_and_scales_the_stroke_once() {
     let n = stroked(json!({"scaleH": 50, "scaleV": 50, "moveH": 40, "copies": 3, "objects": false, "strokes": true}));
@@ -154,6 +203,31 @@ fn stroke_scaling_across_copies_stays_finite() {
         for p in leaves(&art) {
             let w = stroke_of(p).0;
             assert!(w.is_finite() && w <= 1.0e6, "{w}");
+        }
+    }
+}
+
+/// `transform_growth` gives the widest stroke that a list of Transform effects draws: a scale that
+/// flattens leaves the strokes with Transform Objects off, and a later effect shrinks all that those
+/// before it grew.
+#[test]
+fn transform_growth_follows_the_strokes_through_stacked_effects() {
+    let scale = |percent: f64, objects: bool| json!({"scaleH": percent, "scaleV": percent, "objects": objects, "strokes": true});
+    let flat = json!({"scaleH": 0, "objects": false, "strokes": true});
+    let copied = json!({"scaleH": 200, "scaleV": 200, "copies": 2, "strokes": true});
+    let huge = || scale(100_000.0, false);
+    for (what, list, times) in [
+        ("a scale of 0 with Transform Objects off", vec![scale(300.0, true), flat], 3.0),
+        ("a shrink after three large scales", vec![huge(), huge(), huge(), scale(0.0001, false)], 1000.0),
+        ("a shrink after copies", vec![copied, scale(50.0, true)], 2.0),
+    ] {
+        let mut n = stroked(json!({}));
+        n.appearance.effects = list.into_iter().map(transform).collect();
+        let art = reshape(None, &n, None).unwrap();
+        let widest = leaves(&art).iter().map(|p| stroke_of(p).0).fold(0.0, f64::max) / 2.0;
+        let growth = crate::transform_growth(&n.appearance.effects, Some(n.id.0)).strokes;
+        for (from, got) in [("drawn", widest), ("estimated", growth)] {
+            assert!((got / times - 1.0).abs() < 1e-6, "{what}, {from}: {got} times, not {times}");
         }
     }
 }
@@ -300,6 +374,7 @@ fn a_strokes_own_transform_draws_bakes_expands_and_measures_alike() {
     // Export.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, n.clone()).unwrap();
     let baked = bake_document(&d).unwrap();
     assert_eq!(widths(baked.node(NodeId(10)).unwrap()), widths(&drawn));
@@ -536,6 +611,47 @@ fn copies_with_a_fill_and_a_stroke_are_drawn_one_below_another() {
     assert!(has_transform_art(&fill_only));
     // No copies: nothing to stack.
     assert!(!has_transform_art(&filled_and_stroked(Paint::solid(Color::BLACK), json!({"rotate": 10}))));
+}
+
+#[test]
+fn copies_of_a_line_with_an_arrowhead_each_have_it() {
+    // An open path with one opaque stroke, copied three times.
+    let line = |arrow: Option<Arrowhead>, closed| {
+        let corners = [Point::ZERO, Point::new(100.0, 0.0), Point::new(100.0, 5.0)];
+        let path = PathData::single(SubPath::polyline(&corners, closed));
+        let mut n = Node::path(NodeId(9), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        n.appearance.stroke_mut().unwrap().end_arrow = arrow;
+        n.appearance.effects.push(transform(json!({"moveV": 40, "copies": 3})));
+        n
+    };
+    let n = line(Some(Arrowhead::Triangle), false);
+    let art = reshape(None, &n, None).expect("each copy an object");
+    let copies = leaves(&art);
+    let tops: Vec<f64> = copies.iter().map(|c| c.geometric_bounds().unwrap().y0).collect();
+    assert_eq!(tops, [120.0, 80.0, 40.0, 0.0], "the original on top");
+    for c in &copies {
+        let path = c.path_data().unwrap().to_bezpath();
+        assert_eq!(stroke_pieces(&path, c.appearance.stroke().unwrap()).heads.len(), 1, "an arrowhead on each");
+    }
+    // A group's copies of its only member are made the same way.
+    let mut member = n.clone();
+    let effects = std::mem::take(&mut member.appearance.effects);
+    let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
+    g.appearance.effects = effects;
+    assert_eq!(leaves(&crate::evaluate_container(None, &g).unwrap()).len(), 4);
+
+    // Without arrowheads, or with no end to put one on, one path paints the copies alike.
+    assert!(!has_transform_art(&line(None, false)));
+    assert!(!has_transform_art(&line(Some(Arrowhead::Triangle), true)));
+    // The start arrowhead goes on the first subpath, which is closed here.
+    let mut mixed = line(None, true);
+    let NodeKind::Path { path, .. } = &mut mixed.kind else { panic!("a path") };
+    path.subpaths.push(SubPath::polyline(&[Point::new(0.0, 20.0), Point::new(100.0, 20.0)], false));
+    mixed.appearance.stroke_mut().unwrap().start_arrow = Some(Arrowhead::Triangle);
+    assert!(!has_transform_art(&mixed));
+    let mut brushed = n;
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+    assert!(!has_transform_art(&brushed), "brush art has no arrowheads");
 }
 
 /// A group of two squares side by side, each with a black fill and a white stroke, with the

@@ -29,13 +29,14 @@ impl MemoProps for Live {
 
 /// Whether a panel's field, a dialog or a menu previews an edit, or the active tool computes one
 /// ([`vectorcraft_engine::Session::tool_waiting`]). The active tool's own gesture (a drag on the canvas, the Type tool's
-/// typing) is not such a preview: the sections key on the values it changes.
+/// typing) is not such a preview, and neither is the font of the font menu's row under the pointer or the keys
+/// ([`crate::font_menu::owns_preview`]): the sections key on the values and the revision they change.
 pub(super) fn previewing(app: &VectorcraftApp) -> bool {
     let session = &app.session;
     !app.edit_previews.is_empty()
         || !app.edit_scopes.is_empty()
         || session.tool_waiting()
-        || (session.in_interaction() && !session.interaction_joined_by_tool())
+        || (session.in_interaction() && !session.interaction_joined_by_tool() && !crate::font_menu::owns_preview(app))
 }
 
 /// The version the containers in a section measure under while the active tool's gesture is in progress: one for the
@@ -117,7 +118,9 @@ fn transform_body(p: &mut SectionProps<'_, TransformInputs>, ui: &mut Ui) {
     super::transform_section::corner_rows(p.app, ui);
 }
 
-/// The Align section reads only command states, which its view follows, besides the interface language of its labels.
+/// The Align section reads only command states, which its view follows, besides the interface language of its labels. The
+/// menu of More Align options also reads whether the Align panel shows, only while the menu is open: the click that opens
+/// it runs the section.
 #[derive(MemoProps)]
 struct Language {
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -136,8 +139,7 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
     super::section(tl!("Align")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             panels::align::align_buttons(p.app, ui);
-            // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-            super::more_options(ui, "align", tl!("More Align options"));
+            panels::align::more_options(p.app, ui);
         });
     });
 }
@@ -191,7 +193,14 @@ impl QuickActionsInputs {
         let actions = super::shown_quick_actions(app);
         let images = crate::place::SeveralImages::selected(app).map(|images| (images.shown(app), images));
         let global_edit = (crate::menus::enabled(app, "select.globalEdit"), app.session.active().is_some_and(|st| st.global_edit.is_some()));
-        let shown = (actions, images, global_edit, app.session.trace_presets_revision(), app.ui_direction().is_rtl());
+        let shown = (
+            actions,
+            images,
+            global_edit,
+            app.session.trace_presets_revision(),
+            app.ui_direction().is_rtl(),
+            crate::icons::ToolIcons::of(&app.session.prefs),
+        );
         QuickActionsInputs {
             is_image,
             shown: inputs::generation(ctx, "properties-quick-actions", shown),

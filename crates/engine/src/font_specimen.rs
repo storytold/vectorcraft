@@ -16,7 +16,7 @@ use vectorcraft_text::{
 };
 
 use crate::cmd::{bad, fileio};
-use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, export, proof_instance, shape_line};
+use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, proof_font, proof_instance, shape_line};
 
 /// The command.
 pub const COMMAND: &str = "document.exportFontSpecimen";
@@ -153,7 +153,7 @@ impl ttf_parser::OutlineBuilder for Outline {
 }
 
 /// The outline of `glyph` in font units and its bounds; None for a glyph that draws nothing.
-fn glyph_outline(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> Option<(BezPath, Rect)> {
+pub(crate) fn glyph_outline(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> Option<(BezPath, Rect)> {
     let mut pen = Outline(BezPath::new());
     let _ = face.outline_glyph(glyph, &mut pen);
     pen.finish()
@@ -416,14 +416,18 @@ impl Pages {
     fn glyphs(&mut self, face: &ttf_parser::Face<'_>, placed: &[Placed], size: f64, origin: Point) -> Result<(), String> {
         let scale = size / f64::from(face.units_per_em());
         let mut children = Vec::with_capacity(placed.len());
-        for &(glyph, x, y, [r, g, b]) in placed {
-            let Some((path, _)) = glyph_outline(face, glyph) else { continue };
+        for (glyph, x, y, paint) in placed {
+            let Some((path, _)) = glyph_outline(face, *glyph) else { continue };
             self.remaining_outline_elements = self
                 .remaining_outline_elements
                 .checked_sub(path.elements().len())
                 .ok_or("The specimen is too large to export. Use fewer sizes or a shorter sample.")?;
-            let at = Affine::new([scale, 0., 0., -scale, origin.x + f64::from(x) * scale, origin.y - f64::from(y) * scale]);
-            let paint = Appearance::basic(Paint::solid(Color::rgb8(r, g, b)), Paint::None, 0.);
+            let at = Affine::new([scale, 0., 0., -scale, origin.x + f64::from(*x) * scale, origin.y - f64::from(*y) * scale]);
+            let mut paint = paint.clone();
+            if let Paint::Gradient(gradient) = &mut paint {
+                gradient.transform(at);
+            }
+            let paint = Appearance::basic(paint, Paint::None, 0.);
             children.push(Arc::new(Node::path(self.doc.alloc_id(), PathData::from_bezpath(&(at * path)), paint)));
         }
         if !children.is_empty() {
@@ -571,6 +575,7 @@ fn axis_caption(tag: ttf_parser::Tag, value: f32, letters: &Letters) -> String {
         },
         b"wdth" => format!("Width {value}"),
         b"slnt" => format!("Slant {value}"),
+        b"opsz" => format!("Optical size {value}"),
         bytes => format!("{} {value}", String::from_utf8_lossy(bytes)),
     }
 }
@@ -584,20 +589,44 @@ fn at_axis(features: &Features, axes: &[ttf_parser::VariationAxis], tag: ttf_par
             b"wght" => variant.preview_weight = v.round() as u16,
             b"wdth" => variant.preview_width = v.round() as u8,
             b"slnt" => variant.preview_slant = v.round() as i8,
+            b"opsz" => variant.preview_optical_size = Some(v.round() as u16),
             _ => {}
         }
     }
     variant
 }
 
+/// The caption and the preview settings of each named instance at an optical size of its own.
+fn located_instances(letters: &Letters, features: &Features) -> Vec<(String, Features)> {
+    let instances = letters.plan.location_instances.iter();
+    instances
+        .map(|instance| {
+            let name = letters.plan.style.instance_name(&instance.name);
+            let label = format!("Weight {} · Optical size {} · {name}", instance.weight, instance.optical_size);
+            let variant = Features {
+                preview_weight: instance.weight,
+                preview_width: 100,
+                preview_slant: 0,
+                preview_optical_size: Some(instance.optical_size),
+                ..features.clone()
+            };
+            (label, variant)
+        })
+        .collect()
+}
+
 /// The glyph `ch` maps to in `face`, or its color layers in the preview palette, at the pen origin.
 fn cell_glyphs(face: &ttf_parser::Face<'_>, letters: &Letters, features: &Features, ch: char) -> Result<Vec<Placed>, String> {
     let glyph = |c: char| face.glyph_index(c).ok_or_else(|| format!("The font has no glyph for this character.\n{c}"));
     match letters.plan.layers.get(&ch) {
-        Some(layers) => {
-            layers.iter().map(|&(layer, color)| Ok((glyph(layer)?, 0., 0., letters.plan.palette_color(features.preview_palette, color)))).collect()
-        }
-        None => Ok(vec![(glyph(ch)?, 0., 0., [0, 0, 0])]),
+        Some(layers) => layers
+            .iter()
+            .enumerate()
+            .map(|(index, &(layer, color))| {
+                Ok((glyph(layer)?, 0., 0., crate::font_gradients::proof_paint(letters, features.preview_palette, ch, index, layer, color)))
+            })
+            .collect(),
+        None => Ok(vec![(glyph(ch)?, 0., 0., Paint::solid(Color::BLACK))]),
     }
 }
 
@@ -615,7 +644,7 @@ pub fn specimen_document(
     let sizes = sizes.unwrap_or(&DEFAULT_SIZES);
     check_sizes(sizes)?;
     let lines = sample_lines(sample, letters)?;
-    let bytes = export(letters, family, pairs, "ttf")?;
+    let bytes = proof_font(letters, family, pairs)?;
     let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
     let axes: Vec<_> = face.variation_axes().into_iter().collect();
@@ -632,6 +661,7 @@ pub fn specimen_document(
             comparisons.push((label, at_axis(features, &axes, axis.tag, value)));
         }
     }
+    comparisons.extend(located_instances(letters, features));
     cancel::check()?;
     let setter = Setter { hb: &hb, letters, data: ShapeData::new(&face, &hb, letters) };
     let family = family.trim();

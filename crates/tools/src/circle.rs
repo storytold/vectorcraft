@@ -41,7 +41,8 @@
 //! steps to the rulers' ticks without Alt, except where the second point snaps to something.
 //!
 //! With Tangent to Start Path on, a press on an editable path starts the circle at the nearest
-//! point on that path. The other end of the diameter follows the normal there, on either side.
+//! point on that path, where the path shows: not on a part that a clipping mask hides, and where a
+//! blend draws it. The other end of the diameter follows the normal there, on either side.
 //! A start away from a path behaves normally. From Center still places a center rather than an
 //! outline point, so it retains its usual behavior. Alt continues to round the diameter. A typed
 //! diameter stays exact. A typed angle chooses the side of the normal; an angle parallel to the
@@ -61,10 +62,11 @@
 use craft_geom::kurbo::{ParamCurve, ParamCurveDeriv};
 use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::MAX_COORD;
+use vectorcraft_doc::canvas::coord_limit;
 
 use crate::guides::{DrawSnap, Leave};
-use crate::value_box::{Typed, ValueBox, ValueKind, direction};
+use crate::select::past_mark;
+use crate::value_box::{Typed, ValueBox, ValueEdit, ValueKind, direction};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "circle";
@@ -221,6 +223,8 @@ pub struct CircleTool {
     press: Option<Press>,
     /// Where the pointer is, snapped: the point the next press or release places.
     pointer: Option<Point>,
+    /// Where the pointer is before snapping: the label shows beside it.
+    raw: Point,
     /// Is the circle being drawn drawn from its center (From Center when its first point was
     /// placed)?
     centered: bool,
@@ -244,6 +248,7 @@ impl Default for CircleTool {
             second: None,
             press: None,
             pointer: None,
+            raw: Point::ZERO,
             centered: false,
             aim: None,
             values: ValueBox::new(&[("Diameter", ValueKind::Length), ("Angle", ValueKind::Angle)]),
@@ -271,7 +276,8 @@ fn command(points: &[Point], centered: bool, standard_anchors: bool) -> (String,
 /// Is the circle at `c` with radius `r` inside the canvas, with its opposite edges on different
 /// numbers (as `shape.circleThroughPoints` requires)?
 fn on_canvas(c: Point, r: f64) -> bool {
-    [c.x - r, c.y - r, c.x + r, c.y + r].iter().all(|v| v.abs() <= MAX_COORD) && c.x - r < c.x + r && c.y - r < c.y + r
+    let limit = coord_limit();
+    [c.x - r, c.y - r, c.x + r, c.y + r].iter().all(|v| v.abs() <= limit) && c.x - r < c.x + r && c.y - r < c.y + r
 }
 
 /// The circle through two points (the ends of a diameter) or three, as `shape.circleThroughPoints`
@@ -301,7 +307,7 @@ fn drawn_circle(points: &[Point], centered: bool, standard_anchors: bool) -> Opt
     let anchors = if centered { points.get(1..).unwrap_or(&[]) } else { points };
     let fits = |(c, r): &(Point, f64)| {
         let b = craft_geom::Shape::bounding_box(&shapes::circle_with_anchors_at(*c, *r, anchors).to_bezpath());
-        [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+        [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= coord_limit())
     };
     circle_for(points, centered).filter(|c| standard_anchors || fits(c))
 }
@@ -329,27 +335,19 @@ fn too_large(points: &[Point], centered: bool, standard_anchors: bool) -> bool {
     points.len() >= 2 && distinct && drawn_circle(points, centered, standard_anchors).is_none()
 }
 
-/// The closest editable path at the start, and its normal in document space. The same
-/// pickable paths and tolerance as the drawing tools keep hidden and locked art out.
+/// The closest editable path at the start, and its normal in document space, where the canvas draws
+/// the path. The same pickable paths and tolerance as the drawing tools keep hidden and locked art
+/// out, and the parts of a path that a clipping mask hides do not count
+/// ([`crate::draw2::nearest_segment`]). A path without a direction at its nearest point is passed over.
 fn start_path_normal(cx: &ToolContext, p: Point) -> Option<(Point, Vec2)> {
-    let tol = cx.pick_tol();
-    let mut best: Option<(Point, Vec2, f64)> = None;
-    for id in crate::draw2::candidate_paths(cx) {
-        let Some(path) = cx.doc.node(id).filter(|n| !n.is_guide()).and_then(|n| n.path_data()) else { continue };
-        let Some((sub, seg, t, at, distance)) = path.nearest(p) else { continue };
-        if distance > tol || best.is_some_and(|(_, _, d)| distance >= d) {
-            continue;
-        }
-        let segment = path.subpaths[sub].segment(seg);
+    let paths = crate::draw2::candidate_paths(cx).into_iter().filter(|id| cx.doc.node(*id).is_some_and(|n| !n.is_guide()));
+    let hit = crate::draw2::nearest_segment(cx, paths, p, cx.pick_tol(), |segment, t| {
         let derivative = segment.deriv().eval(t).to_vec2();
         let nearby = segment.eval((t + 0.01).min(1.0)) - segment.eval((t - 0.01).max(0.0));
-        if derivative.hypot() <= 1e-12 && nearby.hypot() <= 1e-12 {
-            continue;
-        }
-        let tangent = crate::distort::pathutil::tangent(&segment, t);
-        best = Some((at, crate::distort::pathutil::left_normal(tangent), distance));
-    }
-    best.map(|(at, normal, _)| (at, normal))
+        derivative.hypot() > 1e-12 || nearby.hypot() > 1e-12
+    })?;
+    let tangent = crate::distort::pathutil::tangent(&hit.curve, hit.t);
+    Some((hit.curve.eval(hit.t), crate::distort::pathutil::left_normal(tangent)))
 }
 
 impl CircleTool {
@@ -631,6 +629,7 @@ impl Tool for CircleTool {
         if !ev.pos.is_finite() {
             return vec![];
         }
+        self.raw = ev.pos;
         if self.reaimed(cx).is_some() {
             self.retype(cx);
         }
@@ -880,6 +879,22 @@ impl Tool for CircleTool {
         self.value_box_open() && self.values.takes(text)
     }
 
+    fn value_box_edit(&mut self, cx: &ToolContext, edit: ValueEdit) -> bool {
+        if !self.value_box_open() {
+            return false;
+        }
+        match edit {
+            ValueEdit::SelectAll => self.values.select_all(),
+            ValueEdit::Clear => {
+                let cleared = self.values.clear_active();
+                if cleared {
+                    self.retype(cx);
+                }
+                cleared
+            }
+        }
+    }
+
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
         match key {
             ToolKey::Escape => self.first.is_some(),
@@ -938,7 +953,7 @@ impl Tool for CircleTool {
         }
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);
-        let label = |p: Point, text: String| Overlay::Measure { p: p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text };
+        let label = |text: String| Overlay::Measure { p: past_mark(cx, self.raw), text };
         let values = self.value_box(cx, circle);
         if let Some((c, r)) = circle {
             // The path the release draws: with `standardAnchors` off, the one with an anchor at each
@@ -963,13 +978,13 @@ impl Tool for CircleTool {
                 o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color: lines, dashed: false });
                 o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color: lines, dashed: false });
             }
-            if let Some(p) = self.pointer.filter(|_| values.is_none() && cx.measurement_labels && opts.diameter) {
-                o.push(label(p, format!("D: {}", cx.len(2.0 * r))));
+            if self.pointer.is_some() && values.is_none() && cx.measurement_labels && opts.diameter {
+                o.push(label(format!("D: {}", cx.len(2.0 * r))));
             }
         } else if let Some(p) = self.pointer.filter(|_| too_large(&points, self.centered, self.options.standard_anchors)) {
             o.push(Overlay::Label { p, text: "Circle too large".into(), color });
         } else if let Some(p) = self.pointer.filter(|_| self.first.is_none() && cx.measurement_labels) {
-            o.push(label(p, cx.position_label(p)));
+            o.push(label(cx.position_label(p)));
         }
         o.extend(values);
         // A pending second point uses the same resolved endpoint as the outline. A placed second
