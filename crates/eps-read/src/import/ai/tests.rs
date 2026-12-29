@@ -21701,6 +21701,93 @@ fn a_compound_path_that_copies_a_part_more_often_than_its_look_keeps_the_looks()
     }
 }
 
+/// A compound path with one part that keeps its drawn look, here because a copy is missing in it, draws the other
+/// part as its look too, whichever comes last: the live part's Transform would copy the drawn squares again.
+#[test]
+fn a_compound_path_with_a_part_that_keeps_its_look_is_drawn_as_the_looks() {
+    let styles = distort_styles("Adobe Transform", &copied(2, 10.0), BLUE_FILL); // brand-ok: the filter's name in the files
+    let square = |x: f64, y: f64| format!("{}f\n", rect_path(x, y, x + 8.0, y + 8.0));
+    let part = |xs: &[f64], y: f64| {
+        let look: String = xs.iter().map(|x| square(*x, y)).collect();
+        bent_object(&format!("0 0 0 0 0 0 1 Xa\n{look}"), &square(20.0, y))
+    };
+    let (kept, live) = (part(&[40.0, 20.0], 10.0), part(&[40.0, 30.0, 20.0], 60.0));
+    for (what, parts) in [("the live part last", [&kept, &live]), ("the live part first", [&live, &kept])] {
+        let r = read_ok(&format!("{styles}{}", layer(&format!("*u\n{}{}*U\n", parts[0], parts[1]))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert!(matches!(object.kind, NodeKind::Compound { .. }), "{what}: {object:#?}");
+        assert_eq!(fill(object).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{what}");
+        assert!(object.appearance.effects.is_empty(), "{what}: {:?}", object.appearance);
+        let mut heights = vec![];
+        object.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.has_drawn_fill() {
+                heights.push(n.visual_bounds().unwrap().y0);
+            }
+        });
+        heights.sort_by(f64::total_cmp);
+        let (first, second) = heights.split_at(heights.partition_point(|y| *y < heights[0] + 25.0));
+        assert_eq!(first.len().min(second.len()), 2, "{what}: the copies of the part that keeps its look: {heights:?}");
+        assert_eq!(first.len().max(second.len()), 3, "{what}: the copies of the live part: {heights:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// A compound clipping path still clips the art after it when a part keeps its drawn look.
+#[test]
+fn a_compound_clipping_path_with_a_part_that_keeps_its_look_still_clips() {
+    let styles = distort_styles("Adobe Transform", &copied(2, 10.0), BLUE_FILL); // brand-ok: the filter's name in the files
+    let clip = |x| format!("{}W\nn\n", rect_path(x, 10.0, x + 20.0, 30.0));
+    let square = |x| format!("{}f\n", rect_path(x, 12.0, x + 8.0, 20.0));
+    let part = bent_object(&format!("0 0 0 0 0 0 1 Xa\n{}{}", square(14.0), square(10.0)), &square(10.0));
+    let body = format!("q\n*u\n{}{}{part}*U\n{RED}{}f\nQ\n", clip(10.0), clip(50.0), rect_path(0.0, 0.0, 100.0, 60.0));
+    let r = read_ok(&format!("{styles}{}", layer(&body)));
+    let objects = art(&r.doc);
+    let [group] = objects.as_slice() else { panic!("{objects:#?}") };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{group:#?}") };
+    let [clip, clipped] = children.as_slice() else { panic!("{children:#?}") };
+    let NodeKind::Compound { children: paths, .. } = &clip.kind else { panic!("{clip:#?}") };
+    assert_eq!(paths.len(), 4, "{clip:#?}");
+    assert_eq!(paths.iter().filter(|p| matches!(p.kind, NodeKind::Path { clipping: true, .. })).count(), 2, "{clip:#?}");
+    assert!(matches!(clipped.kind, NodeKind::Path { clipping: false, .. }), "{clipped:#?}");
+    assert_eq!(fill(clipped).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    let (outline, _) = vectorcraft_effects::clip_outline(clip).expect("a clipping outline");
+    assert!(kurbo::Shape::bounding_box(&outline).width() < clipped.geometric_bounds().unwrap().width());
+}
+
+/// A compound path in an opacity mask keeps its parts' drawn looks, on a layer or in a symbol.
+#[test]
+fn a_compound_path_in_an_opacity_mask_with_a_part_that_keeps_its_look_is_drawn_as_the_looks() {
+    use crate::import::tests_native::{masked_by, private};
+    let styles = distort_styles("Adobe Transform", &copied(2, 10.0), BLUE_FILL); // brand-ok: the filter's name in the files
+    let square = |x: f64, y: f64| format!("{}f\n", rect_path(x, y, x + 8.0, y + 8.0));
+    let part = |xs: &[f64], y: f64| {
+        let look: String = xs.iter().map(|x| square(*x, y)).collect();
+        bent_object(&format!("0 0 0 0 0 0 1 Xa\n{look}"), &square(20.0, y))
+    };
+    let object = format!("*u\n{}{}*U\n", part(&[40.0, 20.0], 10.0), part(&[40.0, 30.0, 20.0], 60.0)).replace("%_", "");
+    let masked = masked_by(&object);
+    let check = |owner: &Node, notes: &[String]| {
+        let mask = &owner.extras().mask.as_ref().unwrap_or_else(|| panic!("{owner:#?}")).art;
+        let (mut paths, mut effects) = (0, 0);
+        mask.walk(&mut |n| {
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            effects += n.appearance.effects.len();
+            effects += n.appearance.items.iter().map(|item| item.effects().len()).sum::<usize>();
+        });
+        assert_eq!((paths, effects), (5, 0), "{mask:#?} {notes:?}");
+    };
+    let defs = symbols(&symbol("Masked", &masked, 5));
+    let file = stream(&format!("{styles}{defs}{}", layer(&masked)));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    let objects = art(&d);
+    let [owner] = objects.as_slice() else { panic!("{objects:#?}") };
+    check(owner, &notes);
+
+    let [symbol] = d.symbols.as_slice() else { panic!("expected one symbol: {notes:?}") };
+    check(&symbol.art, &notes);
+}
+
 /// The copies of a fill's Transform take of the checks that an object's do ([`MAX_COPY_CHECKS`]): with
 /// none left, a path that would draw as its look keeps the look.
 #[test]
