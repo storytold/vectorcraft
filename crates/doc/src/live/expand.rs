@@ -1279,6 +1279,28 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     (triangle.closed && straight).then_some([a.p, b.p, c.p])
 }
 
+/// Triangle `outline` on the page as fractions of the width and height of image `im`, which `xf` places
+/// ([`crate::NodeExtras::warp_outline`]). `None` for another shape and for an image without an area.
+fn outline_in_image(im: &ImageObject, xf: Affine, outline: &[Point]) -> Option<[[f32; 2]; 3]> {
+    let [a, b, c] = *outline else { return None };
+    let inverse = xf.inverse();
+    let corners = [a, b, c].map(|p| {
+        let p = inverse * p;
+        [(p.x / f64::from(im.width)) as f32, (p.y / f64::from(im.height)) as f32]
+    });
+    corners.as_flattened().iter().all(|v| v.is_finite()).then_some(corners)
+}
+
+/// Returns the stored cut triangle in document space using the current placement of `im`.
+/// The current clip may differ from this triangle. Returns `None` if the stored cut is missing or
+/// its mapped points are nonfinite.
+pub fn cut_outline(piece: &Node, im: &ImageObject) -> Option<[Point; 3]> {
+    let e = piece.extras();
+    let corners = e.warp_outline.filter(|_| e.warp_piece)?;
+    let placed = corners.map(|[x, y]| im.xf * Point::new(f64::from(x) * f64::from(im.width), f64::from(y) * f64::from(im.height)));
+    placed.iter().all(|p| p.is_finite()).then_some(placed)
+}
+
 /// Whether triangle `clipped` is the outline that [`mesh_warp_image`] gives a piece of a cell inside
 /// image `im`. The image covers the cell, and the outline can extend past it. The outline of a piece
 /// of a distorted image's mesh is matched by [`grown_cell_overlap`].
@@ -1347,22 +1369,27 @@ pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
     let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
     let NodeKind::Image(im) = &image.kind else { return };
-    let (triangle, xf) = match piece_pixels(im, clipped) {
+    let (triangle, xf, cell) = match piece_pixels(im, clipped) {
         Some(pixels) => {
             let to = pixels.map(|p| f(im.xf * p));
-            (overlapped_triangle(to), affine_between(pixels, to))
+            (overlapped_triangle(to), affine_between(pixels, to), true)
         }
         None => {
             let to = clipped.map(f);
-            (to, affine_between(clipped, to).map(|m| m * im.xf))
+            (to, affine_between(clipped, to).map(|m| m * im.xf), false)
         }
     };
     let Some(xf) = xf.filter(|xf| xf.is_finite() && triangle.iter().all(|p| p.is_finite())) else { return };
+    // A piece of a cell reaches past it by another part of its size than before.
+    let outline = cell.then(|| outline_in_image(im, xf, &triangle));
     if let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind {
         *path = PathData::single(SubPath::polyline(&triangle, true));
     }
     if let NodeKind::Image(im) = &mut Arc::make_mut(image).kind {
         im.xf = xf;
+    }
+    if let Some(outline) = outline {
+        n.extras_mut().warp_outline = outline;
     }
 }
 
@@ -1533,6 +1560,7 @@ pub(crate) fn warp_image_pieces(
                     Some(g) => grown_triangle(dt, g),
                     None => overlapped_triangle(dt).to_vec(),
                 };
+                let outline = outline_in_image(im, xf, &tri);
                 let shape = PathData::single(SubPath::polyline(&tri, true));
                 let mut image = Node::new(n.id, NodeKind::Image(Box::new(ImageObject { xf, ..im.clone() })));
                 image.extras_mut().pixelated = pixelated;
@@ -1548,6 +1576,7 @@ pub(crate) fn warp_image_pieces(
                     let white = Node::path(n.id, shape, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
                     let mut piece = image.with_mask(Some(Box::new(crate::OpacityMask::new(white, true))));
                     piece.extras_mut().warp_piece = true;
+                    piece.extras_mut().warp_outline = outline;
                     pieces.push(Arc::new(piece));
                     continue;
                 }
@@ -1557,6 +1586,7 @@ pub(crate) fn warp_image_pieces(
                 }
                 let mut piece = Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
                 piece.extras_mut().warp_piece = true;
+                piece.extras_mut().warp_outline = outline;
                 pieces.push(Arc::new(piece));
             }
         }
