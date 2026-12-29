@@ -7547,7 +7547,9 @@ mod tests {
     fn an_empty_clip_group_in_a_sliced_intertwine_counts_when_a_group_paints_it() {
         let mut d = Document::new(400.0, 200.0);
         let shown = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 40.0), 0.0);
-        let frame = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 40.0), 0.0);
+        // Without a fill: a clipping path that paints counts as shown art.
+        let mut frame = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 40.0), 0.0);
+        frame.appearance.set_fill(Paint::None);
         let content = hidden(frame.clone());
         let empty = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(content)], clip: true };
         let empty = Node::new(d.alloc_id(), empty);
@@ -7583,36 +7585,46 @@ mod tests {
         }
     }
 
-    fn sliced_grid(d: &mut Document) {
-        let tile = Arc::new(rect(d, Rect::new(0.0, 0.0, 10.0, 10.0), 10.0));
-        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![tile], 5.0, 5.0)));
+    fn sliced_grid(d: &mut Document, join: crate::LineJoin) {
+        let mut tile = rect(d, Rect::new(0.0, 0.0, 10.0, 10.0), 10.0);
+        tile.appearance.stroke_mut().unwrap().join = join;
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(tile)], 5.0, 5.0)));
         let frame = hidden(rect(d, Rect::new(0.0, 0.0, 100.0, 40.0), 0.0));
         symbol(d, "Sliced", vec![grid, frame]);
         d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
     }
 
     /// A Grid keeps its spacing even when the guides stretch it to one side, so its lower tiles move
-    /// down into the room that its stroke leaves in the clip groups, and count there.
+    /// down into the room that its stroke leaves in the clip groups, and count as far as that goes.
     #[test]
     fn the_geometric_box_of_a_grid_across_the_guides_holds_the_tiles_as_laid_out_again() {
-        let mut d = Document::new(400.0, 200.0);
-        sliced_grid(&mut d);
-        let n = instance(&mut d, "Sliced", Affine::scale_non_uniform(3.0, 1.0));
         // The middle cell stretches by 5 across, from x -100, and the spacing grows by √5.
         let gap = 5.0 * 5.0_f64.sqrt();
         let right = -100.0 + 3.0 * 50.0 + 2.0 * gap;
-        let bottom = 3.0 * 10.0 + 2.0 * gap;
-        for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
-            let got = n.geometric_bounds_with(&boxes).unwrap();
-            assert!(got.x0.abs() < 1e-6 && got.y0.abs() < 1e-6 && (got.x1 - right).abs() < 1e-6, "{got:?}, right {right}");
-            assert!(got.y1 > 41.0 && got.y1 < bottom, "{got:?}, tiles to {bottom}");
+        let tiles = 3.0 * 10.0 + 2.0 * gap;
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        // Half the stroke is 5 pt. A miter join leaves room for spikes of 10 times that, more than the
+        // tiles need, and a round join cuts them off.
+        for (join, room) in [(crate::LineJoin::Miter, 50.0), (crate::LineJoin::Round, 5.0)] {
+            let mut d = Document::new(400.0, 200.0);
+            sliced_grid(&mut d, join);
+            let n = instance(&mut d, "Sliced", xf);
+            let measured = d.symbol_boxes();
+            let art = measured.symbol_art("Sliced").unwrap();
+            let drawn = measured.slice_map("Sliced", xf).unwrap().place(art, &d).geometric_bounds().unwrap();
+            assert!((drawn.y1 - (40.0 + room)).abs() < 1e-6, "{join:?}: the clip groups drawn end at {drawn:?}");
+            let expected = Rect::new(0.0, 0.0, right, tiles.min(40.0 + room));
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+                let got = n.geometric_bounds_with(&boxes).unwrap();
+                assert!(near(got, expected), "{join:?}: {got:?}, expected {expected:?}");
+            }
         }
     }
 
     #[test]
     fn measuring_a_sliced_grid_requires_work_in_each_cell() {
         let mut d = Document::new(400.0, 200.0);
-        sliced_grid(&mut d);
+        sliced_grid(&mut d, crate::LineJoin::Miter);
         let xf = Affine::scale_non_uniform(3.0, 1.0);
         let n = instance(&mut d, "Sliced", xf);
         let boxes = d.symbol_boxes();
