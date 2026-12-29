@@ -5593,7 +5593,7 @@ fn the_effect_of_a_groups_own_fill_in_a_symbol_runs_before_the_plane() {
     let art = crate::reshape::as_art(Some(&doc), &on_plane(instance_of(6, "s")), Some(&symbol)).unwrap();
     let mut boxes = vec![];
     art.walk(&mut |n| {
-        if matches!(n.kind, NodeKind::Path { .. }) {
+        if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
             boxes.extend(n.geometric_bounds());
         }
     });
