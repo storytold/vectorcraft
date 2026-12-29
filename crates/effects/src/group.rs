@@ -5375,6 +5375,10 @@ fn holds_undrawn(n: &Node) -> bool {
 /// The value of `DRAWN_PLACED`: the count of objects, and whether the fills and the strokes of images wait.
 type PlacedCount = (u64, (bool, bool));
 
+/// The value of `SHOW_THEMSELVES`: by the address of a symbol's art and its name, the art and whether the
+/// symbol shows itself.
+type ShownSymbols = HashMap<(usize, String), (Arc<Node>, bool)>;
+
 thread_local! {
     /// How many [`members_as_drawn`] calls are running, one inside another, and how many members
     /// they have visited since the outermost one started.
@@ -5386,7 +5390,7 @@ thread_local! {
 
     /// Whether each symbol that those calls looked at shows itself, by the address of its art, which the
     /// entry keeps, and its name ([`symbol_shows_itself`]).
-    static SHOW_THEMSELVES: RefCell<HashMap<(usize, String), (Arc<Node>, bool)>> = RefCell::new(HashMap::new());
+    static SHOW_THEMSELVES: RefCell<ShownSymbols> = RefCell::new(HashMap::new());
 
     /// How often members stayed as they are on this thread because as many [`members_as_drawn`] calls as
     /// may run were running ([`DrawnFrame::enter`]).
