@@ -10370,7 +10370,7 @@ place of the toolbar's column in that edge's dock, 0 at the window's edge, from 
 columns; without it, the toolbar docks as the innermost column, or stays where it is when it already docks at that
 edge. `window.toolbar.float {name, x?, y?}` floats it with its top-left corner at `x`, `y` in window points, each
 from -1000000 to 1000000. When both are omitted, the dock floats it as it floats a panel, and a toolbar that floats
-already stays where it is. Both commands answer `{toolbar, floating, side, order, pos}`: `side` is the edge the
+already stays where it is. A toolbar floated from the bottom edge resizes in whole tool-button steps. Both commands answer `{toolbar, floating, side, order, pos}`: `side` is the edge the
 toolbar docks at (while it floats or is hidden, the edge `window.toolbar.dock` uses without `side`), `order` its
 column's place in that edge's dock (null while it floats) and `pos` its top-left corner while it floats (null while it
 is docked). A missing or unknown name, a `side` other than left or right, an `order` that is not a whole number in
