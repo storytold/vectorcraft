@@ -1279,6 +1279,31 @@ fn an_overprinting_object_hides_the_members_below_it_in_a_knockout_group_on_ever
     assert_eq!(black(&d), [[80.0, 0.0]; 2], "a layer is one element, and the group in it keeps its black member");
 }
 
+/// A clip group's members get knockout shapes for lost paint, while its clipping path is kept as a path.
+#[test]
+fn an_overprinting_clipping_path_gets_no_knockout_shape() {
+    use vectorcraft_doc::{Knockout, NodeId};
+    let yellow = |id| {
+        let fill = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().overprint = true;
+        Arc::new(n)
+    };
+    let mut d = doc(100.0, 100.0, &[]);
+    let mut group = Node::group(NodeId(900), vec![yellow(901), yellow(902)]);
+    group.set_clips(true);
+    group.knockout = Knockout::On;
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let set = settings(json!({"output": {"mode": "separations"}}));
+    let plate = crate::print::separate_prepared_art(&d, &set, "Black");
+    let group = plate.node(NodeId(900)).unwrap();
+    let clip = group.clipping_path().unwrap();
+    assert!(matches!(clip.kind, NodeKind::Path { .. }));
+    assert!(clip.appearance.fill().is_none_or(|fill| fill.paint.is_none()));
+    let member = &group.children().unwrap()[1];
+    assert!(vectorcraft_doc::overprint::only_knocks_out(&member.children().unwrap()[0]));
+}
+
 /// The plate stops looking for lost paint past its definition depth limit.
 #[test]
 fn a_plate_stops_looking_for_lost_paint_in_deep_inline_symbols() {

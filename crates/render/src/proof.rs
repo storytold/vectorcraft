@@ -30,7 +30,7 @@
 //! [`crate::RenderOptions`] with [`active_proof`] and [`overprint_preview_on`].
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1067,6 +1067,10 @@ pub(crate) struct Prepared {
     /// The art the document holds in place of that of placed files
     /// ([`Document::replaced_placed_art`]).
     placed: ArtPair,
+    /// The symbol copy cost of prepared subtrees and of the shapes wrapped around them, by address.
+    shape_costs: HashMap<usize, usize>,
+    /// Whether a symbol was left out of its shape for lack of room.
+    refused_shape: bool,
 }
 
 impl Prepared {
@@ -1211,6 +1215,12 @@ struct How<'a> {
     knockout: Cell<bool>,
     /// How many more symbol objects this frame can copy into knockout shapes.
     shape_nodes_left: Cell<usize>,
+    /// Symbol copy costs from the earlier frame, when its art can be reused.
+    earlier_shape_costs: Option<&'a HashMap<usize, usize>>,
+    /// Symbol copy costs recorded in this frame.
+    shape_costs: RefCell<HashMap<usize, usize>>,
+    /// Whether this frame ran out of room for a symbol in a shape.
+    refused_shape: Cell<bool>,
     /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
     /// glyphs: the document does not hold them.
     generated: bool,
@@ -1380,6 +1390,9 @@ impl<'a> How<'a> {
             around: Cell::default(),
             knockout: Cell::new(false),
             shape_nodes_left: Cell::new(MAX_SHAPE_NODES),
+            earlier_shape_costs: None,
+            shape_costs: RefCell::default(),
+            refused_shape: Cell::new(false),
             generated: true,
         }
     }
@@ -1500,7 +1513,12 @@ impl How<'_> {
             if clip == Some(i) || !knocks_out_as_painted(n) || !self.leaves_out(n, around, 0, false, &mut HashMap::new()) {
                 continue;
             }
-            let same = earlier.get(i).filter(|was| !Arc::ptr_eq(was, member) && Arc::ptr_eq(over_its_knockout_shape(was), member));
+            let before = self.shape_nodes_left.get();
+            let same = earlier.get(i).filter(|was| {
+                !Arc::ptr_eq(was, member)
+                    && Arc::ptr_eq(over_its_knockout_shape(was), member)
+                    && self.reserve_shape_nodes(self.earlier_shape_cost(was))
+            });
             *member = match same {
                 Some(was) => was.clone(),
                 None => {
@@ -1512,7 +1530,27 @@ impl How<'_> {
                     Arc::new(over_knockout_shape(member.clone(), Arc::new(shape)))
                 }
             };
+            self.record_shape_cost(member, before);
         }
+    }
+
+    /// The room this subtree or wrapper took in the earlier frame.
+    fn earlier_shape_cost(&self, n: &Arc<Node>) -> usize {
+        self.earlier_shape_costs.and_then(|costs| costs.get(&(Arc::as_ptr(n) as usize))).copied().unwrap_or(0)
+    }
+
+    /// Record a subtree or wrapper that used some of the frame's allowance.
+    fn record_shape_cost(&self, n: &Arc<Node>, before: usize) {
+        let cost = before - self.shape_nodes_left.get();
+        if cost != 0 {
+            self.shape_costs.borrow_mut().insert(Arc::as_ptr(n) as usize, cost);
+        }
+    }
+
+    /// Take `size` objects off the frame's allowance if they fit.
+    fn reserve_shape_nodes(&self, size: usize) -> bool {
+        let rest = self.shape_nodes_left.get().checked_sub(size);
+        rest.inspect(|&rest| self.shape_nodes_left.set(rest)).is_some()
     }
 
     /// Whether `n` or the symbols it draws lose paint. Symbol roots are drawn even when hidden.
@@ -1587,7 +1625,7 @@ impl How<'_> {
     }
 
     /// Replace instances in the shape with the paint their symbols lose, or their whole art if
-    /// `trim` is false or placement changes the paints or cuts the art. Charge the frame for each copy.
+    /// `trim` is false or placement changes the paints. Charge the frame for each copy.
     /// The shape root and symbol roots skip the view's visibility checks.
     fn with_symbol_art(&self, n: &Arc<Node>, depth: usize, trim: bool, forced: bool) -> Arc<Node> {
         if !forced && (!n.visible || self.view_hides(n)) {
@@ -1597,9 +1635,15 @@ impl How<'_> {
             let Some(def) = self.doc.symbol(symbol).filter(|_| depth < MAX_DRAWN_DEPTH) else { return n.clone() };
             let mut size = 0;
             def.art.walk(&mut |_| size += 1);
-            let Some(rest) = self.shape_nodes_left.get().checked_sub(size) else { return n.clone() };
-            self.shape_nodes_left.set(rest);
-            let trim = trim && !crate::node_checks::repaints_symbol(n) && self.doc.symbol_nine_slice(symbol).is_none();
+            let refused = || {
+                self.refused_shape.set(true);
+                Arc::new(Node { visible: false, ..Node::clone(n) })
+            };
+            if !self.reserve_shape_nodes(size) {
+                return refused();
+            }
+            // The guides measure the unchanged definition by name.
+            let trim = trim && !crate::node_checks::repaints_symbol(n);
             let mut original = def.art.clone();
             if !original.visible {
                 Arc::make_mut(&mut original).visible = true;
@@ -1613,12 +1657,9 @@ impl How<'_> {
             // Placement forces the root to show. Keep it hidden if trimming removed it.
             placed.visible = original.visible;
             // The 9-slice guides can cut the art into more objects.
-            let reserve = |most: u64| {
-                let rest = usize::try_from(most).ok().and_then(|most| self.shape_nodes_left.get().checked_sub(most.saturating_sub(size)));
-                rest.inspect(|&rest| self.shape_nodes_left.set(rest)).is_some()
-            };
+            let reserve = |most: u64| usize::try_from(most).is_ok_and(|most| self.reserve_shape_nodes(most.saturating_sub(size)));
             let art = self.doc.place_symbol_art_reserving(symbol, &placed, *xf, reserve);
-            let Some(art) = art else { return n.clone() };
+            let Some(art) = art else { return refused() };
             let mut art = Arc::new(art);
             clear_overprints(&mut art);
             let mut group = Node::clone(n);
@@ -1736,8 +1777,8 @@ impl How<'_> {
     }
 }
 
-/// The most objects of symbols that [`How::with_symbol_art`] copies into knockout shapes in one frame. Instances past
-/// it keep the paint that the preview gives their symbol.
+/// The most symbol objects copied into knockout shapes in one frame. Past this limit an instance
+/// knocks out in Separations Preview only where it still has paint.
 const MAX_SHAPE_NODES: usize = 100_000;
 
 /// Take the ids off `n`, a copy of an object that is drawn too, and off its members, so that isolation finds
@@ -1811,7 +1852,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         page_knockout: seps.is_some() && doc.page_knockout,
         placements,
     };
-    let earlier = kept.take().filter(|k| k.inputs == inputs && (!shapes_hold_symbols || k.holds_art_of(doc)));
+    let earlier = kept.take().filter(|k| !k.refused_shape && k.inputs == inputs && (!shapes_hold_symbols || k.holds_art_of(doc)));
     let how = How {
         doc,
         discard_white: &inputs.discard_white,
@@ -1823,6 +1864,9 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         around: Cell::default(),
         knockout: Cell::new(false),
         shape_nodes_left: Cell::new(MAX_SHAPE_NODES),
+        earlier_shape_costs: earlier.as_ref().map(|k| &k.shape_costs),
+        shape_costs: RefCell::default(),
+        refused_shape: Cell::new(false),
         generated: false,
     };
     let none = (vec![], vec![]);
@@ -1862,7 +1906,19 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     };
     let layers = (doc.layers.clone(), made_layers);
     let names = (doc.symbols.iter().map(|s| s.name.clone()).collect(), doc.patterns.iter().map(|p| p.name.clone()).collect());
-    *kept = Some(Prepared { inputs, spots, layers, names, art: (symbol_art, made_art), patterns, placed: (placed_art, made_placed) });
+    let refused_shape = how.refused_shape.get();
+    let shape_costs = how.shape_costs.into_inner();
+    *kept = Some(Prepared {
+        inputs,
+        spots,
+        layers,
+        names,
+        art: (symbol_art, made_art),
+        patterns,
+        placed: (placed_art, made_placed),
+        shape_costs,
+        refused_shape,
+    });
     out
 }
 
@@ -1925,8 +1981,10 @@ fn prepare_list_in(nodes: &[Arc<Node>], was: &[Arc<Node>], made: &[Arc<Node>], h
 /// ([`How::apply`]) and its members prepared against those of `earlier` ([`prepare_list`]), or `n`
 /// itself when neither changes.
 fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &How) -> Arc<Node> {
+    // Revisit subtrees that used room so their shapes are charged in preparation order.
     if let Some((was, made)) = earlier
         && Arc::ptr_eq(was, n)
+        && how.earlier_shape_cost(made) == 0
     {
         return made.clone();
     }
@@ -1942,7 +2000,10 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         darken_overprints(&mut source, how.discard_white, &how.doc.images);
         return source;
     }
-    prepare_own(n, earlier, how)
+    let before = how.shape_nodes_left.get();
+    let made = prepare_own(n, earlier, how);
+    how.record_shape_cost(&made, before);
+    made
 }
 
 /// Mark swatch-linked stains on instances that keep their colors, sharing branches with no new marks.

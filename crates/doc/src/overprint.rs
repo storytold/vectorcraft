@@ -684,14 +684,15 @@ pub fn knockout_shape_of(whole: &Arc<Node>, drawn: &Node) -> Node {
 
 /// Take the paint of `drawn` off `shape`, the same object with more paint: a translucent fill that is
 /// in both would knock out what is below it twice. Art made from the whole object keeps its paint: an
-/// object with effects, a brushed stroke, a pattern paint, a symbol instance, a live blend or a repeat.
+/// object with visible effects, a brushed stroke, a pattern paint, a symbol instance, a live blend or a repeat.
 pub fn leave_out_paint_of(shape: &mut Arc<Node>, drawn: &Node) {
     let plain = match &shape.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Layer { .. } => true,
         NodeKind::Group { .. } => !shape.is_compound_shape() && shape.extras().shaper.is_none(),
         _ => false,
     };
-    if !plain || !shape.appearance.effects.is_empty() || shape.id != drawn.id {
+    let has_effects = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible);
+    if !plain || has_effects(&shape.appearance.effects) || shape.id != drawn.id {
         return;
     }
     let same = |whole: &Paint, left: &Paint| whole == left && !matches!(whole, Paint::Pattern { .. });
@@ -703,7 +704,7 @@ pub fn leave_out_paint_of(shape: &mut Arc<Node>, drawn: &Node) {
     }
     let rows = |items: &mut Vec<AppearanceItem>, left: &[AppearanceItem]| {
         for (it, left) in items.iter_mut().zip(left) {
-            let made = !it.effects().is_empty() || matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some());
+            let made = has_effects(it.effects()) || matches!(it, AppearanceItem::Stroke(s) if s.brush.is_some());
             if !made && same(it.paint(), left.paint()) {
                 *it.paint_mut() = Paint::None;
             }
@@ -712,7 +713,7 @@ pub fn leave_out_paint_of(shape: &mut Arc<Node>, drawn: &Node) {
     rows(&mut n.appearance.items, &drawn.appearance.items);
     if let (NodeKind::Text(t), NodeKind::Text(left)) = (&mut n.kind, &drawn.kind) {
         if let (Some(path), Some(left)) = (t.type_path_paint.as_deref_mut(), left.type_path_paint.as_deref())
-            && path.effects.is_empty()
+            && !has_effects(&path.effects)
         {
             rows(&mut path.items, &left.items);
         }
@@ -1340,6 +1341,7 @@ mod tests {
         assert_eq!(shape.children().unwrap()[0].opacity, 0.5);
     }
 
+    /// A shape keeps the paint left out and the paint a visible effect needs.
     #[test]
     fn a_knockout_shape_holds_only_the_paint_left_out() {
         let (black, yellow) = (cmyk(0.0, 0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0, 0.0));
@@ -1352,14 +1354,29 @@ mod tests {
             [look.fill().unwrap().paint.clone(), look.stroke().unwrap().paint.clone()]
         };
         assert_eq!(paints(&both, &left), [Paint::None, yellow.clone()]);
-        // An effect draws from all the paint.
-        let shadow = crate::Effect { id: "dropShadow".into(), params: Default::default(), visible: true };
-        let [whole, part] = [&both, &left].map(|n| {
-            let mut n = n.clone();
-            n.appearance.effects.push(shadow.clone());
-            n
-        });
-        assert_eq!(paints(&whole, &part), [black, yellow]);
+        for visible in [false, true] {
+            let shadow = crate::Effect { id: "dropShadow".into(), params: Default::default(), visible };
+            let [whole, part] = [&both, &left].map(|n| {
+                let mut n = n.clone();
+                n.appearance.effects.push(shadow.clone());
+                n
+            });
+            assert_eq!(paints(&whole, &part), [if visible { black.clone() } else { Paint::None }, yellow.clone()]);
+        }
+    }
+
+    /// An opacity mask stays only when it defines the knockout shape.
+    #[test]
+    fn an_opacity_mask_stays_when_it_defines_the_knockout_shape() {
+        let mut whole = Node::path(NodeId(5), Default::default(), Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 1.0));
+        let drawn = Node::path(whole.id, Default::default(), Appearance::default());
+        let mask = crate::OpacityMask::new(Node::path(NodeId(6), Default::default(), Appearance::default()), true);
+        whole.extras_mut().mask = Some(Box::new(mask.clone()));
+        for knockout_shape in [false, true] {
+            whole.knockout_shape = knockout_shape;
+            let shape = knockout_shape_of(&Arc::new(whole.clone()), &drawn);
+            assert_eq!(shape.children().unwrap()[0].extras().mask.as_deref(), knockout_shape.then_some(&mask));
+        }
     }
 
     #[test]

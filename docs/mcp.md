@@ -12588,9 +12588,10 @@ it by darkening (the stronger ink of each plate wins, so a colour overprinting i
 or group with a blend mode, an overprinting paint leaves a plate that gets no ink from it as it is, unless the object or
 a group around it is isolated: there it covers what is below it in the group. In a knockout group, and on a page with
 Page Knockout Group on, an overprinting object hides the members below it on every plate: a plate that gets no ink from it
-shows what is below the group there, and nothing on such a page. PDF and PostScript separations print the same, except
-between the steps of a live blend with Knockout Group on. A single plate in Separations Preview shows
-that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
+shows what is below the group there, and nothing on such a page. PDF and PostScript separations both follow this
+knockout rule, except between the steps of a live blend with Knockout Group on. Past 100,000 copied symbol objects
+in one frame, an instance knocks out in Separations Preview only where it still has paint. A single plate in Separations
+Preview shows that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
 not for brushed strokes, pattern paints, colorized images, placed files, live blends, a Repeater that samples its
 colors and objects with effects such as shadows or 3D, nor for what is below the paint in the same isolated group, nor
 for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it, nor for the art of a

@@ -264,9 +264,14 @@ fn blended_instance(id: u64, symbol: impl Into<String>) -> Node {
 
 /// Prepare the black plate without drawing it.
 fn prepared_black(d: &Document) -> Document {
+    prepare_black(d, &mut None)
+}
+
+/// Prepare the black plate with the cache from an earlier frame.
+fn prepare_black(d: &Document, kept: &mut Option<proof::Prepared>) -> Document {
     let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), ..Default::default() };
-    proof::prepare(d, &opts, &mut None).into_owned()
+    proof::prepare(d, &opts, kept).into_owned()
 }
 
 /// The extra shape, if preparation wrapped this object.
@@ -304,32 +309,55 @@ fn the_preview_shares_one_symbol_copy_limit_across_knockout_shapes() {
     let mut parts = vec![Arc::new(Node { visible: false, ..Node::group(NodeId(911), vec![]) }); 50_000];
     parts.push(Arc::new(Node { id: NodeId(912), ..square(yellow(), true) }));
     d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(Node::group(NodeId(910), parts)), dynamic: false });
-    let shown = prepared_black(&d);
-    let expanded = [902, 904].map(|id| {
+    let expanded = |shown: &Document, id| {
         let member = &shown.node(NodeId(id)).unwrap().children().unwrap()[0];
         let placed = &extra_shape(member).unwrap().children().unwrap()[0];
-        matches!(placed.kind, NodeKind::Group { .. })
-    });
-    assert_eq!(expanded, [true, false]);
+        placed.visible && matches!(placed.kind, NodeKind::Group { .. })
+    };
+    let mut kept = None;
+    let mut first_only = d.clone();
+    first_only.remove(NodeId(904)).unwrap();
+    assert!(expanded(&prepare_black(&first_only, &mut kept), 902));
+    let shown = prepare_black(&d, &mut kept);
+    assert_eq!([902, 904].map(|id| expanded(&shown, id)), [true, false]);
+
+    d.remove(NodeId(902)).unwrap();
+    let fresh = prepared_black(&d);
+    assert!(expanded(&fresh, 904));
+    let shown = prepare_black(&d, &mut kept);
+    assert!(shown.node(NodeId(904)) == fresh.node(NodeId(904)), "the remaining group matches a fresh preparation");
 }
 
-/// A symbol's extra shape only includes the stroke that the preview left out.
+/// The extra shape keeps only the lost stroke, including when 9-slice guides place it.
 #[test]
 fn a_symbol_fill_that_stays_on_the_plate_is_outside_the_extra_shape() {
     let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.4)), yellow(), 4.0);
     let mut art = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), look);
     art.appearance.fill_mut().unwrap().opacity = 0.5;
     art.appearance.stroke_mut().unwrap().overprint = true;
-    let mut group = over_a_member(blended_instance(901, "Art"));
+    let xf = Affine::scale(2.0);
+    let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+    let mut group = over_a_member(blended(instance, BlendMode::Multiply));
     group.knockout = Knockout::On;
     let mut d = over_inks(group);
     d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
-    let shown = prepared_black(&d);
-    let group = shown.layers[0].children().unwrap().last().unwrap();
-    let shape = extra_shape(&group.children().unwrap()[1]).unwrap();
-    let art = &shape.children().unwrap()[0].children().unwrap()[0];
-    assert_eq!(art.appearance.fill().unwrap().paint, Paint::None);
-    assert_eq!(art.appearance.stroke().unwrap().paint, yellow());
+    for sliced in [false, true] {
+        if sliced {
+            d.set_symbol_nine_slice("Art", vectorcraft_doc::SymbolNineSlice::new(0.2, 0.2, 0.2, 0.2));
+            assert!(d.symbol_slice_map("Art", xf).is_some());
+        }
+        let shown = prepared_black(&d);
+        let look = &shown.symbol("Art").unwrap().art.appearance;
+        let fill = look.fill().unwrap();
+        assert!(!fill.paint.is_none());
+        assert_eq!(fill.opacity, 0.5);
+        assert!(look.stroke().unwrap().paint.is_none());
+        let group = shown.layers[0].children().unwrap().last().unwrap();
+        let shape = extra_shape(&group.children().unwrap()[1]).unwrap();
+        let art = &shape.children().unwrap()[0].children().unwrap()[0];
+        assert_eq!(art.appearance.fill().unwrap().paint, Paint::None);
+        assert_eq!(art.appearance.stroke().unwrap().paint, yellow());
+    }
 }
 
 /// A replacement group blocks inherited knockout and keeps an explicit setting.

@@ -88,6 +88,38 @@ fn check(s: &mut Session, points: &[((u32, u32), Inks<'_>)]) {
     }
 }
 
+/// A flattened black plate shows the backdrop where an inkless overprint knocks out a group member.
+#[test]
+fn an_inkless_overprint_knocks_out_on_the_written_postscript_plate() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Knockout};
+
+    let mut s = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut rect = |width, color| {
+        Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, width, 100.0)),
+            Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+        )
+    };
+    let backdrop = rect(200.0, Color::cmyk(0.0, 0.0, 0.0, 0.5));
+    let member = rect(120.0, Color::cmyk(0.0, 0.0, 0.0, 0.8));
+    let mut overprint = rect(80.0, Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    overprint.appearance.fill_mut().unwrap().overprint = true;
+    overprint.opacity = 0.3;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member), Arc::new(overprint)]);
+    group.knockout = Knockout::On;
+    let layer = doc.default_layer();
+    doc.insert(layer, 0, backdrop).unwrap();
+    doc.insert(layer, 1, group).unwrap();
+
+    let printed = plate(&mut s, "postscript", "Black", "medium").0;
+    for (x, want) in [(40, 50), (100, 80)] {
+        assert!((ink_at(&printed, (x, 50)) - want).abs() <= 3);
+    }
+}
+
 #[test]
 fn translucent_spot_art_stays_on_its_plate() {
     let mut s = session();
