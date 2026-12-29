@@ -21,10 +21,10 @@ pub use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
     Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
-    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source,
-    enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, members_beside_clip,
-    outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach,
-    region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, draws_image, drop_hidden_art, effects_bounds, effects_grid,
+    effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked,
+    members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece,
+    painted_clips, reach, region_unpainted, see_through_images, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
@@ -860,6 +860,8 @@ fn plan_keeping(
     };
     let spot_swatches = spot_names(src, &sc.placed_swatches, &o.converted_spots);
     let mut backdrops = vec![];
+    // The images with see-through pixels, looked for once an image flattens without anti-aliasing.
+    let mut faded_images = None;
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -893,10 +895,18 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
-        // so does the raster effect that print makes such an image of.
+        // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
+        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to.
         let fading_options;
-        let o = if !o.anti_alias && (fading || (inks && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
+        let mut fades = || {
+            fading
+                || g.iter().any(|&i| fades_by_effect(&plain[i]) || fades_by_image(&plain[i]))
+                || (g.iter().any(|&i| shows_image(&plain[i])) && {
+                    let keys = faded_images.get_or_insert_with(|| see_through_images(&sc.doc));
+                    g.iter().any(|&i| draws_image(&plain[i], keys))
+                })
+        };
+        let o = if !o.anti_alias && fades() {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
         } else {
@@ -2002,8 +2012,9 @@ fn fades_by_image(n: &Node) -> bool {
     n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
 }
 
-/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as EPS export
-/// flattens it. Print turns those effects into images first, which fade ([`fades_by_image`]).
+/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as Flatten
+/// Transparency and EPS export flatten it. Print turns those effects into images first, which fade
+/// ([`fades_by_image`]).
 fn fades_by_effect(n: &Node) -> bool {
     let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
     n.visible
@@ -9943,7 +9954,8 @@ mod tests {
     /// with its own alpha does. A path with such a mask gets hard edges.
     #[test]
     fn only_an_image_fades_by_an_image_mask_without_anti_aliasing() {
-        for (mode, fades) in [(ColorMode::Cmyk, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, true), (ColorMode::Rgb, false)] {
+        let modes = [(ColorMode::Cmyk, true), (ColorMode::Rgb, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, false)];
+        for ((mode, ink_images), fades) in modes.into_iter().flat_map(|m| [(m, true), (m, false)]) {
             let mut d = Document::new(100.0, 20.0);
             d.color_mode = mode;
             // An image over the whole page.
@@ -9967,26 +9979,27 @@ mod tests {
             art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
             let layer = d.layers[0].id;
             let id = d.insert(Some(layer), 0, art).unwrap();
-            let o = FlattenOptions { ink_images: true, anti_alias: false, ..Default::default() };
+            let o = FlattenOptions { ink_images, anti_alias: false, ..Default::default() };
             let p = plan(&d, &[id], &o, true, None).unwrap();
             let blob = &p.flat[0].raster.as_ref().unwrap().blob;
+            let what = format!("{mode:?}, print {ink_images}, image {fades}");
             // How much of each pixel the art covers.
             let pixels = match blob.cmyk() {
                 Some(inks) => inks.data,
                 None => image::load_from_memory_with_format(&blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8().into_raw(),
             };
             let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-            assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
-            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
-            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
+            assert_eq!(blob.is_cmyk(), ink_images && mode == ColorMode::Cmyk, "{what}");
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
         }
     }
 
-    /// EPS flattens raster effects while they are live. A feathered edge fades there with Anti-alias
-    /// off too, on an object, on its fill and in a group. A hidden Feather and a color adjustment
-    /// leave the hard edges that the setting asks for, and so does flattening for other output.
+    /// EPS export and Flatten Transparency flatten raster effects while they are live. A feathered edge
+    /// fades there with Anti-alias off too, on an object, on its fill and in a group. A hidden Feather
+    /// and a color adjustment leave the hard edges that the setting asks for.
     #[test]
-    fn a_live_raster_effect_fades_without_anti_aliasing_for_eps() {
+    fn a_live_raster_effect_fades_without_anti_aliasing() {
         let (feather, adjust) = ("stylize.feather", "adjust.brightnessContrast");
         for (at, effect, visible, ink_images, fades) in [
             ("object", feather, true, true, true),
@@ -9994,7 +10007,9 @@ mod tests {
             ("group", feather, true, true, true),
             ("object", feather, false, true, false),
             ("object", adjust, true, true, false),
-            ("object", feather, true, false, false),
+            ("object", feather, true, false, true),
+            ("object", feather, false, false, false),
+            ("object", adjust, true, false, false),
         ] {
             let what = format!("{effect} on {at}, visible {visible}, print {ink_images}");
             let mut d = Document::new(60.0, 50.0);

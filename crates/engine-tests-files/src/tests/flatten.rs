@@ -3165,3 +3165,40 @@ fn a_distorted_repeater_flattens_and_exports_where_its_boundary_effects_draw_the
         }
     }
 }
+
+/// Flatten Transparency keeps the fade of a soft effect with every preset, live and as the image that
+/// Expand Appearance makes of it, over white and with Preserve Alpha.
+#[test]
+fn soft_effects_keep_their_fade_with_every_preset() {
+    let glow = json!({"mode": "multiply", "color": "#000000", "opacity": 100, "blur": 10});
+    // Each with a place where less than half of the effect's color shows.
+    let effects = [
+        ("stylize.dropShadow", json!({"opacity": 100}), 148.5),
+        ("stylize.outerGlow", glow, 144.5),
+        ("blur.gaussian", json!({"radius": 6}), 142.5),
+        ("stylize.feather", json!({"radius": 10}), 136.5),
+    ];
+    for (effect, params, x) in effects {
+        for (expanded, preset, preserve_alpha) in
+            [(false, "high", false), (false, "medium", false), (false, "low", false), (true, "high", false), (true, "high", true)]
+        {
+            let what = format!("{effect}, expanded {expanded}, {preset}, Preserve Alpha {preserve_alpha}");
+            let mut s = session();
+            rect(&mut s, 40.0, 40.0, 100.0, 100.0, "#d0202a");
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params}));
+            if expanded {
+                run(&mut s, "effect.expandAppearance", json!({}));
+            }
+            let place = Point::new(x, 90.5);
+            let before = pixel(&picture(&s), place);
+            assert!(before[1] > 100 && before[1] < 240, "{what}: {before:?} is part of the fade");
+            // The image of a blur or a Feather alone has nothing to flatten over white.
+            if s.execute("object.flattenTransparency", &json!({"preset": preset, "preserveAlpha": preserve_alpha})).is_err() {
+                assert!(expanded && ["blur.gaussian", "stylize.feather"].contains(&effect), "{what}: nothing flattened");
+                continue;
+            }
+            let after = pixel(&picture(&s), place);
+            assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 6), "{what}: {after:?}, not {before:?}");
+        }
+    }
+}
