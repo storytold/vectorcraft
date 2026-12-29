@@ -1026,6 +1026,13 @@ thread_local! {
     static OUTLINED_LAYERS_SOUGHT: Cell<usize> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects in the art of symbols [`SymbolBoxes::own_art_draws_inline_repeat`] has looked at
+    /// on this thread.
+    static INLINE_REPEATS_SOUGHT: Cell<usize> = const { Cell::new(0) };
+}
+
 /// How many symbol entries name indexing and inline graph validation have read on this thread
 /// (the `symbol-read-count` feature, dev-dependencies only).
 #[cfg(any(test, feature = "symbol-read-count"))]
@@ -2419,48 +2426,45 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// Whether the art of the symbol named `name`, shown as `shown` says, draws a turned or stretched
-    /// Repeat in an inline graphic. Each symbol it reaches is looked into once for each
-    /// [`InlineUse`], so symbols that show themselves end the search too, and what is found to draw
-    /// none is kept for later searches.
+    /// Repeat in an inline graphic. The art of each symbol is searched once for each [`InlineUse`],
+    /// however many symbols show it: the answer of every symbol a search goes through is kept
+    /// ([`crate::search_shown`]).
     fn draws_inline_repeat(&self, name: &str, shown: InlineUse) -> bool {
-        let known = |name: &str, shown: InlineUse| self.inline_repeats.borrow().get(&shown).and_then(|k| k.get(name).copied());
-        if let Some(known) = known(name, shown) {
+        let kept = |(name, by): (&str, InlineUse)| self.inline_repeats.borrow().get(&by).and_then(|k| k.get(name).copied());
+        if let Some(known) = kept((name, shown)) {
             return known;
         }
-        let first = (name.to_string(), shown);
-        let mut seen = HashSet::from([first.clone()]);
-        let mut todo = vec![first];
-        let mut found = false;
-        while let Some((symbol, by)) = todo.pop()
-            && !found
-        {
-            if let Some(known) = known(&symbol, by) {
-                found = known;
-                continue;
-            }
-            let Some(art) = self.symbol_art(&symbol) else { continue };
-            let mut show = |symbol: &str, by: InlineUse| {
-                let next = (symbol.to_string(), by);
-                if seen.insert(next.clone()) {
-                    todo.push(next);
+        let found = crate::search_shown((name, shown), kept, |of, shows| self.own_art_draws_inline_repeat(of, shows));
+        let mut answers = self.inline_repeats.borrow_mut();
+        for (&(symbol, by), &draws) in &found {
+            answers.entry(by).or_default().insert(symbol.to_string(), draws);
+        }
+        found.get(&(name, shown)).is_some_and(|draws| *draws)
+    }
+
+    /// Whether the art of the symbol named `name`, shown as `by` says, draws a turned or stretched
+    /// Repeat in an inline graphic, the art of other symbols left out. When it does not, `shows` gets
+    /// each symbol that the instances and inline graphics in that art show, once for each way it is
+    /// shown.
+    fn own_art_draws_inline_repeat<'s>(&'s self, (name, by): (&str, InlineUse), shows: &mut Vec<(&'s str, InlineUse)>) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        let Some(art) = self.symbol_art(name) else { return false };
+        let mut listed = HashSet::new();
+        let drawn = art.try_walk(&mut |part| {
+            #[cfg(test)]
+            INLINE_REPEATS_SOUGHT.with(|c| c.set(c.get() + 1));
+            let mut show = |shown: (&'s str, InlineUse)| shows.extend(listed.insert(shown).then_some(shown));
+            match &part.kind {
+                NodeKind::Repeat(_) if by.inline && by.turned => return Break(()),
+                NodeKind::SymbolInstance { symbol, xf } => {
+                    show((symbol.as_str(), InlineUse { turned: by.turned || turns_or_stretches(*xf), ..by }));
                 }
-            };
-            art.walk(&mut |part| match &part.kind {
-                NodeKind::Repeat(_) => found |= by.inline && by.turned,
-                NodeKind::SymbolInstance { symbol, xf } => show(symbol, InlineUse { turned: by.turned || turns_or_stretches(*xf), ..by }),
-                NodeKind::Text(t) => inlines_shown(t, by.turned).for_each(|(symbol, by)| show(symbol, by)),
+                NodeKind::Text(t) => inlines_shown(t, by.turned).for_each(show),
                 _ => {}
-            });
-        }
-        let mut kept = self.inline_repeats.borrow_mut();
-        if found {
-            kept.entry(shown).or_default().insert(name.to_string(), true);
-        } else {
-            for (symbol, by) in seen {
-                kept.entry(by).or_default().insert(symbol, false);
             }
-        }
-        found
+            Continue(())
+        });
+        drawn.is_break()
     }
 
     /// Whether an instance in this subtree, or in the symbol art it shows, scales the strokes in its
@@ -3950,6 +3954,35 @@ mod tests {
     fn symbol(d: &mut Document, name: &str, art: Vec<Node>) {
         let group = Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect());
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(group) });
+    }
+
+    /// Ten symbols of type show "Tiles" as an inline graphic: a group of 20 squares and, last, a Repeat.
+    /// Turned, each of them draws the turned Repeat. The searches look at the group and the type of each
+    /// of the ten, and once at the 22 objects of "Tiles".
+    #[test]
+    fn a_repeat_in_an_inline_graphic_of_many_symbols_is_searched_for_once() {
+        use crate::text::{InlineArt, TextRun};
+        let mut d = Document::new(300.0, 300.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), 0.0);
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square.clone())], 60.0, 60.0)));
+        let mut art = vec![square; 20];
+        art.push(repeat);
+        symbol(&mut d, "Tiles", art);
+        let names: Vec<String> = (0..10).map(|i| format!("Type {i}")).collect();
+        for name in &names {
+            let mut text = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
+            text.runs = vec![TextRun::inline(InlineArt::new("Tiles"), crate::CharStyle::default())];
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            symbol(&mut d, name, vec![text]);
+        }
+        let symbols = d.symbol_boxes();
+        let before = INLINE_REPEATS_SOUGHT.with(Cell::get);
+        for name in &names {
+            assert!(symbols.draws_inline_repeat(name, InlineUse { inline: false, turned: true }), "{name}");
+        }
+        assert!(symbols.draws_inline_repeat("Tiles", InlineUse { inline: true, turned: true }));
+        assert_eq!(INLINE_REPEATS_SOUGHT.with(Cell::get) - before, 42);
+        assert!(!symbols.draws_inline_repeat("Tiles", InlineUse { inline: false, turned: true }), "not in an inline graphic");
     }
 
     #[test]

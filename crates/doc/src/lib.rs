@@ -124,6 +124,8 @@ pub mod separated;
 pub mod setup;
 pub mod shape_data;
 pub mod shaper;
+mod shown_search;
+pub use shown_search::search_shown;
 pub mod slices;
 pub mod source;
 pub mod source_icc;

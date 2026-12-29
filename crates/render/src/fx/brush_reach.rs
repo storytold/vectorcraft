@@ -18,7 +18,7 @@ use vectorcraft_text::TextLayout;
 use super::bounds::{
     any_shown_symbol, apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
     painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, stages_art,
-    symbol_art_holds, symbol_counts_images, with_own_raster_reach, with_raster_reach,
+    symbol_art_holds, symbol_art_holds_beside, symbol_counts_images, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeId, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -1296,9 +1296,9 @@ impl Measure<'_, '_> {
     /// How many times wider the brush art in `n` gets, and in the symbols it shows, when its strokes
     /// get `strokes` times wider and its paths `paths` times longer. Placed files and raster effects
     /// scale as the paths do, and an art brush with Scale Proportionately widens with its path too.
-    /// Each shown symbol uses its kept answer about proportional brushes unless its art holds a brush
-    /// from an unprepared placed file at any depth. Reading that file can change the answer
-    /// ([`Document::placed_brush_owner`]).
+    /// Each symbol, at any depth, uses its kept answer about proportional brushes unless its art holds
+    /// a brush from an unprepared placed file, itself or in the symbols it shows. Reading that file can
+    /// change the answer ([`Document::placed_brush_owner`]).
     fn art_growth(&self, n: &Node, strokes: f64, paths: f64) -> f64 {
         use std::ops::ControlFlow::{Break, Continue};
         let doc = self.symbols.document();
@@ -1317,10 +1317,16 @@ impl Measure<'_, '_> {
         };
         let whole = |c: &Node| matches!(c.kind, NodeKind::PlacedDocument(_)) || effects::has_raster_effects(c);
         let unkept = OnceCell::new();
-        let holds_proportional = |name: &str| {
+        let kind = "proportional art brush";
+        let settled = |name: &str| {
             let changes = symbol_art_holds(self.symbols, name, "brush of an unprepared file", &unprepared);
-            let symbols = if changes { unkept.get_or_init(|| self.symbols.unmeasured()) } else { self.symbols };
-            symbol_art_holds(symbols, name, "proportional art brush", &proportional)
+            (!changes).then(|| symbol_art_holds(self.symbols, name, kind, &proportional))
+        };
+        let holds_proportional = |name: &str| {
+            settled(name).unwrap_or_else(|| {
+                let symbols = unkept.get_or_init(|| self.symbols.unmeasured());
+                symbol_art_holds_beside(symbols, name, kind, &proportional, &settled)
+            })
         };
         let mut as_paths = false;
         let widened = n.try_walk(&mut |c| {
@@ -2346,6 +2352,32 @@ mod tests {
         assert!((after - 8.0).abs() < 1e-9, "after the file is read: {after}");
         let second_cost = searched.get() - first;
         assert!(second_cost < settled_size, "the second measurement searches {second_cost} objects for a settled symbol of size {settled_size}");
+    }
+
+    /// `Mixed` holds a brush from a placed file that is not read and shows `Settled`, a symbol of 20
+    /// brushed lines. Each measurement of an enlarged instance of `Mixed` searches the group and the two
+    /// objects of `Mixed` again, and uses the kept answer for `Settled`.
+    #[test]
+    fn a_symbol_with_an_unread_placed_brush_keeps_the_answers_of_the_symbols_it_shows() {
+        let mut line = brushed_line(1, "Grows");
+        line.appearance.stroke_mut().unwrap().brush_placement = Some("brush-file-never-read".into());
+        let mut doc = Document::new(200.0, 100.0);
+        add_symbol(&mut doc, "Mixed", vec![line, instance_of(2, "Settled")]);
+        add_symbol(&mut doc, "Settled", (3..23).map(|id| brushed_line(id, "3 pt. Round")).collect());
+        let instance = stretched(instance_of(100, "Mixed"));
+        let symbols = doc.symbol_boxes();
+        let searched = &super::super::bounds::SYMBOL_OBJECTS_SEARCHED;
+        let measure = || {
+            let before = searched.get();
+            measured(&symbols, |m| {
+                let growth = m.effect_scale(&instance) / std::f64::consts::SQRT_2;
+                assert!((growth - 2.0).abs() < 1e-9, "{growth}");
+            });
+            searched.get() - before
+        };
+        let first = measure();
+        assert!(first >= 24, "the first measurement searches both symbols: {first}");
+        assert_eq!([measure(), measure()], [3, 3]);
     }
 
     /// Past the placement budget, the room for the brush art of an instance grows with its Transform
