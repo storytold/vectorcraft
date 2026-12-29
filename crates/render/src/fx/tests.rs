@@ -9178,6 +9178,87 @@ fn effects_on_a_group_clip_letters_in_copies_to_where_they_are_drawn() {
     }
 }
 
+/// Inner Glow and Feather on a group clip type in a repeat, a blend, an intertwine and a symbol instance
+/// that have Crop Marks to the letters as drawn on whole pixels. The marks follow the type between pixels,
+/// so only the pixels inside them are compared.
+#[test]
+fn effects_on_a_group_clip_letters_in_copies_with_crop_marks_to_where_they_are_drawn() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    let copied = ["repeat", "blend", "intertwine", "symbol"];
+    for (effect, copied) in [&glow, &feather].into_iter().flat_map(|effect| copied.map(|copied| (effect, copied))) {
+        let name = format!("{} on a group with a {copied}", effect.0);
+        let draw = |x: f64, y: f64| {
+            let mut d = type_page(Point::new(x, y), "H", false, &[]);
+            let letter = Arc::clone(&d.layers[0].children().unwrap()[0]);
+            let last = moved_by(&letter, 24.0, 0.0);
+            let mut copies = match copied {
+                "repeat" => repeated(&mut d, letter, 24.0),
+                "blend" => blended(&mut d, letter, last),
+                "intertwine" => Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![letter, last] })),
+                _ => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Letter".into(), art: letter });
+                    Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY }))
+                }
+            };
+            Arc::make_mut(&mut copies).appearance.effects = vec![Effect { id: effects::CROP_MARKS.into(), params: json!({}), visible: true }];
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = copies;
+            let d = in_group(d, effect.clone());
+            let pixels = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Type)).pixels;
+            // Columns 12 to 53 of rows 16 to 43 hold the letters' ink and none of the marks.
+            pixels.as_chunks::<240>().0[16..44].iter().flat_map(|row| row[48..216].to_vec()).collect::<Vec<u8>>()
+        };
+        let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 100, "{name}: the letters show");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letters as drawn");
+    }
+}
+
+/// Type with a Vector Bevel is drawn as outlines between pixels, so an effect on a group around it and a
+/// clip group that it clips draw the same with and without Type anti-aliasing.
+#[test]
+fn beveled_type_clips_to_its_outlines_between_pixels() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let at = Point::new(10.37, 40.61);
+    let bevel = ("stylize.vectorBevel", json!({"size": 3}));
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    let member = |grouped| type_page(at, "H", grouped, std::slice::from_ref(&bevel));
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::None, ..Default::default() };
+    let mut clipped = type_clip_page((60.0, 60.0), TextObject::point(at, "H", style), Point::new(20.0, 0.0), &[]);
+    let group = Arc::make_mut(&mut Arc::make_mut(&mut clipped.layers[0]).children_mut().unwrap()[0]);
+    Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects =
+        vec![Effect { id: bevel.0.into(), params: bevel.1.clone(), visible: true }];
+    // A hidden clip group beside the type, which nothing draws.
+    let mut hiding = member(true);
+    let square = Node::path(hiding.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+    let mut hidden = Node::new(hiding.alloc_id(), NodeKind::Group { children: vec![Arc::new(square)], clip: true });
+    hidden.visible = false;
+    let group = Arc::make_mut(&mut Arc::make_mut(&mut hiding.layers[0]).children_mut().unwrap()[0]);
+    group.children_mut().unwrap().push(Arc::new(hidden));
+    let cases = [
+        ("Inner Glow around the type", in_group(member(false), glow.clone())),
+        ("Feather around the type", in_group(member(false), feather)),
+        ("Inner Glow around a group with a bevel", in_group(member(true), glow.clone())),
+        ("Inner Glow around a group with a bevel and a hidden clip group", in_group(hiding, glow)),
+        ("a clip group", clipped),
+    ];
+    for (name, d) in cases {
+        let draw = |anti_alias| Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(anti_alias)).pixels;
+        let (snapping, still) = with_fonts_unchanged(|| (draw(crate::AntiAlias::Type), draw(crate::AntiAlias::Art)));
+        assert!(most_off(&still, &vec![0; still.len()]) > 100, "{name}: the letter shows");
+        let off = most_off(&snapping, &still);
+        assert!(off <= 1, "{name}: a pixel is {off} levels off that of the page without Type anti-aliasing");
+    }
+}
+
 /// Inner Glow and Feather on type with a raster effect on a fill of its own clip to the letters and the
 /// underline as drawn on whole pixels.
 #[test]
@@ -9245,6 +9326,42 @@ fn inner_glow_on_a_group_follows_the_images_of_letters_in_a_repeat() {
         apart += usize::from((drawn as f64 - 8.0 * baseline).abs() > 2.6);
     }
     assert!(apart > 0, "an image puts the letters on another baseline than the type has");
+}
+
+/// Inner Glow on a group ends at type with a Rasterize effect as its image draws it when the type, or a
+/// repeat of it, has Crop Marks, in a second frame too.
+#[test]
+fn inner_glow_on_a_group_follows_the_images_of_letters_with_crop_marks() {
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let marks = || Effect { id: effects::CROP_MARKS.into(), params: json!({}), visible: true };
+    for in_repeat in [false, true] {
+        let mut apart = 0;
+        for resolution in [72, 54, 48, 40] {
+            let name = format!("{resolution} ppi, in a repeat {in_repeat}");
+            let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"}));
+            let mut d = type_page(Point::new(10.37, baseline), "H", false, &[image]);
+            let alone = d.clone();
+            let mut marked = Arc::clone(&d.layers[0].children().unwrap()[0]);
+            if in_repeat {
+                marked = repeated(&mut d, marked, 24.0);
+            }
+            Arc::make_mut(&mut marked).appearance.effects.push(marks());
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = marked;
+            let d = in_group(d, ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})));
+            let (alone, first, second) = with_fonts_unchanged(|| {
+                let mut kept = Renderer::new();
+                let draw = |r: &mut Renderer, d: &Document| r.render(d, 480, 480, Affine::scale(8.0), &page_options(crate::AntiAlias::Art)).pixels;
+                (draw(&mut Renderer::new(), &alone), draw(&mut kept, &d), draw(&mut kept, &d))
+            });
+            let drawn = last_row(&alone, &|p| p[3] >= 128);
+            let red = last_row(&first, &|p| p[0] > p[1].saturating_add(32));
+            assert!(red.abs_diff(drawn) <= 1, "{name}: the glow ends at {red}, the letters at {drawn}");
+            assert!(first == second, "{name}: the second frame draws the same glow");
+            apart += usize::from((drawn as f64 - 8.0 * baseline).abs() > 2.6);
+        }
+        assert!(apart > 0, "an image puts the letters on another baseline than the type has");
+    }
 }
 
 /// Inner Glow on a group follows the letters in a Repeater whose cells fit the symbol art beside them:
@@ -9828,6 +9945,50 @@ fn a_kept_raster_keeps_the_letter_grids_of_its_members() {
     assert!(unused < 1100, "the grids that no frame used are dropped: {unused} are left");
     assert_eq!(kept, 1, "the grid of the letter counts as used");
     assert!(again == new, "the glow ends where a new renderer ends it");
+}
+
+/// A blurred group that frames draw from its kept raster keeps the letters inside the Crop Marks of its
+/// member, and the copies of a repeat inside them, while the renderer has so much other art that it drops
+/// what is unused. An Inner Glow around the group added after those frames then ends where a new renderer
+/// ends it.
+#[test]
+fn a_kept_raster_keeps_the_objects_inside_crop_marks_of_its_members() {
+    let _fonts = fonts_steady();
+    let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type"}));
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let opts = page_options(crate::AntiAlias::Art);
+    let draw = |r: &mut Renderer, d: &Document| r.render(d, 480, 480, Affine::scale(8.0), &opts).pixels;
+    for in_repeat in [false, true] {
+        let mut d = type_page(Point::new(10.37, 40.61), "H", false, std::slice::from_ref(&image));
+        let mut marked = Arc::clone(&d.layers[0].children().unwrap()[0]);
+        if in_repeat {
+            marked = repeated(&mut d, marked, 24.0);
+        }
+        Arc::make_mut(&mut marked).appearance.effects.push(Effect { id: effects::CROP_MARKS.into(), params: json!({}), visible: true });
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = marked;
+        let d = in_group(d, ("blur.gaussian", json!({"radius": 1.0})));
+        let glowing = in_group(d.clone(), glow.clone());
+        let (unused, again, new) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            let _ = draw(&mut r, &d);
+            let art = r.fx_arts.used_in(r.stamp).next().cloned().unwrap();
+            let copies = r.live.expanded.used_in(r.stamp).next().cloned();
+            // No node has these addresses.
+            for i in 0..300 {
+                r.fx_arts.insert(i, art.clone(), 1, r.stamp);
+                if let Some(copies) = &copies {
+                    r.live.expanded.insert(i, copies.clone(), 1, r.stamp);
+                }
+            }
+            for _ in 0..8 {
+                let _ = draw(&mut r, &d);
+            }
+            let unused = [r.fx_arts.len(), r.live.expanded.len()];
+            (unused, draw(&mut r, &glowing), draw(&mut Renderer::new(), &glowing))
+        });
+        assert!(unused.iter().max().unwrap() < &256, "the art that no frame used is dropped, in a repeat {in_repeat}: {unused:?} are left");
+        assert!(again == new, "the glow ends where a new renderer ends it, in a repeat {in_repeat}");
+    }
 }
 
 /// Exact-pan frames and screen frames share a filtered source raster on whole-pixel-aligned grids,
@@ -11629,9 +11790,9 @@ fn rasterized_triangle(raster: serde_json::Value, more: &[(&str, serde_json::Val
 }
 
 /// Inner Glow on a group reaches the corner of the image on white that a Rasterize effect draws a member
-/// as, outside the member's own shape, for a path, a group, a symbol instance and the copies of a
-/// Repeater, and where a Transform effect puts the image. An image without a background keeps the
-/// outline of the shape.
+/// as, outside the member's own shape, for a path, a group, a symbol instance, the copies of a
+/// Repeater and a path in a group with a Vector Bevel, and where a Transform effect puts the image. An
+/// image without a background keeps the outline of the shape.
 #[test]
 fn inner_glow_on_a_group_reaches_the_edges_of_images_on_white() {
     use vectorcraft_doc::{NodeKind, Symbol};
@@ -11665,6 +11826,7 @@ fn inner_glow_on_a_group_reaches_the_edges_of_images_on_white() {
         ("a group", with(page("white"), &holder), 20, true),
         ("a symbol instance", with(page("white"), &instance), 20, true),
         ("a repeat", with(page("white"), &copies), 20, true),
+        ("a group with a bevel", in_group(page("white"), ("stylize.vectorBevel", json!({"size": 2}))), 20, true),
         ("a path without a background", page("transparent"), 20, false),
     ];
     for (name, d, x, paints) in cases {
@@ -11676,7 +11838,7 @@ fn inner_glow_on_a_group_reaches_the_edges_of_images_on_white() {
 }
 
 /// Inner Glow on a group ends where the image on white in it does, in a frame that shows the guide in the
-/// image and in the next one, which hides it.
+/// image and in the next one, which hides it. So it does for an image in a group with a Vector Bevel.
 #[test]
 fn inner_glow_on_a_group_ends_at_an_image_without_its_hidden_guide() {
     use vectorcraft_doc::NodeKind;
@@ -11691,13 +11853,16 @@ fn inner_glow_on_a_group_ends_at_an_image_without_its_hidden_guide() {
     let mut image = Node::group(d.alloc_id(), vec![Arc::new(triangle), Arc::new(guide)]);
     image.appearance.effects = effects;
     Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(image);
-    let d = in_group(d, glow);
-    let mut kept = Renderer::new();
-    let mut beside = |hide_guides| {
-        let opts = RenderOptions { hide_guides, ..page_options(crate::AntiAlias::Art) };
-        kept.render(&d, 60, 60, Affine::IDENTITY, &opts).pixel(45, 30)[3]
-    };
-    assert_eq!([beside(false), beside(true)], [255, 0], "the image holds the guide, and nothing is drawn past the smaller image");
+    let beveled = in_group(d.clone(), ("stylize.vectorBevel", json!({"size": 2})));
+    for (name, d) in [("the image", d), ("the image in a group with a bevel", beveled)] {
+        let d = in_group(d, glow.clone());
+        let mut kept = Renderer::new();
+        let mut beside = |hide_guides| {
+            let opts = RenderOptions { hide_guides, ..page_options(crate::AntiAlias::Art) };
+            kept.render(&d, 60, 60, Affine::IDENTITY, &opts).pixel(45, 30)[3]
+        };
+        assert_eq!([beside(false), beside(true)], [255, 0], "{name} holds the guide, and nothing is drawn past the smaller image");
+    }
 }
 
 /// A guide draws without its Rasterize effect on white, and Inner Glow on the group around it paints

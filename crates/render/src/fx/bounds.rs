@@ -1513,6 +1513,17 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> 
     image_or_stroke_outline(symbols, n).or_else(|| art_outline(symbols, n))
 }
 
+/// [`drawn_outline`] of `n` in a frame that leaves out the view `items`. The images on white in `n` hold
+/// the other guides and template layers.
+pub(crate) fn drawn_outline_in(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Outline> {
+    if !holds_view_items(symbols, n, ViewItems::EXPORT) {
+        return drawn_outline(symbols, n);
+    }
+    let _measuring = items.measure_without();
+    // `symbols` keeps the reaches of symbol art with its guides and template layers.
+    drawn_outline(&symbols.document().symbol_boxes(), n)
+}
+
 /// [`drawn_image_outline`] of `n`, else the [`stroke_outline`] of a path whose raster effects cut to
 /// what its one stroke paints. `None` when `n` is outlined by its art.
 fn image_or_stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
