@@ -832,7 +832,7 @@ fn an_outside_delete_during_a_held_join_drops_the_press() {
 /// Changing the active paint through its command while a join is held keeps the press on the
 /// original paint when that gradient has not changed.
 #[test]
-fn a_focus_command_during_a_held_join_keeps_the_press_paint() {
+fn a_session_focus_command_during_a_held_join_keeps_the_press_paint() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let (mut s, id) = freeform_rect();
     run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
@@ -847,7 +847,8 @@ fn a_focus_command_during_a_held_join_keeps_the_press_paint() {
     };
     click(&mut s, a);
     s.pointer(&PointerEvent::new(PointerKind::Down, b.x, b.y), v).unwrap();
-    run(&mut s, "paint.toggleActive", json!({}));
+    // Execute the command through the session so its after_command callback checks the held press.
+    s.execute("paint.toggleActive", &json!({})).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, b.x, b.y), v).unwrap();
     assert_eq!(points(&s, id).lines, vec![vec![0, 1]]);
     assert_eq!(s.selected_freeform_point(), None, "the point selection belongs to Fill while Stroke has focus");
