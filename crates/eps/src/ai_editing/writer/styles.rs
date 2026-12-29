@@ -2579,7 +2579,8 @@ impl Writer<'_> {
     /// to when it has that style's appearance and transparency, the panel's style is written and
     /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
-    /// either, or has no place for one of its gradients or patterns ([`placed_appearance`]). A style of
+    /// either, or has no place for one of its gradients or patterns ([`placed_appearance`]), and for an
+    /// object with a brush on its stroke in a symbol's or a pattern's definition. A style of
     /// its own that isn't written leaves no gradient or pattern definition, no objects counted for one
     /// and no warning behind ([`Self::definitions_rollback`]).
     /// An image with Transforms, or with a Warp and other effects or an opacity mask, has one only where
@@ -2661,7 +2662,8 @@ impl Writer<'_> {
         let styled = !orig.appearance.effects.is_empty() || brushed || own || warped;
         // Type takes any style the reader reads ([`object_reads`]).
         let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(orig) || warped_image(orig) || live_effects_image(orig) || warped;
-        if !styled || !held {
+        // The reader reads the art of symbols and pattern tiles without the document's brushes.
+        if !styled || !held || (brushed && self.in_definition()) {
             return None;
         }
         let patterned = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));

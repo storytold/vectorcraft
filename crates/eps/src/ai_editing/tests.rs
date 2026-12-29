@@ -35068,6 +35068,58 @@ fn a_path_with_its_own_brush_settings_and_a_mask_comes_back_with_both() {
     assert_eq!(n.appearance.stroke().map(|s| serde_json::Value::Object(s.brush_options.clone())), Some(own));
 }
 
+/// A brushed path in the opacity mask of a symbol's or a pattern's art is written as its brush's art, as
+/// large as it was drawn, with the warning for brushed strokes, from a large canvas too. An unbrushed
+/// path there gives no such warning, and neither does a brushed one in a mask on a layer, which keeps its
+/// brush.
+#[test]
+fn a_brushed_path_in_a_definitions_mask_is_written_as_art_with_a_warning() {
+    let made = || {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        doc.symbols.clear();
+        vectorcraft_brush::store(&mut doc, &brush_library()[..1]);
+        doc
+    };
+    let line = |doc: &mut Document, brush: Option<&str>| {
+        let path = shapes::line((25.0, 20.0).into(), (55.0, 30.0).into());
+        let mut n = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::None, solid(Color::BLACK), 2.0));
+        n.appearance.stroke_mut().unwrap().brush = brush.map(Into::into);
+        n
+    };
+    let warned = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::STROKES);
+    let brushes = |art: &Node| {
+        let mut found = vec![];
+        art.walk(&mut |n| found.extend(n.appearance.stroke().and_then(|s| s.brush.clone())));
+        found
+    };
+    let want = {
+        let mut doc = made();
+        let n = line(&mut doc, Some("Nib"));
+        brushed_bounds(&doc, &n)
+    };
+    for brush in [None, Some("Nib")] {
+        for (canvas, doc) in unplaced_on_both_canvases(defined_masks(made(), |doc| line(doc, brush))) {
+            assert_eq!(warned(&doc), brush.is_some(), "{canvas}, {brush:?}");
+            for (place, owner) in defined_owners(&read_back(&doc)) {
+                let what = format!("{canvas}, {place}, {brush:?}");
+                let art = mask_art_in(&owner).expect("an opacity mask");
+                assert_eq!(brushes(&art), Vec::<String>::new(), "{what}");
+                if brush.is_some() {
+                    let got = art.visual_bounds().unwrap();
+                    let off = (got.width() - want.width()).abs().max((got.height() - want.height()).abs());
+                    assert!(off < 0.1, "{what}: {got:?} for {want:?}");
+                }
+            }
+        }
+    }
+    let mut doc = made();
+    let art = line(&mut doc, Some("Nib"));
+    let owner = masked_square(&mut doc, art);
+    put(&mut doc, owner);
+    assert!(!warned(&doc), "in a mask on a layer");
+    assert_eq!(brushes(&mask_art_in(&read_back(&doc).layers[0]).unwrap()), ["Nib"], "in a mask on a layer");
+}
+
 /// A path whose own settings the reader's check couldn't confirm is written as its brush's art, with a
 /// warning: random settings, whose values follow from where the path is, and a stroke too thin for its
 /// length to show in the check.
