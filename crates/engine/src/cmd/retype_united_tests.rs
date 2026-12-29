@@ -93,6 +93,29 @@ fn a_turned_shape_reads_at_its_turn() {
 }
 
 #[test]
+fn later_turns_use_the_remaining_shape_budget() {
+    let (d, ids) = document(1);
+    let path = Affine::rotate(0.5) * touching("do", 36.0);
+    let elements = path.elements().len();
+    let contours = path.subpaths().count();
+    let pieces = [outline(ids[0], path)];
+    let fitted = [vec![]];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &fitted, script: None, tolerance: TOLERANCE };
+    for mut budget in [super::ShapeBudget { elements, contours: 2 * contours }, super::ShapeBudget { elements: 2 * elements, contours }] {
+        let mut skipped = HashSet::new();
+        let (_, pieces) = super::turned_pieces(&search, false, |_| false, 1, budget, &mut skipped);
+        assert_eq!(pieces.len(), 1);
+        assert!(skipped.is_empty());
+        let turned = Search { pieces: &pieces, ..search };
+        assert!(!super::shapes(&turned, false, &mut budget).unwrap().2);
+
+        let (_, pieces) = super::turned_pieces(&search, false, |_| false, 3, budget, &mut skipped);
+        assert!(pieces.is_empty());
+        assert_eq!(skipped, HashSet::from([0]));
+    }
+}
+
+#[test]
 fn a_shape_is_turned_as_its_straight_edges_are() {
     let bar = Rect::new(0.0, 0.0, 60.0, 10.0).to_path(0.0);
     let thousandths = |turns: [Option<f64>; super::MAX_TURNS]| turns.map(|t| t.map(|t| (t * 1e3).round()));

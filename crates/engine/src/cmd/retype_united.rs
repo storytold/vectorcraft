@@ -38,8 +38,27 @@ use super::{
 /// takes the overlap from both letters, so none is exactly a glyph.
 pub(super) const TOLERANCE: f64 = 0.02;
 
-/// The path elements of all the shapes one command looks for united letters in, at most.
+/// The path elements available to the level reading, and again to all turned readings together.
 const MAX_TOTAL_ELEMENTS: usize = 1 << 18;
+
+/// The path elements and contours of the shapes that can still be read.
+#[derive(Clone, Copy)]
+struct ShapeBudget {
+    elements: usize,
+    contours: usize,
+}
+
+impl ShapeBudget {
+    fn new() -> Self {
+        Self { elements: MAX_TOTAL_ELEMENTS, contours: MAX_SPLIT_TOTAL_CONTOURS }
+    }
+
+    /// Takes the `count` elements of one shape. `None` when they do not fit, or when one shape may not have so many.
+    fn take_elements(&mut self, count: usize) -> Option<()> {
+        self.elements = self.elements.checked_sub(count).filter(|_| count <= MAX_SPLIT_ELEMENTS)?;
+        Some(())
+    }
+}
 
 /// Two letters whose glyph has sizes this close, as a share of the size, are one glyph repeated.
 const SAME_SIZE: f64 = 0.05;
@@ -161,21 +180,24 @@ struct Joined {
 pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
     #[cfg(test)]
     super::reading_starts();
+    let mut level_budget = ShapeBudget::new();
     if s.tolerance.is_nan() || s.tolerance <= 0.0 || room.pieces == 0 || room.parts == 0 {
-        return read_level(s, room, any_paint, faces);
+        return read_level(s, room, any_paint, &mut level_budget, faces);
     }
     let faces = LazyCell::new(faces);
-    let (mut out, mut limited) = read_level(s, room, any_paint, || faces.to_vec())?;
+    let (mut out, mut limited) = read_level(s, room, any_paint, &mut level_budget, || faces.to_vec())?;
     // Only the readings kept take places of the command's pieces.
     let left = room.pieces;
     let level: HashSet<usize> = out.iter().map(|u| u.piece).collect();
     let mut closest: HashMap<usize, United> = HashMap::new();
     // The shapes read at a turn, and whether a limit cut those readings short.
     let (mut tried, mut short) = (HashSet::new(), false);
+    let mut skipped = HashSet::new();
+    let mut budget = ShapeBudget::new();
     for nth in 0..MAX_TURNS {
         vectorcraft_doc::cancel::check()?;
         let already_read = |piece: usize| level.contains(&piece) || (nth >= MAX_TURNS / 2 && closest.contains_key(&piece));
-        let (at, pieces) = turned_pieces(s, any_paint, already_read, nth);
+        let (at, pieces) = turned_pieces(s, any_paint, already_read, nth, budget, &mut skipped);
         if pieces.is_empty() {
             continue;
         }
@@ -186,7 +208,7 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
         }
         let fitted: Vec<touching::Fitted> = vec![vec![]; pieces.len()];
         room.pieces = MAX_PIECES;
-        let reading = read_level(&Search { pieces: &pieces, fitted: &fitted, ..*s }, room, any_paint, || faces.to_vec());
+        let reading = read_level(&Search { pieces: &pieces, fitted: &fitted, ..*s }, room, any_paint, &mut budget, || faces.to_vec());
         room.pieces = left;
         let (read, cut) = reading?;
         short |= cut;
@@ -196,6 +218,9 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
             }
         }
     }
+    skipped.retain(|piece| !closest.contains_key(piece));
+    short |= !skipped.is_empty();
+    tried.extend(skipped);
     // With `any_paint` the limit may have left fonts out that a shape read has too.
     limited |= short && (any_paint || tried.iter().any(|piece| !closest.contains_key(piece)));
     let mut turned: Vec<United> = closest.into_values().collect();
@@ -228,17 +253,32 @@ fn keep_closest(closest: &mut HashMap<usize, United>, united: United) {
 }
 
 /// The unread shapes of `s` that [`read_level`] looks for united letters in, each with the
-/// `nth` of its [`turns`] taken back, and the number and that turn of each. Shapes past the limits of
-/// [`shapes`] are left out, as that reading leaves them out.
-fn turned_pieces(s: &Search, any_paint: bool, already_read: impl Fn(usize) -> bool, nth: usize) -> (Vec<(usize, f64)>, Vec<Piece>) {
-    let mut elements = MAX_TOTAL_ELEMENTS;
+/// `nth` of its [`turns`] taken back, and the number and that turn of each. The shapes that `budget` has no
+/// room for go into `skipped`.
+fn turned_pieces(
+    s: &Search,
+    any_paint: bool,
+    already_read: impl Fn(usize) -> bool,
+    nth: usize,
+    mut budget: ShapeBudget,
+    skipped: &mut HashSet<usize>,
+) -> (Vec<(usize, f64)>, Vec<Piece>) {
+    // Reserve space in this copy before rotating. The reading charges the shared budget.
     let turned = eligible_shapes(s, any_paint).filter(|(piece, _)| !already_read(*piece)).filter_map(|(piece, pc)| {
         let count = pc.path.elements().len();
         if count > MAX_SPLIT_ELEMENTS {
             return None;
         }
-        elements = elements.checked_sub(count)?;
+        let Some(elements) = budget.elements.checked_sub(count) else {
+            skipped.insert(piece);
+            return None;
+        };
+        let Some(contours) = contours_left(&pc.path, budget.contours) else {
+            skipped.insert(piece);
+            return None;
+        };
         let turn = turns(&pc.path).get(nth).copied().flatten()?;
+        budget = ShapeBudget { elements, contours };
         Some(((piece, turn), Piece { path: touching::level(&pc.path, turn), ..pc.clone() }))
     });
     turned.unzip()
@@ -289,7 +329,13 @@ fn tilt(path: &BezPath) -> f64 {
 }
 
 /// [`read`] of the shapes as they lie: only a row of letters turned by at most [`touching::ASKEW`] is read.
-fn read_level(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
+fn read_level(
+    s: &Search,
+    room: &mut Room,
+    any_paint: bool,
+    budget: &mut ShapeBudget,
+    faces: impl FnOnce() -> Vec<Arc<FontFace>>,
+) -> Result<(Vec<United>, bool)> {
     // A letter cut from its neighbor is never exactly a glyph.
     if s.tolerance.is_nan() || s.tolerance <= 0.0 {
         return Ok((vec![], false));
@@ -298,7 +344,7 @@ fn read_level(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce()
         vectorcraft_doc::cancel::check()?;
         return Ok((vec![], eligible_shapes(s, any_paint).next().is_some()));
     }
-    let (shapes, mut ink, mut limited) = shapes(s, any_paint)?;
+    let (shapes, mut ink, mut limited) = shapes(s, any_paint, budget)?;
     if shapes.is_empty() {
         return Ok((vec![], limited));
     }
@@ -350,18 +396,16 @@ fn eligible_shapes<'a>(s: &Search<'a>, any_paint: bool) -> impl Iterator<Item = 
 }
 
 /// The shapes that may be united letters, the ink of them all, and whether a limit left some out.
-fn shapes(s: &Search, any_paint: bool) -> Result<(Vec<Joined>, Vec<Piece>, bool)> {
+fn shapes(s: &Search, any_paint: bool, budget: &mut ShapeBudget) -> Result<(Vec<Joined>, Vec<Piece>, bool)> {
     let (mut out, mut all, mut limited) = (vec![], vec![], false);
-    let (mut contours, mut elements) = (MAX_SPLIT_TOTAL_CONTOURS, MAX_TOTAL_ELEMENTS);
     for (piece, pc) in eligible_shapes(s, any_paint) {
         vectorcraft_doc::cancel::check()?;
         let count = pc.path.elements().len();
-        let Some(left) = elements.checked_sub(count).filter(|_| count <= MAX_SPLIT_ELEMENTS) else {
+        if budget.take_elements(count).is_none() {
             limited = true;
             continue;
-        };
-        elements = left;
-        let Some(ink) = ink_of(pc, &mut contours).filter(|ink| all.len() + ink.len() <= MAX_PIECES) else {
+        }
+        let Some(ink) = ink_of(pc, &mut budget.contours).filter(|ink| all.len() + ink.len() <= MAX_PIECES) else {
             limited = true;
             continue;
         };
@@ -389,11 +433,16 @@ fn shapes(s: &Search, any_paint: bool) -> Result<(Vec<Joined>, Vec<Piece>, bool)
     Ok((out, all, limited))
 }
 
+/// What is left of `contours` once those of `path` are taken. `None` when they do not fit, or are too many.
+fn contours_left(path: &BezPath, contours: usize) -> Option<usize> {
+    let count = path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    contours.checked_sub(count).filter(|_| count <= MAX_SPLIT_CONTOURS)
+}
+
 /// The pieces of ink of `pc` in reading order, each one letter or several united ones, under the
 /// even-odd rule. `None` when the shape is too complex. Its contours are taken from `contours`.
 fn ink_of(pc: &Piece, contours: &mut usize) -> Option<Vec<BezPath>> {
-    let count = pc.path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
-    *contours = contours.checked_sub(count).filter(|_| count <= MAX_SPLIT_CONTOURS)?;
+    *contours = contours_left(&pc.path, *contours)?;
     // Its contours apart, so letters of their own paint what the shape paints.
     let rule = if pc.nonzero { FillRule::NonZero } else { FillRule::EvenOdd };
     let ink = po::try_normalize(&PathData::from_bezpath(&pc.path), rule).ok()?.to_bezpath();

@@ -26907,16 +26907,18 @@ than the font sets them become one object with negative tracking when the line c
 one object each otherwise. The limits on letters that touch (64 parts to cut, 2,048 cuts and 2,048
 pieces) hold for the letters of images and of outlines together, the images first. In an outline, each separate piece of ink
 that needs cuts is one of the 64 parts, so 33 outlines with two such pieces each go past the limit. A command looks for united letters in
-outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all. `truncated` is set when a
-limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
+outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all.
+All turned readings together get the same total budgets again. `truncated` is set when a limit leaves an outline unread,
+including when an eligible outline cannot be tried because no split part or piece slot remains.
 These rules are VectorCraft's own.
 
 Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
 `type.retypeFonts` compare stroked outlines that match no glyph exactly with the outsides of the glyphs of the first 96
 loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
 shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
-4,096 outsides are compared. `type.retypeFonts` sets `truncated` when either limit skips glyphs. `type.retype` sets
-`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
+4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
+limit skips glyphs. `type.retype` sets `truncated` for those limits only if they skip glyphs and a stroked outline in this
+comparison still matches nothing.
 Installed fonts that are not loaded are not compared this way.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask

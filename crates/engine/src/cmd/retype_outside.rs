@@ -16,7 +16,7 @@ use super::{Piece, inks};
 /// The glyphs drawn to compare their hulls, at most, shared out equally among the fonts.
 const MAX_DRAWN: usize = 1 << 17;
 
-/// The glyphs whose outside is worked out, at most.
+/// The attempts to work out a glyph's outside, at most.
 const MAX_OUTSIDES: usize = 4096;
 
 /// Two shapes whose [`roundness`] is this close, as a share of it, may be one shape in another size and turn.
@@ -60,7 +60,7 @@ pub(super) fn read(db: &FontDb, pieces: &[Piece], open: impl Fn(usize) -> bool, 
     read_with_outside_limit(db, pieces, open, faces, script, MAX_OUTSIDES)
 }
 
-/// [`read`], with at most `max_outsides` outsides worked out.
+/// [`read`], with at most `max_outsides` attempts to work out an outside.
 fn read_with_outside_limit(
     db: &FontDb,
     pieces: &[Piece],
@@ -80,11 +80,12 @@ fn read_with_outside_limit(
         return Ok(Outsides::default());
     }
     let mut limited = false;
+    let mut attempts = 0;
     let mut outsides = vec![];
     for face in faces {
         vectorcraft_doc::cancel::check()?;
         for (drawn, (gid, ch)) in glyphs_of_several_contours(db, face, script).into_iter().enumerate() {
-            if drawn >= MAX_DRAWN / faces.len() || outsides.len() >= max_outsides {
+            if drawn >= MAX_DRAWN / faces.len() {
                 limited = true;
                 break;
             }
@@ -93,7 +94,12 @@ fn read_with_outside_limit(
             if !wanted.iter().any(|(_, _, shape)| (own - shape).abs() <= SAME_HULL * shape) {
                 continue;
             }
+            if attempts >= max_outsides {
+                limited = true;
+                break;
+            }
             vectorcraft_doc::cancel::check()?;
+            attempts += 1;
             if let Some(outside) = vectorcraft_render::effects::stroke_boundary(&outline) {
                 outsides.push((face.clone(), gid, ch, outside));
             }
@@ -112,8 +118,9 @@ fn read_with_outside_limit(
     Ok(Outsides { found, limited, limited_unmatched })
 }
 
-/// The area of the convex hull of `path` over the square of the hull's length. A glyph and its outside have one
-/// hull, and size, place and turn do not change this. `None` for an outline too large to match or without area.
+/// The area of the convex hull of `path` over the square of the hull's length, independent of size,
+/// position, and rotation. A glyph whose contours of opposite direction cancel ink at the edge of its hull
+/// is not found because its outside has a different hull. `None` for an outline too large to match or without area.
 fn roundness(path: &BezPath) -> Option<f64> {
     if path.elements().len() > MAX_ELEMENTS || !path.is_finite() {
         return None;
