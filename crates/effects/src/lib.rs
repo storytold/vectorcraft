@@ -87,7 +87,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Stroke
 
 pub use adjust::{
     ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document, adjusts_evaluated_art, color_map,
-    curve_at, curve_points, has_adjustment, is_adjustment, is_channel, with_recolored_images,
+    curve_at, curve_points, evaluate_to_adjust, has_adjustment, is_adjustment, is_channel, with_recolored_images,
 };
 pub use bake::bake_art_for_export_within;
 #[doc(hidden)]

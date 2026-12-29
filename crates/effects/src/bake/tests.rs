@@ -256,6 +256,33 @@ fn a_moving_groups_adjustment_recolors_the_instance_reshaped_in_it() {
     }
 }
 
+/// Beside a reshaped instance, whose art takes the group's adjustment, an instance whose Transform effect
+/// places its Rasterize image keeps the colors of its symbol, as on the canvas, where it stays an instance.
+/// The export makes paths of both, moved by the group, also when the first is in a group of its own.
+#[test]
+fn a_placed_image_of_an_instance_keeps_its_colors_beside_a_recolored_one() {
+    let image = [(crate::RASTERIZE, json!({})), ("distort.transform", json!({"rotate": 90}))];
+    let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+    let placed = with_effects(instance(51, "Mark", craft_geom::Affine::IDENTITY), &image);
+    let nested = Node::group(NodeId(53), vec![Arc::new(placed.clone())]);
+    for (what, member) in [("a member", placed), ("in a group", nested)] {
+        let reshaped = wide(instance(52, "Mark", craft_geom::Affine::IDENTITY));
+        let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(member), Arc::new(reshaped)]), &effects));
+        add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+        let baked = bake_document(&d).unwrap();
+        let fills: Vec<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+        assert_eq!(fills, ["#0000ff", "#ffff00"], "{what}");
+        let (mut instances, mut lefts) = (0, vec![]);
+        baked.walk(|n| match n.kind {
+            NodeKind::SymbolInstance { .. } => instances += 1,
+            NodeKind::Path { .. } => lefts.extend(n.geometric_bounds().map(|b| b.x0 > 30.0)),
+            _ => {}
+        });
+        // The squares start at 10 and, with the offset, at 2.
+        assert_eq!((instances, lefts), (0, vec![true, true]), "{what}");
+    }
+}
+
 /// In a group that Transform effects move, the adjustment recolors the evaluated art when a symbol instance
 /// becomes paths in it. An instance that stays one, as it does when its Transform effect places at most 64
 /// Rasterize images of it, does not count, and neither does a live object or a solid without instances.

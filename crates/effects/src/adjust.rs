@@ -554,6 +554,35 @@ pub fn adjusts_evaluated_art(n: &Node) -> bool {
         && !crate::addons::halftone::has_halftone(n)
 }
 
+/// Does group or layer `n`, whose color adjustments recolor its evaluated art ([`adjusts_evaluated_art`]),
+/// move symbol instances whose Transform effects place their Rasterize images
+/// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances, and with them the
+/// colors of their symbols, so the art to recolor is that of [`crate::drawn_container`].
+pub(crate) fn adjusts_placed_instances(n: &Node) -> bool {
+    /// Does `n`, with the places `around` that the objects around it give it, hold such an instance outside
+    /// live objects?
+    fn holds_placed(n: &Node, around: Spread) -> bool {
+        if vectorcraft_doc::live::is_live(n) {
+            return false;
+        }
+        let around = around.in_group(n);
+        let placed = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::member_images::may_place_own_images(c, around);
+        n.children().into_iter().flatten().any(|c| placed(c) || holds_placed(c, around))
+    }
+    !crate::has_pathfinder(n)
+        && !crate::reshape::reshapes_instance_art(&n.appearance.effects)
+        && adjusts_evaluated_art(n)
+        && holds_placed(n, Spread::ONE)
+}
+
+/// The art that the effects of group or layer `n` make of it ([`crate::evaluate_container`]), for
+/// [`adjust_evaluated_art`] when [`adjusts_evaluated_art`] is true. A symbol instance whose Transform
+/// effects place its Rasterize image then stays an instance in the art, as on the canvas
+/// ([`crate::drawn_container`]), so the color adjustments leave the colors of its symbol.
+pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if adjusts_placed_instances(n) { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
+}
+
 /// `art`, what the effects of `n` make of it, with the visible color adjustments of `n` itself in place of
 /// those that evaluation left on it.
 pub(crate) fn with_adjustments_of(n: &Node, mut art: Node) -> Node {

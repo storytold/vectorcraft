@@ -2862,7 +2862,7 @@ enum CopiedArt {
 
 /// Replace `n`, a group, layer or live object whose Transform effect's copies each carry the raster
 /// effects listed before it, or those of a group's or layer's own fills and strokes
-/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_container`], and for a live
+/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_to_adjust`], and for a live
 /// object [`effects::expand_outlined`]):
 /// the copies become groups of their own with those effects, and they and what they hold get ids
 /// of their own, so they expand as its members do; the raster effects after the Transform effect
@@ -2896,7 +2896,7 @@ fn copies_carrying_raster(
         if !copies {
             effects::expand_carrying_solids(d, n)
         } else if container {
-            effects::evaluate_container(Some(&*d), n)
+            effects::evaluate_to_adjust(Some(&*d), n)
         } else {
             // The brushed strokes of a placed file name it, so that `needs_placed_resources` finds them.
             let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
@@ -3695,7 +3695,7 @@ fn expanded_art(
                     Ok(None)
                 } else if container {
                     // A group's or layer's own fills and strokes become art among its members.
-                    effects::drawing_three_d_members(false, || effects::evaluate_container(Some(within.as_ref().unwrap_or(d)), &v))
+                    effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(within.as_ref().unwrap_or(d)), &v))
                         .map(|mut m| {
                             if let Some(within) = &mut within {
                                 if !join_file_resources(d, within, &mut m) {

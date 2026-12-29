@@ -40,7 +40,7 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
-use crate::adjust::{adjusts_evaluated_art, with_adjustments_of};
+use crate::adjust::{adjusts_evaluated_art, adjusts_placed_instances, with_adjustments_of};
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
@@ -3021,15 +3021,17 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
 /// geometry effects and their own fills and strokes (type that Transform effects only move stays type). The
 /// new pieces (results, outlines, copies, the fills' and strokes' art) get ids of their own. Their color
 /// adjustments recolor those pieces where the canvas recolors them ([`adjusts_evaluated_art`]), and the
-/// members where that art is refused. `place` and `faces` are those of `n`, and `steps_refused` as in
+/// members where that art is refused. The instances that the canvas keeps as instances then are baked after
+/// that ([`adjusts_placed_instances`]). `place` and `faces` are those of `n`, and `steps_refused` as in
 /// [`bake_adjustment`].
 fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool) -> Option<Node> {
     let recolors = adjusts_evaluated_art(n);
     let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
     let source = recolored_type.as_ref().unwrap_or(n);
+    let placing = recolors && adjusts_placed_instances(n);
     let mut repeaters_refused = false;
     let evaluated = made::made(n, || {
-        evaluated_container(d, source, false).unwrap_or_else(|RepeaterRefused| {
+        evaluated_container(d, source, placing).unwrap_or_else(|RepeaterRefused| {
             repeaters_refused = true;
             None
         })
