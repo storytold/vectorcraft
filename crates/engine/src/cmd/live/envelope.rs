@@ -433,6 +433,12 @@ fn expand_keeping_paint(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<Node
 /// Object → Expand: every envelope under `roots` (themselves included) expanded ([`expand_keeping_paint`];
 /// envelopes inside envelopes go with them).
 pub(in super::super) fn expand_envelopes_under(d: &mut Document, roots: &[NodeId], left: &mut Vec<NodeId>) -> Result<()> {
+    let envs = envelopes_under(d, roots);
+    expand_keeping_paint(d, envs, left).map(|_| ())
+}
+
+/// Collects envelopes under the roots and stops at each envelope.
+fn envelopes_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     fn collect(n: &Node, out: &mut Vec<NodeId>) {
         if is_envelope(n) {
             out.push(n.id);
@@ -446,7 +452,12 @@ pub(in super::super) fn expand_envelopes_under(d: &mut Document, roots: &[NodeId
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         collect(n, &mut envs);
     }
-    expand_keeping_paint(d, envs, left).map(|_| ())
+    envs
+}
+
+/// Finds envelopes whose expansion changes the shapes that group paint reaches.
+pub(in super::super) fn reshaped_envelopes_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    reshaped_envelopes(d, &envelopes_under(d, roots))
 }
 
 pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {

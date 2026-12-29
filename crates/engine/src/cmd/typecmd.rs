@@ -1000,17 +1000,22 @@ fn create_text_outlines(s: &mut Session, kept: &HashSet<NodeId>, left: &mut Vec<
     outline_selected_texts(s, roots, texts, left)
 }
 
+/// Checks whether outlining type adds shapes to what a group paints.
+pub(super) fn outlines_change_group_paint(d: &Document, n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    if d.stored_in_clipping_path(n.id) {
+        return false;
+    }
+    // Plane effects turn inline graphics into art.
+    (t.runs.iter().any(|r| r.inline.is_some()) && bends_inline_graphics(n) && outline_on_plane(&mut n.clone())) || outlines_add_shapes(n)
+}
+
 /// The type of `texts` to outline: all but the type whose outlines the own fills and strokes of a group around
-/// it would paint in other shapes than the type ([`outlines_add_shapes`]) and which can't become paths
+/// it would paint in other shapes than the type ([`outlines_change_group_paint`]) and which can't become paths
 /// first ([`before_changing`]). `left` gets that type: all of `texts` when it fails with
 /// [`LEFT_AS_THEY_ARE`].
 fn keep_painted_look(d: &mut Document, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<Vec<NodeId>> {
-    let adds = |n: &Node| {
-        let graphics = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()));
-        // Effects on the plane make art of the inline graphics ([`outlines_on_plane`]).
-        (graphics && bends_inline_graphics(n) && outline_on_plane(&mut n.clone())) || outlines_add_shapes(n)
-    };
-    let changes = |id: &NodeId| PaintScope::of(d, *id).is_painted() && !d.stored_in_clipping_path(*id) && d.node(*id).is_some_and(adds);
+    let changes = |id: &NodeId| PaintScope::of(d, *id).is_painted() && d.node(*id).is_some_and(|n| outlines_change_group_paint(d, n));
     let changed: Vec<NodeId> = texts.iter().copied().filter(changes).collect();
     if changed.is_empty() {
         return Ok(texts);

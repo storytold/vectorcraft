@@ -14,6 +14,8 @@ pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 
 use super::super::brushsym::{expandable_instances, instances_fit, sampling_makes_art};
 use super::super::edit::selected_roots;
+use super::super::live::reshaped_envelopes_under;
+use super::super::typecmd::outlines_change_group_paint;
 use super::super::{EngineError, Result, Session};
 use super::{Expandable, NOTHING_TO_EXPAND, append_warning};
 
@@ -24,25 +26,27 @@ pub(super) const LEFT_LIVE: &str = "Expand left some objects live because expand
 /// The own fills and strokes of the groups under `roots` of `d` that Object turns into paths because they
 /// reach an object that it expands.
 pub(super) fn paint_to_art<'d>(d: &'d Document, roots: &[NodeId]) -> Vec<&'d AppearanceItem> {
-    /// Adds the symbol instances whose copies a Repeat makes art of. `samples`: in a Repeat, whether one
-    /// around `n` samples colors.
-    fn add_sampled(n: &Node, samples: Option<bool>, out: &mut HashSet<NodeId>) {
+    /// Adds sampled symbol instances and type whose outlines add shapes to group paint.
+    /// `samples` tracks whether an enclosing Repeat samples colors.
+    fn add_replaced(d: &Document, n: &Node, samples: Option<bool>, out: &mut HashSet<NodeId>) {
         let samples = match &n.kind {
             NodeKind::Repeat(spec) => Some(samples == Some(true) || spec.samples_colors()),
             _ => samples,
         };
-        if samples.is_some_and(|samples| sampling_makes_art(n, samples)) {
+        let changes_painted_type = matches!(n.kind, NodeKind::Text(_)) && PaintScope::of(d, n.id).is_painted() && outlines_change_group_paint(d, n);
+        if changes_painted_type || samples.is_some_and(|samples| sampling_makes_art(n, samples)) {
             out.insert(n.id);
         }
         for c in n.children().into_iter().flatten() {
-            add_sampled(c, samples, out);
+            add_replaced(d, c, samples, out);
         }
     }
-    let mut instances: HashSet<NodeId> = expandable_instances(d, roots).into_iter().collect();
+    let mut replaced_ids: HashSet<NodeId> = expandable_instances(d, roots).into_iter().collect();
+    replaced_ids.extend(reshaped_envelopes_under(d, roots));
     for n in roots.iter().filter_map(|id| d.node(*id)) {
-        add_sampled(n, None, &mut instances);
+        add_replaced(d, n, None, &mut replaced_ids);
     }
-    let replaced = |n: &Node| instances.contains(&n.id) || is_placed(n) || repeats_sampled(n);
+    let replaced = |n: &Node| replaced_ids.contains(&n.id) || is_placed(n) || repeats_sampled(n);
     let mut out = vec![];
     for id in roots {
         if let Some(n) = d.node(*id) {

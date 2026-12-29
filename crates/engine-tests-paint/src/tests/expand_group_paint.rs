@@ -726,6 +726,30 @@ fn envelopes(id: u64) -> [(&'static str, Node); 2] {
     })
 }
 
+#[test]
+fn expand_info_counts_group_strokes_that_type_and_envelope_expansion_make_into_paths() {
+    let [(_, framed), _] = type_with_more_than_letters(102);
+    let [_, (_, mut envelope)] = envelopes(102);
+    // A hidden effect keeps the instance out of the direct symbol expansion pass.
+    let instance = Arc::make_mut(&mut envelope.children_mut().unwrap()[0]);
+    instance.appearance.effects.push(Effect { visible: false, ..effect("path.offsetPath", json!({"offset": 4})) });
+
+    let with_member = |member| holding(vec![painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(member)])], &[100]);
+    let framed = with_member(framed);
+    let mut plain = node(&framed, NodeId(102));
+    let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
+    t.type_path_paint = None;
+
+    let cases = [("painted frame", framed, true), ("envelope", with_member(envelope), true), ("plain type", with_member(plain), false)];
+    for (what, mut s, stroke) in cases {
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!(info["stroke"], json!(stroke), "{what}: {info}");
+        if stroke {
+            assert_eq!(info["symbolArt"]["stroke"], json!(true), "{what}: the stroke requires Object");
+        }
+    }
+}
+
 /// The group's stroke goes around the square that the envelope bends, and not around the outline of the square's
 /// stroke or the instance's art, which expanding makes.
 #[test]
