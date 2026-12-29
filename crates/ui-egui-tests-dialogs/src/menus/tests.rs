@@ -2318,13 +2318,19 @@ fn check_borrowed_selection_during_pan(
     let motion = app.canvas.view_moved.expect("the canvas records the pan");
     assert_ne!(motion.0, prior_motion.0, "the view motion starts the hover cache wait");
 
+    let shift_cmd = vectorcraft_tools::Mods { shift: true, ..cmd };
+    frame(app, shift_hold, vec![]);
+    let (drawing, held, cursor) = app.canvas.hover_cursor.expect("the pan caches a hover before the shortcut");
+    assert_eq!((drawing, held), ("pen", shift_cmd), "{os:?}: the cache keys on Pen and the normalized Shift and Cmd hold");
+    assert_ne!(cursor, vectorcraft_tools::Cursor::Arrow, "{os:?}: the cached Direct Selection cursor differs from Selection");
+
     frame(app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
-    frame(app, hold, vec![]);
+    frame(app, shift_hold, vec![]);
     assert_eq!(app.canvas.view_moved, Some(motion), "the shortcut leaves the same view-motion wait active");
     assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(ctx) - motion.1)));
-    let (_, held, cursor) = app.canvas.hover_cursor.expect("the pan keeps a cached hover");
-    assert_eq!(held, cmd, "{os:?}: the canvas keeps the normalized drawing modifier");
+    let (tool, held, cursor) = app.canvas.hover_cursor.expect("the pan keeps a cached hover");
+    assert_eq!((tool, held), (drawing, shift_cmd), "{os:?}: the shortcut keeps the same drawing tool and normalized modifiers");
     assert_eq!(app.session.hover_tool_id(&held), "selection", "hover reports the borrowed tool while hit-testing is throttled");
     assert_eq!(cursor, vectorcraft_tools::Cursor::Arrow, "the visible cursor follows the same borrowed tool during the wait");
     // A Shift-click on the empty canvas leaves the Pen path selected.
