@@ -417,11 +417,19 @@ const DOWN: egui::Vec2 = egui::vec2(0.0, 1.0);
 const LEFT: egui::Vec2 = egui::vec2(-1.0, 0.0);
 const RIGHT: egui::Vec2 = egui::vec2(1.0, 0.0);
 
-/// With the Shared Points tool an arrow key moves the corner another shape has at a picked one too.
-/// With Direct Selection, and for a pattern-only nudge, the neighbor stays.
+/// With the Shared Points tool an arrow key moves the corner another shape has at a picked one, or at one of a shape
+/// selected whole, too. With Direct Selection, for a pattern-only nudge and when Alt copies a shape, the neighbor stays.
 #[test]
 fn arrows_move_the_corner_a_neighbor_shares() {
-    for (tool, patterns_only, neighbor) in [("sharedPoints", false, 101.0), ("directSelection", false, 100.0), ("sharedPoints", true, 100.0)] {
+    for (tool, patterns_only, whole, alt, neighbor) in [
+        ("sharedPoints", false, false, false, 101.0),
+        ("directSelection", false, false, false, 100.0),
+        ("sharedPoints", true, false, false, 100.0),
+        ("sharedPoints", false, true, false, 101.0),
+        ("directSelection", false, true, false, 100.0),
+        ("sharedPoints", true, true, false, 100.0),
+        ("sharedPoints", false, true, true, 100.0),
+    ] {
         let mut app = new_app();
         let mut square = |x: i32| {
             let anchors = json!([{"x": x, "y": 100}, {"x": x + 50, "y": 100}, {"x": x + 50, "y": 150}, {"x": x, "y": 150}]);
@@ -429,10 +437,15 @@ fn arrows_move_the_corner_a_neighbor_shares() {
         };
         let (left, right) = (square(50), square(100));
         app.select_tool(tool);
-        app.session.execute("select.anchorsMany", &json!({"items": [{"id": left, "anchors": [[0, 1]]}]})).unwrap();
-        super::nudge(&mut app, RIGHT, craft::keymap::Mods::default(), patterns_only);
+        if whole {
+            app.session.execute("select.set", &json!({"ids": [left]})).unwrap();
+        } else {
+            app.session.execute("select.anchorsMany", &json!({"items": [{"id": left, "anchors": [[0, 1]]}]})).unwrap();
+        }
+        super::nudge(&mut app, RIGHT, craft::keymap::Mods { alt, ..Default::default() }, patterns_only);
         let doc = &app.session.active().unwrap().doc;
-        assert_eq!(doc.node(NodeId(right)).unwrap().path_data().unwrap().subpaths[0].anchors[0].p.x, neighbor, "{tool} {}", app.ui.status);
+        let what = format!("{tool}, patterns only {patterns_only}, whole {whole}, Alt {alt}: {}", app.ui.status);
+        assert_eq!(doc.node(NodeId(right)).unwrap().path_data().unwrap().subpaths[0].anchors[0].p.x, neighbor, "{what}");
     }
 }
 
