@@ -1,8 +1,6 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
-use super::glow::{inner_glow_filter, written_opacity};
-use super::nodes::{
-    MASK, UNDECODED, doc_path, holds_warp_pieces, item_paints, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
-};
+use super::glow::inner_glow_filter;
+use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -1694,13 +1692,13 @@ impl Writer<'_> {
         let holds = |c: &Node, at: DrawnPlace| {
             // The luminance of a mask's art counts, where a shadow, often black, hides as well as shows.
             let matches = |f: &vectorcraft_effects::RasterFx| found(f) && !(at.in_mask() && has_halo(f));
-            node_appearances(c).any(|ap| {
-                written_effect(&ap.effects, true, matches)
-                    || ap
-                        .items
-                        .iter()
-                        .filter(|i| item_paints(i) && written_opacity(i.opacity()) > 0.0)
-                        .any(|i| written_effect(i.effects(), false, matches))
+            let path = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            node_appearances(c).enumerate().any(|(k, ap)| {
+                // Type and groups draw art of their own under the effects. A path, also one that type
+                // follows, draws only its fills and strokes, or what the effects paint without any.
+                let paints = || ap.items.iter().any(|i| self.item_draws(i, at)) || vectorcraft_effects::paints_without_input(&ap.effects);
+                written_effect(&ap.effects, true, matches) && (!path && k == 0 || paints())
+                    || ap.items.iter().filter(|i| self.item_draws(i, at)).any(|i| written_effect(i.effects(), false, matches))
             })
         };
         if let Some(i) = item {

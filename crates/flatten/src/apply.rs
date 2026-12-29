@@ -959,7 +959,7 @@ fn plan_keeping(
                         return false;
                     }
                     let mut found = file_colors.borrow_mut();
-                    let cells = found.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| colored_cells(blob, cmyk, o.separates_images));
+                    let cells = found.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| colored_cells(blob, cmyk, o));
                     cells.as_ref().is_some_and(|cells| mostly_colored(cells, area))
                 };
                 // The image made of the flat art reaches a pixel further, in the largest it can have.
@@ -2370,10 +2370,11 @@ fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
 
 /// Whether the file writes `blob` in the same colors as an image made of flat art that shows it, in a
 /// document in CMYK with `cmyk`. The image has no spot plates and no profile of its own but the
-/// document's CMYK profile, or sRGB where the file has no RGB images
+/// document's CMYK profile, unless the file converts the images that carry it
+/// ([`FlattenOptions::converts_profiled_images`]), or sRGB where the file has no RGB images
 /// ([`FlattenOptions::separates_images`]). Returns row-major color flags at the grid crossings for
 /// compatible images. The PDF writer can write gray RGB images with black ink alone.
-fn colored_cells(blob: &ImageBlob, cmyk: bool, separates: bool) -> Option<Vec<bool>> {
+fn colored_cells(blob: &ImageBlob, cmyk: bool, o: &FlattenOptions) -> Option<Vec<bool>> {
     /// How far apart the channels of a cell with a color are.
     const COLORED: u8 = 4;
     if blob.is_separated() || blob.is_psd_separated() {
@@ -2381,18 +2382,20 @@ fn colored_cells(blob: &ImageBlob, cmyk: bool, separates: bool) -> Option<Vec<bo
     }
     let space = vectorcraft_color::cms::active();
     if blob.is_cmyk() {
-        let own = |icc: Vec<u8>| space.cmyk_icc_bytes().is_ok_and(|working| vectorcraft_color::cms::same_cmyk_profile(&icc, &working));
+        let own = |icc: Vec<u8>| {
+            !o.converts_profiled_images && space.cmyk_icc_bytes().is_ok_and(|working| vectorcraft_color::cms::same_cmyk_profile(&icc, &working))
+        };
         // Ink amounts are written as they are, in gray too.
         let inks = || vec![true; COLOR_STRIDE * COLOR_STRIDE];
         return (cmyk && blob.icc_of_cmyk_image().is_none_or(own)).then(inks);
     }
-    if cmyk && !separates {
+    if cmyk && !o.separates_images {
         return None;
     }
     let (cells, icc, _) = blob.grid_samples_rgb8_with_profile(COLOR_CELLS, COLOR_CELLS)?;
     let srgb = |icc: &[u8]| space.rgb_is_srgb() && !vectorcraft_doc::source_icc::SampleProfile::resolve(Some(icc), true).needs_conversion();
     let colored = |&[r, g, b, _]: &[u8; 4]| r.max(g).max(b) - r.min(g).min(b) >= COLORED;
-    icc.is_none_or(|icc| separates && srgb(&icc)).then(|| cells.iter().map(colored).collect())
+    icc.is_none_or(|icc| o.separates_images && srgb(&icc)).then(|| cells.iter().map(colored).collect())
 }
 
 /// How many objects of group `g` (indices of `reaches`, in paint order) can stay as they are under the
@@ -10314,7 +10317,7 @@ mod tests {
             image::RgbaImage::from_fn(128, 128, |x, y| image::Rgba(if x >= 112 && y >= 96 { [200, 40, 90, 255] } else { [90, 90, 90, 255] }));
         let mut png = std::io::Cursor::new(vec![]);
         pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let cells = colored_cells(&ImageBlob::png(png.into_inner()), false, false).unwrap();
+        let cells = colored_cells(&ImageBlob::png(png.into_inner()), false, &FlattenOptions::default()).unwrap();
 
         assert!(mostly_colored(&cells, rect_quad(Rect::new(0.95, 0.95, 1.0, 1.0))));
         assert!(!mostly_colored(&cells, rect_quad(Rect::new(0.80, 0.95, 0.85, 1.0))));
@@ -10343,19 +10346,22 @@ mod tests {
         let cmyk = |icc: Option<&[u8]>| ImageBlob::cmyk_tiff_with_icc(&inks, icc).unwrap();
         let color = [200, 40, 90];
         // Whether each stays in an RGB file, in a file in CMYK of an RGB document, in a CMYK document
-        // whose file has RGB images and in one whose file has none.
+        // whose file has RGB images, in one whose file has none and in one whose file converts the
+        // images with the document's CMYK profile.
         for (what, blob, stays) in [
-            ("RGB", rgb(color, None), [true, true, false, true]),
-            ("tagged sRGB", rgb(color, Some(SRGB)), [false, true, false, true]),
-            ("another RGB profile", rgb(color, Some(DISPLAY_P3)), [false; 4]),
-            ("gray in RGB", rgb([90; 3], None), [false; 4]),
-            ("nearly gray in RGB", rgb([90, 91, 90], None), [false; 4]),
-            ("CMYK", cmyk(None), [false, false, true, true]),
-            ("the document's CMYK profile", cmyk(Some(&own)), [false, false, true, true]),
-            ("another CMYK profile", cmyk(Some(&other)), [false; 4]),
+            ("RGB", rgb(color, None), [true, true, false, true, false]),
+            ("tagged sRGB", rgb(color, Some(SRGB)), [false, true, false, true, false]),
+            ("another RGB profile", rgb(color, Some(DISPLAY_P3)), [false; 5]),
+            ("gray in RGB", rgb([90; 3], None), [false; 5]),
+            ("nearly gray in RGB", rgb([90, 91, 90], None), [false; 5]),
+            ("CMYK", cmyk(None), [false, false, true, true, true]),
+            ("the document's CMYK profile", cmyk(Some(&own)), [false, false, true, true, false]),
+            ("another CMYK profile", cmyk(Some(&other)), [false; 5]),
         ] {
-            let found = [(false, false), (false, true), (true, false), (true, true)].map(|(cmyk, separates)| {
-                let cells = colored_cells(&blob, cmyk, separates);
+            let files = [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)];
+            let found = files.map(|(cmyk, separates_images, converts_profiled_images)| {
+                let o = FlattenOptions { separates_images, converts_profiled_images, ..Default::default() };
+                let cells = colored_cells(&blob, cmyk, &o);
                 cells.is_some_and(|cells| mostly_colored(&cells, rect_quad(Rect::new(0.2, 0.2, 0.3, 0.3))))
             });
             assert_eq!(found, stays, "{what}");

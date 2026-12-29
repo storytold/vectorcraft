@@ -3534,7 +3534,10 @@ symbol (named after its `data-name`, else its id) with an instance per `<use>`; 
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
-`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
+`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. In an SVG shown as an image no
+filter is kept as an `svg.filter` effect. There, and where that effect can't hold the filter, one of the usual filters
+with such a primitive becomes its live effect without the cut, and one whose blur differs by direction gets an even blur,
+both without a warning. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
 whose `href` leads into a circle of links it is not part of, the SVG, or an SVG image in it, opens with one link of the circle left out, and a
 warning says so. `<image>` files (relative links are
@@ -3947,7 +3950,8 @@ given in `flattener` are not used). An opaque image at the bottom of overlapping
 the image settings of the export, when one rectangle around all the art over it lies wholly on the image and inside the
 clipping paths of the image, with room for the pixels at its edge, and has at most half the area of the image's bounds:
 only the parts under that art are flattened with it. This needs an image whose colors the file writes as it writes the flattened art: one without
-an ICC profile of its own (or with the document's CMYK profile, or sRGB in a file that converts to CMYK), without spot
+an ICC profile of its own (or with the document's CMYK profile, unless the file keeps CMYK numbers in a destination of
+another CMYK profile, which that image is converted to, or sRGB in a file that converts to CMYK), without spot
 plates, a color mask or a colorize paint, and for an RGB one, with color in at least half of the samples under that art.
 The samples are a grid of 64 by 64 cells over the image, and one whose channels are less than 4 of 255 apart counts as gray. A
 CMYK image stays in a CMYK document, and an RGB one also there when the export converts it to the document's CMYK
@@ -23414,8 +23418,8 @@ Batch exports (#1935):
   `files`. In a browser, the dialog and the Asset Export panel download a drawing and its images as one `.zip`. The
   plots of one row share one pen table, so a color has the same pen in each of them. A `dxfPreset` in a row sets its
   options over `settings`. With `selection: "each"`, an object has a file in each format that shows some of it. So a
-  placed image has no `hpgl` or `cmx` file, no `dxf` or `dwg` file with `includeImages: false` and no `dxf` file of
-  version `R12`. Builds
+  placed image without a fill, a stroke, crop marks or halftone dots of its own has no `hpgl` or `cmx` file, no `dxf` or
+  `dwg` file with `includeImages: false` and no `dxf` file of version `R12`. Builds
   without the DWG converter refuse `dwg` rows, and the dialog does not list the format. `subfolders` puts plots in a
   folder named `PLT`. `txt` and `template` are refused.
 - **Presets:** `document.exportPresets.list` (built-in: Logo Package, Print-Ready PDF), `.save {name, settings}`
@@ -24483,9 +24487,10 @@ layer. The marks layer must be separate from the cut layer and free of cut or fo
 The command fails when the cut layer, the marks layer or the artwork has nothing on an artboard. What an object draws
 counts, its strokes included, where the live effects on it and on the groups and layers around it put it, and only inside
 the clipping paths around it. The fills and strokes of a group or a layer itself count as artwork too. The check compares
-bounding boxes, so a line in a hole of a clipping path, or beside its outline but inside its box, still counts. When the
-effects of a group or layer make more objects than an export may, what is in it counts where it is without those effects
-and clipping paths. Look at the PDFs before cutting: a job that is written can still have lines that do not show.
+bounding boxes, so a line in a hole of a clipping path, or beside its outline but inside its box, still counts. To
+measure a group or layer with live effects, the check may make four times the objects that an export may. When the
+effects need more, what is in it counts where it is without those effects and clipping paths. Look at the PDFs before
+cutting: a job that is written can still have lines that do not show.
 
 A role counts only when the top stroke is visible and has positive width and opacity. Objects with cut or fold
 lines on layers other than the cut layer and the marks layer are in neither file. Their fills are omitted too.
