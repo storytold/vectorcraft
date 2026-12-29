@@ -64,7 +64,7 @@ fn editing_xf(d: &Document, name: &str, xf: Affine) -> Affine {
 /// Enter symbol editing mode (`symbol.edit`).
 pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.edit";
-    let (named, artboard) = (super::text_param(p, "name", C)?, super::index_opt(p, "artboard", C)?.unwrap_or(0));
+    let (named, artboard) = (super::recorded_text(p, "name", C)?, super::recorded_index(p, "artboard", C)?.unwrap_or(0));
     let st = s.doc()?;
     if st.doc.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
