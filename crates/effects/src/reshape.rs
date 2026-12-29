@@ -10418,7 +10418,8 @@ struct MaskStep<'a> {
 /// with its own geometry effects, or a path or compound path with a linked opacity mask, which
 /// [`own_effects_art`] marks ([`vectorcraft_doc::NodeExtras::drawn_object`],
 /// [`vectorcraft_doc::NodeExtras::drawn_instance`]), or the art of an object that names a place for its own
-/// images ([`crate::member_images::has_place`])? The art of an image or a path is a group of
+/// images ([`crate::member_images::has_place`]), alone or in the group with the raster effects around it
+/// ([`crate::member_images::is_around_own_images`])? The art of an image or a path is a group of
 /// paths, and of clip groups of an image, that all have its id. The pieces that Expand Appearance puts
 /// in the document have ids of their own.
 fn is_whole_object(n: &Node) -> bool {
@@ -10438,6 +10439,7 @@ fn is_whole_object(n: &Node) -> bool {
     let mut image = false;
     matches!(n.kind, NodeKind::Group { .. })
         && (crate::member_images::has_place(n)
+            || crate::member_images::is_around_own_images(n)
             || n.extras().drawn_object && (n.extras().drawn_instance || pieces(n, n.id, &mut image) && (image || has_own_linked_mask(n))))
 }
 

@@ -417,21 +417,47 @@ fn adds_no_shape(n: &Node) -> bool {
     !n.visible || n.extras().raised_copy || crate::reshape::is_drawn_image(n) || (is_bare_warp_piece(n) && !makes_region())
 }
 
-/// Is `n` a mesh-warped image piece whose only visible children are its image and clipping path,
-/// and whose own fills and strokes and those of its clipping path draw nothing?
+/// Is `n` a mesh-warped image piece whose only visible children are its image, copied or cut into such
+/// pieces by later effects or not, and its clipping path, and whose own fills and strokes and those of its
+/// clipping path draw nothing?
 fn is_bare_warp_piece(n: &Node) -> bool {
-    let has_paint = |node: &Node| node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke();
-    if !n.extras().warp_piece || has_paint(n) {
+    if !n.extras().warp_piece || has_drawn_paint(n) {
         return false;
     }
     match &n.kind {
         NodeKind::Image(_) => true,
         NodeKind::Group { children, clip: true } => vectorcraft_doc::split_clipping_path(children).is_some_and(|(clip, members)| {
-            let mut members = members.filter(|c| c.visible || matches!(c.kind, NodeKind::Image(_)));
-            !has_paint(clip) && members.next().is_some_and(|c| matches!(c.kind, NodeKind::Image(_))) && !members.any(|c| c.visible)
+            let is_image = |c: &Node| matches!(c.kind, NodeKind::Image(_));
+            let mut members = members.filter(|c| c.visible || is_image(c));
+            let shows_image = |c: &Node| is_image(c) || is_bare_warp_piece(c);
+            !has_drawn_paint(clip) && members.next().is_some_and(|c| holds_only(c, &shows_image)) && !members.any(|c| c.visible)
         }),
         _ => false,
     }
+}
+
+/// Is `n` one of what `is` finds, or a group of nothing else without fills and strokes that draw, such as
+/// the group that holds the copies of one that a Transform effect makes?
+fn holds_only(n: &Node, is: &dyn Fn(&Node) -> bool) -> bool {
+    is(n)
+        || matches!(&n.kind, NodeKind::Group { children, clip: false }
+            if !children.is_empty() && !has_drawn_paint(n) && children.iter().all(|c| holds_only(c, is)))
+}
+
+/// Is `n` the art of a distorted image ([`vectorcraft_doc::image_quad::distorted_art_at`]), also after
+/// geometry effects: a clip group of the image's corners around the pieces of the image, whose parts all
+/// have the image's id and whose fills and strokes draw nothing? Its clipping path is the edge of an image
+/// and no shape. A clip group in the document has members with ids of their own.
+fn is_distorted_image_art(n: &Node) -> bool {
+    let NodeKind::Group { children, clip: true } = &n.kind else { return false };
+    let [edge, mesh] = children.as_slice() else { return false };
+    let unpainted = !has_drawn_paint(n) && !has_drawn_paint(edge);
+    unpainted && edge.id == n.id && mesh.id == n.id && edge.is_clipping_path() && holds_only(mesh, &is_bare_warp_piece)
+}
+
+/// Do the fills and strokes of `n` itself draw something?
+fn has_drawn_paint(n: &Node) -> bool {
+    n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()
 }
 
 /// Is the art being made for the region of a clipping path: part of one, here or in an export
@@ -3595,7 +3621,8 @@ fn member_art_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64)
 /// it hides add nothing. Images and other symbol instances, also those drawn with their own effects
 /// ([`crate::reshape::is_drawn_image`], [`vectorcraft_doc::NodeExtras::drawn_instance`]) or bent by an
 /// envelope ([`vectorcraft_doc::NodeExtras::symbol_art`]), the art marked as that of an instance
-/// ([`vectorcraft_doc::NodeExtras::operand_instance`]) and guides add nothing. A Repeat
+/// ([`vectorcraft_doc::NodeExtras::operand_instance`]) and guides add nothing. Nor does the art of a
+/// distorted image or an image that a Warp effect or an envelope bends, except in a clipping path. A Repeat
 /// counts the Repeats in the art of `doc`'s symbols that its instances show toward its instance
 /// budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
@@ -3615,6 +3642,10 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
         // The copy of a raised member is no operand of its own: the member is beside it.
         let copy = paint.is_some() && extras.raised_copy;
         if !n.visible || instance || copy || crate::reshape::is_drawn_image(n) {
+            return;
+        }
+        // In a clipping path the pieces of an image are part of the region.
+        if !makes_region() && (is_bare_warp_piece(n) || is_distorted_image_art(n)) {
             return;
         }
         match &n.kind {
@@ -4928,24 +4959,49 @@ fn placed_member_has_room(doc: Option<&Document>, n: &Node) -> bool {
 /// Replace `c`, an image or symbol instance with geometry effects of its own, by the art it draws
 /// ([`drawn_image`], [`drawn_instance`]). When its Transform effects place its Rasterize image and the
 /// effects around it only move that image, the art names a place for `c`
-/// ([`crate::member_images::name_own_images`]).
+/// ([`crate::member_images::name_own_images`]). When raster effects are listed after those Transform
+/// effects, that art is in a group that has them ([`crate::member_images::group_around_image`]).
+/// The group counts as one more object alongside the enclosed art.
 fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
+    use crate::member_images::{group_around_image, name_own_images, own_images};
+
     let n: &Node = c;
-    let room = || placed_member_has_room(doc, n);
-    let images = crate::member_images::own_images(doc, n, room);
+    let images_of = |n: &Node| own_images(doc, n, || placed_member_has_room(doc, n));
+    let around = group_around_image(n).and_then(|(group, image)| {
+        let images = images_of(&image)?;
+        Some((group, image, images))
+    });
+    let (source, images) = match &around {
+        Some((_, image, images)) => (&**image, Some(*images)),
+        None => (n, images_of(n)),
+    };
+    let is_image = matches!(n.kind, NodeKind::Image(_));
+    let wrapper_nodes = u64::from(around.is_some());
     let draw = || {
         replaced(n, || {
-            if matches!(n.kind, NodeKind::Image(_)) {
-                return drawn_image(doc, n, masks);
-            }
-            let around = n.extras().inside_symbols.clone().unwrap_or_default();
-            in_symbols(&around, || drawn_instance(doc?, n, masks))
+            let art = if is_image {
+                drawn_image(doc, source, masks, wrapper_nodes)?
+            } else {
+                let symbols = source.extras().inside_symbols.clone().unwrap_or_default();
+                in_symbols(&symbols, || drawn_instance(doc?, source, masks, wrapper_nodes))?
+            };
+            let Some((group, ..)) = &around else { return Some(art) };
+            let mut group = group.clone();
+            *group.children_mut()? = vec![Arc::new(art)];
+            let mut extras = group.extras_mut();
+            (extras.drawn_object, extras.drawn_instance) = (true, !is_image);
+            drop(extras);
+            Some(group)
         })
     };
     let art = if images.is_some() { without_places(draw) } else { draw() };
     let Some(mut art) = art else { return };
     if let Some(images) = images {
-        crate::member_images::name_own_images(n, images, &mut art);
+        if around.is_none() {
+            name_own_images(source, images, &mut art);
+        } else if let Some(image) = art.children_mut().and_then(|members| members.first_mut()) {
+            name_own_images(source, images, Arc::make_mut(image));
+        }
     }
     *c = Arc::new(art);
 }
@@ -4967,7 +5023,7 @@ fn draw_plain_instance(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) -
         return false;
     }
     let around = n.extras().inside_symbols.clone().unwrap_or_default();
-    let Some(art) = replaced(n, || in_symbols(&around, || drawn_instance(doc, n, masks))) else { return false };
+    let Some(art) = replaced(n, || in_symbols(&around, || drawn_instance(doc, n, masks, 0))) else { return false };
     *c = Arc::new(art);
     true
 }
@@ -5131,9 +5187,10 @@ pub(crate) fn probing_art<T>(probe: impl FnOnce() -> T) -> T {
 /// would pass the total of [`DrawnPlaced`]: checked before it is made
 /// ([`crate::reshape::image_art_nodes`]) and again after, as the effects of its fills and strokes and
 /// those in its mask can make more objects. Art that is made counts toward the total even when it does
-/// not fit, so the images after it do not make more. `None` too when the art of its mask is not made
+/// not fit, so the images after it do not make more. Both checks include any raster-effect wrapper
+/// (`wrapper_nodes`). `None` too when the art of its mask is not made
 /// ([`drawn_mask`]). With `masks` off, its mask stays as it is.
-fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
+fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool, wrapper_nodes: u64) -> Option<Node> {
     let fits = |nodes: u64| {
         let fits = DrawnPlaced::has_image_room(nodes);
         if !fits {
@@ -5141,7 +5198,7 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
         }
         fits
     };
-    if !fits(crate::reshape::image_art_nodes(n)) {
+    if !fits(crate::reshape::image_art_nodes(n).saturating_add(wrapper_nodes)) {
         return None;
     }
     let mut source = std::borrow::Cow::Borrowed(n);
@@ -5149,7 +5206,7 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
         return None;
     }
     let art = crate::reshape::own_effects_art(doc, &source)?;
-    let nodes = art.count_with_masks() as u64;
+    let nodes = (art.count_with_masks() as u64).saturating_add(wrapper_nodes);
     let fits = fits(nodes);
     DrawnPlaced::take(nodes);
     fits.then_some(art)
@@ -5164,7 +5221,8 @@ fn source_nodes(doc: &Document, symbol: &str) -> usize {
 /// ([`crate::reshape::drawn_object_art`]), its linked opacity mask drawn as those of other members are
 /// ([`has_undrawn_mask`]). The art that its symbol places counts toward the total of
 /// [`DrawnPlaced`] before it is made, and what the instance's effects make of it after, with the
-/// instances nested in the symbol counting their own art. `None`, for an instance that stays as it is
+/// instances nested in the symbol counting their own art. Both checks include any raster-effect
+/// wrapper (`wrapper_nodes`). `None`, for an instance that stays as it is
 /// with its effects and those in its mask, when `doc` has no such symbol, when the art would pass
 /// that total, with what the nested instances past the depth limit place
 /// ([`crate::reshape::nested_art_nodes`]), which then takes no more art, and when an effect around the
@@ -5173,9 +5231,10 @@ fn source_nodes(doc: &Document, symbol: &str) -> usize {
 /// limit of an export on such art ([`crate::bake::nested_reaches`]). A limit on the work
 /// ([`vectorcraft_doc::live::counts_work`]) stands in for both: it takes the symbol's art before that is
 /// made and each copy as it is made, so copies that the effects ask for and do not make do not count.
+/// [`replaced`] charges the resulting art with its wrapper.
 /// `None` too when the art of its mask is not made ([`drawn_mask`]). With `masks` off, the instance's
 /// mask stays as it is.
-fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
+fn drawn_instance(doc: &Document, n: &Node, masks: bool, wrapper_nodes: u64) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let (cycle, inside) = SHOWN.with_borrow(|shown| (shown.contains(symbol), !shown.is_empty()));
     if cycle {
@@ -5190,6 +5249,7 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
         if work {
             return true;
         }
+        let count = count.saturating_add(wrapper_nodes);
         let nested_total = nested.map(|nested| nested.saturating_add(count));
         let nested_room = made || nested_total.is_none_or(crate::bake::nested_has_room);
         let placed = nested_room && DrawnPlaced::reaches(before.saturating_add(count));
@@ -5204,7 +5264,11 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
     let nodes = if work || DrawnPlaced::has_room(1) { crate::reshape::instance_art_nodes(doc, n)? } else { u64::MAX };
     // An instance whose nested instances place more than the total is not made in part: the depth
     // limit would leave thousands of them in the art, each drawn and measured on its own.
-    let nodes = if work || nodes == u64::MAX || DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n)) { nodes } else { u64::MAX };
+    let nodes = if work || nodes == u64::MAX || DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n).saturating_add(wrapper_nodes)) {
+        nodes
+    } else {
+        u64::MAX
+    };
     if !fits(nodes, false) {
         return None;
     }
