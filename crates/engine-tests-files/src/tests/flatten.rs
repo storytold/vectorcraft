@@ -3266,6 +3266,87 @@ fn art_split_in_a_knockout_group_keeps_a_knockout_shape() {
     assert_flattens(&mut s, &ids, &ids[1..], false, &points, "a knockout group");
 }
 
+/// In a knockout group, see-through art that hides the selected art below it whole does not change that
+/// art where only art whose opacity defines its knockout shape is over it, whichever of the two is on top.
+#[test]
+fn art_that_knocks_out_in_two_ways_flattens_as_it_shows() {
+    let _settings = settings_lock();
+    for shaped_on_top in [false, true] {
+        for preserve_alpha in [false, true] {
+            let case = format!("shaped on top {shaped_on_top}, preserveAlpha {preserve_alpha}");
+            let mut ids = vec![];
+            let mut s = session_with(|d| {
+                let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+                let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
+                let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
+                red.knockout_shape = true;
+                let green = solid_art(d, Rect::new(90.0, 70.0, 180.0, 110.0), "#00a000", 0.5);
+                ids = vec![blue.id, red.id, green.id];
+                let mut over = vec![Arc::new(red), Arc::new(green)];
+                if shaped_on_top {
+                    over.reverse();
+                }
+                let mut group = Node::group(d.alloc_id(), [vec![Arc::new(blue), Arc::new(yellow)], over].concat());
+                group.knockout = vectorcraft_doc::Knockout::On;
+                vec![Arc::new(group)]
+            });
+            let before = picture(&s);
+            flatten(&mut s, json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha}));
+            for id in &ids[1..] {
+                assert!(!exists(&s, id.0), "{case}: {id:?} is replaced");
+            }
+            let after = picture(&s);
+            // The blue art, the yellow art, the red art over the blue art and alone, the green art alone,
+            // and both over the blue art and over the paper.
+            for (x, y) in [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (110.0, 115.0), (140.0, 40.0), (170.0, 90.0), (110.0, 90.0), (140.0, 90.0)] {
+                let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+                assert!(was.into_iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");
+            }
+        }
+    }
+}
+
+/// In a knockout group, art that hides the art below it whole flattens together with art whose opacity
+/// defines its knockout shape where no selected art lies below that one, or where the first is opaque. The
+/// flat art has no opacity left then, also with a gradient, which makes an image, or a blend mode.
+#[test]
+fn art_that_knocks_out_in_two_ways_flattens_together_over_no_other_art() {
+    let _settings = settings_lock();
+    for top in ["opaque", "gradient", "multiply"] {
+        for over_blue in [false, true] {
+            if over_blue && top != "opaque" {
+                continue;
+            }
+            let case = format!("{top}, red over blue {over_blue}");
+            let mut ids = vec![];
+            let mut s = session_with(|d| {
+                let blue = solid_art(d, Rect::new(20.0, 20.0, if over_blue { 120.0 } else { 70.0 }, 120.0), "#0000ff", 1.0);
+                let yellow = solid_art(d, Rect::new(40.0, 60.0, 65.0, 100.0), "#ffe000", 1.0);
+                let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
+                red.knockout_shape = true;
+                let mut green = solid_art(d, Rect::new(90.0, 70.0, 180.0, 110.0), "#00a000", if top == "opaque" { 1.0 } else { 0.5 });
+                match top {
+                    "gradient" => green.appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())))),
+                    "multiply" => green.blend = BlendMode::Multiply,
+                    _ => {}
+                }
+                ids = vec![blue.id, red.id, green.id];
+                let mut group = Node::group(d.alloc_id(), [blue, yellow, red, green].map(Arc::new).to_vec());
+                group.knockout = vectorcraft_doc::Knockout::On;
+                vec![Arc::new(group)]
+            });
+            let before = picture(&s);
+            flatten(&mut s, json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": false}));
+            let after = picture(&s);
+            for (x, y) in [(30.0, 40.0), (50.0, 80.0), (110.0, 40.0), (140.0, 40.0), (110.0, 90.0), (140.0, 90.0), (170.0, 90.0)] {
+                let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+                assert!(was.into_iter().zip(is).all(|(a, b)| a.abs_diff(b) <= 8), "{case}, at {x}, {y}: {was:?} became {is:?}");
+            }
+            s.doc().unwrap().doc.walk(|n| assert_eq!(n.opacity, 1.0, "{case}: {:?} keeps no opacity", n.id));
+        }
+    }
+}
+
 /// Art in a group with opacity, or in a layer with a Transform effect, below see-through art keeps the
 /// look that the group or layer gives it: the see-through art flattens on its own. In a plain group it
 /// flattens with that art.

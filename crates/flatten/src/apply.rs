@@ -944,6 +944,29 @@ fn plan_keeping(
             queue.push((g, true));
             continue;
         }
+        // One piece of flat art hides the art below it in one way: whole, or as far as it paints.
+        // Objects that differ flatten apart then, each keeping its opacity over that art. That leaves out
+        // blend modes, which need the art they blend with, and a balance that makes images of all art.
+        let with_top = |i: usize| {
+            let (all, own) = (own_layers(src, roots[i], None), own_layers(src, roots[i], g.last().map(|&t| roots[t])).len());
+            all[..all.len() - own].iter().fold(on_page(i), |knockout, a| a.knocks_out(knockout))
+        };
+        // Whether art below shows through object `i` where that hides it only as far as it paints. Flat art
+        // that keeps its opacity can lie over any art of the document.
+        let over_art = |i: usize| {
+            let on = |r: Rect| under.iter().any(|&u| with_top(u) && reaches[u].is_some_and(|under| under.intersect(r).area() > 0.0));
+            !backdrop || reaches[i].is_some_and(on)
+        };
+        if o.in_layers
+            && o.balance > 0.0
+            && g.iter().any(|&i| see_through[i])
+            && !(backdrop && g.iter().any(|&i| reads[i]))
+            && g.iter().any(|&i| over_art(i))
+            && let Some(runs) = runs_by_knockout_shape(src, roots, &g, (&plain, &see_through), over_art, backdrop)
+        {
+            queue.extend(runs.into_iter().map(|run| (run, true)));
+            continue;
+        }
         let shows_art_under = !backdrop && composites_plainly();
         let state = g.last().map(|&i| layer_state(src, roots[i]));
         let top = g.last().map(|&i| roots[i]);
@@ -2293,6 +2316,76 @@ fn removes(src: &Document, id: NodeId, top: Option<NodeId>, over: &[(NodeId, &No
         let on_page = shared.iter().all(|a| a.passes_knockout_through());
         if on_page { !by_alpha.any(|(any, _)| any) } else { !by_alpha.all(|(_, all)| all) }
     })
+}
+
+/// The objects `g`, in paint order, in runs that hide what is below them in the knockout page or group
+/// around all of them in one way each: whole, or as far as they paint ([`hides_by_alpha`]). What a layer
+/// or group draws as one element stays in one run. Opaque objects hide the same art in both ways, so they
+/// join the run below them. `None` when there is one way, when no object that hides as far as it paints is
+/// `over_art`, and outside a knockout page or group. `None` too when an object that hides whole can become
+/// an image, which hides only as far as it paints. `in_group` leaves out knockout pages.
+fn runs_by_knockout_shape(
+    src: &Document,
+    roots: &[NodeId],
+    g: &[usize],
+    (plain, see_through): (&[Node], &[bool]),
+    over_art: impl Fn(usize) -> bool,
+    in_group: bool,
+) -> Option<Vec<Vec<usize>>> {
+    let top = roots[*g.last()?];
+    let shared = g.iter().map(|&i| own_layers(src, roots[i], None).len() - own_layers(src, roots[i], Some(top)).len()).min()?;
+    let around = own_layers(src, top, None);
+    let around = &around[..shared];
+    let knockout = around.iter().fold(src.in_knockout_page(top), |knockout, a| a.knocks_out(knockout));
+    if !knockout || in_group && around.iter().all(|a| a.passes_knockout_through()) {
+        return None;
+    }
+    // Each element with its objects and whether it hides as far as it paints, `None` for opaque art.
+    let mut elements: Vec<(NodeId, Vec<usize>, Option<bool>)> = vec![];
+    for &i in g {
+        let own = own_layers(src, roots[i], None).into_iter().skip(shared).find(|a| !a.passes_knockout_through());
+        let element = own.map_or(roots[i], |a| a.id);
+        let opaque = !see_through[i] && own.is_none_or(|a| a.opacity >= 1.0 && a.blend == BlendMode::Normal && !masked(a));
+        let by_alpha = (!opaque).then(|| hides_by_alpha(src, roots[i], shared, &plain[i]).1);
+        match elements.last_mut() {
+            Some((id, objects, all)) if *id == element => {
+                objects.push(i);
+                *all = match (*all, by_alpha) {
+                    (Some(a), Some(b)) => Some(a && b),
+                    (a, b) => a.or(b),
+                };
+            }
+            _ => elements.push((element, vec![i], by_alpha)),
+        }
+    }
+    let objects_in = |way: bool| elements.iter().filter(move |e| e.2 == Some(way)).flat_map(|e| &e.1);
+    if !objects_in(true).any(|&i| over_art(i)) || objects_in(false).any(|&i| can_become_image(&plain[i])) {
+        return None;
+    }
+    let mut runs: Vec<(Vec<usize>, Option<bool>)> = vec![];
+    for (_, objects, by_alpha) in elements {
+        match runs.last_mut() {
+            Some((run, way)) if way.is_none() || by_alpha.is_none() || *way == by_alpha => {
+                run.extend(objects);
+                *way = way.or(by_alpha);
+            }
+            _ => runs.push((objects, by_alpha)),
+        }
+    }
+    (runs.len() > 1).then(|| runs.into_iter().map(|(run, _)| run).collect())
+}
+
+/// Whether flattening can make an image of plain art `n`: it has art other than solid fills and strokes.
+fn can_become_image(n: &Node) -> bool {
+    if !n.visible || n.is_guide() {
+        return false;
+    }
+    let solid = |i: &AppearanceItem| !i.visible() || i.paint().is_none() || matches!(i.paint(), Paint::Solid { .. });
+    matches!(n.kind, NodeKind::Image(_) | NodeKind::Mesh(_))
+        || masked(n)
+        || has_effects(n)
+        || !n.appearance.items.iter().all(solid)
+        || n.children().is_some_and(|children| children.iter().any(|c| can_become_image(c)))
 }
 
 /// An object that flattens on a knockout page or in a knockout group, and what it is in.
