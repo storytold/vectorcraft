@@ -2,7 +2,8 @@
 //! fonts, strokes around the outside of letters whose contours overlap.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -275,6 +276,9 @@ thread_local! {
     /// The group or layer whose own fills and strokes take no shapes from its members as they are drawn
     /// ([`OwnPaintApart`]).
     static PAINT_APART: Cell<Option<NodeId>> = const { Cell::new(None) };
+    /// The type objects that give the own fills and strokes around them only their letters
+    /// ([`LettersAlone`]).
+    static LETTERS_ALONE: RefCell<HashSet<NodeId>> = RefCell::new(HashSet::new());
 }
 
 /// Until it is dropped, the own fills and strokes of a group or layer do not keep the type in it on one
@@ -291,6 +295,49 @@ impl OwnPaintApart {
 impl Drop for OwnPaintApart {
     fn drop(&mut self) {
         PAINT_APART.set(self.0);
+    }
+}
+
+/// Until it is dropped, the type objects in the groups and layers of some art give the own fills and
+/// strokes around them only their letters ([`Self::takes`]), as live type does
+/// ([`crate::group::member_shapes`]). Type in live objects, and under effects that reshape it, is not
+/// among them: its painted frame and its inline graphics are shapes there.
+#[must_use = "it counts only while it is held"]
+pub(crate) struct LettersAlone(HashSet<NodeId>);
+
+impl LettersAlone {
+    pub(crate) fn enter(art: &Node) -> Self {
+        fn collect(n: &Node, ids: &mut HashSet<NodeId>) {
+            for c in n.children().into_iter().flatten() {
+                match c.kind {
+                    // The art of live objects shares the id 0.
+                    NodeKind::Text(_) if c.id != NodeId(0) => {
+                        ids.insert(c.id);
+                    }
+                    NodeKind::Group { .. } | NodeKind::Layer { .. } if !reshapes_member_paths(c) => collect(c, ids),
+                    _ => {}
+                }
+            }
+        }
+        let mut ids = HashSet::new();
+        collect(art, &mut ids);
+        Self(LETTERS_ALONE.replace(ids))
+    }
+
+    /// Are the painted frame and the inline graphics of the type `n` no shapes in the outlines made now?
+    /// Only in those for the own fills or the own strokes alone, and not where an effect of the type or of
+    /// one of its fills and strokes reshapes them.
+    pub(crate) fn takes(n: &Node) -> bool {
+        TypeOnOnePath::is_for_one_paint()
+            && LETTERS_ALONE.with_borrow(|ids| ids.contains(&n.id))
+            && !takes_own_paths(n)
+            && !n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))
+    }
+}
+
+impl Drop for LettersAlone {
+    fn drop(&mut self) {
+        LETTERS_ALONE.set(std::mem::take(&mut self.0));
     }
 }
 
@@ -418,6 +465,12 @@ impl Drop for TypeOnOnePath {
 /// not [`OwnPaintApart`]? A fill and a stroke of one letter on two paths would be two shapes there.
 pub(crate) fn takes_member_paths(n: &Node) -> bool {
     reshapes_member_paths(n) || (crate::group::has_own_paint(n) && PAINT_APART.get() != Some(n.id))
+}
+
+/// Do the paths of the members of `n` only paint, with nothing around them that takes them as shapes
+/// ([`takes_member_paths`])?
+pub(crate) fn members_only_paint(n: &Node) -> bool {
+    !ON_ONE_PATH.get() && !takes_member_paths(n)
 }
 
 /// Does `n` take the paths of its members as shapes for more than its own fills and strokes

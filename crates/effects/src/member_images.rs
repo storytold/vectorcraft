@@ -79,7 +79,7 @@ impl Look {
 }
 
 /// The images shared by placed paths and their copies during container evaluation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Placement {
     /// One entry per image made by [`images_of`], with its object's ID and appearance.
     list: Vec<(NodeId, Rc<Look>)>,
@@ -157,6 +157,16 @@ fn place_of(id: NodeId, e: &Effect) -> Option<Place> {
         let (owner, look) = places.as_ref()?.list.get(index)?;
         (*owner == id).then(|| Place { map: Affine::new(coeffs), look: Rc::clone(look) })
     })
+}
+
+/// The result of `attempt`. When it fails, the places are what they were before it.
+pub(crate) fn undoing_places<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = PLACES.with_borrow(Option::clone);
+    let out = attempt();
+    if out.is_err() {
+        PLACES.set(before);
+    }
+    out
 }
 
 /// Run `f` without keeping places: what it makes is not drawn as the paths it is made of.

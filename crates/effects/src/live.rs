@@ -414,7 +414,7 @@ pub fn files_shown_unbaked() -> u64 {
 
 /// The result of `attempt`. When it fails, what it spent of the limits around it, and the warnings it
 /// gave, are taken back.
-fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = UNBAKED.get();
     let spent = crate::bake::Spent::now();
     let inlines = crate::reshape::inline_counts();
