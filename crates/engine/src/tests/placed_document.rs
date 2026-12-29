@@ -677,6 +677,33 @@ fn a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors() {
     assert_eq!(seen.len(), 2, "a preview for each profile");
 }
 
+#[test]
+fn a_save_refreshes_the_preview_of_a_placed_file_after_another_read() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{ImageBlob, placed_document::prime};
+
+    let dir = Folder::new("placed-saved-new-read");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let (s, key, [old, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
+    let d = &s.doc().unwrap().doc;
+    let stored = || cmd::links::with_previews_apart(d).images[&key].proxy.clone().unwrap();
+    let first = stored();
+    assert!(first == new && first != old, "the save uses the document's colors");
+
+    let mut other = Document::new(100.0, 50.0);
+    // An image keeps the read apart by link folder.
+    other.images.insert("photo".into(), ImageBlob::new("image/png", crate::tests_links::png(1, 1, RED)));
+    let frame = other.artboards[0].rect;
+    let art = Node::path(other.alloc_id(), shapes::rectangle(frame), look(BLUE));
+    d.visit_placed(|_, p| {
+        cms::with_active(cmd::colormgmt::doc_cms(d), || prime(p, d.images[&key].bytes.clone(), (other.clone(), art.clone(), frame)));
+    });
+
+    let second = stored();
+    assert!(second != first && second != old, "the save uses the new read's artwork");
+}
+
 /// The preview in an opened file counts as made in the document's color settings, so a save after a
 /// profile is assigned makes it again from the file, though nothing drew the document before.
 #[test]

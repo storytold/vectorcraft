@@ -19,14 +19,14 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{
     MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes_cached, key_for, link_folder, read,
-    saved_preview, unread_links,
+    read_cached_file, saved_preview, unread_links,
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -884,9 +884,9 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
 }
 
 /// Whether `read`, `depth` files deep, shows every file it links to, and so do the files placed in it as
-/// deep as they are drawn. `seen` has the keys of those looked at; more than [`MAX_PLACED_READS`] count
-/// as not whole.
-fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<String>) -> bool {
+/// deep as they are drawn. `seen` tracks each file by key and link folder. More than
+/// [`MAX_PLACED_READS`] distinct pairs count as not whole.
+fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, String)>) -> bool {
     if read.is_stand_in() || unread_links(&read.doc) > 0 {
         return false;
     }
@@ -896,13 +896,13 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<String>) -> b
     let mut placed = BTreeMap::new();
     let mut add = |n: &Node| {
         if let NodeKind::PlacedDocument(p) = &n.kind {
-            placed.entry(p.key.clone()).or_insert_with(|| (**p).clone());
+            placed.entry((p.key.clone(), link_folder(&p.link.path).to_owned())).or_insert_with(|| (**p).clone());
         }
     };
     read.art.walk(&mut add);
     read.doc.visit_placed(|n, _| add(n));
-    placed.into_iter().all(|(key, p)| {
-        if !seen.insert(key) {
+    placed.into_iter().all(|(file, p)| {
+        if !seen.insert(file) {
             return true;
         }
         let inner = || self::read(&p, &full_bytes_cached(&p, read.doc.images.get(&p.key)?)?);
@@ -911,7 +911,7 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<String>) -> b
 }
 
 /// The preview of `p`'s file (`blob`) in the color settings `cms`, made from the bytes at hand and
-/// remembered, so that the next save doesn't draw it again. `None` when it can't be made whole.
+/// remembered while the same read is kept or no read is kept. `None` when it can't be made whole.
 fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> Option<Arc<Vec<u8>>> {
     /// A preview made lately, for the callers that may read the same files.
     struct Made {
@@ -921,6 +921,7 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
         colors: ColorsShown,
         /// The plug-ins, fonts and stroke trimming it was drawn with.
         drawn_with: [u64; 3],
+        read: Weak<ReadDocument>,
         preview: Arc<Vec<u8>>,
     }
     /// The most recent one last.
@@ -934,23 +935,28 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     let drawn_with =
         [vectorcraft_render::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), vectorcraft_doc::stroke_geometry::trim_key()];
     let is_it = |m: &&Made| m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors && m.drawn_with == drawn_with;
-    if let Some(preview) = made().iter().find(is_it).map(|m| m.preview.clone()) {
-        note_preview_colors(&p.key, &preview, cms);
-        return Some(preview);
+    let remembered = made().iter().find(is_it).map(|m| (m.read.clone(), m.preview.clone()));
+    let bytes = full_bytes_cached(p, blob);
+    if let Some((read, preview)) = remembered {
+        let kept = cms::with_active(cms.clone(), || read_cached_file(p, bytes.as_ref()?));
+        if kept.is_none_or(|kept| read.ptr_eq(&Arc::downgrade(&kept))) {
+            note_preview_colors(&p.key, &preview, cms);
+            return Some(preview);
+        }
     }
-    let bytes = full_bytes_cached(p, blob)?;
-    let preview = cms::with_active(cms.clone(), || {
+    let bytes = bytes?;
+    let (read, preview) = cms::with_active(cms.clone(), || {
         let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeSet::new()))?;
         let failed = vectorcraft_render::decode_failures();
         let preview = preview(&read.doc, &read.art, read.frame)?;
         let whole = !vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() && !vectorcraft_doc::cancel::is_cancelled();
-        whole.then(|| Arc::new(preview))
+        whole.then(|| (Arc::downgrade(&read), Arc::new(preview)))
     })?;
     note_preview_colors(&p.key, &preview, cms);
     let mut made = made();
-    // One drawn with other plug-ins, fonts or trimming makes room for it.
+    // The new preview replaces the one for the same file, caller and colors.
     made.retain(|m| !(m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors));
-    made.push(Made { key: p.key.clone(), folder: folder.to_owned(), caller, colors, drawn_with, preview: preview.clone() });
+    made.push(Made { key: p.key.clone(), folder: folder.to_owned(), caller, colors, drawn_with, read, preview: preview.clone() });
     while made.iter().map(|m| m.preview.len()).sum::<usize>() > MOST_BYTES {
         made.remove(0);
     }
