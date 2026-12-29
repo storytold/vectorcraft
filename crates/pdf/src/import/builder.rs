@@ -464,6 +464,7 @@ impl<'p> Builder<'p> {
         // itself, so it stays.
         if self.scan.overprints && self.paint_at != self.scan.paints.len() {
             children.iter_mut().for_each(vectorcraft_doc::overprint::clear_paint_overprints);
+            self.clear_spacing_overprints(&children);
             self.warn(OVERPRINT_UNREAD);
         }
         let groups = std::mem::take(&mut self.root_groups);
@@ -485,6 +486,19 @@ impl<'p> Builder<'p> {
             self.drawn.clear();
         }
         parts
+    }
+
+    /// The lines of type in `nodes` knock out in the runs that they are spaced again from too
+    /// ([`LineFacts::respace`]).
+    fn clear_spacing_overprints(&mut self, nodes: &[Arc<Node>]) {
+        let mut left: Vec<&Arc<Node>> = nodes.iter().collect();
+        while let Some(n) = left.pop() {
+            left.extend(n.children().into_iter().flatten());
+            let Some(spacing) = self.lines.get_mut(&n.id).and_then(|facts| facts.respace.as_deref_mut()) else { continue };
+            for r in &mut spacing.runs {
+                (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
+            }
+        }
     }
 
     /// Finish the open runs and frames → the root frame's children.

@@ -239,6 +239,41 @@ fn a_sublayer_goes_between_the_art_of_its_layer() {
     }
 }
 
+/// Where the boxes of whole turns allow no order, objects are compared one by one, and paths by the areas
+/// they paint: art in the hole of a ring or in a frame doesn't overlap it, and art on its side does.
+#[test]
+fn art_in_the_hole_of_another_layers_ring_does_not_overlap_it() {
+    let below = square("MC1", 'b', 100);
+    // A ring from 0 to 80 around a hole from 10 to 70, which the red square is in.
+    let ring = in_group("MC1", "0 0 1 rg 0 0 80 80 re 10 5 60 70 re f*");
+    let frame = in_group("MC1", "0 0 1 RG 4 w 5 3 70 75 re S");
+    let (kept, stacked) = (["A r", "A g", "B b", "B b"], ["B b", "B b", "A r", "A g"]);
+    for (over, red, order, warnings) in [(&ring, 20, stacked, 0), (&frame, 20, stacked, 0), (&ring, 5, kept, 1), (&frame, 5, kept, 1)] {
+        // B has to be below A for the green square, and by the boxes of the red one above it.
+        let content = [below.as_str(), &square("MC0", 'r', red), over, &square("MC0", 'g', 110)].concat();
+        let r = open(&file(&[&content], "", ""));
+        let (art, notes) = drawn(&r);
+        assert_eq!(art, order, "{content}");
+        assert_eq!(notes.len(), warnings, "{content}: {notes:?}");
+    }
+}
+
+/// The art that a layer paints in one turn is split around its sublayer where its objects need that.
+#[test]
+fn a_sublayer_goes_between_objects_painted_in_one_turn() {
+    // The green square is over the first blue one, and the second blue one over the red square.
+    let split = [square("MC1", 'b', 100), square("MC0", 'r', 10), square("MC0", 'g', 110), square("MC1", 'b', 20)].concat();
+    // The red square is over the first blue one too.
+    let stuck = [square("MC1", 'b', 25), square("MC0", 'r', 10), square("MC0", 'g', 110), square("MC1", 'b', 20)].concat();
+    for (content, art, warnings) in [(&split, ["A r", "B b", "B b", "A g"], 0), (&stuck, ["A r", "A g", "B b", "B b"], 1)] {
+        let r = open(&file(&[content], "/Order [{0} [{1}]]", ""));
+        assert_eq!(r.document.layers.len(), 1, "{content}: one layer holds the art");
+        let (drawn, notes) = drawn(&r);
+        assert_eq!(drawn, art, "{content}");
+        assert_eq!(notes.len(), warnings, "{content}: {notes:?}");
+    }
+}
+
 /// The layers of several pages stack so that the overlapping art of each page is right, or warn when
 /// the pages need different orders.
 #[test]

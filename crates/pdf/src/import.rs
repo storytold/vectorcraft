@@ -35,6 +35,7 @@ use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 
 mod actual_text;
 mod actual_text_parts;
+mod apart;
 mod builder;
 mod cid;
 mod cover;
