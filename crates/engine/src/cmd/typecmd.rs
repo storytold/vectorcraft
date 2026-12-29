@@ -987,12 +987,24 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
     outline_selected_texts(s, roots, texts)
 }
 
+/// `type.createOutlines` for the selected type that `stays` does not pick. Does nothing when it picks all.
+pub(super) fn outline_type_except(s: &mut Session, stays: &mut dyn FnMut(&Document, &Node) -> bool) -> Result<Value> {
+    with_trim_param(s, &json!({}), "type.createOutlines", |s| {
+        let roots = selected_roots(s)?;
+        let d = &s.doc()?.doc;
+        let mut texts = outline_texts(d, &roots)?;
+        texts.retain(|id| d.node(*id).is_some_and(|n| !stays(d, n)));
+        if texts.is_empty() { Ok(json!({"ids": []})) } else { outline_selected_texts(s, roots, texts) }
+    })
+}
+
 /// Outline projected type with visible object geometry effects before Expand Appearance can bake it.
-/// Expand Appearance bakes the region of type in a clipping path itself.
+/// Expand Appearance bakes the region of type in a clipping path itself, and leaves type that gives a 3D
+/// effect around it other faces once outlined.
 pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let texts: Vec<_> = text_ids(d, &roots)
+    let mut texts: Vec<_> = text_ids(d, &roots)
         .into_iter()
         .filter(|id| {
             let Some(n) = d.node(*id) else { return false };
@@ -1002,6 +1014,10 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
                 && outline_on_plane(&mut n.clone())
         })
         .collect();
+    if !texts.is_empty() {
+        let held = super::effectcmd::held_by_faces(d, &roots);
+        texts.retain(|id| d.ancestry(*id).is_none_or(|around| !around.iter().any(|id| held.contains(id))));
+    }
     if texts.is_empty() {
         return Ok(json!({"ids": []}));
     }

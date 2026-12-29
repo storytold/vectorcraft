@@ -82,6 +82,14 @@ pub fn drop_unused_paint(d: &Document, n: &mut Node) {
 /// Makes the live shapes in `n` plain paths, and the flares and generated art objects plain groups
 /// of their parts.
 pub fn drop_live(n: &mut Node) {
+    drop_live_except(n, &HashSet::new());
+}
+
+/// [`drop_live`] without the objects in `kept` and what they hold.
+pub fn drop_live_except(n: &mut Node, kept: &HashSet<NodeId>) {
+    if kept.contains(&n.id) {
+        return;
+    }
     if let NodeKind::Path { live, .. } = &mut n.kind {
         *live = None;
     }
@@ -93,7 +101,7 @@ pub fn drop_live(n: &mut Node) {
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            drop_live(Arc::make_mut(c));
+            drop_live_except(Arc::make_mut(c), kept);
         }
     }
 }

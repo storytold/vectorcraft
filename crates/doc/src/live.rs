@@ -24,6 +24,15 @@ use vectorcraft_color::{Color, Paint};
 use crate::appearance::{Appearance, AppearanceItem, FillLayer};
 use crate::node::{ImageObject, Node, NodeId, NodeKind};
 
+/// Whether each node in a chain from the outermost ancestor down can be shown while hidden.
+pub fn hidden_member_states<'a>(chain: impl IntoIterator<Item = &'a Node>) -> impl Iterator<Item = bool> {
+    chain.into_iter().scan(false, |in_blend, n| {
+        let inherited = *in_blend;
+        *in_blend = shows_hidden_members(n, inherited);
+        Some(inherited)
+    })
+}
+
 fn yes() -> bool {
     true
 }

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 pub(in super::super) use vectorcraft_flatten::envelope::{ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, envelope_art};
 use vectorcraft_render::effects::take_group_effects;
 
@@ -395,26 +397,30 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     Ok(())
 }
 
-/// Object → Expand: every envelope in `root`'s subtree (itself included) expanded
-/// ([`expand_envelope`]; envelopes inside envelopes go with them). Returns how many.
-pub(in super::super) fn expand_envelopes_under(d: &mut Document, root: NodeId) -> Result<usize> {
-    fn collect(n: &Node, out: &mut Vec<NodeId>) {
+/// The envelopes in the subtrees of `roots` (themselves included) that Object → Expand expands
+/// ([`expand_envelopes`]): not those in `held`, nor those inside other envelopes, which go with them.
+pub(in super::super) fn envelopes_under(d: &Document, roots: &[NodeId], held: &HashSet<NodeId>) -> Vec<NodeId> {
+    fn collect(n: &Node, held: &HashSet<NodeId>, out: &mut Vec<NodeId>) {
         if is_envelope(n) {
-            out.push(n.id);
+            if !held.contains(&n.id) {
+                out.push(n.id);
+            }
         } else {
             for c in n.children().into_iter().flatten() {
-                collect(c, out);
+                collect(c, held, out);
             }
         }
     }
     let mut envs = vec![];
-    if let Some(n) = d.node(root) {
-        collect(n, &mut envs);
+    for n in roots.iter().filter_map(|root| d.node(*root)) {
+        collect(n, held, &mut envs);
     }
-    for e in &envs {
-        expand_envelope(d, *e)?;
-    }
-    Ok(envs.len())
+    envs
+}
+
+/// Object → Expand: each envelope in `envs` expanded ([`expand_envelope`]).
+pub(in super::super) fn expand_envelopes(d: &mut Document, envs: &[NodeId]) -> Result<()> {
+    envs.iter().try_for_each(|e| expand_envelope(d, *e))
 }
 
 pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {

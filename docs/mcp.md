@@ -12841,10 +12841,16 @@ it, masks that member's solids ([three-d.md](three-d.md#groups)).
 Outline Stroke and plug-in effects on a group, symbol instance or live object read its own strokes and fills when a 3D
 effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
 any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
-effects, and the effects of its fills and strokes. They draw all characters of type in its own fills and strokes, or else in
-those of its first painted characters. Expand Appearance leaves an object with any of these, and type that it would outline
-in more than one fill or stroke, as it is, with a warning, or an error when nothing else expands, because its expanded art would make other faces or an image, from which a 3D
-effect builds nothing. Expand the object with the 3D effect instead (VectorCraft's own rule).
+effects, the effects of its fills and strokes, and the art of its brushes. They draw all characters of type in its own fills
+and strokes, or else in those of its first painted characters. Expand Appearance leaves an object with any of these, and
+type that it would outline in more than one fill or stroke, as it is, with a warning, or an error when nothing else expands,
+because its expanded art would make other faces or an image, from which a 3D effect builds nothing. It also leaves an object
+that would become a separate object for each of two or more fills and strokes, when the 3D effect is not Rotate or Rotate
+(Classic): the other 3D effects leave out the lower fills of a path (Revolve draws one fill or stroke of it) and draw the
+walls of its fill under its strokes, and separate objects each get a solid of their own. `object.expand` leaves the same
+objects, with everything in them, for the same reasons. In a group with such a 3D effect it also leaves type without effects
+whose outlines would have more than one fill or stroke, and the gradient fills, pattern fills and strokes of a path that
+paints with more than one fill or stroke. Expand the object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
 `cap` (true solid, false hollow), `bevel` (`none`, `classic`, `rounded`, `cove`, `step`, `ogee`), `bevelWidth`

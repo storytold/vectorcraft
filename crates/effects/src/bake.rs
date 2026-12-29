@@ -33,7 +33,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
-use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
+use vectorcraft_doc::live::{MAX_HOOK_DEPTH, hidden_member_states, shows_hidden_members};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
@@ -2802,18 +2802,78 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
 /// keep the faces that a 3D effect around `n` builds from it ([`in_faces`]). The effects of a group,
 /// a symbol instance or a live object read its own strokes and fills in the faces, and those of each
 /// path it draws in the art ([`reads_other_paint`]). The faces also leave out part of what the art
-/// shows ([`shows_more_than_faces`]). An object whose expansion makes art of such a member is listed
-/// with it. Hidden objects are left out, and so are clipping paths. Returns whether `n` is or holds a
-/// listed object.
-pub fn list_face_readers(doc: &Document, n: &Node, out: &mut HashSet<NodeId>) -> bool {
-    if !n.visible {
-        return false;
+/// shows ([`shows_more_than_faces`]). With `solids`, for a 3D effect that builds solids
+/// ([`crate::is_solid_effect`]), objects that become one object for each of their fills and strokes are
+/// listed too ([`splits_solids`]). An object whose expansion makes art of such a member is listed
+/// with it. Clipping paths are left out, as are hidden objects unless the steps of a blend can show
+/// them. Returns whether `n` is or holds a listed object.
+pub fn list_face_readers(doc: &Document, n: &Node, solids: bool, out: &mut HashSet<NodeId>) -> bool {
+    let chain = doc.ancestry(n.id).into_iter().flatten().filter_map(|id| doc.node(id));
+    let in_blend = hidden_member_states(chain).last().unwrap_or(false);
+    let only_shapes = doc.appearance_owner(n).id != n.id;
+    (n.visible || in_blend) && list_face_readers_in(doc, n, (solids, MadeArt::Alone, in_blend, only_shapes), out)
+}
+
+/// How Expand Appearance makes art of an object that [`list_face_readers`] looks at.
+#[derive(Clone, Copy, PartialEq)]
+enum MadeArt {
+    /// From the object's own appearance, if that expands.
+    Alone,
+    /// In a group or layer whose geometry effects reshape the outlines of the type in it.
+    Reshaped,
+    /// In an envelope that becomes art, which makes one shape of its type.
+    Bent,
+    /// In a symbol instance or another live object that becomes art. Its type becomes outlines.
+    Whole,
+}
+
+impl MadeArt {
+    /// How the members of `n` become art, when `n` does as `self`.
+    fn of_members(self, n: &Node) -> Self {
+        let shown = n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id));
+        if matches!(self, Self::Bent | Self::Whole) || (vectorcraft_doc::live::is_live(n) && shown) {
+            return if self == Self::Bent || matches!(n.kind, NodeKind::Envelope { .. }) { Self::Bent } else { Self::Whole };
+        }
+        if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && has_geometry(&n.appearance.effects) { Self::Reshaped } else { self }
     }
-    let mut listed = shows_more_than_faces(n) || places_more_than_faces(doc, n) || reads_other_paint(doc, n);
+
+    /// Does each path become one object for each of its fills and strokes, whatever its appearance?
+    fn splits_paths(self) -> bool {
+        matches!(self, Self::Bent | Self::Whole)
+    }
+
+    /// Does `n`, if it is type, become outlines with paints of their own? A visible effect or paint of its own
+    /// makes outlines of type anywhere. Bent type becomes one object with all its outlines where a 3D
+    /// effect builds faces from it ([`settle_object_pieces`]).
+    fn outlines_type(self, n: &Node) -> bool {
+        let own = || n.appearance.items.iter().any(paints) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id));
+        match self {
+            Self::Bent => false,
+            Self::Reshaped | Self::Whole => true,
+            Self::Alone => own(),
+        }
+    }
+}
+
+/// [`list_face_readers`] of `n`, which becomes art as `made`. `in_blend` is as for [`shows_hidden_members`].
+fn list_face_readers_in(
+    doc: &Document,
+    n: &Node,
+    (solids, made, in_blend, only_shapes): (bool, MadeArt, bool, bool),
+    out: &mut HashSet<NodeId>,
+) -> bool {
+    let mut listed =
+        shows_more_than_faces(doc, n, solids, made, only_shapes) || places_more_than_faces(doc, n, solids, only_shapes) || reads_other_paint(doc, n);
     if !listed {
         let clip = n.clipping_path_index();
-        for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
-            listed |= list_face_readers(doc, c, out);
+        let within = made.of_members(n);
+        // Members of a live object that stays live make no solids of their own.
+        let stays = vectorcraft_doc::live::is_live(n) && !within.splits_paths();
+        let solids = solids && !stays;
+        let only_shapes = only_shapes || vectorcraft_doc::owns_members_appearance(n);
+        let in_blend = shows_hidden_members(n, in_blend);
+        for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, c)| clip != Some(*i) && (c.visible || in_blend)) {
+            listed |= list_face_readers_in(doc, c, (solids, within, in_blend, only_shapes), out);
         }
         let joins = vectorcraft_doc::live::is_live(n)
             || n.is_compound_shape()
@@ -2831,8 +2891,10 @@ pub fn list_face_readers(doc: &Document, n: &Node, out: &mut HashSet<NodeId>) ->
 /// of a 3D effect around `n` leave out? Those faces take the geometry effects of `n` itself. They take
 /// no other effect of `n`, no effect of its fills and strokes, and no fill or stroke of a group or layer.
 /// A 3D effect builds nothing from the image that a raster effect becomes. The own fills and strokes of
-/// a live object do not draw, and a compound shape draws one path in its own.
-fn shows_more_than_faces(n: &Node) -> bool {
+/// a live object do not draw, and a compound shape draws one path in its own. The faces draw a brushed
+/// stroke as a plain one, and Expand Appearance makes its brush art. `solids` and `made` are as for
+/// [`splits_solids`]. With `only_shapes`, an enclosing compound supplies the paint.
+fn shows_more_than_faces(doc: &Document, n: &Node, solids: bool, made: MadeArt, only_shapes: bool) -> bool {
     if n.is_guide() {
         return false;
     }
@@ -2844,19 +2906,48 @@ fn shows_more_than_faces(n: &Node) -> bool {
         || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || (!vectorcraft_doc::live::is_live(n) && n.appearance.items.iter().any(on_paint))
-        || paints_type_in_more_than_one_look(n)
+        || (!only_shapes && paints_with_a_brush(n))
+        || (made.outlines_type(n) && paints_type_in_more_than_one_look(n))
+        || (!only_shapes && solids && splits_solids(doc, n, made))
 }
 
-/// Is `n` type that Expand Appearance makes outlines of, with characters in more than one fill or
-/// stroke, or painted ones under fills and strokes of the type's own? The faces of a 3D effect draw all
-/// its characters in the type's own fills and strokes, or else in those of the first painted ones
-/// ([`crate::solids::solid_paints`]). Type with neither a visible effect nor paint of its own stays type.
-fn paints_type_in_more_than_one_look(n: &Node) -> bool {
+/// Is `n` a path, compound path or compound shape, which draws one path in its own fills and strokes?
+fn draws_own_path(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape()
+}
+
+/// Is `n` a path, compound path or compound shape with a brushed stroke that paints? The faces of a 3D
+/// effect around it draw that stroke as a plain one.
+pub fn paints_with_a_brush(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) && paints(i);
+    draws_own_path(n) && n.appearance.items.iter().any(brushed)
+}
+
+/// Has `n`, a path, compound path or compound shape of `doc`, more than one fill or stroke that paints?
+/// The fills that Don't Fill Open Paths hides do not.
+pub fn paints_twice(doc: &Document, n: &Node) -> bool {
+    doc.leaf_with_open_fills_hidden(n).appearance.items.iter().filter(|i| paints(i)).nth(1).is_some()
+}
+
+/// Does Expand Appearance make a separate object of each of two or more fills and strokes that `n`
+/// paints with? Extrude & Bevel and Inflate build a member's solids from its top fill and its strokes, and
+/// draw the walls of that fill under its strokes. Revolve builds one surface for each member. Separate objects get
+/// a solid each, and their walls go in the order of their depths alone. `made` is how `n` becomes art.
+fn splits_solids(doc: &Document, n: &Node, made: MadeArt) -> bool {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        return made.outlines_type(n) && crate::solids::solid_paints(n).len() > 1;
+    }
+    // A basic path stays one object, and a compound shape's own paint always becomes art.
+    draws_own_path(n) && (made.splits_paths() || n.is_compound_shape() || !n.appearance.is_basic()) && paints_twice(doc, n)
+}
+
+/// Is `n` type with characters in more than one fill or stroke, or painted ones under fills and
+/// strokes of the type's own? The faces of a 3D effect draw all its characters in the type's own fills and
+/// strokes, or else in those of the first painted ones ([`crate::solids::solid_paints`]). Its outlines
+/// have a path for each character, in its own fill and stroke.
+pub fn paints_type_in_more_than_one_look(n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     let own = n.appearance.items.iter().any(paints);
-    if !own && !n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)) {
-        return false;
-    }
     let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
         let stroke = run.style.has_stroke().then_some((&run.style.stroke, run.style.stroke_width));
         (stroke.is_some() || !run.style.fill.is_none()).then_some((&run.style.fill, stroke))
@@ -2867,10 +2958,18 @@ fn paints_type_in_more_than_one_look(n: &Node) -> bool {
 
 /// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
 /// places, and does an object in that art [`shows_more_than_faces`]? Placed documents count as having one.
-fn places_more_than_faces(doc: &Document, n: &Node) -> bool {
+/// `solids` and `only_shapes` are as for [`shows_more_than_faces`].
+fn places_more_than_faces(doc: &Document, n: &Node, solids: bool, only_shapes: bool) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
         && n.appearance.effects.iter().any(|e| e.visible)
-        && draws_with(doc, n, false, &|c, _| shows_more_than_faces(c), 0, &mut HashMap::new())
+        && draws_with(
+            doc,
+            n,
+            (false, only_shapes),
+            &|c, _, shapes| shows_more_than_faces(doc, c, solids, MadeArt::Whole, shapes),
+            0,
+            &mut HashMap::new(),
+        )
 }
 
 /// Has `n`, a group, layer, symbol instance or live object, an effect that reads other strokes or fills
@@ -2883,53 +2982,55 @@ fn reads_other_paint(doc: &Document, n: &Node) -> bool {
     }
     let effects = &n.appearance.effects;
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some();
-    let stroke = |_: &Node, ap: &Appearance| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
-    (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, false, &stroke, 0, &mut HashMap::new()))
-        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new()))
+    let stroke = |_: &Node, ap: &Appearance, _| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
+    (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, (false, false), &stroke, 0, &mut HashMap::new()))
+        || (effects.iter().any(plugin) && draws_with(doc, n, (false, false), &|_, ap, _| !ap.items.is_empty(), 0, &mut HashMap::new()))
 }
 
 /// Does `picked` take `n`, an object it shows or one in the art of a symbol placed in it? `picked` gets
 /// each object with its appearance, and type also with that of each run of characters. Guides are
 /// skipped. A placed document always counts as taken.
 /// `in_blend` is as for [`shows_hidden_members`]. `seen` records the shallowest visit to each symbol,
-/// keyed also by instance when that instance changes the symbol's art.
+/// keyed by whether an enclosing compound supplies the paint and by instance when it changes the symbol's art.
 fn draws_with(
     doc: &Document,
     n: &Node,
-    in_blend: bool,
-    picked: &dyn Fn(&Node, &Appearance) -> bool,
+    (in_blend, only_shapes): (bool, bool),
+    picked: &dyn Fn(&Node, &Appearance, bool) -> bool,
     symbol_depth: usize,
-    seen: &mut HashMap<(String, Option<NodeId>), usize>,
+    seen: &mut HashMap<(String, Option<NodeId>, bool), usize>,
 ) -> bool {
     if n.is_guide() || (symbol_depth >= MAX_DEPTH && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
         return false;
     }
-    if picked(n, &n.appearance) {
+    if picked(n, &n.appearance, only_shapes) {
         return true;
     }
     match &n.kind {
-        NodeKind::Text(t) => {
-            t.runs.iter().any(|run| picked(n, &Appearance::basic(run.style.fill.clone(), run.style.stroke.clone(), run.style.stroke_width)))
-        }
+        NodeKind::Text(t) => t
+            .runs
+            .iter()
+            .any(|run| picked(n, &Appearance::basic(run.style.fill.clone(), run.style.stroke.clone(), run.style.stroke_width), only_shapes)),
         NodeKind::PlacedDocument(_) => true,
         // The members of a compound path draw in its fills and strokes.
         NodeKind::Compound { .. } => false,
         NodeKind::SymbolInstance { symbol, .. } => {
             // An instance with changes to its symbol's art draws other art than the plain ones.
             let changed = !n.extras().symbol_overrides.is_empty();
-            let shallowest = seen.entry((symbol.clone(), changed.then_some(n.id))).or_insert(MAX_DEPTH);
+            let shallowest = seen.entry((symbol.clone(), changed.then_some(n.id), only_shapes)).or_insert(MAX_DEPTH);
             if *shallowest <= symbol_depth {
                 return false;
             }
             *shallowest = symbol_depth;
             doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| {
                 let art = if changed { Cow::Owned(symbol_overrides::instance_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) };
-                draws_with(doc, &art, false, picked, symbol_depth + 1, seen)
+                draws_with(doc, &art, (false, only_shapes), picked, symbol_depth + 1, seen)
             })
         }
         _ => {
             let hidden = shows_hidden_members(n, in_blend);
-            n.children().into_iter().flatten().any(|c| (hidden || c.visible) && draws_with(doc, c, hidden, picked, symbol_depth, seen))
+            let only_shapes = only_shapes || vectorcraft_doc::owns_members_appearance(n);
+            n.children().into_iter().flatten().any(|c| (hidden || c.visible) && draws_with(doc, c, (hidden, only_shapes), picked, symbol_depth, seen))
         }
     }
 }

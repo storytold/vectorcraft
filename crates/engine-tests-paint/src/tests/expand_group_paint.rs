@@ -446,6 +446,197 @@ fn expand_keeps_the_fills_and_strokes_in_an_object_that_3d_faces_read() {
     }
 }
 
+/// `command` leaves the document of `s` as it is, with an error about the 3D effect around the objects.
+fn stays_for_the_faces(s: &mut Session, command: &str, params: Value, what: &str) {
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(s));
+    let error = s.execute(command, &params).unwrap_err().to_string();
+    assert!(error.contains("3D effect around"), "{what}: {error}");
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(s) == steps, "{what}: nothing changed");
+}
+
+/// Object `n` beside a square in a group with 3D effect `id`, with `n` selected.
+fn in_3d_group(n: Node, id: &str) -> Session {
+    let selected = n.id.0;
+    let mut around = Node::group(NodeId(200), vec![Arc::new(n), square(201, 20.0, 150.0)]);
+    around.appearance.effects.push(effect(id, json!({})));
+    holding(vec![around], &[selected])
+}
+
+/// Extrude & Bevel, Inflate and Revolve build the solids of a path from its top fill and its strokes
+/// together. Expand Appearance would give each fill and stroke a solid of its own, so the path stays. Rotate
+/// draws every fill and stroke, and the path expands.
+#[test]
+fn expand_appearance_keeps_the_solids_of_a_path_with_several_fills_and_strokes() {
+    let mut two_fills = Node::clone(&square(100, 60.0, 60.0));
+    two_fills.appearance.items.insert(0, red_fill().items[0].clone());
+    let mut offset = Node::clone(&square(100, 60.0, 60.0));
+    offset.appearance.items.extend(red_stroke().items.into_iter().filter(|i| !i.is_fill()));
+    offset.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    for (what, n) in [("two fills", two_fills), ("a fill and a stroke with an effect", offset)] {
+        for id in ["threeD.extrude", "threeD.inflate", "threeD.revolve"] {
+            let mut s = in_3d_group(n.clone(), id);
+            stays_for_the_faces(&mut s, "effect.expandAppearance", json!({}), &format!("{what}, {id}"));
+        }
+        let mut s = in_3d_group(n, "threeD.rotate");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(node(&s, NodeId(100)).children().map(Vec::len), Some(2), "{what}, Rotate: an object for each");
+    }
+}
+
+/// Object › Expand keeps the gradient fill and the stroke of a path that a 3D effect builds its solids from
+/// together, and expands them under Rotate and in a path that has one of them.
+#[test]
+fn expand_keeps_the_solids_of_a_path_with_a_fill_and_a_stroke() {
+    let ramp = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let painted = |fill: &Paint, stroke: &Paint, width: f64| {
+        let mut n = Node::clone(&square(100, 60.0, 60.0));
+        n.appearance = Appearance::basic(fill.clone(), stroke.clone(), width).into();
+        n
+    };
+    let both = painted(&ramp, &red, 6.0);
+    for (what, params, alone) in [
+        ("fill", json!({"object": false, "fill": true, "stroke": false, "steps": 4}), painted(&ramp, &Paint::None, 0.0)),
+        ("stroke", json!({"object": false, "fill": false, "stroke": true}), painted(&Paint::None, &red, 6.0)),
+    ] {
+        stays_for_the_faces(&mut in_3d_group(both.clone(), "threeD.extrude"), "object.expand", params.clone(), what);
+        for (n, id) in [(both.clone(), "threeD.rotate"), (alone, "threeD.extrude")] {
+            let mut s = in_3d_group(n.clone(), id);
+            let reply = run(&mut s, "object.expand", params.clone());
+            assert!(reply["warning"].is_null(), "{what}, {id}: {reply}");
+            assert!(s.doc().unwrap().doc.node(NodeId(100)).is_none_or(|made| *made != n), "{what}, {id}: expands");
+        }
+    }
+}
+
+#[test]
+fn expand_keeps_a_contour_fill_for_the_solids_and_expands_another_gradient() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+
+    let mut held = Node::clone(&square(100, 60.0, 60.0));
+    let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() })));
+    held.appearance = Appearance::basic(contour, Paint::solid(Color::BLACK), 6.0).into();
+    let mut around = Node::group(NodeId(200), vec![Arc::new(held.clone()), square(201, 20.0, 150.0)]);
+    around.appearance.effects.push(effect("threeD.extrude", json!({})));
+
+    let mut other = Node::clone(&square(300, 120.0, 120.0));
+    other.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+    let mut s = holding(vec![around, other.clone()], &[100, 300]);
+    let reply = run(&mut s, "object.expand", json!({"object": false, "fill": true, "stroke": false, "steps": 4}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("3D effect around")), "{reply}");
+    assert!(node(&s, NodeId(100)) == held, "the contour fill stays");
+    assert!(s.doc().unwrap().doc.node(NodeId(300)).is_none_or(|n| *n != other), "the other gradient expands");
+}
+
+/// Type "HiHi" with id `id`, its second half painted `second` and its first half red.
+fn type_of_two_runs(id: u64, second: Color) -> Node {
+    let run = |color| {
+        let style = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::solid(color), stroke: Paint::None, ..Default::default() };
+        vectorcraft_doc::TextRun::new("Hi", style)
+    };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(60.0, 100.0), "", Default::default());
+    t.runs = vec![run(Color::rgb8(255, 0, 0)), run(second)];
+    Node::new(NodeId(id), NodeKind::Text(Box::new(t)))
+}
+
+/// The faces draw type in the color of its first characters. Object › Expand keeps type in two colors in a
+/// group with a 3D effect, and makes outlines of type in one color and of type in a plain group.
+#[test]
+fn expand_keeps_type_whose_outlines_would_change_the_faces() {
+    let is_type = |s: &Session| s.doc().unwrap().doc.node(NodeId(100)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+    let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+    let mut s = in_3d_group(type_of_two_runs(100, blue), "threeD.rotate");
+    stays_for_the_faces(&mut s, "object.expand", json!({}), "two colors");
+    assert!(is_type(&s));
+
+    let plain = Node::group(NodeId(200), vec![Arc::new(type_of_two_runs(100, blue))]);
+    for (what, mut s) in [("one color", in_3d_group(type_of_two_runs(100, red), "threeD.rotate")), ("a plain group", holding(vec![plain], &[100]))] {
+        run(&mut s, "object.expand", json!({}));
+        assert!(!is_type(&s), "{what}: the type becomes outlines");
+    }
+}
+
+#[test]
+fn expand_keeps_type_with_paint_on_both_sides_of_its_characters_for_the_solids() {
+    let mut text = type_of_two_runs(100, Color::BLACK);
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    for run in &mut t.runs {
+        run.style.fill = Paint::None;
+    }
+    text.appearance = Appearance::default_art().into();
+    let params = json!({"object": true, "fill": false, "stroke": false});
+    text.appearance.set_contents_at(1);
+    let mut s = in_3d_group(text.clone(), "threeD.extrude");
+    stays_for_the_faces(&mut s, "object.expand", params.clone(), "paint on both sides");
+
+    text.appearance.set_contents_at(0);
+    let mut s = in_3d_group(text, "threeD.extrude");
+    let reply = run(&mut s, "object.expand", params);
+    assert!(reply["warning"].is_null(), "{reply}");
+    let mut painted_paths = 0;
+    node(&s, NodeId(200)).walk(&mut |n| {
+        assert!(!matches!(n.kind, NodeKind::Text(_)), "the type becomes outlines");
+        if n.id != NodeId(201) && n.path_data().is_some() && n.appearance.items.iter().any(vectorcraft_render::effects::paints) {
+            painted_paths += 1;
+        }
+    });
+    assert_eq!(painted_paths, 1, "paint on one side stays on one path");
+}
+
+/// Rotate draws a brushed stroke as a plain one. Object › Expand with Stroke on keeps that stroke, whose
+/// outlines are the art of its brush, and outlines a plain stroke.
+#[test]
+fn expand_keeps_a_brushed_stroke_that_faces_draw_plain() {
+    let params = || json!({"object": false, "fill": false, "stroke": true});
+    let mut n = Node::clone(&square(100, 60.0, 60.0));
+    n.appearance = red_stroke().into();
+    let mut s = in_3d_group(n.clone(), "threeD.rotate");
+    run(&mut s, "object.expand", params());
+    assert!(s.doc().unwrap().doc.node(NodeId(100)).is_none_or(|made| *made != n), "a plain stroke is outlined");
+
+    n.appearance.stroke_mut().unwrap().brush = Some("10 pt. Oval".into());
+    stays_for_the_faces(&mut in_3d_group(n, "threeD.rotate"), "object.expand", params(), "a brushed stroke");
+}
+
+/// Hidden type gives the 3D effect around it no faces, so Object › Expand makes outlines of it.
+#[test]
+fn expand_outlines_hidden_type_in_a_3d_group() {
+    let mut hidden = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+    hidden.visible = false;
+    let inner = Node::group(NodeId(150), vec![Arc::new(hidden), square(151, 60.0, 60.0)]);
+    let mut s = in_3d_group(inner, "threeD.rotate");
+    run(&mut s, "object.expand", json!({}));
+    let mut types = 0;
+    s.doc().unwrap().doc.walk(|n| types += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(types, 0, "the type becomes outlines");
+}
+
+/// Object › Expand leaves an envelope and type inside a group that Expand Appearance leaves for the faces
+/// around it, and expands another selected path.
+#[test]
+fn expand_keeps_an_envelope_and_type_in_an_object_that_3d_faces_read() {
+    let mut s = holding(vec![Node::clone(&square(101, 20.0, 60.0))], &[101]);
+    let made = run(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
+    let envelope = node(&s, NodeId(made["id"].as_u64().unwrap()));
+    assert!(matches!(envelope.kind, NodeKind::Envelope { .. }));
+    let mut group = Node::group(NodeId(100), vec![Arc::new(envelope), Arc::new(type_of_two_runs(102, Color::rgb8(255, 0, 0)))]);
+    group.appearance = red_stroke().into();
+    group.appearance.effects.push(effect("path.outlineStroke", json!({})));
+    let mut around = Node::group(NodeId(200), vec![Arc::new(group)]);
+    around.appearance.effects.push(effect("threeD.rotate", json!({})));
+    let mut other = Node::clone(&square(300, 120.0, 120.0));
+    other.appearance = red_stroke().into();
+
+    stays_for_the_faces(&mut holding(vec![around.clone()], &[100]), "object.expand", json!({}), "alone");
+    let mut s = holding(vec![around, other.clone()], &[100, 300]);
+    let held = node(&s, NodeId(100));
+    let reply = run(&mut s, "object.expand", json!({}));
+    let warnings = reply["warning"].as_str().unwrap_or_default().matches("3D effect around").count();
+    assert_eq!(warnings, 1, "one warning: {reply}");
+    assert!(node(&s, NodeId(100)) == held, "the group stays as it was");
+    assert!(s.doc().unwrap().doc.node(NodeId(300)).is_none_or(|n| *n != other), "the other path expands");
+}
+
 /// Outline Stroke outlines the same default stroke in the faces and in the art when no shown object has
 /// a stroke, so a group in a group with a 3D effect expands. A hidden object with a stroke does not count.
 #[test]

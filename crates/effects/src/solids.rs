@@ -87,6 +87,11 @@ pub fn is_classic_three_d(id: &str) -> bool {
     id == CLASSIC_EXTRUDE || id == crate::CLASSIC_REVOLVE || id == CLASSIC_ROTATE
 }
 
+/// Does 3D effect `id` build solids or surfaces: is it one other than Rotate and Rotate (Classic)?
+pub fn is_solid_effect(id: &str) -> bool {
+    is_three_d(id) && !is_plane(id)
+}
+
 /// Does 3D effect `id` turn the art as a flat plane: Rotate or Rotate (Classic)?
 fn is_plane(id: &str) -> bool {
     id == ROTATE || id == CLASSIC_ROTATE
