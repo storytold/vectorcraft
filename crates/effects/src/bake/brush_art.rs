@@ -6,7 +6,8 @@
 //! art bakes the pieces of each stroke, not the art that the brush holds.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind};
@@ -14,7 +15,8 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 use super::{ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, needs_bake};
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
-/// limits on what effects may make.
+/// limits on what effects may make. A stroke that the writer draws again, for a sheet copy or a second
+/// try, is baked with what was left the first time and takes nothing more.
 pub struct BrushArtBaker {
     clip_slices: bool,
     state: RefCell<Option<State>>,
@@ -26,7 +28,15 @@ struct State {
     doc: Document,
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
-    left: ArtAllowance,
+    left: Left,
+    /// What was left before each stroke so far, by [`key`].
+    before: HashMap<u64, Left>,
+}
+
+/// What the effects in brush art may still make.
+#[derive(Clone, Copy)]
+struct Left {
+    art: ArtAllowance,
     /// How many objects the art of symbol instances may still have.
     symbol_nodes: u64,
 }
@@ -57,12 +67,23 @@ impl BrushArtBaker {
         }
         let mut state = self.state.borrow_mut();
         let state = state.get_or_insert_with(|| State::of(doc));
+        let rest = state.left;
+        let stroke = key(&pieces);
+        let first = state.before.get(&stroke).copied();
+        if let Some(first) = first {
+            state.left = first;
+        } else {
+            state.before.insert(stroke, rest);
+        }
         let mut pieces = if pieces.iter().any(|piece| state.places_art(piece)) {
             state.bake_placing_symbols(pieces, self.clip_slices)
         } else {
             let State { doc, left, .. } = &mut *state;
-            pieces.into_iter().map(|piece| bake_art_for_export_within(doc, &piece, left).unwrap_or(piece)).collect()
+            pieces.into_iter().map(|piece| bake_art_for_export_within(doc, &piece, &mut left.art).unwrap_or(piece)).collect()
         };
+        if first.is_some() {
+            state.left = rest;
+        }
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
         pieces
     }
@@ -76,8 +97,8 @@ impl State {
         Self {
             symbols: drawn_symbols(&scratch, WRITTEN),
             doc: scratch,
-            left: ArtAllowance::new(vectorcraft_doc::live::max_generated()),
-            symbol_nodes: vectorcraft_doc::MAX_SYMBOL_NODES,
+            left: Left { art: ArtAllowance::new(vectorcraft_doc::live::max_generated()), symbol_nodes: vectorcraft_doc::MAX_SYMBOL_NODES },
+            before: HashMap::new(),
         }
     }
 
@@ -95,8 +116,8 @@ impl State {
         let objects = |pieces: &[Arc<Node>]| pieces.iter().map(|piece| piece.count_with_masks()).sum::<usize>();
         self.doc.layers = pieces.into_iter().map(Arc::new).collect();
         let before = objects(&self.doc.layers);
-        let (scratch, most) = (&self.doc, self.symbol_nodes);
-        let baked = self.left.spend(|| bake(scratch, Some((clip_slices, most, WRITTEN))));
+        let (scratch, most) = (&self.doc, self.left.symbol_nodes);
+        let baked = self.left.art.spend(|| bake(scratch, Some((clip_slices, most, WRITTEN))));
         let mut pieces = std::mem::take(&mut self.doc.layers);
         if let Some(baked) = baked {
             // The next stroke's new objects get other ids, and it can use the images made here.
@@ -105,10 +126,28 @@ impl State {
                 self.doc.images.entry(key).or_insert(image);
             }
             pieces = baked.layers;
-            self.symbol_nodes = self.symbol_nodes.saturating_sub(objects(&pieces).saturating_sub(before) as u64);
+            self.left.symbol_nodes = self.left.symbol_nodes.saturating_sub(objects(&pieces).saturating_sub(before) as u64);
         }
         pieces.into_iter().map(Arc::unwrap_or_clone).collect()
     }
+}
+
+/// Tells the art of one stroke from that of another by where its paths and symbol instances lie. Art of
+/// two strokes with one key only counts once toward the limits.
+fn key(pieces: &[Node]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    let mut add = |values: [f64; 6]| values.map(f64::to_bits).hash(&mut hash);
+    for piece in pieces {
+        piece.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                add(xf.as_coeffs());
+            }
+            for a in n.path_data().into_iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors) {
+                add([a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y]);
+            }
+        });
+    }
+    hash.finish()
 }
 
 /// Can `piece` need baking, as far as it tells without the symbols of the document?

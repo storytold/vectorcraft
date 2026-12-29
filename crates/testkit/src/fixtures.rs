@@ -309,7 +309,8 @@ pub fn masked(art: Node) -> Document {
 
 /// For a Scatter, an Art and a Pattern brush made of `art`, which draw it smaller, turned or stretched: a
 /// 200 × 200 pt document with a path drawn with the brush, and one with the pieces that the brush draws,
-/// their effects live, as objects in place of the path. Symbol "Zig" has art with a live Zig Zag.
+/// their effects live, as objects in place of the path. Symbol "Zig" has art with a live Zig Zag. Only a
+/// Scatter brush draws a symbol instance, so `art` that is one gives no other brush.
 pub fn brushed(art: &Node) -> Vec<(&'static str, Document, Document)> {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
     let scatter = Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() };
@@ -338,7 +339,8 @@ pub fn brushed(art: &Node) -> Vec<(&'static str, Document, Document)> {
         brushed.insert(layer, 0, n).unwrap();
         (name, brushed, pieces)
     };
-    kinds.into_iter().map(one).collect()
+    let drawn = if matches!(art.kind, NodeKind::SymbolInstance { .. }) { 1 } else { kinds.len() };
+    kinds.into_iter().take(drawn).map(one).collect()
 }
 
 /// [`live_art`], and an instance of symbol "Zig" of [`brushed`] at half its size.

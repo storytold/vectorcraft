@@ -8584,22 +8584,28 @@ fn copies_in_omitted_instances_leave_room_for_visible_instances() {
 }
 
 /// The strokes that a writer draws share the limit on what the effects in brush art make: art that no
-/// longer fits stays as it is and counts for the warning. Art without effects isn't touched.
+/// longer fits stays as it is and counts for the warning. A stroke drawn again counts once. Art without
+/// effects isn't touched.
 #[test]
 fn brush_art_of_all_strokes_shares_one_limit() {
     let d = doc_with(copied_square(900, 1));
     let baker = BrushArtBaker::default();
-    let square = |copies: usize| vec![copied_square(0, copies)];
+    let square = |x: f64| {
+        let mut n = copied_square(0, 50);
+        n.transform(Affine::translate((x, 0.0)), false);
+        vec![n]
+    };
     let plain = || {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         vec![Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)]
     };
     let (before, lost) = (made::LIMIT.replace(80), art_left_out());
-    let counts = [50, 50].map(|copies| baker.bake(&d, square(copies)).iter().map(Node::count).sum::<usize>());
+    let counts = [0.0, 0.0, 20.0, 0.0].map(|x| baker.bake(&d, square(x)).iter().map(Node::count).sum::<usize>());
     let untouched = baker.bake(&d, plain());
     made::LIMIT.set(before);
     assert!(counts[0] > 50, "{counts:?}");
-    assert_eq!((counts[1], art_left_out() - lost), (1, 1), "the copies of the second stroke don't fit");
+    assert_eq!(counts, [counts[0], counts[0], 1, counts[0]], "only the copies of the second stroke don't fit");
+    assert_eq!(art_left_out() - lost, 1);
     assert_eq!(untouched, plain());
 }
 
