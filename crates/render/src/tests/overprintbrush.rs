@@ -163,6 +163,30 @@ fn a_fill_of_the_group_in_overprinting_brush_art_leaves_the_inks_below_it() {
         d.setup.discard_white_overprint = false;
         assert_eq!(inks(&mut r, &d)[2][3], 100.0, "an overprinting white, isolated {isolate}");
     }
+    // As the only paint of a see-through or masked group, and of one in another see-through group.
+    let half = |mut n: Node| {
+        n.opacity = 0.5;
+        n
+    };
+    let masked = |mut n: Node| {
+        let white = filled(910, Rect::new(-50.0, -50.0, 150.0, 150.0), Paint::solid(Color::WHITE));
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        n
+    };
+    let in_half = |n: Node| half(Node::group(NodeId(908), vec![Arc::new(half(n))]));
+    type Change<'a> = &'a dyn Fn(Node) -> Node;
+    let cases: [(&str, Change, f64); 3] = [("see-through", &half, 50.0), ("masked", &masked, 100.0), ("in a see-through group", &in_half, 25.0)];
+    for (what, change, yellow) in cases {
+        let only_fill = |mut n: Node| {
+            for member in n.children_mut().unwrap() {
+                Arc::make_mut(member).appearance.items.clear();
+            }
+            n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(cmyk(0.0, 0.0, 1.0, 0.0))));
+            art(change(n))
+        };
+        let on_magenta = [100.0, yellow, 0.0, 0.0];
+        assert_eq!(inks(&mut r, &under_brush(only_fill, Paint::None)), [on_magenta, on_magenta, [0.0, yellow, 0.0, 100.0]], "{what}");
+    }
 }
 
 /// An effect that makes pixels draws the object over nothing: the pixels darken what is below them. With a white
