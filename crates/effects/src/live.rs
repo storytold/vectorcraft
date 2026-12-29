@@ -1567,7 +1567,7 @@ mod tests {
         let clip = draw(&Node::group(NodeId(40), vec![Arc::new(clipping(cell()))]));
         assert!(!live::subtree_has_live(&clip));
         let mut region = None;
-        clip.walk(&mut |n| region = region.or_else(|| n.clipping_path().and_then(Node::geometric_bounds)));
+        clip.walk(&mut |n| region = region.or_else(|| n.clipping_path().and_then(|path| path.geometric_bounds())));
         // The right side of the square is at 30, and the plane takes it to 30 / 1.3.
         let region = region.expect("a clipping path");
         assert!((region.x1 - 30.0 / 1.3).abs() < 0.05, "{region:?}");

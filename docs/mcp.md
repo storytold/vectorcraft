@@ -30889,8 +30889,8 @@ a 3D effect is not either: the group's solid takes its flat outlines, and the en
 instance in such a group is taken from its plane unless it has a 3D effect of its own. A symbol instance with a 3D effect
 that is directly, or in groups, in the symbol of an instance in perspective builds its solid from its art on the plane of
 the outer instance. The blends, repeats, envelopes, Intertwine groups and placed documents in the symbol of an instance in
-perspective are drawn on its plane as well, after their own geometry effects have run. One with a 3D effect keeps all of
-its effects and builds its solid from its art on the plane. This is VectorCraft's own rule.
+perspective are drawn on its plane as well, after their own geometry effects have run. One with a 3D effect keeps its
+effects except for Pathfinder effects, and builds its solid from its art on the plane. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of

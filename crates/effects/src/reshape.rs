@@ -5031,7 +5031,7 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
 /// [`draw_on_plane`] for group `n`, the flat art of a symbol instance with the instance's own effects.
 /// Its geometry effects run on the flat art, as on the page, and are gone from `n`. The objects they
 /// add count toward `nodes` and the placement limit too, and the copies that the Transform effects of
-/// `n` and of the groups in it ask for, and the characters of the type that the effects outline, are
+/// `n` and its members ask for, and the characters of the type that the effects outline, are
 /// counted before any is made.
 pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: craft_geom::Homography, nodes: &SymbolNodes) -> bool {
     use vectorcraft_doc::live;
@@ -5042,7 +5042,7 @@ pub(crate) fn draw_instance_on_plane(doc: Option<&Document>, n: &mut Node, h: cr
     if !geometry_effects(n).is_empty() {
         let refusals = live::generation_refusals();
         let before = n.count_with_masks();
-        let copied = copied_count_keeping_solids(n).saturating_sub(before as u64);
+        let copied = flat_copy_growth(doc, n, false, false);
         if copied > nodes.left() || !live::has_work_room(usize::try_from(copied).unwrap_or(usize::MAX)) {
             return false;
         }
@@ -5603,22 +5603,10 @@ fn art_of(
 /// of the groups and layers in it, such as those the art of symbol instances carries
 /// ([`InstanceEffects::Carry`]), have made their copies ([`copied_art_nodes`]).
 fn copied_count(n: &Node) -> u64 {
-    copied_count_of(n, false)
-}
-
-/// [`copied_count`] where the 3D effects of the groups and layers in `n` run later, and the Transform
-/// effects of those groups with them ([`crate::group::keeping_three_d_members`]).
-fn copied_count_keeping_solids(n: &Node) -> u64 {
-    copied_count_of(n, true)
-}
-
-/// Count art with its group effects' copies, optionally leaving 3D groups' effects for later.
-fn copied_count_of(n: &Node, keeps_solids: bool) -> u64 {
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return n.count_with_masks() as u64 };
     let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
-    let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(copied_count_of(c, keeps_solids)));
-    let copies = own_transform_copies(n) > 1 && !(keeps_solids && crate::live::makes_solid(n));
-    if copies { copied_art_nodes(n, n, count) } else { count }
+    let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(copied_count(c)));
+    if own_transform_copies(n) > 1 { copied_art_nodes(n, n, count) } else { count }
 }
 
 /// `art`, the art of symbol instance `n`, in the place of `n`: with its name, visibility and
@@ -8302,11 +8290,12 @@ pub(crate) fn image_art_nodes(n: &Node) -> u64 {
 /// How many times `n` is drawn after its own visible Transform effects, itself included, before the
 /// limits on copies.
 fn own_transform_copies(n: &Node) -> u64 {
-    let transforms = geometry_effects(n).into_iter().filter(|e| e.id == "distort.transform");
-    transforms.fold(1, |copies, e| {
-        let params = merged_params(&e.id, &e.params);
-        copies.saturating_mul(crate::distort::transform_map(Rect::ZERO, &params, 0).1 as u64 + 1)
-    })
+    transform_copies(&n.appearance.effects)
+}
+
+/// Count how many times an effect list draws its input, including the original.
+fn transform_copies(effects: &[Effect]) -> u64 {
+    copies_made(effects).fold(1, |total, copies| total.saturating_mul(copies as u64 + 1))
 }
 
 /// How many objects [`own_effects_art`] makes at first of symbol instance `n`, found without making
@@ -8738,7 +8727,7 @@ pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve
     }
     let mut flat = Node::clone(art);
     flat.appearance.effects.clear();
-    let mut copied = (before as u64).saturating_add(flat_copy_growth(&flat, false));
+    let mut copied = (before as u64).saturating_add(flat_copy_growth(Some(doc), &flat, false, true));
     if own_transform_copies(&source) > 1 {
         copied = copied_art_nodes_counting(&source, &flat, copied, true);
     }
@@ -8758,23 +8747,51 @@ pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve
     }
 }
 
-/// Count the copies the flat pass adds when it draws the effects of paths and groups.
-fn flat_copy_growth(n: &Node, clipping: bool) -> u64 {
+/// Count the copies the flat pass adds, including packed subpaths when `path_members` is set.
+fn flat_copy_growth(doc: Option<&Document>, n: &Node, clipping: bool, path_members: bool) -> u64 {
     if crate::live::makes_solid(n) {
         return 0;
     }
-    let growth = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-        flat_members(n, clipping).fold(0u64, |sum, (_, c, clipping)| sum.saturating_add(flat_copy_growth(c, clipping)))
-    } else if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
-        0
-    } else {
-        return 0;
+    let growth = match n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            flat_members(n, clipping).fold(0u64, |sum, (_, c, clipping)| sum.saturating_add(flat_copy_growth(doc, c, clipping, path_members)))
+        }
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => flat_row_copy_growth(n, path_members),
+        NodeKind::Image(_) if doc.is_some() && !clipping && own_transform_copies(n) > 1 => {
+            return image_art_nodes(n).saturating_sub(n.count_with_masks() as u64);
+        }
+        _ => return 0,
     };
-    if own_transform_copies(n) <= 1 {
+    let copies = own_transform_copies(n);
+    if copies <= 1 {
         return growth;
     }
-    let before = crate::group::objects_with_copies(n) as u64;
-    copied_art_nodes_counting(n, n, before.saturating_add(growth), true).saturating_sub(before)
+    let before = if path_members { crate::group::objects_with_copies(n) } else { n.count_with_masks() } as u64;
+    if !path_members && has_transform_copies(n) && has_transform_art(n) && copied_raster_at(n).is_none() {
+        return copies.saturating_mul(before.saturating_add(growth)).saturating_add(1).saturating_sub(before);
+    }
+    copied_art_nodes_counting(n, n, before.saturating_add(growth), path_members).saturating_sub(before)
+}
+
+/// Count copies made by a path's painted rows, including packed subpaths when requested.
+fn flat_row_copy_growth(n: &Node, path_members: bool) -> u64 {
+    n.appearance.items.iter().filter(|item| crate::draws(item)).fold(0u64, |sum, item| {
+        let effects = item.effects();
+        let extra = transform_copies(effects) - 1;
+        if extra == 0 {
+            return sum;
+        }
+        let separate = item_transform_options(item) || copied_row_raster_at(effects).is_some();
+        if separate {
+            // The row's original and copies get a group of their own.
+            sum.saturating_add(extra).saturating_add(1)
+        } else if path_members {
+            let paths = n.path_data().map_or_else(|| n.children().map_or(0, Vec::len), |p| p.subpaths.len());
+            sum.saturating_add(extra.saturating_mul(paths as u64))
+        } else {
+            sum
+        }
+    })
 }
 
 /// `flat`, the group of the flat art of `n` without effects, reshaped by the geometry effects of `n` and
@@ -8808,8 +8825,12 @@ fn flat_instance_reshaped(doc: &Document, n: &Node, mut flat: Node) -> Option<(N
         flat.appearance.effects = crate::raster::on_art(&effects, n.id.0);
         return Some((flat, crate::Carry::default()));
     }
-    // The hidden effects keep the places of the others, by which `Carry` names them.
-    flat.appearance.effects = effects.iter().map(|e| Effect { visible: e.visible && is_geometry(&e.id), ..e.clone() }).collect();
+    // Keep the raster room and the list positions used by `Carry`.
+    flat.appearance.effects = effects.clone();
+    crate::raster::pin_list(&mut flat.appearance.effects);
+    for e in &mut flat.appearance.effects {
+        e.visible &= is_geometry(&e.id);
+    }
     let evaluate = || crate::group::evaluate_container_carrying(Some(doc), &flat, None, crate::draws, false);
     let (mut flat, carry) = crate::group::keeping_three_d_members(evaluate)?;
     // The raster effects follow only the Transform effects that ran.
