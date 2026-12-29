@@ -25278,7 +25278,8 @@ new color settings, it keeps the colors from the first read and adds a note. `fi
 File › Place hold a file of up to 64 MB in memory and read a larger one from disk in parts. `document.open` reads the
 whole PSD or PSB file first only when it is given an `importer` or `linkPages: true`. `importer: null` counts as omitted.
 Without `linkPages: true`, an `importer` that lists the file's extension and whose manifest sets `readsParts` is the
-exception: it reads the parts it needs. `file.place` with an `importer` that doesn't set `readsParts` reads the whole file, also one over 64 MB.
+exception: it reads the parts it needs. `file.place` with an `importer` that doesn't set `readsParts` reads the whole file, also one over 64 MB,
+and refuses a file over 128 MiB from its size, before any of it is read.
 All other parameters, such as `layers`, `layerComp`, `colorMode` and `profileChoice`, allow reads in parts.
 This only decides how the file is read. The values are still checked, so `layers: {}` and `importer: {}` are errors.
 
