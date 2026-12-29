@@ -13,7 +13,7 @@ use crate::*;
 
 include!("../../../engine/src/tests/support/trap_groups.rs");
 
-const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 0.2, k: 0.0 };
 
 /// The ids of the objects directly in the first layer, bottom first.
 fn top(s: &Session) -> Vec<NodeId> {

@@ -166,6 +166,15 @@ pub(crate) fn with_marks(piece: Node, marks: Option<Node>) -> Node {
     }
 }
 
+/// `text`, the characters of type, with `frame`, its type path that only Crop Marks draw, as marks that
+/// they carry ([`with_marks`]). `frame` keeps its effects, which draw the marks, and has the id of
+/// `text`.
+pub(crate) fn with_frame_marks(text: Node, frame: Arc<Node>) -> Node {
+    let mut marks = Node::group(text.id, vec![frame]);
+    marks.name = Some(TrimMarks::GROUP_NAME.into());
+    with_marks(text, Some(marks))
+}
+
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
 /// marks share an id, which objects of a document never do. The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0

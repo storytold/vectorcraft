@@ -4,7 +4,7 @@
 
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::{Rendered, Renderer};
@@ -500,6 +500,110 @@ fn a_flattened_page_keeps_spot_art_in_its_ink() {
     check_composite(&mut s, &[((70, 70), &[("Red Ink", 100)]), ((180, 20), &[])]);
 }
 
+/// Art that overprints keeps the inks below it on a page that is flattened for see-through art
+/// elsewhere: a spot ink, cyan, black and a pattern. Art that doesn't overprint knocks out, and so does
+/// white with Discard White Overprint.
+#[test]
+fn a_flattened_page_keeps_the_ink_under_overprinting_art() {
+    let cyan = || json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}});
+    for overprint in [true, false] {
+        let mut s = session();
+        let tile = square(&mut s, 0.0, 10.0, red_ink());
+        run(&mut s, "object.pattern.make", json!({"name": "Tile", "edit": false}));
+        run(&mut s, "select.set", json!({"ids": [tile]}));
+        run(&mut s, "edit.clear", json!({}));
+        square(&mut s, 0.0, 200.0, json!({"color": {"c": 0, "m": 0, "y": 100, "k": 0}}));
+        let white = json!({"color": {"c": 0, "m": 0, "y": 0, "k": 0}});
+        let fills = [red_ink(), cyan(), black(), json!({"swatch": "Tile"}), white];
+        for (x, fill) in [5.0, 35.0, 65.0, 95.0, 125.0].into_iter().zip(fills) {
+            let id = square(&mut s, x, 25.0, fill);
+            run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": overprint}));
+        }
+        // See-through, and apart from the others.
+        square(&mut s, 160.0, 30.0, black());
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let below = if overprint { 100 } else { 0 };
+        check_composite(
+            &mut s,
+            &[
+                ((17, 17), &[("Red Ink", 100), ("Yellow", below)]),
+                ((47, 47), &[("Cyan", 100), ("Yellow", below)]),
+                ((77, 77), &[("Black", 100), ("Yellow", below)]),
+                ((107, 107), &[("Red Ink", 100), ("Yellow", below)]),
+                ((137, 137), &[]),
+                ((175, 175), &[("Black", 50), ("Yellow", 50)]),
+                ((190, 10), &[("Yellow", 100)]),
+            ],
+        );
+        // The exported files hold the yellow under the cyan square too: yellow takes the blue from it.
+        let eps = run(&mut s, "document.exportEps", json!({"level": 3, "previewFormat": "none", "thumbnails": false}));
+        let pdf = run(&mut s, "document.exportPdf", json!({"standard": "pdfX1a"}));
+        let bytes = |v: &Value| vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+        let pages = [("EPS", vectorcraft_eps::import(&bytes(&eps)).unwrap().document), ("PDF/X-1a", vectorcraft_pdf::import(&bytes(&pdf)).unwrap())];
+        for (format, page) in pages {
+            let origin = page.artboards[0].rect.origin();
+            let blue = Renderer::new().render_region(&page, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true).pixel(47, 47)[2];
+            assert!(if overprint { blue < 130 } else { blue > 200 }, "{format}, overprint {overprint}: {blue} blue");
+        }
+    }
+}
+
+/// Overprinting art over see-through art leaves as much ink as that shows, and see-through art that
+/// overprints leaves the ink below it whole.
+#[test]
+fn overprints_keep_the_ink_below_them_where_the_art_is_see_through() {
+    let cyan = || json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}});
+    let mut s = session();
+    square(&mut s, 20.0, 100.0, cyan());
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let id = square(&mut s, 60.0, 100.0, black());
+    run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+    check_composite(&mut s, &[((40, 40), &[("Cyan", 50)]), ((90, 90), &[("Cyan", 50), ("Black", 100)]), ((140, 140), &[("Black", 100)])]);
+
+    for (fill, ink) in [(cyan(), "Cyan"), (red_ink(), "Red Ink")] {
+        let mut s = session();
+        square(&mut s, 20.0, 100.0, json!({"color": {"c": 0, "m": 0, "y": 100, "k": 0}}));
+        let id = square(&mut s, 60.0, 100.0, fill);
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        check_composite(&mut s, &[((40, 40), &[("Yellow", 100)]), ((90, 90), &[("Yellow", 100), (ink, 50)]), ((140, 140), &[(ink, 50)])]);
+    }
+}
+
+/// PostScript Level 2 can't print two spot inks together in flattened art. An overprinting square on
+/// another ink stays in its own ink there only where it is opaque: a see-through one never prints more
+/// of its ink than it has. See-through cyan that overprints both inks isn't written solid either.
+#[test]
+fn a_see_through_overprint_is_no_solid_of_its_ink_in_level_2() {
+    for opacity in [100, 50] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Blue Ink", "color": {"c": 90, "m": 40, "y": 0, "k": 0}, "spot": true}));
+        square(&mut s, 20.0, 100.0, red_ink());
+        let id = square(&mut s, 60.0, 100.0, json!({"swatch": "Blue Ink"}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
+        // Over both inks, over the upper one alone and over the paper.
+        let id = square(&mut s, 90.0, 75.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        let v = run(&mut s, "document.exportEps", json!({"level": 2, "previewFormat": "none", "thumbnails": false}));
+        let eps = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+        let page = vectorcraft_eps::import(&eps).unwrap().document;
+        let mut cyan = vec![];
+        page.walk(|n| {
+            for item in &n.appearance.items {
+                if let Paint::Solid { color: Color::Cmyk { c, .. }, swatch: None, .. } = item.paint() {
+                    cyan.push((c * 100.0).round() as i32);
+                }
+            }
+        });
+        assert!(cyan.contains(&50) && cyan.iter().max().is_some_and(|most| *most < 98), "{opacity}%: {cyan:?}% cyan");
+        let tints = tints(&page);
+        let blue: Vec<i32> = tints.iter().filter(|(ink, _)| ink.as_deref() == Some("Blue Ink")).map(|(_, tint)| *tint).collect();
+        assert!(!blue.is_empty() && blue.iter().all(|tint| *tint == opacity), "{opacity}%: {tints:?}");
+    }
+}
+
 /// A fade to transparent and an opacity mask keep a flattened page's spot art on the plate it has
 /// with live transparency.
 #[test]
@@ -628,6 +732,29 @@ fn a_gradient_between_two_inks_of_one_color_is_no_tint_of_the_first() {
     let in_spots: Vec<String> = tints(&s.doc().unwrap().doc).into_iter().filter_map(|(swatch, _)| swatch).collect();
     assert_eq!(in_spots, Vec::<String>::new(), "{v}");
     assert!(v["warning"].to_string().contains(SPOTS_IN_PROCESS), "{v}");
+}
+
+/// A Level 2 file holds no spot ink in an image. The export says so when a spot ink that a process fill
+/// overprints is in one, here where two see-through gradients cross. A fill that knocks the ink out leaves
+/// none to lose.
+#[test]
+fn a_level_2_file_warns_of_a_spot_ink_under_an_overprint_in_an_image() {
+    for overprint in [true, false] {
+        let mut s = session();
+        square(&mut s, 70.0, 20.0, red_ink());
+        let id = square(&mut s, 60.0, 40.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": overprint}));
+        for (x, size) in [(40.0, 80.0), (50.0, 80.0)] {
+            let stops = json!([
+                {"offset": 0, "color": {"c": 0, "m": 0, "y": 100, "k": 0}},
+                {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}},
+            ]);
+            square(&mut s, x, size, json!({"gradient": {"kind": "linear", "stops": stops}}));
+            run(&mut s, "transparency.set", json!({"opacity": 50}));
+        }
+        let v = run(&mut s, "document.exportEps", json!({"level": 2, "previewFormat": "none", "thumbnails": false}));
+        assert_eq!(v["warnings"].to_string().contains(SPOTS_IN_PROCESS), overprint, "overprint {overprint}: {}", v["warnings"]);
+    }
 }
 
 const SPOTS_IN_PROCESS: &str = "some transparent art in spot colors is written in process colors";
