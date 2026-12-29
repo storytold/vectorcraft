@@ -2555,6 +2555,10 @@ click does. It requires a type path selection and no `ids` or `id`; an invalid o
 `paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
 they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
 selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one.
+While only type paths are selected, `object.setOverprint` and the overprint values of `attributes.set` and
+`attributes.info` without `ids` or `id` act on the type paths too: on `item`, else on the active row when every type path
+has the edited kind at that index, else on every row of the kind. `attributes.set` and `attributes.info` take
+`typePaths` for those values as `object.setOverprint` does.
 With `aligned: true`, `item` is a row of the first named type path, and a type path without a matching row stays as it is.
 `appearance.setItem` accepts `typePaths` too, and its `index` is then a row of the first named type path. An
 id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
@@ -3082,7 +3086,9 @@ own box when the graph is drawn again, so `paint.setGradientGeom` and the `paint
 placement they set there. A stroke weight and dashes are stored as the label shows them, also on a label that was
 scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
 a pie with Legends in Wedges, a fill a command sets on the legend labels is drawn on every wedge, black included, until
-that command is undone; a size, font or stroke change does not set one. Before that, their fill is stored only when
+that command is undone; a size, font or stroke change does not set one. A fill that an applied character or paragraph
+style gives is drawn on every wedge too. When the labels then lose it, to a style without a fill, an edit of the style or
+`clearOverrides`, the pie draws them in black or white by the wedge again. Before that, their fill is stored only when
 every legend label the command reaches ends up with the same fill. The recolor commands also need to be given the legend
 labels themselves: a recolor given the graph or a group that holds it does not store their fill. When their fill is not
 stored, they are drawn again in black, or white on a dark wedge. `paint.default` stores the black fill and no stroke for
@@ -12680,7 +12686,8 @@ on OK. Cancel restores the original artwork.
 
 Each fill and stroke (and each character's fill and stroke) can overprint: its inks print over the inks below instead
 of knocking them out. `object.setOverprint {fill?, stroke?, item?, aligned?, ids?}` sets it (groups set their contents, type its
-characters too; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
+characters too; while only type paths are selected, or with `typePaths: true` and `ids`, the rows of the type paths change
+instead; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
 without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
@@ -29740,6 +29747,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   changes to the new language too, but stays while no style sets a language.
 - An edit of a character or paragraph style, its new name and its deletion also reach the character and paragraph
   attributes a graph keeps for its labels, so `graph.setData` and `graph.setType` draw the labels with them.
+- `charStyle.apply` and `paraStyle.apply` on a graph or on whole graph labels also give the style to what the graph
+  keeps for every label of their kind. Applied to a range (`start` and `end`), a style changes that label only.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.
