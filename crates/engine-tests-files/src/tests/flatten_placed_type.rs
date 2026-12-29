@@ -223,6 +223,39 @@ fn random_transforms_of_a_placed_document_keep_their_values_as_objects() {
     }
 }
 
+/// The reflection of a random Transform effect on a group follows a turned placed document as the canvas
+/// draws it, when the document becomes objects and when an envelope around it is expanded.
+#[test]
+fn a_random_reflection_in_a_turned_placed_document_stays_as_objects() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-random-reflection");
+    let src = dir.file("reflected.vectorcraft");
+    source(&src, "placed-random-reflection", |d| {
+        let bar = filled(d, Rect::new(40.0, 20.0, 160.0, 40.0), solid(BLUE));
+        let post = filled(d, Rect::new(40.0, 40.0, 60.0, 80.0), solid(RED));
+        let mut corner = Node::group(d.alloc_id(), vec![Arc::new(bar), Arc::new(post)]);
+        let params = json!({"reflectX": true, "random": true});
+        corner.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+        vec![corner]
+    });
+    for command in TO_OBJECTS.into_iter().chain(["object.envelope.expand"]) {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        if command == "object.envelope.expand" {
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            let before = picture(&s);
+            s.execute(command, &json!({})).unwrap();
+            assert_eq!(tally(doc(&s)).placed, 0, "{command}");
+            assert_looks_like(&s, &before, command);
+        } else {
+            let before = picture(&s);
+            to_objects(&mut s, id, command);
+            assert_looks_like(&s, &before, command);
+        }
+    }
+}
+
 /// A stretched placed document draws its strokes stretched, and so do the objects made of it: a stroke of
 /// a path, a dashed one, that of a group and that in an opacity mask. The strokes of one scaled evenly stay
 /// strokes.
