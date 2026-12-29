@@ -1200,6 +1200,35 @@ fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
     }
 }
 
+/// A save for a version without placed documents says that the Pathfinder effect of one no longer
+/// combines the faces of its 3D effect. Without a 3D effect, or for a version that holds the placed
+/// document, nothing is lost and no warning is given.
+#[test]
+fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
+    let dir = Folder::new("placed-save-faces");
+    let src = dir.file("src.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 1);
+    let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    for (effects, version, warned) in [
+        (vec!["threeD.extrude", "pathfinder.add"], older, true),
+        (vec!["threeD.extrude", "pathfinder.add"], vectorcraft_format::LIVE_STAR_SINCE, false),
+        (vec!["threeD.extrude"], older, false),
+        (vec!["pathfinder.add"], older, false),
+    ] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("test", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects = effects.iter().map(|id| effect(id)).collect();
+            Ok(())
+        })
+        .unwrap();
+        let out = s.execute("document.serialize", &json!({"format": "vectorcraft", "version": version})).unwrap();
+        let said = out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("3D effect"));
+        assert_eq!(said, warned, "{effects:?} in version {version}: {}", out["warnings"]);
+    }
+}
+
 /// The other ways to a native file give the warning too: a save written to a path as it is encoded
 /// and a template. The open document keeps its placed object.
 #[test]
@@ -2334,8 +2363,9 @@ fn with_link_a_pdf_page_places_linked() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
-/// A Pathfinder effect on a placed document does nothing. Break Link and Expand leave it off the
-/// group of the art, which they make as they do without it, and keep a hidden one listed.
+/// A Pathfinder effect on a placed document without a 3D effect does nothing. Break Link and Expand
+/// leave it off the group of the art, which they make as they do without it, and keep a hidden one
+/// listed. Break Link keeps it for the faces that a visible 3D effect builds.
 #[test]
 fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
     let dir = Folder::new("placed-pathfinder-effect");
@@ -2360,6 +2390,10 @@ fn an_editable_copy_leaves_out_the_placed_documents_pathfinder_effect() {
         assert!(copy(command, vec![effect(true)]) == plain, "{command}: the art it gives without the effect");
     }
     assert_eq!(copy("links.embed", vec![effect(true), effect(false)]).appearance.effects, [effect(false)]);
+    let extrude = |visible| vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({}), visible };
+    let solid = [extrude(true), effect(true)];
+    assert_eq!(copy("links.embed", solid.to_vec()).appearance.effects, solid);
+    assert_eq!(copy("links.embed", vec![extrude(false), effect(true)]).appearance.effects, [extrude(false)]);
 }
 
 /// The colour at the centre of `r` in `doc`.

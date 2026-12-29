@@ -1397,6 +1397,49 @@ fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
     }
 }
 
+/// A Pathfinder effect combines the faces that a 3D effect builds from a live object inside another
+/// live object, as it does for the object on its own.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_a_live_object_in_another() {
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let doc = Document::new(400.0, 400.0);
+    let squares = |id: u64| two_squares(id).children().expect("the squares").clone();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let kinds = [
+        ("blend", NodeKind::Blend { children: squares(110), spec: Box::new(spec) }),
+        ("repeat", NodeKind::Repeat(RepeatSpec::mirror(squares(110), 90.0, 0.0))),
+        ("Intertwine group", NodeKind::Intertwine { children: squares(110) }),
+        ("envelope", squeezed(two_squares(110), EnvelopeOptions::default()).kind),
+    ];
+    for (what, kind) in kinds {
+        let apart = extruded(&Node::new(NodeId(102), kind), false);
+        let united = with_effects(&apart, &[fx("pathfinder.add", json!({}))]);
+        let faces = |n: Node| {
+            let alone = painted_faces(&doc, &n).len();
+            let woven = Node::new(NodeId(101), NodeKind::Intertwine { children: vec![Arc::new(n.clone())] });
+            let repeated = Node::new(NodeId(101), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(n.clone())], 90.0, 0.0)));
+            let bent = squeezed(n, EnvelopeOptions::default());
+            let inside = [woven, repeated, bent].map(|outer| {
+                let mut art = expand_live_deep(Some(&doc), &outer);
+                assert_eq!(combining(&art), 0, "{what}: its flat pieces are not combined");
+                let drawn = painted_faces(&doc, &art).len();
+                // Expanded into a document, it draws the same faces.
+                crate::settle_object_pieces(&doc, &mut art, false);
+                assert_eq!(painted_faces(&doc, &art).len(), drawn, "{what}: settled");
+                drawn
+            });
+            (alone, inside)
+        };
+        let ((one, [woven, repeated, bent]), (more, plain)) = (faces(united), faces(apart));
+        assert!(one > 0 && one < more, "{what}: {one} and {more} faces");
+        assert_eq!(woven, one, "{what} in an Intertwine group");
+        assert!(repeated > 0 && repeated < plain[1], "{what} in a repeat: {repeated} and {}", plain[1]);
+        assert!(bent > 0 && bent < plain[2], "{what} in an envelope: {bent} and {}", plain[2]);
+    }
+}
+
 /// The Pathfinder effect of a symbol instance does nothing on its 3D faces, in an envelope as outside
 /// one: the bent instance draws the faces it has without that effect, which its art does not carry.
 #[test]

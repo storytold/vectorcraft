@@ -500,8 +500,8 @@ impl Placed {
 /// goes in its place without areas and with the group's text wrap options, and an empty one is removed.
 /// A group with one member and something of its own, or text wrap options that the member does not take
 /// ([`gives_way`]), becomes a plain group of that member instead, keeping its id and all it has but its
-/// visible Pathfinder effects, which do nothing on an Intertwine group. The other members keep their
-/// areas. `before` is the document before the edit, needed when `left` is not empty: plain groups whose
+/// visible Pathfinder effects, which only combine the faces that a 3D effect builds from an Intertwine
+/// group. The other members keep their areas. `before` is the document before the edit, needed when `left` is not empty: plain groups whose
 /// outlines are too much work for the type below them lose their text wrap options
 /// ([`fit_plain_wraps`]). An error, before anything is settled, when the opacity masks for the paths
 /// that left compound paths would hold too many objects.
@@ -534,6 +534,11 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId
         }
         n.knockout = vectorcraft_doc::live::group_knockout(n, enclosing);
         make_plain(n);
+        if n.extras().object_pieces {
+            let mut plain = n.clone();
+            vectorcraft_render::effects::settle_object_pieces(d, &mut plain, super::flatten::in_clipping_path(d, g));
+            *d.node_mut(g).ok_or(EngineError::NoNode(g))? = plain;
+        }
     }
     replace_groups(d, &lone)?;
     if let Some(before) = before
@@ -566,19 +571,21 @@ fn replace_groups(d: &mut Document, groups: &[NodeId]) -> Result<()> {
     apart.finish(d)
 }
 
-/// Turn Intertwine group `n` into a plain group with no member areas or visible Pathfinder effects.
+/// Turn Intertwine group `n` into a plain group with no member areas, for the caller to settle where it
+/// is marked: its visible Pathfinder effects stay only with a 3D effect ([`Node::take_effects_as_group`]).
 fn make_plain(n: &mut Node) {
-    if let NodeKind::Intertwine { children } = &mut n.kind {
-        let children = std::mem::take(children)
-            .into_iter()
+    let woven = n.clone();
+    if let NodeKind::Intertwine { children } = &woven.kind {
+        let children = children
+            .iter()
             .map(|c| {
-                let mut c = (*c).clone();
+                let mut c = (**c).clone();
                 without_areas(&mut c);
                 Arc::new(c)
             })
             .collect();
-        n.appearance.effects = n.effects_as_group();
         n.kind = NodeKind::Group { children, clip: false };
+        n.take_effects_as_group(&woven);
     }
 }
 
@@ -676,7 +683,7 @@ pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself but three things: its visible Pathfinder
-/// effects, which do nothing on an Intertwine group and would combine its art, a Knockout Group
+/// effects, which would combine its art, unless its 3D effect builds faces for them, a Knockout Group
 /// that would make the art knock itself out ([`vectorcraft_doc::live::group_knockout`]), and the fills
 /// and strokes of its own, which it does not draw ([`super::expand::drop_unused_paint`]). The
 /// generated art gets ids of its own. The objects of the blends that expand in the copies are taken
@@ -696,12 +703,14 @@ fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
         let mut own = g.clone();
         super::expand::drop_unused_paint(d, &mut own);
         art.appearance = own.appearance;
-        art.appearance.effects = g.effects_as_group();
+        art.take_effects_as_group(&g);
         art.knockout = vectorcraft_doc::live::group_knockout(&g, super::live::in_knockout_group(d, id));
+        // Before the copies of raised members are: they stay marked only in a group that keeps a
+        // Pathfinder effect.
+        vectorcraft_render::effects::settle_object_pieces(d, &mut art, super::flatten::in_clipping_path(d, id));
         Ok(art)
     })?;
     *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
-    vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, id));
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
@@ -1063,6 +1072,59 @@ mod tests {
             assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");
             assert_eq!(made.appearance.effects, std::slice::from_ref(&hidden), "{members}");
             assert!(has_pathfinder(&made.children().unwrap()[0]), "{members}: the member still combines its own art");
+        }
+    }
+
+    /// With a 3D effect on an Intertwine group too, those plain groups keep its Pathfinder effect where
+    /// the 3D effect builds faces for it to combine. It builds none from art with an image, or in a
+    /// clipping path.
+    #[test]
+    fn a_plain_group_for_an_intertwine_group_keeps_its_pathfinder_effect_for_3d_faces() {
+        let effect = |id: &str| Effect { id: id.into(), params: json!({}), visible: true };
+        let (extrude, add) = (effect("threeD.extrude"), effect("pathfinder.add"));
+        for (members, image, clips) in [(1, false, false), (2, false, false), (1, true, false), (2, true, false), (2, false, true)] {
+            let what = format!("{members} members, image: {image}, clipping path: {clips}");
+            let mut d = Document::new(200.0, 100.0);
+            let square = |id: NodeId, x: f64| {
+                let look = Appearance::default_art();
+                Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look))
+            };
+            let mut children = vec![];
+            for i in 0..members {
+                let mut art = vec![square(d.alloc_id(), f64::from(i) * 50.0)];
+                if image {
+                    let pixels = vectorcraft_doc::ImageObject {
+                        key: "k".into(),
+                        width: 10,
+                        height: 10,
+                        xf: craft_geom::Affine::IDENTITY,
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(pixels)))));
+                }
+                children.push(Arc::new(Node::group(d.alloc_id(), art)));
+            }
+            let id = d.alloc_id();
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.appearance.effects = vec![extrude.clone(), add.clone()];
+            if clips {
+                let shown = square(d.alloc_id(), 0.0);
+                group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(group), shown], clip: true });
+            }
+            d.insert(d.default_layer(), 0, group).unwrap();
+            if members == 1 {
+                let before = d.clone();
+                settle_members(&mut d, &[], &[id], Some(&before)).unwrap();
+            } else {
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &HashSet::new(), &mut 100).unwrap(), 1, "{what}");
+            }
+            let made = d.node(id).unwrap();
+            assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{what}");
+            let kept = if image || clips { vec![extrude.clone()] } else { vec![extrude.clone(), add.clone()] };
+            assert_eq!(made.appearance.effects, kept, "{what}");
+            assert!(!made.extras().object_pieces, "{what}: a document holds no marked group");
         }
     }
 

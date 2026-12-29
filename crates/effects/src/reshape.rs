@@ -4283,7 +4283,8 @@ pub(crate) fn symbol_art_with(
 /// own, as [`reshape`] gives it on its own: its geometry effects applied, and its remaining effects
 /// but Pathfinder, which only a group or layer draws, on the group of that art. A live object
 /// with a 3D effect keeps all of them in order on the group, as a group with one does
-/// ([`crate::group::members_as_drawn`]). The box that Outline mode shows for a placed document draws
+/// ([`crate::group::members_as_drawn`]), and its Pathfinder effects combine only the faces that the 3D
+/// effect builds ([`Node::take_effects_as_group`]). The box that Outline mode shows for a placed document draws
 /// flat, so its 3D effects are left out ([`builds_solid`]). The Knockout Group of the art is that of a blend, and Off for the
 /// other live objects and where a 3D effect builds a solid ([`live_knockout`]). Type in the art stays
 /// type unless geometry effects, a 3D effect or a distorted Repeater reshape it. `None` when `n` has
@@ -4541,11 +4542,10 @@ fn art_with_own_effects(
         dressed(evaluated.cloned().unwrap_or_else(|| resolved(symbols, paint_doc, n, outline, nodes, shown, reserve)), n)
     };
     if solid {
-        art.appearance.effects = n.appearance.effects.clone();
+        art.take_effects_as_group(n);
     } else {
-        art.appearance.effects.retain(|e| !crate::is_three_d(&e.id));
+        art.appearance.effects.retain(|e| !crate::is_three_d(&e.id) && !crate::is_pathfinder(&e.id));
     }
-    art.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
     art.knockout = live_knockout(n, &art);
     Some(art)
 }

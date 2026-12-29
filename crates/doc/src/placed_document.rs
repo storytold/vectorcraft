@@ -622,7 +622,8 @@ impl Document {
     /// Every placed document (those in the art they show too) replaced by a plain group of that
     /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. The
     /// group carries the placed document's appearance, without the visible Pathfinder effects, which
-    /// would combine the art ([`Node::effects_as_group`]), and its attributes and mode in a compound
+    /// would combine the art ([`Appearance::effects_on_art`](crate::Appearance::effects_on_art)): also those
+    /// with a 3D effect, since whether that builds faces is not known here. It carries the attributes and mode in a compound
     /// shape ([`Node::stand_in_for`]). One in a clipping path, which clips by its frame, is replaced
     /// by that frame ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys,
     /// because the steps between two frames are not the frames of the steps. Once the steps of such blends in
@@ -721,7 +722,7 @@ impl Document {
                 let mut g = crate::live::expanded_group_hooks(n, hooks);
                 g.knockout = crate::live::group_knockout(n, enclosing);
                 g.appearance = n.appearance.clone();
-                g.appearance.effects = n.effects_as_group();
+                g.appearance.effects = n.appearance.effects_on_art();
                 designs.rename_in(&mut g, &p.key);
                 g.stand_in_for(n);
                 *n = Arc::new(g);

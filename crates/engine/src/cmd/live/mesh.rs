@@ -9,11 +9,12 @@ use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
-use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, settle_object_pieces, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::edit::check_named_editable;
 use super::super::effectcmd::draws_solids;
+use super::super::flatten::in_clipping_path;
 use super::super::oncanvas::{holding, stored_offset};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
@@ -1829,7 +1830,8 @@ fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Res
 /// mesh with a 3D effect, or in a group with one, which builds a solid of each piece: the live mesh
 /// builds its solids from meeting pieces ([`GradientMesh::pieces_within`]). Where the effect draws
 /// no solids ([`MeshExpansion::draws_solids`]), such as with too many pieces or beside a shape too
-/// complex for one, the mesh draws flat and keeps the overlap. The mesh's effects and other object attributes,
+/// complex for one, the mesh draws flat and keeps the overlap, and its visible Pathfinder effects, which
+/// would combine the pieces, are left off ([`settle_object_pieces`]). The mesh's effects and other object attributes,
 /// including its perspective plane and text wrap, stay on the group, which is one element of a knockout group around it, as the mesh was. The pieces are taken from
 /// the budget of `expansion` before any path is made.
 fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<Node> {
@@ -1858,6 +1860,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
     keep_own_look(d, n, &mut g, enclosing);
+    settle_object_pieces(d, &mut g, in_clipping_path(d, n.id));
     fix_ids(d, &mut g);
     Ok(g)
 }
@@ -2231,6 +2234,34 @@ mod tests {
             let expected: Vec<PathData> = live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect();
             assert!(!expected.is_empty(), "{effect}");
             assert_eq!(made, expected, "{effect}, on the group: {on_group}");
+        }
+    }
+
+    /// The Pathfinder effect of a mesh stays on its pieces only to combine the faces of its 3D effect:
+    /// not where the mesh has more pieces than that effect takes, nor without a 3D effect.
+    #[test]
+    fn an_expanded_mesh_keeps_its_pathfinder_effect_only_for_3d_faces() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+        let grid = |cells: u32| GradientMesh::for_path_with(&square, cells, cells, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
+        assert!(grid(9).pieces(8).len() > MAX_THREE_D_MEMBERS);
+        for (cells, effects, kept) in [
+            (2, &["threeD.extrude", "pathfinder.add"] as &[&str], &["threeD.extrude", "pathfinder.add"] as &[&str]),
+            (9, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude"]),
+            (2, &["pathfinder.add"], &[]),
+        ] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            let mut d = (*s.doc().unwrap().doc).clone();
+            let n = d.node_mut(a).unwrap();
+            n.kind = NodeKind::Mesh(grid(cells));
+            n.appearance.effects = effects.iter().map(|id| vectorcraft_render::effects::new_effect(id, &json!({})).unwrap()).collect();
+            let budget = mesh_budget(&d);
+            assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+            let made = d.node(a).unwrap();
+            let ids: Vec<&str> = made.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, kept, "{cells} by {cells}, with {effects:?}");
+            assert!(!made.extras().object_pieces, "{cells} by {cells}: a document holds no marked group");
         }
     }
 

@@ -1330,7 +1330,8 @@ fn verified_placed_file(
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name, transparency and effects, but for the visible
-/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]), and for the fills and
+/// Pathfinder effects, which would combine the art, unless its 3D effect builds faces for them
+/// ([`settle_object_pieces`](vectorcraft_render::effects::settle_object_pieces)), and for the fills and
 /// strokes of its own, which a placed document does not draw: Break Link and Object › Expand. In a
 /// clipping path, the copy of a document placed at the bounds of its art is clipped to its frame, so
 /// the path clips to the same region ([`Document::stored_in_clipping_path`]).
@@ -1470,7 +1471,8 @@ fn expand_copies(
         } else {
             clear_own_paint(&mut out);
         }
-        out.appearance.effects = out.effects_as_group();
+        let placed = out.clone();
+        out.take_effects_as_group(&placed);
         // The parts of a placed document never knock each other out.
         out.knockout = vectorcraft_doc::live::group_knockout(&out, d.stored_in_knockout_group(id));
         out.kind = art.kind;
@@ -1480,6 +1482,7 @@ fn expand_copies(
         {
             fits.insert(depth);
         }
+        vectorcraft_render::effects::settle_object_pieces(d, &mut out, d.stored_in_clipping_path(id));
         replace_placed(d, out, dimensions)?;
         // Threads join frames of the layers only, not of art stored elsewhere.
         if d.node(id).is_some() {

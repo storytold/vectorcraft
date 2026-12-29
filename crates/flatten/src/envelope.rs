@@ -84,8 +84,7 @@ pub fn envelope_art(
 /// object effects, object attributes (text wrap and perspective plane included) and bounding box
 /// angle of `n`. Effects that `g` has already apply before those of `n`. A visible Pathfinder effect
 /// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
-/// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
-/// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
+/// group. That of an object with a 3D effect stays on for its faces, with the group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
 /// fills or strokes of its own, so the group gets none, unless the faces that a 3D effect builds from
 /// `n`, an object of `d`, follow them ([`reads_own_paint`]). The group's Knockout Group is Off when the
 /// parts of `n` never knock each other out but those of the group would, `enclosing` being whether
