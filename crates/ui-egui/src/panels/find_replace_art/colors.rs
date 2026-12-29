@@ -170,7 +170,7 @@ fn side(ui: &mut Ui, row: &mut ConditionRow, replace: bool, mirrored: bool, live
     let field = ColorField::FindReplaceArt { row: row.id, replace };
     let edge = if mirrored { RowAlign::End } else { RowAlign::Start };
     Stack::new().id_salt(("fra-color", row.id, replace)).show(ui, |ui, _| {
-        Row::new().align(edge).show(ui, |ui, _| {
+        Row::new().fill_width().align(edge).show(ui, |ui, _| {
             Text::new(if replace { tl!("Replace:") } else { tl!("Find:") }).role(TypeRole::Caption).show(ui);
         });
         Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
