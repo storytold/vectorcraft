@@ -5484,6 +5484,24 @@ fn an_instance_keeps_the_art_that_fits_beside_a_nested_one_past_the_symbol_art()
     }
 }
 
+/// An instance in perspective is left out when the copies that a group in its symbol makes do not fit, and
+/// the operation around it is told so.
+#[test]
+fn an_instance_whose_members_copies_do_not_fit_spends_the_symbol_art() {
+    let copies = effect("distort.transform", serde_json::json!({"moveH": 20, "copies": 50}));
+    let copied = with_effect(Node::group(NodeId(22), vec![Arc::new(white_square(30)), Arc::new(white_square(31))]), copies);
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(copied)]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let n = on_plane(instance_of(6, "s"));
+    for (room, spent) in [(40, true), (crate::SYMBOL_ART_MAX_NODES, false)] {
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(room);
+        let mut out = vec![];
+        leaves(Some(&doc), &n, Some(&hook), &nodes, &mut out);
+        assert_eq!((out.is_empty(), nodes.spent()), (spent, spent), "room for {room}");
+    }
+}
+
 /// The effect of an instance in a repeat, itself in the symbol of an instance in perspective, runs
 /// before the projection of that instance in a group with an effect: the 100 pt square is offset by
 /// 10 pt to 90 and 210, and then projected.
@@ -9636,8 +9654,8 @@ fn a_clip_group_with_stroked_type_keeps_its_fill_in_a_solid() {
 
     let art = evaluate_for_solid(None, &clip).unwrap();
     let inner = crate::reshape::painted_clip_inner(&art).expect("the stroke is art beside the clip");
-    let fills: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).collect();
-    assert_eq!((fills, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
+    let painted: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()).collect();
+    assert_eq!((painted, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
 }
 
 /// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke

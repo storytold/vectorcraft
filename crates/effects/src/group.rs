@@ -1092,6 +1092,8 @@ fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, node
     if n.projection().is_some() {
         let left = nodes.left();
         if crate::reshape::shown_copies(&art) > left {
+            // The operation around the instance then knows that art was left out.
+            nodes.spend();
             return None;
         }
         let before = art.count_with_masks() as u64;
