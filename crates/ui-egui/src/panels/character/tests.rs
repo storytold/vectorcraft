@@ -1476,7 +1476,6 @@ fn a_size_scrub_leaves_another_preview_open() {
     }
 }
 
-/// Copy leaves the size preview open and the scrub can still cancel it.
 /// The system clipboard gets a forced line break (U+2028) as a line feed, and pasting our own copy back
 /// keeps it a forced line break.
 #[test]
@@ -1493,6 +1492,7 @@ fn a_copied_forced_line_break_pastes_back_as_one() {
     assert_eq!(story_frame(&app, a).plain_text(), "ab\u{2028}cdab\u{2028}cd");
 }
 
+/// Copy leaves the size preview open and the scrub can still cancel it.
 #[test]
 fn copy_leaves_a_size_scrub_open() {
     let size = CharacterChange::Size;
