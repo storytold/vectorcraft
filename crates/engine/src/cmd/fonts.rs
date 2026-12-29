@@ -624,6 +624,9 @@ pub(super) struct PrintedArt {
 #[derive(Default)]
 pub(super) struct PrintedObjects {
     pub ids: HashSet<NodeId>,
+    /// The art of each placed file that shows, as the document shows it, by the file's key. `None` for
+    /// a file that could not be read.
+    pub files: BTreeMap<String, Option<Arc<Node>>>,
     /// The keys of the placed files that the document has read and that show in no art that prints.
     pub unshown_files: BTreeSet<String>,
 }
@@ -931,8 +934,8 @@ struct Printed<'a> {
     around: Around<'a>,
     /// [`PrintedObjects::ids`], while the images are collected.
     objects: HashSet<NodeId>,
-    /// The keys of the placed files whose art was walked.
-    files: BTreeSet<String>,
+    /// [`PrintedObjects::files`]: the placed files whose art was walked.
+    files: BTreeMap<String, Option<Arc<Node>>>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
     pixels: ImagePixels,
     painting: bool,
@@ -1163,7 +1166,7 @@ impl<'a> Printed<'a> {
             omit_masks: false,
             around: Around::default(),
             objects: HashSet::new(),
-            files: BTreeSet::new(),
+            files: BTreeMap::new(),
             pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
@@ -1186,7 +1189,7 @@ impl<'a> Printed<'a> {
     /// What the walk found.
     fn into_art(self) -> PrintedArt {
         let mut unshown_files: BTreeSet<String> = self.d.placed_files_where(|_| true).into_iter().collect();
-        unshown_files.retain(|key| !self.files.contains(key));
+        unshown_files.retain(|key| !self.files.contains_key(key));
         PrintedArt {
             fonts: self.fonts,
             overflow: self.overflow,
@@ -1194,7 +1197,7 @@ impl<'a> Printed<'a> {
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
-            objects: PrintedObjects { ids: self.objects, unshown_files },
+            objects: PrintedObjects { ids: self.objects, files: self.files, unshown_files },
         }
     }
 
@@ -1451,7 +1454,8 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
-                self.files.insert(p.key.clone());
+                let d = self.d;
+                self.files.entry(p.key.clone()).or_insert_with(|| p.art_read(Some(d)).0.map(|read| read.shown_art().clone()));
                 let own = std::mem::replace(&mut self.own, false);
                 for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
