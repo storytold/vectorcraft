@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_svg::{ImportOptions, base64_encode, import_with, import_with_report};
+use vectorcraft_svg::{ExportOptions, ImageMode, ImportOptions, base64_encode, import_with, import_with_report};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120">{body}</svg>"#)
@@ -269,6 +269,11 @@ fn an_image_stored_with_an_orientation_exports_as_the_canvas_draws_it() {
         if mime == "image/jpeg" {
             assert_eq!(*back.images[&im.key].bytes, jpeg(Some(1)), "only the tag changes");
         }
+        let opts = ExportOptions { editor_markers: true, images: ImageMode::Link, ..Default::default() };
+        let source = vectorcraft_svg::export(&d, &opts);
+        let key = d.images["photo"].content_key();
+        let ext = if mime == "image/jpeg" { "jpg" } else { mime.strip_prefix("image/").unwrap() };
+        assert!(source.contains(&format!("href=\"{key}.{ext}\"")), "{mime}");
     }
 }
 
@@ -286,8 +291,11 @@ fn a_file_without_its_orientation_keeps_every_other_byte() {
         let chunk = &turned[exif - 8..];
         assert_eq!(without_orientation(&[&upright[..], chunk].concat()), None, "past the end");
     }
-    let [late, upright] = [6, 1].map(|o| exif_after_pixels(&png_and_webp(o)[0]));
+    let [mut late, upright] = [6, 1].map(|o| exif_after_pixels(&png_and_webp(o)[0]));
     assert_eq!(without_orientation(&late), Some(upright), "a chunk after the pixels");
+    let crc_end = late.len() - 12;
+    late[crc_end - 1] ^= 1;
+    assert_eq!(without_orientation(&late), None, "bad eXIf CRC");
     let gray = [0, 0, 255, 255, 0, 0, 255, 255];
     assert_eq!(without_orientation(&tiff(4, 2, 1, &gray, 6)), Some(tiff(4, 2, 1, &gray, 1)));
     // An Orientation of type BYTE (1) for SHORT (3), which import turns by too.

@@ -63,8 +63,8 @@ pub fn without_orientation(bytes: &[u8]) -> Option<Vec<u8>> {
     out
 }
 
-/// Where the data of the `eXIf` chunks of PNG `bytes` is, also of those after the pixels, up to the
-/// `IEND` chunk or a chunk that is cut off.
+/// Data ranges of `eXIf` chunks with valid CRCs, including chunks after the pixels. Stops at `IEND`
+/// or a truncated chunk.
 fn png_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     // Past the signature. Each chunk has its length and type before its data, and a CRC after it.
@@ -76,7 +76,7 @@ fn png_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
         if kind == b"IEND" || at > bytes.len() {
             break;
         }
-        if kind == b"eXIf" {
+        if kind == b"eXIf" && bytes[end..at] == crate::ppi::crc32(&[kind, data]).to_be_bytes() {
             found.push(start..end);
         }
     }

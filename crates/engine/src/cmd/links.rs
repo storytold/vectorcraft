@@ -6560,12 +6560,12 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     // read leave no file behind.
     let mut written: Vec<String> = vec![];
     let mut reads = Vec::with_capacity(embedded.len());
-    // Share written bytes among objects with the same buffer, output format and profile setting.
-    let mut files: BTreeMap<(*const Vec<u8>, &'static str, bool), Arc<Vec<u8>>> = BTreeMap::new();
+    // Share written bytes among objects with the same buffer, MIME type, and profile setting.
+    let mut files: BTreeMap<(*const Vec<u8>, &str, bool), Arc<Vec<u8>>> = BTreeMap::new();
     let wrote = embedded.iter().try_for_each(|(id, name, blob, inks, profile)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
-        let key = (Arc::as_ptr(&blob.bytes), ext, *profile);
+        let key = (Arc::as_ptr(&blob.bytes), blob.mime.as_str(), *profile);
         let bytes = if let Some(made) = files.get(&key) {
             Arc::clone(made)
         } else {
@@ -7116,16 +7116,20 @@ mod tests {
         let folder = Folder::new("unembed-shared-bytes");
         let mut s = session();
         let image = Image::from_u8(8, 8, ChannelLayout::Rgb, [200, 40, 90].repeat(64)).unwrap();
-        let jpeg = ImageBlob::new("image/jpeg", encode(&image, Format::Jpeg, &Default::default()).unwrap());
+        let jpeg = encode(&image, Format::Jpeg, &Default::default()).unwrap();
+        let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+        let segment = [b"Exif\0\0".as_slice(), &exif].concat();
+        let tagged_jpeg = [&jpeg[..2], &[0xff, 0xe1, 0, segment.len() as u8 + 2], &segment, &jpeg[2..]].concat();
+        let jpeg = ImageBlob::new("image/jpeg", tagged_jpeg);
         let ids = s
             .edit("Add embedded images", |d, _| {
                 let layer = d.default_layer();
-                Ok(["image/jpeg", "image/jpg"].map(|mime| {
+                Ok([("first", "image/jpeg"), ("second", "image/jpg"), ("third", "image/jpeg")].map(|(key, mime)| {
                     let mut blob = jpeg.clone();
                     blob.mime = mime.into();
-                    d.images.insert(mime.into(), blob);
+                    d.images.insert(key.into(), blob);
                     let image = ImageObject {
-                        key: mime.into(),
+                        key: key.into(),
                         width: 8,
                         height: 8,
                         xf: Affine::IDENTITY,
@@ -7142,11 +7146,15 @@ mod tests {
 
         let result = s.execute("links.unembed", &json!({"ids": ids, "folder": folder.0.to_str().unwrap()})).unwrap();
         let files = result["unembedded"].as_array().unwrap();
-        assert_eq!(files.len(), 2);
-        for ((file, id), format) in files.iter().zip(ids).zip([Format::Jpeg, Format::Png]) {
+        assert_eq!(files.len(), 3);
+        let mut paths = BTreeSet::new();
+        for ((file, id), format) in files.iter().zip(ids).zip([Format::Jpeg, Format::Png, Format::Jpeg]) {
             assert_eq!(file["id"], id);
             let path = file["path"].as_str().unwrap();
-            assert_eq!(detect(&std::fs::read(path).unwrap()), Some(format), "{path}");
+            assert!(paths.insert(path), "duplicate path: {path}");
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(detect(&bytes), Some(format), "{path}");
+            assert_eq!(vectorcraft_doc::cmyk::exif_orientation(&bytes), None, "{path}");
         }
     }
 

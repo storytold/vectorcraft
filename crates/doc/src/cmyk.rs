@@ -4558,6 +4558,28 @@ mod tests {
         assert_eq!(crate::decode::without_orientation(&file(1)), None);
     }
 
+    #[test]
+    fn a_big_endian_bigtiff_only_changes_a_single_long8_orientation() {
+        let file = |ty: u16, count: u64, value: u64| {
+            let mut bytes = b"MM\0+\0\x08\0\0".to_vec();
+            bytes.extend_from_slice(&16u64.to_be_bytes());
+            bytes.extend_from_slice(&3u64.to_be_bytes());
+            // ImageWidth, ImageLength, and Orientation.
+            for (tag, ty, count, value) in [(256u16, 16, 1, 2), (257, 16, 1, 1), (274, ty, count, value)] {
+                bytes.extend_from_slice(&tag.to_be_bytes());
+                bytes.extend_from_slice(&ty.to_be_bytes());
+                bytes.extend_from_slice(&count.to_be_bytes());
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            bytes.extend_from_slice(&0u64.to_be_bytes());
+            bytes
+        };
+        assert_eq!(tiff_without_orientation(&file(16, 1, 6)), Some(file(16, 1, 1)));
+        assert_eq!(tiff_without_orientation(&file(16, 1, 9)), None);
+        assert_eq!(tiff_without_orientation(&file(16, 2, 6)), None);
+        assert_eq!(tiff_without_orientation(&file(2, 1, 6)), None);
+    }
+
     /// A clipping path around one pixel is around the same pixel after each orientation turns the
     /// image.
     #[test]
