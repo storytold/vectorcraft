@@ -3765,17 +3765,61 @@ fn an_instance_left_by_expand_draws_the_paint_of_the_groups_in_its_art() {
 /// they would draw more.
 #[test]
 fn a_copy_whose_images_draw_too_much_symbol_art_leaves_the_format_out() {
-    use super::budget::SymbolBudget;
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
 
     let (clip, large) = (doubling_symbols(3), doubling_symbols(40));
-    for (drawn_before, offered) in [(false, true), (true, false)] {
-        let mut w = super::write::Writer::new(&clip, usize::MAX);
+    for (what, clip, drawn_before, offered) in [
+        ("an instance", &clip, false, true),
+        ("an instance after as much art as one PNG draws", &clip, true, false),
+        ("an instance of more art than one PNG draws", &large, false, false),
+    ] {
+        let mut w = super::write::Writer::new(clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(1);
         if drawn_before {
-            assert_eq!(w.symbols.fallback(&large.to_document(), &large.nodes[0], true, false), Ok(()));
+            assert_eq!(w.symbols.spend(MAX_SYMBOL_NODES), Err(NoRoom));
         }
-        assert_eq!(w.payload().is_some(), offered, "drawn before: {drawn_before}");
+        assert_eq!(w.payload().is_some(), offered, "{what}");
     }
+}
+
+/// A PNG can fit when it skips large symbol art that is hidden or on a template layer.
+#[test]
+fn a_png_with_much_hidden_symbol_art_counts_as_the_most_that_one_draws() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::node::LayerColor;
+
+    let large = doubling_symbols(40);
+    let doc = large.to_document();
+    for (visible, fits) in [(false, Ok(())), (true, Err(NoRoom))] {
+        let mut instance = large.nodes[0].clone();
+        instance.visible = visible;
+        let group = Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(instance)]);
+        assert_eq!(SymbolBudget::default().fallback(&doc, &group, true, false), fits, "visible: {visible}");
+    }
+    let mut layer = Node::layer(NodeId(9502), "Template", LayerColor::Preset(1));
+    let NodeKind::Layer { children, template, .. } = &mut layer.kind else { panic!("a layer") };
+    *template = true;
+    children.push(Arc::new(large.nodes[0].clone()));
+    let group = Node::group(NodeId(9500), vec![Arc::new(small_square(9501, 0.0)), Arc::new(layer)]);
+    assert_eq!(SymbolBudget::default().fallback(&doc, &group, true, false), Ok(()));
+}
+
+/// The objects in placed documents are estimated, so many of them in one PNG count as all that it draws and
+/// do not make it too much.
+#[test]
+fn a_png_of_many_placed_documents_counts_as_the_most_that_one_draws() {
+    use super::budget::{NoRoom, PLACED_FILE_OBJECTS, SymbolBudget};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let (_dir, clip) = copy_placed_document("clipboard-many-placed-documents", &doubling_symbols(0).to_document());
+    let placed = Arc::new(clip.nodes[0].clone());
+    assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)));
+    let group = Node::group(NodeId(9500), vec![placed; 300]);
+    assert!(300 * PLACED_FILE_OBJECTS > MAX_SYMBOL_NODES);
+    let (doc, mut budget) = (clip.to_document(), SymbolBudget::default());
+    assert_eq!(budget.fallback(&doc, &group, true, false), Ok(()));
+    assert_eq!(budget.fallback(&doc, &group, true, false), Err(NoRoom));
 }
 
 /// An instance too large for a PNG copies as paths when there is room for them. Without room the copy
@@ -4132,6 +4176,56 @@ fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
         // With the instance, the blend and its two keys.
         assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + counted, what);
     }
+}
+
+/// A PNG counts the steps of a Smooth Color blend of one color in a turned symbol, which has more of them than
+/// the symbol's art when its keys are narrower where they are turned to.
+#[test]
+fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    // Bars 100 pt long and 4 pt high, 3,000 pt apart across their length, turned by 45 degrees.
+    let turned = [(1, 0.0), (2, 3000.0)].map(|(id, y)| {
+        let mut bar = path(id, shapes::rectangle(Rect::new(0.0, y, 100.0, y + 4.0)), vec![fill(Paint::solid(Color::BLACK))]);
+        bar.transform(craft_geom::rotate_deg(45.0), true);
+        bar
+    });
+    let back = craft_geom::rotate_deg(-45.0);
+    let [made, drawn] = [Affine::IDENTITY, back].map(|xf| {
+        let keys = turned.clone().map(|mut key| {
+            key.transform(xf, true);
+            Arc::new(key)
+        });
+        blend_steps(&keys, &BlendSpec { spacing: BlendSpacing::SmoothColor, ..BlendSpec::default() })
+    });
+    assert_eq!([made, drawn], [[28], [749]]);
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, turned.to_vec(), BlendSpacing::SmoothColor));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: back };
+    // The instance, the blend, its two keys and the most steps that Smooth Color makes.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "turned");
+}
+
+/// The steps of a blend in the symbol of an inline graphic count at the size that the type and its transform
+/// give the graphic.
+#[test]
+fn pngs_count_the_steps_of_a_blend_in_an_inline_graphic_at_its_size_in_the_type() {
+    use vectorcraft_doc::{BlendSpacing, InlineArt};
+
+    // Keys 200 pt apart and 10 pt high.
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0)));
+    let doc = clip.to_document();
+    // A graphic is as high as its characters are large, so this one is 8 times its symbol's size.
+    let mut text = TextObject::point(Point::ZERO, "A", CharStyle::default());
+    text.runs.push(TextRun::inline(InlineArt::new("S0"), CharStyle { size: 80.0, ..CharStyle::default() }));
+    text.xf = Affine::scale(2.0);
+    assert!(doc.resolve_text_inline(&mut text));
+    let text = Node::new(NodeId(9003), NodeKind::Text(Box::new(text)));
+    // The keys are 3,200 pt apart. With the group that holds the art, the blend and its two keys.
+    assert_png_objects(&doc, &text, false, 4 + 799, "an inline graphic");
 }
 
 /// A blend in a symbol placed larger than the scales a PNG counts by has the most steps its spacing can

@@ -3146,7 +3146,7 @@ impl RepeatSpec {
 
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a
     /// page axis or a diagonal.
-    pub(crate) fn turns_copies(&self) -> bool {
+    pub fn turns_copies(&self) -> bool {
         match &self.kind {
             RepeatKind::Grid { .. } => false,
             RepeatKind::Mirror { angle, .. } => !keeps_axes(reflect_about(Point::ZERO, *angle)),
