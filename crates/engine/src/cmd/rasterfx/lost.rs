@@ -1,6 +1,6 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them.
+//! misses one of them. Also the images of raster effects that lose a blend mode.
 
 use std::collections::HashSet;
 
@@ -9,12 +9,12 @@ use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft};
-use super::{Result, UNDECODED, Which, imaged};
+use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
 
-/// The images left out while the raster effects of the document were rendered: those that
-/// [`vectorcraft_render::decode_failures`] counts.
+/// The images left out while the raster effects of the document were rendered, those that
+/// [`vectorcraft_render::decode_failures`] counts, and the images of effects that lose a blend mode.
 #[derive(Default)]
 pub(in crate::cmd) struct LostImages {
     /// Whether any image was left out.
@@ -29,6 +29,8 @@ pub(in crate::cmd) struct LostImages {
     /// The live objects, and the groups in place of some, whose members have raster effects that the export
     /// had no room for ([`FlattenReport::members_left`]).
     pub members_left: MembersLeft,
+    /// The images of effects that lose a blend mode.
+    pub blends_lost: BlendLosses,
 }
 
 impl LostImages {
@@ -41,6 +43,7 @@ impl LostImages {
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
             members_left: std::mem::take(&mut report.members_left),
+            blends_lost: report.blends_lost.clone(),
         }
     }
 
