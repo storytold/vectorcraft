@@ -744,7 +744,8 @@ pub(crate) fn unembed_several(app: &mut VectorcraftApp, ids: Vec<u64>) -> Result
 /// The UI commands `links.editOriginal` (open the linked file in its app) and `links.reveal`
 /// (show it in its folder) take a non-negative integer image `id`. A missing or null `id` uses
 /// the selected linked image. Both return `{path}` where the file was found, which can differ
-/// from the path the document stores.
+/// from the path the document stores. `links.editOriginal` of a linked library graphic adds the
+/// `warnings` of opening the graphic when there are any.
 pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Result<Value, String> {
     let id = match p.get("id") {
         None | Some(Value::Null) => app.session.execute("links.list", &json!({})).ok().and_then(|list| {
@@ -766,6 +767,22 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
     };
     // A placed document's file opens here, in a new tab: saving it updates this document.
     if !reveal && info["document"] == true {
+        // The file of a linked library graphic is written from the library: the graphic opens, and saving
+        // it writes both.
+        if let Some(graphic) = app.session.linked_graphic(&path).map_err(|e| e.to_string())? {
+            let opened = app.run("library.editGraphic", json!({ "library": graphic.library, "item": graphic.item }));
+            let opened = opened.map_err(|e| graphic.warning.as_ref().map_or(e.clone(), |warning| format!("{e}; {warning}")))?;
+            // As the Libraries panel's Edit asks about missing links and fonts.
+            if !opened["missingLinks"].is_null() {
+                crate::io::opened(app, &opened);
+            }
+            let mut warnings: Vec<&str> = opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if let Some(warning) = &graphic.warning {
+                warnings.push(warning);
+                app.status_with_command_warnings(&warnings);
+            }
+            return Ok(if warnings.is_empty() { json!({ "path": path }) } else { json!({ "path": path, "warnings": warnings }) });
+        }
         let opened = app.run("document.open", json!({ "path": path }))?;
         // Its missing fonts are asked about as for a document opened with File › Open.
         crate::dialogs::missing_fonts::after_open(app, &opened);
