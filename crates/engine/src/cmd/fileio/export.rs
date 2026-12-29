@@ -863,13 +863,22 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
 }
 
 /// `node` without transparent objects or members of plain groups and layers that miss the written
-/// area. `expand` places live copies before filtering them. Leading construction inputs stay,
-/// and enabled opacity mask art keeps its own coordinate space. Disabled masks are dropped.
-fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Arc<Node>> {
+/// area. `expand` places live copies and the art of symbol instances before filtering them, given how
+/// deep in the art they are. Leading construction inputs stay, and enabled opacity mask art keeps its
+/// own coordinate space. Disabled masks are dropped.
+fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
+    blend_reference_art_at(node, 0, reaches, expand)
+}
+
+/// What [`blend_reference_art`] shows in place of an object at a depth in the art.
+type ExpandAt<'a> = &'a mut dyn FnMut(&Node, usize) -> Option<Node>;
+
+/// [`blend_reference_art`] for `node`, which is `depth` levels deep in the art.
+fn blend_reference_art_at(node: &Arc<Node>, depth: usize, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
     if node.opacity <= 0.0 {
         return None;
     }
-    let mut kept = expand(node).map_or_else(|| node.clone(), Arc::new);
+    let mut kept = expand(node, depth).map_or_else(|| node.clone(), Arc::new);
     if matches!(kept.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && kept.appearance.items.is_empty()
         && !kept.appearance.effects.iter().any(|effect| effect.visible)
@@ -883,7 +892,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
                 if leading && i == 0 {
                     Some(child.clone())
                 } else if reaches(child) {
-                    blend_reference_art(child, reaches, expand)
+                    blend_reference_art_at(child, depth + 1, reaches, expand)
                 } else {
                     None
                 }
@@ -894,7 +903,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
         }
     }
     if let Some(mask) = &kept.extras().mask {
-        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_| None) };
+        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_, _| None) };
         if art.as_ref().is_none_or(|art| !Arc::ptr_eq(art, &mask.art)) {
             let mask = art.map(|art| {
                 let mut mask = mask.clone();
@@ -907,9 +916,74 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
     Some(kept)
 }
 
+/// Places the art of symbol instances, so that the objects in it are found where they lie.
+struct PlacedInstances<'a> {
+    doc: &'a Document,
+    /// Quick boxes of `doc`, which find a symbol and measure it for its 9-slice guides once.
+    symbols: SymbolBoxes<'a>,
+    /// Whether the art of a symbol is worth placing.
+    wanted: &'a dyn Fn(&Node) -> bool,
+    /// The number of objects in the art of each symbol looked at, `None` for art not worth placing.
+    known: HashMap<String, Option<u64>>,
+    /// How many more objects can be placed, of [`PlacedInstances::MOST`].
+    left: u64,
+}
+
+impl<'a> PlacedInstances<'a> {
+    fn new(doc: &'a Document, wanted: &'a dyn Fn(&Node) -> bool) -> Self {
+        Self { doc, symbols: doc.symbol_boxes().quick(), wanted, known: HashMap::new(), left: Self::MOST }
+    }
+
+    /// The most objects placed in one search.
+    const MOST: u64 = 200_000;
+
+    /// The group of art that `n`, an instance of `symbol` placed by `xf`, draws, with the opacity mask of
+    /// `n`. `None` leaves `n` as it is: when the art is not wanted, when `n` has visible effects, and when
+    /// the art is too deep (`depth` counts the levels around `n`) or has too many objects.
+    fn place(&mut self, n: &Node, symbol: &str, xf: craft_geom::Affine, depth: usize) -> Option<Node> {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || n.appearance.effects.iter().any(|effect| effect.visible) {
+            return None;
+        }
+        let art = &self.symbols.symbol(symbol)?.art;
+        let count = match self.known.get(symbol) {
+            Some(count) => *count,
+            None => {
+                // The predicate also follows each use of shared opacity mask art.
+                let count = placement_count(art, Self::MOST).filter(|_| (self.wanted)(art));
+                self.known.insert(symbol.to_owned(), count);
+                count
+            }
+        };
+        self.left = self.left.checked_sub(count?)?;
+        let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
+        let left = &mut self.left;
+        let reserve = |pieces: u64| {
+            let fits = pieces <= *left;
+            *left -= if fits { pieces } else { 0 };
+            fits
+        };
+        let placed = self.doc.place_symbol_art_with(&self.symbols, symbol, &art, xf, reserve)?;
+        Some(Node::group(n.id, vec![Arc::new(placed)]).with_mask(n.extras().mask.clone()))
+    }
+}
+
+/// Counts each visit to an object, including ruler guides and each use of shared opacity mask art.
+/// Returns `None` as soon as another visit exceeds `limit`.
+fn placement_count(art: &Node, limit: u64) -> Option<u64> {
+    let mut left = limit.checked_sub(1)?;
+    if let Some(mask) = &art.extras().mask {
+        left -= placement_count(&mask.art, left)?;
+    }
+    for child in art.children().into_iter().flatten() {
+        left -= placement_count(child, left)?;
+    }
+    Some(limit - left)
+}
+
 /// Whether the art of `prepared` over `regions` (all of it when there is none) that `hidden` lets
 /// the file hold, or a symbol or pattern that art uses, holds one of the images `lost`, which lose a
-/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]).
+/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]). The art of a symbol instance counts where the
+/// instance places it.
 pub(crate) fn writes_blend_loss(
     prepared: &Document,
     regions: &[craft_geom::Rect],
@@ -937,7 +1011,12 @@ pub(crate) fn writes_blend_loss(
         *resources_hold_lost.get_or_init(|| resource_art().any(|art| holds_lost(art))) && names_art_resources(node)
     };
     let mut left = MAX_GENERATED;
-    let mut expand = |node: &Node| {
+    let shows_lost = |art: &Node| holds_lost(art) || names_art_resources(art);
+    let mut instances = (!regions.is_empty()).then(|| PlacedInstances::new(prepared, &shows_lost));
+    let mut expand = |node: &Node, depth: usize| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &node.kind {
+            return instances.as_mut()?.place(node, symbol, *xf, depth);
+        }
         if !regions.is_empty()
             && left > 0
             && matches!(node.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. })
@@ -953,10 +1032,10 @@ pub(crate) fn writes_blend_loss(
     let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches, &mut expand));
     over.layers = over.layers.iter().filter_map(layer_art).collect();
     for symbol in &mut over.symbols {
-        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
+        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_, _| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
     }
     for pattern in &mut over.patterns {
-        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_| None)).collect();
+        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_, _| None)).collect();
     }
     retain_art_symbols_and_patterns(&mut over);
     let filter: Option<&dyn Fn(&Node) -> bool> = if regions.is_empty() { None } else { Some(&reaches) };
@@ -2072,6 +2151,32 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     // The pixel size, from the PNG header.
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
     write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{PlacedInstances, placement_count};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeId, OpacityMask};
+
+    #[test]
+    fn placement_count_stops_at_the_limit_for_nested_shared_masks() {
+        let with_shared_mask = |art| {
+            let mask = OpacityMask { art, ..OpacityMask::new(Node::group(NodeId(0), vec![]), true) };
+            let first = Node::group(NodeId(1), vec![]).with_mask(Some(Box::new(mask.clone())));
+            let second = Node::group(NodeId(2), vec![]).with_mask(Some(Box::new(mask)));
+            Arc::new(Node::group(NodeId(3), vec![Arc::new(first), Arc::new(second)]))
+        };
+        let mut art = with_shared_mask(Arc::new(Node::group(NodeId(0), vec![])));
+        let count = art.count_with_masks() as u64;
+        assert_eq!(placement_count(&art, count), Some(count));
+        assert_eq!(placement_count(&art, count - 1), None);
+
+        for _ in 1..30 {
+            art = with_shared_mask(art);
+        }
+        assert_eq!(placement_count(&art, PlacedInstances::MOST), None);
+    }
 }
 
 #[cfg(all(test, unix))]

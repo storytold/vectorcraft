@@ -1086,7 +1086,7 @@ impl Document {
 
     /// [`Self::place_symbol_art_reserving`] with the art box the guides cut and the instances in
     /// `art` measured by `boxes`, quick boxes of this document.
-    pub(crate) fn place_symbol_art_with(
+    pub fn place_symbol_art_with(
         &self,
         boxes: &SymbolBoxes,
         name: &str,
