@@ -21,8 +21,8 @@ There are seven kinds of plug-in:
   paths and compound paths, and at API level 4 also of point type, embedded images, layers and artboards ([importer
   output kinds](#importer-output-kinds)). File › Open lists their files, File › Open With lists the importers by name,
   and the host hands them the file's bytes.
-- **Generators** draw art from their parameters alone, into a generated art object that keeps the parameters so the art
-  can be drawn again with changed ones ([generators](#generators)).
+- **Generators** draw art from their parameters and are given no objects of the document. The art goes into a generated
+  art object that keeps the parameters, so it can be drawn again with changed ones ([generators](#generators)).
 - **Panels** have a panel of their own in Window › Plug-ins. They declare what it shows and answer its events (it
   opened, a button was clicked, a field was set) with what it shows now and the commands their manifest lists, run as
   one undo step ([panels](#panels)).
@@ -184,7 +184,7 @@ field for the plug-in.
 
 ### Generators
 
-A plug-in of kind `generator` draws art from its parameters alone. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
+A plug-in of kind `generator` draws art from its parameters and is given no objects of the document. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
 art was drawn with and the art itself, so the art can be drawn again when the parameters change.
 
 - **Menus.** Installed generators are listed under **Object › Plug-ins** with the filters. One without parameters
