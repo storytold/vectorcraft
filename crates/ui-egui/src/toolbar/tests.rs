@@ -1309,3 +1309,74 @@ fn a_new_color_profile_runs_the_chips_and_the_proxy() {
     assert!(after.1 > before.1, "the chips run");
     assert_eq!(after.2, before.2, "the mode buttons replay");
 }
+
+/// The straight lines in the Tools rail, the Control bar, the Document Bar and the status bar of the whole window, by
+/// bar and each with its box and color, after enough frames for a changed bar to be drawn again. The lines of a bar
+/// whose drawing is kept count too.
+fn bar_lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<(&'static str, Vec<(egui::Rect, egui::Color32)>)> {
+    settled(app, ctx, 0.0, TALL);
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
+    let mut out = crate::testing::app_frame(app, ctx, egui::RawInput { time: Some(0.2), screen_rect, ..Default::default() });
+    let update = out.platform_output.accesskit_update.take().expect("the frame reports its controls");
+    let nodes: Vec<Node> = update.nodes.into_iter().map(|(_, node)| node).collect();
+    let areas = [
+        ("Tools", review_8758_panel(app, ctx)),
+        ("Control", named_rect(&nodes, "Control")),
+        ("Document Bar", named_rect(&nodes, "Document Bar")),
+        ("Status Bar", named_rect(&nodes, "Status Bar")),
+    ];
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let lines_in = |area: egui::Rect| {
+        let line = |shape: &egui::Shape| match shape {
+            egui::Shape::LineSegment { points, stroke } => Some((egui::Rect::from_two_pos(points[0], points[1]), stroke.color)),
+            _ => None,
+        };
+        shapes.iter().filter_map(line).filter(|(line, _)| area.contains_rect(*line)).collect::<Vec<_>>()
+    };
+    areas.into_iter().map(|(bar, area)| (bar, lines_in(area))).collect()
+}
+
+/// Panel Dividers sets the look of the lines between the groups of the toolbar, the Control bar, the Document Bar and
+/// the status bar at once, in the places they have. Accent Glow is the plain line of Accent Tint there, and with high
+/// contrast every choice has the same line.
+#[test]
+fn panel_dividers_change_the_lines_of_every_bar() {
+    let mut app = app_with(200, 200);
+    app.ui.control_bar = true;
+    app.ui.document_bar = Some(true);
+    let ctx = reader();
+    let versions = |app: &VectorcraftApp| {
+        [
+            ("Tools", rail_version(app, &ctx, &Owner::Tools)),
+            ("Control", crate::chrome::control_version(app, &ctx)),
+            ("Document Bar", crate::chrome::document_bar_version(app, &ctx)),
+            ("Status Bar", crate::chrome::status_version(app, &ctx)),
+        ]
+    };
+    let choose = |app: &mut VectorcraftApp, choice: &str| {
+        app.run("prefs.set", json!({"key": "panelDividers", "value": choice})).unwrap();
+        bar_lines(app, &ctx)
+    };
+    let gray = choose(&mut app, "gray");
+    let before = versions(&app);
+    let tint = choose(&mut app, "tint");
+    for ((bar, old), (_, new)) in before.into_iter().zip(versions(&app)) {
+        assert!(old.is_some(), "{bar} is kept while nothing it shows changes");
+        assert_ne!(old, new, "{bar} is drawn again with another choice");
+    }
+    for ((bar, gray), (_, tint)) in gray.iter().zip(&tint) {
+        assert_ne!(gray, tint, "{bar}: Accent Tint has a color of its own");
+        let places = |lines: &[(egui::Rect, egui::Color32)]| lines.iter().map(|(line, _)| *line).collect::<Vec<_>>();
+        assert_eq!(places(gray), places(tint), "{bar}: the lines keep their places");
+    }
+    assert_eq!(choose(&mut app, "glow"), tint, "Accent Glow has the lines of Accent Tint");
+    assert_eq!(choose(&mut app, "gray"), gray, "Gray again");
+    app.run("prefs.set", json!({"key": "uiContrast", "value": "high"})).unwrap();
+    let high = choose(&mut app, "gray");
+    for (bar, lines) in &high {
+        assert!(!lines.is_empty(), "{bar} has separators with high contrast");
+    }
+    for choice in ["tint", "glow"] {
+        assert_eq!(choose(&mut app, choice), high, "{choice}: high contrast has one line for every choice");
+    }
+}

@@ -13,8 +13,10 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Vec2};
 use kurbo::Shape;
-use vectorcraft_color::{BlendMode, GradientKind, Paint};
+use vectorcraft_brush::Colorization;
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::pattern::{MAX_COMPARED_TILE_OBJECTS, MAX_SEARCHED_TILE_LEVELS, MAX_SEARCHED_TILE_OBJECTS, touching_tile_objects};
 use vectorcraft_doc::{AppearanceItem, Dash, ImageObject, Node, NodeKind, PatternDef, StrokeLayer, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
@@ -88,16 +90,23 @@ struct Piece {
     /// Whether it mixes with or knocks out what is below it whatever covers what: it overprints on its
     /// own, or is white that [`Scene::draw_solid`] knocks out.
     settled: bool,
+    /// Whether it paints all of its area on a plate, white where it has none of the ink, so that what it
+    /// covers needs no cut.
+    opaque: bool,
     /// Its paint when it is one solid color.
     solid: Option<Paint>,
+    /// Whether that color is left out on a plate ([`Scene::leaves_ink`]). White that knocks out can have
+    /// the same paint.
+    left_out: bool,
 }
 
 impl Piece {
     /// Would this piece, moved by `shift`, mix its inks with those of `below`, which it covers?
     /// `touching` is how far they reach into each other before they overlap.
     fn covers(&self, below: &Piece, shift: Vec2, touching: f64) -> bool {
-        let one_color = self.solid.is_some() && self.solid == below.solid;
-        !self.settled && !one_color && share_area(self.area + shift, below.area, touching)
+        // A color that is left out doesn't cover the white below it, which would hide what is below the tile.
+        let one_color = self.solid.is_some() && self.solid == below.solid && (below.left_out || !self.left_out);
+        !self.settled && !self.opaque && !one_color && share_area(self.area + shift, below.area, touching)
     }
 }
 
@@ -149,6 +158,9 @@ struct Depth {
     nest: u32,
     /// Whether the object is drawn though it is hidden: the art of a symbol.
     forced: bool,
+    /// Whether the object is brush art that is left out on the plates without its ink, so that it isn't
+    /// [`Piece::opaque`].
+    leaves: bool,
 }
 
 impl Depth {
@@ -213,13 +225,13 @@ impl Scene<'_> {
     /// overprinting fill need a cut; on a plate every paint is opaque.
     pub(super) fn tile_cuts(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) -> TileCuts {
         let Some(&first) = offsets.first() else { return TileCuts::Apart };
-        if !self.overprinting || self.plate {
+        if !self.overprinting || (self.plate && !self.tiles_keep_below) {
             return TileCuts::Apart;
         }
         let placed = self.placed;
         self.placed = placed * paint_xf * def.instance_xf(first);
         let mut found = Pieces::default();
-        let depth = Depth { level: 0, nest: self.nest, forced: false };
+        let depth = Depth { level: 0, nest: self.nest, forced: false, leaves: false };
         let known = def.art.iter().try_for_each(|n| self.find_pieces(n, &[], depth, &mut found));
         let cuts = known.and_then(|()| self.arrange(def, found, offsets));
         self.placed = placed;
@@ -252,14 +264,23 @@ impl Scene<'_> {
                 let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
                 let Some(art) = doc.place_symbol_art(symbol, &art, *xf) else { return Some(()) };
                 found.note(n);
-                self.find_pieces(&art, clips, Depth { level: depth.level + 1, nest: depth.nest + 1, forced: true }, found)
+                self.find_pieces(&art, clips, Depth { level: depth.level + 1, nest: depth.nest + 1, forced: true, leaves: depth.leaves }, found)
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.find_rows(n, (clips, depth), found),
             NodeKind::Text(t) => self.find_type(n, t, (clips, depth), found),
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 let Some(area) = n.visual_bounds_with(&self.symbols) else { return Some(()) };
                 let settled = self.settles_image(n, im);
-                found.add(Piece { node: shown(n), nest: depth.nest, clips: clips.to_vec(), area, settled, solid: None })
+                found.add(Piece {
+                    node: shown(n),
+                    nest: depth.nest,
+                    clips: clips.to_vec(),
+                    area,
+                    settled,
+                    opaque: self.plate,
+                    solid: None,
+                    left_out: false,
+                })
             }
             // Live art, distorted images included.
             _ => {
@@ -284,13 +305,16 @@ impl Scene<'_> {
         let mut inner = Pieces { visited: found.visited, ..Default::default() };
         members.iter().try_for_each(|m| self.find_pieces(m, &[], member_depth, &mut inner))?;
         found.visited = inner.visited;
+        inner.pieces.iter_mut().for_each(|p| p.opaque &= !member_depth.leaves);
         let Some(first) = inner.pieces.first() else { return Some(()) };
         if !settled && inner.mixes(self.touching()) {
             return None;
         }
         let area = inner.pieces.iter().fold(first.area, |area, p| area.union(p.area));
-        let solid = first.solid.clone().filter(|_| inner.pieces.iter().all(|p| p.solid == first.solid));
-        found.add(Piece { node, nest, clips: clips.to_vec(), area, settled, solid })
+        let same = |p: &Piece| (&p.solid, p.left_out) == (&first.solid, first.left_out);
+        let (solid, left_out) = (first.solid.clone().filter(|_| inner.pieces.iter().all(same)), first.left_out);
+        let opaque = inner.pieces.iter().all(|p| p.opaque);
+        found.add(Piece { node, nest, clips: clips.to_vec(), area, settled, opaque, solid, left_out })
     }
 
     /// [`Self::find_whole`] of `node`, whose only row is stroke `st` along `path` drawn with `brush`.
@@ -303,13 +327,37 @@ impl Scene<'_> {
     ) -> Option<()> {
         // All of an overprinting stroke's art overprints there ([`Scene::brush_art`]).
         let settled = self.in_rip && st.overprint;
+        // Shades and shifted hues of the plate's gray can be one color where those of the stroke's own paint
+        // aren't, and so can its tints where white knocks out.
+        let discards = |p: &Paint| self.doc.brush_plate.as_ref().is_some_and(|plate| plate.discards_white(p));
+        let own = Some(&st.brush_options).filter(|o| self.tiles_keep_below && !o.is_empty()).and_then(|o| brush.with_stroke_options(o).ok());
+        let colorization = own.as_ref().unwrap_or(brush).kind.colorization();
+        let by_hue = matches!(colorization, Colorization::TintsAndShades | Colorization::HueShift { .. });
+        let by_source = self.tiles_keep_below && (by_hue || discards(&Paint::solid(Color::Gray { k: 0.0 })));
+        let given = st.plate_source.as_deref().filter(|_| by_source).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let mut left = MAX_SEARCHED_TILE_OBJECTS.saturating_sub(found.visited);
-        let art = vectorcraft_brush::stroke_pieces_within(self.doc, brush, path, st, &mut left);
+        let art = vectorcraft_brush::stroke_pieces_within(self.doc, brush, path, given.as_ref().unwrap_or(st), &mut left);
         if left == 0 {
             return None;
         }
         let members: Vec<&Node> = art.iter().collect();
-        self.find_whole((node, clips, settled), &members, Depth { nest: depth.nest + 1, ..depth.deeper() }, depth.nest, found)
+        // On a plate the art without its ink is left out as it is drawn ([`Scene::brush_art`]), so colors of
+        // the brush that cover each other need cuts.
+        let inside = Depth { nest: depth.nest + 1, leaves: self.tiles_keep_below, ..depth.deeper() };
+        let before = found.pieces.len();
+        self.find_whole((node, clips, settled), &members, inside, depth.nest, found)?;
+        for whole in found.pieces.iter_mut().skip(before) {
+            whole.left_out &= !whole.solid.as_ref().is_some_and(discards);
+            // Art all in the stroke's own paint is compared with the tile's other art by the plate's.
+            if let Some(source) = given.as_ref().map(|given| &given.paint).filter(|source| whole.solid.as_ref() == Some(*source)) {
+                whole.left_out = self.leaves_ink(true, &st.paint) && !discards(source);
+                whole.solid = Some(st.paint.clone());
+            } else if self.tiles_keep_below && (given.is_some() || (brush.has_art() && colorization == Colorization::None)) {
+                // A color of the art's own that isn't CMYK can look like one of the plate's grays.
+                whole.solid = whole.solid.take().filter(|p| matches!(p, Paint::Solid { color: Color::Cmyk { .. }, .. }));
+            }
+        }
+        Some(())
     }
 
     /// [`Self::find_pieces`] of the members `children` of a clipping group, as [`Self::clip_group`] draws
@@ -338,7 +386,7 @@ impl Scene<'_> {
             let mut node = shown(n);
             node.appearance.items.retain(|i| !draws(i));
             let area = Rect::from_center_size(path.bounding_box().center(), (0.0, 0.0));
-            found.add(Piece { node, nest: depth.nest, clips: clips.to_vec(), area, settled: true, solid: None })?;
+            found.add(Piece { node, nest: depth.nest, clips: clips.to_vec(), area, settled: true, opaque: false, solid: None, left_out: false })?;
         }
         for row in n.appearance.items.iter().filter(|i| draws(i)) {
             let mut node = shown(n);
@@ -354,7 +402,9 @@ impl Scene<'_> {
             let paint = row.paint();
             let settled = self.settles(row.overprint(), paint);
             let solid = matches!(paint, Paint::Solid { .. }).then(|| paint.clone());
-            found.add(Piece { node, nest: depth.nest, clips: clips.to_vec(), area, settled, solid })?;
+            let opaque = self.covers_plate(row.overprint(), paint);
+            let left_out = self.leaves_ink(row.overprint() || depth.leaves, paint);
+            found.add(Piece { node, nest: depth.nest, clips: clips.to_vec(), area, settled, opaque, solid, left_out })?;
         }
         Some(())
     }
@@ -384,7 +434,10 @@ impl Scene<'_> {
         let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
         let settled = self.settles(overprint, paint);
         let solid = matches!(paint, Paint::Solid { .. }).then(|| paint.clone());
-        found.add(Piece { node: shown(n), nest: depth.nest, clips: clips.to_vec(), area: area.inflate(reach, reach), settled, solid })
+        let opaque = self.covers_plate(overprint, paint);
+        let left_out = self.leaves_ink(overprint || depth.leaves, paint);
+        let area = area.inflate(reach, reach);
+        found.add(Piece { node: shown(n), nest: depth.nest, clips: clips.to_vec(), area, settled, opaque, solid, left_out })
     }
 
     /// How far two objects of a tile drawn here reach into each other before they overlap.
@@ -394,8 +447,22 @@ impl Scene<'_> {
 
     /// [`Piece::settled`] of a row of `paint` marked to overprint (`overprint`).
     fn settles(&self, overprint: bool, paint: &Paint) -> bool {
+        if self.leaves_ink(overprint, paint) {
+            return false;
+        }
         let knocks_out = self.in_rip && matches!(paint, Paint::Solid { .. }) && !self.overprints(true, paint);
         knocks_out || self.overprints(overprint, paint)
+    }
+
+    /// [`Piece::opaque`] of a row of `paint` marked to overprint (`overprint`): not of one that is left out
+    /// ([`Self::leaves_ink`]) or that can leave a part of its area.
+    fn covers_plate(&self, overprint: bool, paint: &Paint) -> bool {
+        let whole = match paint {
+            Paint::Gradient(g) => g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.iter().any(|s| is_white(&Paint::solid(s.color))),
+            Paint::Pattern { .. } => false,
+            _ => true,
+        };
+        self.plate && whole && !self.leaves_ink(overprint, paint)
     }
 
     /// [`Piece::settled`] of image `im` of `n`: it draws in its colorize paint and either overprints

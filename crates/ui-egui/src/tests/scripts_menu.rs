@@ -345,6 +345,48 @@ fn a_scripts_row_and_button_keep_its_names_in_another_language() {
     assert_eq!(shown, format!("{} › {} › File › Export", menus[0], menus[1]));
 }
 
+/// Each subfolder is one part of a script's menu path in Keyboard Shortcuts, also when its name has ` › ` in it, and the
+/// parts after File › Scripts are marked as names of the user's own.
+#[test]
+fn a_scripts_row_has_a_part_for_each_of_its_folders() {
+    let dir = folder("row-parts");
+    write(&dir, "Batch › Output/Web/Export.jsx", "");
+    let (mut app, ctx) = (app(&dir), ctx());
+    key_frame(&mut app, &ctx, vec![]);
+    read(&mut app, &ctx);
+    let script = CommandRef::with_params(scripts_menu::COMMAND, json!({"script": "Batch › Output/Web/Export.jsx"}));
+    let defs = crate::keymap::catalog_defs(crate::keymap::platform(), &shortcut_editor::snapshot());
+    let def = defs.iter().find(|def| def.command == script).unwrap();
+    assert_eq!(def.paths, [["File", "Scripts", "Batch › Output", "Web", "Export"].map(String::from).to_vec()]);
+    assert_eq!(def.own_names, [(0, 2), (0, 3), (0, 4)]);
+}
+
+/// The Keyboard Shortcuts window in German shows the subfolder File and the script Export with the names they have on
+/// disk, after the translated titles of File › Scripts.
+#[test]
+fn the_keyboard_shortcuts_window_shows_a_scripts_folder_as_written_in_another_language() {
+    let dir = folder("dialog-names");
+    write(&dir, "File/Export.jsx", "");
+    let (mut app, ctx) = (app(&dir), ctx());
+    let de = Lang::from_code("de").unwrap();
+    app.run("app.language", json!({"lang": de.code()})).unwrap();
+    read(&mut app, &ctx);
+    shortcut_editor::open(&mut app);
+    let script = CommandRef::with_params(scripts_menu::COMMAND, json!({"script": "File/Export.jsx"}));
+    app.shortcuts_dialog.as_mut().unwrap().state.select(&script);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let mut painted = String::new();
+    for _ in 0..4 {
+        let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        painted = crate::tests_labels::shapes_text(&crate::testing::app_frame(&mut app, &ctx, raw));
+    }
+    crate::i18n::set_current(Lang::EN);
+    let [file, scripts, export] = ["File", "Scripts", "Export"].map(|s| crate::i18n::tr(de, s));
+    assert_ne!((file, export), ("File", "Export"), "German translates both names as text of the app");
+    let place = format!("{file} › {scripts} › File › Export · {}", scripts_menu::COMMAND);
+    assert!(painted.contains(&place), "{place} is not in:\n{painted}");
+}
+
 #[test]
 fn a_slow_first_read_says_so_until_its_listing_comes() {
     let dir = folder("slow");

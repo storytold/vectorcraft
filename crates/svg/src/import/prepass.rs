@@ -8,18 +8,21 @@ use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
+mod shown_links;
 pub(super) use id_styles::{MAX_STYLES, root_style};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
 pub(super) struct Found {
-    /// The URL of each `<a href>`'s group, by its id.
+    /// The URL of each `<a href>`'s group, by its id and by that of the clip path or mask that marks it
+    /// ([`shown_links`]).
     pub(super) links: HashMap<String, String>,
     /// Ids of the undisplayed objects shown for usvg: they come back hidden.
     pub(super) hidden: HashSet<String>,
     /// Those of the `<g>`s that undisplayed nested `<svg>`s and `<switch>`es were put in ([`hidden_objects`]).
     pub(super) hidden_wraps: HashSet<String>,
-    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown?
+    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown, or the
+    /// links marked?
     moves_rules: bool,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id.
     pub(super) uses: HashMap<String, String>,
@@ -255,7 +258,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// usvg reads `<a href>` and `<use>` as plain groups, drops what isn't displayed and reads linked
 /// files on its own. Before it runs, the SVG is changed so that what we keep can be found:
 /// * every `<a href>` and every `<use>` of a `<symbol>` gets an id when it has none
-///   ([`MADE_UP_ID`]…), recorded with its URL or symbol;
+///   ([`MADE_UP_ID`]…), recorded with its URL or symbol; an `<a href>` that a `<use>` shows gets a clip path or
+///   a mask too, whose id is recorded with its URL ([`shown_links`]);
 /// * undisplayed objects (`display: none`, as Save writes hidden layers) are shown and recorded,
 ///   to come back hidden; one something links to (a `<use>` template) stays as it is; an undisplayed
 ///   nested `<svg>` or `<switch>` goes in a `<g>` recorded for it ([`hidden_objects`]), with up to
@@ -336,6 +340,7 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::MIXES) {
         found.mixing = mixing(svg, xml, &mut edits);
     }
+    let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }
@@ -495,15 +500,33 @@ fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
 /// what [`mixing`] writes, `ids` what it gave? With an attribute selector, one may match differently.
 /// With an `!important`, one may win over it, in a `style` too: of two, usvg takes the first.
 fn rules_reach_marks(xml: &roxmltree::Document, ids: &HashSet<String>) -> bool {
+    ids.contains(UNCLIPPED) && rules_reach_styles(xml)
+}
+
+/// May a style rule match differently with a declaration added to an element's `style`, or win over it?
+fn rules_reach_styles(xml: &roxmltree::Document) -> bool {
     let is_important = |n: XNode| {
         let sheet = n.is_text() && n.parent().is_some_and(|p| p.tag_name().name() == "style");
         sheet && n.text().is_some_and(|css| css.contains("important")) || css::style(n).is_some_and(|css| css.contains("important"))
     };
-    ids.contains(UNCLIPPED) && (has_attribute_selectors(xml) || xml.descendants().any(is_important))
+    has_attribute_selectors(xml) || xml.descendants().any(is_important)
 }
 
 /// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
 pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
+
+/// The declarations of a clip path that marks a group, and of its shape. They win over the rules that match
+/// them: usvg leaves out a group whose clip path has nothing to show.
+const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
+
+/// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix, with its `:`. `None` for
+/// a root without an end tag.
+fn end_of_root(svg: &str, xml: &roxmltree::Document) -> Option<(usize, String)> {
+    let root = xml.root_element();
+    let end = svg.get(..root.range().end)?.rfind("</")?;
+    let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
+    Some((end, name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default()))
+}
 
 /// The ids of the clip paths of the groups export marked as not isolated
 /// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
@@ -521,17 +544,11 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
             UNCLIPPED.to_string()
         }));
     }
-    let root = xml.root_element();
     if ids.contains(UNCLIPPED)
-        && let Some(end) = svg.get(..root.range().end).and_then(|s| s.rfind("</"))
+        && let Some((end, q)) = end_of_root(svg, xml)
     {
-        // In the root's namespace, by its prefix.
-        let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
-        let q = name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
-        // Over the rules that match them: usvg leaves out a group whose clip path has nothing to show.
-        let own = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
-        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"{own}\"/>");
-        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"{own}\">{path}</{q}clipPath>"));
+        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"{OWN_LOOK}\"/>");
+        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"{OWN_LOOK}\">{path}</{q}clipPath>"));
     }
     ids
 }
@@ -557,11 +574,15 @@ fn has_css_transform(markers: &str) -> bool {
 
 /// usvg's style sheets drop rules with a `:not()` or `:root` selector (#1557). The properties such rules set
 /// on an element go in its `style` attribute, with the value that wins the cascade there (which
-/// can be another rule's or the attribute's own), so usvg reads what CSS would. The declarations written
-/// take their bytes from `room`: `None`, with none left, when there are too few.
+/// can be another rule's or the attribute's own), so usvg reads what CSS would. Those in
+/// [`Edits::replaced`] have theirs already. The declarations written take their bytes from `room`: `None`, with
+/// none left, when there are too few.
 fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, room: &mut usize) -> Option<()> {
     for n in xml.descendants().filter(XNode::is_element) {
         for (name, value) in css.set_by_not_rules(n) {
+            if edits.replaced.contains(&(n.id(), name.as_str())) {
+                continue;
+            }
             let value = match name.as_str() {
                 "transform" => css_transform::to_svg(&value).unwrap_or(value),
                 "font-size" if value.eq_ignore_ascii_case("inherit") => css::INHERITED_FONT_SIZE.into(),
