@@ -579,7 +579,8 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 /// [`LegacyAiOptions::outline_text`], else the type text strings can't hold) and left out where it
 /// writes text objects, its
 /// hidden objects shown when `o` writes them visible, its see-through objects, fills and strokes in
-/// full, and its gradient fills and strokes painted in their first stop's color.
+/// full, its gradient fills and strokes painted in their first stop's color, and the colorized images
+/// of a CMYK document in the inks of their color.
 fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
     // A run's glyphs, laid out, with its ruby's and its underline and strikethrough bars, as one
     // path with the run's fill (the renderer draws no type), over its colour bitmap glyphs as
@@ -646,6 +647,14 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
                 }
             };
             solid(&mut n.opacity);
+            // A CMYK document draws a colorized image in the inks of its color. The page can open in RGB, where the
+            // color itself would be drawn.
+            if doc.color_mode == ColorMode::Cmyk
+                && let Some(paint) = &mut n.extras_mut().colorize
+                && let Some(color) = paint.color()
+            {
+                **paint = Paint::solid(color.separated());
+            }
             for item in &mut n.appearance.items {
                 let paint = match item {
                     AppearanceItem::Fill(f) => {
