@@ -32287,14 +32287,17 @@ fn art_past_the_comparisons_with_artboards_is_written_as_it_draws() {
 
 /// The reader compares the images with a Transform in the opacity masks that show with every artboard
 /// they are on, out of the comparisons that the images on the layers leave: past them they are written as
-/// their drawn look, with a warning, and everything written live opens live. Those in a mask that is
-/// turned off and those in symbol definitions are compared with no artboard.
+/// their drawn look, with a warning, and everything written live opens live. Masks that are turned off,
+/// masks on non-printing layers in a .ai file, and masks in symbol definitions take no comparisons.
+/// Warped type inside a hidden group also takes no comparisons.
 #[test]
 fn masked_images_past_the_comparisons_with_artboards_are_written_as_they_draw() {
     let boards = 128;
     let most = crate::import::MAX_PAGE_COMPARISONS / boards;
-    let on_layer = 2;
-    for disabled in [false, true] {
+    for (disabled, non_printing, hidden_type, on_layer, expected) in
+        [(false, false, false, 2, 14), (true, false, false, 2, 16), (false, true, false, 2, 16), (false, false, true, 0, 16)]
+    {
+        let what = format!("disabled {disabled}, non-printing {non_printing}, hidden type {hidden_type}");
         let mut doc = Document::new(200.0, 100.0);
         for i in 1..boards {
             let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + i as f64);
@@ -32313,24 +32316,39 @@ fn masked_images_past_the_comparisons_with_artboards_are_written_as_they_draw() 
         let art = group(&mut doc, photos, false);
         let mut masked = masked_square(&mut doc, art);
         masked.extras_mut().mask.as_mut().unwrap().disabled = disabled;
-        put(&mut doc, masked);
+        if non_printing {
+            let mut layer = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(2));
+            if let NodeKind::Layer { printable, .. } = &mut layer.kind {
+                *printable = false;
+            }
+            layer.children_mut().unwrap().push(Arc::new(masked));
+            doc.layers.push(Arc::new(layer));
+        } else {
+            put(&mut doc, masked);
+        }
+        if hidden_type {
+            let mut text = label(&mut doc, 60.0, 60.0, "Hidden");
+            text.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+            let mut hidden = group(&mut doc, vec![text], false);
+            hidden.visible = false;
+            put(&mut doc, hidden);
+        }
         for _ in 0..on_layer {
             let photo = moved(&mut doc);
             put(&mut doc, photo);
         }
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), !disabled, "disabled {disabled}: {:?}", out.warnings);
-        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "disabled {disabled}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::MASK_COMPARISONS), expected < most, "{what}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{what}: {:?}", out.warnings);
         let (back, notes) = crate::ai_alone(&out.program).unwrap();
         let live = |roots: &[Arc<Node>]| {
             let mut count = 0;
             roots.iter().for_each(|n| n.walk(&mut |n| count += usize::from(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1)));
             count
         };
-        let masks = mask_art_in(&back.layers[0]).expect("the mask's art");
-        let expected = if disabled { 16 } else { 14 };
-        assert_eq!((live(&[masks]), live(&back.layers)), (expected, 2), "disabled {disabled}: {notes:?}");
-        assert!(!notes.iter().any(|n| n.contains("drawn look")), "disabled {disabled}: {notes:?}");
+        let masks = back.layers.iter().find_map(|l| mask_art_in(l)).expect("the mask's art");
+        assert_eq!((live(&[masks]), live(&back.layers)), (expected, on_layer), "{what}: {notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("drawn look")), "{what}: {notes:?}");
     }
 }
 

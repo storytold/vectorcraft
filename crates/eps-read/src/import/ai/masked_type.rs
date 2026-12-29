@@ -92,10 +92,10 @@ pub(super) fn objects_in_masks(
 }
 
 /// Those of `wanted` that show in the art of the opacity masks on `layers`: the ones a writer counts as
-/// compared with the pages they are on when its file is opened ([`super::WarpedType::settle_masked`]). A
-/// layer that doesn't print counts as shown, as some pages draw it.
-pub fn shown_in_masks(layers: &[Arc<Node>], wanted: &HashSet<NodeId>) -> HashSet<NodeId> {
-    let found = objects_in_masks(layers, &[], wanted, true);
+/// compared with the pages they are on when its file is opened ([`super::WarpedType::settle_masked`]).
+/// Layers that don't print count as shown where `non_printing` is true.
+pub fn shown_in_masks(layers: &[Arc<Node>], wanted: &HashSet<NodeId>, non_printing: bool) -> HashSet<NodeId> {
+    let found = objects_in_masks(layers, &[], wanted, non_printing);
     found.into_iter().filter(|(_, n)| n.shown).map(|(id, _)| id).collect()
 }
 

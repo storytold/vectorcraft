@@ -1008,6 +1008,15 @@ fn as_compared_in_mask(n: &Node) -> Node {
     n
 }
 
+/// Add to `out` the ids of `n` and the objects in it that are visible, as all that holds them is. The art
+/// of opacity masks is not among them.
+fn shown_ids(n: &Node, out: &mut HashSet<NodeId>) {
+    if n.visible {
+        out.insert(n.id);
+        n.children().into_iter().flatten().for_each(|c| shown_ids(c, out));
+    }
+}
+
 /// The paths and compound paths among `objects` that take a check of the reader's ([`compared_path`],
 /// [`warped_path`]). `art` is the art they are in as baking left it: a path whose gradient an effect
 /// moves there is written as its drawn look ([`Writer::path_reads`]) and takes none.
@@ -3388,7 +3397,7 @@ impl Writer<'_> {
         if wanted.is_empty() {
             return;
         }
-        let shown = crate::import::shown_in_masks(&doc.layers, &wanted);
+        let shown = crate::import::shown_in_masks(&doc.layers, &wanted, self.eps_page.is_some());
         if shown.is_empty() {
             return;
         }
@@ -3401,13 +3410,8 @@ impl Writer<'_> {
         // Warp ([`plain_type_style`]).
         let full_size = self.canvas_scale == 1.0;
         let mut outside = HashSet::new();
-        doc.layers.iter().for_each(|l| {
-            l.walk(&mut |n| {
-                outside.insert(n.id);
-            });
-        });
-        let warped_type =
-            |n: &&Arc<Node>| matches!(n.kind, NodeKind::Text(_)) && n.visible && crate::import::warps(&n.appearance) && outside.contains(&n.id);
+        doc.layers.iter().for_each(|l| shown_ids(l, &mut outside));
+        let warped_type = |n: &&Arc<Node>| matches!(n.kind, NodeKind::Text(_)) && crate::import::warps(&n.appearance) && outside.contains(&n.id);
         let typed = self.styled.values().filter(|n| full_size && warped_type(n)).map(|n| on(n)).sum();
         let left = self.warped_type.as_ref().map(|save| save.left_for_masks(typed));
         self.mask_comparisons_left = left.unwrap_or_else(|| self.warped_type_save().left_for_masks(typed));
@@ -5221,9 +5225,8 @@ impl Writer<'_> {
         // The reader compares a group with Transform copies in a mask as a whole, including its
         // members and their masks. The group's own mask is written outside this scope.
         let together = self.mask_members_compared_together;
-        self.mask_members_compared_together |= self.mask_level.is_some_and(|(hidden, nest)| (hidden + 1, nest) == (self.hidden, self.nest))
-            && self.mask_pages.contains_key(&orig.id)
-            && crate::import::transform_copies(&orig.appearance) > 0;
+        self.mask_members_compared_together |=
+            !self.in_look && !self.in_definition() && self.mask_pages.contains_key(&orig.id) && crate::import::transform_copies(&orig.appearance) > 0;
         self.line(if *clip { "q" } else { "u" });
         if *clip {
             self.clipped(children);
@@ -6460,6 +6463,7 @@ mod tests {
 
     /// An image with a Transform that draws as its drawn look has a style while a check is left. With
     /// none left it isn't compared and has none, and a comparison that fails takes the last one.
+    /// An image in a member's mask takes no pages of its own when its group is compared as a whole.
     #[test]
     fn an_image_is_compared_with_its_look_only_with_a_check_left() {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
@@ -6513,6 +6517,31 @@ mod tests {
         assert_eq!(compare(&mut after_first, 0), ImageLook::Alike);
         assert_eq!(compare(&mut short, 12), ImageLook::NoWork);
         assert_eq!(short, after_first);
+
+        // The group is inside a styled group in a mask, two levels into styled records.
+        let mut member = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)),
+            Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
+        );
+        member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(at(70.0), true)));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+        let copies = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 20.0, "copies": 1})).unwrap();
+        for (compared, expected) in [(false, 0), (true, 128)] {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            (w.hidden, w.nest, w.mask_level) = (3, 1, Some((1, 1)));
+            w.styled.insert(orig.id, Arc::new(orig.clone()));
+            w.mask_pages.insert(orig.id, 128);
+            if compared {
+                group.appearance.effects.push(copies.clone());
+                w.mask_pages.insert(group.id, 128);
+            }
+            w.mask_comparisons_left = 128;
+            w.styled_members(&group, &group);
+            assert!(w.body.contains("1 (Anon 1) XW"), "compared group {compared}");
+            assert_eq!(w.mask_comparisons_left, expected, "compared group {compared}");
+        }
+
         // The image is compared with the artboard it is on, not with one that only its shadow reaches, and
         // a hidden one with none.
         let mut two = doc.clone();
