@@ -528,6 +528,15 @@ fn prefix(key: &str) -> String {
     format!("{RESOURCE_PREFIX}{key}/")
 }
 
+/// The name in a document of resource `name` of a file placed in it, whose names start with `namespace`
+/// there ([`Document::placed_prefix`]). `name` can be that of a file placed further inside: the names of
+/// nested files have all their [`RESOURCE_PREFIX`]es in front.
+pub fn name_within(namespace: &str, name: &str) -> String {
+    let local = name.trim_start_matches(RESOURCE_PREFIX);
+    let nested = &name[..name.len() - local.len()];
+    format!("{nested}{namespace}{local}")
+}
+
 /// `key` without the number that the names of a file's resources can end it with
 /// (`placed:<key>~2/`, [`Document::free_prefix`]). `None` when it does not end with one.
 pub fn unnumbered(key: &str) -> Option<&str> {

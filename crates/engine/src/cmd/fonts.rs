@@ -629,14 +629,26 @@ pub(super) struct PrintedImage {
     pub colorized: bool,
 }
 
+/// The previews that art draws, each by the key of its image: a placed document has the same key whether it
+/// is drawn as vectors or inside a raster effect.
 #[derive(Default)]
 pub(super) struct PrintedFallbacks {
     pub images: BTreeSet<String>,
     pub image_read_limit: BTreeSet<String>,
     pub placed: BTreeSet<String>,
     pub placed_read_limit: BTreeSet<String>,
-    /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows.
+    /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows,
+    /// by the key that the image of a preview would have.
     pub placed_left_out: BTreeSet<String>,
+    /// Whether the count left out documents placed inside others, past the limit of
+    /// [`Document::with_bitmap_placed_art`].
+    pub incomplete: bool,
+}
+
+/// The key that the image of the saved preview of the placed documents of `key` has in `d`, whose files
+/// are mounted for output.
+fn preview_key(d: &Document, key: &str) -> String {
+    format!("{}preview", d.placed_prefix(key))
 }
 
 /// Preview pixels used by the source art of an SVG effect image.
@@ -712,9 +724,9 @@ fn drawn_fallbacks(
     let d = d.with_open_fills_hidden();
     let _reads = d.nest_placed_reads();
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
-    let mounted = if bitmap { scoped.with_bitmap_placed_art().0 } else { scoped.with_placed_art() };
+    let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let mut walk = Printed::new(&mounted);
-    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.fallbacks = Some(PrintedFallbacks { incomplete, ..Default::default() });
     walk.hidden = hidden;
     walk.trace_options = trace_options;
     let areas = areas.map(PrintAreas::Sheet);
@@ -1879,8 +1891,8 @@ impl<'a> Printed<'a> {
         inner.raster_depth = Some(depth + 1);
         inner.node(&read.art, None);
         if let (Some(out), Some(inside)) = (&mut self.fallbacks, inner.fallbacks) {
-            let prefix = self.d.placed_prefix(&p.key);
-            let qualified = |key: String| format!("{prefix}{key}");
+            let namespace = self.d.placed_prefix(&p.key);
+            let qualified = |key: String| vectorcraft_doc::placed_document::name_within(&namespace, &key);
             out.images.extend(inside.images.into_iter().map(qualified));
             out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
             out.placed.extend(inside.placed.into_iter().map(qualified));
@@ -1897,7 +1909,7 @@ impl<'a> Printed<'a> {
             && self.d.placed_left_out(&p.key)
             && let Some(out) = &mut self.fallbacks
         {
-            out.placed_left_out.insert(p.key.clone());
+            out.placed_left_out.insert(preview_key(self.d, &p.key));
         }
         art
     }
@@ -1905,9 +1917,9 @@ impl<'a> Printed<'a> {
     fn record_rasterized_placed_preview(&mut self, key: &str, depth: usize) {
         if let Some(out) = &mut self.fallbacks {
             if depth >= vectorcraft_doc::placed_document::MAX_DEPTH || self.d.placed_preview_hit_read_limit(key) {
-                out.placed_read_limit.insert(key.to_owned());
+                out.placed_read_limit.insert(preview_key(self.d, key));
             } else {
-                out.placed.insert(key.to_owned());
+                out.placed.insert(preview_key(self.d, key));
             }
         }
     }

@@ -727,6 +727,9 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
     let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
     super::place::document::warn_placed_preview_limit(limited, &mut warnings);
+    if fallbacks.incomplete {
+        warnings.push("The preview warnings count only part of the placed artwork because the inspection reached its limit.".into());
+    }
     warnings
 }
 
