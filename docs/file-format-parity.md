@@ -253,7 +253,9 @@ private editing data. VectorCraft:
   then written once. Its hidden members are kept hidden beside the pieces, without the group's effects (with a warning when
   one of them moves or reshapes the pieces). A hidden member's own Pathfinder and geometry effects are applied, and so
   are those of the hidden members that its operations cut, down to eight levels; those nested deeper are kept as they are. The
-  hidden members of a group in the group are in a hidden copy of that group, and in symbols and patterns only hidden
+  hidden members of a group in the group are in a hidden copy of that group. The hidden sublayers of a layer that another
+  effect makes a group of, such as Vector Halftone, become hidden groups, without the settings that only layers have; template
+  layers in them stay layers. In symbols and patterns only hidden
   paths painted with colors and plain lines, within a pattern's tile, are kept, when they have no effects (a Drop Shadow
   or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a
