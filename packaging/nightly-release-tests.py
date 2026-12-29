@@ -1091,6 +1091,7 @@ class RerunGitHub(FakeGitHub):
         self.rerun_answer = rerun_answer
         self.asked_at = None
         self.late_check_minute = None
+        self.broken_from = 0
         self.broken_reads = 0
 
     def rerun_minutes(self):
@@ -1108,7 +1109,7 @@ class RerunGitHub(FakeGitHub):
             response = io.BytesIO(b"{}")
             response.status = self.rerun_answer
             return response
-        if self.broken_reads:
+        if self.broken_reads and self.now >= self.broken_from:
             self.broken_reads -= 1
             raise http.client.IncompleteRead(b"")
         rerun_ended = minutes is not None and minutes >= self.RERUN_MINUTES
@@ -1186,6 +1187,13 @@ class NightlyDispatchRerunsAFailedAnalysis(unittest.TestCase):
         github.broken_reads = 2
         run_dispatch(github)
         self.assertEqual(len(self.posts(github)), 2)
+
+    def test_failed_reads_do_not_use_up_the_time_for_the_rerun(self):
+        github = RerunGitHub()
+        github.broken_from, github.broken_reads = 5 * 60, 30
+        run_dispatch(github)
+        self.assertEqual(len(self.posts(github)), 2)
+        self.assertGreater(github.asked_at, 20 * 60)
 
     def test_only_the_first_failed_attempt_of_the_commits_own_analysis_is_rerun(self):
         others = [{"run_attempt": 2}, {"run_attempt": True}, {"id": 0}, {"id": "9"},

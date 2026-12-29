@@ -132,10 +132,10 @@ jobs:
                           # Reads can still give the first attempt's end for a while, so the 20
                           # minutes start again; a queued or running attempt clears them.
                           ended = time.monotonic()
+                  require(ended is None or time.monotonic() < ended + 20 * 60,
+                          'the SonarCloud run for the producer commit ended without an analysis check')
               except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
                   print('Read failed, polling again:', error)
-              require(ended is None or time.monotonic() < ended + 20 * 60,
-                      'the SonarCloud run for the producer commit ended without an analysis check')
               require(time.monotonic() < deadline, 'no SonarCloud analysis of the producer commit in time')
               time.sleep(60)
           print('SonarCloud analysis check of', source, 'is complete.')
