@@ -1922,6 +1922,34 @@ fn a_command_does_not_open_a_panel_without_content() {
     }
 }
 
+/// A panel that the layout holds is not opened by a command, so one whose toolbar has gone still floats and closes.
+#[test]
+fn a_panel_without_content_that_is_open_still_floats_and_closes() {
+    let gone = "toolbar:99".to_owned();
+    let mut h = Harness::new();
+    let mut layout = h.layout();
+    layout.apply(Action::float(gone.clone(), Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, 300.0)))).unwrap();
+    h.set_layout(layout);
+    let moved = Rect::from_min_size(pos2(400.0, 300.0), vec2(260.0, 300.0));
+    h.app.run("window.panel.layout", json!({"action": Action::float(gone.clone(), moved)})).unwrap();
+    assert_eq!(floating_window(&h.layout(), &gone).map(|window| window.rect.min), Some(moved.min));
+    h.app.run("window.panel.close", json!({"panel": gone})).unwrap();
+    assert!(!h.layout().contains(&gone));
+}
+
+/// `ui.dock`'s `move` refuses a `zone` that is not a string and leaves the layout as it was; without one the panel joins
+/// the target's group.
+#[test]
+fn ui_dock_refuses_a_zone_that_is_not_a_string() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    let to = |zone: Value| json!({"operation": "move", "panel": "swatches", "target": "layers", "zone": zone});
+    assert_eq!(h.app.run("ui.dock", to(json!(42))).unwrap_err(), "zone must be a string, not `42`");
+    assert_eq!(h.layout(), before);
+    h.app.run("ui.dock", to(Value::Null)).unwrap();
+    assert!(mates(&h.layout(), "layers").contains(&"swatches".to_owned()));
+}
+
 /// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
 /// given the shared window that height through either tab.
 #[test]

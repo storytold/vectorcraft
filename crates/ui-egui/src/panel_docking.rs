@@ -921,6 +921,14 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
     })
 }
 
+/// The `zone` param of `ui.dock`'s `move`: none when it is omitted or null.
+fn zone_param(params: &Value) -> Result<Option<&str>, String> {
+    match params.get("zone") {
+        None | Some(Value::Null) => Ok(None),
+        Some(zone) => zone.as_str().map(Some).ok_or_else(|| format!("zone must be a string, not `{zone}`")),
+    }
+}
+
 /// `ui.dock`, the other shape of the docking commands: `{action}` is `window.panel.layout`, and
 /// `{operation, …}` runs the `window.panel` command the operation names. `move` puts the panel in
 /// `target`'s `zone` (center when none), as a tab before `before` when one is given; `float` and
@@ -936,8 +944,7 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         "close" => shared_command(app, "window.panel.close", &json!({"panel": panel})),
         "move" => {
             let before = params.get("before");
-            let zone = params.get("zone").and_then(Value::as_str);
-            let zone = match (zone, before) {
+            let zone = match (zone_param(params)?, before) {
                 (None | Some("center" | "Center" | "tab"), Some(_)) => "tab",
                 (zone, _) => zone.unwrap_or("center"),
             };
