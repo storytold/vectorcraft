@@ -841,7 +841,7 @@ mod tests {
         let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
         instance.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
         instance.appearance.effects.push(effect("adjust.temperatureTint", json!({"temperature": 50})));
-        let stain = instance.appearance.fill_paint().clone();
+        let stain = instance.appearance.fill_paint();
         let mut inner = Node::group(NodeId(2), vec![Arc::new(instance)]);
         inner.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
         let group = Node::group(NodeId(1), vec![Arc::new(inner)]);
@@ -858,7 +858,7 @@ mod tests {
         let instance = &inner.children().unwrap()[0];
         let ids: Vec<&str> = instance.appearance.effects.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["adjust.temperatureTint", "adjust.hueSaturation", "adjust.levels"]);
-        assert_eq!(*instance.appearance.fill_paint(), stain);
+        assert_eq!(instance.appearance.fill_paint(), stain);
     }
 
     /// An adjustment of the fill that stains a symbol instance in an adjusted group changes the stain. That
