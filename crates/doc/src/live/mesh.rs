@@ -220,12 +220,26 @@ impl Coons {
         Self::top_object(path, corners).map(|(patch, _)| patch)
     }
 
-    /// The anchors the corners of [`Self::from_top_object`] lie on, as a saved file would give
+    /// [`Self::from_top_object`] as it is in the axes `frame` (a linear map to the document), where
+    /// corners are found too ([`super::EnvelopeOptions::corner_frame`]). `None`: in the page's axes.
+    pub fn from_top_object_in(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<Self> {
+        let Some(frame) = frame else { return Self::from_top_object(path, corners) };
+        let mut c = Self::from_top_object(&path.transformed(frame.inverse()), corners)?;
+        for p in [&mut c.top, &mut c.right, &mut c.bottom, &mut c.left].into_iter().flatten() {
+            *p = frame * *p;
+        }
+        Some(c)
+    }
+
+    /// The anchors the corners of [`Self::from_top_object_in`] lie on, as a saved file would give
     /// them: `corners` when they fit the outline, else those found from it. The patch is the same
     /// with them. `None` when a corner lies between two anchors, two corners share one, the found
     /// corners don't run in the patch's direction, or the outline has too few points to have corners.
-    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>) -> Option<[u32; 4]> {
-        Self::top_object(path, corners)?.1
+    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<[u32; 4]> {
+        match frame {
+            Some(frame) => Self::top_object(&path.transformed(frame.inverse()), corners)?.1,
+            None => Self::top_object(path, corners)?.1,
+        }
     }
 
     /// [`Self::from_top_object`] and the anchors its corners lie on ([`Self::top_object_corners`]).
@@ -2221,8 +2235,9 @@ fn warp_net(kind: &EnvelopeKind, src: Rect) -> Option<WarpNet> {
 
 /// The surface (u, v ∈ [0,1]) an envelope of `kind` maps content onto, for content whose bounds in
 /// the envelope's own `frame` (its axes → the document) are `src`: a warp bends along the frame's
-/// axes; a mesh's points and a top object's path are in the document already.
-pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
+/// axes; a mesh's points and a top object's path are in the document already. A top object's
+/// corners are found in the axes `corner_frame` ([`super::EnvelopeOptions::corner_frame`]).
+pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine, corner_frame: Option<Affine>) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
     let flat = move |u: f64, v: f64| frame * Point::new(src.x0 + u * src.width(), src.y0 + v * src.height());
     match kind {
         EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, .. } => {
@@ -2263,7 +2278,7 @@ pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -
             let (rows, cols) = (*rows as usize, *cols as usize);
             Box::new(move |u: f64, v: f64| grid_eval(rows, cols, points, u, v))
         }
-        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object(path, *corners) {
+        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object_in(path, *corners, corner_frame) {
             Some(co) => Box::new(move |u: f64, v: f64| co.eval(u, v)),
             None => Box::new(flat),
         },

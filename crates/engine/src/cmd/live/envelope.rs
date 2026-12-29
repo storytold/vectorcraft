@@ -129,10 +129,13 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((&top, content)) = roots.split_last() else { return Err(bad(C, "select the content and a path on top")) };
     let content = content.to_vec();
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
-    let defaults = envelope_defaults(s);
+    let (options, fidelity) = envelope_defaults(s);
+    let mut corners = None;
+    let options = options.with_corner_axes(&path, &mut corners);
     let id = s.edit("Make Envelope", |d, sel| {
         d.keep_template_sources(&roots, |d| {
-            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            let kind = EnvelopeKind::TopObject { path, corners };
+            let id = wrap(d, sel, &content, C, |id, content| envelope(id, content, kind, (options, fidelity)))?;
             d.remove(top)?;
             Ok(id)
         })
@@ -224,6 +227,7 @@ fn options_param(p: &Value, cmd: &str, cur: EnvelopeOptions) -> Result<EnvelopeO
         distort_pattern_fills: switch_or(p, "distortPatternFills", cur.distort_pattern_fills, cmd)?,
         bounds_margin: cur.bounds_margin,
         keep_stroke_weight: distort_appearance && switch_or(p, "keepStrokeWeight", cur.keep_stroke_weight, cmd)?,
+        corner_axes: cur.corner_axes,
     })
 }
 

@@ -588,6 +588,7 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
 pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
+    let sc = Scaling { start_corner_axes: true, ..sc };
     if objects {
         n.transform(xf, sc);
         return super::pixelgrid::keep_pixel_aligned(n, sc);
@@ -675,6 +676,7 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
+    let sc = Scaling { start_corner_axes: true, ..sc };
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
         n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
     } else {

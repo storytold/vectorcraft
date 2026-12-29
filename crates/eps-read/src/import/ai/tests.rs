@@ -22025,6 +22025,7 @@ fn an_envelope_reads_its_options_and_fidelity() {
                 distort_pattern_fills: false,
                 bounds_margin: [0.0; 4],
                 keep_stroke_weight: false,
+                corner_axes: None,
             },
         ),
         (
@@ -22038,6 +22039,7 @@ fn an_envelope_reads_its_options_and_fidelity() {
                 distort_pattern_fills: true,
                 bounds_margin: [0.0; 4],
                 keep_stroke_weight: false,
+                corner_axes: None,
             },
         ),
         (
@@ -22051,6 +22053,7 @@ fn an_envelope_reads_its_options_and_fidelity() {
                 distort_pattern_fills: true,
                 bounds_margin: [0.0; 4],
                 keep_stroke_weight: false,
+                corner_axes: None,
             },
         ),
     ] {

@@ -293,7 +293,13 @@ impl Piece for Cell<'_> {
 /// [`TOLERANCE`] unless the surface takes too much work to measure that closely. `None` for a
 /// surface not made of patches (a warp from before [`super::super::WARP_NET`], and a malformed mesh or
 /// top object) and for one that is not finite.
-pub(in crate::live) fn surface_extent(kind: &EnvelopeKind, src: Rect, frame: Affine, us: [f64; 2], vs: [f64; 2]) -> Option<Rect> {
+pub(in crate::live) fn surface_extent(
+    kind: &EnvelopeKind,
+    src: Rect,
+    (frame, corner_frame): (Affine, Option<Affine>),
+    us: [f64; 2],
+    vs: [f64; 2],
+) -> Option<Rect> {
     if !us.iter().chain(&vs).all(|x| x.is_finite()) {
         return None;
     }
@@ -317,7 +323,7 @@ pub(in crate::live) fn surface_extent(kind: &EnvelopeKind, src: Rect, frame: Aff
             patches_extent(down, across, us, vs, |r, c| smooth_net(down, across, points, r, c))
         }
         EnvelopeKind::TopObject { path, corners } => {
-            let sides = Sides::new(&Coons::from_top_object(path, *corners)?, us, vs);
+            let sides = Sides::new(&Coons::from_top_object_in(path, *corners, corner_frame)?, us, vs);
             let whole = || std::iter::once(Cell { sides: &sides, across: [0, sides.us.len() - 1], down: [0, sides.vs.len() - 1] });
             extent(whole)
         }
@@ -334,7 +340,7 @@ mod tests {
     /// the whole side among them. The lines between the patches of a mesh of 2 by 3 are at sixths, and
     /// handles can give the surface a peak with a corner there, which even places miss.
     fn sampled(kind: &EnvelopeKind, src: Rect, us: [f64; 2], vs: [f64; 2], n: usize) -> Rect {
-        let surface = surface_of(kind, src, Affine::IDENTITY);
+        let surface = surface_of(kind, src, Affine::IDENTITY, None);
         let places = |[from, to]: [f64; 2]| -> Vec<f64> {
             let sixths = (0..=6).map(|k| f64::from(k) / 6.0).filter(|x| (from..=to).contains(x));
             (0..=n).map(|i| from + (to - from) * (i as f64 / n as f64)).chain(sixths).collect()
@@ -347,7 +353,7 @@ mod tests {
     /// most `past` farther.
     fn assert_close(what: &str, kind: &EnvelopeKind, us: [f64; 2], vs: [f64; 2], past: f64) {
         let src = Rect::new(0.0, 0.0, 100.0, 60.0);
-        let got = surface_extent(kind, src, Affine::IDENTITY, us, vs).unwrap();
+        let got = surface_extent(kind, src, (Affine::IDENTITY, None), us, vs).unwrap();
         let want = sampled(kind, src, us, vs, 400);
         assert!(got.inflate(1e-9, 1e-9).contains_rect(want), "{what}: {got:?} does not hold {want:?}");
         assert!(want.inflate(past, past).contains_rect(got), "{what}: {got:?} is far past {want:?}");
@@ -402,7 +408,7 @@ mod tests {
         let corners = [0, n as u32, n as u32 + 1, 2 * n as u32 + 1];
         let path = PathData { subpaths: vec![SubPath::polyline(&outline, true)] };
         let kind = EnvelopeKind::TopObject { path, corners: Some(corners) };
-        let got = surface_extent(&kind, Rect::new(0.0, 0.0, 100.0, 60.0), Affine::IDENTITY, [0.0, 1.0], [0.0, 1.0]).unwrap();
+        let got = surface_extent(&kind, Rect::new(0.0, 0.0, 100.0, 60.0), (Affine::IDENTITY, None), [0.0, 1.0], [0.0, 1.0]).unwrap();
         let want = Rect::new(0.0, -0.3, 100.0, 60.3);
         assert!(got.inflate(1e-6, 1e-6).contains_rect(want) && want.inflate(0.01, 0.01).contains_rect(got), "{got:?}, not {want:?}");
     }
@@ -435,7 +441,7 @@ mod tests {
     fn a_surface_that_is_not_finite_has_no_box() {
         let mut points = uneven_grid();
         let kind = |points: &[Point]| EnvelopeKind::Mesh { rows: 2, cols: 3, points: points.to_vec(), handles: vec![] };
-        let measure = |points: &[Point], us| surface_extent(&kind(points), Rect::new(0.0, 0.0, 1.0, 1.0), Affine::IDENTITY, us, [0.0, 1.0]);
+        let measure = |points: &[Point], us| surface_extent(&kind(points), Rect::new(0.0, 0.0, 1.0, 1.0), (Affine::IDENTITY, None), us, [0.0, 1.0]);
         assert!(measure(&points, [0.0, 1.0]).is_some());
         assert_eq!(measure(&points, [0.0, f64::INFINITY]), None);
         points[5].y = f64::NAN;

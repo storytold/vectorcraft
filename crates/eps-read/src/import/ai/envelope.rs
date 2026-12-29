@@ -428,6 +428,7 @@ pub(super) fn options(o: &Obj) -> Option<(EnvelopeOptions, f64)> {
         distort_linear_gradients: bit(2),
         bounds_margin: [0.0; 4],
         keep_stroke_weight: bit(0) && matches!(o.get(KEEP_STROKE_WEIGHT_KEY), Some([V::Num(on), V::Name(ty)]) if *on == 1.0 && ty == "Bool"),
+        corner_axes: None,
     };
     Some((options, fidelity))
 }
