@@ -1042,7 +1042,6 @@ fn an_image_holds_the_brush_art_of_a_stroke() {
     }
 }
 
-/// The image of a Rasterize on white has no room for the brush art of a line at 0% opacity.
 /// A 1 pt line under a round 40 pt nib measures as the 40 pt wide brush art that it paints, on its own,
 /// in a group and in the art of a symbol instance. A shadow of the stroke or of the line falls from that
 /// brush art, and adding one to the group or the instance moves its bottom edge as far.
@@ -1237,6 +1236,7 @@ fn a_turned_image_of_a_brushed_stroke_is_measured_as_it_lies() {
     assert_measured_as_painted(d.clone(), turned(0), 1.5, "a turned image of a brushed line");
 }
 
+/// The image of a Rasterize on white has no room for the brush art of a line at 0% opacity.
 #[test]
 fn an_image_leaves_out_brush_art_at_zero_object_opacity() {
     let mut d = doc();

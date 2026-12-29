@@ -240,8 +240,17 @@ pub fn shown_bounds_of(doc: &Document, brushes: &BrushBoxes, ids: &[NodeId], pre
     if !preview {
         return doc.bounds_of(ids, false);
     }
-    let symbols = doc.symbol_boxes();
-    let drawn = Drawn::with_brushes(&symbols, brushes.renew());
+    union_as_drawn(&Drawn::with_brushes(&doc.symbol_boxes(), brushes.renew()), doc, ids)
+}
+
+/// [`bounds_of`] with `preview`, where a brushed stroke is measured by its width: a hit test finds it
+/// there ([`vectorcraft_doc::hit::painted_stroke_hit`]), and not on the art that its brush draws.
+pub fn hit_bounds_of(doc: &Document, ids: &[NodeId]) -> Option<Rect> {
+    union_as_drawn(&Drawn::new(&doc.symbol_boxes()), doc, ids)
+}
+
+/// The visual bounds of `ids` as `drawn` measures them, with what their raster effects paint.
+fn union_as_drawn(drawn: &Drawn, doc: &Document, ids: &[NodeId]) -> Option<Rect> {
     ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| {
         let b = drawn.next().bounds_in(n, Affine::IDENTITY);
         union_opt(acc, drawn.with_raster_reach(n, Affine::IDENTITY, b, &|c| drawn.bounds_in(c, Affine::IDENTITY)))

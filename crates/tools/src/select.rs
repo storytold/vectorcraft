@@ -1348,8 +1348,9 @@ pub fn stored_selection_box(cx: &ToolContext) -> Option<OrientedBox> {
 
 /// The bounds a hit test can find the objects in that a click selects for the selected art
 /// ([`top_holder`]): their reach (a blend's spine included), their visual bounds as drawn
-/// (strokes and effects included, whatever Use Preview Bounds says) and their geometric bounds
-/// (where Outline view hits the paths), together, kept for each view mode.
+/// (strokes and effects included, whatever Use Preview Bounds says, and brushed strokes by their
+/// width, as a hit test finds them) and their geometric bounds (where Outline view hits the paths),
+/// together, kept for each view mode.
 fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
     let outline = cx.selection_hit_options().outline;
     remembered(
@@ -1377,7 +1378,7 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
                 tops.into_iter().map(|id| (id, drawn_transform(cx.doc, id))).partition(|(_, m)| *m == Affine::IDENTITY);
             let plain: Vec<_> = plain.into_iter().map(|(id, _)| id).collect();
             let reach = plain.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
-            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, true);
+            let drawn = vectorcraft_effects::preview::hit_bounds_of(cx.doc, &plain);
             let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, false);
             let mapped = mapped.into_iter().filter_map(|(id, m)| {
                 let node = cx.doc.node(id)?;

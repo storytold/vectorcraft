@@ -1151,7 +1151,7 @@ fn fitted_size(
                 let follows = follows.filter(|_| preview_fit && roots().any(|n| effects::preview::shows_brush_art(&symbols, n)));
                 let sample = |sx, sy| measure(sx, sy).map(|b| follows.map_or(b, |axis| with_side(b, axis, size[axis].abs())));
                 let fit = fit_drawn_size(sample, refi, size, v, free, oversized, closed);
-                if follows.is_some() { fit.and_then(|(sx, sy, _)| Some((sx, sy, craft_geom::reference_point(measure(sx, sy)?, refi)))) } else { fit }
+                referenced_as_drawn(fit, follows.is_some(), &measure, refi)
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
             } else {
@@ -1600,6 +1600,14 @@ fn refit_drawn_box(
         }
     }
     Some(best)
+}
+
+/// The scales and the reference point of `fit`. When one side `follows` the other, the fit measured
+/// that side with a set length, so the point is taken from the box that `measure` gives at those scales.
+fn referenced_as_drawn(fit: Option<(f64, f64, Point)>, follows: bool, measure: BoundsMeasure<'_>, refi: usize) -> Option<(f64, f64, Point)> {
+    let (sx, sy, at) = fit?;
+    let at = if follows { craft_geom::reference_point(measure(sx, sy)?, refi) } else { at };
+    Some((sx, sy, at))
 }
 
 /// `b` with the width (`axis` 0) or the height (`axis` 1) `side`.

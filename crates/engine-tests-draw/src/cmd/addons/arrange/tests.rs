@@ -1474,6 +1474,29 @@ fn group_rows_makes_columns_and_joins_rows_an_object_spans() {
     assert_eq!(children(&s, groups[0]), [p, q, bridge]);
 }
 
+/// The row of a brushed line holds the art that its brush draws and the shadows in that art. A square
+/// 40 points below the line joins it when the dots of the brush have shadows that far down.
+#[test]
+fn group_rows_counts_the_shadows_in_brush_art() {
+    for (shadowed, grouped) in [(false, 0), (true, 2)] {
+        let mut s = session();
+        let dot = rect(&mut s, 0.0, 250.0, 10.0, 10.0);
+        if shadowed {
+            let params = json!({"x": 0, "y": 50, "blur": 0});
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": params, "ids": [dot.0]})).unwrap();
+        }
+        select(&mut s, &[dot]);
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Dots"})).unwrap();
+        let line = NodeId(s.execute("path.create", &json!({"d": "M100 100 L200 100"})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[line]);
+        s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+        let square = rect(&mut s, 250.0, 140.0, 20.0, 20.0);
+        select(&mut s, &[line, square]);
+        let r = s.execute("addon.arrange.groupRows", &json!({"direction": "row"})).unwrap();
+        assert_eq!(r["grouped"], json!(grouped), "shadowed {shadowed}");
+    }
+}
+
 #[test]
 fn group_rows_keeps_layers_and_artboards_apart_and_measures_visual_bounds() {
     let mut s = session();
