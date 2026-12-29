@@ -731,7 +731,8 @@ mod tests {
         let mut prepared = 0;
         report.in_instance(first.id, |report| {
             for _ in 0..2 {
-                report.prepare_mask(&mask, |_| {
+                report.prepare_mask(&mask, |report| {
+                    report.record_blend_loss(&doc, &piece, &image(72.0));
                     prepared += 1;
                     None
                 });

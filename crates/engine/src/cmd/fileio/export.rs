@@ -1332,7 +1332,8 @@ fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Re
     let shape = if plain {
         clip.visual_bounds_with(symbols)
     } else {
-        vectorcraft_render::effects::clip_outline(clip).map(|(outline, _)| kurbo::Shape::bounding_box(&outline))
+        // `None` for an outline without segments, whose bounding box would be a point at the origin.
+        vectorcraft_render::effects::clip_outline(clip).and_then(|(outline, _)| craft_geom::path::drawn_curve_bounds(&outline, false))
     };
     let Some(shape) = shape else { return vec![] };
     let meets = |r: &&craft_geom::Rect| shape.x0 <= r.x1 && r.x0 <= shape.x1 && shape.y0 <= r.y1 && r.y0 <= shape.y1;
@@ -1361,10 +1362,15 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             }
             ArtboardCrop::Artwork | ArtboardCrop::Shown => false,
         };
+        // A path or compound path without bounds has no anchors, or its effects leave none, and shows nothing.
+        let unmeasured_shows = !(matches!(crop, ArtboardCrop::Shown) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
         if matches!(crop, ArtboardCrop::Shown) && reshaped(n) {
-            return renderer.effect_bounds(symbols, n).is_none_or(brushed) || painted();
+            return renderer.effect_bounds(symbols, n).map_or(unmeasured_shows, brushed) || painted();
         }
-        n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared()
+        n.visual_bounds_with(symbols).map_or(unmeasured_shows, brushed)
+            || renderer.effect_bounds(symbols, n).is_some_and(brushed)
+            || painted()
+            || prepared()
     }
     /// Whether geometry effects can draw `n` elsewhere than its own bounds. A clip group without effects of
     /// its own keeps the region that its clipping path gives, and its members are looked at one by one.
@@ -1454,7 +1460,8 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
 
 /// A Transform effect moves the mask of its object along, so the mask art of an object that it brings
 /// onto the artboard counts although it lies beside the artboard itself. The mask of a clip group shows
-/// past the clipping path when the path paints on the artboard, and only inside it otherwise.
+/// past the clipping path when the path paints on the artboard, and only inside it otherwise. An object
+/// that its effects leave nothing of shows no mask.
 #[test]
 fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths() {
     use craft_geom::{Rect, shapes};
@@ -1479,19 +1486,25 @@ fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths()
     moved.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -180}), visible: true }];
     assert!(mask_counts(doc, moved, 205.0), "the mask of an object that an effect moves onto the artboard");
 
-    for (paint, visible, by, counts) in [
-        (Paint::solid(Color::BLACK), true, 0, true),
-        (Paint::None, true, 0, false),
-        (Paint::solid(Color::BLACK), false, 0, false),
-        (Paint::solid(Color::BLACK), true, 200, false),
+    let emptied = || Effect { id: "path.offsetPath".into(), params: json!({"offset": -60}), visible: true };
+    let mut doc = Document::new(100.0, 100.0);
+    let mut nothing = square(&mut doc, 10.0, black());
+    nothing.appearance.effects = vec![emptied()];
+    assert!(!mask_counts(doc, nothing, 60.0), "the mask of an object that an effect leaves nothing of");
+
+    let moved_away = Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true };
+    for (paint, visible, effect, counts) in [
+        (Paint::solid(Color::BLACK), true, None, true),
+        (Paint::None, true, None, false),
+        (Paint::solid(Color::BLACK), false, None, false),
+        (Paint::solid(Color::BLACK), true, Some(moved_away), false),
+        (Paint::solid(Color::BLACK), true, Some(emptied()), false),
     ] {
         let mut doc = Document::new(100.0, 100.0);
-        let what = format!("a clipping path with {paint:?}, visible {visible}, moved by {by} pt");
+        let what = format!("a clipping path with {paint:?}, visible {visible}, with {effect:?}");
         let mut clip = square(&mut doc, 10.0, Appearance::basic(paint, Paint::None, 0.0));
         clip.visible = visible;
-        if by != 0 {
-            clip.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true }];
-        }
+        clip.appearance.effects.extend(effect);
         let member = square(&mut doc, 12.0, black());
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
         assert_eq!(mask_counts(doc, group, 60.0), counts, "{what}");

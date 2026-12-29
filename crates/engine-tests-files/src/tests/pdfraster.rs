@@ -692,7 +692,12 @@ fn pdf_resolution_cap_names_only_the_strips_inside_the_clipping_path() {
 fn pdf_resolution_cap_names_the_pattern_of_a_clipping_path_only_when_the_path_is_visible() {
     use vectorcraft_doc::PatternDef;
 
-    for (visible, by, artboard, shown) in [(true, 0, 0, true), (false, 0, 0, false), (true, 200, 0, false), (true, 200, 1, true)] {
+    let moved = || Some(Effect { id: "distort.transform".into(), params: json!({"moveV": 200}), visible: true });
+    let emptied = Effect { id: "path.offsetPath".into(), params: json!({"offset": -60}), visible: true };
+    for (visible, effect, artboard, shown) in
+        [(true, None, 0, true), (false, None, 0, false), (true, moved(), 0, false), (true, moved(), 1, true), (true, Some(emptied), 0, false)]
+    {
+        let what = format!("a clipping path with {effect:?}, visible {visible}, on artboard {artboard}");
         let mut d = two_wide_artboards();
         let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
         let id = strip.id;
@@ -702,13 +707,11 @@ fn pdf_resolution_cap_names_the_pattern_of_a_clipping_path_only_when_the_path_is
         let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
         clip.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
         clip.visible = visible;
-        if by != 0 {
-            clip.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveV": by}), visible: true }];
-        }
+        clip.appearance.effects.extend(effect);
         let member = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
         let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
         add(&mut d, group);
-        assert_eq!(capped_objects(&d, &[artboard], [id]), [shown], "a clipping path moved by {by} pt, visible {visible}, on artboard {artboard}");
+        assert_eq!(capped_objects(&d, &[artboard], [id]), [shown], "{what}");
     }
 }
 
@@ -744,16 +747,19 @@ fn pdf_resolution_cap_names_a_moved_object_only_on_the_artboard_it_moves_to() {
 }
 
 /// A clip group shows its members inside the outline its clipping path's effects produce, whether
-/// the clipping path is a path or a group. An empty outline shows no members.
+/// the clipping path is a path or a group. An empty outline shows no members, also not one that lies at
+/// the origin.
 #[test]
 fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_clipping_path() {
-    for (y, grouped, effect, params, shown) in [
-        (20.0, false, "distort.transform", json!({"moveV": 0}), [true, false]),
-        (20.0, false, "distort.transform", json!({"moveV": 200}), [false, false]),
-        (220.0, false, "distort.transform", json!({"moveV": 200}), [false, true]),
-        (20.0, false, "path.offsetPath", json!({"offset": -60}), [false, false]),
-        (20.0, true, "distort.transform", json!({"moveV": 200}), [false, false]),
-        (220.0, true, "distort.transform", json!({"moveV": 200}), [false, true]),
+    for ((x, y), grouped, effect, params, shown) in [
+        ((20.0, 20.0), false, "distort.transform", json!({"moveV": 0}), [true, false]),
+        ((20.0, 20.0), false, "distort.transform", json!({"moveV": 200}), [false, false]),
+        ((20.0, 220.0), false, "distort.transform", json!({"moveV": 200}), [false, true]),
+        ((0.0, 0.0), false, "distort.transform", json!({"moveV": 0}), [true, false]),
+        ((0.0, 0.0), false, "path.offsetPath", json!({"offset": -60}), [false, false]),
+        ((20.0, 20.0), false, "path.offsetPath", json!({"offset": -60}), [false, false]),
+        ((20.0, 20.0), true, "distort.transform", json!({"moveV": 200}), [false, false]),
+        ((20.0, 220.0), true, "distort.transform", json!({"moveV": 200}), [false, true]),
     ] {
         let mut d = two_wide_artboards();
         let mut clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 100.0), Color::BLACK);
@@ -761,7 +767,7 @@ fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_cl
             clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
         }
         clip.appearance.effects = vec![Effect { id: effect.into(), params: params.clone(), visible: true }];
-        let strip = with(rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK), hard_blur());
+        let strip = with(rect(&mut d, Rect::new(x, y, x + 1200.0, y + 2.0), Color::BLACK), hard_blur());
         let id = strip.id;
         let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(strip)], clip: true });
         add(&mut d, group);
@@ -770,7 +776,7 @@ fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_cl
             add(&mut d, beside);
         }
         let named = [0, 1].map(|artboard| capped_objects(&d, &[artboard], [id]) == [true]);
-        assert_eq!(named, shown, "a strip at {y} pt and a clipping path with {effect} {params}, grouped {grouped}");
+        assert_eq!(named, shown, "a strip at ({x}, {y}) pt and a clipping path with {effect} {params}, grouped {grouped}");
     }
 }
 
