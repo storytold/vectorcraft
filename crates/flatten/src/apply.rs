@@ -2080,6 +2080,16 @@ fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
     effects::preview::clip_region_box(path).map(|region| region.intersect(shown))
 }
 
+/// Where the fill of the clipping path of clip group or clipping layer `n` can show: anywhere when `n`
+/// has effects, which can move it. `None` for a path without a fill and for one that clips to nothing.
+fn shown_clip_fill(n: &Node) -> Option<Rect> {
+    if !clip_fills(n) {
+        return None;
+    }
+    let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+    if has_effects(n) { Some(anywhere) } else { bounds_in_clip(n, anywhere) }
+}
+
 /// The bounds of the area inside clipping path `clip`. `None` when it encloses no area, which hides the
 /// art it clips. A path too complex to measure counts as one with an area.
 fn clip_area_bounds(clip: &Node) -> Option<Rect> {
@@ -2176,18 +2186,9 @@ fn over_fills_and_apart(
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let all: Vec<Vec<NodeId>> = g.iter().map(|&i| clip_ancestors(src, roots[i])).collect();
     let common: Vec<NodeId> = all.last()?.iter().copied().filter(|c| all.iter().all(|theirs| theirs.contains(c))).collect();
-    let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-    // Where the fill of each clipping path is, `None` for a path without one and for a fill that shows
-    // nowhere, as the path clips to nothing. Effects can move it.
+    // Where the fill of each clipping path can show, with 1 pt for antialiasing.
     let mut fills: HashMap<NodeId, Option<Rect>> = HashMap::new();
-    let mut fill_of = |id: NodeId| {
-        *fills.entry(id).or_insert_with(|| {
-            let n = src.node(id).filter(|n| clip_fills(n))?;
-            let shown = if has_effects(n) { anywhere } else { bounds_in_clip(n, anywhere)? };
-            // 1 pt for antialiasing.
-            Some(shown.inflate(1.0, 1.0))
-        })
-    };
+    let mut fill_of = |id: NodeId| *fills.entry(id).or_insert_with(|| src.node(id).and_then(shown_clip_fill).map(|shown| shown.inflate(1.0, 1.0)));
     let mut covered: Option<Rect> = None;
     let (mut over, mut apart) = (vec![], vec![]);
     for (&i, mine) in g.iter().zip(&all) {
@@ -6627,8 +6628,8 @@ fn lend_swatches(d: &mut Document, plan: &Plan) {
 /// that no clip group or clipping layer clips unless it clips every object of `roots`, else the
 /// topmost one. The group stays with the topmost object rather than move to a layer that prints,
 /// shows or is a template where the topmost object's layer differs, below a clip group or clipping
-/// layer that holds one of `roots` and whose clipping path has a fill, which would then cover it, or
-/// out from a layer or group with opacity, a blend mode or isolation.
+/// layer that holds one of `roots` and whose clipping path has a fill that shows ([`shown_clip_fill`]),
+/// which would then cover it, or out from a layer or group with opacity, a blend mode or isolation.
 fn place_of(d: &Document, roots: &[NodeId]) -> Option<NodeId> {
     let top = roots.last().copied()?;
     if !clips_count() || roots.len() < 2 {
@@ -6639,7 +6640,9 @@ fn place_of(d: &Document, roots: &[NodeId]) -> Option<NodeId> {
     // group in a place below an object that it holds.
     let common: Vec<NodeId> = all.last().into_iter().flatten().copied().filter(|c| all.iter().all(|theirs| theirs.contains(c))).collect();
     let shared = |mine: &[NodeId]| mine.iter().all(|c| common.contains(c));
-    let in_fill = |mine: &[NodeId]| mine.iter().any(|c| !common.contains(c) && d.node(*c).is_some_and(clip_fills));
+    let mut fills: HashMap<NodeId, bool> = HashMap::new();
+    let mut fill_shows = |id: NodeId| *fills.entry(id).or_insert_with(|| d.node(id).and_then(shown_clip_fill).is_some());
+    let mut in_fill = |mine: &[NodeId]| mine.iter().any(|c| !common.contains(c) && fill_shows(*c));
     // Out of a layer or group with opacity, a blend mode or isolation, the group would lose it.
     let leaves_compositing = |r: NodeId| own_layers(d, top, Some(r)).iter().any(|a| !draws_as_is(a));
     let state = layer_state(d, top);
@@ -10498,6 +10501,10 @@ mod tests {
             }
             let reaches = [150.0, 0.0, 50.0].map(|at| Some(Rect::new(at, at, at + 10.0, at + 10.0)));
             assert_eq!(over_fills_and_apart(&d, &roots, &reaches, &[0, 1, 2], &[]), split, "inset by {inset}");
+            assert_eq!(inside_and_under(&d, &roots, &reaches, &[0, 1, 2], &[]), split, "inset by {inset}");
+            // The flat art takes the place of the lowest object when no fill is over that place.
+            let place = if split.is_some() { roots[2] } else { roots[0] };
+            assert_eq!(place_of(&d, &roots), Some(place), "inset by {inset}");
         }
     }
 }
