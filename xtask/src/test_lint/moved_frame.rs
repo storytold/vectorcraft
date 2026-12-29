@@ -36,10 +36,11 @@ use std::collections::HashSet;
 use super::flow::{
     Callable, Source, Span, arguments, binding, callables, called, calls_of, locals, path_start, plain_let, receiver, source, unborrowed, whole_call,
 };
+use super::name_scopes::{Arm, binders};
 use super::{
-    File, Hit, Rule, annotation_start, block_close, bracket_depth, calls_at, contains, guard_arg_count, in_regions, is_assert_macro, is_assignment,
-    is_ident, let_body, let_pattern_end, loop_body, macro_calls, matching, name_at, norm, pattern_names, skip_turbofish, skip_ws, split_args,
-    statement_end, words,
+    File, Hit, Rule, annotation_start, block_close, bracket_depth, calls_at, conditional_let, contains, guard_arg_count, in_regions, inner_binding,
+    is_assert_macro, is_assignment, is_ident, let_body, let_pattern_end, loop_body, macro_calls, matching, name_at, norm, pattern_names,
+    skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
 /// Calls that make the outline of a rectangle.
@@ -266,7 +267,18 @@ struct Compared {
 
 /// A statement that [`assertion`] reads.
 enum Step {
-    Let(usize),
+    /// A `let`, with the end of its value and the end of the code that has its names.
+    Let {
+        at: usize,
+        value_end: usize,
+        end: usize,
+    },
+    /// The pattern of a match arm or a parameter of a closure, with the value that it takes, if it is known.
+    Bind {
+        pattern: Span,
+        value: Span,
+        end: usize,
+    },
     For {
         at: usize,
         pattern: Span,
@@ -293,7 +305,8 @@ fn assertion(m: &[u8], rect: &str, holders: &[String], reach: &Reach) -> Option<
     for (at, step) in steps(m, reach) {
         followed.restore(at);
         match step {
-            Step::Let(start) => followed.read_let(start, at),
+            Step::Let { at, value_end, end } => followed.read_let(at, value_end, end),
+            Step::Bind { pattern, value, end } => followed.bind_pattern(pattern, value, end),
             Step::For { at: start, pattern, list } => followed.read_for(start, at, pattern, list),
             Step::Call(receiver, args) => followed.read_call(receiver, &args),
             Step::Assert(taken, equality) => {
@@ -331,10 +344,9 @@ struct Followed<'a> {
 }
 
 impl Followed<'_> {
-    fn read_let(&mut self, at: usize, ready: usize) {
-        let end = block_close(self.m, ready + 1);
+    fn read_let(&mut self, at: usize, value_end: usize, end: usize) {
         if let Some((name, (from, _))) = plain_let(self.m, at) {
-            let value = (from.min(ready), ready);
+            let value = (from.min(value_end), value_end);
             let before = reads_before_xf(self.m, value);
             let difference = !before && (self.is_difference(value) || self.takes_difference(value));
             let is_rect = !difference && carries(self.m, value, &self.rects);
@@ -356,9 +368,9 @@ impl Followed<'_> {
         }
         // `let Some(bounds) = n.geometric_bounds() else { … };`
         let pattern = at + "let".len();
-        let split = let_pattern_end(self.m, pattern).min(ready);
+        let split = let_pattern_end(self.m, pattern).min(value_end);
         if pattern < split {
-            let value = (skip_ws(self.m, split + 1).min(ready), ready);
+            let value = (skip_ws(self.m, split + 1).min(value_end), value_end);
             self.bind_pattern((pattern, split), value, end);
         }
     }
@@ -506,13 +518,20 @@ impl Followed<'_> {
         self.through.push(at);
     }
 
-    /// Binds the names in the pattern to the holders the value reads.
+    /// Binds the names in the pattern to the holders the value reads, each part of a tuple on its own.
     fn bind_pattern(&mut self, (from, to): Span, value: Span, end: usize) {
-        // `if let NodeKind::Text(t) = &mut n.kind { … }` around the change gives the type itself.
-        let is_type = (value.1..end).contains(&self.reach.made) && contains(&self.m[value.0..value.1], b".kind");
-        let holder = (is_type || !reads_before_xf(self.m, value)) && self.has_holder(value);
-        let pattern = String::from_utf8_lossy(&self.m[from..annotation_start(self.m, from, to)]);
-        for name in pattern_names(&pattern) {
+        let m = self.m;
+        let pattern = (from, annotation_start(m, from, to));
+        let (names, values) = (parts(m, pattern), parts(m, value));
+        let pairs = if names.len() == values.len() { names.into_iter().zip(values).collect() } else { vec![(pattern, value)] };
+        let mut bound: Vec<(String, bool)> = vec![];
+        for (pattern, value) in pairs {
+            // `if let NodeKind::Text(t) = &mut n.kind { … }` around the change gives the type itself.
+            let is_type = (value.1..end).contains(&self.reach.made) && contains(&m[value.0..value.1], b".kind");
+            let holder = (is_type || !reads_before_xf(m, value)) && self.has_holder(value);
+            bound.extend(pattern_names(&String::from_utf8_lossy(&m[pattern.0..pattern.1])).map(|name| (name, holder)));
+        }
+        for (name, holder) in bound {
             self.shadow(&name, end);
             if holder {
                 self.holders.insert(name);
@@ -543,8 +562,15 @@ impl Followed<'_> {
     }
 
     fn has_holder(&self, (from, to): Span) -> bool {
-        (from..to).contains(&self.reach.made) || locals(self.m, (from, to)).iter().any(|(_, name)| self.holders.contains(name))
+        (from..to).contains(&self.reach.made)
+            || locals(self.m, (from, to)).iter().any(|(at, name)| self.holders.contains(name) && !is_bound_within(self.m, from, *at, name))
     }
+}
+
+/// Whether a closure, an arm or a loop after `from` gives the name at `at` to something else, as `any(|n| n == frame)`
+/// does with `n`.
+fn is_bound_within(m: &[u8], from: usize, at: usize, name: &str) -> bool {
+    inner_binding(m, name, at).is_some_and(|binding| binding >= from)
 }
 
 fn reads_before_xf(m: &[u8], (from, to): Span) -> bool {
@@ -601,19 +627,56 @@ fn name_of(m: &[u8], from: usize) -> Option<String> {
     (from < to).then(|| String::from_utf8_lossy(&m[from..to]).into_owned())
 }
 
-/// Where the names of a `let` come into scope.
-fn let_ready(m: &[u8], at: usize) -> Option<usize> {
-    let head = m[..at].trim_ascii_end();
-    let conditional =
-        [b"if".as_slice(), b"while"].iter().any(|word| head.strip_suffix(*word).is_some_and(|before| !before.last().copied().is_some_and(is_ident)));
-    if conditional { let_body(m, at + "let".len()).map(|(_, open, _)| open) } else { Some(statement_end(m, at)) }
+/// The `let` at `at`, with the place where its names come into scope.
+fn let_step(m: &[u8], at: usize) -> Option<(usize, Step)> {
+    if !conditional_let(m, at) {
+        let ready = statement_end(m, at);
+        return Some((ready, Step::Let { at, value_end: ready, end: block_close(m, at) }));
+    }
+    let binders = binders(m);
+    // `Some(a) if let Some(b) = next(a) => …`
+    let guarded = binders.arms().iter().find(|arm| arm.guard <= at && at < arm.arrow).map(|arm| (arm.arrow, arm.end));
+    let (ready, end) = guarded.or_else(|| let_body(m, at + "let".len()).map(|(_, open, close)| (open, close)))?;
+    // The value ends at the `&&` before the next condition.
+    let value = (let_pattern_end(m, at + "let".len()) + 1).min(ready);
+    let mut ends = boolean_parts(m, (value, ready)).into_iter().map(|(_, end)| end);
+    let value_end = ends.find(|&end| !m[value..end].trim_ascii().is_empty()).unwrap_or(ready);
+    Some((ready, Step::Let { at, value_end, end }))
 }
 
-/// The `let`s and the `for`s after the start of `reach`, and its assertions and calls, in their order.
+/// The match arms and the parameters of closures in the code, each with the place where its names come into
+/// scope.
+fn bindings(m: &[u8], (from, to): Span) -> Vec<(usize, Step)> {
+    let binders = binders(m);
+    let within = |at: usize| from <= at && at < to;
+    let mut found: Vec<(usize, Step)> = vec![];
+    for arm in binders.arms().iter().filter(|arm| within(arm.arrow)) {
+        found.push((arm.arrow, Step::Bind { pattern: (arm.start, arm.guard), value: matched(m, arm, from), end: arm.end }));
+    }
+    for closure in binders.closures().iter().filter(|closure| within(closure.open)) {
+        let Some(end) = closure.end else { continue };
+        for pattern in split_args(m, closure.open + 1, closure.close) {
+            found.push((closure.close, Step::Bind { pattern, value: (closure.open, closure.open), end }));
+        }
+    }
+    found
+}
+
+/// What the `match` of the arm reads, or nothing when it starts before `from`.
+fn matched(m: &[u8], arm: &Arm, from: usize) -> Span {
+    let value = arm.owner.and_then(|(open, _)| {
+        let value = words(m, b"match", from, open).pop()? + "match".len();
+        loop_body(m, value).filter(|&(block, _)| block == open).map(|_| (value, open))
+    });
+    value.unwrap_or((arm.start, arm.start))
+}
+
+/// The bindings after the start of `reach`, and its assertions and calls, in their order.
 fn steps(m: &[u8], reach: &Reach) -> Vec<(usize, Step)> {
     let (from, to) = (reach.from + 1, reach.to);
-    let mut found: Vec<(usize, Step)> =
-        words(m, b"let", from, to).into_iter().filter_map(|at| Some((let_ready(m, at).filter(|&ready| ready < to)?, Step::Let(at)))).collect();
+    // The names of an arm come before those of a `let` in its guard.
+    let mut found = bindings(m, (from, to));
+    found.extend(words(m, b"let", from, to).into_iter().filter_map(|at| let_step(m, at)).filter(|&(ready, _)| ready < to));
     found.extend(words(m, b"for", from, to).into_iter().filter_map(|at| {
         let (pattern, list, block) = for_parts(m, at, to)?;
         Some((block + 1, Step::For { at, pattern, list }))
@@ -682,7 +745,7 @@ fn takes(m: &[u8], span: Span, known: &HashSet<String>) -> bool {
         let dot = skip_ws(m, at + name.len());
         let (from, to) = name_at(m, dot + 1);
         let reads_size = m.get(dot) == Some(&b'.') && SIZES.iter().any(|size| size.as_bytes() == &m[from..to]);
-        known.contains(name) && !reads_size
+        known.contains(name) && !reads_size && !is_bound_within(m, span.0, *at, name)
     })
 }
 
@@ -745,6 +808,14 @@ mod tests {
             "if let Some(n) = other() { assert_eq!(n, 0); }\nassert_eq!(drawn(&n), frame);",
             "while let Some(frame) = next() { use_frame(frame); }\nassert_eq!(drawn(&n), frame);",
             "let dx = drawn(&n).x0 - frame.x0;\n{ let dx = 1.0; }\nassert_eq!(dx, 0.0);",
+            "if ready && let Some(b) = n.geometric_bounds() { assert_eq!(b, frame); }",
+            "if let Some(b) = n.geometric_bounds() && n.kind == other { assert_eq!(b, frame); }",
+            "if ready && let Some(n) = other() { assert_eq!(n, 0); }\nassert_eq!(drawn(&n), frame);",
+            "match n.geometric_bounds() { Some(b) => assert_eq!(b, frame), None => {} }",
+            "match other() { Some(n) => assert_eq!(n, 0), None => {} }\nassert_eq!(drawn(&n), frame);",
+            "match 0 { _ if ready && let Some(b) = n.geometric_bounds() => assert_eq!(b, frame), _ => {} }",
+            "let (b, count) = (n.geometric_bounds(), 0);\nassert_eq!(b, Some(frame));",
+            "items().iter().for_each(|n| assert_eq!(n.id, 0));\nassert_eq!(drawn(&n), frame);",
         ] {
             assert_eq!(in_test(&format!("{AREA}{compared}")), 1, "{compared}");
         }
@@ -819,6 +890,13 @@ mod tests {
             "{ let n = other(); assert_eq!(drawn(&n), frame); }",
             "for n in items() { assert_eq!(drawn(&n), frame); }",
             "if let Some(n) = other() { assert_eq!(drawn(&n), frame); }",
+            "if ready && let Some(n) = other() { assert_eq!(drawn(&n), frame); }",
+            "if let Some(a) = other() && let Some(b) = n.geometric_bounds() { assert_eq!(a, frame); }",
+            "match other() { Some(n) => assert_eq!(drawn(&n), frame), None => {} }",
+            "match 0 { _ if let Some(n) = other() => assert_eq!(drawn(&n), frame), _ => {} }",
+            "match (other(), n.geometric_bounds()) { (Some(a), Some(b)) => assert_eq!(a, frame), _ => {} }",
+            "items().iter().for_each(|n| assert_eq!(drawn(n), frame));",
+            "assert!(items().iter().any(|n| drawn(n) == frame));",
             "let d = document();\n{ let mut d = document(); d.layers.push(Arc::new(n)); }\nassert_eq!(marks_in(&d), [frame]);",
             "assert!(!near(drawn(&n), frame));",
             "let back = shape(frame);\nassert_eq!(back.geometric_bounds(), Some(frame));",

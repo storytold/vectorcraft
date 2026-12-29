@@ -4,17 +4,17 @@
 //! `use vectorcraft_color::Color;` anywhere in the package. The build without the tests does not find it.
 //!
 //! The rule reads the packages in `crates` and `apps` that have a changed source file or a changed
-//! `Cargo.toml`, with all of their code. It reports the first `use` or path (`name::item`) of such a crate
-//! in each file, outside the tests and what a `cfg` keeps to test builds.
+//! `Cargo.toml`, with all of their code. It reports the first `use`, `extern crate` or path (`name::item`) of
+//! such a crate in each file, outside the tests and what a `cfg` keeps to test builds.
 //!
 //! These are not reported:
 //!
 //! - A crate that a `[dependencies]` table for some target has too, also as an optional one.
 //! - The package itself, which its programs use by its name and its tests can list with more features.
-//! - A path without a `::` in front, when a `use` or a `mod` around it gives its first name to something
+//! - A path without a `::` in front, when a `use` or a `mod` in its module gives its first name to something
 //!   else, as `use eframe::wgpu;` does. In a block with a `*` import from the package, a name that any of
 //!   its files gives to something else.
-//! - The code of a build script, an example and a fuzz target.
+//! - The code of a build script, an example and a fuzz target, and of a package in the folder of another one.
 //!
 //! The rule goes by the name that the manifest has for a dependency. It misses a crate whose library has
 //! another name than its package. It does not follow a `*` import to its module, so a file that uses the name
@@ -50,12 +50,12 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     sources.retain(|(path, src)| has_a_name(&names, path, src));
     let paths: Vec<String> = sources.iter().map(|(path, _)| path.clone()).collect();
     let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
-    Ok(hits(&sources, &names, &cfgs))
+    Ok(hits(&sources, &names, &cfgs, &read))
 }
 
 /// The hits in all of `sources`. `read` gives the text of a manifest.
 pub(super) fn all(sources: &[(String, String)], cfgs: &Cfgs, read: &dyn Fn(&str) -> Option<String>) -> Vec<Hit> {
-    hits(sources, &names(sources.iter().map(|(path, _)| crate_of(path)).collect(), read), cfgs)
+    hits(sources, &names(sources.iter().map(|(path, _)| crate_of(path)).collect(), read), cfgs, read)
 }
 
 /// The names of each of `packages` that has any.
@@ -92,10 +92,19 @@ fn has_a_name(names: &Names, path: &str, src: &str) -> bool {
     names.get(&crate_of(path)).is_some_and(|names| names.iter().any(|name| src.contains(name.as_str())))
 }
 
-fn hits(sources: &[(String, String)], names: &Names, cfgs: &Cfgs) -> Vec<Hit> {
-    let read: Vec<(&str, &str)> =
-        sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).filter(|(path, src)| has_a_name(names, path, src)).collect();
-    let code = parallel::map(&read, |&(path, src)| Code::of(path, src, cfgs.get(path).map(Vec::as_slice).unwrap_or_default()));
+/// Whether a folder between the package and the file has a manifest of its own, as `crates/plugins/example` does.
+fn is_of_inner_package(path: &str, read: &dyn Fn(&str) -> Option<String>) -> bool {
+    let package = crate_of(path).len();
+    path.match_indices('/').any(|(at, _)| at > package && read(&format!("{}/Cargo.toml", &path[..at])).is_some())
+}
+
+fn hits(sources: &[(String, String)], names: &Names, cfgs: &Cfgs, read: &dyn Fn(&str) -> Option<String>) -> Vec<Hit> {
+    let files: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(path, src)| (path.as_str(), src.as_str()))
+        .filter(|(path, src)| has_a_name(names, path, src) && !is_of_inner_package(path, read))
+        .collect();
+    let code = parallel::map(&files, |&(path, src)| Code::of(path, src, cfgs.get(path).map(Vec::as_slice).unwrap_or_default()));
     let code: Vec<Code> = code.into_iter().flatten().collect();
     let bound: HashSet<(&str, &str)> =
         code.iter().flat_map(|file| file.bound.iter().map(|(name, _)| (file.package.as_str(), name.as_str()))).collect();
@@ -107,7 +116,8 @@ fn hits(sources: &[(String, String)], names: &Names, cfgs: &Cfgs) -> Vec<Hit> {
     found
 }
 
-/// A `use`, with the first name of each path and whether it starts with `::`.
+/// A `use`, with the first name of each path and whether it starts with `::`. An `extern crate` counts as a
+/// `use` of `::name`.
 struct Import {
     span: Span,
     firsts: Vec<(String, bool)>,
@@ -126,13 +136,15 @@ struct Code<'a> {
     bound: Vec<(String, Span)>,
     /// The first name and the block of each `use` that ends with `*`.
     globs: Vec<(String, Span)>,
+    /// The braces of each `mod name { … }`, which the names around it do not reach into.
+    modules: Vec<Span>,
 }
 
 impl<'a> Code<'a> {
     /// `None` for a file that does not ship.
     fn of(path: &'a str, src: &'a str, cfgs: &[String]) -> Option<Code<'a>> {
         let m = shipped(&File::new(path, src), cfgs)?;
-        let mut code = Code { path, src, package: crate_of(path), m, imports: vec![], bound: vec![], globs: vec![] };
+        let mut code = Code { path, src, package: crate_of(path), m, imports: vec![], bound: vec![], globs: vec![], modules: vec![] };
         for at in words(&code.m, b"use", 0, code.m.len()) {
             let from = at + "use".len();
             // `impl Fn() + use<'a>` imports nothing.
@@ -145,8 +157,30 @@ impl<'a> Code<'a> {
             let name = String::from_utf8_lossy(&code.m[from..to]).into_owned();
             let block = code.block(at);
             code.bound.push((name, block));
+            let open = skip_ws(&code.m, to);
+            if let Some(close) = matching(&code.m, open).filter(|_| code.m[open] == b'{') {
+                code.modules.push((open, close));
+            }
+        }
+        for at in words(&code.m, b"crate", 0, code.m.len()) {
+            if code.m[..at].trim_ascii_end().ends_with(b"extern") {
+                code.extern_crate(at);
+            }
         }
         Some(code)
+    }
+
+    /// Reads the `extern crate name;` or `extern crate name as other;` with its `crate` at `at`.
+    fn extern_crate(&mut self, at: usize) {
+        let from = at + "crate".len();
+        let end = statement_end(&self.m, from);
+        let text = norm_words(&self.m[from..end]);
+        let (name, alias) = text.split_once(" as ").unwrap_or((&text, &text));
+        if alias != name {
+            let block = self.block(at);
+            self.bound.push((alias.to_owned(), block));
+        }
+        self.imports.push(Import { span: (at, end), firsts: vec![(name.to_owned(), true)] });
     }
 
     /// The block around `at`, or the whole file.
@@ -185,9 +219,10 @@ impl<'a> Code<'a> {
         let has = |&(from, to): &Span, at: usize| from <= at && at < to;
         // `use serde::prelude::*;` brings nothing that the package has.
         let is_own = |first: &str| matches!(first, "super" | "self" | "crate") || self.bound.iter().any(|(bound, _)| bound == first);
+        let reaches = |block: &Span, at: usize| has(block, at) && !self.modules.iter().any(|module| block.0 < module.0 && has(module, at));
         let is_other = |at: usize| {
-            self.bound.iter().any(|(bound, block)| bound == name && has(block, at))
-                || in_package && self.globs.iter().any(|(first, block)| has(block, at) && is_own(first))
+            self.bound.iter().any(|(bound, block)| bound == name && reaches(block, at))
+                || in_package && self.globs.iter().any(|(first, block)| reaches(block, at) && is_own(first))
         };
         let in_import = |at: usize| self.imports.iter().any(|import| has(&import.span, at));
         let mut places: Vec<usize> = self
@@ -235,11 +270,12 @@ mod tests {
     const MANIFEST: &str = "[package]\nname = \"vectorcraft-x\"\n\n[dependencies]\nserde = \"1\"\n\n[dev-dependencies]\n\
          vectorcraft-color = { workspace = true }\n";
 
-    /// The place and the line of each hit in `files`, in a package `crates/x` with the manifest above.
+    /// The place and the line of each hit in `files`, in a package `crates/x` with the manifest above. The folder
+    /// `inner` in it is a package too.
     fn hits_in(files: &[(&str, &str)]) -> Vec<(String, usize)> {
         let gated = Cfgs::from([("crates/x/src/gated.rs".to_owned(), vec!["test".to_owned()])]);
         let sources: Vec<(String, String)> = files.iter().map(|(path, src)| (format!("crates/x/{path}"), (*src).to_owned())).collect();
-        let read = |path: &str| (path == "crates/x/Cargo.toml").then(|| MANIFEST.to_owned());
+        let read = |path: &str| ["crates/x/Cargo.toml", "crates/x/inner/Cargo.toml"].contains(&path).then(|| MANIFEST.to_owned());
         all(&sources, &gated, &read).into_iter().map(|hit| (hit.path["crates/x/".len()..].to_owned(), hit.line)).collect()
     }
 
@@ -253,6 +289,9 @@ mod tests {
             "\nuse vectorcraft_color::{Color, Paint};\n",
             "\nuse {serde::Serialize, vectorcraft_color::Color};\n",
             "\nuse vectorcraft_color as color;\n",
+            "\nextern crate vectorcraft_color;\n",
+            "mod vectorcraft_color;\nextern crate vectorcraft_color as color;\n",
+            "use vectorcraft_doc::vectorcraft_color;\nmod inner { fn f(c: vectorcraft_color::Color) {} }\n",
             "\nfn f(c: vectorcraft_color::Color) {}\n",
             "\nfn f() -> impl Fn() + use<> { || drop(vectorcraft_color::Color::BLACK) }\n",
             "\nfn f() -> ::vectorcraft_color::Color {}\n",
@@ -281,6 +320,8 @@ mod tests {
         for path in ["src/tests.rs", "tests/it/main.rs", "src/gated.rs", "build.rs", "examples/show.rs", "benches/speed.rs"] {
             assert_eq!(hits_in(&[(path, src)]).len(), 0, "{path}");
         }
+        // `crates/x/inner` has its own manifest, and `crates/x/other` does not.
+        assert_eq!(hits_in(&[("inner/src/lib.rs", src), ("other/src/lib.rs", src)]), [("other/src/lib.rs".to_owned(), 1)]);
         for src in [
             "#[cfg(test)]\nmod tests {\n    use vectorcraft_color::Color;\n}\n",
             "#[cfg(test)]\nuse vectorcraft_color::Color;\n",
@@ -298,6 +339,9 @@ mod tests {
             "use vectorcraft_doc::{Node, vectorcraft_color::{self, Paint}};\nfn f(c: vectorcraft_color::Color) {}\n",
             "use vectorcraft_doc::color as vectorcraft_color;\nfn f(c: vectorcraft_color::Color) {}\n",
             "mod vectorcraft_color;\nfn f(c: vectorcraft_color::Color) {}\n",
+            "extern crate vectorcraft_doc as vectorcraft_color;\nfn f(c: vectorcraft_color::Color) {}\n",
+            "mod inner {\n    use vectorcraft_doc::vectorcraft_color;\n    fn f(c: vectorcraft_color::Color) {}\n}\n",
+            "use vectorcraft_doc::vectorcraft_color;\nmod inner {\n    use super::*;\n    fn f(c: vectorcraft_color::Color) {}\n}\n",
             "mod vectorcraft_color;\nuse {::serde::Serialize, vectorcraft_color::Color};\n",
             "fn f(c: vectorcraft_doc::vectorcraft_color::Color) {}\n",
             "fn f() {\n    vectorcraft_color::<u8>();\n    let vectorcraft_color = 1;\n}\n",

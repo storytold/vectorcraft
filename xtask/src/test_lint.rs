@@ -15592,6 +15592,14 @@ fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
     name_scopes::binders(body).arm_at(name.as_bytes(), before)
 }
 
+/// Whether the `let` at `at` is a condition: after `if` or `while`, or after the `&&` of a chain as in
+/// `if ready && let Some(n) = next()`.
+fn conditional_let(body: &[u8], at: usize) -> bool {
+    let head = body[..at].trim_ascii_end();
+    let after = |word: &[u8]| head.strip_suffix(word).is_some_and(|before| !before.last().copied().is_some_and(is_ident));
+    head.ends_with(b"&&") || after(b"if") || after(b"while")
+}
+
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
 fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, usize)>, usize)> {
     let mut found = None;
@@ -15600,10 +15608,7 @@ fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, u
         let is_mut = body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace);
         let n0 = if is_mut { skip_ws(body, start + 3) } else { start };
         let n1 = n0 + body[n0..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-        let head = body[..at].trim_ascii_end();
-        let keyword =
-            [&b"if"[..], b"while"].into_iter().find(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-        if keyword.is_some() {
+        if conditional_let(body, at) {
             // `if let` and `while let` bind the pattern's names inside their body only.
             if let Some((eq, open, close)) = let_body(body, n0) {
                 let pattern = norm_words(&body[n0..eq]);
