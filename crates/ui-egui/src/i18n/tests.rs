@@ -2839,7 +2839,12 @@ fn unreadable(e: impl std::fmt::Display) -> String {
 #[test]
 fn message_scan_reads_both_sentences_of_a_counted_error() {
     let engine = message_literals_in(&["engine"]);
-    for m in ["page {page}: `{name}` has {n} page", "page {page}: `{name}` has {n} pages", "page {page}: `{file}` has {n} artboard"] {
+    for m in [
+        "page {page}: `{name}` has {n} page",
+        "page {page}: `{name}` has {n} pages",
+        "page {page}: `{file}` has {n} artboard",
+        "page {page}: `{file}` has {n} artboards",
+    ] {
         assert!(engine.contains(m), "the scan skips {m:?}");
     }
     for part in ["writes {others} other file with it", "writes {others} other files with it"] {

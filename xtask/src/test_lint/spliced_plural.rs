@@ -101,40 +101,39 @@ impl Code<'_> {
         }
         let sentence = String::from_utf8_lossy(&sentence);
         let (has_letters, names) = format_parts(&sentence);
-        let given = args[text + 1..].iter().filter_map(|&arg| self.choice_of(named_value(m, arg).1, STEPS));
+        let given = args[text + 1..].iter().flat_map(|&arg| self.choice_of(named_value(m, arg).1, STEPS));
         // `{s}` is the argument `s = …` when there is one, and a local otherwise.
         let named: Vec<&[u8]> = args[text + 1..].iter().filter_map(|&arg| named_value(m, arg).0).collect();
         let inline = names.into_iter().filter(|name| !named.contains(&name.as_bytes()));
-        let inline = inline.filter_map(|name| self.choice_behind(name, template.0, STEPS));
+        let inline = inline.flat_map(|name| self.choice_behind(name, template.0, STEPS));
         let mut out: Vec<usize> = given.chain(inline).filter(|&choice| has_letters || !self.choices[choice].has_whole_forms()).collect();
         out.sort_unstable();
         out.dedup();
         out
     }
 
-    /// Finds the choice that the expression gives.
-    fn choice_of(&self, span: Span, steps: usize) -> Option<usize> {
+    /// Finds all choices that the expression can give.
+    fn choice_of(&self, span: Span, steps: usize) -> Vec<usize> {
         let (from, to) = unborrowed(self.m, span);
         if let Some(own) = self.choices.iter().position(|choice| choice.span == (from, to)) {
-            return Some(own);
+            return vec![own];
         }
-        let steps = steps.checked_sub(1)?;
+        let Some(steps) = steps.checked_sub(1) else { return vec![] };
         let (start, end) = name_at(self.m, from);
         if (start, end) == (from, to) {
-            let name = std::str::from_utf8(&self.m[from..to]).ok().filter(|name| !KEYWORDS.contains(name))?;
+            let Some(name) = std::str::from_utf8(&self.m[from..to]).ok().filter(|name| !KEYWORDS.contains(name)) else { return vec![] };
             return self.choice_behind(name, from, steps);
         }
-        let (at, name) = whole_call(self.m, (from, to))?;
+        let Some((at, name)) = whole_call(self.m, (from, to)) else { return vec![] };
         let runs = called(self.file, &self.all, &name, at);
-        runs.into_iter().find_map(|own| self.choice_of(value_of(self.m, &self.all[own])?, steps))
+        runs.into_iter().filter_map(|own| value_of(self.m, &self.all[own])).flat_map(|value| self.choice_of(value, steps)).collect()
     }
 
-    /// Finds the choice that the local `name` holds at `at`.
-    fn choice_behind(&self, name: &str, at: usize, steps: usize) -> Option<usize> {
-        match source(self.m, &self.all, name, at)? {
-            Source::Let(value) => self.choice_of(value, steps.checked_sub(1)?),
-            Source::Param(..) => None,
-        }
+    /// Finds all choices that the local `name` can hold at `at`.
+    fn choice_behind(&self, name: &str, at: usize, steps: usize) -> Vec<usize> {
+        let Some(steps) = steps.checked_sub(1) else { return vec![] };
+        let Some(Source::Let(value)) = source(self.m, &self.all, name, at) else { return vec![] };
+        self.choice_of(value, steps)
     }
 }
 
@@ -239,11 +238,18 @@ fn whole_text<'a>(src: &'a [u8], m: &[u8], (from, to): Span) -> Option<&'a str> 
     if code.first() == Some(&b'{') {
         return matching(m, start).filter(|&close| close + 1 == start + code.len()).and_then(|close| whole_text(src, m, (start + 1, close)));
     }
-    let inner = code.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    let open = code.iter().position(|&byte| byte == b'"')?;
+    let hashes = match &code[..open] {
+        [] => &[][..],
+        [b'r', hashes @ ..] if hashes.iter().all(|&byte| byte == b'#') => hashes,
+        _ => return None,
+    };
+    let inner = code[open + 1..].strip_suffix(hashes)?.strip_suffix(b"\"")?;
     if inner.contains(&b'"') {
         return None;
     }
-    std::str::from_utf8(&src[start + 1..start + 1 + inner.len()]).ok()
+    let body = start + open + 1;
+    std::str::from_utf8(&src[body..body + inner.len()]).ok()
 }
 
 /// Returns both texts when their words differ only in number.
@@ -254,9 +260,26 @@ fn number_forms(a: &str, b: &str) -> Option<(String, String)> {
     let (a_text, b_text) = (format!("{stem}{a}"), format!("{stem}{b}"));
     let (left, right): (Vec<&str>, Vec<&str>) = (a_text.split_whitespace().collect(), b_text.split_whitespace().collect());
     let differ: Vec<_> = left.iter().zip(&right).filter(|(one, other)| one != other).collect();
-    let is_same_but_number =
-        left.len() == right.len() && !differ.is_empty() && differ.iter().all(|(one, other)| is_plural(one, other) || is_plural(other, one));
+    let is_same_but_number = left.len() == right.len()
+        && !differ.is_empty()
+        && differ.iter().all(|(one, other)| {
+            let (one, other) = trim_shared_punctuation(one, other);
+            is_plural(one, other) || is_plural(other, one)
+        });
     is_same_but_number.then(|| (a.to_owned(), b.to_owned()))
+}
+
+/// Removes matching punctuation from the end and start of both words.
+fn trim_shared_punctuation<'a>(mut a: &'a str, mut b: &'a str) -> (&'a str, &'a str) {
+    while a.as_bytes().last().is_some_and(|byte| byte.is_ascii_punctuation() && b.as_bytes().last() == Some(byte)) {
+        a = &a[..a.len() - 1];
+        b = &b[..b.len() - 1];
+    }
+    while a.as_bytes().first().is_some_and(|byte| byte.is_ascii_punctuation() && b.as_bytes().first() == Some(byte)) {
+        a = &a[1..];
+        b = &b[1..];
+    }
+    (a, b)
 }
 
 /// Checks whether `many` is the plural of `one`. Words of one or two letters can be units such as `m` and `ms`.
@@ -293,6 +316,8 @@ mod tests {
             r#"format!("{n} page{} left out", if n == 1 { " was" } else { "s were" })"#,
             r#"format!("{n} entr{} left out", if n == 1 { "y" } else { "ies" })"#,
             r#"format!("{n} pages {} left out", if n != 1 { "were" } else { "was" })"#,
+            r#"format!("Count: {n} {}", if n == 1 { "(was, page.)" } else { "(were, pages.)" })"#,
+            r##"format!("{n} {}", if n == 1 { r"page" } else { r#"pages"# })"##,
             r#"format!("{n} page{s} left out", s = if n == 1 { "" } else { "s" })"#,
             r#"format!("{n} {} left out", if n == 0 { "none" } else if n == 1 { "page was" } else { "pages were" })"#,
             r#"format!("{n} {} left out", if n == 1 { "page" } else if n > 1 { "pages" } else { "nothing" })"#,
@@ -335,6 +360,26 @@ fn boards(n: usize) -> String {
         let allowed = src.replace("    if n", "    // test-lint: allow spliced-plural the text is not shown\n    if n");
         assert_ne!(allowed, src);
         assert_eq!(hits_in("crates/x/src/lib.rs", &allowed), []);
+    }
+
+    /// Checks that each definition of a helper selected by `cfg` gets a hit.
+    #[test]
+    fn both_cfg_definitions_that_give_forms_are_reported() {
+        let src = r#"#[cfg(feature = "preview")]
+fn label(n: usize) -> &'static str {
+    if n == 1 { "page" } else { "pages" }
+}
+#[cfg(not(feature = "preview"))]
+fn label(n: usize) -> &'static str {
+    if n == 1 { "sheet" } else { "sheets" }
+}
+fn note(n: usize) -> String {
+    let form = label(n);
+    format!("{n} {form} left out")
+}
+"#;
+        let found = hits_in("crates/x/src/lib.rs", src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [3, 7]);
     }
 
     /// Checks that complete messages and unrelated text pass the lint.

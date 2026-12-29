@@ -814,6 +814,8 @@ mod tests {
         let w = left_out_warning(&one, 3).unwrap();
         assert!(w.contains("1 record of these 3 drawings") && w.ends_with("was left out (ACME_WIDGET × 1)"), "{w}");
         let some: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 2), ("ACME_OBJECT".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&some, 1).unwrap();
+        assert!(w.contains("3 records of this drawing") && w.ends_with("were left out (ACME_OBJECT × 1, ACME_WIDGET × 2)"), "{w}");
         let w = left_out_warning(&some, 3).unwrap();
         assert!(w.contains("3 records of these 3 drawings") && w.contains("ACME_OBJECT × 1, ACME_WIDGET × 2"), "{w}");
     }

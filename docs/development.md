@@ -818,7 +818,7 @@ When nothing the user can see is lost, or another command warned already, write 
 if n == 1 { format!("{n} page was left out") } else { format!("{n} pages were left out") }
 ```
 
-The rule follows locals and the functions and closures of the file. It skips a value when both forms have at least three words and the format string has no letters outside its placeholders, as in `format!("{path}: {detail}")` with a complete message in `detail`. Doubled braces count as literal text. The rule does not find a form that comes from a tuple, a field or a method, and it does not read a text without a space. When no person reads the text, write `// test-lint: allow spliced-plural <reason>` on the line above.
+The rule follows locals and, within the same file, only functions and closures whose body is one expression. It skips a value when both forms have at least three words and the format string has no letters outside its placeholders, as in `format!("{path}: {detail}")` with a complete message in `detail`. Doubled braces count as literal text. The rule does not find a form that comes from a tuple, a field or a method, and it does not read a text without a space. When no person reads the text, write `// test-lint: allow spliced-plural <reason>` on the line above.
 
 ### Methods that code has to go through
 

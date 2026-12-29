@@ -748,7 +748,7 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
     let pdf = serialize(&mut src, "pdf");
     let native = serialize(&mut src, "vectorcraft");
     let mut s = session();
-    for (name, bytes) in [("two.pdf", &pdf), ("two.vectorcraft", &native)] {
+    for (name, bytes, count) in [("two.pdf", &pdf, "has 2"), ("two.vectorcraft", &native, "has 2 artboards")] {
         let r = place(&mut s, name, bytes, json!({"page": 2}));
         assert!(close(r["width"].as_f64().unwrap(), 40.0) && close(r["height"].as_f64().unwrap(), 50.0), "{name}: {r}");
         let g = node(&s, &r["ids"][0]);
@@ -756,8 +756,14 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
         let r = place(&mut s, name, bytes, json!({"page": 2, "crop": "bounding"}));
         assert!((r["width"].as_f64().unwrap() - 20.0).abs() < 1.5, "{name}: the art's bounds: {r}");
         let err = s.execute("file.place", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes), "page": 3})).unwrap_err();
-        assert!(err.to_string().contains("has 2"), "{name}: {err}");
+        assert!(err.to_string().contains(count), "{name}: {err}");
     }
+
+    let native = serialize(&mut session(), "vectorcraft");
+    let mut params = file("one.vectorcraft", &native);
+    params["page"] = json!(2);
+    let err = s.execute("file.place", &params).unwrap_err();
+    assert!(err.to_string().ends_with("has 1 artboard"), "{err}");
 }
 
 /// Place and Set Bounds use the layout of native point type, including its alignment.
