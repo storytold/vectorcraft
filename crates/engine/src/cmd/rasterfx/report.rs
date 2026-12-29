@@ -88,6 +88,9 @@ pub(super) struct FlattenReport {
     pub alone: Option<NodeId>,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
+    /// Whether the image of an object made from the fills and strokes of another one loses a blend mode,
+    /// by the id of the object made ([`super::note_split_losses`]).
+    pub split_losses: HashMap<NodeId, bool>,
 }
 
 /// The objects whose members' images the export has no room for.
@@ -273,6 +276,7 @@ impl FlattenReport {
             alone: None,
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
+            split_losses: HashMap::new(),
         }
     }
 
