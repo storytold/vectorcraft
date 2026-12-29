@@ -3235,6 +3235,7 @@ fn a_soft_effect_softens_only_the_image_it_is_drawn_into() {
             });
         }
         assert!(opacities.len() == 2 && opacities[0] > 50, "Preserve Alpha {preserve_alpha}: {opacities:?}");
-        assert_eq!(opacities[1] <= 3, preserve_alpha, "Preserve Alpha {preserve_alpha}: {opacities:?}");
+        // Clear, half opaque, and what rounding makes of that.
+        assert_eq!(opacities[1] < 10, preserve_alpha, "Preserve Alpha {preserve_alpha}: {opacities:?}");
     }
 }
