@@ -701,6 +701,16 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     })
 }
 
+/// The text a queued message shows in `lang`: VectorCraft's own is a [`message`], and the text of `app.toast` shows
+/// as it was given.
+pub(crate) fn toast_text(lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    toast_text_in(i18n(), lang, toast)
+}
+
+fn toast_text_in(catalog: &I18n, lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    if toast.translated { message_in(catalog, lang, &toast.message) } else { toast.message }
+}
+
 /// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
 /// dropped. A label shows by its exact message row, else by its plain row. The name in
 /// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.
@@ -849,6 +859,20 @@ fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     let Some((head, last)) = value.rsplit_once(" and ") else { return translate(value) };
     let entries: Option<Vec<_>> = head.split(", ").chain(std::iter::once(last)).map(translate).collect();
     localized_list(catalog, lang, &entries?, "{0} and {1}")
+}
+
+/// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and
+/// "Art" name the Pathfinder operations and artwork.
+const PAGE_BOX_CONTEXT: &str = "page-box";
+
+/// The name of a PDF page box in the current language: its `page-box` row, or English without one.
+pub(crate) fn page_box_name(page_box: vectorcraft_pdf::CropTo) -> &'static str {
+    page_box_name_in(i18n(), current(), page_box)
+}
+
+fn page_box_name_in(catalog: &I18n, lang: Lang, page_box: vectorcraft_pdf::CropTo) -> &str {
+    let name = page_box.label();
+    catalog.get(lang, PAGE_BOX_CONTEXT, name).unwrap_or(name)
 }
 
 /// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and

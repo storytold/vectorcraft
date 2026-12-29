@@ -278,6 +278,20 @@ fn pages_past_the_longest_artboard_are_cut_with_a_warning() {
     }
 }
 
+/// A page side shorter than 1 pt opens 1 pt long, and the only warning says so.
+#[test]
+fn page_sides_under_a_point_are_enlarged_with_a_warning() {
+    let v = V(1100);
+    for (h, opens, warned) in [(0.5, 1.0, true), (2.0, 2.0, false)] {
+        let doc = list(b"doc ", vec![synth::mcfg(v, 612.0, h)]);
+        let file = synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, synth::page(false, vec![])]);
+        let (doc, warnings) = super::cdr::import(&file).unwrap();
+        assert!((doc.artboards[0].rect.height() - opens).abs() < 1e-3, "{h}: {:?}", doc.artboards[0].rect);
+        assert_eq!(warnings.iter().any(|x| x.contains("shorter than 1 pt")), warned, "{h}: {warnings:?}");
+        assert_eq!(warnings.len(), usize::from(warned), "{h}: {warnings:?}");
+    }
+}
+
 #[test]
 fn fills_and_outlines_keep_their_colors_widths_caps_joins_and_dashes() {
     use vectorcraft_color::{Color, Paint};

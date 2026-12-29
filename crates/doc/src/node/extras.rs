@@ -223,6 +223,9 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// Art that type paints as a clipping path, in the temporary art of a symbol instance: the
+    /// effects of the instance's fill and stroke do not go on it. Documents do not save this flag.
+    pub clip_type_paint: bool,
     /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
     /// its members. Copies keep it. Documents do not save it.
     pub shape_source: Option<ShapeSource>,
@@ -347,6 +350,10 @@ pub struct NodeExtras {
     /// knockout group its knockout shape is the whole area of its triangle, not only where the
     /// image is opaque ([`Node::knockout_outline`]).
     pub warp_piece: bool,
+    /// As a warp piece, the corners of the triangle it was cut with, as fractions of the width and height
+    /// of its image. The triangle reaches past the piece's cell of the image, and past the image itself
+    /// at its edge. `None` for a piece of a file that does not hold it ([`crate::live::cut_outline`]).
+    pub warp_outline: Option<[[f32; 2]; 3]>,
     /// A group of the pieces a clipping path's fills and strokes draw once their geometry effects
     /// are applied, one path or compound path per fill and stroke, or of the painted frames of one story:
     /// as the clipping path of a clip group it paints those pieces as the path or the type paints its
@@ -477,6 +484,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     operand_instance: false,
     converted_type: false,
     outlined_text_stroke: false,
+    clip_type_paint: false,
     shape_source: None,
     woven: Vec::new(),
     hidden_text_strokes: false,
@@ -516,6 +524,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     pixel_aligned: false,
     color_mask: None,
     warp_piece: false,
+    warp_outline: None,
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,

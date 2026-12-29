@@ -3949,10 +3949,10 @@ fn at_document_scale(mut appearance: Appearance, space: Affine, own_size: bool) 
 /// match ([`Reader::style_without_look`]): its patterns are placed as the style places them, and its
 /// gradients are fitted to the object at their angles. `None` when a part of the style isn't read, hides
 /// the contents of an object that has some, or asks a symbol instance for fills or strokes or a group
-/// for some it doesn't take ([`group_paints`]).
+/// for some it doesn't take ([`group_paints`]). Also `None` for a compound path that [`has_path_effects`].
 fn unmatched_appearance(object: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
-    if !st.plain {
+    if !st.plain || has_path_effects(object) {
         return None;
     }
     let style_items = match &st.one_paint {
@@ -4125,6 +4125,12 @@ fn row_lengths_in_range(appearance: &Appearance, times: f64) -> bool {
     })
 }
 
+/// Is `object` a compound path with effects that reshape its paths? They came from those paths, and a style's effects would
+/// replace them, so it takes no style.
+fn has_path_effects(object: &Node) -> bool {
+    matches!(object.kind, NodeKind::Compound { .. }) && vectorcraft_effects::has_geometry(&object.appearance.effects)
+}
+
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
 /// this reads, asks a symbol instance for fills or strokes or a group for some it doesn't take
 /// ([`group_paints`]), has Pathfinder effects on anything but a group with no fills or strokes, moves
@@ -4147,7 +4153,7 @@ fn styled(
     let stacked = !slot && !st.simple && (st.stacked || st.path_warp) && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // Warps and Transforms on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_shape = image_shapes(object, st);
-    if !takes_style(object, st, slot, stacked, image_shape) {
+    if has_path_effects(object) || !takes_style(object, st, slot, stacked, image_shape) {
         return None;
     }
     // Zig Zag shown on an object other than type. The live effect leaves a gradient where it is
@@ -7426,6 +7432,48 @@ mod tests {
         let gradient = vectorcraft_color::gradient::GradientPaint::new(vectorcraft_color::gradient::Gradient::default());
         let shaded = ArtStyle { simple: true, items: vec![StyleItem::Fill(Paint::Gradient(Box::new(gradient)))], ..ArtStyle::default() };
         assert!(!group_paints(&Node::group(NodeId(3), vec![square(4, red())]), &shaded));
+    }
+
+    /// A compound path that has an effect from its paths keeps its drawn look: its art style would replace the effect. One
+    /// with a shadow alone takes the style, and so does a path with either.
+    #[test]
+    fn a_compound_path_with_an_effect_of_its_paths_keeps_its_drawn_look() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        let red = || Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let st = ArtStyle { plain: true, simple: true, items: vec![StyleItem::Fill(red())], ..ArtStyle::default() };
+        let (gradients, patterns, names, v7_patterns) = (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new());
+        let paints = StylePaints {
+            gradients: &gradients,
+            patterns: &patterns,
+            names: &names,
+            v7_patterns: &v7_patterns,
+            brushes: &[],
+            kept: &[],
+            taken: &[],
+            sections: &HashMap::new(),
+            art: &HashMap::new(),
+            arrowheads: &HashMap::new(),
+            copies: None,
+            space: Affine::IDENTITY,
+            turn: 0.0,
+        };
+        let look = Node::group(NodeId(4), vec![square(5, red())]);
+        // Whether `n` takes the style: with its drawn look, and where the file has none.
+        let takes = |n: &Node| {
+            let with_look = styled(n, &look, &st, &paints, &mut OutlineChecks::new());
+            [with_look, unmatched_appearance(n, &st, &paints)].map(|taken| taken.is_some())
+        };
+        let compound = Node::new(NodeId(1), NodeKind::Compound { children: vec![square(2, Paint::None)], rule: Default::default() });
+        assert_eq!(takes(&compound), [true; 2]);
+        for (id, taken) in [("distort.transform", false), ("stylize.dropShadow", true)] {
+            let params = vectorcraft_effects::default_params(id).unwrap();
+            let effect = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            let found = [compound.clone(), Node::clone(&square(3, Paint::None))].map(|mut n| {
+                n.appearance.effects.push(effect.clone());
+                takes(&n)
+            });
+            assert_eq!(found, [[taken; 2], [true; 2]], "{id}");
+        }
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

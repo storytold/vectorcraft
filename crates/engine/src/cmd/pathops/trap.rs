@@ -10,7 +10,7 @@ use craft_geom::{FillRule, PathData};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, top_fill, trap_appearance, try_traps_between};
+use vectorcraft_render::effects::trap::{Cover, TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -24,6 +24,10 @@ struct Step {
     opacity: f64,
     /// Whether it [`changes_members_look`].
     look: bool,
+    /// How it shows the art below it.
+    cover: Cover,
+    /// Whether it is at 0% opacity.
+    clear: bool,
     /// Whether traps [`stay_outside`].
     closed: bool,
     /// Whether it is neither a group nor a layer (a blend, an envelope…): traps of the objects in it
@@ -44,6 +48,8 @@ impl Step {
             id: n.id,
             opacity: if group && !shape { f64::from(n.opacity) } else { 1.0 },
             look: group && changes_members_look(n),
+            cover: Cover::of(n),
+            clear: n.opacity <= 0.0,
             closed: group && stay_outside(n),
             fixed: !group,
             clip: n.clipping_path().cloned(),
@@ -67,12 +73,12 @@ fn stay_outside(n: &Node) -> bool {
         || n.appearance.effects.iter().any(reshapes)
 }
 
-/// The fill of shape `n` as Trap takes it: its [`top_fill`], in document space (type keeps the
+/// Shape `n` of `d` as Trap takes it ([`TrapSource::of`]), its fill in document space (type keeps the
 /// place of its gradients and patterns in its own). A gradient is fixed to its place on the whole
 /// shape, whose outline is `path`, so it stays there where a clipping path cuts the shape.
-fn trap_fill(n: &Node, path: &PathData) -> Paint {
-    let mut paint = top_fill(&style_of(n).appearance);
-    match (&n.kind, &mut paint) {
+fn trap_source(d: &Document, n: &Node, (path, rule): (&PathData, FillRule)) -> TrapSource {
+    let mut source = TrapSource::of(PathData::default(), rule, n, &style_of(n).appearance, Some(d));
+    match (&n.kind, &mut source.fill) {
         (NodeKind::Text(t), Paint::Gradient(g)) => {
             g.pin(t.local_bounds());
             g.transform(t.xf);
@@ -85,7 +91,7 @@ fn trap_fill(n: &Node, path: &PathData) -> Paint {
         }
         _ => {}
     }
-    paint
+    source
 }
 
 /// An object that gives shapes to trap, or that lies among those that do.
@@ -261,11 +267,25 @@ impl TrapArt {
         common.get(..self.open(common))?.iter().rev().copied().find(|s| self.clips(*s))
     }
 
+    /// How the objects around the shape at `shape` in `shapes` show the art below them, without those that also
+    /// hold the traps between the shapes at `a` and `b`, which change these with the shapes, and without those
+    /// that also hold the shape at `below`.
+    fn cover_around(&self, shape: usize, (a, b): (usize, usize), below: Option<usize>) -> Cover {
+        let (a, b) = (self.place(a), self.place(b));
+        let common = a.get(..shared(a, b)).unwrap_or_default();
+        let inside = common.get(..self.open(common)).unwrap_or_default();
+        let place = self.place(shape);
+        // Two shapes of one object keep the cover of that object.
+        let both = below.map_or(0, |below| shared(place, self.place(below)).min(place.len().saturating_sub(1)));
+        let steps = place.iter().skip(shared(inside, place).max(both)).filter_map(|s| self.steps.get(*s));
+        steps.map(|s| s.cover).max().unwrap_or_default()
+    }
+
     /// The shapes to make the traps from: one [`Scope`] for each [`Self::clip_around`] a pair of them.
     /// A clip group shows only what is inside its clipping path, but it clips the traps inside it as
     /// well, so those are made from the whole shapes in it, whatever else is selected. Shapes that
     /// don't show at all are left out.
-    pub(super) fn scopes(&self) -> Result<Vec<Scope>> {
+    pub(super) fn scopes(&self, d: &Document) -> Result<Vec<Scope>> {
         let new = |clip| (clip, Scope { clip, sources: vec![], shapes: vec![] });
         // In paint order, what any two shapes share is what two neighbors between them share.
         let mut scopes: BTreeMap<Option<usize>, Scope> = (1..self.shapes.len()).map(|i| new(self.clip_around(i - 1, i))).collect();
@@ -275,14 +295,17 @@ impl TrapArt {
         let mut regions = Regions::new();
         for (i, (shape, _)) in self.shapes.iter().enumerate() {
             let Some(whole) = node_path(shape) else { continue };
-            let fill = trap_fill(shape, &whole.0);
             let place = self.place(i);
+            let mut source = trap_source(d, shape, (&whole.0, whole.1));
+            if place.iter().filter_map(|s| self.steps.get(*s)).any(|s| s.clear) {
+                source.fill = Paint::None;
+            }
             let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
             for (clip, below) in [(None, 0)].into_iter().chain(clips) {
                 let Some(scope) = scopes.get_mut(&clip) else { continue };
                 let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
                 if !path.is_empty() {
-                    scope.sources.push(TrapSource { path, rule, fill: fill.clone() });
+                    scope.sources.push(TrapSource { path, rule, ..source.clone() });
                     scope.shapes.push(i);
                 }
             }
@@ -323,7 +346,11 @@ impl TrapArt {
         for Scope { clip, sources, shapes } in scopes {
             let shape = |source: usize| shapes.get(source).copied();
             let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.clip_around(a, b) == *clip);
-            for piece in try_traps_between(sources, options, here)? {
+            let around = |source, (a, b), below: Option<usize>| match (shape(source), shape(a), shape(b)) {
+                (Some(source), Some(a), Some(b)) => self.cover_around(source, (a, b), below.and_then(shape)),
+                _ => Cover::Opaque,
+            };
+            for piece in try_traps_between(sources, options, here, around)? {
                 let (Some(from), Some(into)) = (shape(piece.from), shape(piece.into)) else { continue };
                 out.push(TrapPiece { from, into, ..piece });
             }

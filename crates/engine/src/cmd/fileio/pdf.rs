@@ -21,7 +21,7 @@ use super::super::flatten::{
     see_through_images,
 };
 use super::super::links::{LinkBase, LinkPaths};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
 
@@ -609,13 +609,14 @@ pub(crate) fn encode_with_base(cmd: &str, doc: &Document, p: &Value, base: LinkB
 /// [`encode_with_base`] modified at `modified` (Unix seconds) when given, instead of the time of
 /// writing.
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = |notes: &mut Vec<Note>| {
-        let doc = super::access::with_readable_settings_folder(doc);
+        let doc = super::access::for_native_file(doc, false);
         let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
         let saved = vectorcraft_format::save_with(&doc, &options);
         Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
@@ -994,6 +995,7 @@ fn flatten_for(
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
+    o.prints_overprints = o.preserve_overprints;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
@@ -1046,7 +1048,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// template layers and, unless includeNonPrinting or createLayers keeps them, those whose Print
 /// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
 /// they are evaluated.
-fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
+pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
     match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
         Some(layers) => {
             let mut d = doc.clone();
@@ -1079,6 +1081,7 @@ fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Option<Vec<Arc<N
 }
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     if let Some(path) = str_param(p, "path") {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
@@ -1138,7 +1141,7 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     if tagged {
         diff.push(json!({ "option": "tagged", "value": true }));
     }
-    let warnings = if bool_or(p, "includeDocument", false) {
+    let warnings = if recorded_switch_or(p, "includeDocument", false, Q)? {
         snapshot_document_check(s, Q, p)?.warnings()?
     } else {
         set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()
@@ -1172,6 +1175,7 @@ impl DocumentCheck {
     /// The warnings of a PDF of the document written in memory in the captured color context (one page
     /// of the art's bounds with `useArtboards: false`), or the settings' own warnings when no document is open.
     pub fn warnings(&self) -> Result<Vec<String>> {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
         cms::with_active(self.cms.clone(), || {
             let Some(doc) = &self.doc else {
                 return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());

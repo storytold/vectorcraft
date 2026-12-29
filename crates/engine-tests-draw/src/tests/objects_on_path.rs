@@ -447,6 +447,73 @@ fn attach_without_a_path_chooses_the_tool() {
 }
 
 #[test]
+fn attach_without_a_path_refuses_bad_params_and_keeps_the_tool() {
+    let mut s = session();
+    let ([left, ..], _) = squares_and_line(&mut s);
+    select(&mut s, &[left]);
+    let tool = s.tool_id().to_string();
+    assert_ne!(tool, "objectsOnPath");
+    for (bad, named) in [
+        (json!({"pivot": 9}), "`pivot`"),
+        (json!({"rotate": "x"}), "`rotate`"),
+        (json!({"ids": ["x"]}), "ids"),
+        (json!({"ids": [999999]}), "no such object id 999999"),
+        (json!({"path": null}), "invalid object id null"),
+    ] {
+        let error = s.execute("object.objectsOnPath.attach", &bad).unwrap_err().to_string();
+        assert!(error.contains(named), "{bad}: {error}");
+        assert_eq!(s.tool_id(), tool, "{bad}");
+    }
+    // A saved step without a path still chooses the tool.
+    s.replay("object.objectsOnPath.attach", &json!({"pivot": 9})).unwrap();
+    assert_eq!(s.tool_id(), "objectsOnPath");
+}
+
+#[test]
+fn a_saved_attach_with_a_path_refuses_null_ids() {
+    let mut s = session();
+    let ([left, ..], path) = squares_and_line(&mut s);
+    select(&mut s, &[left]);
+    let error = s.replay("object.objectsOnPath.attach", &json!({"path": path.0, "ids": null})).unwrap_err().to_string();
+    assert!(error.contains("ids must be an array of non-negative integer object ids"), "{error}");
+}
+
+/// These commands refuse null for the options below and read them as omitted in saved steps.
+#[test]
+fn a_null_option_is_refused_and_a_saved_step_keeps_the_value() {
+    let mut s = session();
+    let ([left, middle, right], path) = squares_and_line(&mut s);
+    let g = attach(&mut s, path, &[left, middle, right], json!({}));
+    s.execute("object.objectsOnPath.options", &json!({"spacing": 60, "start": 20})).unwrap();
+    // The object that Detach takes off the path without a `member`.
+    s.execute("object.objectsOnPath.selectMember", &json!({"member": middle.0})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, bad) in [
+        ("object.objectsOnPath.options", json!({"spacing": null})),
+        ("object.objectsOnPath.options", json!({"start": null})),
+        ("object.objectsOnPath.options", json!({"ids": null, "start": 5})),
+        ("object.objectsOnPath.expand", json!({"ids": null})),
+        ("object.objectsOnPath.detach", json!({"member": null})),
+        ("object.objectsOnPath.moveMember", json!({"member": left.0, "target": right.0, "group": null})),
+    ] {
+        assert!(s.execute(cmd, &bad).is_err(), "{cmd} {bad}");
+        assert_eq!((space(&s, g), s.doc().unwrap().history.undo.len()), ((Some(60.0), 20.0), undo), "{cmd} {bad}");
+    }
+    s.replay("object.objectsOnPath.options", &json!({"ids": null, "spacing": null, "start": 30})).unwrap();
+    assert_eq!(space(&s, g), (Some(60.0), 30.0));
+    s.replay("object.objectsOnPath.options", &json!({"spacing": 50, "start": null})).unwrap();
+    assert_eq!(space(&s, g), (Some(50.0), 30.0));
+    s.replay("object.objectsOnPath.moveMember", &json!({"member": left.0, "target": right.0, "group": null})).unwrap();
+    assert_eq!(orders(&s, g).0, [middle, right, left]);
+
+    s.execute("object.objectsOnPath.selectMember", &json!({"member": middle.0})).unwrap();
+    s.replay("object.objectsOnPath.detach", &json!({"member": null})).unwrap();
+    let (parent, index) = place_of(&s, g);
+    assert_eq!(place_of(&s, middle), (parent, index + 1));
+    assert_eq!(orders(&s, g).0, [right, left]);
+}
+
+#[test]
 fn what_cannot_be_attached_is_refused_with_a_reason() {
     let mut s = session();
     let ([left, _, right], path) = squares_and_line(&mut s);
@@ -568,6 +635,25 @@ fn space_sets_the_distance_between_the_objects_in_one_undo_step() {
     s.execute("object.objectsOnPath.options", &json!({"spacing": "auto", "start": 0})).unwrap();
     assert_eq!(space(&s, g), (None, 0.0));
     assert_eq!(center(&s, right).x - center(&s, left).x, 300.0, "Auto spreads them to the end again");
+}
+
+#[test]
+fn options_with_an_unusable_pivot_or_rotate_change_nothing() {
+    let mut s = session();
+    let ([left, middle, right], path) = squares_and_line(&mut s);
+    attach(&mut s, path, &[left, middle, right], json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (bad, field) in [
+        (json!({"pivot": 9, "spacing": 10}), "`pivot`"),
+        (json!({"pivot": "top", "spacing": 10}), "`pivot`"),
+        (json!({"rotate": "x", "spacing": 10}), "`rotate`"),
+    ] {
+        let error = s.execute("object.objectsOnPath.options", &bad).unwrap_err().to_string();
+        assert!(error.contains(field), "{bad}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{bad}");
+    }
 }
 
 #[test]

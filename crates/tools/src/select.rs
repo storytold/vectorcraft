@@ -4,7 +4,7 @@
 //! bounding-box scale (Shift proportional, Alt from center; Snap to Grid, Snap to Pixel, Smart
 //! Guides and Snap to Point snap what the handle moves; a Cmd/Ctrl pressed during a move or a scale
 //! suspends its snapping until it is let go, while one held since the press does not) and rotate
-//! (outside corners, Shift 45°; Alt down at the release rotates a copy and leaves the original, as
+//! (outside corners, Alt down at the release rotates a copy and leaves the original, as
 //! an Alt-drag move does),
 //! shear (outside a straight edge, Alt around the center),
 //! drag a live rectangle's or polygon's corner widget to round its corners (Alt-click cycles their kind,
@@ -17,6 +17,7 @@
 //! ([`crate::typewidget`]), click a Shaper Group's mode widget to switch between Face Selection and
 //! Construction mode ([`crate::shaperwidget`]), drag the 9-slice guides of the symbol being edited
 //! in symbol editing mode ([`crate::nineslice`]).
+//! Shift constrains rotation to the steps set by `rotationShiftStep`.
 //! The bounding box stands at the selection's own angle after a rotation, so its handles scale
 //! along the objects' axes. A handle drag resizes area type's frame (the type area) instead of
 //! scaling its type: the text reflows at its size.
@@ -390,6 +391,8 @@ pub(crate) struct MoveSnap {
     /// › Snap Moved Objects by Nearest Point and Snap Moved Objects Tangent to Paths did not apply as
     /// the move began.
     moved: Option<MovedArt>,
+    /// Paths that change with the move without being selected, which are no targets for it ([`Self::with_neighbors`]).
+    neighbors: Vec<NodeId>,
     /// The state all of this was gathered from ([`gathered_from`]); None for [`Self::grid_only`].
     gathered_from: Option<(u64, bool)>,
 }
@@ -431,21 +434,27 @@ impl MoveSnap {
     /// art's paths ([`Self::land_art`]), wherever it was grabbed. However it was grabbed, with Snap
     /// Moved Objects Tangent to Paths (on by default) its outline also lands tangent to them.
     pub(crate) fn new(cx: &ToolContext) -> Self {
-        Self::gather(cx, Grip::Point)
+        Self::gather(cx, Grip::Point, vec![])
+    }
+
+    /// [`Self::by_edge`] with `edge`, else [`Self::new`], for a move that takes points of the paths `neighbors` along:
+    /// the move does not snap to those paths, and a copy, which leaves them in place, does.
+    pub(crate) fn with_neighbors(cx: &ToolContext, edge: bool, neighbors: Vec<NodeId>) -> Self {
+        Self::gather(cx, if edge { Grip::Edge } else { Grip::Point }, neighbors)
     }
 
     /// [`Self::new`] for a selection grabbed by one of its anchors: with Smart Guides, that anchor
     /// also lands on the other art's paths and where they cross (#7411), as Direct Selection lands
     /// an anchor it drags.
     pub(crate) fn by_anchor(cx: &ToolContext) -> Self {
-        Self::gather(cx, Grip::Anchor)
+        Self::gather(cx, Grip::Anchor, vec![])
     }
 
     /// [`Self::by_anchor`] for a selection held by a point of a path's stroke, outline or edge
     /// (#8568): that point also lands on the other art's paths and where they cross, and on a
     /// straight path the bounds still line up, sliding along it ([`Targets::snap_held_onto_path`]).
     pub(crate) fn by_edge(cx: &ToolContext) -> Self {
-        Self::gather(cx, Grip::Edge)
+        Self::gather(cx, Grip::Edge, vec![])
     }
 
     /// [`Self::new`] for the slices `ids` dragged by the Slice Selection tool, which snap by the box
@@ -469,7 +478,7 @@ impl MoveSnap {
         }
     }
 
-    fn gather(cx: &ToolContext, grip: Grip) -> Self {
+    fn gather(cx: &ToolContext, grip: Grip, neighbors: Vec<NodeId>) -> Self {
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let lands = guides && ((grip == Grip::Point && cx.snap_moved_nearest) || moves_touch(cx));
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
@@ -477,17 +486,21 @@ impl MoveSnap {
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
         let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), by)).flatten();
         let edges = measured(Measure::default());
+        // A neighbor locked or hidden during the move stays in place.
+        let editable = cx.doc.editable();
+        let moving: Vec<NodeId> = cx.selection.objects.iter().chain(neighbors.iter().filter(|id| editable(**id))).copied().collect();
         Self {
             bounds: selection_bounds(cx),
             edges,
             pixel_edges: if cx.glyph_bounds && cx.snaps_to_pixel(PixelOp::Moving) { measured(cx.edges_measure()) } else { edges },
-            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, &[]))),
-            points: points(&cx.selection.objects),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &moving).with_slices(cx, &[]))),
+            points: points(&moving),
             copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, &[]))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             grip,
             moved: lands.then(|| MovedArt::of(cx, moves_touch(cx))),
+            neighbors,
             gathered_from: Some(gathered_from(cx)),
         }
     }
@@ -501,7 +514,8 @@ impl MoveSnap {
         }
         if let (Some(doc), Some((selection, _))) = (cx.interaction_doc, cx.interaction_base) {
             // The measurements kept for `cx` are those of the preview on show.
-            *self = Self::gather(&ToolContext { doc, selection, preview_memo: None, ..*cx }, self.grip);
+            let neighbors = std::mem::take(&mut self.neighbors);
+            *self = Self::gather(&ToolContext { doc, selection, preview_memo: None, ..*cx }, self.grip, neighbors);
         }
     }
 
@@ -520,6 +534,7 @@ impl MoveSnap {
             rulers: None,
             grip: Grip::Point,
             moved: None,
+            neighbors: vec![],
             gathered_from: None,
         }
     }
@@ -2757,9 +2772,9 @@ impl Tool for SelectionTool {
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
                 let level = self.rotation_level.as_ref().filter(|_| !suspended && !ev.backquote);
-                let (a, deg) = rotate_for_drag_ticked(center, start, to, m.shift, ticks, level.and_then(|l| l.at(cx)));
+                let (a, deg) = rotate_for_drag_ticked(center, start, to, cx.shift_turn(m.shift), ticks, level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, center, start, to);
+                self.guides = rotation_ticks(cx, center, start, to, cx.rotation_tick_step);
                 self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, copy));
                 self.guides.extend(edges.into_iter().flatten());
