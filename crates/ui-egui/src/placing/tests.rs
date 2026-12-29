@@ -405,6 +405,107 @@ fn an_embed_whose_document_was_closed_says_so() {
     assert_eq!(app.ui.status, "Couldn't embed wide.png: the document was closed");
 }
 
+/// Replace Image of image `id` with the file at `path`, which the user picks.
+fn replace_image(app: &mut VectorcraftApp, id: u64, path: &str) {
+    let picker = crate::tests::picks::scripted(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::panels::links::replace(app, vec![id]);
+    picker.answer(&[path]);
+    crate::tests::picks::poll(app, &ctx);
+}
+
+/// OK in the Relink dialog for image `id`, with the file at `path`.
+fn ok_relink(app: &mut VectorcraftApp, id: u64, path: &str) {
+    let _picker = crate::tests::picks::scripted(app);
+    app.run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
+    let dialog = open_dialogs(app).last().unwrap().id;
+    answer_dialog(app, dialog, &[("path", json!(path))], true);
+}
+
+/// Relink to Folder of image `id`, with the folder of the file at `path`.
+fn relink_to_its_folder(app: &mut VectorcraftApp, id: u64, path: &str) {
+    let picker = crate::tests::picks::scripted(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::panels::links::relink_to_folder(app, vec![id]);
+    picker.answer(&[&std::path::Path::new(path).parent().unwrap().to_string_lossy()]);
+    crate::tests::picks::poll(app, &ctx);
+}
+
+/// An [`app`] with a picture placed linked, and another picture of the same name in another folder →
+/// the app, the image's id and the other picture's path.
+fn relinking_app(background: bool) -> (VectorcraftApp, u64, String) {
+    let mut app = app(background);
+    let first = saved("relink-from", "photo.png", &picture(Png, 20, 10));
+    let id = app.run("file.place", json!({"path": first})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id, saved("relink-to", "photo.png", &picture(Png, 30, 30)))
+}
+
+/// Replace Image, the Relink dialog and Relink to Folder read and decode the file off the UI thread,
+/// then relink as at once, in one undo step.
+#[test]
+fn a_file_is_read_off_the_ui_thread_to_relink_an_image() {
+    if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_relink_an_image") {
+        return;
+    }
+    type Relink = fn(&mut VectorcraftApp, u64, &str);
+    let ways: [(Relink, &str); 3] =
+        [(replace_image, "Replaced 1 image"), (ok_relink, "Relinked 1 image"), (relink_to_its_folder, "Relinked 1 image")];
+    for (n, (relink, line)) in ways.into_iter().enumerate() {
+        let (mut at_once, id, path) = relinking_app(false);
+        relink(&mut at_once, id, &path);
+        assert!(at_once.placing.pending.is_empty(), "way {n}");
+
+        let (mut app, id, path) = relinking_app(true);
+        let before = state(&app);
+        assert!(state(&at_once).0 != before.0, "way {n}: relinked");
+        relink(&mut app, id, &path);
+        assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Relinking photo.png…"), "way {n}");
+        assert!(state(&app) == before, "way {n}: nothing is relinked until the file is read");
+        wait(&mut app);
+        // The command does not read the file again: it holds no picture any more.
+        std::fs::write(&path, b"no picture").unwrap();
+        placed(&mut app);
+        assert_eq!(app.ui.status, line, "way {n}");
+        assert!(state(&app).0 == state(&at_once).0, "way {n}: relinked as at once");
+        assert_eq!(state(&app).2, before.2 + 1, "way {n}: one undo step");
+    }
+}
+
+/// A relink that is canceled, or whose image is deleted or document closed while its file is read,
+/// relinks nothing, and a file that can't be read is named in the status bar. `links.relink` from
+/// automation runs at once.
+#[test]
+fn a_relink_stopped_while_its_file_is_read_changes_nothing() {
+    let (mut app, id, path) = relinking_app(true);
+    let before = state(&app);
+    replace_image(&mut app, id, &path);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    poll(&mut app);
+    assert!(state(&app) == before && app.ui.status.is_empty(), "canceled: {}", app.ui.status);
+
+    let broken = saved("relink-to", "broken.png", b"no picture");
+    replace_image(&mut app, id, &broken);
+    placed(&mut app);
+    assert!(state(&app) == before && app.ui.status.contains("broken.png"), "{}", app.ui.status);
+
+    replace_image(&mut app, id, &path);
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let cleared = state(&app);
+    placed(&mut app);
+    assert!(state(&app) == cleared, "deleted: {}", app.ui.status);
+
+    let (mut app, id, path) = relinking_app(true);
+    replace_image(&mut app, id, &path);
+    app.session.execute("file.close", &json!({})).unwrap();
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't relink to photo.png: the document was closed");
+
+    let (mut app, id, path) = relinking_app(true);
+    let before = state(&app);
+    app.run("links.relink", json!({"ids": [id], "path": path})).unwrap();
+    assert!(app.placing.pending.is_empty() && state(&app) != before, "automation relinks at once");
+}
+
 /// The document is assigned another profile after a paste of another Craft app's objects was decoded
 /// and before it runs. The document then has the profile the objects were copied with, so their colors
 /// keep the numbers they were copied with. A conversion through the document's earlier profile changes them.

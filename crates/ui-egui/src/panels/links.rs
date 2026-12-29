@@ -499,7 +499,7 @@ fn ask(app: &mut VectorcraftApp, request: PickRequest, then: impl FnOnce(&mut Ve
 
 /// Replace images `ids` with a picked file (Control bar, Properties): it keeps its own aspect
 /// ratio, fitted inside the old bounds (Placement Options: Fit), whatever their Placement Options
-/// say.
+/// say. The file is read off the UI thread ([`crate::placing::relink`]), except in the browser.
 pub(crate) fn replace(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let request = vectorcraft_engine::cmd::fileio::place_filters().fold(PickRequest::open("links"), |r, (name, exts)| r.filter(name, exts));
     file_asks::ask(app, request, Owner::Document, move |app, picked| {
@@ -511,8 +511,13 @@ pub(crate) fn replace(app: &mut VectorcraftApp, ids: Vec<u64>) {
                 report(app, result, |v| replaced_status(v["replaced"].as_array().map_or(0, Vec::len)));
             }
         } else if let Some(path) = picked.first_path() {
-            let r = app.run("links.relink", json!({ "ids": ids, "path": path.to_string_lossy(), "preserve": "fit" }));
-            report(app, r, |v| replaced_status(v["relinked"].as_array().map_or(0, Vec::len)));
+            let p = json!({ "ids": ids, "path": path.to_string_lossy(), "preserve": "fit" });
+            let done = crate::placing::relink_one(app, p, |app, p| {
+                let r = app.run("links.relink", p);
+                report(app, r, |v| replaced_status(v["relinked"].as_array().map_or(0, Vec::len)));
+                Ok(())
+            });
+            say_failure(app, done);
         }
         Ok(Value::Null)
     });
@@ -523,14 +528,18 @@ fn replaced_status(n: usize) -> String {
 }
 
 /// Relink images `ids` (none: every missing one) to the files of their names in a picked folder.
-fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
+pub(crate) fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let asked = ask(app, PickRequest::folder("links"), move |app, folder| {
         let ids = Some(ids).filter(|i| !i.is_empty());
-        let r = app.run("links.relink", json!({ "ids": ids, "folder": folder }));
-        report(app, r, |v| {
-            let missed: Vec<&str> = v["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            relinked_status_missed(v["relinked"].as_array().map_or(0, Vec::len), &missed)
+        let done = crate::placing::relink_one(app, json!({ "ids": ids, "folder": folder }), |app, p| {
+            let r = app.run("links.relink", p);
+            report(app, r, |v| {
+                let missed: Vec<&str> = v["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                relinked_status_missed(v["relinked"].as_array().map_or(0, Vec::len), &missed)
+            });
+            Ok(())
         });
+        say_failure(app, done);
     });
     say_failure(app, asked);
 }

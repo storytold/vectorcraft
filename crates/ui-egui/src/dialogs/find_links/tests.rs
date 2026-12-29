@@ -265,6 +265,34 @@ fn relink_warnings_join_the_open_notes() {
     });
 }
 
+/// Relink reads the files chosen off the UI thread, then relinks each row in an undo step of its own.
+/// Linked File Not Found, which opened the dialog, then asks about the row without a file.
+#[test]
+fn the_files_chosen_are_read_off_the_ui_thread() {
+    let root = folder("read-apart");
+    let mut app = app_for(&root);
+    let files = opened_without(&mut app, &root, &["a.png", "b.png", "c.png"]);
+    crate::tests_background::threaded(&mut app);
+    app.set_place_off_the_ui_thread(true);
+    let found = ["found/one.png", "found/two.png"].map(|rel| at(&root, rel));
+    for (path, bytes) in found.iter().zip(&files) {
+        write(path, bytes);
+    }
+    let missing = drive::fields::<MissingLinksDialog>(&app)["missing"].as_array().cloned().unwrap();
+    drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+    from_missing_links(&mut app, missing, vec![], vec![], &root.join("found").to_string_lossy()).unwrap();
+    let steps = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let before = steps(&app);
+    drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!([found[0], found[1], null]))], true);
+    assert_eq!((app.places_pending().len(), app.ui.status.as_str()), (1, "Relinking 2 files…"));
+    assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 3, "nothing is relinked until the files are read");
+    crate::placing::wait(&mut app);
+    crate::placing::poll(&mut app);
+    assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 1);
+    assert_eq!(steps(&app), before + 2, "one undo step for each row");
+    assert_eq!(drive::fields::<MissingLinksDialog>(&app)["missing"][0]["name"], "c.png");
+}
+
 /// A file that Linked File Not Found's Replace already named in the open's notes, by another
 /// spelling of its path, isn't named again when Relink in Find Linked Files uses it too.
 #[test]

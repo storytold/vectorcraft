@@ -517,6 +517,8 @@ pub struct Session {
     pub(crate) art_hand_off: Option<cmd::clipboard::ArtRead>,
     /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
     pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
+    /// The files read for the `links.relink` calls that follow ([`Session::hand_in_relink`]).
+    pub(crate) relink_hand_off: Option<cmd::links::RelinkRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,

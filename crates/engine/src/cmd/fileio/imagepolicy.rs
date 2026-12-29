@@ -477,7 +477,8 @@ impl ImagePolicies {
                 }
             });
         }
-        notes
+        // An image that could not be converted has the note of [`Self::images_of`] that says why.
+        if self.own_profiles() { notes } else { vec![] }
     }
 
     /// `img` with its pixels and profile as the policies take them, and the note
@@ -594,7 +595,8 @@ impl ImagePolicies {
         notes.extend(warned);
         // The file has one image.
         notes.extend(self.left_out_note(icc_left_out, d.images.values().any(ImageBlob::is_cmyk)));
-        notes.extend(show_opened_through_own_profile(d, |key, blob| !made.contains_key(key) && self.unconverted(blob)));
+        // Each of these images has the note that says why it was not converted.
+        let _repeated = show_opened_through_own_profile(d, |key, blob| !made.contains_key(key) && self.unconverted(blob));
         if made.is_empty() {
             return Ok((notes, false));
         }
@@ -636,9 +638,19 @@ impl ImagePolicies {
         if self.keep_all() && other.keep_all() {
             return false;
         }
+        !self.same_settings(other)
+    }
+
+    /// Are these the policies, the color settings and the color mode of `other`? Then a file is read the
+    /// same way for both, also one whose inks become RGB.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.mode == other.mode && self.same_settings(other)
+    }
+
+    fn same_settings(&self, other: &Self) -> bool {
         let settings = |p: &Self| ColorSettings { rgb_policy: p.rgb, cmyk_policy: p.cmyk, ..p.cms.settings().clone() };
         let same_profile = |kind| self.cms.same_source_profile(&other.cms, kind);
-        settings(self) != settings(other) || !same_profile(ProfileKind::Rgb) || !same_profile(ProfileKind::Cmyk)
+        settings(self) == settings(other) && same_profile(ProfileKind::Rgb) && same_profile(ProfileKind::Cmyk)
     }
 
     /// The 8-bit RGB `colors` picked from the pixels of `blob`, as [`Self::embedded`] converts those

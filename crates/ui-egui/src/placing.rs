@@ -7,13 +7,14 @@
 //! places. A Paste the user gives decodes another app's bitmap on the same thread, and runs once it
 //! is decoded ([`adopt_for_paste`]). Embed Image and Break Link read the files of images that show their
 //! preview, and convert the images Color Settings' policies change, on it too, and run once that is done
-//! ([`embed`]). Files are read and placed
-//! in the order they were started. `file.place`, `file.place.queue`, `links.embed` and `edit.paste*`
-//! from MCP and scripts run at once, and so does every place, paste and embed on wasm (no threads),
+//! ([`embed`]). Relink and Replace Image read and decode the files they point images at the same way
+//! ([`relink`]). Files are read and placed
+//! in the order they were started. `file.place`, `file.place.queue`, `links.embed`, `links.relink` and
+//! `edit.paste*` from MCP and scripts run at once, and so does all of that on wasm (no threads),
 //! with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread`
 //! ([`available`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
-use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
+use vectorcraft_engine::cmd::links::{EmbedLinks, EmbedRead, EmbedShown, RelinkRead};
 use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::cmd::{check_paste, reading_saved_step};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
@@ -40,11 +41,13 @@ use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
 /// What was read: one file to place (and where new art went when it was placed), the files to load
 /// the place cursor with (and whether they ask for their import options when placed), a bitmap
-/// to paste, a paste whose question was answered, or the images to embed (and what embeds them).
+/// to paste, a paste whose question was answered, the images to embed (and what embeds them), or the
+/// files to relink objects to (and what relinks them).
 enum Read {
     Place(Box<PlaceRead>, Insertion),
     Queue(QueueRead, bool),
     Embed(Box<EmbedRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
+    Relink(Box<RelinkRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
     Paste(Box<Paste>),
     Answered(Box<AnsweredPaste>),
 }
@@ -204,6 +207,8 @@ pub struct Pending {
     pub(crate) paste: bool,
     /// Whether it is the images Embed Image or Break Link embeds ([`embed`]).
     embed: bool,
+    /// Whether it is the files Relink or Replace Image points images at ([`relink`]).
+    relink: bool,
     /// Whether Color Settings' policies can change the colors of those images.
     converts: bool,
     /// The number of the paste's chain ([`Placing::chains`]).
@@ -569,6 +574,55 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
     }
 }
 
+/// Runs `run`, which runs `links.relink` with each of `calls`, the commands' params, in order. Where
+/// placed files are read off the UI thread ([`available`]), the files they point objects at are read and
+/// decoded there first ([`vectorcraft_engine::Session::prepare_relink`]). `run` then runs in the document
+/// they were given in, with the params for the objects that are left of each call, `None` for a call
+/// without any ([`vectorcraft_engine::Session::relink_left`]), and the ids whose recorded links changed.
+/// The status bar shows a deferred error. An error when the commands ran at once and failed.
+pub(crate) fn relink(
+    app: &mut VectorcraftApp,
+    calls: Vec<Value>,
+    links: Option<EmbedLinks>,
+    run: impl FnOnce(&mut VectorcraftApp, Vec<Option<Value>>, &BTreeSet<u64>) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    if !available(app) {
+        return run(app, calls.into_iter().map(Some).collect(), &Default::default());
+    }
+    // The objects selected are those after the edit the tool computes on another thread.
+    let r = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, r);
+    let Some(job) = app.session.prepare_relink(&calls) else { return run(app, calls.into_iter().map(Some).collect(), &Default::default()) };
+    let name = job.name();
+    let label = format!("Relinking {name}");
+    let calls = job.calls().to_vec();
+    let read = move || {
+        let read = job.read().map_err(|e| e.to_string())?;
+        let run = move |app: &mut VectorcraftApp| {
+            let lost = links.as_ref().map_or_else(Default::default, |links| app.session.links_lost(links));
+            let left: Vec<Option<Value>> = calls.iter().map(|call| app.session.relink_left(call, &lost)).collect();
+            if let Err(e) = run(app, left, &lost) {
+                app.status(e);
+            }
+        };
+        Ok(Read::Relink(Box::new(read), Box::new(run)))
+    };
+    spawn_labeled(app, name, label, false, None, read)?;
+    if let Some(started) = app.placing.pending.last_mut() {
+        started.relink = true;
+    }
+    Ok(())
+}
+
+/// [`relink`] for one `links.relink` with `p`. Nothing runs when none of its objects is left.
+pub(crate) fn relink_one(
+    app: &mut VectorcraftApp,
+    p: Value,
+    run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    relink(app, vec![p], None, |app, left, _| left.into_iter().flatten().next().map_or(Ok(()), |p| run(app, p)))
+}
+
 /// Whether `clipboard` holds a bitmap another app copied that is still to be converted for the active
 /// document.
 fn converts_image(app: &VectorcraftApp, clipboard: &Clipboard) -> bool {
@@ -694,6 +748,7 @@ fn spawn_labeled(
         dropped,
         paste: chain.is_some(),
         embed: false,
+        relink: false,
         converts: false,
         chain,
         done,
@@ -813,14 +868,14 @@ enum Again {
     Copy(CopySource, std::sync::Arc<vectorcraft_color::cms::Cms>),
     /// The bitmap a paste brings.
     Image(ImageWork),
-    /// The images a place takes in.
+    /// The images a place takes in, or the files a relink reads.
     Policies(ImagePolicies),
     /// The images an embed takes in, as the document shows them now.
     Images(ImagePolicies, EmbedShown),
 }
 
 /// When the color settings of the first read's document have changed since it was read, makes again
-/// what follows them (the copy or bitmap of a paste, the images of a placed file or of an embed) off
+/// what follows them (the copy or bitmap of a paste, the images of a placed file, an embed or a relink) off
 /// the UI thread, from what was read → whether it does. It also makes the images of an embed whose
 /// files Update Link or a data set read again meanwhile, and reads again the files of those that show
 /// their preview since an undo. The read keeps its place: what was started after it is placed after
@@ -845,6 +900,7 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
             let (now, shown) = (ImagePolicies::of(&st.doc), read.shown_in(st));
             (!read.covers(&shown) || !read.follows(&now)).then_some(Again::Images(now, shown))
         }
+        Some(Ok(Read::Relink(read, _))) => Some(ImagePolicies::of(&st.doc)).filter(|now| !read.follows(now)).map(Again::Policies),
         _ => None,
     };
     let Some(again) = again else { return false };
@@ -890,6 +946,7 @@ fn made_again(read: Read, again: Again) -> Result<Read, String> {
             Read::Paste(paste)
         }
         (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
+        (Read::Relink(read, run), Again::Policies(now)) => Read::Relink(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
         (Read::Embed(read, run), Again::Images(now, shown)) => Read::Embed(Box::new(read.with_shown(now, shown).map_err(|e| e.to_string())?), run),
         (read, _) => read,
     })
@@ -940,6 +997,8 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.status("Couldn't paste: the document it was pasted in was closed");
         } else if p.embed {
             app.status(format!("Couldn't embed {name}: the document was closed"));
+        } else if p.relink {
+            app.status(format!("Couldn't relink to {name}: the document was closed"));
         } else if p.dropped {
             app.status(format!("Couldn't place {name}: the document it was dropped on was closed"));
         } else {
@@ -955,6 +1014,8 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.status("Couldn't paste: the document it was pasted in was reverted");
         } else if p.embed {
             app.status(format!("Couldn't embed {name}: the document was reverted"));
+        } else if p.relink {
+            app.status(format!("Couldn't relink to {name}: the document was reverted"));
         } else if p.dropped {
             app.status(format!("Couldn't place {name}: the document it was dropped on was reverted"));
         } else {
@@ -1014,6 +1075,13 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.session.hand_in_embed(Some(*read));
             run(app);
             app.session.hand_in_embed(None);
+            return;
+        }
+        Ok(Read::Relink(read, run)) => {
+            app.sync_views();
+            app.session.hand_in_relink(Some(*read));
+            run(app);
+            app.session.hand_in_relink(None);
             return;
         }
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
@@ -1354,6 +1422,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         dropped: false,
         paste: true,
         embed: false,
+        relink: false,
         converts: false,
         chain: Some(chain),
         done: channel().1,
