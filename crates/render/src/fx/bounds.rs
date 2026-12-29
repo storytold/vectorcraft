@@ -4419,7 +4419,7 @@ fn baked_art_reach(symbols: &SymbolBoxes, n: &Node, baking: Baking, culls: bool,
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
 /// as the linear part of the instance's transform places it, as in [`art_effects_reach`], or through
 /// the symbol's 9-slice guides when that reaches farther ([`SymbolBoxes::place_for_reach`]). What an
-/// overridden paint adds to the box of the art counts too, and art with hidden members is measured
+/// overridden paint adds that the box of the instance leaves out counts too, and art with hidden members is measured
 /// with and without them, as in [`art_reach_past`]. `symbols` keeps the reach of art without
 /// overrides as `kind`, for each scale of its strokes ([`SymbolBoxes::part_reach`]). Past
 /// the limit of [`SymbolBoxes::measure_unkept_reach`], art with overrides takes a reach kept for that
@@ -4807,11 +4807,10 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
 /// How far the effects in the art of the symbol named `symbol`, with `overrides` on it, its strokes
 /// scaled by `strokes` and placed by the linear part `[m0, m1, m2, m3]`, paint past its visual bounds,
 /// on its farthest side, measured in the current layer mode, with the room culling leaves when
-/// `culls`. The visual bounds are those of the art as the symbol has it, which an instance is measured
-/// by, and those of the art with `overrides`, or only those of the art with `overrides` and the scaled
-/// strokes, which an instance that scales its strokes is measured by. A stroke that an override paints
-/// or takes away counts too, which leaves more room than needed around an instance whose own box
-/// already holds the effect. Art with hidden members is measured with and without them
+/// `culls`. The visual bounds are those that an instance is measured by: of the art as the symbol has
+/// it with the strokes and fills that `overrides` paint farther, or of the art with `overrides` and the
+/// scaled strokes when the instance scales its strokes. Art with hidden members is measured with and
+/// without them
 /// ([`reach_past_scaled_art`]). The art made of the symbol instances in it counts toward the limit of the
 /// measure around it ([`object_cull_bounds`]). An instance past that limit is measured where it is
 /// placed, with its own effects and the reach kept for its symbol, so a reach kept after the limit was
@@ -7310,11 +7309,11 @@ mod tests {
         assert!(reach > 19.99, "the widened square, moved, reaches 25, measured {reach}");
     }
 
-    /// An instance is measured by its symbol's art without its overrides, so a 20 pt stroke that an
-    /// override paints on the square beside an Intertwine group adds 10 points to the 200 that the
-    /// group's effect moves it. The same boxes keep the reaches with and without the override apart.
+    /// The box of an instance holds a 20 pt stroke that an override paints on the square beside an
+    /// Intertwine group, so the reach past that box is the 200 points that the group's effect moves it,
+    /// with and without the override.
     #[test]
-    fn an_overridden_stroke_adds_to_the_reach_of_an_intertwine_group_in_symbol_art() {
+    fn an_overridden_stroke_does_not_add_to_the_reach_of_an_intertwine_group_in_symbol_art() {
         use vectorcraft_color::{Color, Paint};
         let unpainted = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 20.0);
         let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), unpainted));
@@ -7328,12 +7327,38 @@ mod tests {
         stroked.extras_mut().symbol_overrides =
             vec![SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         let symbols = doc.symbol_boxes();
-        for (what, instance, reach) in [("no override", &plain, 200.0), ("a painted stroke", &stroked, 210.0)] {
+        for (what, instance) in [("no override", &plain), ("a painted stroke", &stroked)] {
             for culls in [true, false] {
                 let measured = art_type_reach(&symbols, instance, culls, true, false);
-                assert!((measured - reach).abs() < 1e-6, "{what}, culls {culls}: {measured}, not {reach}");
+                assert!((measured - 200.0).abs() < 1e-6, "{what}, culls {culls}: {measured}, not 200");
             }
         }
+    }
+
+    /// A shadow in symbol art reaches no farther past the box of an instance that gives the art a 40 pt
+    /// stroke, which its box holds, than past one that does not. The box grown by the reach holds what
+    /// the art paints.
+    #[test]
+    fn a_shadow_in_symbol_art_does_not_count_a_stroke_that_the_instance_adds() {
+        use vectorcraft_color::{Color, Paint};
+        let mut art = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 40.0),
+        );
+        art.appearance.effects.push(shadow(10.0));
+        let art = Arc::new(art);
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Shadowed".into(), art: art.clone() });
+        let plain = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Shadowed".into(), xf: Affine::IDENTITY });
+        let mut stroked = plain.clone();
+        stroked.extras_mut().symbol_overrides = vec![SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let symbols = doc.symbol_boxes();
+        let [own, with_stroke] = [&plain, &stroked].map(|n| art_effects_reach(&symbols, n, false));
+        assert!(own > 9.99 && with_stroke < own + 1e-6, "{with_stroke} with the stroke, {own} without");
+        let painted = unspiked_bounds(&symbols, &dynamic_art(&art, &stroked)).unwrap();
+        let room = stroked.visual_bounds_with(&symbols).unwrap().inflate(with_stroke + 1e-6, with_stroke + 1e-6);
+        assert!(room.contains_rect(painted), "{room:?} holds {painted:?}");
     }
 
     /// In Preview, a layer whose Preview is off draws without its own effects. An envelope with
