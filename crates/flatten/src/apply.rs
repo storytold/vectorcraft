@@ -2396,6 +2396,77 @@ fn runs_by_knockout_shape(
     (runs.len() > 1).then(|| runs.into_iter().map(|(run, _)| run).collect())
 }
 
+/// `roots` of `src`, with the objects in a plain group of a knockout layer or group in the place of the
+/// group when some see-through ones hide the art below them whole and others only as far as they paint.
+/// One piece of flat art hides art in one way, so the plan has to tell those objects apart
+/// (`runs_by_knockout_shape`). → the objects to flatten, and the groups that were opened, each before
+/// those inside it. A group stays around what replaces its objects, and [`remove_emptied_groups`] removes
+/// one that has nothing left. A group that type runs around, or that holds hidden or locked objects, stays
+/// one object: the flat art takes its wrap, and the options of the flattening reach the hidden objects.
+/// Fails where planning the objects fails.
+pub fn open_knockout_groups(src: &Document, roots: Vec<NodeId>, o: &FlattenOptions) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+    // A group whose members are elements of the knockout group around it, and separate objects.
+    fn is_plain_group(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Group { .. }) && n.passes_knockout_through() && !is_live_group(n) && !is_wrap_object(n)
+    }
+    // Whether group `n` can be opened, with its objects and the groups in it, itself included.
+    fn open<'a>(n: &'a Node, editable: &dyn Fn(NodeId) -> bool, objects: &mut Vec<&'a Node>, groups: &mut Vec<NodeId>) -> bool {
+        groups.push(n.id);
+        n.children().into_iter().flatten().filter(|c| !c.is_guide()).all(|c| {
+            if !c.visible || !editable(c.id) {
+                return false;
+            }
+            if is_plain_group(c) {
+                return open(c, editable, objects, groups);
+            }
+            objects.push(c);
+            true
+        })
+    }
+    let editable = src.editable();
+    let mut groups = vec![];
+    let mut out = Vec::with_capacity(roots.len());
+    for id in roots {
+        let Some(n) = src.node(id).filter(|n| o.balance > 0.0 && is_plain_group(n)) else {
+            out.push(id);
+            continue;
+        };
+        let around = own_layers(src, id, None);
+        let knockout = around.iter().fold(src.in_knockout_page(id), |knockout, a| a.knocks_out(knockout));
+        let on_page = around.iter().all(|a| a.passes_knockout_through());
+        let (mut objects, mut opened) = (vec![], vec![]);
+        // Objects of a knockout page flatten apart only where the flat art keeps its opacity.
+        let opens = knockout && (o.preserve_alpha || !on_page) && open(n, &editable, &mut objects, &mut opened);
+        let in_both_ways = |ids: &HashSet<NodeId>| {
+            let ways: HashSet<bool> = objects.iter().filter(|n| ids.contains(&n.id)).map(|n| n.knockout_shape).collect();
+            ways.len() == 2
+        };
+        let members: Vec<NodeId> = objects.iter().map(|n| n.id).collect();
+        // The plan of the objects finds the see-through ones, also by the art of symbols, patterns and brushes.
+        let splits = opens
+            && in_both_ways(&members.iter().copied().collect())
+            && in_both_ways(&plan(src, &members, o, false, None)?.transparent.into_iter().collect());
+        if splits {
+            out.extend(members);
+            groups.append(&mut opened);
+        } else {
+            out.push(id);
+        }
+    }
+    Ok((out, groups))
+}
+
+/// Removes those of `groups` ([`open_knockout_groups`]) from `d` that hold nothing after flattening, when
+/// the flat art of their objects went elsewhere.
+pub fn remove_emptied_groups(d: &mut Document, groups: &[NodeId]) -> Result<()> {
+    for id in groups.iter().rev() {
+        if d.node(*id).is_some_and(|n| n.children().is_some_and(|children| children.is_empty())) {
+            d.remove(*id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether flattening can make an image of plain art `n`: it has art other than solid fills and strokes.
 fn can_become_image(n: &Node) -> bool {
     if !n.visible || n.is_guide() {
