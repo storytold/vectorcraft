@@ -651,12 +651,15 @@ fn blended_mask_art_of_an_earlier_file_opens_apart_from_the_backdrop() {
     }
 }
 
-/// The resources of a page of [`pattern_page`], a cell or a mask: the graphics states of
-/// [`blended_mask`] and `/Half`, which paints at half opacity, and the patterns `/P0`, `/P1` and on, of
-/// which there are `count`, from object `first`.
+/// The resources of a page of [`pattern_page`], a cell, or a mask. `/Half` sets fill and stroke opacity to 0.5,
+/// `/HalfStroke` sets only stroke opacity to 0.5, and `/Apart` turns off text knockout. The resources also include
+/// the blend modes of [`blended_mask`] and `count` patterns starting at object `first`.
 fn pattern_resources(first: usize, count: usize) -> String {
     let patterns: String = (0..count).map(|i| format!("/P{i} {} 0 R ", first + i)).collect();
-    format!("/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> >> /Pattern << {patterns} >>", blend_modes())
+    format!(
+        "/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> /HalfStroke << /CA 0.5 >> /Apart << /TK false >> >> /Pattern << {patterns} >>",
+        blend_modes()
+    )
 }
 
 /// The tiling patterns that draw `cells`, one after another from object `first`, with a tile of 20 × 20
@@ -1390,6 +1393,31 @@ fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
     }
     let squares = type3_glyph("/Soft", "1 0 0 rg 0 0 600 600 re f 0 0 1 rg 300 300 600 600 re f");
     assert_eq!(painted_under_masks(&squares), [2]);
+}
+
+/// With text knockout off, each glyph is an element of its own (ISO 32000-1, 9.3.8), so a line of type over
+/// another one has its own soft mask, also in one text object. The fill and the stroke of one operator are
+/// one element all the same (11.7.4.4), and those of two operators are two.
+#[test]
+fn overlapping_lines_of_type_with_text_knockout_off_have_a_soft_mask_each() {
+    for (show, masks) in [
+        ("(HH) Tj 0 -8 Td (HH) Tj", 2),
+        ("(HH) Tj 0 -30 Td (HH) Tj", 1),
+        // The kerning goes back 26.88 of the 28.88 pt that the two letters advance.
+        ("[(HH) 1344 (HH)] TJ", 2),
+        ("2 Tr [(HH) 1344 (HH)] TJ", 2),
+        ("/Half gs 2 Tr (HH) Tj", 1),
+        // The second letter's stroke moves to a separate line and shares a mask with its fill.
+        ("2 Tr (H) Tj /HalfStroke gs (H) Tj", 1),
+        ("/Half gs 2 Tr (HH) Tj 0 -8 Td (HH) Tj", 2),
+        ("/Half gs (HH) Tj 1 Tr 1 0 0 1 10 50 Tm (HH) Tj", 2),
+    ] {
+        let content = format!("/Apart gs BT /F1 20 Tf 10 50 Td {show} ET");
+        assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, &content, &[]))).len(), masks, "{content}");
+    }
+    // The fill of the second letter is on a line with a letter shown with text knockout on.
+    let mixed = "/Half gs BT /F1 20 Tf 10 50 Td (H) Tj /Apart gs 2 Tr (H) Tj ET";
+    assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, mixed, &[]))).len(), 1, "{mixed}");
 }
 
 /// The letter A of a type 3 font whose glyph draws `art`, with the graphics state `state`: a gray soft mask

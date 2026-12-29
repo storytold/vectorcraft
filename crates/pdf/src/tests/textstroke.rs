@@ -3089,6 +3089,18 @@ fn a_long_stroke_pass_strokes_its_own_glyphs_not_one_filled_before() {
     assert!(looks == want, "{:?}", looks.iter().map(|t| t.iter().map(|r| (r.0.len(), r.1, r.2)).collect::<Vec<_>>()).collect::<Vec<_>>());
 }
 
+/// An operator that fills and strokes more glyphs than strokes are held ([`MAX_HELD`]), and then the
+/// same glyphs at the same places again, strokes each copy.
+#[test]
+fn a_long_stroke_pass_over_glyphs_drawn_twice_strokes_both_copies() {
+    // Helvetica's A and B are 667 units wide each: 4,097 of them back to where the first one starts.
+    let word = format!("A{}", "B".repeat(4096));
+    let content = format!("BT 2 Tr /F1 2 Tf 20 80 Td [({word}) {} ({word})] TJ 0 Tr ET", 667 * 4097);
+    let runs = type_runs(&content).concat();
+    let letters = |both: bool| runs.iter().filter(|(_, fill, stroke)| (*fill && *stroke) == both).map(|run| run.0.len()).sum::<usize>();
+    assert_eq!((letters(true), letters(false)), (2 * 4097, 0));
+}
+
 /// Stroked type of its own (a stroke over no glyph filled) ends the stroke pass of the glyphs
 /// filled before it: an `A` filled, a `B` filled on a line of its own, a `C` stroked after the
 /// `B`, then a stroke over the `A` is type of its own, drawn last, not a stroke joined to the
@@ -3262,6 +3274,15 @@ fn type_filled_and_stroked_over_a_finished_glyph_after_a_path_is_filled_and_stro
     assert_eq!(types.len(), 72, "{content}");
     assert_eq!(types.first(), Some(&vec![("Title".to_string(), true, false)]), "{content}");
     assert_eq!(types.last(), Some(&vec![("Title".to_string(), true, true)]), "{content}");
+}
+
+/// So does one with nothing drawn between them: its strokes go over the glyphs that their own operator
+/// filled, not over the ones filled before at the same places.
+#[test]
+fn type_filled_and_stroked_over_a_finished_glyph_with_nothing_between_is_filled_and_stroked() {
+    let types = type_runs(&dense_then_title("{title}", 70, 1, ""));
+    let title = |stroked: bool| vec![("Title".to_string(), true, stroked)];
+    assert_eq!((types.len(), types.first(), types.last()), (72, Some(&title(false)), Some(&title(true))));
 }
 
 /// A `TJ` over more lines than are kept, with a glyph kept as an outline after the lines it

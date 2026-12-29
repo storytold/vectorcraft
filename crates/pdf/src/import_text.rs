@@ -475,6 +475,9 @@ pub(crate) struct TextLine {
     /// strokes see-through ([`FillPass::stroke`]). The caller adds only such glyphs to it, and none
     /// to another line, so that the line has the text of the type it goes over.
     pub over_fill: bool,
+    /// The number of the operator of the glyph added next, if that fills and strokes its glyphs
+    /// ([`StrokeOver::operator`]).
+    pub operator: Option<usize>,
     /// Its glyphs are strokes over glyphs of an ActualText span whose text no stroke has: it comes in
     /// as their outlines. The caller adds only such glyphs to it, and it takes no text, which would
     /// be drawn in their place.
@@ -538,7 +541,8 @@ struct Slot {
 /// `actual`: `Some(true)` for a glyph whose run holds a part of the replacement text, `Some(false)`
 /// for the glyphs after it, which add no text (`len` 0 for both), which `glyph` of the font it is, and
 /// as `part` the index among the line's filled glyphs of the one with the part, if there is one.
-/// `blank`: that glyph is one that shows nothing in the font of the line.
+/// `blank`: that glyph is one that shows nothing in the font of the line. `operator`: the number of the
+/// operator that fills it, if that strokes it too ([`StrokeOver::operator`]).
 #[derive(Clone, Copy, Debug)]
 struct Filled {
     font: u128,
@@ -551,6 +555,7 @@ struct Filled {
     glyph: SpanGlyphId,
     blank: bool,
     part: Option<usize>,
+    operator: Option<usize>,
 }
 
 impl Filled {
@@ -661,40 +666,58 @@ pub(crate) fn same_opacity(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.001
 }
 
-/// Whether a stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over a
-/// glyph `fill` filled (its font, placement, which glyph it is if it is one of an ActualText span, and
-/// its text) on a line that is `opaque` or not ([`TextLine::fills_at`]).
-fn may_stroke(
-    fill: (u128, Placement, Option<SpanGlyphId>, Option<&str>),
-    opaque: bool,
-    font: u128,
-    at: Placement,
-    opacity: f32,
-    text: &str,
-    actual: Option<SpanGlyphId>,
-) -> bool {
-    let (g_font, g_at, g_actual, g_text) = fill;
-    if actual.is_some() {
-        let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
-        return g_actual == actual && g_font == font && same(g_at.origin.x, at.origin.x) && same(g_at.origin.y, at.origin.y) && g_at.same_as(&at);
+/// A stroke drawn over a glyph filled before it, as it is matched to that glyph ([`TextLine::fills_at`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StrokeOver<'a> {
+    pub font: u128,
+    pub at: Placement,
+    pub opacity: f32,
+    pub text: &'a str,
+    /// Which glyph it is over, if it is one of an ActualText span.
+    pub actual: Option<SpanGlyphId>,
+    /// The number of its operator, if that fills its glyphs too: the stroke goes over one of those alone.
+    /// `None` too for a glyph of an ActualText span, which leaves out a glyph drawn just as one before it at
+    /// its place, whichever operator draws it.
+    pub operator: Option<usize>,
+}
+
+impl StrokeOver<'_> {
+    /// Whether it may be drawn over a glyph `fill` filled (its font, placement, which glyph it is if it is
+    /// one of an ActualText span, and its text) by `operator`, on a line that is `opaque` or not.
+    fn may_stroke(&self, fill: (u128, Placement, Option<SpanGlyphId>, Option<&str>), operator: Option<usize>, opaque: bool) -> bool {
+        let (font, at, actual, text) = fill;
+        if self.operator.is_some() && self.operator != operator {
+            return false;
+        }
+        if self.actual.is_some() {
+            let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+            return actual == self.actual
+                && font == self.font
+                && same(at.origin.x, self.at.origin.x)
+                && same(at.origin.y, self.at.origin.y)
+                && at.same_as(&self.at);
+        }
+        actual.is_none() && self.opacity >= 0.999 && opaque && font == self.font && at.same_as(&self.at) && text == Some(self.text)
     }
-    g_actual.is_none() && opacity >= 0.999 && opaque && g_font == font && g_at.same_as(&at) && g_text == Some(text)
 }
 
 /// The glyphs a stroke could still go over on lines of type finished before their stroke pass
-/// could end: lines beyond the most a fill pass keeps for its stroke pass. A stroke is matched to a
-/// glyph by its font, place and text, not by its operator, so the first stroke of a stroke pass over
+/// could end: lines beyond the most a fill pass keeps for its stroke pass. A stroke of an operator that
+/// fills its glyphs too is over one of them when they are of that operator. One of an operator that only
+/// strokes is matched to a glyph by its font, place and text, so the first stroke of a stroke pass over
 /// such a line, over a glyph finished so, may match one of the glyphs kept instead. The
 /// first [`MAX_LOST_FILLS`](Self::MAX_LOST_FILLS) are kept, those finished first: a stroke pass
-/// starts over its operator's first glyph, which is among them unless more glyphs than that were
-/// finished so before the operator, since the last stroke or anything else drawn (#8549). A
-/// stroke over a glyph not kept matches none, so type filled and stroked after a page of type
-/// filled only stays filled and stroked; an operator whose first glyph isn't kept and that draws
-/// it again where it drew it may have its first stroke matched to the copy, as well as it can be,
-/// not exactly.
+/// starts over the first glyph of the operator that filled it, which is among them unless more glyphs
+/// than that were finished so before the operator, since the last stroke or anything else drawn
+/// (#8549). A stroke over a glyph not kept matches none; where the first glyph isn't kept and is drawn
+/// again where it was drawn, the first stroke may be matched to the copy, as well as it can be, not
+/// exactly.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LostFills {
     fills: Vec<LostFill>,
+    /// The last operator that fills and strokes among those that filled the glyphs, the ones not kept
+    /// too. The strokes of one before it are drawn before its fills.
+    operator: Option<usize>,
 }
 
 /// A glyph of [`LostFills`].
@@ -717,7 +740,9 @@ impl LostFills {
     /// Add the glyphs `line` filled that a stroke may still go over, while there is room.
     pub fn add(&mut self, line: &TextLine) {
         let opaque = line.opacity >= 0.999;
-        for g in line.filled.get(line.stroked..).unwrap_or_default() {
+        let filled = line.filled.get(line.stroked..).unwrap_or_default();
+        self.operator = filled.iter().rev().find_map(|g| g.operator).or(self.operator);
+        for g in filled {
             if self.fills.len() >= Self::MAX_LOST_FILLS {
                 return;
             }
@@ -725,10 +750,13 @@ impl LostFills {
         }
     }
 
-    /// Whether a stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
-    /// one of the glyphs kept ([`TextLine::fills_at`]).
-    pub fn may_stroke(&self, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
-        self.fills.iter().any(|g| may_stroke((g.font, g.at, g.actual, g.text.as_deref()), g.opaque, font, at, opacity, text, actual))
+    /// Whether `stroke` may be drawn over one of the glyphs ([`TextLine::fills_at`]). It is where its
+    /// operator filled some of them: their stroke pass starts over the first.
+    pub fn may_stroke(&self, stroke: StrokeOver<'_>) -> bool {
+        if stroke.operator.is_some() {
+            return stroke.operator == self.operator;
+        }
+        self.fills.iter().any(|g| stroke.may_stroke((g.font, g.at, g.actual, g.text.as_deref()), None, g.opaque))
     }
 }
 
@@ -885,6 +913,9 @@ pub(crate) struct LineFacts {
     /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
     /// they overlap. `None`: they are of more than one, or text knockout is off.
     pub knockout_object: Option<usize>,
+    /// What shows its glyphs, when text knockout is off for all of them: each glyph is an element of its
+    /// own.
+    pub apart: Option<ApartLine>,
     /// The numbers of the text-showing operators of its first and its last glyph, when all of its
     /// operators fill and stroke (text rendering modes 2 and 6).
     pub fill_stroke: Option<(usize, usize)>,
@@ -898,6 +929,16 @@ pub(crate) struct LineFacts {
     /// Those over some characters of that line alone: how many characters it has before the first of
     /// them, without the spaces read from its gaps.
     pub over_from: Option<usize>,
+}
+
+/// The operators that show a line of type with text knockout off ([`LineFacts::apart`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ApartLine {
+    /// The numbers of the text-showing operators of its first and its last glyph.
+    pub first: usize,
+    pub last: usize,
+    /// This line has fills or strokes from an operator that puts the corresponding strokes or fills on another line.
+    pub parted: bool,
 }
 
 /// The strokes taken off a line ([`TextLine::split_strokes`]).
@@ -1156,6 +1197,7 @@ impl TextLine {
             programs: HashSet::new(),
             has_painted_ink: false,
             over_fill: false,
+            operator: None,
             textless: false,
             strokes_apart: vec![],
         }
@@ -1603,7 +1645,9 @@ impl TextLine {
             Some(false) => self.filled.last().and_then(|before| before.part),
             None => None,
         };
-        self.filled.push(Filled { font: look.font, at, run, start, len, character, actual, glyph: SpanGlyphId::default(), blank: false, part });
+        let operator = self.operator.filter(|_| actual.is_none());
+        let glyph = SpanGlyphId::default();
+        self.filled.push(Filled { font: look.font, at, run, start, len, character, actual, glyph, blank: false, part, operator });
     }
 
     /// Note that a stroke goes over the glyph of an ActualText span at `index` of
@@ -1645,7 +1689,8 @@ impl TextLine {
     /// goes over the next glyph of the span filled in `font`, a Type 3 one, at `at`, not stroked yet
     /// ([`stroke_filled_at`](Self::stroke_filled_at)).
     pub fn stroke_actual(&mut self, font: u128, at: Placement, opacity: f32, stroke: TypeStroke, overprint: bool) -> bool {
-        let Some(index) = self.next_filled(0, font, at, opacity, "", Some(SpanGlyphId(None))) else { return false };
+        let over = StrokeOver { font, at, opacity, text: "", actual: Some(SpanGlyphId(None)), operator: None };
+        let Some(index) = self.next_filled(0, over) else { return false };
         self.stroke_filled_at(index, opacity, stroke, overprint)
     }
 
@@ -2317,11 +2362,12 @@ impl TextLine {
     /// opacity. Translucent fill and stroke come out as lines of their own, as do a fill and
     /// stroke at different opacities; [`crate::import_lines`] makes one object of them, with a fill
     /// and a stroke that have opacities of their own, where that looks the same.
-    pub fn stroke_filled(&mut self, font: u128, at: Placement, opacity: f32, text: &str, stroke: TypeStroke, overprint: bool) -> bool {
+    pub fn stroke_filled(&mut self, over: StrokeOver<'_>, stroke: TypeStroke, overprint: bool) -> bool {
+        let StrokeOver { font, at, opacity, text, .. } = over;
         // A stroke at another opacity than the fill's (`CA` and `ca` differ), or over a
         // translucent fill, is type of its own.
         let opaque = opacity >= 0.999 && self.opacity >= 0.999;
-        let Some(index) = self.next_filled(0, font, at, opacity, text, None) else {
+        let Some(index) = self.next_filled(0, over) else {
             // Stroked text of its own (stroke rendering): no later stroke goes back over the
             // glyphs filled before it, so no stroke looks through them again.
             self.stroked = self.filled.len();
@@ -2380,34 +2426,33 @@ impl TextLine {
         true
     }
 
-    /// The first glyph from index `from` of [`filled`](Self::filled) on, not stroked yet, that a
-    /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
-    /// ([`fills_at`](Self::fills_at)). `None` for a translucent fill or stroke.
-    pub fn next_filled(&self, from: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> Option<usize> {
+    /// The first glyph from index `from` of [`filled`](Self::filled) on, not stroked yet, that
+    /// `stroke` may be drawn over ([`fills_at`](Self::fills_at)). `None` for a translucent fill or
+    /// stroke.
+    pub fn next_filled(&self, from: usize, stroke: StrokeOver<'_>) -> Option<usize> {
         let from = from.max(self.stroked);
-        let i = self.filled.get(from..)?.iter().position(|g| self.fills(g, font, at, opacity, text, actual))?;
+        let i = self.filled.get(from..)?.iter().position(|g| self.fills(g, stroke))?;
         Some(from.saturating_add(i))
     }
 
-    /// The last glyph before index `before` of [`filled`](Self::filled), not stroked yet, that a
-    /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
-    /// ([`fills_at`](Self::fills_at)).
-    pub fn last_filled(&self, before: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> Option<usize> {
+    /// The last glyph before index `before` of [`filled`](Self::filled), not stroked yet, that
+    /// `stroke` may be drawn over ([`fills_at`](Self::fills_at)).
+    pub fn last_filled(&self, before: usize, stroke: StrokeOver<'_>) -> Option<usize> {
         let rest = self.filled.get(self.stroked..before.min(self.filled.len()))?;
-        let i = rest.iter().rposition(|g| self.fills(g, font, at, opacity, text, actual))?;
+        let i = rest.iter().rposition(|g| self.fills(g, stroke))?;
         Some(self.stroked.saturating_add(i))
     }
 
-    /// Whether the glyph filled at `index` in [`filled`](Self::filled), not stroked yet, is one a
-    /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over: opaque,
-    /// in the same font, with the same placement and text. With `actual`, a stroke over that glyph
+    /// Whether the glyph filled at `index` in [`filled`](Self::filled), not stroked yet, is one
+    /// `stroke` may be drawn over: opaque, in the same font, with the same placement and text, and
+    /// filled by the operator of a stroke that has one. With `actual`, a stroke over that glyph
     /// of an ActualText span instead: the same glyph of the span filled in the same font at the same
     /// origin and placed the same, at any opacity ([`stroke_actual`](Self::stroke_actual)): the
     /// span's replacement text goes with the glyph filled first, so a stroke kept apart from its
     /// fill here would be type with no text. A stroke at another opacity than the line comes off it,
     /// with the text, as the line is finished ([`split_strokes`](Self::split_strokes)).
-    pub fn fills_at(&self, index: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
-        index >= self.stroked && self.filled.get(index).is_some_and(|g| self.fills(g, font, at, opacity, text, actual))
+    pub fn fills_at(&self, index: usize, stroke: StrokeOver<'_>) -> bool {
+        index >= self.stroked && self.filled.get(index).is_some_and(|g| self.fills(g, stroke))
     }
 
     /// How many glyphs the line filled for a stroke drawn over them later, stroked or not
@@ -2417,9 +2462,8 @@ impl TextLine {
     }
 
     /// [`fills_at`](Self::fills_at) for glyph `g`.
-    fn fills(&self, g: &Filled, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
-        let (fill, opaque) = ((g.font, g.at, g.span_glyph(), self.glyph_text(g)), self.opacity >= 0.999);
-        may_stroke(fill, opaque, font, at, opacity, text, actual)
+    fn fills(&self, g: &Filled, stroke: StrokeOver<'_>) -> bool {
+        stroke.may_stroke((g.font, g.at, g.span_glyph(), self.glyph_text(g)), g.operator, self.opacity >= 0.999)
     }
 
     /// The text of filled glyph `g` in the line's runs.
@@ -4196,7 +4240,8 @@ mod tests {
             assert!(line.stroke_actual(1, at(100.0), 0.5, stroke.clone(), false));
             line.note_stroke(0.5, || Some(GlyphInk::new(ink(100.0), None)));
             assert!(line.push_upright(&look, at(120.0), 1.0, top(120.0), "a"));
-            assert!(line.stroke_filled(1, at(120.0), 1.0, "a", stroke.clone(), false));
+            let over = StrokeOver { font: 1, at: at(120.0), opacity: 1.0, text: "a", actual: None, operator: None };
+            assert!(line.stroke_filled(over, stroke.clone(), false));
             let painted = ink(120.0).inflate(reach, reach);
             line.note_raised(painted, || GlyphInk::new(painted, None), &mut 1_000);
             assert!(line.push_upright(&look, at(160.0), 1.0, top(160.0), "b"));
