@@ -1021,7 +1021,7 @@ impl Session {
 
 fn import_image(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importImage";
-    if let Some(m) = str_param(p, "mime").filter(|m| !m.starts_with("image/") || *m == SVG) {
+    if let Some(m) = crate::cmd::text_param(p, "mime", C)?.filter(|m| !m.starts_with("image/") || *m == SVG) {
         return Err(bad(C, format!("`{m}` isn't a bitmap: use clipboard.importSvg, importPdf or importText")));
     }
     let ImageRead(img, imported) = match s.image_hand_off.take() {
@@ -1377,7 +1377,8 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "editingData must be true or false"))?,
     };
-    let opts = fileio::LoadOptions { password: str_param(p, "password").map(str::to_string), ..Default::default() };
+    let password = crate::cmd::text_param(p, "password", C)?.map(str::to_string);
+    let opts = fileio::LoadOptions { password, ..Default::default() };
     let fonts = super::super::fonts::generation();
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
