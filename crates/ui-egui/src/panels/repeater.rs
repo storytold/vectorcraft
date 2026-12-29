@@ -1,7 +1,8 @@
 //! Repeater panel (Window › Repeater): the Grid layout of the selected Repeater. Every control runs
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
-//! Hex Grid and its Gap (they set Space and Shift until one of those is edited), Space, Shift,
+//! Hex Grid and its Gap (they set Space and Shift until one of those is edited; Match Shape Angle
+//! also sets Angle from the hexagon it repeats), Space, Shift,
 //! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
 //! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
 //! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
