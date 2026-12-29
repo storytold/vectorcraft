@@ -1,5 +1,5 @@
 use crate::cmd::{bad, fileio};
-use crate::font_export::{Style, export_saved, saved_family_style};
+use crate::font_export::{Style, export_saved, saved_family, saved_family_style};
 use serde_json::{Value, json};
 pub use vectorcraft_font::MAX_FONT_COLLECTION_BYTES;
 
@@ -15,17 +15,32 @@ pub struct FontCollection {
     pub styles: Vec<Style>,
 }
 
+/// Reads the saved family and style, naming the drawing in any error's detail line.
+fn drawing_family_style(drawing: &crate::DocState) -> Result<(String, Style), String> {
+    saved_family_style(&drawing.doc).map_err(|mut error| {
+        let title = drawing.title();
+        if let Some((message, detail)) = error.split_once('\n') {
+            let end = message.len() + 1 + detail.find('\n').unwrap_or(detail.len());
+            error.insert_str(end, &format!(" ({title})"));
+        } else {
+            error.push_str(&format!("\n({title})"));
+        }
+        error
+    })
+}
+
 /// The open drawings that make up the active drawing's family: every drawing whose saved family
-/// matches the active drawing's, ordered Regular, Italic, Bold and Bold Italic.
+/// matches the active drawing's, ordered Regular, Italic, Bold and Bold Italic. An error when the
+/// other font settings of one of them cannot be read.
 fn family_documents(session: &crate::Session) -> Result<Vec<usize>, String> {
     let active = session.doc().map_err(|e| e.to_string())?;
-    let (family, _) = saved_family_style(&active.doc).ok_or("Save font settings in each drawing of the collection.")?;
-    let mut members: Vec<(Style, usize)> = session
-        .documents()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, st)| saved_family_style(&st.doc).filter(|(name, _)| *name == family).map(|(_, style)| (style, index)))
-        .collect();
+    let (family, _) = drawing_family_style(active)?;
+    let mut members: Vec<(Style, usize)> = Vec::new();
+    for (index, st) in session.documents().iter().enumerate() {
+        if saved_family(&st.doc) == Some(family.as_str()) {
+            members.push((drawing_family_style(st)?.1, index));
+        }
+    }
     members.sort_by_key(|&(style, index)| (STYLES.iter().position(|&s| s == style), index));
     Ok(members.into_iter().map(|(_, index)| index).collect())
 }
@@ -59,7 +74,7 @@ pub fn collection_documents(session: &crate::Session, format: &str, documents: O
     let mut styles = Vec::with_capacity(documents.len());
     for &index in &documents {
         let st = session.documents().get(index).ok_or("Choose open drawings for the collection.")?;
-        let (name, style) = saved_family_style(&st.doc).ok_or("Save font settings in each drawing of the collection.")?;
+        let (name, style) = drawing_family_style(st)?;
         if family.get_or_insert_with(|| name.clone()) != &name {
             return Err("Use the same family name in each drawing of the collection.".into());
         }
@@ -157,6 +172,7 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::font_export::{KEY, UNREADABLE_SETTINGS};
     use craft_geom::{Affine, PathData, Rect, Shape};
     use vectorcraft_doc::{Appearance, Document, Node};
 
@@ -317,6 +333,24 @@ mod tests {
         assert!(error(&mut session, json!({"format":"ttf","documents":[0, 2]})).contains("TTC or OTC"));
         assert!(error(&mut session, json!({"format":"ttc","documents":[0, 1, 2, 3, 3]})).contains("two to four drawings"));
         assert!(error(&mut session, json!({"format":"ttc","sample":"AB"})).contains("unknown parameter `sample`"));
+        Ok(())
+    }
+
+    /// A drawing of the family whose other settings cannot be read stops the collection instead of being left out.
+    #[test]
+    fn a_family_drawing_with_unreadable_settings_stops_the_collection() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        drawing(&mut session, "Poster", "bold")?;
+        let mut unreadable = session.doc()?.doc.as_ref().clone();
+        unreadable.title = "Poster Bold".into();
+        unreadable.unknown.insert(KEY.into(), json!({"family": "Poster", "margin": "wide"}));
+        session.add_document(unreadable, None);
+        drawing(&mut session, "Poster", "regular")?;
+        for params in [json!({"format": "ttc"}), json!({"format": "ttc", "documents": [1, 2]})] {
+            let error = session.execute(CMD, &params).err().map(|error| error.to_string()).unwrap_or_default();
+            assert!(error.contains(UNREADABLE_SETTINGS), "{error}");
+            assert!(error.lines().nth(1).is_some_and(|detail| detail.contains("wide") && detail.ends_with(" (Poster Bold)")), "{error}");
+        }
         Ok(())
     }
 }
