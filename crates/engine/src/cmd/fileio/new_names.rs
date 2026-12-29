@@ -8,8 +8,8 @@
 //!
 //! A save or an export that can wait or run beside another one holds its names in [`NewNames`], apart
 //! from the list of the process: two of them can hold the same name, and the one that ends first
-//! leaves the name of the other noted. A control request and a script write to paths given to them while
-//! a dialog can hold a picked name, and run in [`NewNames::apart`].
+//! leaves the name of the other noted. A control request, a script and a step of a playback write to
+//! paths given to them while a dialog can hold a picked name, and run in [`NewNames::apart`].
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, PoisonError};
