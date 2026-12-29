@@ -218,7 +218,9 @@ pub struct NodeExtras {
     pub inline_art: bool,
     /// The group holds the art of a symbol instance that a Pathfinder operation works on: the own
     /// fills and strokes of the groups around it do not paint it, as they do not paint the
-    /// instance. Documents do not save this flag. That of [`Self::instance_art`] they do.
+    /// instance. Or the object is a piece of a clipping path that is over the clipped art only for
+    /// Crop Marks to go around it ([`Node::clip_paint`]), which those do not paint either. Documents
+    /// do not save this flag. That of [`Self::instance_art`] they do.
     pub operand_instance: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph

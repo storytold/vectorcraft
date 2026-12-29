@@ -1396,6 +1396,31 @@ fn a_fill_only_path_in_a_type_clip_plots_below_the_clipped_art() {
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0], [255, 0, 0]]);
 }
 
+/// Two squares that clip by their overlap are plotted with their fill or stroke when they overlap. Apart
+/// they clip to nothing, and neither they nor the clipped line are plotted.
+#[test]
+fn clipping_pieces_apart_are_not_plotted() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    for (fill, stroke, painted) in [(blue.clone(), Paint::None, vec![[0u8, 0, 255], [0, 255, 0]]), (blue, red, vec![[0, 255, 0], [255, 0, 0]])] {
+        for (second, overlap) in [(20.0, true), (60.0, false)] {
+            let d = doc_with(|d| {
+                let look = Appearance::basic(fill.clone(), stroke.clone(), 1.0);
+                let parts = [10.0, second].map(|x| Arc::new(Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), look.clone())));
+                let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+                clip.extras_mut().clip_pieces = true;
+                clip.extras_mut().clip_intersect = true;
+                let clipped = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::rgb8(0, 255, 0));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+                group.set_clips(true);
+                vec![group, stroked(d, line((0.0, 90.0), (200.0, 90.0)), Color::BLACK)]
+            });
+            let mut want = if overlap { painted.clone() } else { vec![] };
+            want.push([0, 0, 0]);
+            assert_eq!(plot(&d, &opts(&d)).pens, want, "second from {second}, stroked: {}", !stroke.is_none());
+        }
+    }
+}
+
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
 /// path no color: here only the blue fill's outline is drawn.
 #[test]

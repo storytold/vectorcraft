@@ -748,6 +748,25 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// The strokes of two rectangles that clip by their overlap draw when they overlap. Apart they clip to
+/// nothing, and their strokes are left out, with clips and without.
+#[test]
+fn strokes_of_clipping_pieces_apart_are_left_out() {
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let part = |x: f64| Arc::new(path(shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, blue(), 2.0));
+        let mut clip = Node::group(NodeId(0), vec![part(10.0), part(second)]);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let strokes = ops.iter().filter(|op| matches!(op, crate::scene::Op::Stroke { .. })).count();
+            assert_eq!(strokes, if overlap { 2 } else { 0 }, "second from {second}, clipping={clipping}: {ops:?}");
+        }
+    }
+}
+
 /// An open clipping path of three points on the region clips a rectangle. With the points on one
 /// line the path encloses no area, and the rectangle is left out, with clips and without, as is the
 /// note about clipping masks. With a bend it is written.

@@ -827,8 +827,10 @@ fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>)
     let Some(children) = container.children_mut() else { return };
     let clip = children.remove(clip_at);
     // An empty region hides the art it clips.
-    let region = vectorcraft_render::effects::clip_region_path(&clip).filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
-    let paint = clip.clip_paint();
+    let region = vectorcraft_render::effects::clip_region_path(&clip);
+    let mut paint = clip.clip_paint();
+    paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || region.is_some());
+    let region = region.filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
     let mut piece = |part: Node| {
         let mut part = d.reid(&part);
         part.set_clipping_path(false);

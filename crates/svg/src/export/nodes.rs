@@ -987,16 +987,17 @@ pub(super) struct DrawnRuns {
 /// encloses no area, which hides what it clips.
 pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     let clip = n.clipping_path_index();
-    let shows = |clip: &Arc<Node>| {
-        let outline = vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
-        outline.is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(&path, rule))
-    };
+    let outline = std::cell::OnceCell::new();
+    let region =
+        |clip: &Arc<Node>| outline.get_or_init(|| vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip)));
+    let shows = |clip: &Arc<Node>| region(clip).as_ref().is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(path, *rule));
     let hides = n.children().is_some_and(|members| members.len() > 1) && n.clipping_path().is_some_and(|clip| !shows(clip));
     let mut members = vec![];
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         if Some(i) == clip {
             let paint = c.clip_paint();
-            members.extend([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new));
+            let stroke = c.strokes_over_clip(paint.stroke, || region(c).is_some());
+            members.extend([paint.background, paint.fill, stroke].into_iter().flatten().map(Arc::new));
         } else if !hides {
             members.push(c.clone());
         }
@@ -3642,9 +3643,10 @@ impl Writer<'_> {
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
                 // hides the clipped art.
-                if let Some((bp, rule)) = vectorcraft_effects::clip_outline_for_output(clip) {
-                    let d = self.path_d(&PathData::from_bezpath(&bp), self.xf);
-                    let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
+                let region = vectorcraft_effects::clip_outline_for_output(clip);
+                if let Some((bp, rule)) = &region {
+                    let d = self.path_d(&PathData::from_bezpath(bp), self.xf);
+                    let r = if *rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                     self.def(2, &format!("<path d=\"{d}\"{r}/>"));
                 }
                 self.def(1, "</clipPath>");
@@ -3655,7 +3657,8 @@ impl Writer<'_> {
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
-                let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+                let stroke = clip.strokes_over_clip(paint.stroke, || region.is_some());
+                let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), stroke.map(Arc::new));
                 let grouped = matches!(clip.kind, NodeKind::Group { .. }) && clip.clips_as_type();
                 let (filled, drawn) = (self.identified_with(grouped, &[&fill]), self.identified_with(grouped, &[&fill, &stroke]));
                 let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());

@@ -936,7 +936,13 @@ impl<'a> Scene<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        if clip_shows(self.o.crop.then_some(self.o.region), || vectorcraft_effects::clip_outline(clip_path)) {
+        let mut has_region = false;
+        let outline = || {
+            let outline = vectorcraft_effects::clip_outline(clip_path);
+            has_region = outline.is_some();
+            outline
+        };
+        if clip_shows(self.o.crop.then_some(self.o.region), outline) {
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
@@ -949,8 +955,8 @@ impl<'a> Scene<'a> {
         } else {
             self.empty_layers(rest);
         }
-        if let Some(s) = &paint.stroke {
-            self.node(s, false);
+        if let Some(s) = clip_path.strokes_over_clip(paint.stroke, || has_region) {
+            self.node(&s, false);
         }
     }
 

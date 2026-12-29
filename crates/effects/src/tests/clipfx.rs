@@ -2972,6 +2972,26 @@ fn pieces_apart(typed: bool) -> Node {
     clip
 }
 
+/// The fill of a group of clipping pieces with Crop Marks paints, over the clipped art, the stroked piece
+/// alone of a nested group that a Transform effect turns: the other piece is there for the marks.
+#[test]
+fn group_paint_over_the_art_leaves_out_unstroked_pieces_of_a_turned_group() {
+    for (second, painted) in [(Paint::None, 1), (blue(), 2)] {
+        let square = |id: u64, x: f64, stroke: Paint| {
+            let look = Appearance::basic(Paint::None, stroke, 4.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 50.0, x + 30.0, 80.0)), look))
+        };
+        let mut nested = Node::group(NodeId(3), vec![square(4, 50.0, green()), square(5, 120.0, second)]);
+        nested.appearance.effects.push(fx("distort.transform", json!({"rotate": 30})));
+        let mut clip = Node::group(NodeId(6), vec![Arc::new(nested)]);
+        clip.extras_mut().clip_pieces = true;
+        clip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        clip.appearance.effects.push(fx(crate::CROP_MARKS, json!({})));
+        let stroke = clip.clip_paint().stroke.unwrap();
+        assert_eq!(crate::member_shapes(None, &stroke).len(), painted);
+    }
+}
+
 /// Pieces of a clipping path without a region in common keep their Crop Marks, around what their strokes
 /// paint and without those strokes: with the paint separated, in an export and expanded.
 #[test]

@@ -1440,6 +1440,10 @@ impl<'a> Walk<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
+        // Its fill paints inside the clip, so nothing to clip by hides that too.
+        let outline = vectorcraft_effects::clip_outline(clip_path);
+        paint.fill = paint.fill.filter(|_| outline.is_some());
+        paint.stroke = clip_path.strokes_over_clip(paint.stroke, || outline.is_some());
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
@@ -1448,7 +1452,6 @@ impl<'a> Walk<'a> {
         let clips_as_type = clip_path.clips_as_type();
         let grouped_type = clips_as_type && matches!(clip_path.kind, NodeKind::Group { .. });
         let stroked_members = if clips_as_type && paint.stroke.is_some() { stroked_clip_members(doc, brushes, clip_path) } else { HashSet::new() };
-        let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
         if let Some(fill) = &mut paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
