@@ -8649,12 +8649,11 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
         ("UniJIS-UTF32-H", "\\000\\000e\\345", "日"),
         ("UniAKR-UTF16-H", "\\254\\000", "가"),
         // CMaps VectorCraft doesn't carry: read with the nearest carried one, row-and-cell codes in
-        // their EUC form (中 is 0x5650 in GB 2312, 한 0x4751 in KS X 1001), or byte by byte.
+        // their EUC form (中 is 0x5650 in GB 2312, 한 0x4751 in KS X 1001).
         ("78-RKSJ-H", "\\223\\372", "日"),
         ("RKSJ-V", "\\223\\372", "日"),
         ("GB-H", "VP", "中"),
         ("KSC-V", "GQ", "한"),
-        ("GBT-H", "AB", "AB"),
         // Codes are as long as the code space range they fall in, and unmapped ones are dropped:
         // 0x8540 as two bytes, and 0xFD and EUC's 0x8F (in no range) as one.
         ("90ms-RKSJ-H", "\\205\\100\\223\\372A\\375B", "日AB"),
@@ -8690,6 +8689,44 @@ fn legacy_type_in_a_cmap_read_with_the_nearest_one_warns_once() {
     assert_eq!(legacy_read(&on_hidden_lines(&shown)).warnings, Vec::<String>::new());
     for (cmap, chars) in [("GB-H", "VP"), ("90ms-RKSJ-V", "\\223\\372"), ("78-RKSJ-H", "\\r")] {
         assert_eq!(legacy_read(&typed(cmap, chars)).warnings, Vec::<String>::new(), "{cmap}");
+    }
+}
+
+/// Legacy type in a font whose CMap can't be read keeps its one-byte ASCII characters and leaves the others
+/// out, with a warning unless it is on `%_` lines, and saving over the file then asks. One-byte codes that a
+/// national version of ISO/IEC 646 can give another character are left out too.
+#[test]
+fn legacy_type_in_a_cmap_that_cannot_be_read_is_left_out_with_a_warning() {
+    const UNREAD_CMAP: &str = super::super::text::UNREAD_CMAP;
+    let typed = |cmap: &str, chars: &str| point_type("", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+    for (cmap, chars, texts, warnings) in [
+        ("GBT-H", "AB", vec![], vec![UNREAD_CMAP]),
+        ("GBT-EUC-H", "A \\326\\320B\\rC", vec!["A B\nC"], vec![UNREAD_CMAP]),
+        ("GBT-EUC-H", "A B", vec!["A B"], vec![]),
+        ("KSC-Johab-V", "5\\\\", vec!["5"], vec![UNREAD_CMAP]),
+    ] {
+        let r = legacy_read(&typed(cmap, chars));
+        assert_eq!(art_texts(&r.doc).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), texts, "{cmap} {chars}");
+        assert_eq!(r.warnings, warnings, "{cmap} {chars}");
+    }
+    let shown = typed("GBT-H", "AB");
+    assert_eq!(legacy_read(&on_hidden_lines(&shown)).warnings, Vec::<String>::new());
+    let invisible = point_type("3 Tr", "AB").replace("/_Helvetica", "/_Test-W3-GBT-H");
+    assert_eq!(legacy_read(&invisible).warnings, Vec::<String>::new());
+    assert_eq!(legacy_read(&(shown + &typed("H", "F|"))).warnings, [UNREAD_CMAP]);
+}
+
+/// Legacy type in an opacity mask warns that its characters may differ or are left out only when the mask is
+/// enabled.
+#[test]
+fn legacy_type_in_a_disabled_mask_gives_no_warning_of_its_cmap() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    for (cmap, chars, note) in [("GBT-H", "AB", super::super::text::UNREAD_CMAP), ("78-RKSJ-H", "\\223\\372", super::super::text::NEAR_CMAP)] {
+        let mask = mask_dictionary(&point_type("", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}")));
+        for (dictionary, count) in [(mask.clone(), 1), (disabled_mask(&mask), 0)] {
+            let r = legacy_read(&format!("{square}{}", on_hidden_lines(&dictionary)));
+            assert_eq!(r.warnings.iter().filter(|w| *w == note).count(), count, "{cmap}: {:?}", r.warnings);
+        }
     }
 }
 

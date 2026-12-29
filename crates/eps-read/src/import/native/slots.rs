@@ -42,7 +42,7 @@ pub(super) const SHOWN_NOT_ON_PAGE: &str =
 /// single paths of compound paths, the look of type
 /// whose art style wasn't read, an effect that isn't read and has no drawing, glyphs of a font it
 /// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
-/// in the document, or the page's type that no text object takes or may not take)?
+/// in the document, characters left out of the document, or the page's type that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -60,10 +60,7 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
-        || note.ends_with(crate::import::text::TOO_MANY_TABLES)
-        || note.ends_with(crate::import::text::OTHER_OUTLINES)
-        || note.ends_with(crate::import::text::NEAR_CMAP)
-        || note.ends_with(crate::import::text::UNMAPPED_CMAP)
+        || crate::import::text::LOSSES.iter().any(|n| note.ends_with(n))
         || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))

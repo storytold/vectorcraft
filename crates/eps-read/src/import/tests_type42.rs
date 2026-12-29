@@ -104,6 +104,26 @@ fn glyphs_that_stand_for_no_character_are_drawn_from_the_font() {
     assert_eq!(paths, 2);
 }
 
+/// A code whose glyph name the font lacks shows the font's glyph for missing characters, glyph 0. A
+/// control code without a glyph shows nothing.
+#[test]
+fn a_missing_glyph_name_shows_the_glyph_for_missing_characters() {
+    let program = font(&[glyph('H').0]).replace("/g1 put ", "/g1 put Encoding 2 /nope put ");
+    for (used, count) in [
+        ("(\\001) show", 0),
+        ("(\\002) show", 1),
+        ("(\\001\\002\\003) show", 2),
+        ("(\\002) false charpath fill", 1),
+        ("(\\002\\003) false charpath fill", 1),
+        ("(\\003) false charpath fill", 0),
+    ] {
+        let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto {used}"));
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, count, "{used}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), Vec::<&String>::new(), "{used}");
+    }
+}
+
 #[test]
 fn the_fonts_own_widths_space_its_type_and_move_the_point() {
     let (h, wh) = glyph('H');
