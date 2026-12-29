@@ -3412,7 +3412,7 @@ impl<'a> Reader<'a> {
     /// [`unclip_linked_type`] for each of `art`, all at depth `level` → whether there was such type in any.
     fn unclip_linked_type_in<'n>(&mut self, art: impl Iterator<Item = &'n mut Node>, level: usize, copies: &mut usize) -> bool {
         let mut ids = std::mem::take(&mut self.legacy_slot_ids);
-        let beside = |id: NodeId| self.slot_weight(id);
+        let beside = |id: NodeId| self.slot_weight(id, true);
         let mut any = false;
         for n in art {
             any |= unclip_linked_type(n, level, (&self.linked_clips, &beside), &mut ids, copies);
@@ -3491,7 +3491,7 @@ impl<'a> Reader<'a> {
                 kids.extend(frames.into_iter().flatten().map(Arc::unwrap_or_clone));
             } else if self.linked_type_in(&n).is_some() && leaves(&i) {
                 let mut ids = std::mem::take(&mut self.legacy_slot_ids);
-                let frames = linked_type_frames(n, &|id| self.slot_weight(id), &mut ids, &mut copies);
+                let frames = linked_type_frames(n, &|id| self.slot_weight(id, true), &mut ids, &mut copies);
                 self.legacy_slot_ids = ids;
                 kids.extend(frames.into_iter().map(Arc::unwrap_or_clone));
             } else {
@@ -3515,7 +3515,7 @@ impl<'a> Reader<'a> {
             // Three levels: the clipping path, the group of the frames and a frame.
             if at + over + 3 > vectorcraft_doc::MAX_DEPTH && holds_linked_group(n, &self.linked_clips) {
                 let mut ids = std::mem::take(&mut self.legacy_slot_ids);
-                let frames = take_deep_type(n, false, (&self.linked_clips, &|id| self.slot_weight(id)), &mut ids, copies);
+                let frames = take_deep_type(n, false, (&self.linked_clips, &|id| self.slot_weight(id, true)), &mut ids, copies);
                 self.legacy_slot_ids = ids;
                 // With no part left it isn't a clipping path over the next ones.
                 over += usize::from(frames.is_some());
