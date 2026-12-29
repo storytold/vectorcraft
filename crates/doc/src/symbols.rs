@@ -16,6 +16,7 @@ use craft_geom::{Affine, Point, Rect};
 pub use empty_instances::EmptyInstances;
 
 use crate::image_quad::max_stretch;
+use crate::mem::repeat_kind_list_bytes;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::{MAX_SLICE_DEPTH, draws_symbol_art_with, mask_draws, plain_paint, transformed, type_path_draws_symbols};
 use crate::{
@@ -529,9 +530,8 @@ pub struct SymbolBoxes<'a> {
     /// In boxes made by [`Self::pooled_boxes`], whether an art box they use was measured by boxes
     /// that ran out of work.
     art_ran_out: Cell<bool>,
-    /// The boxes [`Self::repeat_measured_apart`] keeps, by the addresses of the sources of the
-    /// Repeats.
-    apart_repeats: RefCell<HashMap<Vec<usize>, ApartRepeat>>,
+    /// The boxes [`Self::repeat_measured_apart`] keeps.
+    apart_repeats: RefCell<ApartRepeats>,
 }
 
 /// What boxes that share an [`ArtPool`] are for.
@@ -582,10 +582,99 @@ struct ApartRepeat {
     /// The kinds are shared, as [`Document::symbol_boxes_from_kept`] copies the boxes and a Template can
     /// have many areas.
     boxes: Vec<(Arc<RepeatKind>, ApartBox)>,
+    /// The size of those kinds ([`repeat_kind_list_bytes`]).
+    size: usize,
+    /// Whether the [`SymbolBoxes`] that hold these boxes have read or measured one of them.
+    used: bool,
+}
+
+/// The boxes of Repeats measured apart, by the addresses of the sources of the Repeats.
+#[derive(Clone, Default)]
+struct ApartRepeats {
+    by_sources: HashMap<Vec<usize>, ApartRepeat>,
+    /// The size of all the kinds kept, at most [`KEPT_KINDS_SIZE`].
+    size: usize,
+}
+
+impl ApartRepeats {
+    /// The box kept for a Repeat of `kind` with the sources at `key`.
+    fn get(&mut self, key: &[usize], kind: &RepeatKind) -> Option<ApartBox> {
+        let same = self.by_sources.get_mut(key)?;
+        let kept = same.boxes.iter().find(|(kept, _)| **kept == *kind).map(|(_, b)| *b)?;
+        same.used = true;
+        Some(kept)
+    }
+
+    /// Keeps the box `measured` of `r`, whose sources are at `key`. If the kind needs more room within
+    /// [`KEPT_KINDS_SIZE`], drops boxes not used since [`Self::settle`] only if that makes enough room.
+    /// If the kind cannot fit, leaves the cache unchanged.
+    fn keep(&mut self, key: Vec<usize>, r: &RepeatSpec, measured: ApartBox) {
+        let size = repeat_kind_list_bytes(&r.kind);
+        if size > KEPT_KINDS_SIZE {
+            return;
+        }
+        let many_areas = matches!(&r.kind, RepeatKind::Repeater(grid) if grid.template.as_deref().is_some_and(|t| t.areas().len() > KEPT_AREAS));
+        let same = self.by_sources.get(&key);
+        if !many_areas && same.is_some_and(|same| same.boxes.len() >= KEPT_REPEATS) {
+            return;
+        }
+        let replaced_size = if many_areas { same.map_or(0, |same| same.size) } else { 0 };
+        if self.size - replaced_size + size > KEPT_KINDS_SIZE {
+            let keep_used = |sources: &[usize], same: &ApartRepeat| same.used && !(many_areas && sources == key.as_slice());
+            let used_size: usize = self.by_sources.iter().filter(|(sources, same)| keep_used(sources, same)).map(|(_, same)| same.size).sum();
+            if used_size + size > KEPT_KINDS_SIZE {
+                return;
+            }
+            self.by_sources.retain(|sources, same| keep_used(sources, same));
+            self.size = used_size;
+        } else if many_areas {
+            self.by_sources.remove(&key);
+            self.size -= replaced_size;
+        }
+        let sources = || r.source.iter().map(Arc::downgrade).collect();
+        let same = self.by_sources.entry(key).or_insert_with(|| ApartRepeat { sources: sources(), boxes: vec![], size: 0, used: true });
+        same.boxes.push((Arc::new(r.kind.clone()), measured));
+        same.used = true;
+        same.size += size;
+        self.size += size;
+    }
+
+    /// Adds the boxes of `other` for sources that these have none for, as far as they fit within
+    /// [`KEPT_KINDS_SIZE`].
+    fn add(&mut self, other: Self) {
+        for (key, r) in other.by_sources {
+            if self.size + r.size <= KEPT_KINDS_SIZE && !self.by_sources.contains_key(&key) {
+                self.size += r.size;
+                self.by_sources.insert(key, r);
+            }
+        }
+    }
+
+    /// Makes these ready for the next [`SymbolBoxes`], which have used none of them: drops the boxes of
+    /// Repeats whose sources are gone, and all of them when more than [`KEPT_SOURCES`] sets of sources
+    /// are left.
+    fn settle(&mut self) {
+        self.by_sources.retain(|_, same| {
+            same.used = false;
+            same.sources.iter().all(|n| n.strong_count() > 0)
+        });
+        if self.by_sources.len() > KEPT_SOURCES {
+            self.by_sources.clear();
+        }
+        self.count_size();
+    }
+
+    fn count_size(&mut self) {
+        self.size = self.by_sources.values().map(|r| r.size).sum();
+    }
 }
 
 /// How many Repeats with the same sources [`SymbolBoxes::repeat_measured_apart`] keeps the boxes of.
 const KEPT_REPEATS: usize = 8;
+
+/// The most bytes that the lists in the kinds of the Repeats whose boxes [`ApartRepeats`] keep take,
+/// over all sources ([`repeat_kind_list_bytes`]). A Template with the most areas it can have fits.
+const KEPT_KINDS_SIZE: usize = 32 << 20;
 
 /// The box of a Template with more areas than this takes the place of the boxes kept before it for the
 /// same sources. Its areas are kept with its box.
@@ -729,7 +818,7 @@ struct Kept {
     depths: HashMap<String, Option<usize>>,
     outlined_layers: HashMap<String, bool>,
     inline_drawn: HashMap<Placing, Option<Rect>>,
-    apart_repeats: HashMap<Vec<usize>, ApartRepeat>,
+    apart_repeats: ApartRepeats,
 }
 
 /// The art boxes that some boxes measured and the nesting depths of the same symbols, for other
@@ -824,18 +913,13 @@ impl Drop for KeptBoxes<'_> {
                     for (placing, drawn) in other.inline_drawn.into_iter().take(room) {
                         kept.inline_drawn.entry(placing).or_insert(drawn);
                     }
-                    for (sources, r) in other.apart_repeats {
-                        kept.apart_repeats.entry(sources).or_insert(r);
-                    }
+                    kept.apart_repeats.add(other.apart_repeats);
                 }
                 // A full map takes no new measurements, so the next boxes start without it.
                 if kept.inline_drawn.len() >= MAX_MEASURED_PLACEMENTS {
                     kept.inline_drawn = HashMap::new();
                 }
-                kept.apart_repeats.retain(|_, r| r.sources.iter().all(|n| n.strong_count() > 0));
-                if kept.apart_repeats.len() > KEPT_SOURCES {
-                    kept.apart_repeats.clear();
-                }
+                kept.apart_repeats.settle();
                 k.insert(0, kept);
                 k.truncate(KEPT_SETS);
             }
@@ -1178,25 +1262,17 @@ impl<'a> SymbolBoxes<'a> {
 
     /// The box that `measure` gives for Repeat `r` with [`Self::measured_apart`], and whether the
     /// work ran out. These boxes keep it, so measuring `r` again takes no work, and [`KeptBoxes`] keep
-    /// it for the next ones.
+    /// it for the next ones. The box of a Repeat whose kind does not fit within [`KEPT_KINDS_SIZE`]
+    /// ([`ApartRepeats::keep`]) is not kept.
     pub(crate) fn repeat_measured_apart(&self, r: &RepeatSpec, measure: impl FnOnce(&SymbolBoxes<'a>) -> Option<Rect>) -> Option<ApartBox> {
         let key: Vec<usize> = r.source.iter().map(|n| Arc::as_ptr(n) as usize).collect();
-        let kept = self.apart_repeats.borrow().get(&key).and_then(|same| Some(same.boxes.iter().find(|(kind, _)| **kind == r.kind)?.1));
+        let kept = self.apart_repeats.borrow_mut().get(&key, &r.kind);
         if let Some(kept) = kept {
             self.note(Reads::Symbols);
             return Some(kept);
         }
         let measured = self.measured_apart(measure)?;
-        let mut repeats = self.apart_repeats.borrow_mut();
-        let same = repeats.entry(key).or_insert_with(|| ApartRepeat { sources: r.source.iter().map(Arc::downgrade).collect(), boxes: vec![] });
-        if let RepeatKind::Repeater(grid) = &r.kind
-            && grid.template.as_deref().is_some_and(|template| template.areas().len() > KEPT_AREAS)
-        {
-            same.boxes.clear();
-        }
-        if same.boxes.len() < KEPT_REPEATS {
-            same.boxes.push((Arc::new(r.kind.clone()), measured));
-        }
+        self.apart_repeats.borrow_mut().keep(key, r, measured);
         Some(measured)
     }
 
@@ -2324,6 +2400,12 @@ impl<'a> SymbolBoxes<'a> {
             None => self.geometric_work.set(None),
         }
         r
+    }
+
+    /// The measuring work these boxes have left, `None` once it ran out.
+    #[cfg(test)]
+    pub(crate) fn geometric_work_left(&self) -> Option<u64> {
+        self.geometric_work.get()
     }
 
     /// Whether this query ran out of work for exact transformed symbol geometry.
@@ -8375,10 +8457,67 @@ mod tests {
             for (angle, measured) in [(0.0, Rect::new(0.0, 0.0, 1.0, 1.0)), (30.0, last)] {
                 assert_eq!(boxes.repeat_measured_apart(&template(areas, angle), |_| Some(measured)), Some((Some(measured), false)));
             }
-            assert_eq!(boxes.apart_repeats.borrow().values().map(|same| same.boxes.len()).sum::<usize>(), kept, "{areas} areas");
+            assert_eq!(boxes.apart_repeats.borrow().by_sources.values().map(|same| same.boxes.len()).sum::<usize>(), kept, "{areas} areas");
             // The last one is not measured again.
             assert_eq!(boxes.repeat_measured_apart(&template(areas, 30.0), |_| None), Some((Some(last), false)));
         }
+    }
+
+    /// The kinds kept with the boxes of Repeats measured apart have one size limit over all sources.
+    #[test]
+    fn the_kinds_kept_for_repeats_measured_apart_have_a_size_limit_over_all_sources() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut d = Document::new(200.0, 200.0);
+        let boundary = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0));
+        let mut template = |name_length: usize| {
+            let shape = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+            let mut r = RepeatSpec::repeater(vec![shape], boundary.clone());
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            let area = TemplateArea { name: "x".repeat(name_length), bounds: Rect::new(0.0, 0.0, 1.0, 1.0) };
+            grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+            r
+        };
+        // Two of these fit within the limit, and three do not.
+        let large = KEPT_KINDS_SIZE / 5 * 2;
+        let repeats = [template(large), template(large), template(large)];
+        let too_large = template(KEPT_KINDS_SIZE);
+        let fits_alone = template(KEPT_KINDS_SIZE / 4 * 3);
+        let key = |r: &RepeatSpec| r.source.iter().map(|n| Arc::as_ptr(n) as usize).collect::<Vec<_>>();
+        let measured = (Some(Rect::new(0.0, 0.0, 1.0, 1.0)), false);
+        let kept_in = |kept: &ApartRepeats| repeats.each_ref().map(|r| kept.by_sources.contains_key(&key(r)));
+
+        // Boxes in use stay, so the same Repeats measured again find them.
+        let mut kept = ApartRepeats::default();
+        for (r, expected) in repeats.iter().zip([[true, false, false], [true, true, false], [true, true, false]]) {
+            kept.keep(key(r), r, measured);
+            assert_eq!(kept_in(&kept), expected);
+        }
+        // The next boxes drop those they have not used to make room.
+        kept.settle();
+        assert_eq!(kept.get(&key(&repeats[0]), &repeats[0].kind), Some(measured));
+        kept.keep(key(&too_large), &too_large, measured);
+        assert_eq!(kept_in(&kept), [true, true, false], "a kind that can't fit leaves the others");
+        // This kind fits on its own, but the box in use leaves too little room.
+        assert!(repeat_kind_list_bytes(&fits_alone.kind) <= KEPT_KINDS_SIZE);
+        let size_before = kept.size;
+        kept.keep(key(&fits_alone), &fits_alone, measured);
+        assert_eq!(kept_in(&kept), [true, true, false]);
+        assert_eq!((kept.by_sources.len(), kept.size), (2, size_before));
+        kept.keep(key(&repeats[2]), &repeats[2], measured);
+        assert_eq!(kept_in(&kept), [true, false, true]);
+        assert_eq!(kept.by_sources.len(), 2);
+
+        // Boxes made at the same time are put together within the limit too.
+        let mut others = ApartRepeats::default();
+        others.keep(key(&repeats[1]), &repeats[1], measured);
+        kept.add(others);
+        assert_eq!(kept_in(&kept), [true, false, true]);
+        assert!((2 * large..=KEPT_KINDS_SIZE).contains(&kept.size), "{}", kept.size);
+
+        // Repeats whose sources are gone leave room.
+        drop(repeats);
+        kept.settle();
+        assert_eq!((kept.by_sources.len(), kept.size), (0, 0));
     }
 
     #[test]

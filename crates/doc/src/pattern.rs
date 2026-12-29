@@ -27,6 +27,7 @@ use crate::node::{Node, NodeId, NodeKind, Scaling};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name_in};
+use crate::symbols::Reads;
 use crate::{Document, SymbolBoxes, swatches};
 
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
@@ -1713,6 +1714,9 @@ struct NestedCount<'a> {
     /// Source layout keeps legacy symbol boxes except when fitting named Template artwork.
     geometry_counts: Option<Box<NestedCount<'a>>>,
     template_symbols: Option<&'a SymbolBoxes<'a>>,
+    /// The boxes whose work measuring art with `template_symbols` takes ([`Self::art_bounds`]).
+    /// `None` when `template_symbols` spend their own.
+    work_from: Option<&'a SymbolBoxes<'a>>,
     /// Scalar layout measurements shared by bounds, frame measurement, and budget walks.
     /// Keyed by specification address and whether the copies are measured by their symbols' art.
     layouts: RefCell<HashMap<(usize, bool), Arc<RepeatLayout>>>,
@@ -1748,6 +1752,7 @@ impl<'a> NestedCount<'a> {
             repeat_costs: RefCell::default(),
             geometry_counts,
             template_symbols: None,
+            work_from: None,
             layouts: RefCell::default(),
             warp_bounds: RefCell::default(),
             turned_excess: RefCell::default(),
@@ -1773,8 +1778,9 @@ impl<'a> NestedCount<'a> {
     where
         'a: 'b,
     {
-        let symbols = self.geometry().template_symbols;
-        NestedCount { follows_copies: true, ..NestedCount::with_charge(None, charge).with_template_symbols(symbols) }
+        let &NestedCount { template_symbols, work_from, .. } = self.geometry();
+        let count = NestedCount::with_charge(None, charge).with_template_symbols(template_symbols).taking_work_from(work_from);
+        NestedCount { follows_copies: true, ..count }
     }
 
     fn with_template_symbols(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
@@ -1784,6 +1790,31 @@ impl<'a> NestedCount<'a> {
             self.template_symbols = symbols;
         }
         self
+    }
+
+    /// This walk, whose layouts measure the art of symbols with the work `symbols` have left
+    /// ([`Self::art_bounds`]). `symbols` are not the boxes of [`Self::with_template_symbols`].
+    fn taking_work_from(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
+        if let Some(geometry) = &mut self.geometry_counts {
+            geometry.work_from = symbols;
+        } else {
+            self.work_from = symbols;
+        }
+        self
+    }
+
+    /// The box of `node`, with symbol instances measured by their art. Placing the art of a turned
+    /// instance takes work from the boxes of [`Self::taking_work_from`], and `interrupted` is set when
+    /// they run out of it, since the box is then an estimate.
+    fn art_bounds(&self, node: &Node, interrupted: &Cell<bool>) -> Option<Rect> {
+        let Some((layout, symbols)) = self.template_symbols.zip(self.work_from) else {
+            return node.geometric(self.template_symbols);
+        };
+        let (bounds, reads) = symbols.reading(|| symbols.charging_layout(layout, || node.geometric(Some(layout))));
+        if reads == Reads::SharedWork && symbols.geometric_work_limit_hit() {
+            interrupted.set(true);
+        }
+        bounds
     }
 
     /// The name that matches Template source `node` to an area.
@@ -2894,11 +2925,11 @@ fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &Nes
         NodeKind::Repeat(_) | NodeKind::Envelope { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             measured_node_bounds(n, m, count, None, interrupted)
         }
-        _ if m == Affine::IDENTITY => n.geometric(count.template_symbols),
+        _ if m == Affine::IDENTITY => count.art_bounds(n, interrupted),
         _ => {
             let mut local = (**n).clone();
             local.transform(m, false);
-            local.geometric(count.template_symbols)
+            count.art_bounds(&local, interrupted)
         }
     }
 }
@@ -3957,7 +3988,8 @@ impl RepeatSpec {
         // on this thread, except in a measurement made apart.
         let layout = symbols.layout_boxes();
         let charge = |work| symbols.charge_repeat_measurement(work);
-        let count = NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout));
+        let count =
+            NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout)).taking_work_from(Some(symbols));
         if symbols.charge_repeat_measurement(self.template_fitting_cost(symbols.document())).is_none() {
             return self.interrupted_repeater_bounds(to_frame, pad, &count);
         }
@@ -4160,7 +4192,8 @@ impl RepeatSpec {
         self.copy_reach(symbols, symbols.measures_exact_geometry().then_some(&charge), reach)
     }
 
-    /// [`Self::unclipped_copy_reach`], with the layout charged to `charge` when it is given.
+    /// [`Self::unclipped_copy_reach`], with the layout charged to `charge` when it is given, and the
+    /// symbol art that it measures to `symbols`.
     fn copy_reach(
         &self,
         symbols: &SymbolBoxes<'_>,
@@ -4170,7 +4203,10 @@ impl RepeatSpec {
         // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
         // for layout with the Repeats in the art of nested symbols.
         let layout = symbols.layout_boxes();
-        let count = NestedCount::with_charge(Some(symbols.document()), charge).with_template_symbols(Some(&*layout)).stopping_when_refused();
+        let count = NestedCount::with_charge(Some(symbols.document()), charge)
+            .with_template_symbols(Some(&*layout))
+            .taking_work_from(charge.map(|_| symbols))
+            .stopping_when_refused();
         let ran_out = || charge.is_some() && symbols.geometric_work_limit_hit();
         let mut measured = HashMap::new();
         let mut bounds = None;
@@ -4262,7 +4298,9 @@ impl RepeatSpec {
         // with the symbol boxes [`Self::expand`] uses.
         let layout = symbols.own_layout_boxes();
         let charges = symbols.charges_layouts();
-        let count = NestedCount::with_charge(Some(symbols.document()), charges.then_some(&charge)).with_template_symbols(Some(&layout));
+        let count = NestedCount::with_charge(Some(symbols.document()), charges.then_some(&charge))
+            .with_template_symbols(Some(&layout))
+            .taking_work_from(Some(symbols));
         let (source, interrupted) = self.budget_source_bounds(count.geometry());
         let outset = || if visual { self.paint_outset(symbols, to_frame) } else { 0.0 };
         let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
@@ -6924,6 +6962,46 @@ mod tests {
             let work = exact.bounds_work_used();
             assert!((400..4000).contains(&work), "{work} for 400 copies in {frame:?}");
             assert_eq!(layout.bounds_work_used(), 0, "the layout keeps its own work");
+        }
+    }
+
+    /// A Template and a hex grid size their copies by the art of a turned symbol instance. Placing that
+    /// art takes the work of the measurement, and once it runs out the bounds are an estimate.
+    #[test]
+    fn fitting_a_turned_symbol_instance_takes_the_work_of_the_measurement() {
+        let mut doc = Document::new(200.0, 200.0);
+        let points: Vec<Point> = (0..20_000).map(|i| Point::new(f64::from(i % 50), f64::from(i % 7))).collect();
+        let path = craft_geom::PathData { subpaths: vec![craft_geom::SubPath::polyline(&points, false)] };
+        let art = Arc::new(Node::path(NodeId(1), path, Appearance::default()));
+        doc.symbols.push(crate::Symbol { name: "Large".into(), art, dynamic: false });
+        let turned = NodeKind::SymbolInstance { symbol: "Large".into(), xf: Affine::rotate(0.5) };
+        let turned = Arc::new(Node::new(NodeId(3), turned));
+        let boxes = || doc.symbol_boxes().with_exact_geometry();
+        let used = |symbols: &SymbolBoxes<'_>| crate::MAX_SYMBOL_NODES - symbols.geometric_work_left().unwrap();
+        let alone = boxes();
+        assert!(turned.geometric(Some(&alone)).is_some());
+        let once = used(&alone);
+        assert!(once >= 20_000, "{once} for 20,000 points");
+
+        for (what, repeat) in [("a Template", template_of(&turned, 10.0, 10.0)), ("a hex grid", hex_repeater(turned.clone(), 0.0))] {
+            // The reach measures no copies here, so its work is that of the layout.
+            let reach = |_: &[Arc<Node>], m: Affine| Some(m.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0)));
+            let symbols = boxes();
+            assert!(repeat.charged_copy_reach(&symbols, reach).is_some(), "{what}");
+            assert!(used(&symbols) >= once, "{what}: {} for the layout, {once} for the art", used(&symbols));
+            let limited = boxes();
+            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - once / 2).unwrap();
+            assert_eq!(repeat.charged_copy_reach(&limited, reach), None, "{what}");
+
+            // The bounds place the art to lay the copies out and again to measure them.
+            let symbols = boxes();
+            let bounds = repeat.bounds_in_frame(&symbols, Affine::IDENTITY, false).unwrap();
+            assert!(used(&symbols) >= 2 * once, "{what}: {} for the bounds, {once} for the art", used(&symbols));
+            let limited = boxes();
+            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - once / 2).unwrap();
+            let estimate = repeat.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
+            assert!(limited.geometric_work_limit_hit(), "{what}");
+            assert!(estimate.inflate(1e-9, 1e-9).contains_rect(bounds), "{what}: {estimate:?} does not hold {bounds:?}");
         }
     }
 
