@@ -156,22 +156,22 @@ fn a_trap_takes_no_ink_from_an_object_that_is_not_opaque() {
 }
 
 /// Another selected object outside a group at 50% does not change the trap between two objects in it, and an
-/// object at 0% does not keep a trap away.
+/// object at 0% does not keep a trap away. In a trap from outside the group, an object in it still hides what it
+/// covers in the group.
 #[test]
 fn a_trap_in_a_group_does_not_depend_on_what_else_is_selected() {
     let (mut s, a, b) = abutting();
-    let mut add = |x: f64, y: f64, opacity: f64| {
+    let add = |s: &mut Session, x: f64, y: f64| {
         let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
         s.edit("fill", |d, _| {
             let n = d.node_mut(NodeId(id)).unwrap();
             n.appearance.set_fill(Paint::solid(YELLOW));
-            n.opacity = opacity as f32;
             Ok(())
         })
         .unwrap();
         id
     };
-    let (ground, far) = (add(50.0, 0.0, 1.0), add(200.0, 200.0, 1.0));
+    let (ground, far) = (add(&mut s, 50.0, 0.0), add(&mut s, 200.0, 200.0));
     s.execute("select.set", &json!({"ids": [ground]})).unwrap();
     s.execute("object.arrange.sendToBack", &json!({})).unwrap();
     let group = NodeId(s.execute("object.group", &json!({"ids": [ground, a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
@@ -194,6 +194,23 @@ fn a_trap_in_a_group_does_not_depend_on_what_else_is_selected() {
         assert_eq!(count(&ids, 0.5, 1.0, 1.0), 1, "the blue hides the yellow below it: {ids:?}");
         assert_eq!(count(&ids, 0.5, 0.5, 1.0), 0, "that yellow shows through the blue: {ids:?}");
         assert_eq!(count(&ids, 0.5, 0.5, 0.0), 1, "that yellow is not drawn: {ids:?}");
+    }
+    // The left yellow lies outside of the group with the blue and the yellow below it.
+    for (blue, want) in [(1.0, 1), (0.5, 0)] {
+        let (mut s, a, b) = abutting();
+        let ground = add(&mut s, 50.0, 0.0);
+        s.execute("select.set", &json!({"ids": [ground]})).unwrap();
+        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({"ids": [ground, b.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("opacity", |d, _| {
+            d.node_mut(group).unwrap().opacity = 0.5;
+            d.node_mut(b).unwrap().opacity = blue;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [ground, a.0, b.0]})).unwrap();
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).ok().map_or(0, |r| traps(&s, &r).len());
+        assert_eq!(made, want, "blue at {blue}");
     }
 }
 

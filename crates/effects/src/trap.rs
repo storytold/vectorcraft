@@ -655,23 +655,24 @@ struct Stack<'a> {
 
 /// `band`, a trap painted with `paint` that lies on source `into` of `stack`, without what lies on sources below
 /// `into` that show through it, for its overprint or because it is not opaque, and give more of an ink there
-/// than the trap has. `cover` tells how a source shows the art below it. `None` when the cuts take more steps
-/// than a check of a 3D effect has left.
+/// than the trap has. `cover` tells how a source shows the art below it, and `through` how `into` shows a given
+/// source below it. `None` when the cuts take more steps than a check of a 3D effect has left.
 fn clear_of_inks_below(
     mut band: PathData,
     (paint, spot): (&Paint, bool),
     stack: &Stack,
     into: usize,
-    cover: impl Fn(usize) -> Cover,
+    (cover, through): (impl Fn(usize) -> Cover, impl Fn(usize) -> Cover),
 ) -> Option<PathData> {
-    let through = cover(into);
-    let Some(over) = stack.sources.get(into).filter(|s| s.overprint || through != Cover::Opaque) else { return Some(band) };
+    let opaque = cover(into) == Cover::Opaque;
+    let Some(over) = stack.sources.get(into).filter(|s| s.overprint || !opaque) else { return Some(band) };
     let Some(bounds) = band.bounds() else { return Some(band) };
     // `into` is in front all over the band, so a later source that is there is raised under it.
     let woven = |i: usize| stack.woven.contains(&i);
     let under = |i: usize| i < into || (i > into && woven(into) && woven(i));
-    let near = |(i, (s, b)): (usize, (_, &Option<Rect>))| (under(i) && b.is_some_and(|b| b.overlaps(bounds))).then(|| (s, cover(i), woven(i)));
-    let below: Vec<(&TrapSource, Cover, bool)> = stack.sources.iter().zip(&stack.boxes).enumerate().rev().filter_map(near).collect();
+    let near =
+        |(i, (s, b)): (usize, (_, &Option<Rect>))| (under(i) && b.is_some_and(|b| b.overlaps(bounds))).then(|| (s, cover(i), through(i), woven(i)));
+    let below: Vec<(&TrapSource, Cover, Cover, bool)> = stack.sources.iter().zip(&stack.boxes).enumerate().rev().filter_map(near).collect();
     let cut = |a: &PathData, b: &PathData, rule, op| spend_boolean_work([a, b]).then(|| po::boolean(a, FillRule::NonZero, b, rule, op));
     let (trap, own) = (Inks::of(paint, spot), Inks::of(&over.fill, over.spot));
     // How much of an ink another fill has: the process ink `Ok(i)`, or the spot ink of the trap.
@@ -682,12 +683,12 @@ fn clear_of_inks_below(
     for ink in (0..4).map(Ok).chain(trap.spot.map(|(name, _)| Err(name))) {
         let (most, own) = (amount(&trap, ink), amount(&own, ink));
         // An ink of an opaque `into` itself takes the place of the same one below it.
-        if most <= SAME_INK || (through == Cover::Opaque && own > SAME_INK) {
+        if most <= SAME_INK || (opaque && own > SAME_INK) {
             continue;
         }
         // Where the ink of the art below still shows, from the top down.
         let mut shows = band.clone();
-        for (s, cover, woven) in &below {
+        for (s, cover, through, woven) in &below {
             if shows.is_empty() || band.is_empty() {
                 break;
             }
@@ -695,9 +696,10 @@ fn clear_of_inks_below(
             let known = matches!(s.fill, Paint::Solid { .. }) && !s.fill.is_registration();
             let there = if known { amount(&Inks::of(&s.fill, s.spot), ink) } else { f32::INFINITY };
             // Two amounts that multiply give more than either.
-            let mixed = [(through, own > SAME_INK && there > SAME_INK), (*cover, there > SAME_INK)];
+            let mixed = [(*through, own > SAME_INK && there > SAME_INK), (*cover, there > SAME_INK)];
             let mixed = mixed.iter().any(|(cover, both)| *cover >= Cover::Mixed || (*cover == Cover::Multiplied && *both));
-            if mixed || there > most + SAME_INK {
+            let hidden = *through == Cover::Opaque && (!over.overprint || own > SAME_INK);
+            if !hidden && (mixed || there > most + SAME_INK) {
                 let hit = cut(&shows, &s.path, s.rule, po::BoolOp::Intersect)?;
                 band = cut(&band, &hit, FillRule::NonZero, po::BoolOp::Difference)?;
             }
@@ -857,7 +859,7 @@ pub fn traps(sources: &[TrapSource], o: &TrapOptions) -> Vec<TrapPiece> {
 /// [`traps`], but `None` for a [`TrapFailure`], as opposed to `Some` of an empty list when no edges
 /// meet.
 pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    try_traps_between(sources, o, |_, _| true, |_, _| Cover::Opaque).ok()
+    try_traps_between(sources, o, |_, _| true, |_, _, _| Cover::Opaque).ok()
 }
 
 /// Why no traps could be made.
@@ -876,12 +878,12 @@ pub enum TrapFailure {
 
 /// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
 /// the art below them. `around` tells how the groups that a source is in, but not the traps between the two
-/// given ones, show the art below it.
+/// given ones, nor the last source given, show the art below it.
 pub fn try_traps_between(
     sources: &[TrapSource],
     o: &TrapOptions,
     wanted: impl Fn(usize, usize) -> bool,
-    around: impl Fn(usize, (usize, usize)) -> Cover,
+    around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
     woven_traps_between(sources, &|_| vec![], o, wanted, around)
 }
@@ -889,7 +891,7 @@ pub fn try_traps_between(
 /// [`try_traps`] of sources that `weaves` raise over each other in some areas: the traps follow the edges
 /// that show there.
 pub(crate) fn try_woven_traps(sources: &[TrapSource], weaves: WeavesOf, o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    woven_traps_between(sources, weaves, o, |_, _| true, |_, _| Cover::Opaque).ok()
+    woven_traps_between(sources, weaves, o, |_, _| true, |_, _, _| Cover::Opaque).ok()
 }
 
 /// [`try_traps_between`] of sources that `weaves` raise over each other in some areas.
@@ -898,7 +900,7 @@ fn woven_traps_between(
     weaves: WeavesOf,
     o: &TrapOptions,
     wanted: impl Fn(usize, usize) -> bool,
-    around: impl Fn(usize, (usize, usize)) -> Cover,
+    around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
     let fills: Vec<Option<Paint>> = sources.iter().map(placed_fill).collect();
     if fills.iter().flatten().count() < 2 {
@@ -964,7 +966,9 @@ fn woven_traps_between(
         if paper(from) || paper(into) {
             continue;
         }
-        let cover = |source: usize| sources[source].cover.max(around(source, (i, j)));
+        let cover = |source: usize| sources[source].cover.max(around(source, (i, j), None));
+        // How `into` shows a source below it: a group that holds both draws them together before its own opacity.
+        let over = |below: usize| sources[into].cover.max(around(into, (i, j), Some(below)));
         let added = if solid(from) && solid(into) {
             let Some(paint) = added_paint(&sources[from], &sources[into], cover(into), o) else { continue };
             Some(paint)
@@ -977,7 +981,7 @@ fn woven_traps_between(
         }
         let mut band = po::trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
         if let Some(paint) = &added {
-            let Some(clear) = clear_of_inks_below(band, (paint, sources[from].spot), &stack, into, cover) else {
+            let Some(clear) = clear_of_inks_below(band, (paint, sources[from].spot), &stack, into, (cover, over)) else {
                 return Err(TrapFailure::TooManyPairs);
             };
             band = clear;
@@ -1337,7 +1341,7 @@ mod tests {
         s.push(src(Rect::new(0.0, 20.0, 100.0, 60.0), Color::cmyk(0.0, 1.0, 0.2, 0.0)));
         let o = TrapOptions { thickness: 3.0, ..Default::default() };
         assert_eq!(try_traps(&s, &o).unwrap().len(), 3);
-        let t = try_traps_between(&s, &o, |i, j| (i, j) == (0, 1), |_, _| Cover::Opaque).unwrap();
+        let t = try_traps_between(&s, &o, |i, j| (i, j) == (0, 1), |_, _, _| Cover::Opaque).unwrap();
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(0, 1)]);
         let b = t[0].path.bounds().unwrap();
         assert!(near(b.y0, 0.0) && near(b.y1, 20.0), "only where the shape in front doesn't hide the edge: {b:?}");
@@ -1641,7 +1645,7 @@ mod tests {
         g.geom = Some(GradientGeom { start: Point::new(100.0, 20.0), end: Point::new(50.0, 20.0), aspect: 1.0, focal: None });
         g.gradient.spread = GradientSpread::Repeat;
         g.gradient.stops = (0..20_000_u16).map(|k| GradientStop::new(f32::from(k) / 19_999.0, blue())).collect();
-        let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true, |_, _| Cover::Opaque);
+        let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true, |_, _, _| Cover::Opaque);
         let made = pieces(pattern(LEFT, "Dots")).map(|t| t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>());
         assert_eq!(made, Ok(vec![(0, 1)]));
         let dark = src(LEFT, Color::cmyk(0.6, 0.4, 0.2, 1.0));

@@ -268,13 +268,16 @@ impl TrapArt {
     }
 
     /// How the objects around the shape at `shape` in `shapes` show the art below them, without those that also
-    /// hold the traps between the shapes at `a` and `b`, which change these with the shapes.
-    fn cover_around(&self, shape: usize, (a, b): (usize, usize)) -> Cover {
+    /// hold the traps between the shapes at `a` and `b`, which change these with the shapes, and without those
+    /// that also hold the shape at `below`.
+    fn cover_around(&self, shape: usize, (a, b): (usize, usize), below: Option<usize>) -> Cover {
         let (a, b) = (self.place(a), self.place(b));
         let common = a.get(..shared(a, b)).unwrap_or_default();
         let inside = common.get(..self.open(common)).unwrap_or_default();
         let place = self.place(shape);
-        let steps = place.iter().skip(shared(inside, place)).filter_map(|s| self.steps.get(*s));
+        // Two shapes of one object keep the cover of that object.
+        let both = below.map_or(0, |below| shared(place, self.place(below)).min(place.len().saturating_sub(1)));
+        let steps = place.iter().skip(shared(inside, place).max(both)).filter_map(|s| self.steps.get(*s));
         steps.map(|s| s.cover).max().unwrap_or_default()
     }
 
@@ -343,8 +346,8 @@ impl TrapArt {
         for Scope { clip, sources, shapes } in scopes {
             let shape = |source: usize| shapes.get(source).copied();
             let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.clip_around(a, b) == *clip);
-            let around = |source, (a, b)| match (shape(source), shape(a), shape(b)) {
-                (Some(source), Some(a), Some(b)) => self.cover_around(source, (a, b)),
+            let around = |source, (a, b), below: Option<usize>| match (shape(source), shape(a), shape(b)) {
+                (Some(source), Some(a), Some(b)) => self.cover_around(source, (a, b), below.and_then(shape)),
                 _ => Cover::Opaque,
             };
             for piece in try_traps_between(sources, options, here, around)? {
