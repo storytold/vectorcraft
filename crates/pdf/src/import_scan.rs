@@ -1973,8 +1973,8 @@ impl<'p> Walker<'_, 'p> {
                     }
                 }
                 TypedInstruction::SetGraphicsState(gs) => {
-                    self.note_parameters(form_saves + saved.len());
                     if let Some(d) = inner.get_ext_g_state(gs.0) {
+                        self.note_parameters(form_saves + saved.len(), &d);
                         state.compositing.set(&d);
                     }
                 }
@@ -2913,9 +2913,11 @@ impl<'p> Walker<'_, 'p> {
         !self.ctm_lost && self.unkept == 0 && self.states.len() < MAX_INTERPRETER_SAVED_STATES
     }
 
-    /// Graphics state parameters are set with `saves` states saved, which the interpreter keeps while they are
-    /// few and small enough. Past that, a `Q` may not restore the parameters.
-    fn note_parameters(&mut self, saves: usize) {
+    /// Marks compositing uncertain when `state` sets a compositing parameter and a save may be skipped.
+    fn note_parameters(&mut self, saves: usize, state: &Dict<'_>) {
+        if !(state.contains_key(b"ca") || state.contains_key(b"BM") || state.contains_key(b"SMask")) {
+            return;
+        }
         let bytes = MOST_STATE_BYTES.saturating_add(self.clips.saturating_mul(CLIP_BYTES)).saturating_mul(saves);
         self.compositing_lost |= saves >= MAX_INTERPRETER_SAVED_STATES || bytes > MAX_INTERPRETER_SAVED_BYTES;
     }
@@ -3130,7 +3132,7 @@ impl<'p> Walker<'_, 'p> {
                     if let Some(d) = res.get_ext_g_state(gs.0) {
                         let mut selection = self.state().images;
                         self.graphics_state_images(&mut selection, gs.0, &d, res, depth);
-                        self.note_parameters(self.states.len());
+                        self.note_parameters(self.states.len(), &d);
                         let Some(s) = self.states.last_mut() else { continue };
                         s.images = selection;
                         s.compositing.set(&d);

@@ -27,8 +27,8 @@ const MAX_WORK: usize = 1 << 26;
 /// The most sides of all the areas compared, for their memory.
 const MAX_SIDES: usize = 1 << 21;
 
-/// How many steps an element of a path counts as when its stroke is outlined.
-const STROKE_STEPS: usize = 16;
+/// The estimated steps per path element for the work charge and side budget check before outlining a stroke.
+const STROKE_STEPS: usize = 64;
 
 /// An area that a path paints: its fill, or its stroke without the gaps of its dashes.
 struct Area {
@@ -143,7 +143,11 @@ impl Areas {
                     return None;
                 }
                 AppearanceItem::Stroke(st) => {
-                    spend(&mut self.work, path.elements().len().saturating_mul(STROKE_STEPS))?;
+                    let steps = path.elements().len().saturating_mul(STROKE_STEPS);
+                    if steps > self.sides_left {
+                        return None;
+                    }
+                    spend(&mut self.work, steps)?;
                     (Cow::Owned(stroked(&path, st)?), FillRule::NonZero)
                 }
             };
@@ -246,5 +250,12 @@ mod tests {
             let mut areas = Areas { work, sides_left, ..Areas::default() };
             assert_eq!(areas.may_overlap(&ring, &inside), overlap, "{work}, {sides_left}");
         }
+
+        let stroke = path(3, "M0 0 H100", true);
+        let steps = 2 * STROKE_STEPS;
+        let mut too_few_sides = Areas { sides_left: steps - 1, ..Areas::default() };
+        let mut enough_sides = Areas { sides_left: steps, ..Areas::default() };
+        assert!(too_few_sides.read(&stroke).is_none());
+        assert!(enough_sides.read(&stroke).is_some_and(|areas| !areas.is_empty()));
     }
 }
