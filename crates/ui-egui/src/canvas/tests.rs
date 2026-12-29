@@ -7008,3 +7008,72 @@ fn wheel_zooms_a_large_document_below_standard_floor() {
     let pct = crate::state::zoom_display_percent(app.view().unwrap().zoom, app.print_ppi());
     assert!((0.31..3.13).contains(&pct), "wheel zoom on large canvas must go below 3.13%: {pct}%");
 }
+
+#[test]
+fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_release() {
+    fn run(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 850.0))), events, ..Default::default() };
+        let mut out = crate::testing::app_frame(app, ctx, raw);
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn count_red_cross_lines(shapes: &[egui::Shape]) -> usize {
+        let red = egui::Color32::from_rgb(235, 55, 55);
+        shapes
+            .iter()
+            .map(|s| match s {
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == red => 1,
+                egui::Shape::Vec(v) => count_red_cross_lines(v),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(!app.session.prefs.rotated_view_cross_guide, "default off");
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rotateView");
+    let ctx = crate::testing::ui_context();
+    let none = egui::Modifiers::NONE;
+    let shift = egui::Modifiers::SHIFT;
+    run(&mut app, &ctx, vec![]);
+    run(&mut app, &ctx, vec![]);
+
+    let center = app.canvas_view().unwrap().rect.center();
+    let start = center + vec2(0.0, -80.0);
+    let mid = center + vec2(60.0, -40.0);
+    let end = center + vec2(80.0, 0.0);
+    let button = |pos, pressed, modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    let key = |k, pressed, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
+
+    // Off by default: dragging Rotate View shows no red cross.
+    let off = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(count_red_cross_lines(&off), 0);
+    run(&mut app, &ctx, vec![button(start, false, none)]);
+
+    // Turn preference on: selected Rotate View shows 2 red cross lines only while held.
+    app.session.execute("prefs.set", &json!({"key": "rotatedViewCrossGuide", "value": true})).unwrap();
+    let idle = run(&mut app, &ctx, vec![]);
+    assert_eq!(count_red_cross_lines(&idle), 0);
+    let drag = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(count_red_cross_lines(&drag), 2);
+    let released = run(&mut app, &ctx, vec![button(start, false, none)]);
+    assert_eq!(count_red_cross_lines(&released), 0);
+
+    // Space+Shift from Selection: releasing Shift mid-drag keeps the cross visible until mouse release.
+    app.select_tool("selection");
+    run(&mut app, &ctx, vec![]);
+    run(&mut app, &ctx, vec![key(egui::Key::Space, true, none)]);
+    run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
+    let start_shift = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, shift)]);
+    assert_eq!(count_red_cross_lines(&start_shift), 2);
+    let shift_released = run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), egui::Event::PointerMoved(mid)]);
+    assert_eq!(count_red_cross_lines(&shift_released), 2, "cross stays latched after Shift release");
+    let still_held = run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    assert_eq!(count_red_cross_lines(&still_held), 2);
+    let done = run(&mut app, &ctx, vec![button(end, false, none)]);
+    assert_eq!(count_red_cross_lines(&done), 0, "cross hides on mouse release");
+    run(&mut app, &ctx, vec![key(egui::Key::Space, false, none)]);
+}
