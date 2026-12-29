@@ -804,6 +804,9 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
             super::fileio::name_story_fonts(&mut runs, fonts);
+            // The frames of a story with no text can differ in style, and the definition's take each one's.
+            let mut own = super::threads::empty_runs(&source);
+            super::fileio::name_story_fonts(&mut own, fonts);
             let fragment = TypeFragment {
                 runs,
                 paras: vectorcraft_text::thread::story_paras(&source, &[]),
@@ -811,7 +814,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
+                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source), own))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });
@@ -1023,6 +1026,38 @@ mod tests {
         assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
         assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
         assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
+
+    /// The frames of a story with no text give the symbol's art each their own font, not the first frame's.
+    #[test]
+    fn symbol_writeback_keeps_the_fonts_of_an_empty_storys_frames() {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.add_layer(Some("Editing"));
+        let (first, second) = (doc.alloc_id(), doc.alloc_id());
+        let frame = |id, x, family: &str, style: &str| {
+            let mut t = TextObject::point(Point::new(x, 0.0), "", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)) };
+            t.runs[0].style.font_family = family.into();
+            t.runs[0].style.font_style = style.into();
+            Node::new(id, NodeKind::Text(Box::new(t)))
+        };
+        let frames = |style| [frame(first, 0.0, "Source Sans 3", style), frame(second, 150.0, "Source Serif 4", style)];
+        let art = Arc::new(Node::group(doc.alloc_id(), frames("Regular").map(Arc::new).to_vec()));
+        for part in frames("Bold") {
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+        }
+        doc.text_threads.push(vec![first, second]);
+        let written = reflow_definition_threads(&doc, &art).expect("the art takes the edited style");
+        let fonts: Vec<_> = written
+            .children()
+            .unwrap()
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::Text(t) => (t.runs.len(), t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
+                _ => panic!("text frame"),
+            })
+            .collect();
+        assert_eq!(fonts, [(1, "Source Sans 3".into(), "Bold".into()), (1, "Source Serif 4".into(), "Bold".into())]);
     }
 
     #[test]

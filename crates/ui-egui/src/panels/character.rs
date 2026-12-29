@@ -171,13 +171,10 @@ pub(crate) fn style_choices(app: &VectorcraftApp, style: &CharStyle) -> Vec<Stri
 /// The font families of the frames of the empty story Select All has selected, each once; empty for any other
 /// selection. With the shown font they decide [`style_choices`].
 pub(crate) fn empty_story_families(app: &VectorcraftApp) -> Vec<String> {
-    let mut families = Vec::new();
-    for run in empty_story_frames(app).iter().flat_map(|t| &t.runs) {
-        if !families.contains(&run.style.font_family) {
-            families.push(run.style.font_family.clone());
-        }
-    }
-    families
+    let frames = empty_story_frames(app);
+    let mut seen = HashSet::new();
+    let families = frames.iter().flat_map(|t| &t.runs).map(|run| &run.style.font_family);
+    families.filter(|family| seen.insert(*family)).cloned().collect()
 }
 
 /// The frames of the story Select All has selected ([`text_story`]) as the fields read them, while none holds text;
