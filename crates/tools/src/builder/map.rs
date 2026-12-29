@@ -44,6 +44,11 @@ pub struct BuilderMap {
     pub gaps_limited: std::sync::OnceLock<bool>,
     /// The exact gap bridges used to build this arrangement, when made by its constructors.
     pub gap_report: Option<po::GapSearchReport>,
+    /// The sweep of the filled areas that the map's constructors made it from, which the merges of
+    /// its regions reuse. It can take more memory than the rest of the map. It is empty when the
+    /// map was made without one that fits `shapes` (as with open paths or closed gaps) or has let
+    /// go of it to save memory, and a merge then makes the sweep it needs itself.
+    pub filled_sweep: po::FilledSweep,
 }
 
 /// Does the gap search that [`po::shape_builder_with_gap`] runs over `shapes` with `gap` pass its
@@ -102,11 +107,15 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        let (arr, report) = po::shape_builder_with_mixed_lines(&shapes, with_edges, gap);
-        Self::from_arrangement(shapes, gap, arr, report)
+        let made = po::shape_builder_with_sweep(&shapes, with_edges, gap);
+        Self::from_arrangement(shapes, gap, made)
     }
 
-    fn from_arrangement(shapes: Vec<po::Shape>, gap: f64, arr: po::BuilderArrangement, report: po::GapSearchReport) -> Self {
+    fn from_arrangement(
+        shapes: Vec<po::Shape>,
+        gap: f64,
+        (arr, report, filled_sweep): (po::BuilderArrangement, po::GapSearchReport, po::FilledSweep),
+    ) -> Self {
         MAPS_BUILT.with(|n| n.set(n.get() + 1));
         if report.searched {
             GAP_SEARCHES.with(|n| n.set(n.get() + 1));
@@ -133,6 +142,7 @@ impl BuilderMap {
             gap,
             gaps_limited: std::sync::OnceLock::from(report.is_limited()),
             gap_report: Some(report),
+            filled_sweep,
         }
     }
 
@@ -143,8 +153,8 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        match po::try_shape_builder_with_mixed_lines(&shapes, with_edges, gap) {
-            Ok((arr, report)) => Self::from_arrangement(shapes, gap, arr, report),
+        match po::try_shape_builder_with_sweep(&shapes, with_edges, gap) {
+            Ok(made) => Self::from_arrangement(shapes, gap, made),
             Err(_) => {
                 GAP_SEARCHES.with(|n| n.set(n.get() + 1));
                 Self { shapes, gap, gaps_limited: std::sync::OnceLock::from(true), ..Default::default() }
@@ -167,13 +177,25 @@ impl BuilderMap {
         *self.gaps_limited.get_or_init(|| gap_search_limited(&self.shapes, self.gap))
     }
 
-    /// Reuse the same bridges for faces from this map. A caller asking for a different gap
-    /// length retains the independent search behavior.
+    /// Reuse the same bridges and the same sweep for faces from this map. A caller asking for a
+    /// different gap length retains the independent search behavior.
     pub(super) fn face_merger(&self, gap: f64) -> po::FaceMerger {
         match &self.gap_report {
-            Some(report) if gap == self.gap => po::FaceMerger::with_gap_report(&self.shapes, report),
+            Some(report) if gap == self.gap => po::FaceMerger::with_sweep(&self.shapes, report, &self.filled_sweep),
             _ => po::FaceMerger::with_gap(&self.shapes, gap),
         }
+    }
+
+    /// Drops the sweep kept for the face merger. The merges stay the same, and each
+    /// [`Self::face_merger`] made after this sweeps the shapes again.
+    pub(super) fn release_sweep(&mut self) {
+        self.filled_sweep = po::FilledSweep::default();
+    }
+
+    /// Whether the map holds a sweep for its face merger. The sweep shows it only in its debug text.
+    #[cfg(test)]
+    pub(super) fn holds_sweep(&self) -> bool {
+        format!("{:?}", self.filled_sweep) != format!("{:?}", po::FilledSweep::default())
     }
 
     /// The region containing `p`.
