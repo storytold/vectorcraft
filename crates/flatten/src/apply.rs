@@ -6537,7 +6537,8 @@ pub fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &FlattenOptio
     Ok(out)
 }
 
-/// Whether an enabled mask is a solid white rectangle covering the element's reach.
+/// Whether an enabled solid white rectangular mask leaves full coverage.
+/// With Clip on, the rectangle must cover the element's reach.
 fn mask_leaves_full_coverage(mask: &vectorcraft_doc::OpacityMask, reach: Rect) -> bool {
     let art = &mask.art;
     if mask.disabled || mask.invert || !art.visible || !art.has_default_transparency() || !art.appearance.effects.is_empty() {
@@ -6566,8 +6567,7 @@ fn mask_leaves_full_coverage(mask: &vectorcraft_doc::OpacityMask, reach: Rect) -
         && (0..4).all(|i| outline.segment_is_line(i))
         && ((b.p == Point::new(a.p.x, c.p.y) && d.p == Point::new(c.p.x, a.p.y))
             || (d.p == Point::new(a.p.x, c.p.y) && b.p == Point::new(c.p.x, a.p.y)))
-        && finite(&reach)
-        && bounds.union(reach) == bounds
+        && (!mask.clip || (finite(&reach) && bounds.union(reach) == bounds))
 }
 
 /// Whether art at 0% opacity or with a mask that can hide it in clipping layer `id` of `d` knocks out the fill
@@ -8050,9 +8050,13 @@ mod tests {
         let element = Rect::new(20.0, 20.0, 40.0, 40.0);
         let partial = Rect::new(25.0, 25.0, 35.0, 35.0);
         let full = element.inflate(2.0, 2.0);
-        for (knockout, opacity, mask, erases) in
-            [(true, 0.0, None, true), (true, 1.0, Some(partial), true), (true, 1.0, Some(full), false), (false, 0.0, None, false)]
-        {
+        for (knockout, opacity, mask, erases) in [
+            (true, 0.0, None, true),
+            (true, 1.0, Some((partial, true)), true),
+            (true, 1.0, Some((partial, false)), false),
+            (true, 1.0, Some((full, true)), false),
+            (false, 0.0, None, false),
+        ] {
             let mut d = Document::new(100.0, 100.0);
             d.page_knockout = knockout;
             let mut square =
@@ -8061,8 +8065,8 @@ mod tests {
             clip.set_clipping_path(true);
             let mut art = square(element, Color::BLACK);
             art.opacity = opacity;
-            if let Some(bounds) = mask {
-                art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(bounds, Color::WHITE), true)));
+            if let Some((bounds, mask_clip)) = mask {
+                art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(bounds, Color::WHITE), mask_clip)));
             }
             let layer = Arc::make_mut(&mut d.layers[0]);
             let id = layer.id;
