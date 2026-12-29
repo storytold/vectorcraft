@@ -263,45 +263,93 @@ fn type_that_the_effects_of_its_instance_make_outlines_of_gives_the_warning() {
     }
 }
 
-/// The warning is also given for the type of a symbol that the instance's symbol shows, and for that of a
-/// symbol whose art is hidden in its definition, which an instance shows.
+/// A document of one instance, with `effects`, of the symbol `Outer`, whose art is a group of an instance
+/// of the symbol `Inner`, which is the type `Plain`.
+fn type_in_a_nested_symbol_with(effects: Vec<vectorcraft_doc::Effect>) -> Document {
+    let mut doc = one_swatch_document(300.0, 200.0);
+    let plain = label(&mut doc, 20.0, 90.0, "Plain");
+    doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(plain), dynamic: false });
+    let inner = instance(&mut doc, "Inner", Affine::IDENTITY);
+    let art = group(&mut doc, vec![inner], false);
+    doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: false });
+    let mut one = instance(&mut doc, "Outer", Affine::IDENTITY);
+    one.appearance.effects = effects;
+    put(&mut doc, one);
+    doc
+}
+
+/// The warning is also given for the type of a symbol that the instance's symbol shows, which
+/// perspective reaches, and for that of a symbol whose art is hidden in its definition, which an
+/// instance shows.
 #[test]
 fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
-    for (what, nested, visible) in [("a nested symbol", true, true), ("hidden art", false, false)] {
-        for (effects, outlined) in [(vec![], false), (vec![old_warp()], true)] {
-            let mut doc = one_swatch_document(300.0, 200.0);
-            let mut plain = label(&mut doc, 20.0, 90.0, "Plain");
-            plain.visible = visible;
-            doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(plain), dynamic: false });
-            let mut shown = "Inner";
-            if nested {
-                let inner = instance(&mut doc, "Inner", Affine::IDENTITY);
-                let art = group(&mut doc, vec![inner], false);
-                doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: false });
-                shown = "Outer";
-            }
-            let mut one = instance(&mut doc, shown, Affine::IDENTITY);
-            one.appearance.effects.extend(effects);
-            put(&mut doc, one);
-            let out = export_ai_editing(&doc, &opts()).unwrap();
-            assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), outlined, "{what}: {:?}", out.warnings);
-        }
+    let mut hidden = one_swatch_document(300.0, 200.0);
+    let mut plain = label(&mut hidden, 20.0, 90.0, "Plain");
+    plain.visible = false;
+    hidden.symbols.push(Symbol { name: "Hidden".into(), art: Arc::new(plain), dynamic: false });
+    let one = instance(&mut hidden, "Hidden", Affine::IDENTITY);
+    put(&mut hidden, one);
+    let mut warped = hidden.clone();
+    let id = warped.layers[0].children().unwrap()[0].id;
+    warped.node_mut(id).unwrap().appearance.effects = vec![old_warp()];
+
+    let nested = type_in_a_nested_symbol_with(vec![]);
+    let mut projected = nested.clone();
+    let id = projected.layers[0].children().unwrap()[0].id;
+    let attached = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    projected.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..attached }));
+
+    for (what, doc, outlined) in [
+        ("hidden art", hidden, false),
+        ("hidden art with a Warp", warped, true),
+        ("a nested symbol", nested, false),
+        ("a nested symbol in perspective", projected, true),
+    ] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), outlined, "{what}: {:?}", out.warnings);
     }
 }
 
-/// A color adjustment makes outlines of the type of an instance whose type isn't put back, which gives the
-/// warning: type in a nested symbol, and that of an instance in a symbol's art or a pattern's tile.
+/// A Warp and a color adjustment of an instance leave an instance without effects of its own in its
+/// symbol's art as it is, on the canvas and in the file: its type stays type, without the warning.
+#[test]
+fn type_of_a_nested_symbol_that_the_effects_around_it_do_not_reach_stays_type() {
+    // Black in this adjustment is white.
+    let white = fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
+    let plain = type_in_a_nested_symbol_with(vec![]);
+    let fill = |doc: &Document| {
+        let inner = doc.symbols.iter().find(|s| s.name == "Inner").unwrap();
+        let mut all = vec![];
+        paths(std::slice::from_ref(&inner.art), &mut all);
+        let [Node { kind: NodeKind::Text(t), .. }] = all.as_slice() else { panic!("one text object: {all:?}") };
+        t.runs[0].style.fill.clone()
+    };
+    let black = fill(&read_back(&plain));
+    for (what, effect) in [("a Warp", old_warp()), ("a color adjustment", white)] {
+        let doc = type_in_a_nested_symbol_with(vec![effect]);
+        assert_eq!(drawn_apart(&doc, &plain), 0, "{what}: the canvas draws the type without the effect");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let mut shown = vec![];
+        paths(&back.layers, &mut shown);
+        let [one] = shown.as_slice() else { panic!("{what}: one object: {shown:?}") };
+        assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{what}: {one:?}");
+        assert_eq!(fill(&back), black, "{what}");
+    }
+}
+
+/// A color adjustment makes outlines of the type of an instance in a symbol's art or a pattern's tile,
+/// whose type isn't put back, which gives the warning.
 #[test]
 fn type_that_a_color_adjustment_makes_outlines_of_gives_the_warning() {
-    let adjusted = || vec![fx("adjust.brightnessContrast", serde_json::json!({"brightness": 40.0}))];
-    for place in ["a nested symbol", "a symbol's art", "a pattern's tile"] {
+    for place in ["a symbol's art", "a pattern's tile"] {
         let mut doc = one_swatch_document(300.0, 200.0);
         let plain = label(&mut doc, 20.0, 90.0, "Plain");
         doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(plain), dynamic: false });
         let mut inner = instance(&mut doc, "Inner", Affine::IDENTITY);
-        if place != "a nested symbol" {
-            inner.appearance.effects = adjusted();
-        }
+        inner.appearance.effects = vec![fx("adjust.brightnessContrast", serde_json::json!({"brightness": 40.0}))];
         if place == "a pattern's tile" {
             let mut tile = vectorcraft_doc::PatternDef::new("Labels", vec![Arc::new(inner)]);
             tile.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
@@ -312,10 +360,7 @@ fn type_that_a_color_adjustment_makes_outlines_of_gives_the_warning() {
         } else {
             let art = group(&mut doc, vec![inner], false);
             doc.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: false });
-            let mut outer = instance(&mut doc, "Outer", Affine::IDENTITY);
-            if place == "a nested symbol" {
-                outer.appearance.effects = adjusted();
-            }
+            let outer = instance(&mut doc, "Outer", Affine::IDENTITY);
             put(&mut doc, outer);
         }
         let out = export_ai_editing(&doc, &opts()).unwrap();
