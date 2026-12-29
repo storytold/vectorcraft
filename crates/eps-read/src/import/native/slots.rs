@@ -1028,6 +1028,26 @@ pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, la
 mod tests {
     use super::*;
 
+    /// Pieces of type join while their fonts fit the limit of one text, and a font named again takes no more room.
+    #[test]
+    fn joined_type_keeps_at_most_the_fonts_one_text_can_name() {
+        let pieces: Vec<vectorcraft_doc::TextObject> = (0..=MAX_FILE_FONTS)
+            .map(|i| {
+                let family = format!("Family {i}");
+                let style = vectorcraft_doc::CharStyle { font_family: family.clone(), ..Default::default() };
+                let font = FileFont { family, style: style.font_style.clone(), key: format!("font {i}") };
+                let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "a", style);
+                text.file_fonts = Some(Box::new(FileFonts::new(vec![font], "a")));
+                text
+            })
+            .collect();
+        let (last, fitting) = pieces.split_last().unwrap();
+        let mut joined: Vec<&vectorcraft_doc::TextObject> = fitting.iter().chain([&pieces[0]]).collect();
+        assert_eq!(joined_file_fonts(&joined).flatten().expect("the fonts fit").fonts.len(), MAX_FILE_FONTS);
+        joined.push(last);
+        assert!(joined_file_fonts(&joined).is_none());
+    }
+
     /// The notes on left-out art and symbols name the first five kinds or names, and say how many more there are.
     #[test]
     fn notes_name_the_first_five_and_count_the_rest() {

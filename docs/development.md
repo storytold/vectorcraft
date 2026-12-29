@@ -416,7 +416,8 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   side-by-side values joined into one (`unknown parameter `{key}``, where `key` is `marks.ofset`), and write one
   whole message for each case where a value would be a piece of the sentence (`and others`, `and {n} more`). Name the
   count after a list of names `{n}` and translate the message with a `@msgplural` row: its `{n}` takes only a number,
-  while a `@msg` row can split `Arts and Crafts and 2 more` at the first `and`. The catalog
+  while a `@msg` row can split `Arts and Crafts and 2 more` at the first `and`. After a list of numbers, such as ids,
+  the count can have another name, and `{n}` is the number the plural follows. The catalog
   leaves out a row whose template has two placeholders in a row or no text; `i18n::tests` fails on such a row
   and on such a message, and the untranslated report counts it as missing. A value that starts with
   `{` is translated only when it has an exact row, so a JSON object stays as it is; a value that starts with `[` is
