@@ -1533,7 +1533,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         return r;
     }
-    let first = plan(app, mode, &acknowledged(&params))?;
+    let first = plan_acknowledged(app, mode, &params)?;
     let answered = path.to_string();
     let path = with_picked_type(&answered, &suggested, picked_ext.as_deref(), first.format, mode);
     // The flow ends here: the questions and options dialogs that follow run on the path alone.
@@ -1581,7 +1581,7 @@ fn ask_again(
     retrying: bool,
     (name, directory): (String, Option<PathBuf>),
 ) -> Result<Value, String> {
-    let original = plan(app, mode, &acknowledged(params))?.format.id;
+    let original = plan_acknowledged(app, mode, params)?.format.id;
     let mut q = if params.is_object() { params.clone() } else { json!({}) };
     if let Some(f) = fileio::format_for_name(&name) {
         if retrying && f.id != original {
@@ -1592,7 +1592,7 @@ fn ask_again(
         }
         q["format"] = json!(f.id);
     }
-    let first = plan(app, mode, &acknowledged(&q))?;
+    let first = plan_acknowledged(app, mode, &q)?;
     start_flow(app, &first, Start { mode, params: &q, ask_options, target, retry: None, name, directory, retrying })
 }
 
@@ -1674,7 +1674,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
             let reverts = reverts(app);
             let key = format!("{mode:?} {target:?} {reverts} {params}");
             return background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
-                let r = not_reverted(app, reverts).and_then(|()| plan(app, mode, &acknowledged(&params))).and_then(|first| {
+                let r = not_reverted(app, reverts).and_then(|()| plan_acknowledged(app, mode, &params)).and_then(|first| {
                     start_flow(app, &first, Start { mode, params: &params, ask_options, target, retry, name, directory, retrying })
                 });
                 left_queue(app, uid, &r);
@@ -2305,6 +2305,12 @@ fn plan(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, Str
     fileio::save_plan(&app.session, mode, p).map_err(|e| e.to_string())
 }
 
+/// Validates the loss answer for new requests before planning with the loss provisionally acknowledged.
+fn plan_acknowledged(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, String> {
+    super::export::check_loss_answer(app, p, mode.command(), true)?;
+    plan(app, mode, &acknowledged(p))
+}
+
 /// The key of a queued Save ([`background::queue_once`]): its kind, the document's reverts and its params.
 #[cfg(not(target_arch = "wasm32"))]
 fn save_request(kind: &str, reverts: u64, params: &Value) -> String {
@@ -2327,7 +2333,7 @@ fn follow_saves(
     if p.get("path").is_some_and(|path| !path.is_null()) || !app.background.saves(uid, true) {
         return None;
     }
-    let names_file = match plan(app, SaveMode::Save, &acknowledged(p)) {
+    let names_file = match plan_acknowledged(app, SaveMode::Save, p) {
         Ok(first) => first.path.is_some(),
         Err(e) => return Some(Err(e)),
     };
@@ -2387,7 +2393,7 @@ fn save_before_close_with(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
         return r;
     }
     remember_view(app);
-    let first = plan(app, SaveMode::Save, &acknowledged(p))?;
+    let first = plan_acknowledged(app, SaveMode::Save, p)?;
     // The flow opens a panel for a mail attachment's temporary copy, which a control request could not answer.
     let panel = app.automation_asked() && first.path.as_deref().is_some_and(|p| is_mail_temp_copy(Path::new(p)));
     if panel || !saves_own_file(app, &first) {
@@ -2476,7 +2482,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Optio
         return r;
     }
     remember_view(app);
-    let first = plan(app, SaveMode::Save, &acknowledged(p))?;
+    let first = plan_acknowledged(app, SaveMode::Save, p)?;
     let own = !app.automation_asked() && p.get("path").is_none_or(Value::is_null) && saves_own_file(app, &first);
     if !own {
         // A person answers the question that another document's queued save asks meanwhile with that
@@ -2510,7 +2516,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Optio
 pub(crate) fn save_in_place_unasked(app: &mut VectorcraftApp) -> Result<Value, String> {
     remember_view(app);
     let p = json!({});
-    let first = plan(app, SaveMode::Save, &acknowledged(&p))?;
+    let first = plan_acknowledged(app, SaveMode::Save, &p)?;
     if !saves_own_file(app, &first) || first.path.as_deref().is_some_and(|p| is_mail_temp_copy(Path::new(p))) {
         return Err(NO_FILE_TO_SAVE.into());
     }
@@ -2602,7 +2608,7 @@ pub(super) fn save_suggesting(
         }
     }
     // Writing over the file the document was read from is asked about here, not refused.
-    let first = plan(app, mode, &acknowledged(p))?;
+    let first = plan_acknowledged(app, mode, p)?;
     let ask = ask_options && !has_options(p);
     // On the web, Save asks when another open document uses the destination's file name.
     let web = is_web(app);
@@ -2669,7 +2675,7 @@ pub(crate) fn recheck_host_name(app: &mut VectorcraftApp, base: &str, f: &'stati
 /// Finishes a save under an automatic suggestion. If a loss warning delays the write, its
 /// confirmation checks the name again. The caller owns the suggestion for any retries.
 pub(crate) fn save_under_host_suggestion(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, base: &str) -> Result<Value, String> {
-    let first = plan(app, mode, &acknowledged(p))?;
+    let first = plan_acknowledged(app, mode, p)?;
     if let Some(path) = first.path.as_deref() {
         if let Some(asked) = recheck_host_name(app, base, first.format, path) {
             return Ok(asked);
@@ -2719,7 +2725,7 @@ fn finish_picked(
     retrying: bool,
     automatic: bool,
 ) -> Result<Value, String> {
-    let first = plan(app, mode, &acknowledged(p))?;
+    let first = plan_acknowledged(app, mode, p)?;
     let ask = ask_options && !has_options(p);
     // Only the read-only retry carries options for the original format through Save As.
     // A different format must use its own normal options flow instead.
@@ -2733,7 +2739,7 @@ fn finish_picked(
         }
         o.insert("path".into(), json!(picked));
     }
-    let chosen = plan(app, mode, &acknowledged(&q))?;
+    let chosen = plan_acknowledged(app, mode, &q)?;
     if let Some(path) = chosen.path.as_deref() {
         let asked = if automatic && app.services.host_bridge {
             ask_before_losing_with(app, path, &q, |app, message, detail, params| {
@@ -3142,12 +3148,10 @@ fn save_command(mode: SaveMode) -> &'static str {
     }
 }
 
-/// `p` with `acknowledgeLoss: true`. A value that a save refuses stays, so that [`plan`] refuses it.
+/// Returns `p` with `acknowledgeLoss: true`.
 fn acknowledged(p: &Value) -> Value {
     let mut p = if p.is_object() { p.clone() } else { json!({}) };
-    if fileio::check_acknowledge_loss(&p, "file.save", true).is_ok() {
-        p["acknowledgeLoss"] = json!(true);
-    }
+    p["acknowledgeLoss"] = json!(true);
     p
 }
 
@@ -3293,7 +3297,7 @@ pub fn ask_pdf_options(app: &mut VectorcraftApp, mode: SaveMode, path: &str) -> 
 
 fn ask_pdf_options_with(app: &mut VectorcraftApp, mode: SaveMode, path: &str, suggested_from: Option<String>) -> Result<Value, String> {
     // Reading the defaults writes nothing. The save checks for import losses when OK runs.
-    let mut p = Value::Object(plan(app, mode, &acknowledged(&json!({ "path": path, "format": "pdf" })))?.options);
+    let mut p = Value::Object(plan_acknowledged(app, mode, &json!({ "path": path, "format": "pdf" }))?.options);
     p["path"] = json!(path);
     dialogs::save_pdf::open_for_save(app, &p, mode, suggested_from)
 }
@@ -4020,7 +4024,7 @@ mod tests {
     use serde_json::json;
     use vectorcraft_engine::Session;
 
-    use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
+    use super::{NO_FILE_TO_SAVE, SaveMode, plan, plan_acknowledged, write_plan};
     use crate::{Services, VectorcraftApp};
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -4062,6 +4066,25 @@ mod tests {
         assert_eq!(answer(json!([other, 42])), json!([source]));
         let full = answer(json!(vec![other; MAX_ACKNOWLEDGED]));
         assert_eq!((&full[0], full.as_array().map(Vec::len)), (&json!(source), Some(MAX_ACKNOWLEDGED)));
+    }
+
+    #[test]
+    fn a_saved_step_can_plan_a_lossy_overwrite_with_a_legacy_loss_answer() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        let source = std::env::temp_dir().join("lossy-source.svg").to_string_lossy().into_owned();
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(source.clone());
+        st.import_losses = vec!["hidden layers".into()];
+        let params = json!({"path": source, "acknowledgeLoss": "true"});
+
+        app.session.set_replaying(true);
+        let first = plan_acknowledged(&app, SaveMode::SaveAs, &params).unwrap();
+        assert_eq!(first.path.as_deref(), Some(source.as_str()));
+
+        app.session.set_replaying(false);
+        let error = plan_acknowledged(&app, SaveMode::SaveAs, &params).unwrap_err();
+        assert!(error.contains("`acknowledgeLoss` must be true, false or a list"), "{error}");
     }
 
     #[test]
