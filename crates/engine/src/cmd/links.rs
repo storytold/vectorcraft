@@ -5355,6 +5355,49 @@ fn each_paths(p: &Value, cmd: &str) -> Result<Vec<(Vec<NodeId>, String)>> {
 
 type RelinkImageGroups = BTreeMap<BTreeMap<String, String>, Vec<NodeId>>;
 
+/// The objects that show each page (its number, whether the art's bounds are shown, and its box) of a
+/// file they are relinked to.
+type RelinkDocumentGroups = Vec<((u32, bool, PageBox), Vec<NodeId>)>;
+
+/// The objects `ids` of `d` that show the file they are relinked to as images, and as placed documents.
+/// Placed documents keep their page of a document file, and show an image file (`pixels`) as images.
+/// Images that can show an EPS file (`eps`) take its one page.
+fn relink_groups(d: &Document, ids: Vec<NodeId>, pixels: bool, eps: bool) -> (RelinkImageGroups, RelinkDocumentGroups) {
+    let mut images = RelinkImageGroups::new();
+    let mut documents = RelinkDocumentGroups::new();
+    for id in ids {
+        let Some(n) = stored(d, id) else { continue };
+        let page = match &n.kind {
+            NodeKind::PlacedDocument(pl) if !pixels => Some((pl.page(), pl.bounding, pl.page_box)),
+            NodeKind::Image(_) if eps && !stays_image(n) => Some((1, false, PageBox::Crop)),
+            _ => None,
+        };
+        if let Some(page) = page {
+            match documents.iter_mut().find(|(key, _)| *key == page) {
+                Some((_, ids)) => ids.push(id),
+                None => documents.push((page, vec![id])),
+            }
+        } else {
+            let names = linked(n).map(|(link, _, _)| link.plate_names.clone()).unwrap_or_default();
+            images.entry(names).or_default().push(id);
+        }
+    }
+    (images, documents)
+}
+
+/// Adds to `warnings`, each once, the notes ([`new_document_notes`]) of the files in `reads` that
+/// images of `d` show as placed documents from now on.
+fn add_relinked_document_notes(warnings: &mut Vec<String>, d: &Document, reads: &[(Vec<NodeId>, Read)]) {
+    let is_image = |id: &NodeId| matches!(stored(d, *id).map(|n| &n.kind), Some(NodeKind::Image(_)));
+    for (_, read) in reads.iter().filter(|(ids, _)| ids.iter().any(is_image)) {
+        for note in new_document_notes(false, read) {
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
+        }
+    }
+}
+
 fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: RelinkImageGroups) -> Result<Vec<(Vec<NodeId>, FileRead)>> {
     let Some(img) = img else { return Ok(vec![]) };
     images
@@ -5520,27 +5563,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let dcs = super::place::dcs::is_dcs(&bytes);
         let pixels = dcs || (fileio::is_raster_image(&bytes) && !super::place::document::is_document(&path, &bytes));
         let eps = !pixels && copy_to.is_none() && s.image_only.get().is_none() && is_eps_postscript(&path, &bytes);
-        // Placed documents keep their page of a document file, and show an image file as images. Images
-        // that can show an EPS file take its one page.
-        let mut images = RelinkImageGroups::new();
-        let mut documents: Vec<((u32, bool, PageBox), Vec<NodeId>)> = vec![];
-        for id in ids {
-            let Some(n) = stored(&doc, id) else { continue };
-            let page = match &n.kind {
-                NodeKind::PlacedDocument(pl) if !pixels => Some((pl.page(), pl.bounding, pl.page_box)),
-                NodeKind::Image(_) if eps && !stays_image(n) => Some((1, false, PageBox::Crop)),
-                _ => None,
-            };
-            if let Some(page) = page {
-                match documents.iter_mut().find(|(key, _)| *key == page) {
-                    Some((_, ids)) => ids.push(id),
-                    None => documents.push((page, vec![id])),
-                }
-            } else {
-                let names = linked(n).map(|(link, _, _)| link.plate_names.clone()).unwrap_or_default();
-                images.entry(names).or_default().push(id);
-            }
-        }
+        let (images, documents) = relink_groups(&doc, ids, pixels, eps);
         // Read before it is copied: a file that can't be shown isn't copied.
         let img = if images.is_empty() {
             None
@@ -5605,16 +5628,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let refused_colors = refused_color_notes(&doc, reads.iter().map(|(ids, read)| (ids.as_slice(), read)));
     let mut warnings = spot_swatch_notes(&s.doc()?.doc, reads.iter().map(|(_, read)| read));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
-    for (ids, read) in &reads {
-        if !matches!(read, Read::Document(..)) || !ids.iter().any(|id| matches!(stored(&doc, *id).map(|n| &n.kind), Some(NodeKind::Image(_)))) {
-            continue;
-        }
-        for note in new_document_notes(false, read) {
-            if !warnings.contains(&note) {
-                warnings.push(note);
-            }
-        }
-    }
+    add_relinked_document_notes(&mut warnings, &doc, &reads);
     drop(doc);
     warnings.extend(profile_notes.warnings());
     warnings.extend(unpreserved);
