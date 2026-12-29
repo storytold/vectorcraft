@@ -1471,7 +1471,7 @@ mod tests {
         let mut placed = instance(43, "Mark");
         placed.extras_mut().mask = Some(Box::new(OpacityMask::new(solid.clone(), true)));
         let mut unlinked = solid.clone();
-        unlinked.extras_mut().mask = Some(Box::new(OpacityMask::new(square(34, look()), false)));
+        unlinked.extras_mut().mask = Some(Box::new(OpacityMask { linked: false, ..OpacityMask::new(square(34, look()), true) }));
         let mask_of = |n: &Node| Arc::clone(&n.extras().mask.as_ref().unwrap().art);
 
         let mut art = Node::group(NodeId(40), [solid, masked, placed, unlinked].map(Arc::new).to_vec());
