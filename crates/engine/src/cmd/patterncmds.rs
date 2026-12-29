@@ -1520,6 +1520,12 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
             Some(Point::new(x, y))
         }
     };
+    // Read before the edit, which ends typing in progress. Without a grid they are not read.
+    let is_grid = |id: &NodeId| {
+        let node = s.active().and_then(|st| st.doc.node(*id));
+        node.is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { .. })))
+    };
+    let (new_rows, new_cols) = if reps.iter().any(is_grid) { (grid_count(p, "rows", C)?, grid_count(p, "cols", C)?) } else { (None, None) };
     s.edit("Repeat Options", |d, _| {
         for r in &reps {
             let Some(NodeKind::Repeat(spec)) = d.node_mut(*r).map(|n| &mut n.kind) else { continue };
@@ -1551,10 +1557,10 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(v) = num("vSpacing") {
                         *v_spacing = v;
                     }
-                    if let Some(v) = grid_count(p, "rows", C)? {
+                    if let Some(v) = new_rows {
                         *rows = v;
                     }
-                    if let Some(v) = grid_count(p, "cols", C)? {
+                    if let Some(v) = new_cols {
                         *cols = v;
                     }
                     if let Some(mut t) = grid_type {

@@ -1622,6 +1622,41 @@ fn a_grid_repeat_option_or_symbol_spray_number_outside_its_range_is_refused() {
     assert!(matches!(&node.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { rows: 2, cols: 500, .. })));
 }
 
+/// Refused rows or columns leave the typing in progress as it is.
+#[test]
+fn a_refused_grid_count_leaves_the_typing_in_progress() {
+    let (mut s, id) = square();
+    let grid = s.execute("object.repeat.grid", &json!({"ids": [id]})).unwrap();
+    let grid = crate::NodeId(grid["id"].as_u64().unwrap());
+    let text = s.execute("text.create", &json!({"x": 10, "y": 300, "text": "a"})).unwrap()["id"].clone();
+    let view = crate::ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 1, "caret": 1}));
+    s.tool_text("b", view).unwrap();
+    s.doc_mut().unwrap().selection.set([grid]);
+    assert!(s.typing_in_progress());
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    for p in [json!({"rows": 0}), json!({"cols": 501})] {
+        let r = s.execute("object.repeat.options", &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { .. })), "{p}: {r:?}");
+        assert!(s.typing_in_progress(), "{p}");
+        assert!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()) == before, "{p}");
+    }
+}
+
+/// The options of a radial repeat do not read `rows` and `cols`.
+#[test]
+fn a_radial_repeat_does_not_read_grid_counts() {
+    use vectorcraft_doc::{NodeKind, RepeatKind};
+
+    let (mut s, id) = square();
+    let radial = s.execute("object.repeat.radial", &json!({"ids": [id]})).unwrap();
+    let radial = crate::NodeId(radial["id"].as_u64().unwrap());
+    s.execute("object.repeat.options", &json!({"instances": 5, "rows": 0, "cols": 501})).unwrap();
+    let node = s.doc().unwrap().doc.node(radial).unwrap();
+    assert!(matches!(&node.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Radial { instances: 5, .. })));
+}
+
 /// A saved step recorded with a number outside its range, as older versions accepted it, plays with
 /// the nearest end of the range.
 #[test]

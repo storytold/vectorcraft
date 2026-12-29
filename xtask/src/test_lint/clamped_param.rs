@@ -147,6 +147,12 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     let bar = if m[from..to].starts_with(b"move ") { skip_ws(m, from + "move ".len()) } else { from };
     let end = (m.get(bar) == Some(&b'|')).then(|| closure_params_end(m, bar, to))??;
     let name = m[bar + 1..end].split(|&c| c == b':').next()?.trim_ascii();
+    let name = name.strip_prefix(b"mut ").map_or(name, <[u8]>::trim_ascii_start);
+    // `defaults.v` is a field, and `0..v` ends with the parameter.
+    let is_field = |at: usize| {
+        let before = m[..at].trim_ascii_end();
+        before.ends_with(b".") && !before.ends_with(b"..")
+    };
     if name.is_empty() || !name.iter().all(|&c| is_ident(c)) {
         return None;
     }
@@ -154,7 +160,7 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     clamps.map(|(at, ..)| at).find_map(|at| {
         let (from, to) = receiver(m, at);
         let close = matching(m, skip_ws(m, at + "clamp".len()))?;
-        (!words(m, name, from, to).is_empty() && !compared(m, (from, close + 1))).then_some(close)
+        (words(m, name, from, to).into_iter().any(|at| !is_field(at)) && !compared(m, (from, close + 1))).then_some(close)
     })
 }
 
@@ -205,6 +211,8 @@ mod tests {
             "    let miter = number_given(p, \"miterLimit\", C)?.unwrap_or(4.0).clamp(1.0, 500.0);",
             "    let weight = p.get(\"weight\").and_then(Value::as_f64).map(|w| w.clamp(0.0, 1000.0));",
             "    let k = p.get(\"k\").and_then(Value::as_f64).map(|v: f64| v.clamp(0.0, 1.0));",
+            "    let k = number_given(p, \"k\", C)?.map(|mut v| { v += 1.0; v.clamp(0.0, 1.0) });",
+            "    let k = number_given(p, \"k\", C)?.map(|v| (defaults.v + v).clamp(0.0, 1.0));",
             "    let rows = p.get(\"rows\").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));",
             "    let k = number_given(p, \"k\", C)?.map(|k| retain::<f64>(k.clamp(0.0, 1.0)) == k);",
             "    let k = (number_or(p, \"k\", 1.0, C)? as f32).clamp(0.0, 1.0);",
@@ -230,6 +238,7 @@ mod tests {
             "    let inside = number_given(p, \"k\", C)?.map(|k| k == (k.clamp(0.0, 1.0)));",
             "    let inside = number_given(p, \"k\", C)?.map(|k| ((k.clamp(0.0, 1.0))) == k);",
             "    let inside = number_given(p, \"k\", C)?.map(|k| k.clamp(0.0, 1.0) == k);",
+            "    let k = number_given(p, \"k\", C)?.map(|v| v + defaults.v.clamp(0.0, 1.0));",
             "    let c = scaled(number_or(p, \"c\", 0.0, C)? / 2.0).clamp(0.0, 1.0);",
             "    let t = stop.get(\"offset\").and_then(Value::as_f64).map(|t| t.clamp(0.0, 1.0));",
         ] {
