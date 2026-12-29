@@ -10584,7 +10584,7 @@ file-filter	Templates	القوالب
 @msg	the circles are too far apart for this gap: raise the gap	الدوائر متباعدة جدًا بالنسبة إلى هذه الفجوة: زِد الفجوة
 @msg	the circles are too far apart for this radius	الدوائر متباعدة جدًا بالنسبة إلى نصف القطر هذا
 @msg	the circles are too far apart for this radius: raise the radius	الدوائر متباعدة جدًا بالنسبة إلى نصف القطر هذا: زِد نصف القطر
-@msg	the clipping path stays at the bottom of its clip group; release the clipping mask first	يبقى مسار القطع في أسفل مجموعة القطع الخاصة به؛ حرّر قناع القطع أولًا
+@msg	the clipping path stays in its clip group; release the clipping mask first	يبقى مسار القطع في مجموعة القطع الخاصة به؛ حرّر قناع القطع أولًا
 	The closest color that passes {level}: click to apply it.	أقرب لون يجتاز {level}: انقر لتطبيقه.
 @msg	the CMYK image couldn't be written	تعذرت كتابة صورة CMYK
 @msg	the code runs past its last instruction	يتجاوز تنفيذ التعليمات البرمجية آخر تعليمة

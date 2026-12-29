@@ -1,0 +1,1 @@
+PDF import keeps the print state of a form's or image's own optional content group. Its art went to the layer of the art round it and printed; it now opens on a layer of its group that doesn't print. Headline numbers unchanged.

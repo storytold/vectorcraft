@@ -244,6 +244,33 @@ fn the_further_european_languages_are_document_and_text_languages() {
     }
 }
 
+/// Maithili, Bhojpuri and Kashmiri in either script are document languages, and a text set to one by
+/// name or tag breaks its Devanagari words between syllables. Kashmiri in Arabic letters does not.
+#[test]
+fn maithili_bhojpuri_and_kashmiri_can_be_set_and_hyphenate() {
+    let mut s = session();
+    let open = vectorcraft_doc::HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    for (name, tag, word, points) in [
+        ("Maithili", "mai", "मैथिली", vec![2, 4]),
+        ("Bhojpuri", "bho", "भोजपुरी", vec![2, 3, 5]),
+        ("Kashmiri: Devanagari", "ks-Deva", "कॉशुर", vec![2, 4]),
+        ("Kashmiri: Arabic", "ks", "کٲشُر", vec![]),
+    ] {
+        s.execute("document.setup", &json!({"language": name})).unwrap();
+        assert_eq!((setup(&s).language.as_str(), setup(&s).quotes.double, setup(&s).quotes.single), (name, ['“', '”'], ['‘', '’']));
+        s.execute("document.setup", &json!({"language": "English: USA"})).unwrap();
+        for language in [name.to_string(), tag.to_uppercase()] {
+            let id = create_text(&mut s, word);
+            assert_eq!(text(&s, id).runs[0].style.language, None, "new type in the document's language");
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("text.setFormat", &json!({"language": language})).unwrap();
+            let set = text(&s, id).runs[0].style.language.clone();
+            assert_eq!(set.as_deref(), Some(tag), "{language}");
+            assert_eq!(vectorcraft_text::hyphen::hyphen_points_for_language(word, &open, set.as_deref()), points, "{language}: {word}");
+        }
+    }
+}
+
 #[test]
 fn typographers_quotes_setting_changes_typed_quotes() {
     let mut s = session();
@@ -434,6 +461,32 @@ fn a_letter_typed_inside_the_bytes_of_a_quote_goes_before_it() {
         s.tool_typed_text("e", v).unwrap();
         s.keep_typing().unwrap();
         assert_eq!(text(&s, id).plain_text(), "ale›", "{inside} bytes into the quote");
+    }
+}
+
+/// A selection end inside a character counts as one before it: a letter typed inside a closing quote
+/// goes in before the quote and leaves it, and one typed inside the character after a quote makes the
+/// quote an apostrophe and leaves that character.
+#[test]
+fn a_letter_typed_inside_a_character_goes_in_before_it() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let v = ViewInfo::default();
+    for (before, start, end, after) in [
+        ("l›", 2, 2, "le›"),
+        ("l›", 3, 3, "le›"),
+        // The selection starts before the quote and ends inside it.
+        ("lx›", 1, 3, "le›"),
+        ("l›é", 5, 5, "l’eé"),
+        // `x` is selected, and half of `é`.
+        ("l›xé", 4, 6, "l’eé"),
+    ] {
+        let id = create_text(&mut s, before);
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": start, "end": end}));
+        s.tool_typed_text("e", v).unwrap();
+        s.keep_typing().unwrap();
+        assert_eq!(text(&s, id).plain_text(), after, "{before}, bytes {start} to {end}");
     }
 }
 

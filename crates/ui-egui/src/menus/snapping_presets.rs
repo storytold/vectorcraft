@@ -3,10 +3,9 @@
 
 use crate::state::ViewFlags;
 use serde_json::{Value, json};
+pub(crate) use vectorcraft_ui_dialogs::menus::snapping_presets::COMMAND;
 
 use super::{Node, cp};
-
-pub(crate) const COMMAND: &str = "view.snappingPreset";
 
 /// The order of the switches is Smart Guides, Snap to Point, Grid, Pixel, and Glyph.
 const PRESETS: [(&str, &str, [bool; 5]); 4] = [

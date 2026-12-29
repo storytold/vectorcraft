@@ -29,12 +29,11 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, keyed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{HAlign, IconSpec, TextRun};
 use craft::ui::runtime::env::{Env, Label, LengthUnits};
@@ -336,7 +335,7 @@ impl BulletsDialog {
         }
     }
 
-    /// The Bullets tab: the bullet presets in a row, None first, the one the dialog applies selected.
+    /// The Bullets tab: the bullet presets, None first, the one the dialog applies selected.
     fn bullet_tab(&mut self, ui: &mut Ui) {
         let presets = crate::panels::paragraph::bullet_presets();
         let shown = self.fields.get("bullet").and_then(Value::as_str);
@@ -345,7 +344,6 @@ impl BulletsDialog {
             Some("bullet") => presets.iter().position(|(_, key, _)| shown == Some(*key)),
             _ => None,
         };
-        Text::new(tl!("Bullet Character:")).show(ui);
         let tiles: Vec<Preset> = presets
             .iter()
             .enumerate()
@@ -359,7 +357,7 @@ impl BulletsDialog {
         }
     }
 
-    /// The Numbers tab: None and the number styles in a row, each shown by its first two numbers, the
+    /// The Numbers tab: None and the number styles, each shown by its first two numbers, the
     /// one the dialog applies selected.
     fn number_tab(&mut self, ui: &mut Ui) {
         let shown = self.fields.get("number").and_then(|v| serde_json::from_value::<NumberStyle>(v.clone()).ok());
@@ -368,7 +366,6 @@ impl BulletsDialog {
             Some("number") => shown.and_then(|s| NumberStyle::ALL.iter().position(|&n| n == s)).map(|i| i + 1),
             _ => None,
         };
-        Text::new(tl!("Number Style:")).show(ui);
         // Screen readers name each style by its first three numbers, as the Numbered List presets do.
         let none = Preset { at: 0, name: tl!("None").to_owned(), face: Face::Glyph(BulletGlyph::of(None)) };
         let styles = NumberStyle::ALL.iter().enumerate().map(|(i, &style)| Preset {
@@ -431,23 +428,26 @@ impl BulletsDialog {
     }
 }
 
-/// A row of preset tiles named `label`, `current` selected, one tile of each of `presets`. Returns the tile the user
-/// picked this pass, never the one already selected.
+/// The caption `label` over the preset tiles that it names, one of each of `presets` in as many rows as they need,
+/// `current` selected.
+/// Returns the tile the user picked this pass, never the one already selected.
 fn preset_row(ui: &mut Ui, label: &'static str, presets: &[Preset], current: Option<usize>) -> Option<usize> {
     let mut selection = current.map_or_else(Selection::default, Selection::single);
     let source = keyed(presets, |p: &Preset| p.at);
-    let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
-    let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
-        let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
-        let face = preset.face.clone();
-        Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
-            cx.with_draw(|draw| match &face {
-                Face::Glyph(glyph) => draw.icon(rect, &IconSpec::glyph(*glyph)),
-                Face::Text(text) => {
-                    let _ = draw.text(rect, &TextRun::new(text.as_str()).align(HAlign::Center));
-                }
+    Field::new(label).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let grid = TileGrid::new(label).select(SelectMode::Single).caption(CaptionPlace::None).natural_height(true);
+        let _ = grid.thumb_size(ThumbSize::Large).selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |at, _| {
+            let Some(preset) = presets.get(*at) else { return Tile::new(String::new()) };
+            let face = preset.face.clone();
+            Tile::new(preset.name.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                cx.with_draw(|draw| match &face {
+                    Face::Glyph(glyph) => draw.icon(rect, &IconSpec::glyph(*glyph)),
+                    Face::Text(text) => {
+                        let _ = draw.text(rect, &TextRun::new(text.as_str()).align(HAlign::Center));
+                    }
+                })
             })
-        })
+        });
     });
     selection.lead.filter(|at| Some(*at) != current)
 }

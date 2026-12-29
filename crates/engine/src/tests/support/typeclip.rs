@@ -105,7 +105,8 @@ fn type_clip(change: Change, area: bool, holder: Option<&str>, perspective: bool
         if let Some(live) = live {
             let mut n = d.remove(live)?;
             Arc::make_mut(&mut n).set_clipping_path(true);
-            d.node_mut(mask).unwrap().children_mut().unwrap()[0] = n;
+            d.clipping_replacements.push((clip, live));
+            *d.node_mut(mask).unwrap().children_mut().unwrap().last_mut().unwrap() = n;
         }
         let Some(NodeKind::Text(t)) = d.node_mut(text).map(|n| &mut n.kind) else { panic!("type") };
         change(t);
@@ -116,16 +117,23 @@ fn type_clip(change: Change, area: bool, holder: Option<&str>, perspective: bool
     (s, mask)
 }
 
+/// The clipping path of clip group `mask`.
+fn clip_of(d: &Document, mask: NodeId) -> Arc<Node> {
+    d.node(mask).unwrap().clipping_path().unwrap().clone()
+}
+
 /// The clip group `mask` of `d` as a clipping layer, its art in a sublayer and a ruler guide above
 /// it: the guide's id.
 pub(crate) fn as_clipping_layer(d: &mut Document, mask: NodeId) -> NodeId {
     let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 10.0, angle: 0.0, artboard: None });
     let id = guide.id;
-    let members = d.node(mask).unwrap().children().unwrap().to_vec();
+    let clip = clip_of(d, mask);
+    let mut members = d.node(mask).unwrap().children().unwrap().to_vec();
+    members.retain(|n| n.id != clip.id);
     let mut sublayer = Node::layer(d.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(1));
-    *sublayer.children_mut().unwrap() = members[1..].to_vec();
+    *sublayer.children_mut().unwrap() = members;
     let layer = Arc::make_mut(&mut d.layers[0]);
-    *layer.children_mut().unwrap() = vec![members[0].clone(), Arc::new(sublayer), Arc::new(guide)];
+    *layer.children_mut().unwrap() = vec![Arc::new(sublayer), clip, Arc::new(guide)];
     layer.set_clips(true);
     id
 }

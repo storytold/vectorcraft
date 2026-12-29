@@ -4,6 +4,7 @@
 // PLAN: this crate needs `craft-host` and `craft-dialogs` in its Cargo.toml (hub-w1 owns the manifest).
 
 use std::path::PathBuf;
+pub(crate) use vectorcraft_ui_dialogs::file_asks::{Owner, open_params};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft::dialogs::ui::UnavailableWords;
@@ -14,11 +15,12 @@ use craft::ui::patterns::form_dialogs::HostedParamDialog;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::requests::PathRequest;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
 use crate::dialogs::confirm::{ReplaceFiles, ReplaceFilesPrompt};
+use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 type Then = Box<dyn FnOnce(&mut VectorcraftApp, Picked) -> Result<Value, String>>;
 /// Whether the part of the app that requested a pick is still waiting for it.
@@ -26,25 +28,14 @@ type PickGuard = Box<dyn FnOnce(&VectorcraftApp) -> bool>;
 /// What proceeding past a replace question runs.
 type Proceed = Box<dyn FnOnce(&mut VectorcraftApp) -> Result<Value, String>>;
 
-/// Whose answer a continuation is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Owner {
-    /// The active document when asked, made active before the continuation runs. Closing or
-    /// reverting it retires the request.
-    Document,
-    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
-    /// what a replace question allows after that goes on whatever is open.
-    MadeFile,
-    /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
-    Free,
-}
-
 /// A pick asked for and not yet answered.
 struct Waiting {
     ticket: PickId,
     reply: PickReply,
     /// The active drawing's UID and Revert counter when asked, if the request is document-owned.
     doc: Option<(u64, u64)>,
+    /// The continuation runs also once that drawing was closed or reverted ([`Owner::MadeFile`]).
+    outlives_doc: bool,
     /// The automation roots in force when asked: the continuation runs under them, not under the
     /// desktop's access of the frame the answer comes in.
     scope: ScopeHandle,
@@ -70,6 +61,11 @@ struct Replacing {
     /// Automation asked, as [`Waiting::automated`].
     automated: bool,
     then: Proceed,
+    /// The document whose queued saves wait for this question, also once `follow` is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    save_doc: Option<u64>,
+    /// What follows the save of a document (its uid) that proceeding goes on with ([`crate::io::save::follow`]).
+    follow: Option<(u64, crate::io::save::Done)>,
 }
 
 /// The app's pending file asks ([`VectorcraftApp`]'s `file_asks`).
@@ -87,22 +83,21 @@ pub(crate) struct FileAsks {
 /// Once per frame, after every dialog's answer has run: when nothing that was asked for is left to
 /// write a picked name (its options dialog was canceled, say), the names no longer count as free
 /// ([`vectorcraft_engine::cmd::fileio::expect_new`]). A modeless dialog, a script's palette say, writes
-/// no picked name.
+/// no picked name, and a save or an export that runs or waits in the background holds its own
+/// ([`vectorcraft_engine::cmd::fileio::NewNames`]).
 pub(crate) fn settle_picked(app: &mut VectorcraftApp) {
-    if app.file_asks.picked_free.is_empty()
-        || app.file_asks.asking()
-        // The replace-files question can still wait to open.
-        || !app.saves.replace_unanswered.is_empty()
-        || app.dialogs().is_some_and(|d| d.with(|host| host.shows_modal()))
-        || !app.background.idle()
-        || app.background.looking_up()
-        || app.saves.in_progress()
-    {
+    if app.file_asks.picked_free.is_empty() || holds_picked(app) || app.background.looking_up() || app.saves.in_progress() {
         return;
     }
     for path in std::mem::take(&mut app.file_asks.picked_free) {
         vectorcraft_engine::cmd::fileio::settle_new(&path);
     }
+}
+
+/// Whether a panel, a question or a modal dialog is open whose answer can write a picked name.
+pub(crate) fn holds_picked(app: &VectorcraftApp) -> bool {
+    // The replace-files question can still wait to open.
+    app.file_asks.asking() || !app.saves.replace_unanswered.is_empty() || app.modal_pending()
 }
 
 impl FileAsks {
@@ -119,6 +114,35 @@ impl FileAsks {
     /// A file dialog or a replace question is waiting to answer.
     pub(crate) fn asking(&self) -> bool {
         self.waiting_for_pick() || !self.replacing.is_empty()
+    }
+
+    /// Runs `follow` after the save of document `uid` that proceeding past the newest replace question goes on with.
+    /// Cancel drops it.
+    pub(crate) fn follow_replace(&mut self, uid: u64, follow: crate::io::save::Done) {
+        if let Some(asked) = self.replacing.last_mut() {
+            asked.follow = Some((uid, follow));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                asked.save_doc = Some(uid);
+            }
+        }
+    }
+
+    /// Whether a replace question holds a save of document `uid` that something follows, or followed until it was
+    /// dropped ([`Self::drop_follows`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_save(&self, uid: u64) -> bool {
+        self.replacing.iter().any(|r| r.save_doc == Some(uid))
+    }
+
+    /// Whether something follows a save that a replace question holds.
+    pub(crate) fn followed(&self) -> bool {
+        self.replacing.iter().any(|r| r.follow.is_some())
+    }
+
+    /// Drops what follows the saves that replace questions hold → how many there were.
+    pub(crate) fn drop_follows(&mut self) -> usize {
+        self.replacing.iter_mut().filter_map(|r| r.follow.take()).count()
     }
 
     /// Whether the newest open replace question goes on confined to automation roots, and whether
@@ -254,13 +278,15 @@ fn start(
         Owner::Document | Owner::MadeFile => app.session.active().map(|d| (d.uid, d.reverts)),
         Owner::Free => None,
     };
+    let outlives_doc = owner == Owner::MadeFile;
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
-    app.file_asks.waiting.push(Waiting { ticket, reply, doc, scope, automated, current, then: Box::new(then) });
+    app.file_asks.waiting.push(Waiting { ticket, reply, doc, outlives_doc, scope, automated, current, then: Box::new(then) });
     json!({ "pending": "fileDialog" })
 }
 
 /// Ask whether to replace the file `path`, which the save dialog did not ask about (it answered
-/// `answered`); `then` runs when the user proceeds. Returns `{pending: "replaceFile"}`.
+/// `answered`, which the question names when it is another path); `then` runs when the user proceeds.
+/// Returns `{pending: "replaceFile"}`.
 pub(crate) fn ask_replace(
     app: &mut VectorcraftApp,
     path: &str,
@@ -270,12 +296,24 @@ pub(crate) fn ask_replace(
     let Some(dialogs) = app.dialogs() else { return Value::Null };
     let name = |p: &str| std::path::Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().into_owned());
     app.file_asks.next_question += 1;
-    let prompt = StandardPrompt::replace_file(name(path), Some(name(answered))).instance(("vectorcraft.replaceFile", app.file_asks.next_question));
+    let answered = (answered != path).then(|| name(answered));
+    let prompt = StandardPrompt::replace_file(name(path), answered).instance(("vectorcraft.replaceFile", app.file_asks.next_question));
     let dialog = dialogs.with(|host| host.open(prompt));
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
-    app.file_asks.replacing.push(Replacing { dialog, scope, automated, then: Box::new(then) });
-    json!({ "pending": "replaceFile" })
+    app.file_asks.replacing.push(Replacing {
+        dialog,
+        scope,
+        automated,
+        then: Box::new(then),
+        #[cfg(not(target_arch = "wasm32"))]
+        save_doc: None,
+        follow: None,
+    });
+    json!({ "pending": REPLACE_FILE })
 }
+
+/// The `pending` reply of [`ask_replace`].
+pub(crate) const REPLACE_FILE: &str = "replaceFile";
 
 /// A parameter dialog's Browse button: show `pick` for `request` and give the dialog the path with
 /// `then` ([`answer_path`] for a plain answer). A cancelled or unavailable dialog ends the request;
@@ -334,24 +372,6 @@ pub(crate) fn filters_in(lang: crate::i18n::Lang, list: &[(&str, &[&str])]) -> V
 /// The name a picker shows for the file type labeled `name` in `lang`.
 pub(crate) fn filter_name(lang: crate::i18n::Lang, name: &str) -> &str {
     crate::i18n::tr_ctx(lang, "file-filter", name)
-}
-
-/// The first file of an Open answer as the params of an open command: `path`, or the bytes with the
-/// `name` the browser gave. `None` for any other answer.
-pub(crate) fn open_params(picked: &Picked) -> Option<Map<String, Value>> {
-    let mut params = Map::new();
-    match picked {
-        Picked::Paths(paths) => {
-            params.insert("path".into(), json!(paths.first()?.to_string_lossy()));
-        }
-        Picked::Contents(files) => {
-            let (name, bytes) = files.first()?;
-            params.insert("name".into(), json!(name));
-            params.insert("dataBase64".into(), json!(vectorcraft_svg::base64_encode(bytes)));
-        }
-        _ => return None,
-    }
-    Some(params)
 }
 
 /// The English text of [`reverted`].
@@ -475,7 +495,8 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             retired_by = Some(why);
             report_failure = true;
         }
-        if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
+        let doc = w.doc.filter(|&(uid, reverts)| !w.outlives_doc || retired(app, uid, reverts).is_none());
+        if !report_failure && doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;
@@ -513,22 +534,54 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // The frame has opened a question asked before it, unless a modal dialog is open: with none, a question left
     // without an answer went with a window's replaced graphics context.
     if files.is_none() && !shows_modal && !new {
-        app.saves.replace_unanswered.clear();
+        for (_, number) in std::mem::take(&mut app.saves.replace_unanswered) {
+            drop_asked(app, SaveQuestion::ReplaceFiles(number));
+        }
     }
     app.file_asks.replacing.extend(open);
-    for Replacing { scope, automated, then, .. } in proceed {
-        let result = as_answered(app, scope, automated, then);
+    for asked in proceed {
+        let then = asked.then;
+        let then = |app: &mut VectorcraftApp| match asked.follow {
+            Some((uid, follow)) => crate::io::save::run_followed(app, uid, follow, |app| Some(then(app))).unwrap_or(Ok(Value::Null)),
+            None => then(app),
+        };
+        let result = as_answered(app, asked.scope, asked.automated, then);
         report(app, result);
     }
     run_replace_answer(app, files);
 }
 
-/// The answer of the replace-files question, once; that question then no longer counts as unanswered.
-fn take_replace_answer(app: &mut VectorcraftApp) -> Option<DialogResult<PromptAnswer>> {
-    let files = app.dialogs()?.with(|host| host.take::<ReplaceFilesPrompt>())?;
+/// The answer of the replace-files question, once, with that question; it then no longer counts as unanswered. The
+/// questions open in the order asked, so one asked before the question answered or open now went with a window's
+/// replaced graphics context: it is dropped with what follows its save.
+fn take_replace_answer(app: &mut VectorcraftApp) -> Option<(DialogResult<PromptAnswer>, Option<SaveQuestion>)> {
+    let dialogs = app.dialogs()?;
     let unanswered = &mut app.saves.replace_unanswered;
-    unanswered.drain(..1.min(unanswered.len()));
-    Some(files)
+    let (question, files, open) = dialogs.with(|host| {
+        let answered = unanswered.iter().find_map(|&(_, number)| {
+            let files = host.take_by_id::<ReplaceFilesPrompt>(ReplaceFilesPrompt::id_of(number))?;
+            Some((number, files))
+        });
+        // An answer to a question that no longer counts as unanswered still runs its command.
+        let (question, files) = match answered {
+            Some((number, files)) => (Some(number), Some(files)),
+            None => (None, host.take_keyed::<ReplaceFilesPrompt>().map(|(files, _)| files)),
+        };
+        (question, files, host.get::<ReplaceFilesPrompt>().map(ReplaceFilesPrompt::number))
+    });
+    let first = question.or(open).unwrap_or(0);
+    let mut lost = Vec::new();
+    unanswered.retain(|(_, number)| {
+        let left = Some(*number) != question;
+        if left && *number < first {
+            lost.push(*number);
+        }
+        left && *number >= first
+    });
+    for number in lost {
+        drop_asked(app, SaveQuestion::ReplaceFiles(number));
+    }
+    Some((files?, question.map(SaveQuestion::ReplaceFiles)))
 }
 
 /// Settles the replace-files question that was answered since the last frame, for a command that reads
@@ -538,9 +591,10 @@ pub(crate) fn settle_replace_answer(app: &mut VectorcraftApp) {
     run_replace_answer(app, files);
 }
 
-/// Runs the replace-files question's command when `files` allows it.
-fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<PromptAnswer>>) {
-    if let Some(DialogResult::Ok(mut answer)) = files
+/// Runs the replace-files question's command, and what follows the save that asked it, when `answered` allows it.
+fn run_replace_answer(app: &mut VectorcraftApp, answered: Option<(DialogResult<PromptAnswer>, Option<SaveQuestion>)>) {
+    let Some((files, question)) = answered else { return };
+    if let DialogResult::Ok(mut answer) = files
         && answer.choice == PromptChoice::Proceed
         && let Some(r) = answer.take_tag::<ReplaceFiles>()
         && on_document(app, r.doc, None)
@@ -548,8 +602,13 @@ fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<Promp
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
         let ReplaceFiles { scope, automated, then, .. } = r;
-        let result = as_answered(app, scope, automated, then);
+        let result = as_answered(app, scope, automated, |app| match question {
+            Some(question) => run_answered(app, question, false, then),
+            None => then(app),
+        });
         report(app, result);
+    } else if let Some(question) = question {
+        drop_asked(app, question);
     }
 }
 

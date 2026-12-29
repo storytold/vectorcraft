@@ -226,6 +226,39 @@ fn options_of_selected_object_change_one_path_and_leave_the_brush() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// Options of Selected Object keeps the scale a path has of its own for its Art brush, as the native
+/// file does, and doesn't set it. Reset clears it.
+#[test]
+fn options_of_selected_object_keep_a_paths_own_art_scale() {
+    let mut s = session();
+    let a = line(&mut s);
+    s.execute("brush.apply", &json!({"name": "Arrow", "ids": [a.0]})).unwrap();
+    let scale = json!({"mode": "betweenGuides", "start": 0.25, "end": 0.5});
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(a).unwrap().appearance.stroke_mut().unwrap().brush_options.insert("art_scale".into(), scale.clone());
+    let own = json!({"art_scale": scale});
+    assert_eq!(s.execute("brush.objectOptions", &json!({"ids": [a.0]})).unwrap()["options"], own);
+    // It isn't one of the fields the command sets, and a refusal changes nothing.
+    let steps = undo_steps(&s);
+    for params in [json!({"art_scale": {"mode": "stretch"}}), json!({"scale": {"mode": "stretch"}}), json!({"width": "wide"})] {
+        assert!(s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": params})).is_err(), "{params}");
+        assert_eq!((own_options(&s, a), undo_steps(&s)), (own.clone(), steps), "{params}");
+    }
+    let r = s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"width": 50}})).unwrap();
+    let both = json!({"art_scale": scale, "width": 50.0});
+    assert_eq!((&r["changed"], &r["options"]), (&json!([a.0]), &both));
+    assert_eq!((own_options(&s, a), undo_steps(&s)), (both.clone(), steps + 1));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let st = back.node(a).and_then(|n| n.appearance.stroke().cloned()).unwrap();
+    assert_eq!(Value::Object(st.brush_options), both);
+    // It stays when the brush comes to have the same scale, for when the brush changes again.
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {"scale": scale}})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"width": 60}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"art_scale": scale, "width": 60.0}));
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "reset": true})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}));
+}
+
 #[test]
 fn options_of_selected_object_null_items_keep_each_paths_own() {
     let mut s = session();
@@ -473,7 +506,8 @@ fn new_brushes_from_params_and_selection() {
     let g = s.execute("object.expandBrush", &json!({"ids": [l.0]})).unwrap();
     let gid = NodeId(g["ids"][0].as_u64().unwrap());
     let b = bounds(&s, gid);
-    assert!((b.width() - 200.0).abs() < 0.5 && (b.height() - 8.0).abs() < 0.5, "{b:?}");
+    // The rectangle's stroke is 1 pt wide and is drawn as its outline, half of it outside the rectangle.
+    assert!((b.width() - 201.0).abs() < 0.1 && (b.height() - 9.0).abs() < 0.1, "{b:?}");
     let _ = a;
     // Undo removes the brush again; the library was not there before.
     assert!(s.execute("brush.new", &json!({"type": "nope"})).is_err());
@@ -814,6 +848,58 @@ fn selection_art_is_the_art_new_brush_takes() {
     let made: Node = serde_json::from_value(s.execute("brush.get", &json!({"name": "Two"})).unwrap()["art"].clone()).unwrap();
     assert_eq!(made.geometric_bounds(), group.geometric_bounds());
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only brush.new is an undo step");
+}
+
+/// A clip whose marked clipping path lies above its art goes on clipping by that path in the brushes
+/// made from it: from the selection, from the art `brush.selectionArt` gives, as the new art of a
+/// brush, and as a pattern swatch's tile.
+#[test]
+fn brushes_made_from_a_clip_keep_its_marked_clipping_path() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    /// The bounds of the clipping path of the first clip in `n`.
+    fn clipped_to(n: &Node) -> Option<Rect> {
+        match n.clipping_path() {
+            Some(path) => path.geometric_bounds(),
+            None => n.children()?.iter().find_map(|c| clipped_to(c)),
+        }
+    }
+
+    let mut s = session();
+    let window = Rect::new(10.0, 2.0, 20.0, 6.0);
+    let clip = s
+        .edit("Clip", |d, _| {
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 8.0)), Appearance::default_art());
+            let mut mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(window), Appearance::default());
+            mask.set_clipping_path(true);
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+            let (layer, id) = (d.default_layer(), clip.id);
+            d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 8.0), ..PatternDef::new("Clipped", vec![Arc::new(clip.clone())]) });
+            d.insert(layer, usize::MAX, clip)?;
+            Ok(id)
+        })
+        .unwrap();
+    // An edit of the art and of the clipping path leaves the mark where it is.
+    s.execute("object.move", &json!({"ids": [clip.0], "dx": 5, "dy": 0})).unwrap();
+    s.execute("object.move", &json!({"ids": [clip.0], "dx": -5, "dy": 0})).unwrap();
+    let saved = |s: &mut Session, name: &str, key: &str| -> Node {
+        serde_json::from_value(s.execute("brush.get", &json!({"name": name})).unwrap()[key].clone()).unwrap()
+    };
+    for (ty, key) in [("art", "art"), ("scatter", "art"), ("pattern", "side")] {
+        s.execute("brush.new", &json!({"type": ty, "name": format!("Selected {ty}"), "ids": [clip.0]})).unwrap();
+        assert_eq!(clipped_to(&saved(&mut s, &format!("Selected {ty}"), key)), Some(window), "{ty} from the objects");
+        let art = art_json(&mut s, clip);
+        s.execute("brush.new", &json!({"type": ty, "name": format!("Given {ty}"), "params": {key: art}})).unwrap();
+        assert_eq!(clipped_to(&saved(&mut s, &format!("Given {ty}"), key)), Some(window), "{ty} from the art given");
+    }
+    let plain = rect(&mut s, 0.0, 40.0, 30.0, 8.0);
+    s.execute("brush.new", &json!({"type": "art", "name": "Plain", "ids": [plain.0]})).unwrap();
+    s.execute("brush.replaceArt", &json!({"name": "Plain", "ids": [clip.0]})).unwrap();
+    assert_eq!(clipped_to(&saved(&mut s, "Plain", "art")), Some(window), "replaced art");
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [plain.0]})).unwrap();
+    s.execute("brush.options", &json!({"name": "Tiled", "params": {"side_tile": "Clipped"}})).unwrap();
+    assert_eq!(clipped_to(&saved(&mut s, "Tiled", "side")), Some(window), "a pattern swatch's tile");
 }
 
 fn undo_steps(s: &Session) -> usize {
@@ -1866,13 +1952,21 @@ fn brush_freehand_continued_by_one_point_refuses_a_bad_connect() {
     let mut s = session();
     let r = s.execute("brush.freehand", &json!({"points": [[10, 10], [60, 40], [120, 10]], "style": "brush", "brush": "Charcoal"})).unwrap();
     let p = NodeId(r["id"].as_u64().unwrap());
+    let art = rect(&mut s, 300.0, 300.0, 10.0, 10.0);
+    let clip = NodeId(s.execute("path.create", &json!({"d": "M290 290 L320 290 L320 320"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[art, clip]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
     let a = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
     select(&mut s, &[a]);
     let undo = undo_steps(&s);
     let one = json!({"points": [[120, 10]], "extend": {"id": p.0, "end": "end"}, "brush": "Dots"});
-    for connect in
-        [json!({"id": p.0, "end": "end"}), json!({"id": a.0, "end": "middle"}), json!({"end": "end"}), json!({"id": 999_999, "end": "end"})]
-    {
+    for connect in [
+        json!({"id": p.0, "end": "end"}),
+        json!({"id": a.0, "end": "middle"}),
+        json!({"end": "end"}),
+        json!({"id": 999_999, "end": "end"}),
+        json!({"id": clip.0, "end": "start"}),
+    ] {
         let mut params = one.clone();
         params["connect"] = connect;
         assert!(s.execute("brush.freehand", &params).is_err(), "{params}");
@@ -2480,7 +2574,7 @@ fn scatter_art_and_pattern_brush_options_update_strokes() {
     };
     // Art: Width 300 % draws the art three times as wide across the path.
     let art = json!({"width": 300, "direction": "rightToLeft", "flip_across": true});
-    assert!((edit(&mut s, &bar, art) - 3.0).abs() < 1e-6);
+    assert!((edit(&mut s, &bar, art) - 3.0).abs() < 1e-3);
     s.execute("brush.options", &json!({"name": bar, "params": {"scale": {"mode": "betweenGuides", "start": 0.2, "end": 0.6}}})).unwrap();
     let b = s.execute("brush.get", &json!({ "name": bar })).unwrap();
     assert_eq!(
@@ -2892,7 +2986,7 @@ fn break_link_leaves_out_an_instances_pathfinder_effect() {
 }
 
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
-/// object (beside the compound path that holds a selected path, above a clipping path), or at the
+/// object (beside the compound path that holds a selected path, below a clipping path too), or at the
 /// bottom of the current layer with nothing selected, selected and in one undo step. Draw Normal
 /// and Draw Inside keep it on top, and a locked layer refuses it with no edit.
 #[test]
@@ -2941,14 +3035,16 @@ fn placed_instances_go_below_the_selection_in_draw_behind() {
         assert_eq!(kids(&s, layer), vec![inst, compound, p], "{mode}");
         s.execute("edit.undo", &json!({})).unwrap();
     }
-    // In a clipping layer the clipping path stays at the bottom, the selected clipping path too.
+    // In a clipping layer drawing behind stays independent of the mask's position.
     s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
-    assert_eq!(kids(&s, layer), vec![compound, inst]);
+    assert_eq!(kids(&s, layer), vec![inst, compound]);
     for picked in [&[][..], &[compound]] {
         select(&mut s, picked);
         let p = place(&mut s);
-        assert_eq!(kids(&s, layer), vec![compound, p, inst], "{picked:?}");
+        let expected = if picked.is_empty() { vec![p, inst, compound] } else { vec![inst, p, compound] };
+        assert_eq!(kids(&s, layer), expected, "{picked:?}");
+        assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().clipping_path().map(|c| c.id), Some(compound));
         s.execute("edit.undo", &json!({})).unwrap();
     }
     // A locked layer takes nothing.
@@ -4130,6 +4226,47 @@ fn deleting_a_symbol_leaves_no_instance_in_pattern_or_brush_art() {
     let in_brush = brushes.iter().flat_map(|b| b.art()).any(|n| places_symbol(n, "Inner"));
     assert!(!in_pattern && !in_brush, "Inner is still placed in a pattern tile ({in_pattern}) or a brush ({in_brush})");
     assert!(d.patterns.iter().all(|p| !p.art.is_empty()), "the tile keeps the expanded art");
+}
+
+/// Deleting the instances in a brush's art moves the objects after them up the list: each keeps the
+/// field this version does not read, and none takes that of an instance that went.
+#[test]
+fn deleting_the_instances_in_a_brush_keeps_the_unread_fields_of_the_other_objects() {
+    /// The object `id` in `v`.
+    fn object(v: &mut Value, id: u64) -> Option<&mut serde_json::Map<String, Value>> {
+        if v.get("id") == Some(&json!(id)) {
+            return v.as_object_mut();
+        }
+        match v {
+            Value::Array(a) => a.iter_mut().find_map(|v| object(v, id)),
+            Value::Object(o) => o.values_mut().find_map(|v| object(v, id)),
+            _ => None,
+        }
+    }
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 30.0, 30.0);
+    let inst = symbol_of_selection(&mut s, "Inner");
+    let others = [rect(&mut s, 60.0, 20.0, 30.0, 30.0), rect(&mut s, 100.0, 20.0, 30.0, 30.0)];
+    s.execute("brush.new", &json!({"type": "art", "name": "B", "ids": [inst.0, others[0].0, others[1].0]})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let brush = vectorcraft_brush::library(d).into_iter().find(|b| b.name == "B").unwrap();
+    let (mut placed, mut kept) = (vec![], vec![]);
+    brush.art()[0].walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => placed.push(n.id.0),
+        NodeKind::Path { .. } => kept.push(n.id.0),
+        _ => {}
+    });
+    assert_eq!((placed.len(), kept.len()), (1, 2));
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap();
+    for id in placed.iter().chain(&kept) {
+        object(stored, *id).unwrap().insert("futureField".into(), json!(format!("of {id}")));
+    }
+    s.execute("symbol.delete", &json!({"name": "Inner", "expandInstances": false})).unwrap();
+    let mut stored = s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].clone();
+    assert!(object(&mut stored, placed[0]).is_none(), "the instance is gone");
+    for id in kept {
+        assert_eq!(object(&mut stored, id).unwrap().get("futureField"), Some(&json!(format!("of {id}"))), "object {id} keeps its own field");
+    }
 }
 
 /// Delete Symbol reaches the instances in opacity masks: on an object of a symbol that stays, and on

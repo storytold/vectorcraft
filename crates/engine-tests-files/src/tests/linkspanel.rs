@@ -25,7 +25,7 @@ fn place_embedded(s: &mut Session, path: &str) -> NodeId {
 #[test]
 fn an_image_too_large_to_draw_is_reported() {
     const NOTE: &str = "an image of 40000 × 40000 pixels is shown at reduced size";
-    const UNDRAWN: &str = "an image of 30000 × 30000 pixels is too large to draw";
+    const UNDRAWN: &str = "an image of 30000 × 30000 pixels is too large to draw: it needs 3.4 GB of memory, and one image can use up to 2 GB";
     let dir = Folder::new("huge");
     let (big, small, laced) = (dir.file("wall.png"), dir.file("small.png"), dir.file("laced.png"));
     write(&big, &png_header(40_000, 40_000));
@@ -41,7 +41,8 @@ fn an_image_too_large_to_draw_is_reported() {
     // Opened as a document: said too. An image that decodes (16,000 px square) has no note.
     assert_eq!(crate::cmd::fileio::load("wall.png", &png_header(40_000, 40_000)).unwrap().warnings, [NOTE]);
     let more = crate::cmd::fileio::load("more.png", &png_header(200_000, 200_000)).unwrap().warnings;
-    assert_eq!(more, ["an image of 200000 × 200000 pixels is too large to draw"], "more pixels than the allowance has bytes");
+    const MORE: &str = "an image of 200000 × 200000 pixels is too large to draw: it needs 149.1 GB of memory, and one image can use up to 2 GB";
+    assert_eq!(more, [MORE], "more pixels than the allowance has bytes");
     assert!(crate::cmd::fileio::load("fine.png", &png_header(16_000, 16_000)).unwrap().warnings.is_empty());
     // 20,000 px square at 16 bits a sample is 3.2 GB decoded and 1.6 GB as RGBA: read a row at a
     // time at its own size, so nothing is said of it.
@@ -187,7 +188,8 @@ fn unembed_of_a_cmyk_image_keeps_its_colors_in_another_format() {
     let placed = blob(&s);
     assert!(placed.cmyk_icc_profile().is_some(), "the image embeds its profile");
     let doc = &s.doc().unwrap().doc;
-    let (_, _, shown) = vectorcraft_render::cmyk_rgba(&placed, vectorcraft_render::shows_embedded_profile(doc, doc.node(id).unwrap())).unwrap();
+    let embedded = vectorcraft_render::shows_embedded_profile(doc, doc.node(id).unwrap());
+    let (_, _, shown) = vectorcraft_render::cmyk_rgba(&placed, embedded).unwrap().unwrap();
     for (ext, tolerance, keeps_ppi) in [("png", 0, true), ("webp", 0, true), ("bmp", 0, true), ("jpg", 4, false)] {
         let path = dir.file(&format!("out.{ext}"));
         run(&mut s, "links.unembed", json!({"id": id.0, "path": path}));
@@ -228,7 +230,7 @@ fn unembed_of_a_cut_cmyk_image_writes_what_the_canvas_shows() {
     let past = u32::try_from(bytes.len() + 1024).unwrap();
     bytes[second..second + 4].copy_from_slice(&past.to_le_bytes());
     let cut = vectorcraft_doc::ImageBlob::new("image/tiff", bytes);
-    assert!(cut.is_cmyk() && vectorcraft_render::cmyk_rgba(&cut, false).is_none(), "its inks can't be read whole");
+    assert!(cut.is_cmyk() && vectorcraft_render::cmyk_rgba(&cut, false).unwrap().is_none(), "its inks can't be read whole");
     let shown = cut.rgba().unwrap();
 
     let pic = dir.file("photo.png");
@@ -649,8 +651,8 @@ fn a_relinked_file_follows_the_placement_options() {
     let clip_group = |s: &Session| {
         let doc = &s.doc().unwrap().doc;
         let g = doc.node(doc.parent_of(id).unwrap()).unwrap();
-        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("not clipped: {g:?}") };
-        (g.id, children[0].geometric_bounds().unwrap())
+        let clip = g.clipping_path().unwrap_or_else(|| panic!("not clipped: {g:?}"));
+        (g.id, clip.geometric_bounds().unwrap())
     };
     let (group, clip) = clip_group(&s);
     assert_eq!(clip, craft_geom::Rect::new(-100.0, 0.0, 500.0, 300.0), "clipped to the old bounds");

@@ -108,7 +108,7 @@ pub(super) fn named_instances(
 }
 
 /// The most faces read from a (possibly damaged) collection.
-pub(super) const MAX_FACES: u32 = 256;
+pub(crate) const MAX_FACES: u32 = 256;
 
 /// Parse every face in `data` (a font file or collection) and the named instances of its variable
 /// ones. Returns each style with the index of its face.

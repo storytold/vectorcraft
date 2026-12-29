@@ -39,7 +39,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let lengths = general_lengths(app);
     dialogs::open(app, &SPEC, fields, move |fields| {
         let rows = vec![
-            Param::number("dash", tl!("Dash:"), 10.0, 1.0, 2).length(lengths).bounds(Some(*DASHES.start()), Some(*DASHES.end())),
+            Param::number("dash", tl!("Dash:"), 10.0, 1.0, 2).length(lengths).bounds(Some(*DASHES.start()), Some(*DASHES.end())).beside_next(),
             Param::number("gap", tl!("Gap:"), 0.0, 1.0, 2).length(lengths).bounds(Some(*GAPS.start()), Some(*GAPS.end())),
             Param::new("fit", tl!("Fit to Corners and Ends"), ParamKind::bool(false)),
             // Without a gap there are no gap pieces to remove.

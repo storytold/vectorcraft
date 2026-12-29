@@ -1054,6 +1054,15 @@ fn negative_picas_and_points_sign_applies_to_whole_value() {
 }
 
 #[test]
+fn positive_picas_and_points_accept_leading_sign() {
+    for unit in [Unit::Points, Unit::Picas, Unit::Millimeters] {
+        for (input, expected) in [("+2p6", 30.0), ("+0p6", 6.0), (" +2p6 ", 30.0), ("+.5p6", 12.0), ("+2.5p.5", 30.5), ("+2p6+1pt", 31.0)] {
+            assert_eq!(unit.parse(input), Some(expected), "{input}");
+        }
+    }
+}
+
+#[test]
 fn pica_form_rejects_exponent_notation() {
     for s in ["1e5p", "infp", "nanp", "infp3", "1p1e2"] {
         assert_eq!(Unit::Points.parse(s), None, "{s}");
@@ -1092,6 +1101,29 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.node(symbol).is_none(), "the symbol editing layer is left out");
     assert!(saved.node(host).is_some_and(|l| l.children().is_some_and(|c| c.is_empty())));
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
+}
+
+/// A symbol instance whose override paints the clipping path of its symbol's art holds art, wherever
+/// the path lies among its clip's members; one whose override paints another member doesn't by that.
+#[test]
+fn an_instance_that_paints_its_symbols_clipping_path_holds_art() {
+    use vectorcraft_color::{Color, Paint};
+
+    for mask_at in [0, 1] {
+        let mut mask = Node::path(NodeId(11), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        mask.set_clipping_path(true);
+        let mut children = vec![Arc::new(Node::group(NodeId(12), vec![]))];
+        children.insert(mask_at, Arc::new(mask));
+        let art = Node::new(NodeId(10), NodeKind::Group { children, clip: true });
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(art), dynamic: true });
+        for painted in [0, 1] {
+            let mut inst = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+            let fill = Some(Paint::solid(Color::BLACK));
+            inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![painted as u32], fill, ..Default::default() }];
+            assert_eq!(d.symbol_boxes().holds_art(&inst, &mut Default::default()), painted == mask_at, "{mask_at} {painted}");
+        }
+    }
 }
 
 /// A template layer is emptied for output when a layer or group that holds it, at any depth, has a
@@ -1769,6 +1801,27 @@ fn template_sublayers_in_the_mask_of_a_path_or_layer_are_emptied() {
     }
 }
 
+/// Type that shows a symbol inline keeps the size of the graphic when output empties the template
+/// layers in the symbol's art.
+#[test]
+fn inline_graphics_keep_their_size_when_template_sublayers_are_emptied() {
+    let mut d = Document::new(100.0, 100.0);
+    let (notes, held) = group_with_template(&mut d);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default());
+    let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(notes)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+    d.node_mut(layer).unwrap().appearance.effects.push(effect);
+
+    let out = d.without_template_sublayers();
+    assert_eq!(held_in(&out.symbols[0].art, held), Some(0));
+    assert_eq!(out.symbol_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 5.0, 5.0)));
+    assert_eq!(out.inline_art_bounds("Art"), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+}
+
 /// The template layers of a symbol are emptied when an appearance around an instance reads its art:
 /// an effect reads every instance, and a fill the instances in compound shapes, also through another
 /// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art, also in
@@ -2066,4 +2119,129 @@ fn mask_edit_naming_art_leaves_it() {
     d.drop_edit_modes();
     assert!(d.node(a).is_some() && d.node(b).is_some());
     assert_eq!(d.mask_edit, None);
+}
+
+/// The debug text of a document leaves out the counts of font and plug-in changes it was last
+/// evaluated at, and still shows a change of its content.
+#[test]
+fn debug_text_leaves_out_the_font_and_plugin_counts() {
+    let (mut d, a, _) = doc_with_rects();
+    let before = format!("{d:?}");
+    d.type_measured.set(7);
+    assert_eq!(format!("{d:?}"), before);
+    d.plugins_evaluated.set(9);
+    assert_eq!(format!("{d:?}"), before);
+    assert_eq!((d.type_measured.get(), d.plugins_evaluated.get()), (7, 9));
+    d.node_mut(a).unwrap().name = Some("renamed".into());
+    assert_ne!(format!("{d:?}"), before);
+}
+
+#[test]
+fn drawing_area_and_guide_bounds() {
+    let doc = Document::new(800.0, 600.0);
+    assert!(!doc.is_large_canvas());
+    let da = doc.drawing_area();
+    assert_eq!(da.width(), DRAWING_AREA_SIDE);
+    assert_eq!(da.height(), DRAWING_AREA_SIDE);
+    assert_eq!(da.center(), Point::new(400.0, 300.0));
+
+    // Moving or resizing artboard 1 does not shift the drawing area:
+    let mut moved_doc = Document::new(800.0, 600.0);
+    moved_doc.artboards[0].rect = Rect::new(1000.0, 1000.0, 1800.0, 1600.0);
+    assert_eq!(moved_doc.drawing_area(), da);
+
+    let v_guide = Guide::new(true, 100.0);
+    let h_guide = Guide::new(false, 200.0);
+    assert_eq!(doc.guide_bounds(&v_guide), Rect::new(100.0, da.y0, 100.0, da.y1));
+    assert_eq!(doc.guide_bounds(&h_guide), Rect::new(da.x0, 200.0, da.x1, 200.0));
+    assert_eq!(doc.guide_length(&v_guide), DRAWING_AREA_SIDE);
+    assert_eq!(doc.guide_length(&h_guide), DRAWING_AREA_SIDE);
+
+    assert!(doc.guide_passes(&v_guide, Point::new(100.0, 300.0), 1.0));
+    assert!(!doc.guide_passes(&v_guide, Point::new(100.0, da.y1 + 10.0), 1.0));
+
+    // An object beyond the 16,383 pt canvas falls off the drawing area:
+    assert!(!doc.falls_off_drawing_area(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    assert!(doc.falls_off_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_100.0, 100.0)));
+
+    // Large canvas document:
+    let large_doc = Document::new(30_000.0, 20_000.0);
+    assert!(large_doc.is_large_canvas());
+    let lda = large_doc.drawing_area();
+    assert_eq!(lda.width(), LARGE_CANVAS_SIDE);
+    assert_eq!(lda.height(), LARGE_CANVAS_SIDE);
+
+    // Large canvas document with small artboard preserves large canvas mode:
+    let mut small_art_large_doc = Document::new(800.0, 600.0);
+    small_art_large_doc.large_canvas = true;
+    assert!(small_art_large_doc.is_large_canvas());
+    assert_eq!(small_art_large_doc.drawing_area().width(), LARGE_CANVAS_SIDE);
+
+    // Artboard fits drawing area:
+    assert!(doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, 800.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 + 10.0, 0.0, da.x1 + 500.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 - 100.0, 0.0, da.x1 + 100.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, DRAWING_AREA_SIDE + 100.0, 600.0)));
+}
+
+#[test]
+fn drawing_area_union_angled_and_infinite_canvas() {
+    let doc = Document::new(800.0, 600.0);
+    let v_guide = Guide::new(true, 100.0);
+
+    // Two 10,000 pt artboards side by side: union exceeds DRAWING_AREA_SIDE, so recenter_canvas promotes to Large Canvas.
+    let mut wide_pair = Document::new(10_000.0, 5_000.0);
+    wide_pair.artboards.push(Artboard { rect: Rect::new(10_100.0, 0.0, 20_100.0, 5_000.0), id: 2, ..wide_pair.artboards[0].clone() });
+    wide_pair.recenter_canvas();
+    assert!(wide_pair.is_large_canvas());
+    assert!(wide_pair.artboards.iter().all(|a| wide_pair.artboard_fits_drawing_area(a.rect)));
+
+    // Angled canvas guide span projects the drawing area corners along the guide direction.
+    let angled = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
+    let (a, b) = doc.guide_effective_span(&angled).expect("angled canvas guide has finite span");
+    let (p0, p1) = doc.guide_line(&angled).expect("angled canvas guide has finite line");
+    assert!(p0.distance(p1) > DRAWING_AREA_SIDE);
+    assert!((angled.along(p0) - a).abs() < 1e-6 && (angled.along(p1) - b).abs() < 1e-6);
+
+    // Infinite canvas skips drawing-area bounds and canvas-guide spans.
+    let mut inf_doc = Document::new(800.0, 600.0);
+    inf_doc.canvas = CanvasKind::Infinite;
+    assert!(!inf_doc.is_large_canvas());
+    assert!(!inf_doc.falls_off_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_100.0, 100.0)));
+    assert!(inf_doc.artboard_fits_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_500.0, 600.0)));
+    assert_eq!(inf_doc.guide_effective_span(&v_guide), None);
+}
+
+#[test]
+fn on_canvas_art_bounds_keeps_full_bounds_of_partially_outside_objects() {
+    let mut doc = Document::new(800.0, 600.0);
+    let da = doc.drawing_area();
+    let layer = doc.layers[0].id;
+    let look = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+
+    // Object straddling the right edge of the drawing area: must NOT be clipped to da.x1.
+    let partial = Rect::new(da.x1 - 200.0, 0.0, da.x1 + 1500.0, 500.0);
+    let id1 = doc.alloc_id();
+    doc.insert(Some(layer), 0, Node::path(id1, shapes::rectangle(partial), look.clone())).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // Object completely outside the drawing area: excluded.
+    let far = Rect::new(da.x1 + 50_000.0, 0.0, da.x1 + 50_100.0, 100.0);
+    let id2 = doc.alloc_id();
+    doc.insert(Some(layer), 1, Node::path(id2, shapes::rectangle(far), look.clone())).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // Clipping layer: clipped-out artwork outside the clip path must not expand on_canvas_art_bounds.
+    let mut clipped_doc = Document::new(800.0, 600.0);
+    let clip_layer = clipped_doc.layers[0].id;
+    let clip_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let clipped_out = Rect::new(5000.0, 0.0, 5100.0, 100.0);
+    let cid = clipped_doc.alloc_id();
+    let aid = clipped_doc.alloc_id();
+    clipped_doc.insert(Some(clip_layer), 0, Node::path(cid, shapes::rectangle(clip_rect), look.clone())).unwrap();
+    clipped_doc.insert(Some(clip_layer), 1, Node::path(aid, shapes::rectangle(clipped_out), look)).unwrap();
+    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut clipped_doc.layers[0]).kind {
+        *clip = true;
+    }
+    assert_eq!(clipped_doc.on_canvas_art_bounds(), Some(clip_rect));
 }

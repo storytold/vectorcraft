@@ -4,7 +4,7 @@
 //! release to layers, reverse, template, others/all) are single undo steps.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{LayerColor, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Effect, LayerColor, Node, NodeId, NodeKind};
 
 use crate::*;
 
@@ -658,7 +658,13 @@ fn layer_options_validate_and_template_locks_and_dims() {
     assert!(!n.is_template() && !n.locked);
     assert!(matches!(n.kind, NodeKind::Layer { dim_images: None, .. }));
     run(&mut s, "layer.setProps", json!({"id": layer.0, "preview": false, "dimImages": 30, "printable": false}));
-    assert!(matches!(node(&s, layer).kind, NodeKind::Layer { preview: false, dim_images: Some(30), printable: false, .. }));
+    assert!(matches!(node(&s, layer).kind, NodeKind::Layer { preview: false, dim_images: Some(30), dim_all_art: false, printable: false, .. }));
+    let raw_off = serde_json::to_value(&node(&s, layer).kind).unwrap();
+    assert!(raw_off.get("dim_all_art").is_none(), "dim_all_art omitted when false: {raw_off}");
+    run(&mut s, "layer.setProps", json!({"id": layer.0, "dimAllArt": true}));
+    assert!(matches!(node(&s, layer).kind, NodeKind::Layer { dim_all_art: true, .. }));
+    let raw_on = serde_json::to_value(&node(&s, layer).kind).unwrap();
+    assert_eq!(raw_on["dim_all_art"], json!(true));
     let summary = &crate::inspect::document(&s)["layers"][0];
     assert_eq!((summary["preview"].clone(), summary["dimImages"].clone()), (json!(false), json!(30)));
 }
@@ -759,18 +765,19 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
         assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
     }
     assert_eq!(s.doc().unwrap().doc.node_count(), count);
-    // In a clipping layer the clipping path stays at the bottom.
+    // In a clipping layer a sublayer goes under the clipping path too, which still clips.
     let mut s = session();
     let layer = s.doc().unwrap().doc.layers[0].id;
     let (back, front) = (rect(&mut s, 0.0), rect(&mut s, 100.0));
     run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
-    assert_eq!(children(&s, layer), vec![front, back], "the top object clips");
+    assert_eq!(children(&s, layer), vec![back, front], "the top object clips, on top");
     let under = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0, "bottom": true})));
-    assert_eq!(children(&s, layer), vec![front, under, back]);
+    assert_eq!(children(&s, layer), vec![under, back, front]);
+    assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().clipping_path().map(|c| c.id), Some(front));
 }
 
 #[test]
-fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() {
+fn clearing_a_layers_clipping_path_releases_its_mask_with_or_without_art_in_sublayers() {
     for with_art in [false, true] {
         let mut s = session();
         let layer = s.doc().unwrap().doc.layers[0].id;
@@ -788,7 +795,7 @@ fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() 
         assert_eq!(children(&s, layer), vec![sub]);
         assert_eq!(children(&s, sub), vec![nested]);
         assert!(children(&s, nested).iter().any(|&id| node(&s, id).is_ruler_guide()));
-        assert_eq!(node(&s, layer).clips(), with_art);
+        assert!(!node(&s, layer).clips(), "with art {with_art}: the sublayer does not clip in its place");
     }
 }
 
@@ -909,29 +916,23 @@ fn moves_are_validated() {
     assert_eq!(parent(&s, sub), None);
 }
 
-/// `node.move` keeps a clip group's clipping path at its bottom: the path does not leave the group
-/// or move up in it, and a row moved to index 0 goes directly above it.
+/// Moving ordinary art or the mask by index keeps the mask until it leaves the group.
 #[test]
-fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
+fn node_move_keeps_mask_identity_until_it_leaves_the_group() {
     let mut s = session();
-    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    let (a, b, mask) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
     let layer = parent(&s, a).unwrap();
-    run(&mut s, "select.set", json!({"ids": [a.0, b.0, c.0]}));
-    let g = id(&run(&mut s, "object.clippingMask.make", json!({})));
-    let before = children(&s, g);
-    let mask = before[0];
-    for p in [json!({"id": mask.0, "parent": layer.0, "index": 0}), json!({"id": mask.0, "parent": g.0, "index": 2})] {
-        let err = s.execute("node.move", &p).unwrap_err().to_string();
-        assert!(err.contains("clipping path stays at the bottom"), "{p}: {err}");
-        assert_eq!(children(&s, g), before, "{p}");
-    }
-    run(&mut s, "node.move", json!({"id": mask.0, "parent": g.0, "index": 0}));
-    assert_eq!(children(&s, g), before, "the clipping path stays where it is");
-    let d = rect(&mut s, 90.0);
-    run(&mut s, "node.move", json!({"id": d.0, "parent": g.0, "index": 0}));
-    assert_eq!(children(&s, g)[..2], [mask, d], "the row goes directly above the clipping path");
-    run(&mut s, "node.move", json!({"id": before[2].0, "parent": g.0, "index": 0}));
-    assert_eq!(children(&s, g)[..2], [mask, before[2]]);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0, mask.0]}));
+    let group = id(&run(&mut s, "object.clippingMask.make", json!({})));
+    assert_eq!(children(&s, group), [a, b, mask]);
+    run(&mut s, "node.move", json!({"id": b.0, "parent": group.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": group.0, "index": 1}));
+    assert_eq!(children(&s, group), [b, mask, a]);
+    assert_eq!(s.doc().unwrap().doc.node(group).unwrap().clipping_path().map(|c| c.id), Some(mask));
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": layer.0, "index": 0}));
+    assert_eq!(children(&s, group), [b, a]);
+    assert!(!s.doc().unwrap().doc.node(group).unwrap().clips());
+    assert_eq!(parent(&s, mask), Some(layer));
 }
 
 /// The Layers panel's commands refuse a switch given as text or as another value that is not true
@@ -1209,7 +1210,7 @@ fn collect_in_new_layer_inside_a_hidden_or_locked_layer_deselects_the_art_it_mov
 
 /// Collect in New Layer refuses the clipping path of a clipping layer or a clip group, alone or with
 /// the art it clips, and an opacity mask's art while the mask is edited. The document and its history
-/// stay as they are, and the Layers panel does not offer it. The clipped art is collected above the
+/// stay as they are, and the Layers panel does not offer it. The clipped art is collected below the
 /// clipping path.
 #[test]
 fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
@@ -1224,7 +1225,7 @@ fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
     let layer = s.doc().unwrap().doc.layers[0].id;
     let (a, b, clip) = (rect(&mut s, 0.0), rect(&mut s, 100.0), rect(&mut s, 200.0));
     run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
-    assert_eq!(children(&s, layer), vec![clip, a, b]);
+    assert_eq!(children(&s, layer), vec![a, b, clip]);
     refused(&mut s, &[clip]);
     refused(&mut s, &[clip, a, b]);
     for (picked, want) in [(vec![clip.0, a.0], false), (vec![a.0, b.0], true)] {
@@ -1234,7 +1235,7 @@ fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
     }
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[a, b]));
     let col = id(&run(&mut s, "layer.collectInNew", json!({"ids": [a.0, b.0]})));
-    assert_eq!((children(&s, layer), children(&s, col)), (vec![clip, col], vec![a, b]));
+    assert_eq!((children(&s, layer), children(&s, col)), (vec![col, clip], vec![a, b]));
 
     let mut s = session();
     let (a, clip) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
@@ -1319,13 +1320,26 @@ fn release_to_layers_sequence_and_build() {
     assert!(s.execute("layer.releaseToLayers", &json!({"id": c.0})).is_err());
 }
 
-/// Put `ids` in a group, a clip group with `clip`, whose first member then clips.
+/// Put `ids` in a group, a clip group with `clip`, whose clipping path is then the first of `ids`.
 fn grouped(s: &mut Session, ids: &[NodeId], clip: bool) -> NodeId {
     s.edit("t", |d, _| {
         let id = d.alloc_id();
+        if clip {
+            d.node_mut(ids[0]).unwrap().set_clipping_path(true);
+        }
         Ok(d.wrap(ids, |children| Node::new(id, NodeKind::Group { children, clip }))?)
     })
     .unwrap()
+}
+
+/// Make layer `layer` clip by its object `mask`, wherever that lies.
+fn clip_layer(s: &mut Session, layer: NodeId, mask: NodeId) {
+    s.edit("t", |d, _| {
+        d.node_mut(layer).unwrap().set_clips(true);
+        d.node_mut(mask).unwrap().set_clipping_path(true);
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// Release to Layers refuses a group that is a clipping path, or is inside one, with no undo step:
@@ -1380,7 +1394,7 @@ fn releasing_a_clip_group_to_layers_leaves_no_clipping_path() {
     }
 }
 
-/// A clipping layer keeps its bottom child as the clipping path when its other objects become sublayers.
+/// A clipping layer keeps a clipping path at its bottom when its other objects become sublayers.
 #[test]
 fn releasing_a_clipping_layer_keeps_its_clipping_mask() {
     for (build, sublayer) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1485,6 +1499,238 @@ fn merge_selected_refuses_the_clipping_path_of_another_container() {
     assert_eq!(undos(&s), steps);
 }
 
+/// Merge Selected, Collect in New Layer and Release to Layers refuse `rows` and change nothing, and the
+/// Layers panel does not offer them.
+fn refused_rows(s: &mut Session, command: &str, rows: &[NodeId]) {
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undos(s));
+    let offered = match command {
+        "layer.merge" => crate::cmd::rows_taken(&before, rows).merge,
+        "layer.collectInNew" => crate::cmd::can_collect_in_new(s.doc().unwrap(), rows),
+        _ => crate::cmd::can_release_to_layers(&before, rows[0]),
+    };
+    assert!(!offered, "{command} {rows:?}");
+    let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+    let params = if command == "layer.releaseToLayers" { json!({ "id": ids[0] }) } else { json!({ "ids": ids }) };
+    assert!(s.execute(command, &params).is_err(), "{command} {rows:?}");
+    assert_eq!((&s.doc().unwrap().doc, undos(s)), (&before, steps), "{command} {rows:?}");
+}
+
+/// A member of a group that is the clipping path of a clip group or a clipping layer stays in the group:
+/// Collect in New Layer and Merge Selected refuse to take it out. The clipped art can go.
+#[test]
+fn merge_and_collect_keep_the_members_of_a_group_that_clips() {
+    for in_layer in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let (a, b, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0), rect(&mut s, 10.0));
+        let mask = grouped(&mut s, &[a, b], false);
+        if in_layer {
+            clip_layer(&mut s, layer, mask);
+        } else {
+            grouped(&mut s, &[mask, art], true);
+        }
+        let top = id(&run(&mut s, "layer.new", json!({"top": true})));
+        let x = rect(&mut s, 200.0);
+        let shape = node(&s, mask).clip_shapes(None);
+        assert_eq!((node(&s, mask).is_clipping_path(), shape.len()), (true, 2));
+
+        for rows in [&[b][..], &[a, b], &[b, art], &[b, x]] {
+            refused_rows(&mut s, "layer.collectInNew", rows);
+        }
+        for rows in [[b, top], [b, layer]] {
+            refused_rows(&mut s, "layer.merge", &rows);
+        }
+
+        let new = id(&run(&mut s, "layer.collectInNew", json!({"ids": [art.0]})));
+        assert_eq!((parent(&s, new), children(&s, new)), (Some(layer), vec![art]));
+        run(&mut s, "layer.merge", json!({"ids": [art.0, top.0]}));
+        assert_eq!(children(&s, top), [art, x]);
+        assert!(node(&s, mask).is_clipping_path());
+        assert_eq!(node(&s, mask).clip_shapes(None), shape);
+    }
+}
+
+/// The art in a sublayer that is a clipping path stays in it, and other art stays out of it. Its shown
+/// layers can be merged and their rows collected in it, which leaves the shape it clips to as it was. A
+/// clip group in it is not released to layers: the art it clips would add to that shape.
+#[test]
+fn merge_and_collect_keep_the_art_of_clipping_paths_in_them() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+    let (a, c, d) = (rect(&mut s, 0.0), rect(&mut s, 50.0), rect(&mut s, 60.0));
+    let clip = grouped(&mut s, &[c, d], true);
+    let inner = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+    let b = rect(&mut s, 100.0);
+    run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+    let art = rect(&mut s, 10.0);
+    let top = id(&run(&mut s, "layer.new", json!({"top": true})));
+    let x = rect(&mut s, 200.0);
+    clip_layer(&mut s, layer, sub);
+    assert_eq!((children(&s, layer), children(&s, sub), children(&s, inner)), (vec![sub, art], vec![a, clip, inner], vec![b]));
+    let shape = node(&s, sub).clip_shapes(None);
+    assert_eq!((node(&s, sub).is_clipping_path(), shape.len()), (true, 3), "a, c and b");
+
+    for rows in [&[a, art][..], &[a, x], &[inner, x], &[d], &[b, d]] {
+        refused_rows(&mut s, "layer.collectInNew", rows);
+    }
+    for rows in [[x, sub], [top, sub], [top, inner], [art, sub], [a, layer], [inner, layer], [inner, top], [d, sub]] {
+        refused_rows(&mut s, "layer.merge", &rows);
+    }
+    refused_rows(&mut s, "layer.releaseToLayers", &[clip]);
+
+    for (command, rows) in [("layer.collectInNew", [a, clip]), ("layer.collectInNew", [clip, b]), ("layer.merge", [inner, sub])] {
+        let steps = undos(&s);
+        run(&mut s, command, json!({"ids": rows.map(|r| r.0)}));
+        assert_eq!(undos(&s), steps + 1);
+        assert_eq!(children(&s, layer), [sub, art]);
+        assert_eq!(node(&s, sub).clip_shapes(None), shape, "{command} {rows:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    s.edit("t", |doc, _| {
+        doc.node_mut(inner).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    refused_rows(&mut s, "layer.merge", &[inner, sub]);
+    run(&mut s, "edit.undo", json!({}));
+
+    // An empty layer brings no art.
+    let empty = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "layer.merge", json!({"ids": [empty.0, sub.0]}));
+    assert!(s.doc().unwrap().doc.node(empty).is_none());
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+
+    // A ruler guide can cross a clipping path boundary without changing its shape.
+    run(&mut s, "guide.add", json!({"layer": top.0, "vertical": true, "pos": 120}));
+    let guide = children(&s, top).into_iter().find(|&id| node(&s, id).is_ruler_guide()).unwrap();
+    s.doc_mut().unwrap().layer_rows = vec![guide, sub];
+    run(&mut s, "layer.merge", json!({}));
+    assert_eq!(children(&s, sub).last(), Some(&guide));
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "layer.highlight", json!({"ids": []}));
+
+    // Art in a hidden layer is not part of the shape. It can only stay in its layer.
+    run(&mut s, "layer.setProps", json!({"ids": [inner.0], "visible": false}));
+    refused_rows(&mut s, "layer.collectInNew", &[clip, b]);
+    refused_rows(&mut s, "layer.merge", &[inner, sub]);
+    let new = id(&run(&mut s, "layer.collectInNew", json!({"ids": [b.0]})));
+    assert_eq!((children(&s, inner), children(&s, new)), (vec![new], vec![b]));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(node(&s, inner).visible);
+
+    // An effect on a layer reshapes the art in it, so that art can only stay in its layer too.
+    let add_effect = |s: &mut Session, id: NodeId, effect: &str, params: Value| {
+        s.edit("t", |doc, _| {
+            doc.node_mut(id).unwrap().appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+            Ok(())
+        })
+        .unwrap();
+    };
+    add_effect(&mut s, inner, "distort.transform", json!({"moveH": 30}));
+    refused_rows(&mut s, "layer.collectInNew", &[clip, b]);
+    refused_rows(&mut s, "layer.merge", &[inner, sub]);
+    run(&mut s, "layer.collectInNew", json!({"ids": [b.0]}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    // Exclude takes each object of the clipping path as one operand.
+    add_effect(&mut s, sub, "pathfinder.exclude", json!({}));
+    refused_rows(&mut s, "layer.collectInNew", &[a, clip]);
+    refused_rows(&mut s, "layer.collectInNew", &[b]);
+    refused_rows(&mut s, "layer.merge", &[inner, sub]);
+
+    run(&mut s, "guide.add", json!({"layer": sub.0, "vertical": true, "pos": 120}));
+    let guide = children(&s, sub).into_iter().find(|&id| node(&s, id).is_ruler_guide()).unwrap();
+    s.doc_mut().unwrap().layer_rows = vec![guide];
+    let new = id(&run(&mut s, "layer.collectInNew", json!({})));
+    assert_eq!(children(&s, new), [guide]);
+    assert_eq!(s.doc().unwrap().doc.parent_of(new), Some(sub));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "layer.highlight", json!({"ids": []}));
+
+    let empty = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "layer.merge", json!({"ids": [a.0, empty.0, sub.0]}));
+    assert!(s.doc().unwrap().doc.node(empty).is_none());
+    assert_eq!(children(&s, sub), [a, clip, inner]);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    add_effect(&mut s, sub, "pathfinder.trap", json!({}));
+    let new = id(&run(&mut s, "layer.collectInNew", json!({"ids": [a.0, clip.0]})));
+    assert_eq!(children(&s, new), [a, clip]);
+    assert_eq!(s.doc().unwrap().doc.parent_of(new), Some(sub));
+}
+
+/// In a sublayer that is a clipping path, the objects of a plain group can be collected, merged into
+/// another layer of it and released to layers, which leaves the shape as it was. A group that is
+/// hidden, clips, has an effect or is a compound shape keeps its objects. An empty sublayer can go.
+#[test]
+fn plain_groups_in_a_clipping_sublayer_can_give_up_their_objects() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+    let c = rect(&mut s, 0.0);
+    let inner = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+    let e = rect(&mut s, 50.0);
+    run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
+    let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 150.0));
+    let g = grouped(&mut s, &[a, b], false);
+    run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+    let art = rect(&mut s, 10.0);
+    let top = id(&run(&mut s, "layer.new", json!({"top": true})));
+    clip_layer(&mut s, layer, sub);
+    assert_eq!((children(&s, layer), children(&s, sub), children(&s, g)), (vec![sub, art], vec![c, inner, g], vec![a, b]));
+    let shape = node(&s, sub).clip_shapes(None);
+    assert_eq!((node(&s, sub).is_clipping_path(), shape.len()), (true, 4), "c, e, a and b");
+
+    let new = id(&run(&mut s, "layer.collectInNew", json!({"ids": [b.0]})));
+    assert_eq!((children(&s, new), parent(&s, new)), (vec![b], Some(sub)));
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+
+    run(&mut s, "layer.merge", json!({"ids": [a.0, b.0, inner.0]}));
+    assert_eq!(children(&s, inner), [e, a, b]);
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+
+    assert!(crate::cmd::can_release_to_layers(&s.doc().unwrap().doc, g));
+    let new = ids(&run(&mut s, "layer.releaseToLayers", json!({"id": g.0})));
+    assert_eq!(children(&s, sub), [c, inner, new[0], new[1]]);
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+
+    let changes: [fn(&mut Node); 4] = [
+        |n| n.visible = false,
+        |n| n.set_clips(true),
+        |n| n.extras_mut().compound_shape = true,
+        |n| n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true }),
+    ];
+    for change in changes {
+        s.edit("t", |doc, _| {
+            change(doc.node_mut(g).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        refused_rows(&mut s, "layer.collectInNew", &[b]);
+        refused_rows(&mut s, "layer.merge", &[b, inner]);
+        refused_rows(&mut s, "layer.releaseToLayers", &[g]);
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    let empty = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+    run(&mut s, "layer.merge", json!({"ids": [empty.0, top.0]}));
+    assert!(s.doc().unwrap().doc.node(empty).is_none());
+    assert!(node(&s, sub).is_clipping_path());
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+}
+
 /// Art merged or flattened into a clipping layer from a layer below it keeps its place in the stacking
 /// order. The layer stops clipping, its clipping path is an ordinary object, and undo makes it clip again.
 #[test]
@@ -1494,11 +1740,7 @@ fn merge_and_flatten_release_the_clipping_mask_of_the_layer_that_gets_art() {
     let bottom_art = rect(&mut s, 0.0);
     let into = id(&run(&mut s, "layer.new", json!({})));
     let (mask, art) = (rect(&mut s, 10.0), rect(&mut s, 20.0));
-    s.edit("t", |d, _| {
-        d.node_mut(into).unwrap().set_clips(true);
-        Ok(())
-    })
-    .unwrap();
+    clip_layer(&mut s, into, mask);
 
     let layers = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.id).collect::<Vec<_>>();
     for (command, params) in [
@@ -1529,11 +1771,7 @@ fn merging_within_a_clipping_layer_keeps_its_clipping_mask() {
     let (mask, art) = (rect(&mut s, 0.0), rect(&mut s, 50.0));
     let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
     let inner = rect(&mut s, 100.0);
-    s.edit("t", |d, _| {
-        d.node_mut(layer).unwrap().set_clips(true);
-        Ok(())
-    })
-    .unwrap();
+    clip_layer(&mut s, layer, mask);
     let empty = id(&run(&mut s, "layer.new", json!({"top": true})));
     run(&mut s, "layer.merge", json!({"ids": [sub.0, layer.0]}));
     assert_eq!(children(&s, layer), [mask, art, inner]);
@@ -1553,6 +1791,7 @@ fn merging_a_clipping_layer_away_releases_its_clipping_mask() {
     s.edit("t", |d, _| {
         d.move_node(mask, Some(layer), 0)?;
         d.node_mut(layer).unwrap().set_clips(true);
+        d.node_mut(mask).unwrap().set_clipping_path(true);
         d.node_mut(mask).unwrap().extras_mut().clip_intersect = true;
         Ok(())
     })
@@ -1565,7 +1804,7 @@ fn merging_a_clipping_layer_away_releases_its_clipping_mask() {
     assert_eq!((node(&s, mask).is_clipping_path(), node(&s, mask).extras().clip_intersect), (false, false));
 }
 
-/// Reverse Order leaves the clipping path of a clip group or clipping layer at the bottom and reverses
+/// Reverse Order leaves the clipping path of a clip group or clipping layer where it is and reverses
 /// the other rows. With one other row it is refused, with no undo step.
 #[test]
 fn reverse_order_keeps_a_clipping_path_in_its_place() {
@@ -1574,11 +1813,7 @@ fn reverse_order_keeps_a_clipping_path_in_its_place() {
         let layer = s.doc().unwrap().doc.layers[0].id;
         let (mask, a, b) = (rect(&mut s, 0.0), rect(&mut s, 50.0), rect(&mut s, 100.0));
         let holder = if in_layer {
-            s.edit("t", |d, _| {
-                d.node_mut(layer).unwrap().set_clips(true);
-                Ok(())
-            })
-            .unwrap();
+            clip_layer(&mut s, layer, mask);
             layer
         } else {
             grouped(&mut s, &[mask, a, b], true)

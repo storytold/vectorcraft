@@ -33,10 +33,11 @@
 //! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
 //!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
 //!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
-//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
-//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
-//!   own. Other fills and strokes, those of type that a reader would set differently and all of
-//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
+//!   over or under characters with solid fills is the text's stroke too, with
+//!   `paint-order="stroke"` under them. They open as the characters' paint, but for a stroke under
+//!   the fill, which opens as the object's own. Other fills and strokes, those of type that a
+//!   reader would set differently and all of them in SVG Tiny 1.2 are written on the glyph
+//!   outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of
@@ -127,12 +128,14 @@ mod export;
 mod glyph;
 mod import;
 mod path_data;
+mod read;
 pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, WITHOUT_PICTURE, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
+pub use read::{ReadError, read_text};
 
 use serde::{Deserialize, Serialize};
 
@@ -364,8 +367,10 @@ pub struct ExportOptions {
     /// outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning, and bidirectional type, or type in a font only the document carries, that uses
-    /// it is written as outlines. `None` embeds them all. Callers set it, so it is not deserialized.
+    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
+    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
+    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
     /// Include Variable Data: write the document's text variables, its data sets and the object
@@ -529,7 +534,7 @@ pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) 
     export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::{ImageSource, ImageSourceObserver};
+pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
 
 /// A callback receiving an emitted image's key and original pixel blob.
 pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
@@ -663,15 +668,15 @@ pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::Ato
         return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
     }
     let most = usize::try_from(MAX_SVGZ.saturating_sub(unpacked.load(Ordering::Relaxed))).unwrap_or(usize::MAX);
-    match craft_svg::svgz::inflate(bytes, most) {
+    // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
+    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), most, || Ok(())) {
         Ok(raw) => {
             unpacked.fetch_add(raw.len() as u64, Ordering::Relaxed);
-            craft_svg::svgz::decode(&raw).map(|t| std::borrow::Cow::Owned(t.into_owned())).map_err(|_| not_utf8())
+            read::owned_text(raw).map(std::borrow::Cow::Owned)
         }
-        Err(craft_svg::svgz::Error::TooLarge(_)) => Err(SvgError::TooBig(format!("the SVGZ file unpacks to more than {} MB", most >> 20))),
-        Err(craft_svg::svgz::Error::Corrupt(e)) => Err(SvgError::Parse(format!("not a valid SVGZ file: {e}"))),
-        Err(craft_svg::svgz::Error::Encoding) => Err(not_utf8()),
-        Err(e) => Err(SvgError::Parse(e.to_string())),
+        Err(ReadError::Svg(e)) => Err(e),
+        // There isn't the memory for it: bytes in memory give no other error.
+        Err(ReadError::Source(e)) => Err(SvgError::Parse(e.to_string())),
     }
 }
 
@@ -699,10 +704,10 @@ pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Resu
     import::svg_filters(svg, room, taken)
 }
 
-pub use glyph::glyph_art;
+pub use glyph::{MAX_SVG_GLYPH_BYTES, glyph_art};
 pub use import::{
     DocumentType, MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS,
-    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, max_elements, tag_len,
+    MAX_NESTED_SVG_TEXT, MAX_NODES, document_type, is_loss, max_elements, tag_len,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -784,16 +789,22 @@ pub type Found = std::collections::HashMap<String, vectorcraft_doc::NodeId>;
 /// comes with no bytes and a link that has its size: it imports as a placeholder.
 pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<(Vec<u8>, vectorcraft_doc::LinkInfo)> + Sync);
 
-/// How [`import_with`] reads the files an SVG's `<image>` elements link to.
+/// How [`import_with`] reads the files an SVG's `<image>` elements and filters link to, and the SVG files
+/// its `<use>` elements link to art in.
 ///
 /// A raster file stays linked ([`vectorcraft_doc::ImageObject::link`]); an SVG file imports as
-/// vector art. A file that can't be read imports as a placeholder that keeps the link (and a
-/// warning), so it can be relinked.
+/// vector art. An image file that can't be read imports as a placeholder that keeps the link (and a
+/// warning), so it can be relinked. A raster file that a filter's `<feImage>` links to is embedded
+/// in the filter. A `<use>` whose file can't be read is left out, with a warning.
 #[derive(Clone, Copy, Default)]
 pub struct ImportOptions<'a> {
     /// The folder relative links are found in: the SVG file's own (taken from the working
     /// directory when it isn't absolute). Without it they can't be read.
     pub folder: Option<&'a str>,
+    /// The SVG's own file, taken from the working directory when it isn't absolute. A `<use>` that links to
+    /// this path, however it is written, shows the SVG's own art. Without it, the first file in `folder` with
+    /// the SVG's text is taken for the SVG's own. The path is only compared: `read` still reads the file.
+    pub file: Option<&'a str>,
     /// Reads a linked file. Without it no file is read.
     pub read: Option<ReadFile<'a>>,
 }
@@ -873,6 +884,11 @@ fn push_num_scaled(out: &mut String, v: f64, decimals: u8) -> bool {
         out.extend(fraction.iter().skip(zeros).rev().map(|&d| char::from(d)));
     }
     true
+}
+
+/// Increase stop precision until distinct neighboring positions round apart or reach the limit.
+fn stop_decimals<I: Iterator<Item = f64>>(positions: impl Fn() -> I, least: u8, limit: u8) -> u8 {
+    (least..limit).find(|&d| !positions().zip(positions().skip(1)).any(|(a, b)| a != b && fmt_num(a, d) == fmt_num(b, d))).unwrap_or(least.max(limit))
 }
 
 /// Format a number with at most `decimals` places, trimming trailing zeros.

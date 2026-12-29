@@ -36,11 +36,11 @@ fn cancelled_variation_controls_do_not_reach_the_eraser_or_blob_brush_options() 
             crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
             panel.frame();
             let before = draft(&panel);
-            panel.click_role("Mode", Role::COMBO_BOX);
+            panel.click_role("Angle Mode", Role::COMBO_BOX);
             panel.key(Key::ArrowUp, Modifiers::NONE);
             panel.key(Key::Escape, Modifiers::NONE);
             assert_eq!(draft(&panel), before, "a cancelled mode choice keeps every companion field");
-            for (label, text) in [("Value", typed), ("Variation:", variation)] {
+            for (label, text) in [("Angle Value", typed), ("Variation (Angle)", variation)] {
                 panel.click_role(label, Role::SPIN_BUTTON);
                 panel.key(Key::A, Modifiers::COMMAND);
                 panel.type_text(&crate::tests::regional_text(text));
@@ -52,13 +52,13 @@ fn cancelled_variation_controls_do_not_reach_the_eraser_or_blob_brush_options() 
                 assert_eq!(draft(&panel), before, "reopening shows the exact original values");
             }
             if commit {
-                for (label, text) in [("Value", typed), ("Variation:", variation)] {
+                for (label, text) in [("Angle Value", typed), ("Variation (Angle)", variation)] {
                     panel.click_role(label, Role::SPIN_BUTTON);
                     panel.key(Key::A, Modifiers::COMMAND);
                     panel.type_text(&crate::tests::regional_text(text));
                     panel.key(Key::Tab, Modifiers::NONE);
                 }
-                panel.click_role("Mode", Role::COMBO_BOX);
+                panel.click_role("Angle Mode", Role::COMBO_BOX);
                 panel.key(Key::ArrowUp, Modifiers::NONE);
                 panel.key(Key::Enter, Modifiers::NONE);
                 assert_eq!(draft(&panel).text(&mode_key), Some(accepted_mode));

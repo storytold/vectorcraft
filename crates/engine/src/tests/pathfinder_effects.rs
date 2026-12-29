@@ -4,6 +4,7 @@
 use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind};
 
 use crate::cmd::pathops::{node_path, operated_leaves, shape_count, shown_pf_leaves};
@@ -176,7 +177,7 @@ fn a_compound_shapes_paint_keeps_its_order_around_the_outline() {
         };
         lv[0].appearance.items.iter().map(|i| (i.paint().clone(), weight(i))).collect()
     };
-    let (outline, fill, stroke) = ((red(), Some(1.0)), (red(), None), (blue(), Some(4.0)));
+    let (outline, fill, stroke) = ((red(), Some(HAIRLINE)), (red(), None), (blue(), Some(4.0)));
     assert_eq!(order(&s), [outline.clone(), fill.clone(), stroke.clone()]);
     edit(&mut s, shape, |n| n.appearance.set_contents_at(1));
     assert_eq!(order(&s), [fill, outline, stroke]);
@@ -372,6 +373,44 @@ fn clicks_and_expand_appearance_take_every_pathfinder_piece_of_a_clipping_layer(
             }
         });
         assert_eq!(pieces, [(red(), 10_000.0), (blue(), 10_000.0)], "{case}");
+    }
+}
+
+/// The selection tools take nothing at the stored outline of a clipping layer's clipping path when
+/// the layer's effects draw the art elsewhere, nor on a piece without paint that Divide makes of it.
+/// Without effects, with hidden ones and in Outline view the outline is hit where it is stored.
+#[test]
+fn a_press_takes_a_clipping_path_only_where_the_layers_effects_draw_it() {
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let across = || effect("distort.transform", json!({"moveH": 200}));
+    let hidden = Effect { visible: false, ..effect("pathfinder.exclude", json!({})) };
+    let of = |effects: Vec<Effect>, paint: Paint| {
+        let mut s = session();
+        let (mask, art) = (bar(&mut s, 0.0, 60.0, paint), bar(&mut s, 30.0, 100.0, red()));
+        select(&mut s, &[mask, art]);
+        s.execute("object.group", &json!({})).unwrap();
+        let g = s.doc().unwrap().selection.objects[0];
+        clip_members_in_a_layer(&mut s, g, effects);
+        (s, mask, art)
+    };
+    let press = |s: &Session, x: f64, outline: bool| {
+        let opt = vectorcraft_doc::hit::HitOptions { tol: 3.0, clip_outlines: true, outline, ..Default::default() };
+        vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(x, 50.0), opt).map(|h| h.leaf)
+    };
+    for id in ["pathfinder.exclude", "pathfinder.divide", "pathfinder.subtract"] {
+        let (s, mask, art) = of(vec![effect(id, json!({})), across()], Paint::None);
+        assert_eq!([0.0, 60.0].map(|x| press(&s, x, false)), [None, None], "{id}: the stored outline");
+        // The clipping path's left edge as drawn: Exclude gives it the front member's paint, and the
+        // other two leave a piece without paint there.
+        assert_eq!(press(&s, 200.0, false), (id == "pathfinder.exclude").then_some(art), "{id}: the drawn left edge");
+        assert_eq!(press(&s, 280.0, false), (id != "pathfinder.subtract").then_some(art), "{id}: the drawn art");
+        assert_eq!(press(&s, 0.0, true), Some(mask), "{id}: Outline view");
+    }
+    let (s, mask, _) = of(vec![effect("pathfinder.divide", json!({})), across()], blue());
+    assert_eq!([0.0, 210.0].map(|x| press(&s, x, false)), [None, Some(mask)], "a painted piece is taken where it is drawn");
+    for effects in [vec![], vec![hidden]] {
+        let (s, mask, art) = of(effects, Paint::None);
+        assert_eq!([0.0, 60.0, 45.0].map(|x| press(&s, x, false)), [Some(mask), Some(mask), Some(art)], "the plain clipping layer");
     }
 }
 

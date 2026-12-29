@@ -95,6 +95,9 @@ fn package_copies_distinct_font_versions_with_the_same_file_name() {
     use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_text::test_fonts::named_copy;
 
+    if !super::in_own_process("tests::package::package_copies_distinct_font_versions_with_the_same_file_name") {
+        return;
+    }
     let dir = Folder::new("package-font-versions");
     let mut s = session();
     let family = "Package Versioned Sans";
@@ -119,6 +122,7 @@ fn package_copies_distinct_font_versions_with_the_same_file_name() {
     }
     run(&mut s, "text.create", json!({"x": 10, "y": 160, "text": "Label", "font": family, "style": "Regular"}));
     save(&mut s, &dir.file("doc.vectorcraft"));
+    super::stop_font_search_clock();
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
     assert_eq!(loaded["fonts"].as_array().unwrap().len(), expected.len(), "{loaded}");
 
@@ -138,6 +142,9 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     use std::sync::Arc;
     use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, NodeKind, TextObject};
 
+    if !super::in_own_process("tests::package::package_copies_the_font_used_only_in_a_graph_design") {
+        return;
+    }
     let dir = Folder::new("package-graph-font");
     let family = "Package Graph Label Sans";
     let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "PackageGraphLabelSans-Regular")).unwrap();
@@ -148,6 +155,7 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     let design = GraphDesign { name: "Label".into(), art: Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(text)))) };
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(design);
     save(&mut s, &dir.file("doc.vectorcraft"));
+    super::stop_font_search_clock();
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
     assert_eq!(loaded["fonts"][0]["family"], family, "{loaded}");
     let fonts = run(&mut s, "text.fonts", json!({}));
@@ -325,8 +333,7 @@ fn a_package_holding_earlier_artwork_finds_its_links_where_they_were() {
     let earlier = s.prepare_package(&json!({})).unwrap();
     std::fs::create_dir_all(dir.0.join("other")).unwrap();
     save(&mut s, &dir.file("other/flyer.vectorcraft"));
-    let now = s.prepare_package(&json!({})).unwrap();
-    let (r, _) = write_prepared(now.holding(earlier));
+    let (r, _) = write_prepared(earlier.refresh(&mut s, &json!({})).unwrap());
     assert_eq!((r["links"].as_u64(), r["missingLinks"].clone()), (Some(2), json!([])), "{r}");
     let zip = unzip(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
     assert_eq!(zip["flyer Folder/Links/blue.png"], beside);
@@ -344,9 +351,8 @@ fn a_package_holding_earlier_artwork_keeps_the_file_it_was_read_from() {
     s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
     let earlier = s.prepare_package(&package).unwrap();
     s.doc_mut().unwrap().import_losses.clear();
-    let now = s.prepare_package(&package).unwrap();
     let mut written = vec![];
-    let result = now.holding(earlier).write(&mut |path, _| {
+    let result = earlier.refresh(&mut s, &package).unwrap().write(&mut |path, _| {
         written.push(path.to_string());
         Ok(())
     });
@@ -449,6 +455,22 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
     s.doc_mut().unwrap().import_losses.clear();
     run(&mut s, "file.package", package);
     assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+}
+
+/// Every file the document was read from is kept, not only the first one.
+#[test]
+fn a_package_never_replaces_another_file_read_with_things_left_out() {
+    let dir = Folder::new("package-lossy-second");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(dir.file("elsewhere.eps"));
+    st.import_losses = vec!["hidden layers".into()];
+    st.other_losses = serde_json::from_value(json!({"files": [{"file": source, "losses": ["a filter"]}]})).unwrap();
+    let e = s.execute("file.package", &json!({"folder": dir.0, "name": "handoff"})).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
 }
 
 /// A path that comes to lead to a kept file while the package is written is refused when its turn
@@ -1419,6 +1441,54 @@ fn unreadable_placed_document_is_copied_unchanged_with_warning() {
     let report = std::fs::read_to_string(packaged.join("poster Report.txt")).unwrap();
     assert!(report.lines().any(|line| line == "LINKED FILES"), "{report}");
     assert!(report.contains("copied unchanged") && report.contains("its own links were not collected"), "{report}");
+}
+
+/// A linked document that opens without settings that can't be used is written again without them when
+/// its links are relinked, and the package warns. A copy that is not relinked keeps its bytes.
+#[test]
+fn a_relinked_document_that_lost_settings_warns() {
+    let dir = Folder::new("package-lost-settings");
+    let mut parent = poster_with_placed_document(&dir);
+    let part = dir.file("art/part.vectorcraft");
+    let mut doc = vectorcraft_format::load(&std::fs::read(&part).unwrap()).unwrap();
+    let image = doc.layers[0].children().unwrap()[0].id;
+    // Two corners swapped, so the sides cross.
+    let crossed = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)].map(craft_geom::Point::from);
+    doc.node_mut(image).unwrap().extras_mut().image_quad = Some(Box::new(crossed));
+    let bytes = vectorcraft_format::save(&doc, false);
+    let note = vectorcraft_doc::lost::Lost { distortions: 1, ..Default::default() }.notes().concat();
+    assert_eq!(vectorcraft_format::load_file(&bytes).unwrap().depth_notes, [note.as_str()]);
+    write(&part, &bytes);
+
+    for (relink, folder) in [(true, "relinked"), (false, "copied")] {
+        let result = run(&mut parent, "file.package", json!({ "folder": dir.file(folder), "relink": relink }));
+        let warned = result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(&note));
+        assert_eq!(warned, relink, "{result}");
+        let packaged = std::fs::read(dir.0.join(folder).join("poster Folder/Links/part.vectorcraft")).unwrap();
+        assert_eq!(packaged == bytes, !relink);
+    }
+}
+
+/// A document opened without settings that can't be used isn't saved over its file, which still has
+/// them, unless the save says so.
+#[test]
+fn a_document_that_lost_settings_is_not_saved_over_its_file() {
+    let dir = Folder::new("save-lost-settings");
+    let mut s = session();
+    let shape = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    file["document"]["layers"][0]["kind"]["children"][0]["mockup"] = json!({});
+    let (path, bytes) = (dir.file("lost.vectorcraft"), serde_json::to_vec(&file).unwrap());
+    write(&path, &bytes);
+
+    let mut opened = Session::new();
+    run(&mut opened, "document.open", json!({ "path": path }));
+    run(&mut opened, "paint.setFill", json!({"color": "#cc3300", "ids": [shape]}));
+    let e = opened.execute("document.save", &json!({ "path": path })).unwrap_err().to_string();
+    assert!(e.contains("Mockup") && e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    run(&mut opened, "document.save", json!({"path": path, "acknowledgeLoss": true}));
+    assert_ne!(std::fs::read(&path).unwrap(), bytes);
 }
 
 #[test]

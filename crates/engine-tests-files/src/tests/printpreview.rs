@@ -1023,9 +1023,9 @@ fn a_clip_groups_own_brush_names_type_at_the_moved_clip() {
     let id = stroke_owner(&mut s, "clip group");
     add_brushed_stroke(&mut s, id, "Words", 1.0);
     s.edit("Move the clipping path", |d, _| {
-        let clip = d.node_mut(id).unwrap().children_mut().unwrap().first_mut().unwrap();
+        let clip = d.node(id).unwrap().clipping_path().unwrap().id;
         let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 300}), visible: true };
-        std::sync::Arc::make_mut(clip).appearance.effects.push(effect);
+        d.node_mut(clip).unwrap().appearance.effects.push(effect);
         Ok(())
     })
     .unwrap();
@@ -1553,6 +1553,12 @@ fn a_raster_effect_on_one_stroke_leaves_the_brush_of_another_alone() {
     let [live, ..] = print_jobs();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    // A new document has Discard White Overprint on, which would draw both images.
+    s.edit("Keep white overprints", |d, _| {
+        d.setup.discard_white_overprint = false;
+        Ok(())
+    })
+    .unwrap();
     paper_white_brushes(&mut s);
     for (brush, width, notes) in [("Overprints", 2.0, 0), ("Overprints", 0.0, 1), ("Knocks Out", 2.0, 1)] {
         let id = brushed_rectangle(&mut s, brush);
@@ -1710,6 +1716,61 @@ fn an_image_that_cant_be_decoded_is_named_where_it_prints() {
     s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
     for job in print_jobs() {
         assert_eq!(preview_and_print_notes(&mut s, &job, &json!({})), [0, 0], "{job} on a hidden layer");
+    }
+}
+
+/// Separations are refused when a raster effect or the flattener drew its picture without a CMYK image
+/// for want of memory for its inks: the plates would lack the image. A composite job names it instead,
+/// and an image on a hidden layer stops nothing.
+#[test]
+fn separations_of_a_picture_without_a_cmyk_images_inks_are_refused() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let flattener = json!({"flattenerPreset": "High Resolution"});
+    let jobs = [
+        ("effect", "pdf", "separations", json!({})),
+        ("effect", "postscript", "separations", json!({})),
+        ("effect", "pdf", "inRipSeparations", json!({})),
+        ("effect", "postscript", "inRipSeparations", json!({})),
+        ("flattener", "pdf", "separations", flattener.clone()),
+        ("flattener", "postscript", "separations", flattener),
+    ];
+    for (i, (what, format, mode, advanced)) in (0u8..).zip(jobs) {
+        let mut s = Session::new();
+        // The pictures of an RGB document hold no inks, so the writer needs no memory for theirs.
+        s.execute("file.new", &json!({"width": 100, "height": 80, "colorMode": "rgb"})).unwrap();
+        // Each job draws an image that nothing has decoded.
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [187, 83, 29, 40 + i].repeat(16)).unwrap()).unwrap();
+        let layer = s
+            .edit("Place", |d, _| {
+                d.images.insert("inks".into(), blob);
+                let (id, xf) = (d.alloc_id(), craft_geom::Affine::translate((20.0, 20.0)) * craft_geom::Affine::scale(10.0));
+                let placement = Default::default();
+                let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement, pixels: None };
+                let mut n = vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im)));
+                if what == "effect" {
+                    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.radial".into(), params: json!({"amount": 10}), visible: true });
+                }
+                let layer = d.default_layer();
+                d.insert(layer, usize::MAX, n)?;
+                Ok(layer)
+            })
+            .unwrap()
+            .expect("a new document has a layer");
+        if what == "flattener" {
+            let over = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap();
+            s.execute("object.setProps", &json!({"ids": [over["id"]], "opacity": 50})).unwrap();
+        }
+        let job = |mode: &str| json!({"format": format, "settings": {"output": {"mode": mode}, "advanced": advanced.clone()}});
+        let case = format!("{what}, {format}, {mode}");
+        let refused = with_image_room(1, || s.execute("file.print", &job(mode))).unwrap_err().to_string();
+        assert!(refused.contains("there isn't enough memory for the ink plates of an image"), "{case}: {refused}");
+        let composite = with_image_room(1, || s.execute("file.print", &job("composite"))).unwrap();
+        assert_eq!(undecoded_notes(&composite), 1, "{case}: {composite}");
+        s.execute("layer.setProps", &json!({"id": layer.0, "visible": false})).unwrap();
+        with_image_room(1, || s.execute("file.print", &job(mode))).unwrap_or_else(|e| panic!("{case}, hidden: {e}"));
+        s.execute("layer.setProps", &json!({"id": layer.0, "visible": true})).unwrap();
+        let whole = s.execute("file.print", &job(mode)).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(undecoded_notes(&whole), 0, "{case}: {whole}");
     }
 }
 
@@ -1888,9 +1949,20 @@ fn an_undecodable_overprinting_image_is_named_on_its_ink_plate() {
         masked.execute("transparency.makeOpacityMask", &json!({"ids": [art.0, cut.0]})).unwrap();
         assert_eq!(notes(&mut masked), [[1, 1], [0, 0]], "damaged mask");
     }
-    // PostScript flattens the image, which is see-through, before the plates are made.
+    // PostScript flattens each plate once it is made, so the plates without the ink leave the image out too.
     let magenta = json!({"output": {"mode": "separations", "inks": inks}});
-    assert_eq!(preview_and_print_notes(&mut s, &postscript, &magenta), [1, 1], "PostScript");
+    assert_eq!(preview_and_print_notes(&mut s, &postscript, &magenta), [0, 0], "PostScript without its plate");
+    let all = json!({"output": {"mode": "separations"}});
+    assert_eq!(preview_and_print_notes(&mut s, &postscript, &all), [1, 1], "PostScript with its plate");
+    // Without its overprint the image is drawn on every plate, whichever way the job names the preset.
+    s.execute("flattener.presets.save", &json!({"name": "Knockout", "options": {"preserveOverprints": false}})).unwrap();
+    let named = json!({"format": "postscript", "flattenerPreset": "Knockout"});
+    assert_eq!(preview_and_print_notes(&mut s, &named, &magenta), [1, 1], "a named preset that drops overprints");
+    let chosen = json!({"format": "postscript", "flattenerPreset": "medium"});
+    let mut knockout = magenta.clone();
+    knockout["advanced"] = json!({"flattenerPreset": "Knockout"});
+    assert_eq!(preview_and_print_notes(&mut s, &postscript, &knockout), [1, 1], "the settings' preset");
+    assert_eq!(preview_and_print_notes(&mut s, &chosen, &knockout), [0, 0], "a named preset over the settings' one");
     let show = |s: &mut Session, images| {
         let state = s.doc_mut().unwrap();
         state.revision += 1;

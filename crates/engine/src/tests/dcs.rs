@@ -10,6 +10,58 @@ use crate::*;
 
 include!("support/dcs.rs");
 
+/// A DCS file whose main file has the same bytes at another place, beside plates of the same size and time
+/// with other content, isn't a copy of the one that is gone.
+#[test]
+fn a_dcs_substitute_with_different_external_plates_loses_the_first_read() {
+    use std::fs::{File, FileTimes};
+
+    use crate::cmd::links::{LinkBase, resolve, resolve_with_first_read};
+
+    let primary = temp_dir("dcs-first-read");
+    let backup = temp_dir("dcs-second-read");
+    let main = b"%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let source = write(&primary, "pic.eps", main);
+    let alternate = write(&backup, "pic.eps", main);
+    let original_plate = write(&primary, "pic.C", plate_eps([0, 255, 255, 255]).as_bytes());
+    let alternate_plate = write(&backup, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    for path in [original_plate, alternate_plate] {
+        File::options().write(true).open(path).unwrap().set_times(FileTimes::new().set_modified(stamp)).unwrap();
+    }
+
+    let mut s = session();
+    s.execute("file.place", &json!({"path": source})).unwrap();
+    let first = s.doc().unwrap().doc.as_ref();
+    std::fs::remove_file(&source).unwrap();
+    let base = LinkBase::file(Some(&alternate));
+
+    let mut second = first.clone();
+    let links = resolve_with_first_read(&mut second, base, true, false, Some(first));
+    assert_eq!(links.missing.len(), 1);
+    assert!(links.updated.is_empty());
+
+    let links = resolve(&mut second, base, true, false);
+    assert_eq!(links.updated.len(), 1);
+    assert!(crate::cmd::fileio::lost_images(first, &second, Some(&alternate)));
+}
+
+/// A second read looks for the first path of a link only where links of the document are followed. `Cargo.toml` is
+/// in the folder the tests run in, which a link of a document without a path is not taken from.
+#[test]
+fn a_second_read_does_not_look_at_a_first_path_that_links_do_not_follow() {
+    use crate::cmd::links::replaced_missing_file;
+
+    assert!(std::path::Path::new("Cargo.toml").is_file());
+    let first = vectorcraft_doc::LinkInfo { path: "Cargo.toml".into(), ..Default::default() };
+    assert!(replaced_missing_file(&first, "found.png", None, || true));
+
+    let folder = temp_dir("first-path-followed");
+    write(&folder, "Cargo.toml", b"beside the document");
+    let document = folder.join("art.svg").to_str().unwrap().to_owned();
+    assert!(!replaced_missing_file(&first, "found.png", Some(&document), || true));
+}
+
 #[test]
 fn printing_recovers_shared_dcs_plates_after_their_timestamps_change() {
     use std::fs::{File, FileTimes};
@@ -349,6 +401,47 @@ fn retrying_one_unreadable_plate_keeps_the_successful_large_plate_fingerprint() 
     let _blocked_large = FingerprintFailure::for_path(&large);
     scan(&mut s);
     assert_eq!(status(&mut s), "passed");
+}
+
+/// A plate file larger than the limit is read where there is memory for it, and else the error says why it
+/// isn't.
+#[test]
+fn a_plate_file_past_the_limit_needs_free_memory() {
+    use crate::cmd::place::dcs::TEST_MAX_PLATE_FILE;
+    use vectorcraft_doc::source::with_free;
+
+    let dir = temp_dir("plate-large");
+    let mut plate = plate_eps([0, 255, 255, 255]).into_bytes();
+    plate.resize(2 << 20, b' ');
+    write(&dir, "pic.C", &plate);
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let path = write(&dir, "pic.eps", main.as_bytes());
+    let place = |free| {
+        let old = TEST_MAX_PLATE_FILE.replace(1 << 20);
+        let placed = with_free(free, None, || session().execute("file.place", &json!({"path": path})));
+        TEST_MAX_PLATE_FILE.set(old);
+        placed.map(|placed| placed["ids"].as_array().map_or(0, Vec::len)).map_err(|e| e.to_string())
+    };
+    assert_eq!(place(Some(1 << 40)), Ok(1));
+    let refused = place(Some(0)).unwrap_err();
+    assert!(refused.contains("there is not enough memory to read `pic.C`"), "{refused}");
+    let unknown = place(None).unwrap_err();
+    assert!(unknown.contains("`pic.C` is larger than 1 MB"), "{unknown}");
+}
+
+/// The plates `file.place.info` lists: a warning says why none are when there isn't the memory to
+/// read them.
+#[test]
+fn plates_that_cannot_be_read_for_want_of_memory_are_warned_of() {
+    use crate::cmd::place::{NO_PLATE_NAMES, plate_names};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![31, 137] };
+    let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(2, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+    let mut warnings = vec![];
+    let names = vectorcraft_doc::cmyk::with_image_room(1, || plate_names(&blob, &mut warnings));
+    assert_eq!((names, warnings), (vec![], vec![NO_PLATE_NAMES.to_string()]));
+    let mut warnings = vec![];
+    assert_eq!((plate_names(&blob, &mut warnings), warnings), (vec!["Ink".to_string()], vec![]));
 }
 
 #[test]
