@@ -23,6 +23,8 @@
 //!   names an `xf`.
 //! - A function that adds the origin, as `frame + Vec2::new(5.0, 60.0)` or a call of `to_vec2` does.
 //! - An assertion that takes only the width, the height, the size or the area of the rectangle.
+//! - An assertion that reads the rectangle's locals only for coordinates on an axis with a zero origin.
+//! - A boolean assertion with the object and rectangle only in separate `&&` or `||` parts.
 //! - One that checks that the two are different, with `assert_ne!`, `!=` or a `!` in front.
 //! - An operand that orders the object and the rectangle with `<`, `<=`, `>` or `>=`.
 //! - An `assert_eq!` of the distance between the two and something other than 0.
@@ -128,7 +130,7 @@ fn compared(file: &File, all: &[Callable], at: usize, change: &Change, origin: &
         rect = inner;
     }
     let (made, from) = binding(m, all, &rect.1, rect.0)?;
-    let here = Reach { from: made, to: all[own].body.1, after: change.end, made: at, origin: origin.made };
+    let here = Reach { from: made, to: all[own].body.1, after: change.end, made: at, origin: origin.made, fixed: origin.fixed };
     let in_callers = || {
         let Some(Source::Param(holder, index)) = from else { return None };
         if holder != own {
@@ -141,7 +143,8 @@ fn compared(file: &File, all: &[Callable], at: usize, change: &Change, origin: &
             if moves(m, body) || origin.is_added(m, body) {
                 return None;
             }
-            let mut compared = assertion(m, &name, &[], &Reach { from: made, to: body.1, after: call, made: call, origin: call })?;
+            let reach = Reach { from: made, to: body.1, after: call, made: call, origin: call, fixed: origin.fixed };
+            let mut compared = assertion(m, &name, &[], &reach)?;
             compared.through.push(call);
             Some(compared)
         })
@@ -167,6 +170,8 @@ struct Origin {
     made: usize,
     /// Its numbers in brackets, without whitespace: `(5.0,60.0)`.
     numbers: String,
+    /// The coordinate names on an axis where the origin is zero.
+    fixed: &'static [&'static str],
     /// The locals that are the type, or the object that holds it.
     holders: Vec<String>,
 }
@@ -219,11 +224,18 @@ fn origin_in(m: &[u8], (from, to): Span, made: usize) -> Option<Origin> {
         }
         let (new, name) = whole_call(m, *arguments(m, at).first()?)?;
         let is_point = name == "new" && m[path_start(m, new)..new].ends_with(b"Point::");
-        let numbers: Vec<String> = arguments(m, new).into_iter().map(|(from, to)| norm(&m[from..to])).collect();
+        let args = arguments(m, new);
+        let fixed: &[&str] = match args.as_slice() {
+            [x, _] if is_zero(m, *x) => &["x0", "x1", "min_x", "max_x"],
+            [_, y] if is_zero(m, *y) => &["y0", "y1", "min_y", "max_y"],
+            _ => &[],
+        };
+        let numbers: Vec<String> = args.into_iter().map(|(from, to)| norm(&m[from..to])).collect();
         (is_point && numbers.iter().any(|number| is_away(number))).then(|| Origin {
             at: new,
             made,
             numbers: format!("({})", numbers.join(",")),
+            fixed,
             holders: vec![],
         })
     })
@@ -241,6 +253,8 @@ struct Reach {
     made: usize,
     /// The initializer of the original holder.
     origin: usize,
+    /// The coordinates that the origin leaves in place.
+    fixed: &'static [&'static str],
 }
 
 /// An assertion that takes the rectangle where it was.
@@ -373,6 +387,40 @@ impl Followed<'_> {
     }
 
     fn is_compared(&self, taken: &[Span], equality: bool) -> bool {
+        if !self.reach.fixed.is_empty() && self.reads_only_fixed_coordinates(taken) {
+            return false;
+        }
+        if let (false, &[span]) = (equality, taken) {
+            return boolean_parts(self.m, span).into_iter().any(|part| self.compares_operands(&[part], false));
+        }
+        self.compares_operands(taken, equality)
+    }
+
+    fn reads_only_fixed_coordinates(&self, taken: &[Span]) -> bool {
+        let m = self.m;
+        let mut seen = false;
+        for (at, name) in taken.iter().flat_map(|&span| locals(m, span)).filter(|(_, name)| self.rects.contains(name)) {
+            let dot = skip_ws(m, at + name.len());
+            if m.get(dot) != Some(&b'.') {
+                return false;
+            }
+            let (from, to) = name_at(m, dot + 1);
+            let member = &m[from..to];
+            if !self.reach.fixed.iter().any(|name| name.as_bytes() == member) {
+                return false;
+            }
+            if matches!(member, b"min_x" | b"max_x" | b"min_y" | b"max_y") {
+                let open = skip_ws(m, to);
+                if m.get(open) != Some(&b'(') || m.get(skip_ws(m, open + 1)) != Some(&b')') {
+                    return false;
+                }
+            }
+            seen = true;
+        }
+        seen
+    }
+
+    fn compares_operands(&self, taken: &[Span], equality: bool) -> bool {
         let is_left_out = |&(from, to): &Span| {
             let code = self.m[from..to].trim_ascii_start();
             code.starts_with(b"!") || contains(code, b"!=") || reads_before_xf(self.m, (from, to))
@@ -501,6 +549,26 @@ impl Followed<'_> {
 
 fn reads_before_xf(m: &[u8], (from, to): Span) -> bool {
     BEFORE_XF.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty())
+}
+
+/// The parts of a boolean operand separated by `&&` or `||` outside brackets.
+fn boolean_parts(m: &[u8], (from, to): Span) -> Vec<Span> {
+    let mut parts = vec![];
+    let (mut start, mut at) = (from, from);
+    while at < to {
+        let next = matching(m, at).map_or_else(|| skip_turbofish(m, at), |close| close + 1);
+        if next > at {
+            at = next;
+        } else if matches!(&m[at..to], [b'&', b'&', ..] | [b'|', b'|', ..]) {
+            parts.push((start, at));
+            at += 2;
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    parts.push((start, to));
+    parts
 }
 
 /// Whether the minus has a value on its left and is outside a number.
@@ -651,7 +719,10 @@ mod tests {
             "assert_eq!(n.geometric_bounds(), Some(frame));",
             "assert!((drawn(&n).x0 - frame.x0).abs() < 1e-6);",
             "assert!(drawn(&n).x0 == raw.parse::<f64>().unwrap() + frame.x0);",
-            "assert!(near(drawn(&n).x0, 1.0) && apply(|| -> bool { frame.x0 > 0.0 }));",
+            "assert!(n.geometric_bounds().is_some() && drawn(&n) == frame);",
+            "assert!(drawn(&n) != other || drawn(&n) == frame);",
+            "assert!(near(drawn(&n), apply(|| -> Rect { frame })) || ready);",
+            "assert_eq!(n.geometric_bounds().is_some() && ready, frame.x0 == 0.0 || ready);",
             "assert!(near(drawn(&n).x0, match frame.x0 { x => x }));",
             "assert!(near(drawn(&n), frame));",
             "assert!(drawn(&n) == frame);",
@@ -682,20 +753,27 @@ mod tests {
     #[test]
     fn the_type_can_be_a_local_of_the_test() {
         let moved = "let rect = Rect::new(0.0, 0.0, 9.0, 9.0);\nlet frame = shapes::rectangle(rect);\n\
-             let mut t = TextObject::point(ORIGIN, \"II\", style());\nt.kind = vectorcraft_doc::TextKind::Area { frame };\n\
-             let n = node_of(t);\nassert_eq!(n.geometric_bounds(), Some(rect));";
-        for (origin, count) in [
-            ("Point::new(300.0, 0.0)", 1),
-            ("craft_geom::Point::new(0.0, -5.0)", 1),
-            ("Point::new(0.0, 0.0)", 0),
-            ("Point::ZERO", 0),
-            ("Point::new(x, y)", 0),
+             let mut t = TextObject::point(ORIGIN, \"II\", style());\nt.kind = vectorcraft_doc::TextKind::Area { frame };\n";
+        let whole = "let n = node_of(t);\nassert_eq!(n.geometric_bounds(), Some(rect));";
+        for (origin, compared, count) in [
+            ("Point::new(300.0, 0.0)", whole, 1),
+            ("craft_geom::Point::new(0.0, -5.0)", whole, 1),
+            ("Point::new(0.0, 0.0)", whole, 0),
+            ("Point::ZERO", whole, 0),
+            ("Point::new(x, y)", whole, 0),
+            ("Point::new(300.0, 0.0)", "assert_eq!(t.bounds().y0, rect.y0);", 0),
+            ("Point::new(300.0, 0.0)", "assert_eq!(t.bounds().x0, rect.x0);", 1),
+            ("Point::new(0.0, -5.0)", "assert_eq!(t.bounds().x1, rect.max_x());", 0),
+            ("Point::new(0.0, -5.0)", "assert_eq!(t.bounds().y0, rect.min_y());", 1),
+            ("Point::new(300.0, 0.0)", "let want = rect;\nassert_eq!(t.bounds().y1, want.max_y());", 0),
+            ("Point::new(300.0, 0.0)", "assert_eq!(t.bounds().y0, rect.y0 + rect.min_x());", 1),
+            ("Point::new(300.0, 0.0)", "assert_eq!(t.bounds().y0, rect.y0 + read(rect));", 1),
         ] {
-            assert_eq!(in_test(&moved.replace("ORIGIN", origin)), count, "{origin}");
+            assert_eq!(in_test(&format!("{}{compared}", moved.replace("ORIGIN", origin))), count, "{origin}: {compared}");
         }
         // `bounds` applies `xf`, and `local_bounds` does not.
         for (read, count) in [("t.bounds()", 1), ("Some(t.local_bounds())", 0)] {
-            let own = moved.replace("ORIGIN", "Point::new(300.0, 0.0)").replace("n.geometric_bounds()", read);
+            let own = format!("{moved}{whole}").replace("ORIGIN", "Point::new(300.0, 0.0)").replace("n.geometric_bounds()", read);
             assert_eq!(in_test(&own), count, "{read}");
         }
     }
@@ -715,6 +793,9 @@ mod tests {
     fn assertions_without_the_place_of_the_frame_are_not_reported() {
         for other in [
             "assert_eq!(drawn(&n), drawn(&copy));",
+            "assert!(n.geometric_bounds().is_some() && frame.x0 == 0.0);",
+            "assert!(n.geometric_bounds().is_some() || frame.x0 == 0.0);",
+            "assert!(near(drawn(&n).x0, 1.0) && apply(|| -> bool { frame.x0 > 0.0 }));",
             "let placed = drawn(&n);\nassert_eq!(placed.x0 - frame.x0, 5.0);",
             "let placed = drawn(&n);\nlet dx = placed.x0 - frame.x0;\ndebug_assert_eq!(5.0, dx);",
             "let dx = n.x0 - frame.x0;\nassert_eq!(drawn(&n).x0, dx);",
