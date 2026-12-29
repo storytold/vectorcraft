@@ -4,6 +4,7 @@
 use craft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, SubPath};
 use craft_pathops as po;
 use craft_pathops::addons::pathtools;
+use vectorcraft_doc::path_outline::control_points;
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_geometry_work};
 
@@ -120,9 +121,12 @@ struct ClipRegion {
     finite: bool,
 }
 
-/// Is every coordinate of `p` finite?
-fn is_finite(p: &PathData) -> bool {
-    p.subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| q.is_finite()))
+/// Divide keeps its existing validation for open cutters.
+fn is_finite(p: &PathData, lines: bool) -> bool {
+    if lines {
+        return p.subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite());
+    }
+    p.subpaths.iter().flat_map(control_points).all(Point::is_finite)
 }
 
 /// The segments of `p`.
@@ -159,7 +163,7 @@ impl ClipRegion {
         let upright = matches!(path.subpaths.as_slice(), [sp] if sp.segment_count() == 4 && (0..4).all(|i| sp.segment_is_line(i)))
             && bounds.is_some_and(|b| b.area() > 0.0 && (path.subpaths[0].area().abs() - b.area()).abs() <= 1e-9 * b.area());
         let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).bounding_box())).collect();
-        let (outline, finite) = (path.to_bezpath(), is_finite(&path));
+        let (outline, finite) = (path.to_bezpath(), is_finite(&path, false));
         ClipRegion { path, rule, bounds, upright, segments, outline, finite }
     }
 
@@ -234,7 +238,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
         return;
     }
     // An operation closes an open contour with a straight line, which stays within these bounds.
-    let Some(reach) = path.bounds().filter(|_| region.finite && is_finite(&path)) else { return };
+    let Some(reach) = path.bounds().filter(|_| region.finite && is_finite(&path, paint.lines)) else { return };
     let within = region.bounds.filter(|b| b.overlaps(reach));
     if region.upright && within.is_some_and(|b| b.contains_rect(reach)) {
         return;
@@ -386,4 +390,32 @@ fn there_and_back(mut part: SubPath) -> SubPath {
         end.h_out = end.p;
     }
     part
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_pathops::PathfinderOp;
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    #[test]
+    fn a_clip_cuts_the_fill_despite_nonfinite_unused_handles() {
+        let mask = craft_geom::shapes::rectangle(Rect::new(6.0, -2.0, 12.0, 12.0));
+        let mask = Node::path(NodeId(1), mask, Appearance::default());
+        let region = ClipRegion::of(Some(&mask));
+        let crop = |sub| {
+            let mut leaf = Node::path(NodeId(2), PathData::single(sub), Appearance::default());
+            cut_to_clip(None, &mut leaf, &region, &SymbolNodes::default(), &OwnPaint::for_op(PathfinderOp::Merge));
+            leaf.path_data().unwrap().clone()
+        };
+        let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        let plain = crop(open.clone());
+        assert!(plain.bounds().unwrap().x0 > 5.0);
+        let invalid = Point::new(f64::INFINITY, 0.0);
+        open.anchors[0].h_in = invalid;
+        open.anchors[2].h_out = invalid;
+        assert_eq!(crop(open.clone()), plain);
+        open.anchors[1].h_in = invalid;
+        assert_eq!(crop(open.clone()), PathData::single(open));
+    }
 }

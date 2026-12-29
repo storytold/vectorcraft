@@ -11,6 +11,7 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions};
+use vectorcraft_doc::path_outline::control_points;
 use vectorcraft_doc::shaper::{EdgeEdit, FILL_PREFIX, FaceEdit, FaceSelector, SOURCES, STROKE_PREFIX, ShaperSpec};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, changed_nodes};
 use vectorcraft_tools::builder::{self as b, BuilderMap};
@@ -102,7 +103,7 @@ fn close_filled_subpaths(n: &Node, path: &mut PathData) {
 /// Counts the source's segments against Shaper's budget and checks its coordinates.
 fn source_fits(path: &PathData, count: &mut usize) -> bool {
     *count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
-    *count <= 4096 && path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| finite(a.p) && finite(a.h_in) && finite(a.h_out))
+    *count <= 4096 && path.subpaths.iter().flat_map(control_points).all(finite)
 }
 
 /// The planar map of the source shapes `src`, and the pieces of the lines that only close the fills of
@@ -1198,4 +1199,20 @@ pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)])
         it.label = "Remove from Shaper Group".into();
     }
     Ok(Released::Taken)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::SubPath;
+
+    #[test]
+    fn source_limits_check_only_the_drawn_coordinates() {
+        let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        open.anchors[0].h_in = Point::new(-2e9, 0.0);
+        open.anchors[2].h_out = Point::new(2e9, 0.0);
+        assert!(source_fits(&PathData::single(open.clone()), &mut 0));
+        open.closed = true;
+        assert!(!source_fits(&PathData::single(open), &mut 0));
+    }
 }

@@ -36,6 +36,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
 use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
+use vectorcraft_doc::path_outline;
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, WovenPart};
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
@@ -2724,7 +2725,7 @@ fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Jo
     }
     let joined = |(at, source): (usize, usize)| {
         let s = shapes.get(at)?;
-        Some(Joined { bounds: s.path.control_bounds()?, path: s.path.to_bezpath(), rule: s.rule, source })
+        Some(Joined { bounds: path_outline::control_bounds(&s.path)?, path: s.path.to_bezpath(), rule: s.rule, source })
     };
     alike_shapes.into_iter().filter(|(_, v)| v.len() > 1).map(|(k, v)| (k, v.into_iter().filter_map(joined).collect())).collect()
 }

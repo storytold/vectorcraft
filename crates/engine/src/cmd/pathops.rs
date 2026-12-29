@@ -12,6 +12,7 @@ use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
+use vectorcraft_doc::path_outline::{self, subpath_control_bounds as unite_control_bounds};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
@@ -867,13 +868,13 @@ impl Clip {
     }
 
     fn is_subprecision_nested(&self, precision: f64) -> bool {
-        self.nested && self.path.control_bounds().is_some_and(|bounds| unite_bounds_below_precision(bounds, precision))
+        self.nested && path_outline::control_bounds(&self.path).is_some_and(|bounds| unite_bounds_below_precision(bounds, precision))
     }
 }
 
-/// Does `path` have an anchor or handle that isn't a finite number?
+/// Does the outline use any nonfinite coordinates?
 fn has_invalid_coordinates(path: &PathData) -> bool {
-    path.subpaths.iter().flat_map(|sp| &sp.anchors).any(|a| [a.p, a.h_in, a.h_out].iter().any(|q| !(q.x.is_finite() && q.y.is_finite())))
+    path.subpaths.iter().flat_map(path_outline::control_points).any(|p| !p.is_finite())
 }
 
 /// A Pathfinder operation's leaf shape ([`pf_leaves`]) with the region its clip groups show it
@@ -970,7 +971,9 @@ fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: 
         // Left as it is for the operation to refuse ("paths contain invalid coordinates").
         return Ok((path, rule));
     }
-    let (Some(within), Some(bounds)) = (clip.path.control_bounds(), path.control_bounds()) else { return Ok((PathData::default(), rule)) };
+    let (Some(within), Some(bounds)) = (path_outline::control_bounds(&clip.path), path_outline::control_bounds(&path)) else {
+        return Ok((PathData::default(), rule));
+    };
     if within.intersect(bounds).is_zero_area() && !bounds.is_zero_area() {
         // Wholly outside the region (a line's bounds may be flat, so only an area's are trusted).
         return Ok((PathData::default(), rule));
@@ -1584,15 +1587,6 @@ fn unite_contours(paths: &[(&PathData, FillRule)], axes: Affine) -> Vec<UniteCon
         .collect()
 }
 
-fn unite_control_bounds(sub: &SubPath, axes: Affine) -> Option<Rect> {
-    if axes == Affine::IDENTITY {
-        return sub.anchors.control_bounds();
-    }
-    let mut points = sub.anchors.iter().flat_map(|a| [a.p, a.h_in, a.h_out]).map(|p| axes * p);
-    let first = points.next()?;
-    Some(points.fold(Rect::from_points(first, first), |bounds, p| bounds.union_pt(p)))
-}
-
 /// Split the projections on the first axis, then on the second within each band.
 fn unite_bands<T>(bounds: &mut [T], rect: fn(&T) -> Rect, gap: f64) -> Vec<&mut [T]> {
     if bounds.iter().any(|c| !rect(c).is_finite()) {
@@ -1744,7 +1738,7 @@ struct UniteOutline<'a> {
 impl UniteOutline<'_> {
     fn contributes(&self, source: &UniteSource<'_>) -> std::result::Result<bool, po::PathOpsError> {
         let Some((path, rule)) = &source.clipped else { return Ok(true) };
-        let Some(bounds) = path.control_bounds() else { return Ok(false) };
+        let Some(bounds) = path_outline::control_bounds(path) else { return Ok(false) };
         let index = self.contours.get_or_init(|| UniteContourIndex::new(&mut unite_contours(&[(self.path, FillRule::NonZero)], Affine::IDENTITY)));
         let mut nearby = Vec::new();
         if let Some(index) = index {
@@ -1772,9 +1766,9 @@ fn discard_isolated_unite_clips(prepared: &mut [(&Node, Vec<ClippedLeaf>)], prec
         .flat_map(|(_, leaves)| leaves)
         .filter_map(|(leaf, clip)| {
             let (path, _) = node_path(leaf)?;
-            let art = path.control_bounds()?;
+            let art = path_outline::control_bounds(&path)?;
             let visible = match clip {
-                Some(region) => art.intersect(region.path.control_bounds()?),
+                Some(region) => art.intersect(path_outline::control_bounds(&region.path)?),
                 None => art,
             };
             Some((clip, visible))
@@ -3768,6 +3762,45 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
 mod unite_tests {
     use super::*;
     use craft_geom::Point;
+
+    #[test]
+    fn clipping_ignores_only_unused_open_handles() {
+        let rule = FillRule::NonZero;
+        let clip = Clip { path: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), rule, nested: false };
+        let open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        let invalid = Point::new(f64::INFINITY, 0.0);
+        let mut unused = open.clone();
+        unused.anchors[0].h_in = invalid;
+        unused.anchors[2].h_out = invalid;
+        let (shown, _) = clipped(PathData::single(unused.clone()), rule, &clip, false, UNITE_RUN_PRECISION).unwrap();
+        assert!(shown.is_empty());
+
+        let mut used = open;
+        used.anchors[0].h_out = invalid;
+        unused.closed = true;
+        for sub in [used, unused] {
+            let path = PathData::single(sub);
+            let (shown, _) = clipped(path.clone(), rule, &clip, false, UNITE_RUN_PRECISION).unwrap();
+            assert_eq!(shown, path);
+        }
+    }
+
+    #[test]
+    fn unite_bounds_follow_the_straight_closing_chord_in_both_axes() {
+        let mut open = SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false);
+        open.anchors[0].h_out = Point::new(0.0, -20.0);
+        open.anchors[0].h_in = Point::new(-100.0, 0.0);
+        open.anchors[2].h_out = Point::new(100.0, 0.0);
+        let straight = open.closed_for_fill();
+        let mut curved = open.clone();
+        curved.closed = true;
+        for axes in [Affine::IDENTITY, Affine::rotate(0.5)] {
+            let bounds = unite_control_bounds(&open, axes).unwrap();
+            assert_eq!(bounds, unite_control_bounds(&straight, axes).unwrap());
+            assert_eq!(bounds.union_pt(axes * open.anchors[0].h_out), bounds);
+            assert!(unite_control_bounds(&curved, axes).unwrap().width() > bounds.width());
+        }
+    }
 
     /// An open path that crosses itself too often to be measured is not taken for a line, which fills nothing.
     #[test]
