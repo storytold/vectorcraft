@@ -463,6 +463,74 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
     assert_eq!(printed, separate);
 }
 
+/// A stain or an override in a swatch named like a process ink overprints with the objects of the symbol
+/// that overprint and knocks out with the others. A translucent object that knocks out therefore adds its
+/// amount to the process ink left below it.
+#[test]
+fn a_repainted_symbol_overprints_only_with_its_overprinting_objects() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Cyan".to_owned(), "Ink".to_owned()]);
+    let cyan = || Paint::Solid { color: Color::cmyk(1.0, 0.0, 0.0, 0.0), swatch: Some("Cyan".into()), tint: 1.0 };
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let half = |id, x| {
+        let appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(ink()))], ..Default::default() };
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 40.0)), appearance)
+    };
+    let mut overprinting = half(110, 0.0);
+    *overprinting.appearance.items[0].overprint_mut() = true;
+    let mut knockout = half(111, 20.0);
+    knockout.opacity = 0.5;
+    let mark = Node::group(NodeId(112), vec![Arc::new(overprinting), Arc::new(knockout)]);
+    let instance = |id, symbol: &str, stain: Option<Paint>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        n.appearance.items.extend(stain.map(|paint| AppearanceItem::Fill(FillLayer::new(paint))));
+        n
+    };
+    let mut overridden = instance(104, "Mark", None);
+    overridden.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1], fill: Some(cyan()), ..Default::default() });
+    // The instance in the symbol `Card`, the one in the art, and whether the left half overprints in cyan.
+    for (what, nested, shown, left) in [
+        ("a stain", instance(101, "Mark", None), instance(102, "Mark", Some(cyan())), true),
+        ("a stain in a symbol", instance(101, "Mark", Some(cyan())), instance(102, "Card", None), true),
+        ("a stain around a stain", instance(101, "Mark", Some(ink())), instance(102, "Card", Some(cyan())), true),
+        ("an override", instance(101, "Mark", None), overridden, false),
+    ] {
+        d.symbols = vec![
+            Symbol { name: "Mark".into(), art: Arc::new(mark.clone()), dynamic: true },
+            Symbol { name: "Card".into(), art: Arc::new(nested), dynamic: false },
+        ];
+        // 40% of the process ink is below both halves.
+        let art = Node::group(NodeId(103), vec![Arc::new(square(Paint::solid(Color::cmyk(0.4, 0.0, 0.0, 0.0)))), Arc::new(shown)]);
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        let halves = |(mut doc, art): (Document, Node)| {
+            doc.layers = vec![Arc::new(art)];
+            let cover = coverage(&vectorcraft_render::Renderer::new().render_region(&doc, page, 1.0, true).pixels);
+            [cover[20 * 40 + 10], cover[20 * 40 + 30]]
+        };
+        let [over, under] = halves(found.plate(&d, &art, "Cyan"));
+        assert_eq!(over > 250, left, "{what}: {over} on the left of the plate");
+        assert!(under.abs_diff(128) < 5, "{what}: {under} on the right of the plate");
+        let [over, under] = halves(found.overprinting_plate(&d, &art, "Cyan").expect("the right half knocks out"));
+        assert_eq!(over > 250, left, "{what}: {over} overprints on the left");
+        assert!(under < 5, "{what}: {under} overprints on the right");
+
+        // The images print one over the other: half of the ink, and 40% in the half it leaves.
+        let mut out = d.clone();
+        let look = out.raster_effects.clone();
+        let frame = (page, 1.0, vectorcraft_render::AntiAlias::Art);
+        let images = super::effect_images_in_spots(&mut out, &art, &found, frame, &look, false).unwrap();
+        let mut amounts = vec![];
+        images.walk(&mut |n| {
+            let NodeKind::Image(im) = &n.kind else { return };
+            // The image of the spot ink holds no ink amounts.
+            amounts.extend(out.images[&im.key].cmyk().map(|inks| f32::from(inks.data[(20 * 40 + 30) * 4]) / 255.0));
+        });
+        assert_eq!(amounts.len(), 2, "{what}: the process colors and the plates");
+        let printed = 1.0 - amounts.iter().map(|amount| 1.0 - amount).product::<f32>();
+        assert!((printed - 0.7).abs() < 0.03, "{what}: {printed} from {amounts:?}");
+    }
+}
+
 /// The plate of a swatch named like a process ink takes overprints only from art in that swatch. Another
 /// object that overprints leaves it as it is.
 #[test]
@@ -487,11 +555,10 @@ fn a_process_plate_overprints_only_with_art_in_its_own_swatch() {
     // Beside art that knocks out, only the overprinting art is on the part of the plate that overprints.
     let art = Node::group(NodeId(103), vec![Arc::new(square(cyan())), Arc::new(overprinting(cyan()))]);
     let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
-    let (part, art) = found.without_knockouts(&d, &art, "Cyan").expect("one square knocks out");
-    let (plate, art) = found.plate(&part, &art, "Cyan");
+    let (plate, art) = found.overprinting_plate(&d, &art, "Cyan").expect("one square knocks out");
     let covers: Vec<bool> = art.children().unwrap().iter().map(|n| coverage_at(&plate, (**n).clone()) > 200).collect();
     assert_eq!(covers, [false, true]);
-    assert!(found.without_knockouts(&d, &overprinting(cyan()), "Cyan").is_none());
+    assert!(found.overprinting_plate(&d, &overprinting(cyan()), "Cyan").is_none());
 
     // An instance gives its fill to the overprinting art of its symbol.
     d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(overprinting(ink())), dynamic: false }];
