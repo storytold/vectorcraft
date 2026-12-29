@@ -8463,7 +8463,9 @@ fn project_instances_with_masks(n: &mut Node, h: &craft_geom::Homography, outlin
 
 /// [`project_leaves`] for print artwork, whose live objects are evaluated first, as a projection reaches
 /// only the paths, images and meshes in groups and layers. The symbol instances left in what they make
-/// are drawn through `h` too, with their linked masks. The images and gradient meshes beside them stay
+/// are drawn through `h` too, with their linked masks. One with a 3D effect on the object itself becomes a
+/// group with its id and that effect, which holds the instance on the plane of `h` without the
+/// perspective it had, and the group is charged to `reserve` as one object. The images and gradient meshes beside them stay
 /// whole, but for the meshes whose own effects run before the projection. The art that this
 /// and evaluating and outlining linked masks make is charged to `reserve`, live art while it is
 /// generated. `false` once `reserve` refuses, and `art` is then incomplete.

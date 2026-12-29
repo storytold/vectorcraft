@@ -30802,8 +30802,8 @@ Type and symbol instances in perspective are drawn on their plane first, and the
 a 3D effect of their own are not: the envelope distorts the solid of their flat art. Type in perspective in a group with
 a 3D effect is not either: the group's solid takes its flat outlines, and the envelope distorts that solid. A symbol
 instance in such a group is taken from its plane unless it has a 3D effect of its own. A symbol instance with a 3D effect
-in the symbol of an instance in perspective builds its solid from its art on the plane of the outer instance, on the
-canvas, in exports and in print. This is VectorCraft's own rule.
+that is directly, or in groups, in the symbol of an instance in perspective builds its solid from its art on the plane of
+the outer instance. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of

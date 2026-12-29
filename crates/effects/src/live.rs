@@ -1420,6 +1420,47 @@ mod tests {
         }
     }
 
+    /// The geometry effects before the 3D effect that builds the solid stay on the instance, and the group
+    /// around it has the other effects but Pathfinder. An instance whose 3D effect is hidden goes through
+    /// both planes and gets no group.
+    #[test]
+    fn a_plane_splits_the_effects_of_an_instance_at_the_3d_effect_that_builds_its_solid() {
+        let with = |effects: &[(&str, bool)]| {
+            let mut n = on_plane(instance(42, "Mark"));
+            for (id, visible) in effects {
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: (*id).into(), params: serde_json::json!({}), visible: *visible });
+            }
+            let mut art = Node::group(NodeId(40), vec![Arc::new(n)]);
+            assert!(crate::reshape::project_leaves_reserving(&mut art, &PLANE, None, &|_| true));
+            Arc::clone(&art.children().unwrap()[0])
+        };
+        let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        let offset = "path.offsetPath";
+        // Revolve builds the solid of an object that also has Extrude & Bevel.
+        let group = with(&[(crate::EXTRUDE, true), (offset, true), ("pathfinder.add", true), (crate::REVOLVE, true), ("distort.zigZag", true)]);
+        assert_eq!(ids(&group), [crate::EXTRUDE, crate::REVOLVE, "distort.zigZag"]);
+        let [flat] = group.children().expect("a group").as_slice() else { panic!("one instance") };
+        assert_eq!(ids(flat), [offset]);
+
+        let hidden = with(&[(crate::EXTRUDE, false)]);
+        assert!(matches!(hidden.kind, NodeKind::SymbolInstance { .. }));
+        // Each plane takes a point at x to x / (1 + x / 100): 50 goes to 100 / 3 and then to 25.
+        let through = hidden.projection().unwrap().apply(Point::new(50.0, 0.0)).unwrap();
+        assert!((through.x - 25.0).abs() < 1e-9, "{through:?}");
+    }
+
+    /// When the print limit has no room for the group of an instance with a 3D effect, that instance and
+    /// the ones after it stay as they are.
+    #[test]
+    fn a_refused_group_for_a_solid_on_a_plane_ends_the_projection() {
+        let mut solid = instance(42, "Mark");
+        solid.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+        let members = [solid, instance(43, "Mark")].map(Arc::new).to_vec();
+        let mut art = Node::group(NodeId(40), members.clone());
+        assert!(!crate::reshape::project_leaves_reserving(&mut art, &PLANE, None, &|nodes| nodes == 0));
+        assert_eq!(art.children().unwrap(), &members);
+    }
+
     /// The group that a plane makes for an instance with a 3D effect has the instance's transparency and
     /// opacity mask, which the plane draws once, also when the instance is itself in mask artwork.
     #[test]
@@ -1433,12 +1474,18 @@ mod tests {
         solid.extras_mut().mask = Some(Box::new(OpacityMask::new(square(32, look()), true)));
         let mut masked = square(33, look());
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(solid.clone(), true)));
+        let mut placed = instance(43, "Mark");
+        placed.extras_mut().mask = Some(Box::new(OpacityMask::new(solid.clone(), true)));
+        let mut unlinked = solid.clone();
+        unlinked.extras_mut().mask = Some(Box::new(OpacityMask::new(square(34, look()), false)));
         let mask_of = |n: &Node| Arc::clone(&n.extras().mask.as_ref().unwrap().art);
 
-        let mut art = Node::group(NodeId(40), vec![Arc::new(solid), Arc::new(masked)]);
+        let mut art = Node::group(NodeId(40), [solid, masked, placed, unlinked].map(Arc::new).to_vec());
         assert!(crate::reshape::project_leaves_reserving(&mut art, &PLANE, Some(&doc), &|_| true));
-        let [drawn, masked] = art.children().unwrap().as_slice() else { panic!("two objects") };
-        for (what, group) in [("in the art", Arc::clone(drawn)), ("in a mask", mask_of(masked))] {
+        let [drawn, masked, placed, unlinked] = art.children().unwrap().as_slice() else { panic!("four objects") };
+        assert!(unlinked.children().is_some(), "a group");
+        assert_eq!(mask_of(unlinked).geometric_bounds().unwrap().x1, 30.0, "an unlinked mask stays");
+        for (what, group) in [("in the art", Arc::clone(drawn)), ("in a path's mask", mask_of(masked)), ("in an instance's mask", mask_of(placed))] {
             assert_eq!((group.name.as_deref(), group.opacity), (Some("Solid"), 0.5), "{what}");
             let [flat] = group.children().expect("a group").as_slice() else { panic!("{what}: one instance") };
             assert_eq!(flat.opacity, 1.0, "{what}");
