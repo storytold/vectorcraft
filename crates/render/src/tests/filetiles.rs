@@ -70,7 +70,7 @@ fn drawn_otherwise(file: &[u8], look: impl Fn(&mut Document), (scale, at): (f64,
         look(&mut d);
         d
     };
-    let whole = drawn_whole(&made(interlaced(file)), scale, at, opts);
+    let whole = drawn_whole(&made(interlaced(file)), scale, at, &RenderOptions { kept_images_only: false, ..opts.clone() });
     assert!(whole.windows(2).any(|p| p[0] != p[1]), "the image shows");
     let decodes = image_decodes();
     let tiled = view(&made(file.to_vec()), scale, at, opts);
@@ -573,7 +573,8 @@ fn changing_the_look_keeps_a_preview_without_reading_the_file_again() {
     assert!(reduced.windows(2).any(|p| p[0] != p[1]));
     assert!(near(&kept, &reduced));
 
-    images::store().remove(&blobs::blob_key(&d.images["large"]).0);
+    let (key, _, _) = blobs::blob_key(&d.images["large"]);
+    images::store().remove(&key);
     view(&d, 1.0, 0, &outline);
     assert_eq!(image_decodes(), decodes);
 }
@@ -588,12 +589,13 @@ fn an_adjusted_opaque_preview_tints_before_averaging() {
     let n = d.node_mut(id).unwrap();
     n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::lab(50.0, 80.0, 70.0))));
     n.extras_mut().colorize_opaque = true;
-    n.appearance.effects.push(vectorcraft_doc::Effect {
-        id: "adjust.curves".into(),
-        params: serde_json::json!({ "points": [[0, 255], [255, 0]] }),
-        visible: true,
-    });
+    // An adjustment on a colorized image changes its color, not its pixels: the image is given the
+    // name of recolored pixels itself.
+    let NodeKind::Image(im) = &mut n.kind else { panic!("the image") };
+    im.key = "adjusted".into();
+    let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": [[0, 255], [255, 0]] }), visible: true };
     let mut r = Renderer::new();
+    r.adjusted_image("large", "adjusted".into(), 7_061, &vectorcraft_effects::color_map(&[effect]).unwrap());
     with_allowance(1_056_000, || r.render(&d, 100, 64, Affine::IDENTITY, &hard_pixels()));
     let adjust = r.adjusts.values().next().map(|(_, hash, _)| *hash);
     assert!(adjust.is_some());
