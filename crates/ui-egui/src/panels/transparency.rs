@@ -486,6 +486,35 @@ mod tests {
 
     include!("../tests/support/panels/transparency/tests.rs");
 
+    /// Closing a document drops its opacity mask picture and preserves the open document's picture.
+    #[test]
+    fn mask_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<MaskKey>::in_context(&ctx, "vc-mask-thumbs", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let rect = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}));
+            let id = rect["id"].clone();
+            run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [id]}));
+            run_cmd(&mut app, "transparency.stopEditingOpacityMask", json!({}));
+            let key = MaskKey { uid: app.session.active().unwrap().uid, node: NodeId(id.as_u64().unwrap()), bg: None, own_mask: true };
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key.clone(), revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
+
     /// A member's mask thumbnail and menu stay on the member while opacity follows the compound.
     #[test]
     fn compound_member_mask_and_drawn_opacity_reach_their_own_controls() {

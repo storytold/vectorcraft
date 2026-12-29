@@ -404,6 +404,8 @@ pub struct Renderer {
     shadows: PtrMap<crate::frame::RasterKey, fx::ShadowEntry>,
     /// How many entries `shadows` kept when it was last swept ([`Self::sweep_shadows`]).
     shadows_kept: usize,
+    /// The frame stamp of the last shadow sweep.
+    shadows_swept: u64,
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,

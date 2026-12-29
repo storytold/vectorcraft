@@ -304,6 +304,31 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    /// Closing a document drops its Navigator picture and preserves the open document's picture.
+    #[test]
+    fn navigator_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<NavKey>::in_context(&ctx, "navigator", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let key = nav_key(app.session.active().unwrap().uid, &PanelOptions::default());
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key, revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
+
     /// The navigator's picture leaves template sublayers out of a layer's own fill, as an export does.
     #[test]
     fn the_navigator_picture_leaves_template_sublayers_out_of_a_layers_fill() {

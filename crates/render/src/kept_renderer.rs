@@ -53,7 +53,8 @@ pub fn release_kept_renderers() {
 
 impl Renderer {
     /// Drop everything kept from the documents drawn so far, with the objects and the drawing contexts, and this thread's
-    /// pattern tiles. The next frame makes what it needs again. The thread count and the statistics of the last frame stay.
+    /// pattern tiles. Pattern tiles stay while a tile is being drawn. The next frame makes what it needs again.
+    /// The thread count and the statistics of the last frame stay.
     pub fn release(&mut self) {
         *self = Self { threads: self.threads, stats: self.stats, ..Self::new() };
         crate::pattern::release();
@@ -135,6 +136,39 @@ mod tests {
         assert!(r.shadows.len() <= crate::fx::SHADOWS_UNSWEPT, "{} shadows stay", r.shadows.len());
     }
 
+    /// Shadows of deleted objects go even when no new shadows are drawn.
+    #[test]
+    fn shadows_of_deleted_objects_age_out_without_new_shadows() {
+        let mut doc = shadowed_squares(1);
+        let mut r = Renderer::new();
+        let opts = RenderOptions::default();
+        let _ = r.render(&doc, 200, 200, Affine::IDENTITY, &opts);
+        assert!(!r.shadows.is_empty());
+        let group = doc.layers[0].children().unwrap()[0].id;
+        doc.remove(group).unwrap();
+        for _ in 0..65 {
+            let _ = r.render(&doc, 200, 200, Affine::IDENTITY, &opts);
+        }
+        assert!(r.shadows.is_empty());
+    }
+
+    /// A shadow stays while its object is scrolled out of view.
+    #[test]
+    fn shadows_of_scrolled_out_objects_survive_a_periodic_sweep() {
+        let doc = shadowed_squares(1);
+        let mut r = Renderer::new();
+        let opts = RenderOptions::default();
+        let _ = r.render(&doc, 200, 200, Affine::IDENTITY, &opts);
+        let (&key, entry) = r.shadows.iter().next().unwrap();
+        let shadow = Arc::downgrade(&entry.image);
+        let away = Affine::translate((-5000.0, 0.0));
+        for _ in 0..65 {
+            let _ = r.render(&doc, 200, 200, away, &opts);
+        }
+        assert_eq!(r.shadows_kept, 1, "the sweep kept the shadow");
+        assert!(shadow.upgrade().is_some_and(|image| r.shadows.get(&key).is_some_and(|entry| Arc::ptr_eq(&entry.image, &image))));
+    }
+
     /// A released renderer holds no object of a dropped document, keeps its thread count and draws the same picture again.
     #[test]
     fn a_released_renderer_lets_go_of_a_dropped_document() {
@@ -154,18 +188,20 @@ mod tests {
     /// Every kept renderer of the thread is released, and one that is drawing is left alone.
     #[test]
     fn a_release_reaches_every_kept_renderer_of_the_thread() {
-        let doc = shadowed_squares(2);
-        let objects = weak_objects(&doc);
         let kept = [KeptRenderer::new(), KeptRenderer::new()];
-        for r in &kept {
+        let [first, second] = [&kept[0], &kept[1]].map(|r| {
+            let doc = shadowed_squares(2);
+            let objects = weak_objects(&doc);
             let _ = r.borrow_mut().render_region(&doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
-        }
-        drop(doc);
+            objects
+        });
+        assert!(held(&first) > 0 && held(&second) > 0);
         let drawing = kept[0].borrow_mut();
         release_kept_renderers();
-        assert!(held(&objects) > 0, "the renderer in use keeps its objects");
+        assert!(held(&first) > 0, "the renderer in use keeps its objects");
+        assert_eq!(held(&second), 0, "the other renderer releases its objects");
         drop(drawing);
         release_kept_renderers();
-        assert_eq!(held(&objects), 0);
+        assert_eq!(held(&first), 0);
     }
 }

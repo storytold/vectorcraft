@@ -108,15 +108,11 @@ impl SymbolThumb {
     }
 }
 
-/// Notes the art of symbol `name` of `doc`, whose picture `thumb` is painted. At most 1024 symbols are noted: past that
-/// the notes start again with the symbols painted next, and the store's own limit drops the others' pictures.
+/// Notes the art of symbol `name` of `doc` while its picture `thumb` is painted.
 fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
     PAINTED_ART.with_borrow_mut(|painted| {
         if painted.contains_key(&thumb.symbol()) {
             return;
-        }
-        if painted.len() >= 1024 {
-            painted.clear();
         }
         if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) {
             painted.insert(thumb.symbol(), Arc::downgrade(&symbol.art));
@@ -124,13 +120,19 @@ fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
     });
 }
 
-/// Drops the thumbnails of symbols whose art no document or library holds any more.
+/// Drops thumbnails whose art is gone and keeps notes only for symbols with pictures in the store.
 pub fn forget_dropped_symbols(ctx: &egui::Context) {
     PAINTED_ART.with_borrow_mut(|painted| {
-        let dropped: HashSet<u64> = painted.extract_if(|_, art| art.strong_count() == 0).map(|(key, _)| key).collect();
-        if !dropped.is_empty() {
-            symbol_thumbs(ctx).retain(ctx, |thumb| !dropped.contains(&thumb.symbol()));
-        }
+        let mut kept = HashSet::new();
+        symbol_thumbs(ctx).retain(ctx, |thumb| {
+            let key = thumb.symbol();
+            if painted.get(&key).is_some_and(|art| art.strong_count() == 0) {
+                return false;
+            }
+            kept.insert(key);
+            true
+        });
+        painted.retain(|key, _| kept.contains(key));
     });
 }
 

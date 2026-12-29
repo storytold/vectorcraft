@@ -146,7 +146,8 @@ impl FlattenerPreviewModel {
     pub(crate) fn release_closed(&mut self, open: &[u64]) {
         self.renderer = None;
         self.refused.take_if(|r| !open.contains(&r.taken.doc_uid));
-        if self.shot.take_if(|s| !open.contains(&s.taken.doc_uid)).is_some() {
+        self.shot.take_if(|s| !open.contains(&s.taken.doc_uid));
+        if self.shot.is_none() {
             *self.drawn.borrow_mut() = Drawn::default();
         }
     }
@@ -182,7 +183,10 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
             let error = e.to_string();
             let m = &mut app.flattener_preview;
             m.generation += 1;
-            m.shot = m.shot.take().filter(|s| s.taken.doc_uid == taken.doc_uid);
+            m.shot.take_if(|s| s.taken.doc_uid != taken.doc_uid);
+            if m.shot.is_none() {
+                *m.drawn.borrow_mut() = Drawn::default();
+            }
             m.refused = Some(Refused { taken, error: error.clone() });
             return Err(error);
         }
@@ -202,6 +206,9 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     };
     let m = &mut app.flattener_preview;
     m.generation += 1;
+    if m.shot.as_ref().is_some_and(|s| s.taken.doc_uid != taken.doc_uid) {
+        *m.drawn.borrow_mut() = Drawn::default();
+    }
     m.shot = Some(Shot { doc, taken, report, fit, generation: m.generation });
     m.refused = None;
     m.view = fitting_view();
@@ -740,6 +747,26 @@ mod tests {
         });
     }
 
+    /// A preview texture follows its snapshot when the active document changes or closes.
+    #[test]
+    fn preview_textures_stay_with_their_snapshots() {
+        let mut app = app();
+        let first = app.session.active().unwrap().uid;
+        frame(&mut app);
+        assert!(app.flattener_preview.drawn.borrow().tex.is_some());
+
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let second = app.session.active().unwrap().uid;
+        refresh(&mut app).unwrap();
+        assert!(app.flattener_preview.drawn.borrow().tex.is_none(), "the first snapshot's texture is gone");
+
+        frame(&mut app);
+        app.flattener_preview.release_closed(&[second]);
+        assert!(app.flattener_preview.shot.is_some() && app.flattener_preview.drawn.borrow().tex.is_some());
+        app.flattener_preview.release_closed(&[first]);
+        assert!(app.flattener_preview.shot.is_none() && app.flattener_preview.drawn.borrow().tex.is_none());
+    }
+
     /// A drawing that flattening refuses shows why in place of the drawing before it, and is not
     /// tried again before it changes.
     #[test]
@@ -751,7 +778,7 @@ mod tests {
         let mut panel = crate::tests::panel_harness::Panel::new(app(), show);
         let complex = {
             let mut app = panel.app();
-            assert!(app.flattener_preview.shot.is_some());
+            assert!(app.flattener_preview.shot.is_some() && app.flattener_preview.drawn.borrow().tex.is_some());
             app.ui.flattener_preview.options.strokes_to_outlines = true;
             app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
             let mut outline = craft_geom::BezPath::new();
@@ -776,6 +803,7 @@ mod tests {
         let reason = crate::i18n::msg("Outline Stroke: the stroke is too complex to outline");
         assert!(panel.shows_role(&reason, Role::ALERT));
         assert!(panel.app().flattener_preview.shot.is_none(), "the drawing before it is gone");
+        assert!(panel.app().flattener_preview.drawn.borrow().tex.is_none(), "the previous drawing's texture is gone");
         let tries = panel.app().flattener_preview.generation;
         panel.frame();
         assert!(panel.shows_role(&reason, Role::ALERT));

@@ -5531,12 +5531,19 @@ fn a_newer_job_frees_the_document_of_the_one_waiting() {
 /// When a document closes, its job that waits and its finished frames are dropped, and those of an open one are kept.
 #[test]
 fn a_closed_documents_job_and_frames_are_dropped() {
-    let (doc, key) = pan_doc();
+    let ctx = crate::testing::ui_context();
+    let (mut app, _) = isolation_canvas(&ctx);
+    let closed = app.canvas.key.clone().unwrap();
+    let closed_doc = app.session.active().unwrap().doc.clone();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    shapes(&mut app, &ctx);
+    let key = app.canvas.key.clone().unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
     let open = key.doc as u64;
-    let closed = CacheKey { doc: key.doc + 1, ..key.clone() };
+    assert_ne!(key.doc, closed.doc);
     let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
 
-    assert!(worker.submit(pan_job(&doc, &closed, (0.0, 0.0))));
+    assert!(worker.submit(pan_job(&closed_doc, &closed, (0.0, 0.0))));
     worker.release_closed(&[open]);
     assert!(worker.pending.is_none() && jobs.try_recv().is_err(), "the closed document's job is gone");
 
@@ -5549,8 +5556,32 @@ fn a_closed_documents_job_and_frames_are_dropped() {
     worker.forget_closed(&[open]);
     assert!(worker.poll().is_some(), "the open document's frame stays");
 
+    let closed_job = pan_job(&closed_doc, &closed, (0.0, 0.0));
+    for release in [false, true] {
+        let mut clean = || {
+            if release {
+                worker.release_closed(&[open]);
+            } else {
+                worker.forget_closed(&[open]);
+            }
+            worker.poll().map(|frame| frame.key)
+        };
+        for order in [[&job, &closed_job], [&closed_job, &job]] {
+            for finished_job in order {
+                done.send(finished(finished_job)).unwrap();
+            }
+            assert_eq!(clean(), Some(job.key.clone()), "the open document's arriving frame stays");
+        }
+    }
+
+    done.send(finished(&job)).unwrap();
+    worker.look();
+    done.send(finished(&closed_job)).unwrap();
+    worker.forget_closed(&[open]);
+    assert_eq!(worker.poll().map(|frame| frame.key), Some(job.key), "the open document's ready frame stays");
+
     // A frame that was rendering when its document closed.
-    done.send(finished(&pan_job(&doc, &closed, (0.0, 0.0)))).unwrap();
+    done.send(finished(&pan_job(&closed_doc, &closed, (0.0, 0.0)))).unwrap();
     done.fail(closed.clone()).unwrap();
     worker.forget_closed(&[open]);
     assert!(worker.poll().is_none() && !worker.failed_in(closed.doc));
@@ -5593,24 +5624,36 @@ fn the_worker_thread_lets_go_of_a_closed_document() {
 #[test]
 fn a_close_drops_the_frame_of_the_closed_document_only() {
     let ctx = crate::testing::ui_context();
-    let (mut app, _) = isolation_canvas(&ctx);
+    let (mut app, group) = isolation_canvas(&ctx);
     let first = app.session.active().unwrap().uid;
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    shapes(&mut app, &ctx);
+    let shown = app.canvas.key.clone().expect("the isolated document is shown");
+    assert_eq!(shown.doc, first as usize);
+    assert!(app.canvas.isolation_frame.is_some());
+
+    let (w, h, view) = fill_view(&shown);
+    let tex = ctx.load_texture("fill", egui::ColorImage::filled([w as usize, h as usize], Color32::WHITE), egui::TextureOptions::LINEAR);
+    let fill_id = tex.id();
+    app.canvas.fill = Some(super::fill::Fill { key: shown.clone(), view, size: (w, h), tex });
+    app.canvas.still = Some((shown.clone(), 0.0));
+
     app.tick(&ctx);
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     app.tick(&ctx);
-    shapes(&mut app, &ctx);
-    let shown = app.canvas.key.clone().expect("the second document is shown");
-    assert_ne!(shown.doc, first as usize);
-
-    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    assert!(app.session.set_active(0));
+    app.session.execute("file.close", &json!({"index": 1})).unwrap();
     app.tick(&ctx);
-    assert_eq!(app.canvas.key, Some(shown), "the first document's close leaves the second one's frame");
-    assert!(app.canvas.texture.is_some());
+    assert_eq!(app.canvas.key.as_ref(), Some(&shown), "the other document's close leaves the frame shown");
+    assert!(app.canvas.texture.is_some() && app.canvas.isolation_frame.is_some());
+    assert_eq!(app.canvas.fill.as_ref().map(|fill| fill.tex.id()), Some(fill_id));
+    assert_eq!(app.canvas.still.as_ref().map(|(key, _)| key), Some(&shown));
 
     app.session.execute("file.close", &json!({"index": 0})).unwrap();
     app.tick(&ctx);
     let canvas = &app.canvas;
     assert!(canvas.key.is_none() && canvas.shown.is_none() && canvas.texture.is_none() && canvas.isolation_frame.is_none());
+    assert!(canvas.fill.is_none() && canvas.still.is_none());
 }
 
 /// A worker that stops frees the document of the job that waits, and one that has stopped keeps no

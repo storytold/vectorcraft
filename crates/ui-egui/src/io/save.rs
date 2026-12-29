@@ -403,9 +403,9 @@ impl Saves {
     }
 
     /// Stops tracking document `uid`'s file (the document closed).
-    #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
         self.watch.forget(&save_key(uid));
+        #[cfg(not(target_arch = "wasm32"))]
         self.drop_check(uid);
     }
 
@@ -1168,8 +1168,8 @@ pub(crate) fn forget_closed(app: &mut VectorcraftApp, uid: u64) -> bool {
             return false;
         }
         app.saves.flows.remove(&uid);
-        app.saves.forget(uid);
     }
+    app.saves.forget(uid);
     app.saves.written_beside.remove(&uid);
     true
 }

@@ -1343,22 +1343,30 @@ impl Renderer {
 
     /// End of a frame: drop shadows not drawn in a frame that `recent` accepts, whose object is on no page this renderer
     /// drew lately (it was edited or deleted, or its document closed). An object out of view keeps its shadow. Past 256
-    /// shadows, those of objects out of view go too. The objects are looked for once there are more than
-    /// [`SHADOWS_UNSWEPT`] shadows and twice as many as the last sweep left.
+    /// shadows, those of objects out of view go too. Otherwise, sweep when there are more than
+    /// [`SHADOWS_UNSWEPT`] shadows and twice as many as the last sweep left, or every 64 frames while shadows are kept.
     pub(crate) fn sweep_shadows(&mut self, recent: impl Fn(u64) -> bool) {
-        if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| recent(e.stamp));
-            self.shadows_kept = self.shadows.len();
+        let count = self.shadows.len();
+        let due = self.stamp.saturating_sub(self.shadows_swept) >= 64;
+        if count == 0 || (count <= 256 && !due && count <= SHADOWS_UNSWEPT.max(2 * self.shadows_kept)) {
             return;
         }
-        if self.shadows.len() <= SHADOWS_UNSWEPT.max(2 * self.shadows_kept) {
+        self.shadows_swept = self.stamp;
+        if count > 256 {
+            self.shadows.retain(|_, e| recent(e.stamp));
+            self.shadows_kept = self.shadows.len();
             return;
         }
         let address = |e: &ShadowEntry| match &e.node {
             Drawn::Shared(a) => Some(Arc::as_ptr(a)),
             Drawn::Copy(_) => None,
         };
-        let mut unused: HashSet<*const Node> = self.shadows.values().filter(|e| !recent(e.stamp)).filter_map(address).collect();
+        let mut unused = self.shadows.values().filter(|e| !recent(e.stamp)).peekable();
+        if unused.peek().is_none() {
+            self.shadows_kept = count;
+            return;
+        }
+        let mut unused: HashSet<*const Node> = unused.filter_map(address).collect();
         // The objects `geom` holds were drawn or culled lately. A container culled whole has members that are not in it.
         let mut on_page = HashSet::new();
         let mut walked = HashSet::new();

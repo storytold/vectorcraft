@@ -85,6 +85,16 @@ enum Completion {
     Failed(Box<CacheKey>),
 }
 
+impl Completion {
+    /// The key of the frame the worker finished.
+    fn key(&self) -> &CacheKey {
+        match self {
+            Self::Rendered(done) => &done.key,
+            Self::Discarded(key) | Self::Failed(key) => key,
+        }
+    }
+}
+
 /// How many times in a row the render of one frame fails before [`Worker::submit`] refuses it. A
 /// job for it queued by then is still rendered. Each try after the first has a new renderer,
 /// without what the last one kept.
@@ -403,10 +413,12 @@ impl Worker {
 
     /// Drop finished frames and failures of documents that are not in `open`, by uid.
     fn drop_closed_frames(&mut self, open: &[u64]) {
-        self.look();
         self.ready.take_if(|done| !is_open(&done.key, open));
         self.failure.take_if(|f| !is_open(&f.key, open));
         self.failed_docs.retain(|doc| open.iter().any(|uid| *uid as usize == *doc));
+        if let Some(done) = self.newest(None, Some(open)) {
+            self.ready = Some(done);
+        }
     }
 
     fn mark_disconnected(&mut self) {
@@ -457,7 +469,7 @@ impl Worker {
 
     /// Take in completions, keeping the newest finished frame for the next poll or wait.
     pub(crate) fn look(&mut self) {
-        if let Some(done) = self.newest(None) {
+        if let Some(done) = self.newest(None, None) {
             self.ready = Some(done);
         }
     }
@@ -475,7 +487,7 @@ impl Worker {
             return self.poll();
         }
         match self.rx.recv_timeout(timeout) {
-            Ok(first) => self.newest(Some(first)),
+            Ok(first) => self.newest(Some(first), None),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 self.completions_closed();
@@ -488,18 +500,20 @@ impl Worker {
     #[cfg(test)]
     pub(crate) fn wait_for_completion(&mut self) -> Option<Done> {
         let completion = self.rx.recv().expect("the worker completes the job");
-        self.newest(Some(completion))
+        self.newest(Some(completion), None)
     }
 
     /// The newest finished frame of the completions sent, `first` before them, also when a frame
-    /// without pixels was sent after it. Only the last completion can clear the pending job.
-    fn newest(&mut self, first: Option<Completion>) -> Option<Done> {
+    /// without pixels was sent after it. If `open` is given, settle only completions of those
+    /// documents. Only the last completion can clear the pending job.
+    fn newest(&mut self, first: Option<Completion>, open: Option<&[u64]>) -> Option<Done> {
+        let accepts = |c: &Completion| open.is_none_or(|open| is_open(c.key(), open));
         let mut last = first;
         let mut finished = None;
         loop {
             match self.rx.try_recv() {
                 Ok(c) => {
-                    if let Some(previous) = last.replace(c) {
+                    if let Some(previous) = last.replace(c).filter(&accepts) {
                         finished = self.settle(previous).or(finished);
                     }
                 }
@@ -511,14 +525,10 @@ impl Worker {
             }
         }
         let last = last?;
-        let key = match &last {
-            Completion::Rendered(done) => &done.key,
-            Completion::Discarded(key) | Completion::Failed(key) => key.as_ref(),
-        };
-        if self.pending.as_ref() == Some(key) {
+        if self.pending.as_ref() == Some(last.key()) {
             self.pending = None;
         }
-        self.settle(last).or(finished)
+        accepts(&last).then(|| self.settle(last)).flatten().or(finished)
     }
 
     /// Record the effect on the failure count and return the frame if it has pixels.

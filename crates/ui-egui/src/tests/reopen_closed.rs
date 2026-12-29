@@ -178,6 +178,9 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
         let folder = TempDir::new("reopen-cleared");
         let mut app = app();
         let path = saved(&mut app, &folder, "a.vectorcraft");
+        let uid = app.session.active().unwrap().uid;
+        app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+        let ctx = app.ui_ctx.clone().unwrap();
         new_doc(&mut app, "B");
         app.sync_views();
         (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
@@ -189,6 +192,10 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
             assert_eq!(app.opening.pending.len(), 1);
             run(&mut app, "file.clearRecent", json!({}));
             assert!(listed(&app).is_empty() && !menus::enabled(&app, LAST));
+            assert!(app.closed_docs.is_reading(uid));
+            app.sync_views();
+            crate::closed_memory::release(&mut app, &ctx);
+            assert!(app.saves.has_records(uid) && app.closed_memory.keeps_records(), "the read keeps the save records");
             if cancel {
                 run(&mut app, "file.cancelOpen", json!({}));
             } else {
@@ -196,6 +203,8 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
             }
         });
         if cancel {
+            crate::closed_memory::release(&mut app, &ctx);
+            assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records(), "canceling the read releases the records");
             io::open_path(&mut app, &path).unwrap();
             assert_eq!(titles(&app), ["B", "a.vectorcraft"]);
             assert!(app.views[1].zoom != 3.0);
@@ -228,6 +237,32 @@ fn save_records_go_when_the_closed_document_can_no_longer_reopen() {
     app.tick(&ctx);
     app.session.clear_closed(&[]);
     app.tick(&ctx);
+    assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
+}
+
+/// Save records stay while the closed document still has a save flow and go once the flow ends.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_flow_keeps_the_closed_documents_records() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let picker = crate::tests::picks::scripted(&mut app);
+    new_doc(&mut app, "A");
+    rect(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.sync_views();
+    app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+    run(&mut app, "file.saveAs", json!({}));
+    assert_eq!(picker.requests().len(), 1, "the save waits for a file name");
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.session.clear_closed(&[]);
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(app.saves.written_beside.contains_key(&uid) && app.closed_memory.keeps_records());
+
+    io::save::pump(&mut app, &ctx);
+    crate::closed_memory::release(&mut app, &ctx);
     assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
 }
 

@@ -200,6 +200,7 @@ impl Renderer {
             brushes: Default::default(),
             shadows: PtrMap::default(),
             shadows_kept: 0,
+            shadows_swept: 0,
             pixel_fx: PtrMap::default(),
             prepaid_effect: None,
             filter_effect_owner: None,
