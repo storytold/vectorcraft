@@ -17,7 +17,7 @@ use std::sync::Arc;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, ParaDirection, TextKind, TextObject, TextRun,
+    CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, OrientedBox, ParaDirection, TextKind, TextObject, TextRun,
 };
 use vectorcraft_text::TextLayout;
 
@@ -416,6 +416,9 @@ pub(crate) struct TextLine {
     /// Each glyph's ink box as drawn (document space), in drawing order; glyphs without ink are
     /// left out ([`TextLine::add_ink`]).
     pub ink: Vec<Rect>,
+    /// The box round each glyph of `ink` along the baseline, where that is at an angle to the page's axes
+    /// ([`turned_box`]).
+    ink_turned: Vec<OrientedBox>,
     /// The area inside each glyph of `ink`.
     pub ink_areas: Vec<OutlineArea>,
     /// The last character of the line (its index) as each glyph of `ink` was added: the glyph's own,
@@ -615,8 +618,11 @@ impl Piece {
         }
         self.glyphs.push(pen.glyph);
         self.line.note_spaces(pen.spaces);
-        if let Some((ink, area)) = pen.ink.and_then(|i| of.ink.get(i).zip(of.ink_areas.get(i))) {
+        if let Some(i) = pen.ink
+            && let Some((ink, area)) = of.ink.get(i).zip(of.ink_areas.get(i))
+        {
             self.line.ink.push(*ink);
+            self.line.ink_turned.extend(of.turned_ink().get(i));
             self.line.ink_areas.push(area.clone());
             self.line.ink_chars.push(self.line.authored.len().saturating_sub(1));
         }
@@ -808,6 +814,18 @@ impl OutlineArea {
     }
 }
 
+/// The box round `outline` along `dir`, a unit vector, when `dir` is at an angle to the page's axes: the
+/// upright box round a glyph on such a baseline also takes in what is beside the glyph.
+fn turned_box(outline: &BezPath, dir: Vec2) -> Option<OrientedBox> {
+    if dir.x.abs().min(dir.y.abs()) < 1e-6 {
+        return None;
+    }
+    let turned = OrientedBox { angle: -dir.atan2().to_degrees(), rect: Rect::ZERO };
+    let mut along = outline.clone();
+    along.apply_affine(turned.to_doc().inverse());
+    Some(OrientedBox { rect: along.bounding_box(), ..turned })
+}
+
 /// Whether `path` is the outline of the glyph whose ink box is `ink` and whose area is `area`
 /// ([`TextLine::add_ink`]), all in document space: another shape, such as a frame around the glyph
 /// or a line across it, can have its box. The area may be off by what rounded coordinates make of
@@ -830,6 +848,8 @@ pub(crate) fn outlines_glyph(path: &BezPath, ink: Rect, area: &OutlineArea) -> b
 pub(crate) struct LineFacts {
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
+    /// [`TextLine::turned_ink`].
+    pub ink_turned: Vec<OrientedBox>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
@@ -1105,6 +1125,7 @@ impl TextLine {
             upright: None,
             column: false,
             ink: vec![],
+            ink_turned: vec![],
             ink_areas: vec![],
             ink_chars: vec![],
             replaced: vec![],
@@ -1244,6 +1265,7 @@ impl TextLine {
             pen.ink = Some(index);
         }
         self.ink.push(outline.bounding_box());
+        self.ink_turned.extend(turned_box(outline, self.at.dir));
         self.ink_areas.push(OutlineArea::of(outline));
         self.ink_chars.push(self.authored.len().saturating_sub(1));
         let advance = (self.next - self.last).hypot();
@@ -1253,6 +1275,12 @@ impl TextLine {
         {
             replaced.inked_space = Some((space, advance));
         }
+    }
+
+    /// The box round each glyph of [`ink`](Self::ink) along the baseline of the line. None when the
+    /// baseline is along one of the page's axes, or is a curve: the upright boxes tell then.
+    fn turned_ink(&self) -> &[OrientedBox] {
+        if self.curved() || self.ink_turned.len() != self.ink.len() { &[] } else { &self.ink_turned }
     }
 
     /// Note that the glyph of an ActualText span just added, with `text` of the replacement or none,
@@ -2445,7 +2473,9 @@ impl TextLine {
     /// The point type object, its opacity and what else the line tells.
     pub fn finish(mut self) -> Option<(TextObject, f32, LineFacts)> {
         self.flush_stroke();
-        let mut facts = LineFacts { ink: std::mem::take(&mut self.ink), ink_areas: std::mem::take(&mut self.ink_areas), ..LineFacts::default() };
+        let ink_turned = self.turned_ink().to_vec();
+        let mut facts =
+            LineFacts { ink: std::mem::take(&mut self.ink), ink_turned, ink_areas: std::mem::take(&mut self.ink_areas), ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };

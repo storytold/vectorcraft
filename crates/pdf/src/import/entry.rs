@@ -1420,8 +1420,13 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
-            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            for ink in &mut facts.ink {
+                *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+            }
+            for ink in &mut facts.ink_turned {
+                ink.rect = ink.rect + ink.to_local(kurbo::Point::new(dx, 0.0)).to_vec2();
+            }
         }
         for (_, ink) in b.pages.round_strokes.iter_mut().filter(|(id, _)| id.0 >= first_id) {
             *ink = *ink + kurbo::Vec2::new(dx, 0.0);
