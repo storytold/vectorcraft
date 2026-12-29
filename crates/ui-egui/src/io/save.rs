@@ -403,10 +403,20 @@ impl Saves {
     }
 
     /// Stops tracking document `uid`'s file (the document closed).
-    #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
         self.watch.forget(&save_key(uid));
+        #[cfg(not(target_arch = "wasm32"))]
         self.drop_check(uid);
+    }
+
+    /// Whether anything is recorded of document `uid`'s saves.
+    #[cfg(test)]
+    pub(crate) fn has_records(&self, uid: u64) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.flows.contains_key(&uid) {
+            return true;
+        }
+        self.written_beside.contains_key(&uid)
     }
 
     /// Drops document `uid`'s pending comparison and any step it gave; `true` when one was pending.
@@ -1149,9 +1159,24 @@ fn version_of(_: &str) -> Version {
     None
 }
 
+/// Drops what is recorded of the saves of closed document `uid`: its flow, its file's version and the files written beside
+/// it. Returns false and keeps the records while a save flow or background write for the document is pending.
+pub(crate) fn forget_closed(app: &mut VectorcraftApp, uid: u64) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if app.background.writes_for(uid) || app.saves.done.contains_key(&uid) || app.saves.flows.get(&uid).is_some_and(SaveFlow::is_busy) {
+            return false;
+        }
+        app.saves.flows.remove(&uid);
+    }
+    app.saves.forget(uid);
+    app.saves.written_beside.remove(&uid);
+    true
+}
+
 /// Takes what the flows and their questions have answered since the last pass: the comparison of
 /// a document's file, the pick, the changed-on-disk question's answer. A save whose document
-/// closed is cancelled and forgotten. Closed documents' digest state is dropped on every pass.
+/// closed is cancelled and forgotten. [`forget_closed`] drops what the other closed documents' saves recorded.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let busy: Vec<u64> = app.saves.flows.iter().filter(|(_, f)| f.is_busy()).map(|(uid, _)| *uid).collect();

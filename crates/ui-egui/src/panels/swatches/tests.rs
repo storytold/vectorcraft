@@ -2208,6 +2208,35 @@ fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
 }
 
+/// The swatch images of a closed document's patterns go with it.
+#[test]
+fn a_closed_documents_pattern_swatches_are_dropped() {
+    let mut app = app();
+    let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
+    let kept = || PATTERN_IMAGES.with(|c| c.borrow().len());
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    panel.frame();
+    assert!(kept() > 0, "the panel shows the pattern");
+    let ctx = panel.ctx().clone();
+    let mut app = panel.app();
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(kept() > 0, "nothing closed");
+    // As a render worker still holds it.
+    let art = doc(&app).pattern("Dots").expect("the pattern").art.clone();
+    app.session.execute("file.close", &json!({})).unwrap();
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(kept() > 0, "something still holds the art");
+    drop(art);
+    for _ in 0..64 {
+        crate::closed_memory::release(&mut app, &ctx);
+    }
+    assert_eq!(kept(), 0);
+}
+
 /// A pattern swatch's image made again, because it lacks a CMYK image for want of memory for its inks, takes the place
 /// of the one before: the textures kept don't grow in number.
 #[test]

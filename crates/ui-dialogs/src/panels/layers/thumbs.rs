@@ -218,7 +218,7 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
     let side = request.side;
     if light {
         thread_local! {
-            static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+            static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
         }
         return match with_trim_inner_lobes(trim, || RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side, paper))) {
             Some(img) => ThumbRender::Ready(crate::canvas::color_image_owned(img)),

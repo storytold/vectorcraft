@@ -1151,14 +1151,21 @@ pub(super) fn paint_swatch(
     }
 }
 
+/// The pattern swatch images. Each has which making of it this is: one made again takes the place of the one before.
+type PatternImages = crate::graphics::ShownPictures<PatternKey, (u64, Option<egui::TextureHandle>, Rc<PatternUses>), 256>;
+
+thread_local! {
+    static PATTERN_IMAGES: crate::graphics::TexCache<PatternImages> = crate::graphics::TexCache::default();
+}
+
+/// Drops the swatch images of patterns whose art no document holds any more.
+pub(crate) fn forget_dropped_patterns() {
+    PATTERN_IMAGES.with(|c| c.borrow_mut().retain(|(_, _, uses)| uses.art.iter().any(|art| art.strong_count() > 0)));
+}
+
 /// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`], and drawn again while it
 /// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing.
 fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
-    // Each image with which making of it this is: one made again takes the place of the one before.
-    type Images = HashMap<PatternKey, (u64, Option<egui::TextureHandle>, Rc<PatternUses>)>;
-    thread_local! {
-        static CACHE: crate::graphics::TexCache<Images> = crate::graphics::TexCache::default();
-    }
     let Paint::Pattern { pattern, .. } = paint else { return false };
     let ctx = cx.painter.ctx();
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
@@ -1166,19 +1173,14 @@ fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, pai
     let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
     let kept = crate::ink_retry::KeptPicture::new(ctx, "pattern-swatches", &key);
     let tries = kept.tries();
-    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone())).unwrap_or_else(|| {
+    let shown = PATTERN_IMAGES.with(|c| c.borrow_mut().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone()));
+    let tex = shown.unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
         let tex = kept
             .draw(|| pattern_image(doc, pattern, px))
             .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
-        CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() > 256 {
-                c.clear();
-            }
-            c.insert(key, (tries, tex.clone(), uses));
-        });
+        PATTERN_IMAGES.with(|c| c.borrow_mut().insert(key, (tries, tex.clone(), uses)));
         tex
     });
     let Some(tex) = tex else { return false };
@@ -1201,7 +1203,7 @@ type PatternKey = (String, Vec<usize>, u64, String, (bool, bool), (u64, u64), u6
 /// The resources a pattern's art uses. It keeps the addresses a [`PatternKey`] counts from being reused: those of the art
 /// and of what the art uses.
 struct PatternUses {
-    _art: Vec<Weak<Node>>,
+    art: Vec<Weak<Node>>,
     deps: ArtResources,
 }
 
@@ -1218,7 +1220,7 @@ fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
         return Rc::clone(uses);
     }
     let deps = art_resources(doc, def.art.iter().map(|a| &**a));
-    let uses = Rc::new(PatternUses { _art: def.art.iter().map(Arc::downgrade).collect(), deps });
+    let uses = Rc::new(PatternUses { art: def.art.iter().map(Arc::downgrade).collect(), deps });
     by_name.insert(def.name.clone(), Rc::clone(&uses));
     uses
 }

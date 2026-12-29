@@ -350,6 +350,7 @@ impl VectorcraftApp {
             closing: None,
             close_waits: Default::default(),
             closed_docs: Default::default(),
+            closed_memory: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -778,6 +779,7 @@ impl VectorcraftApp {
         let now = self.now();
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
+        crate::closed_memory::release(self, ctx);
         self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
         // With no document open too, so closing the last one stops the host reading the tablet. A
         // held press, whose previews change the document each frame, keeps what it was told.

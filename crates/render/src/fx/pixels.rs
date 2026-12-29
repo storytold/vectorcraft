@@ -1,6 +1,7 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{
-    Content, DocInputs, Drawn, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, StackPart, feather_outline, fx_raster_budget, raster_bytes,
+    Content, DocInputs, Drawn, Inputs, ItemGeom, KeptImage, KeptMode, Made, Reads, ShadowEntry, StackPart, feather_outline, fx_raster_budget,
+    raster_bytes,
 };
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
@@ -23,10 +24,13 @@ use crate::made_art::MadeArt;
 use crate::pattern::with_nesting;
 use crate::thin::Outline;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 use vectorcraft_doc::contour_corners::{painted_box, region_box};
 use vello_cpu::Pixmap;
+
+/// How many shadows a renderer keeps before it looks for those of objects no longer drawn ([`Renderer::sweep_shadows`]).
+pub(crate) const SHADOWS_UNSWEPT: usize = 16;
 
 /// The options that draw the art of Separations Preview's frame `f` in its own colors.
 fn plate_source_options(f: &Frame) -> crate::RenderOptions {
@@ -1316,6 +1320,56 @@ impl Renderer {
         }
         self.doc_inputs[0] = Some((at, d.clone()));
         d
+    }
+
+    /// End of a frame: drop shadows not drawn in a frame that `recent` accepts, whose object is on no page this renderer
+    /// drew lately (it was edited or deleted, or its document closed). An object out of view keeps its shadow. Past 256
+    /// shadows, those of objects out of view go too. Otherwise, sweep when there are more than
+    /// [`SHADOWS_UNSWEPT`] shadows and twice as many as the last sweep left, or every 64 frames while shadows are kept.
+    pub(crate) fn sweep_shadows(&mut self, recent: impl Fn(u64) -> bool) {
+        let count = self.shadows.len();
+        let due = self.stamp.saturating_sub(self.shadows_swept) >= 64;
+        if count == 0 || (count <= 256 && !due && count <= SHADOWS_UNSWEPT.max(2 * self.shadows_kept)) {
+            return;
+        }
+        self.shadows_swept = self.stamp;
+        if count > 256 {
+            self.shadows.retain(|_, e| recent(e.stamp));
+            self.shadows_kept = self.shadows.len();
+            return;
+        }
+        let address = |e: &ShadowEntry| match &e.node {
+            Drawn::Shared(a) => Some(Arc::as_ptr(a)),
+            Drawn::Copy(_) => None,
+        };
+        let mut unused = self.shadows.values().filter(|e| !recent(e.stamp)).peekable();
+        if unused.peek().is_none() {
+            self.shadows_kept = count;
+            return;
+        }
+        let mut unused: HashSet<*const Node> = unused.filter_map(address).collect();
+        // The objects `geom` holds were drawn or culled lately. A container culled whole has members that are not in it.
+        let mut on_page = HashSet::new();
+        let mut walked = HashSet::new();
+        let mut left: Vec<&Arc<Node>> = self.geom.values().map(|e| &e.node).collect();
+        while let Some(node) = left.pop() {
+            if unused.is_empty() {
+                break;
+            }
+            let at = Arc::as_ptr(node);
+            if unused.remove(&at) {
+                on_page.insert(at);
+            }
+            if walked.insert(at) {
+                left.extend(node.children().into_iter().flatten());
+                left.extend(node.extras().mask.iter().map(|mask| &mask.art));
+                if let Some((_, background, fill, stroke)) = self.clip_paints.peek(&(at as usize)) {
+                    left.extend([background, fill, stroke].into_iter().flatten());
+                }
+            }
+        }
+        self.shadows.retain(|_, e| recent(e.stamp) || address(e).is_some_and(|at| on_page.contains(&at)));
+        self.shadows_kept = self.shadows.len();
     }
 
     /// Trim the shadow and filtered-content entries to `budget` bytes ([`fx_raster_budget`]), one

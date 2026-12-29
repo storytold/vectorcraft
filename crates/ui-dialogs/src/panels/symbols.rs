@@ -8,7 +8,7 @@ use craft::ui::style::DataColor;
 use egui::{Color32, Rect};
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use vectorcraft_doc::{Document, Node, NodeKind};
@@ -99,11 +99,57 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
     }
 }
 
-/// Paints the picture `key` of symbol `name` of `doc`, whose keys are `keys`, into `rect`, on white paper, from the one
-/// store of symbol thumbnails (the panel, library panels and dialogs share it).
+/// The one store of symbol thumbnails: the panel, library panels and dialogs share it.
+fn symbol_thumbs(ctx: &egui::Context) -> Thumbnails<SymbolThumb> {
+    Thumbnails::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32))
+}
+
+thread_local! {
+    /// The symbol's art for each [`Thumbs`] key painted, for [`forget_dropped_symbols`].
+    static PAINTED_ART: RefCell<HashMap<u64, Weak<Node>>> = RefCell::new(HashMap::new());
+}
+
+impl SymbolThumb {
+    /// The symbol's key (`Thumbs::key`).
+    fn symbol(&self) -> u64 {
+        let (Self::Symbol { key } | Self::Art { key, .. }) = self;
+        *key
+    }
+}
+
+/// Notes the art of symbol `name` of `doc` while its picture `thumb` is painted.
+fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
+    PAINTED_ART.with_borrow_mut(|painted| {
+        if painted.contains_key(&thumb.symbol()) {
+            return;
+        }
+        if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) {
+            painted.insert(thumb.symbol(), Arc::downgrade(&symbol.art));
+        }
+    });
+}
+
+/// Drops thumbnails whose art is gone and keeps notes only for symbols with pictures in the store.
+pub fn forget_dropped_symbols(ctx: &egui::Context) {
+    PAINTED_ART.with_borrow_mut(|painted| {
+        let mut kept = HashSet::new();
+        symbol_thumbs(ctx).retain(ctx, |thumb| {
+            let key = thumb.symbol();
+            if painted.get(&key).is_some_and(|art| art.strong_count() == 0) {
+                return false;
+            }
+            kept.insert(key);
+            true
+        });
+        painted.retain(|key, _| kept.contains(key));
+    });
+}
+
+/// Paints the picture `key` of symbol `name` of `doc`, whose keys are `keys`, into `rect`, on white paper.
 fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, key: &SymbolThumb) {
     let ctx = cx.painter.ctx();
-    let thumbs = Thumbnails::<SymbolThumb>::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32));
+    let thumbs = symbol_thumbs(ctx);
+    note_art(doc, name, key);
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
     let pictures = SymbolPictures { doc, keys, name };
     let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, "symbols", &pictures), key, &request, Priority::VISIBLE);

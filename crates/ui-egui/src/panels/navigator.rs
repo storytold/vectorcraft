@@ -140,6 +140,11 @@ fn nav_key(uid: u64, options: &PanelOptions) -> NavKey {
     NavKey { uid, artboard_only: options.view_artboard_contents_only, solid_dashes: options.solid_dashes }
 }
 
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<NavKey>::in_context(ctx, "navigator", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
+}
+
 /// The color the view box is drawn in: [`PanelOptions::color`], or Light Red when it is not a color.
 fn proxy_color(options: &PanelOptions) -> ProxyColor {
     ProxyColor::Custom(resolve(&options.color).unwrap_or(VIEW_BOX_RED))
@@ -221,11 +226,11 @@ fn image_options(key: NavKey) -> vectorcraft_render::RenderOptions {
 
 thread_local! {
     /// Renders the pictures on the thread of the lane that makes them.
-    static NAV_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static NAV_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     /// Renders the images with Draw Dashed Lines as Solid Lines on, on the thread that renders
     /// them: each renderer draws every image it makes with one setting, so the art it keeps from
     /// one image is drawn the same way in the next.
-    static SOLID_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static SOLID_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// `view` with its centre moved into the region's frame: the framework's document is
@@ -298,6 +303,31 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing a document drops its Navigator picture and preserves the open document's picture.
+    #[test]
+    fn navigator_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<NavKey>::in_context(&ctx, "navigator", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let key = nav_key(app.session.active().unwrap().uid, &PanelOptions::default());
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key, revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
 
     /// The navigator's picture leaves template sublayers out of a layer's own fill, as an export does.
     #[test]

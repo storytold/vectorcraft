@@ -103,6 +103,8 @@ pub(crate) use brush_reach::{
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
+#[cfg(test)]
+pub(crate) use pixels::SHADOWS_UNSWEPT;
 pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{
     draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, snaps_type_rows, without_member_effects,

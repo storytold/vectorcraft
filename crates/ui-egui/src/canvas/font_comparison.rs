@@ -407,7 +407,7 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
 /// longest side `side` pixels.
 fn draw_copy(doc: &Document, node: &Arc<Node>, shown: DocRect, linear: Affine, side: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     thread_local! {
-        static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     let scale = f64::from(side) / shown.width().max(shown.height());
     // Rounded up, so that no ink at the far edge is cut off; the longest side can come out a hair over `side`.

@@ -33,6 +33,35 @@ fn render(d: &Document, scale: f64) -> Rendered {
     Renderer::new().render(d, px, px, Affine::scale(scale), &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
 }
 
+/// Releasing a renderer drops the pattern art and tiles once drawing ends. The tiles can be drawn again.
+#[test]
+fn release_drops_pattern_art_between_tile_draws() {
+    let doc = doc_with_pattern(TileType::Grid);
+    let art = Arc::downgrade(&doc.patterns[0].art[0]);
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draw = |renderer: &mut Renderer, doc: &Document| renderer.render(doc, 200, 200, Affine::IDENTITY, &opts);
+    let first = draw(&mut renderer, &doc);
+    drop(doc);
+    assert!(art.strong_count() > 0, "the pattern cache holds the art");
+
+    let tiles = || CACHE.with_borrow(|cache| cache.tiles.iter().map(FrameCache::len).sum::<usize>());
+    let drawn = tiles();
+    assert!(drawn > 0);
+    with_tile_renderer(|_| {
+        renderer.release();
+        assert_eq!(tiles(), drawn);
+        assert!(art.strong_count() > 0, "the art stays while a tile draws");
+        assert!(CACHE.with_borrow(|cache| cache.page.renderer.is_some()));
+    });
+
+    renderer.release();
+    assert_eq!(tiles(), 0);
+    assert_eq!(art.strong_count(), 0, "the cache releases the art");
+    let again = draw(&mut renderer, &doc_with_pattern(TileType::Grid));
+    assert!(again.pixels == first.pixels);
+}
+
 fn is_red(p: [u8; 4]) -> bool {
     p[0] > 200 && p[1] < 60 && p[2] < 60
 }
