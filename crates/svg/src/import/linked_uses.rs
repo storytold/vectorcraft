@@ -23,6 +23,7 @@
 mod loops;
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -824,8 +825,8 @@ impl<'o> Art<'o> {
             if counted {
                 let size = shown(place).filter_map(|to| sizes.get(&to)).fold(1_usize, |sum, size| sum.saturating_add(*size));
                 sizes.insert(place, size);
-            } else if !sizes.contains_key(&place) {
-                sizes.insert(place, 0);
+            } else if let Entry::Vacant(size) = sizes.entry(place) {
+                size.insert(0);
                 todo.push((place, true));
                 todo.extend(shown(place).filter(|to| !sizes.contains_key(to)).map(|to| (to, false)));
             }
