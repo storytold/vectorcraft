@@ -884,7 +884,13 @@ fn request_ok(app: &mut VectorcraftApp, id: craft::ui::dialog::DialogId) {
     requests.send(request).unwrap();
     for _ in 0..8 {
         app.run_control(&ctx);
-        picks::draw_dialogs(app, &ctx);
+        // The first frame of a dialog can take two passes, and the second one closes a dialog whose OK the app accepted
+        // in the first: the request is answered after each pass's pump, as in the window.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            picks::dialogs(app, ui);
+            app.poll_held();
+        });
+        out.textures_delta.clear();
         if let Ok(r) = reply.try_recv() {
             assert_eq!(r["ok"], true, "{r}");
             return;
