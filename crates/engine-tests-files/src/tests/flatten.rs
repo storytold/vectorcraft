@@ -2226,7 +2226,7 @@ fn flattening_keeps_the_paint_of_a_clipping_path_under_a_repeat_copy() {
 /// it after Flatten Transparency outlines the type. The copy flattens with that art when it is in the
 /// same layer as a clip group without paint, or when it multiplies with the art. Otherwise it stays
 /// apart from the art and keeps its opacity. A copy that multiplies over a clip group whose clipping
-/// path paints is not covered here.
+/// path has a stroke is not covered here.
 #[test]
 fn flattening_keeps_the_clipped_art_under_a_repeat_copy() {
     use vectorcraft_doc::Appearance;
@@ -2242,6 +2242,7 @@ fn flattening_keeps_the_clipped_art_under_a_repeat_copy() {
         ("clip group", false, 2, multiply, 3),
         ("clip group", true, 2, normal, 2),
         ("clip group", true, 1, normal, 2),
+        ("clip group", true, 2, multiply, 3),
         ("stroke", false, 2, normal, 2),
         ("stroke", false, 2, multiply, 3),
         ("stroke", true, 2, normal, 2),
@@ -2362,14 +2363,24 @@ fn preserve_alpha_keeps_a_clipping_path_that_shows_through_flat_art() {
     }
 }
 
-/// A clipping layer under art that knocks out part of its paint flattens with `preserveAlpha` too.
+/// A clipping layer under art that knocks out part of its paint flattens with `preserveAlpha` too, also
+/// when that art knocks out art of the layer.
 #[test]
 fn preserve_alpha_flattens_a_clipping_path_under_knockout_art() {
     let _settings = settings_lock();
-    for (case, shaped) in [("knockout shape", true), ("Knockout Off group", false)] {
+    for (case, shaped, over_art) in [
+        ("knockout shape", true, false),
+        ("Knockout Off group", false, false),
+        ("knockout shape over art of the layer", true, true),
+        ("Knockout Off group over art of the layer", false, true),
+    ] {
         let (mut s, holder) = painted_clip_under_a_square("fill");
         s.edit("Art on a knockout page", |d, _| {
             d.page_knockout = true;
+            if over_art {
+                let art = solid_art(d, Rect::new(90.0, 70.0, 200.0, 90.0), "#0000ff", 1.0);
+                d.node_mut(holder).unwrap().children_mut().unwrap().push(Arc::new(art));
+            }
             let group_id = d.alloc_id();
             let children = Arc::make_mut(&mut d.layers[2]).children_mut().unwrap();
             if shaped {
@@ -2389,8 +2400,9 @@ fn preserve_alpha_flattens_a_clipping_path_under_knockout_art() {
         assert!(!node(&s, holder.0).clips(), "{case}: the clipping path flattens with the layer's art");
 
         let after = picture(&s);
-        // The red clip fill and blue clipped art away from the square keep their colors.
-        for p in [Point::new(80.5, 55.5), Point::new(50.5, 80.5)] {
+        // The red clip fill and blue clipped art away from the square keep their colors, and the square
+        // knocks out the fill.
+        for p in [Point::new(80.5, 55.5), Point::new(50.5, 80.5), Point::new(110.5, 65.5)] {
             let (was, is) = (pixel(&before, p), pixel(&after, p));
             for (a, b) in was.into_iter().zip(is) {
                 assert!(a.abs_diff(b) <= 8, "{case}, at {p:?}: {was:?} became {is:?}");
@@ -2577,10 +2589,8 @@ fn clip_group_of(d: &mut vectorcraft_doc::Document, clip: Rect, color: Option<&s
 /// See-through art on top, in a clip group whose clipping path reaches over a filled clip group beside
 /// it, does not cover that fill or the art in it when the art below both cannot give the flat art a
 /// place under the fill. That is the case when a clip group holds the art below, when a group with
-/// opacity does, and when the only place is above the fill. In the last case the flat art of the
-/// objects under a second filled clip group stays under the fill of that one. That case runs with
-/// `preserveAlpha` off only: with it on, the flat art above the first fill holds the art below that
-/// fill without the fill, and covers it. An isolated group gives the flat art a place under the fill
+/// opacity does. Below two filled clip groups, with art above the first that is apart from both fills,
+/// the art above goes under both. An isolated group gives the flat art a place under the fill
 /// and preserves the topmost art's Multiply blend with the art below.
 #[test]
 fn topmost_art_apart_from_a_filled_clip_does_not_cover_it() {
@@ -2594,6 +2604,7 @@ fn topmost_art_apart_from_a_filled_clip_does_not_cover_it() {
         ("isolated", true),
         ("isolated", false),
         ("unclipped", false),
+        ("unclipped", true),
     ] {
         let case = format!("art below {below}, preserveAlpha {preserve_alpha}");
         let mut s = session();
@@ -2654,6 +2665,221 @@ fn topmost_art_apart_from_a_filled_clip_does_not_cover_it() {
             }
         }
         assert!(changed(&before, &after) < 0.01, "{case}: the picture changed");
+    }
+}
+
+/// An unstroked rectangle at `bounds` filled with `color`.
+fn solid_art(d: &mut vectorcraft_doc::Document, bounds: Rect, color: &str, opacity: f32) -> Node {
+    let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex(color).unwrap()), Paint::None, 0.0);
+    let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(bounds), look);
+    n.opacity = opacity;
+    n
+}
+
+/// Puts what `make` returns in the first layer of a new document, bottom first.
+fn session_with(make: impl FnOnce(&mut vectorcraft_doc::Document) -> Vec<Arc<Node>>) -> Session {
+    let mut s = session();
+    s.edit("Fixture", |d, _| {
+        let art = make(d);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = art;
+        Ok(())
+    })
+    .unwrap();
+    s
+}
+
+/// Flattens objects `ids` of `s`, of which the preview lists `listed` as affected: those are replaced and
+/// the others stay. The colors at `points` stay the same.
+fn assert_flattens(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_alpha: bool, points: &[(f64, f64)], case: &str) {
+    let before = picture(s);
+    let params = json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha});
+    let mut preview = params.clone();
+    preview["highlight"] = json!("allAffected");
+    let regions = run(s, "flattener.preview", preview)["regions"].clone();
+    let affected: Vec<u64> = regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
+    assert_eq!(affected, listed.iter().map(|id| id.0).collect::<Vec<_>>(), "{case}: the preview");
+
+    let (flat, ..) = flatten(s, params);
+    assert_eq!(flat.len(), 1, "{case}: one piece of flat art");
+    for id in ids {
+        assert_eq!(exists(s, id.0), !listed.contains(id), "{case}: {id:?}");
+    }
+    let after = picture(s);
+    for &(x, y) in points {
+        let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "{case}, at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
+}
+
+/// See-through art over art that is not selected stays over it, and selected art below stays below it.
+/// The topmost art flattens on its own then, with and without a clip group around it. When the art that
+/// is not selected is elsewhere, the selected objects flatten into one piece.
+#[test]
+fn flat_art_does_not_pass_art_between_its_objects_that_is_not_selected() {
+    let _settings = settings_lock();
+    for clipped in [true, false] {
+        for between in [true, false] {
+            for preserve_alpha in [false, true] {
+                let case = format!("clipped {clipped}, art between {between}, preserveAlpha {preserve_alpha}");
+                let mut ids = vec![];
+                let mut s = session_with(|d| {
+                    let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+                    let yellow = if between { Rect::new(60.0, 60.0, 100.0, 100.0) } else { Rect::new(20.0, 140.0, 60.0, 180.0) };
+                    let yellow = solid_art(d, yellow, "#ffe000", 1.0);
+                    let violet = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#8000ff", 0.5);
+                    ids = vec![blue.id, violet.id];
+                    let violet = if clipped { clip_group_of(d, Rect::new(0.0, 0.0, 200.0, 200.0), None, violet) } else { Arc::new(violet) };
+                    vec![Arc::new(blue), Arc::new(yellow), violet]
+                });
+                // On the blue art, the yellow art, the violet art over the blue art, and the violet art.
+                let mut points = vec![(40.0, 40.0), if between { (70.0, 80.0) } else { (40.0, 160.0) }, (110.0, 40.0), (140.0, 80.0)];
+                if preserve_alpha {
+                    // On the violet art over the yellow art. Without `preserveAlpha`, flat art is opaque
+                    // over art that is not selected.
+                    points.push((90.0, 80.0));
+                }
+                let yellow = pixel(&picture(&s), Point::new(70.0, 80.0));
+                let listed = if between { &ids[1..] } else { &ids[..] };
+                assert_flattens(&mut s, &ids, listed, preserve_alpha, &points, &case);
+                assert!(!between || pixel(&picture(&s), Point::new(90.0, 80.0)) != yellow, "{case}: the violet art is over the yellow art");
+            }
+        }
+    }
+}
+
+/// The stroke of a clip group's clipping path shows under see-through art above the group that is
+/// flattened with art below it. When the topmost art is away from the stroke, it flattens with the art
+/// below, under the clip group.
+#[test]
+fn flat_art_stays_over_the_stroke_of_a_clip_group_between_its_objects() {
+    use vectorcraft_doc::Appearance;
+
+    let _settings = settings_lock();
+    for over_stroke in [true, false] {
+        for preserve_alpha in [false, true] {
+            let case = format!("over the stroke {over_stroke}, preserveAlpha {preserve_alpha}");
+            let mut ids = vec![];
+            let mut s = session_with(|d| {
+                let green = solid_art(d, Rect::new(10.0, 70.0, 58.0, 90.0), "#00c000", 1.0);
+                let blue = solid_art(d, Rect::new(75.0, 0.0, 200.0, 200.0), "#0000ff", 1.0);
+                let right = if over_stroke { 200.0 } else { 40.0 };
+                let violet = solid_art(d, Rect::new(0.0, 60.0, right, 100.0), "#8000ff", 0.5);
+                ids = vec![green.id, blue.id, violet.id];
+                let mut group = clip_group_of(d, Rect::new(60.0, 40.0, 120.0, 120.0), None, blue);
+                let red = Appearance::basic(Paint::None, Paint::solid(Color::from_hex("#ff0000").unwrap()), 20.0);
+                let path = &mut Arc::make_mut(&mut group).children_mut().unwrap()[0];
+                Arc::make_mut(path).appearance = red.into();
+                vec![Arc::new(green), group, clip_group_of(d, Rect::new(0.0, 0.0, 200.0, 200.0), None, violet)]
+            });
+            // On the violet art over the paper, the green art, both halves of the stroke, and the blue
+            // art, and on the stroke and the blue art alone.
+            let points = [(5.0, 80.0), (30.0, 80.0), (53.0, 80.0), (65.0, 80.0), (90.0, 80.0), (55.0, 110.0), (90.0, 115.0), (90.0, 105.0)];
+            let listed = if over_stroke { vec![ids[2]] } else { vec![ids[0], ids[2]] };
+            assert_flattens(&mut s, &ids, &listed, preserve_alpha, &points, &case);
+        }
+    }
+}
+
+/// Art in a group with opacity, or in a layer with a Transform effect, below see-through art keeps the
+/// look that the group or layer gives it: the see-through art flattens on its own. In a plain group it
+/// flattens with that art.
+#[test]
+fn flat_art_does_not_leave_the_look_of_a_group_below() {
+    use vectorcraft_doc::{Effect, LayerColor};
+
+    let _settings = settings_lock();
+    for look in ["plain", "opacity", "Transform"] {
+        for preserve_alpha in [false, true] {
+            let case = format!("{look}, preserveAlpha {preserve_alpha}");
+            let mut ids = vec![];
+            let mut s = session();
+            s.edit("Fixture", |d, _| {
+                let blue = solid_art(d, Rect::new(20.0, 20.0, 100.0, 120.0), "#0000ff", 1.0);
+                let violet = solid_art(d, Rect::new(60.0, 40.0, 180.0, 100.0), "#8000ff", 0.5);
+                ids = vec![blue.id, violet.id];
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue)]);
+                if look == "opacity" {
+                    group.opacity = 0.5;
+                }
+                let layer = Arc::make_mut(&mut d.layers[0]);
+                if look == "Transform" {
+                    layer.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true });
+                }
+                layer.children_mut().unwrap().push(Arc::new(group));
+                let mut above = Node::layer(d.alloc_id(), "Above", LayerColor::Preset(1));
+                above.children_mut().unwrap().push(Arc::new(violet));
+                d.layers.push(Arc::new(above));
+                Ok(())
+            })
+            .unwrap();
+            // On the blue art where the effect moves it and where it does not, the violet art over and
+            // beside it, and the paper.
+            let points = [(50.0, 30.0), (50.0, 80.0), (30.0, 80.0), (75.0, 80.0), (110.0, 80.0), (110.0, 30.0), (150.0, 80.0), (10.0, 10.0)];
+            let listed = if look == "plain" { &ids[..] } else { &ids[1..] };
+            assert_flattens(&mut s, &ids, listed, preserve_alpha, &points, &case);
+        }
+    }
+}
+
+/// See-through art over a filled clip group and over art below it leaves that art below the fill when the
+/// flat art keeps its opacity. Without `preserveAlpha`, the three flatten into one piece that has the
+/// fill in it.
+#[test]
+fn flat_art_that_keeps_its_opacity_leaves_art_below_a_fill() {
+    let _settings = settings_lock();
+    for preserve_alpha in [false, true] {
+        let case = format!("preserveAlpha {preserve_alpha}");
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            let blue = solid_art(d, Rect::new(10.0, 20.0, 160.0, 100.0), "#0000ff", 1.0);
+            let red = solid_art(d, Rect::new(80.0, 20.0, 200.0, 100.0), "#ff0000", 0.5);
+            let violet = solid_art(d, Rect::new(20.0, 40.0, 110.0, 80.0), "#8000ff", 0.5);
+            ids = vec![blue.id, red.id, violet.id];
+            vec![Arc::new(blue), clip_group_of(d, Rect::new(60.0, 30.0, 120.0, 90.0), Some("#ffe000"), red), Arc::new(violet)]
+        });
+        // On the blue art, the violet art over it, over the fill and over the red art, the fill, and the
+        // red art.
+        let points = [(140.0, 60.0), (40.0, 60.0), (70.0, 60.0), (100.0, 60.0), (70.0, 35.0), (100.0, 85.0)];
+        let listed = if preserve_alpha { &ids[1..] } else { &ids[..] };
+        assert_flattens(&mut s, &ids, listed, preserve_alpha, &points, &case);
+    }
+}
+
+/// Art that multiplies with art below a filled clip group, in the corner of the clipping path's box
+/// that the path itself does not reach, still multiplies with that art after both flatten.
+#[test]
+fn flat_art_blends_beside_a_round_fill() {
+    let _settings = settings_lock();
+    for preserve_alpha in [false, true] {
+        let case = format!("preserveAlpha {preserve_alpha}");
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            let blue = solid_art(d, Rect::new(10.0, 10.0, 180.0, 160.0), "#80c0ff", 1.0);
+            let red = solid_art(d, Rect::new(90.0, 90.0, 110.0, 110.0), "#ff0000", 0.5);
+            let mut pink = solid_art(d, Rect::new(30.0, 30.0, 62.0, 62.0), "#ff80c0", 1.0);
+            pink.blend = BlendMode::Multiply;
+            ids = vec![blue.id, red.id, pink.id];
+            let mut round = clip_group_of(d, Rect::new(50.0, 50.0, 150.0, 150.0), Some("#ffe000"), red);
+            let path = Arc::make_mut(&mut Arc::make_mut(&mut round).children_mut().unwrap()[0]);
+            let NodeKind::Path { path, .. } = &mut path.kind else { panic!("the clipping path is a path") };
+            *path = craft_geom::shapes::ellipse(Rect::new(50.0, 50.0, 150.0, 150.0));
+            vec![Arc::new(blue), round, Arc::new(pink)]
+        });
+        // On the pink art inside and outside the box of the round path, the blue art, the fill, and the
+        // red art.
+        let points = [(58.0, 58.0), (40.0, 40.0), (20.0, 100.0), (75.0, 100.0), (100.0, 100.0)];
+        let before = picture(&s);
+        flatten(&mut s, json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha}));
+        assert!(!exists(&s, ids[2].0), "{case}: the pink art was flattened");
+        let after = picture(&s);
+        for (x, y) in points {
+            let (was, is) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+            for (a, b) in was.into_iter().zip(is) {
+                assert!(a.abs_diff(b) <= 8, "{case}, at {x}, {y}: {was:?} became {is:?}");
+            }
+        }
     }
 }
 

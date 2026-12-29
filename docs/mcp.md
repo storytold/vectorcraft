@@ -12953,19 +12953,18 @@ outlines while the open document keeps its links. The options are described in
 that they also reach a linked file without transparency is VectorCraft's own rule.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
-removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
-it. When that layer prints, shows or is a template where the clipping layer differs, the clipping layer or a group
-around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
-the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
-layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-The same happens when the clipping path of another clip group or clipping layer that holds art between the two has a fill
-and the topmost art overlaps that fill or art over it. Topmost art apart from them is flattened with the art below when
-the flat art can go in the place of art below the fill. It cannot when that art is all in clip groups or clipping layers
-that do not hold the topmost art, or when their layers print, show or are templates differently.
-It also cannot when a layer or group with opacity, a blend mode, an opacity mask or effects holds only one of the two, or
-when an isolated one holds only the topmost art. An isolated layer or group around art below allows it, unless art in it
-above that place blends with the art behind it, or some of the art has to stay in its own layer. When the flat art has no
-place below the fill, the topmost art is flattened on its own as above.
+removed. The flat art of a group goes in the place of the topmost of its objects where all of them look the same. An
+object does not pass art that it overlaps and that is not a target, nor the fill, stroke or type frame of a clipping path
+that it overlaps, and it does not leave or enter a clip group, a clipping layer, or a layer or group with opacity, a blend
+mode, an opacity mask, effects, a fill or a stroke, except that flat art of clipped objects can go outside their clipping
+path. The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
+blends with the art below it stays with that art in an isolated layer or group. Without `preserveAlpha`, the flat art has
+the fills of the clipping paths around its objects in it, so it can go over them. When a group has no such place, the
+topmost objects that have one flatten together, drawn over the fills and over the art below in the same kind of layer as
+its own layers draw it (over nothing with `preserveAlpha`), and the others are flattened on their own. Objects over a fill
+or over art in its clip group or clipping layer flatten apart from the rest when that gives the topmost object a place
+below the fill. Flat art over a stroke or type frame of a clipping path, or over a look of a layer or group, that it does
+not have in it keeps its opacity, unless one of its objects blends or knocks out.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a

@@ -53,6 +53,7 @@ mod commands;
 mod compose;
 mod files;
 mod options;
+mod place;
 mod presets;
 mod reach;
 mod report;
