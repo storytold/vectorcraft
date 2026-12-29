@@ -2941,6 +2941,8 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
 
     let mut visits = 2 * effects::MAX_IMAGE_DRAWS + 1;
     visit(out, art, left, MAX_DEPTH, &mut visits, &mut Vec::new()).unwrap_or(u64::MAX)
+}
+
 /// The member of `group`, the images of `n` ([`effects::placed_image_group`]), whose image has nothing
 /// under it: `n` isolates its blending, casts no shadow or glow under the group, and has one member,
 /// whose image is placed once.

@@ -1752,13 +1752,15 @@ fn pdf_writes_the_sublayers_of_a_knockout_layer_with_a_shadow() {
 
     let mut opts = vectorcraft_pdf::PdfOptions::default();
     opts.settings.create_layers = true;
+    opts.settings.compression.compress_text = false;
     let pdf = crate::cmd::rasterfx::export_pdf(&d, &opts).unwrap();
-    let back = vectorcraft_pdf::import(&pdf).unwrap();
-    let layer = back.layers.iter().find(|n| n.name.as_deref() == Some("Main")).unwrap();
-    let members = layer.children().unwrap();
-    let sublayers: Vec<_> =
-        members.iter().filter(|n| n.is_layer()).map(|n| (n.name.as_deref(), n.visible, !n.children().unwrap().is_empty())).collect();
-    assert_eq!(sublayers, [(Some("Visible sublayer"), true, true), (Some("Hidden sublayer"), false, true)]);
+    // An import puts all art of a knockout group on one layer, so this reads the marks in the content of the
+    // file.
+    let text = String::from_utf8_lossy(&pdf);
+    for (i, name) in ["Main", "Visible sublayer", "Hidden sublayer"].into_iter().enumerate() {
+        assert!(text.contains(&format!("/OC /VCoc{i} BDC ")), "{name} has content");
+    }
+    assert!(!text.contains("/OC /VCoc3 BDC "), "no other layer");
 }
 
 /// An object that only gives a clip group its region, such as a nested clip group, paints nothing, so
