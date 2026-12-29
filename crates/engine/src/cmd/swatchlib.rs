@@ -867,6 +867,15 @@ pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     names.ok_or_else(|| bad(cmd, "`names` must be a list of names"))
 }
 
+/// [`names_param`] for names that older versions recorded without checking them: a saved step leaves out
+/// what is not a list of strings, and the entries of the list that are not strings.
+pub(super) fn recorded_names(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    if !crate::cmd::is_reading_saved_step() {
+        return names_param(p, cmd);
+    }
+    Ok(p["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect())
+}
+
 fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<SwatchLibrary>)> {
     let key = text_param(p, "library", cmd)?.ok_or_else(|| bad(cmd, "missing `library` (see swatch.library.list)"))?;
     library(s, key).ok_or_else(|| bad(cmd, format!("no swatch library `{key}` (see swatch.library.list)")))
