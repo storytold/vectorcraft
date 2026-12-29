@@ -23,7 +23,9 @@ use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle,
 use vectorcraft_render::effects;
 
 use super::paint::expands;
-use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, str_param, switch_or, unique_name};
+use super::{
+    CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, recorded_switch_or, str_param, switch_or, unique_name,
+};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -789,8 +791,6 @@ fn style_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_set_options(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(on) = p.get("overrideCharColor").and_then(Value::as_bool) {
-        s.prefs.override_char_color = on;
-    }
+    s.prefs.override_char_color = recorded_switch_or(p, "overrideCharColor", s.prefs.override_char_color, "graphicStyle.setOptions")?;
     Ok(json!({ "overrideCharColor": s.prefs.override_char_color }))
 }

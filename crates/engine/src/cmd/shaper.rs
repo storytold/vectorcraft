@@ -3,7 +3,8 @@
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, f64_or, has_doc, id_param, number_or, object_param, point_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, f64_or, has_doc, id_param, number_or, object_param, point_param,
+    recorded_switch_or,
 };
 use craft_geom::{FillRule, PathData, Point, Rect, Shape as _};
 use craft_pathops as po;
@@ -861,7 +862,7 @@ fn outline_at(d: &Document, selection: &vectorcraft_doc::Selection, point: Point
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let point = point_param(p, "point").filter(|p| finite(*p)).ok_or_else(|| bad("shaper.select", "missing point"))?;
     let st = s.doc()?;
-    let source = bool_or(p, "source", false);
+    let source = recorded_switch_or(p, "source", false, "shaper.select")?;
     let tolerance = number_or(p, "tolerance", 3.0, "shaper.select")?;
     if !tolerance.is_finite() || !(0.0..=1000.0).contains(&tolerance) {
         return Err(bad("shaper.select", "invalid tolerance"));

@@ -13,8 +13,8 @@ use super::panelcmds::artboard_at;
 use super::pathops::{hairline_slivers, sliver_width, unmeasured_warning};
 use super::wand::{fill_of, stroke_of};
 use super::{
-    CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, f64_req, has_doc, has_selection, index_opt,
-    number_or, ok, switch_or, text_param,
+    CommandSpec, Result, Session, bad, checked_id, checked_ids_param, cmd, color_value, f64_req, has_doc, has_selection, index_opt, number_or, ok,
+    recorded_switch_or, switch_or, text_param,
 };
 use crate::{DocState, LastSelectionCommand};
 
@@ -1365,10 +1365,11 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
     // `add: true` is the older spelling of mode add.
+    let add = recorded_switch_or(p, "add", false, C)?;
     let mode = match text_param(p, "mode", C)? {
         Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
         Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
-        None if bool_or(p, "add", false) => "add",
+        None if add => "add",
         None => "set",
     };
     let handles = switch_or(p, "directionHandles", false, C)?;

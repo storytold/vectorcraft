@@ -59,6 +59,12 @@ pub fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool>
     }
 }
 
+/// [`switch_or`] for a switch that older versions recorded without checking it: while a saved step
+/// plays ([`reading_saved_step`]), any value that is not true or false reads as `default`.
+pub fn recorded_switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    if SAVED_STEP.get() { Ok(p.get(key).and_then(Value::as_bool).unwrap_or(default)) } else { switch_or(p, key, default, cmd) }
+}
+
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
 /// included, is an error: "`{key}` must be a string".
 pub fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
@@ -129,6 +135,21 @@ mod tests {
         assert_eq!(trimmed_param(&p, "missing", C).unwrap(), None);
         for key in ["none", "count"] {
             assert!(message(trimmed_param(&p, key, C)).contains(&format!("`{key}`")), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_switch_of_another_type_is_refused_except_in_a_saved_step() {
+        let p = json!({"on": true, "off": false, "text": "true", "count": 1, "none": null});
+        for default in [false, true] {
+            assert!(recorded_switch_or(&p, "on", default, C).unwrap());
+            assert!(!recorded_switch_or(&p, "off", default, C).unwrap());
+            assert_eq!(recorded_switch_or(&p, "missing", default, C).unwrap(), default);
+            for key in ["text", "count", "none"] {
+                assert!(message(recorded_switch_or(&p, key, default, C)).contains(&format!("`{key}`")), "{key}");
+                assert_eq!(reading_saved_step(true, || recorded_switch_or(&p, key, default, C)).unwrap(), default, "{key}");
+            }
+            assert!(reading_saved_step(true, || recorded_switch_or(&p, "on", default, C)).unwrap());
         }
     }
 

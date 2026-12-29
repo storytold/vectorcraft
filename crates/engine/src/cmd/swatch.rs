@@ -325,7 +325,7 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Opt
             None => Err(bad(cmd, format!("no pattern `{name}`"))),
         };
     }
-    let keeps = optional_swatch_text(p, "mode", cmd)?.is_some() || bool_or(source, "keepModel", bool_or(p, "keepModel", false));
+    let keeps = optional_swatch_text(p, "mode", cmd)?.is_some() || bool_or(source, "keepModel", switch_or(p, "keepModel", false, cmd)?);
     if keeps { paint_from(s, &keeping_model(source)) } else { paint_from(s, source) }
 }
 

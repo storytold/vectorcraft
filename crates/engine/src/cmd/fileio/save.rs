@@ -21,7 +21,7 @@ use vectorcraft_render::effects::stroke::{
 };
 
 use super::super::links::{LinkBase, LinkPaths};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param, switch_or};
 use super::load::{WrittenFile, load_source_with};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, LossySource, file_stem, format, format_for_name, is_loss_of,
@@ -317,6 +317,15 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
                 o.iter().filter(|(k, v)| !v.is_null() && k.as_str() != "path" && reads_option(format, k)).map(|(k, v)| (k.clone(), v.clone())),
             );
         }
+    }
+    // A saved step's value of another type is the default. The document remembers the options, and a
+    // later save refuses such a value.
+    if let Some(v) = given.get_mut(if format.id == "eps" { "selectedOnly" } else { "separateArtboards" })
+        && !v.is_null()
+        && !v.is_boolean()
+        && crate::cmd::is_reading_saved_step()
+    {
+        *v = json!(false);
     }
     let use_remembered = match p.get("useRememberedOptions") {
         None | Some(Value::Bool(true)) => true,
@@ -895,8 +904,13 @@ impl<W: std::io::Write> std::io::Write for StopsWhenCancelled<W> {
 /// The artboards a native or `.ai` save also writes to files of their own: with
 /// `separateArtboards`, those `range` names (default all).
 fn separate_boards(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Vec<usize>> {
-    // A legacy .ai file is a file per artboard already.
-    if !is_native(f) || f.id == "eps" || !bool_or(p, "separateArtboards", false) || super::legacy_ai::wanted(cmd, f, p)? {
+    // A legacy .ai file is a file per artboard already, and doesn't read the switch.
+    if !is_native(f) || f.id == "eps" || super::legacy_ai::wanted(cmd, f, p)? {
+        return Ok(vec![]);
+    }
+    // A null option counts as left out, as in the other options of a save.
+    let separate = !matches!(p.get("separateArtboards"), Some(Value::Null)) && switch_or(p, "separateArtboards", false, cmd)?;
+    if !separate {
         return Ok(vec![]);
     }
     let range = crate::cmd::text_param(p, "range", cmd)?.filter(|r| !r.trim().is_empty()).map(str::to_string);

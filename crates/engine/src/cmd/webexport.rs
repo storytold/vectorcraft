@@ -25,7 +25,7 @@ use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
 
 use super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has_doc, str_param, switch_or, text_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 
 mod markup;
 mod output;
@@ -1517,6 +1517,7 @@ fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, Strin
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const P: &str = "document.exportForWeb.preview";
+    let image = recorded_switch_or(p, "image", false, P)?;
     let settings = s.web_settings(p).map_err(|e| bad(P, e))?;
     let kbps = f64_or(p, "kbps", 56.6);
     if !(kbps.is_finite() && kbps > 0.0) {
@@ -1540,7 +1541,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         out["mappedToTransparent"] = o.mapped.iter().map(|c| json!(hex(*c))).collect();
     }
-    if bool_or(p, "image", false) {
+    if image {
         out["dataBase64"] = json!(vectorcraft_format::base64_encode(&o.bytes));
     }
     Ok(out)
@@ -2043,7 +2044,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     const S: &str = "webExport.settings";
-    let base = if bool_or(p, "reset", false) { WebSettings::default() } else { s.last_web_settings() };
+    let base = if recorded_switch_or(p, "reset", false, S)? { WebSettings::default() } else { s.last_web_settings() };
     let next = s.web_settings_over(&base, p).map_err(|e| bad(S, e))?;
     next.output_settings.check_kept(p).map_err(|e| bad(S, e))?;
     if p.as_object().is_some_and(|o| !o.is_empty()) {

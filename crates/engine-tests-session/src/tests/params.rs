@@ -1940,6 +1940,118 @@ fn saved_selection_edits_refuse_a_non_list() {
     assert_eq!(s.doc().unwrap().history.undo.len(), before);
 }
 
+/// A switch that is not true or false is refused with an error that names its key, and is not read as its
+/// default. The document, the preferences and the undo history stay as they were.
+#[test]
+fn a_switch_that_is_not_true_or_false_is_refused_not_read_as_its_default() {
+    let (mut s, id) = square();
+    let font = |family: &str| json!({ "family": family });
+    let cases: [(&str, Value, &str); _] = [
+        ("assets.add", json!({"ids": [id]}), "multiple"),
+        ("brush.addFromLibrary", json!({"library": "arrows", "name": "Double Arrow"}), "apply"),
+        ("symbol.addFromLibrary", json!({"library": "basic shapes"}), "place"),
+        ("charStyle.apply", json!({"name": "[Normal Character Style]"}), "clearOverrides"),
+        ("dataset.update", json!({}), "all"),
+        ("document.exportForWeb.preview", json!({"format": "png24"}), "image"),
+        ("document.pdfSettings", json!({}), "includeDocument"),
+        ("file.print", json!({}), "forPrinter"),
+        ("file.saveCopy", json!({"format": "ai"}), "separateArtboards"),
+        ("file.saveCopy", json!({"format": "vectorcraft"}), "separateArtboards"),
+        ("file.saveCopy", json!({"format": "eps"}), "selectedOnly"),
+        ("graphicStyle.setOptions", json!({}), "overrideCharColor"),
+        ("links.findFiles", json!({}), "stop"),
+        ("links.relink", json!({"path": "missing.png"}), "copy"),
+        ("print.tiling.set", json!({}), "reset"),
+        ("select.anchorsMany", json!({"items": []}), "add"),
+        ("select.globalEdit", json!({}), "size"),
+        ("select.globalEditOptions", json!({}), "appearance"),
+        ("select.globalEditOptions", json!({}), "includeCanvas"),
+        ("shaper.select", json!({"point": [50, 50]}), "source"),
+        ("text.findFontFiles", json!({}), "stop"),
+        ("text.fonts", json!({}), "selectionOnly"),
+        ("text.replaceFont", json!({"from": font("Source Serif 4"), "to": font("Source Sans 3")}), "selectionOnly"),
+        ("variable.lock", json!({}), "locked"),
+        ("webExport.settings", json!({}), "reset"),
+    ];
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap(), st.global_edit.is_some())
+    };
+    let before = state(&s);
+    let mut wrong = vec![];
+    for (command, params, key) in cases {
+        for value in [json!("true"), json!(1)] {
+            let mut params = params.clone();
+            params[key] = value;
+            match s.execute(command, &params) {
+                Err(EngineError::BadParams { msg, .. }) if msg.contains(&format!("`{key}`")) => {}
+                other => wrong.push(format!("{command} {params}: {other:?}")),
+            }
+            if state(&s) != before {
+                wrong.push(format!("{command} {params}: the refused call changed something"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A step that an older version recorded with a switch that is not true or false plays with the default.
+#[test]
+fn a_saved_switch_that_is_not_true_or_false_plays_as_an_omitted_one() {
+    for value in [json!("false"), json!(0), Value::Null] {
+        let (mut s, _) = square();
+        // Without `locked` the command turns the lock on.
+        assert_eq!(s.replay("variable.lock", &json!({"locked": value})).unwrap(), json!({"locked": true}), "{value}");
+        assert!(s.doc().unwrap().doc.variables.locked, "{value}");
+    }
+}
+
+/// Steps of a recorded batch play with the default of such a switch, the steps that change nothing included.
+#[test]
+fn a_saved_batch_plays_a_query_with_a_switch_that_is_not_true_or_false() {
+    let (mut s, _) = square();
+    let steps = json!([
+        {"command": "webExport.settings", "params": {"reset": "false"}},
+        {"command": "text.fonts", "params": {"selectionOnly": "false"}},
+        {"command": "document.pdfSettings", "params": {"includeDocument": 0}},
+        {"command": "variable.lock", "params": {"locked": "false"}}
+    ]);
+    let batch = json!({ "commands": steps });
+    assert!(s.execute("command.batch", &batch).is_err());
+    assert!(!s.doc().unwrap().doc.variables.locked);
+    s.replay("command.batch", &batch).unwrap();
+    assert!(s.doc().unwrap().doc.variables.locked);
+}
+
+/// The document remembers the default of a saved step's `separateArtboards` that is not true or false, so the
+/// next save without options works.
+#[test]
+fn a_save_after_a_saved_step_with_a_wrong_separate_artboards_works() {
+    let (mut s, _) = square();
+    let dir = std::env::temp_dir().join(format!("vc-separate-artboards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("square.vectorcraft");
+    s.replay("file.saveAs", &json!({"path": path, "separateArtboards": "false"})).unwrap();
+    assert_eq!(s.doc().unwrap().save_options.get("separateArtboards"), Some(&json!(false)));
+    s.execute("document.save", &json!({})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A null option of a save counts as left out. A legacy `.ai` save does not read `separateArtboards`, so it
+/// accepts any value.
+#[test]
+fn a_save_accepts_a_null_switch_and_a_switch_it_does_not_read() {
+    let (mut s, _) = square();
+    for params in [
+        json!({"format": "vectorcraft", "separateArtboards": null}),
+        json!({"format": "eps", "options": {"selectedOnly": null}}),
+        json!({"format": "ai", "aiVersion": "7", "separateArtboards": "true"}),
+    ] {
+        let saved = s.execute("file.saveCopy", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert!(saved["dataBase64"].as_str().is_some_and(|data| data.len() > 100), "{params}: {saved}");
+    }
+}
+
 /// A saved step recorded with a null for one of these params plays as if the key was left out.
 #[test]
 fn a_saved_null_text_or_list_plays_as_an_omitted_one() {

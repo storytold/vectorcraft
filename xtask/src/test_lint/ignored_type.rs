@@ -1,13 +1,14 @@
 //! The `ignored-type` rule: a command param of another type that counts as left out.
 //!
-//! `str_param(p, "axis").unwrap_or("vertical")` and `p.get("size").and_then(Value::as_f64).unwrap_or(12.0)`
-//! give the default for `{"axis": 5}` and `{"size": "12 pt"}` as they do for `{}`, so the command does
-//! something other than it was asked and answers that all went well. `text_param`, `number_or`,
-//! `switch_or`, `index_opt` and `choice` give an error for a value of another type.
+//! `str_param(p, "axis").unwrap_or("vertical")`, `p.get("size").and_then(Value::as_f64).unwrap_or(12.0)` and
+//! `bool_or(p, "copy", false)` give the default for `{"axis": 5}`, `{"size": "12 pt"}` and `{"copy": "true"}`
+//! as they do for `{}`, so the command does something other than it was asked and answers that all went
+//! well. `text_param`, `number_or`, `switch_or`, `index_opt` and `choice` give an error for a value of
+//! another type.
 //!
-//! In the code of the commands that ships, the rule reports a `str_param` with a literal key, and a `get`
-//! with a literal key on `p` or `params` that an `and_then(Value::as_…)` reads, when the result goes to a
-//! fallback (`unwrap_or`, `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without
+//! In the code of the commands that ships, the rule reports a `bool_or` with a literal key on `p` or
+//! `params`. It also reports a `str_param` with a literal key, and a `get` with a literal key on `p` or
+//! `params` that an `and_then(Value::as_…)` reads, when the result goes to a fallback (`unwrap_or`, `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without
 //! an error. It checks explicit `None` arms (including alternatives) and otherwise checks a wildcard
 //! arm. When a `None` arm with a guard returns an error, it goes on to the arms after it. The rule follows adapters such as `map` and
 //! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns
@@ -69,6 +70,12 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
     let arguments = arguments(m, at);
     let (from, key, typed) = match (name, method, arguments.as_slice()) {
         ("str_param", false, [_, key]) => (at, *key, true),
+        // The default is an argument, so the call itself is the fallback.
+        ("bool_or", false, [params, key, _]) if is_params(m, *params) => {
+            let key = literal(m, *key)?;
+            let end = matching(m, skip_ws(m, at + name.len()))?;
+            return Some(Read { at, key, fallback: Some(end) });
+        }
         ("get", true, [key]) => {
             let (from, to) = receiver(m, at);
             if !matches!(m[from..to].trim_ascii(), b"p" | b"params") {
@@ -265,10 +272,6 @@ fn reads_type(argument: &[u8]) -> bool {
 /// through counts too. A call that only tells whether the param was given (`given(p, "size").is_some()`)
 /// does not.
 fn refusing(m: &[u8], at: usize) -> bool {
-    let is_params = |span: Span| {
-        let (from, to) = unborrowed(m, span);
-        matches!(&m[from..to], b"p" | b"params")
-    };
     let mut open = enclosing_open(m, at);
     while let Some(from) = open.filter(|&from| m[from] == b'[') {
         let before = m[..from].trim_ascii_end();
@@ -286,7 +289,13 @@ fn refusing(m: &[u8], at: usize) -> bool {
         return false;
     }
     let name = m[..open].iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
-    (&m[name..open] == b"get" && is_params(receiver(m, name))) || split_args(m, open + 1, close).into_iter().any(is_params)
+    (&m[name..open] == b"get" && is_params(m, receiver(m, name))) || split_args(m, open + 1, close).into_iter().any(|span| is_params(m, span))
+}
+
+/// Whether the expression is `p` or `params`, borrowed or not.
+fn is_params(m: &[u8], span: Span) -> bool {
+    let (from, to) = unborrowed(m, span);
+    matches!(&m[from..to], b"p" | b"params")
 }
 
 /// Whether the function around `read` gives the same key to another call, which can refuse the value. A
@@ -327,6 +336,10 @@ mod tests {
             "    let out = str_param(p, \"which\") != Some(\"in\");",
             "    let named = str_param(p, \"name\").is_some();",
             "    if str_param(p, \"name\").is_none() { note(\"give a name\"); }",
+            "    let copy = bool_or(p, \"copy\", false);",
+            "    let copy = !super::bool_or(&params, \"copy\", s.prefs.copies(&[1, 2]));",
+            "    let given = p.get(\"copy\").is_some();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let keeps = bool_or(source, \"keepModel\", bool_or(p, \"keepModel\", false));",
             "    let name = str_param(p, \"name\")\n        .map(str::trim)\n        .filter(|n| !n.is_empty())\n        .unwrap_or(\"New Symbol\");",
             "    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
             "    let size = p.get(\"size\").filter(|v| !v.is_null()).and_then(serde_json::Value::as_f64).map_or(12.0, f64::abs);",
@@ -366,6 +379,7 @@ mod tests {
         }
         // Neither read refuses the value for the other.
         assert_eq!(in_command("    if str_param(p, \"name\").is_none() {}\n    str_param(p, \"name\").unwrap_or(\"A\");"), 2);
+        assert_eq!(in_command("    if bool_or(p, \"copy\", false) {}\n    bool_or(p, \"copy\", false);"), 2);
     }
 
     #[test]
@@ -396,6 +410,10 @@ mod tests {
             "    match str_param(p, \"axis\") { Some(_) => Ok(x), None => { if report { note(); } Err(bad(C, \"axis\")) } }",
             "    match str_param(p, \"axis\") { Some(_) => Ok(x), None => { note(); return Err(bad(C, \"axis\")) } }",
             "    match text_param(p, \"key\", C)? {\n        None => Ok(all),\n        Some(k) => one(k),\n    }",
+            "    let copy = switch_or(p, \"copy\", false, C)?;",
+            "    check_switches(p, &[\"copy\", \"big\"], C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let copy = bool_or(p, key, false);",
+            "    let copy = bool_or(entry, \"copy\", false);",
             "    let first = p.get(\"names\").and_then(first_name).unwrap_or(\"A\");",
             // The value of a stored object, and a key that is no literal.
             "    let size = saved.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",

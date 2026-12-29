@@ -21,7 +21,7 @@ use super::super::flatten::{
     flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::links::LinkBase;
-use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
+use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
 use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption, file_name};
@@ -440,7 +440,8 @@ pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
 
 fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
     check_editable_scope(doc, p)?;
-    if saving && bool_or(p, "selectedOnly", false) {
+    // A null option of a save counts as left out.
+    if saving && !matches!(p.get("selectedOnly"), Some(Value::Null)) && switch_or(p, "selectedOnly", false, C)? {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
     }
     Ok(())

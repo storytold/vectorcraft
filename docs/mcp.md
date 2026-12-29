@@ -5795,6 +5795,17 @@ word or type, `path.setHandle` without `proportional` moves the outgoing handle 
 and `perspective.transform` use the active plane when `plane` is not a string. The other `perspective.*` commands refuse such a
 `plane` in a saved step too; a null there still counts as omitted.
 
+These commands refuse a string, a number, an explicit null or another value that is not true or false with
+`` `multiple` must be true or false ``, naming the key, and change nothing: `multiple` in `assets.add`, `apply` in
+`brush.addFromLibrary`, `place` in `symbol.addFromLibrary`, `clearOverrides` in `charStyle.apply` and `paraStyle.apply`,
+`all` in `dataset.update`, `locked` in `variable.lock`, `image` in `document.exportForWeb.preview`, `reset` in
+`webExport.settings` and `print.tiling.set`, `includeDocument` in `document.pdfSettings`, `forPrinter` in `file.print`,
+`overrideCharColor` in `graphicStyle.setOptions`, `stop` in `links.findFiles` and `text.findFontFiles`, `copy` in
+`links.relink`, `add` in `select.anchorsMany`, `appearance`, `size` and `includeCanvas` in `select.globalEditOptions` and
+when `select.globalEdit` starts, `source` in `shaper.select`, and `selectionOnly` in `text.fonts` and `text.replaceFont`.
+The `separateArtboards` option of a save and the `selectedOnly` option of an EPS save are checked in the same way, but
+there a null counts as left out. A saved step with such a value plays with the default.
+
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with
 `` `size` must be a number, not true ``, and a `tracking` that is neither a number nor a number written as a string
 (`"20"`) with `` `tracking` must be a number, not false ``. It and `text.setRangeStyle` refuse a `font` or `style` that is not a string

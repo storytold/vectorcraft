@@ -18,7 +18,7 @@ use super::fileio::HiddenArtwork;
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_switch_or, str_param, switch_or};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -2612,7 +2612,7 @@ fn text(d: &Document, id: NodeId) -> Option<&vectorcraft_doc::TextObject> {
 }
 
 fn fonts(s: &mut Session, p: &Value) -> Result<Value> {
-    if bool_or(p, "selectionOnly", false) {
+    if recorded_switch_or(p, "selectionOnly", false, "text.fonts")? {
         let selected = s.doc()?.selection.objects.clone();
         font_inventory(s, Some(&selected))
     } else {
@@ -2634,7 +2634,7 @@ impl Session {
     /// List text currently unavailable to a Replace Font request in its original selection.
     pub fn skipped_font_ids(&self, params: &Value, selected: Option<&[NodeId]>) -> Result<Vec<NodeId>> {
         let (family, style) = font_param(params, "from", "text.replaceFont")?;
-        let selection_only = bool_or(params, "selectionOnly", false);
+        let selection_only = switch_or(params, "selectionOnly", false, "text.replaceFont")?;
         let in_scope = ReplaceScope::read(self, selection_only, selected)?;
         let uses = |t: &TextObject| {
             t.runs.iter().any(|r| {
@@ -2835,7 +2835,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     // the opacity masks of the objects in scope, and in the art of the symbols and patterns in
     // scope (all of them and the graph designs, or those the selection shows), changes too, unless
     // it, a group around it in the art or the object whose mask holds it is hidden or locked.
-    let selection_only = bool_or(p, "selectionOnly", false);
+    let selection_only = recorded_switch_or(p, "selectionOnly", false, C)?;
     let uses = |t: &TextObject| t.runs.iter().any(|r| matches(&r.style));
     // Whether a run of `t` changes.
     let changes = |t: &TextObject| t.runs.iter().any(|r| new_style(&r.style).is_some());

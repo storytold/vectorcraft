@@ -607,7 +607,7 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{
-    f64_req, finite_numbers, list_param, number_or, switch_or, text_or_null, text_param, texts_param, trimmed_param,
+    f64_req, finite_numbers, list_param, number_or, recorded_switch_or, switch_or, text_or_null, text_param, texts_param, trimmed_param,
 };
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
@@ -638,6 +638,9 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     }
     Ok(())
 }
+/// The true or false `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_switches`]) and for values it made itself. A command reads its own params with [`switch_or`], or with
+/// [`recorded_switch_or`] when it didn't refuse other values before.
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }

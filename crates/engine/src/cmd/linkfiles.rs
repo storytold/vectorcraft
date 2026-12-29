@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, bool_or, cmd, ids_param};
+use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, ids_param, recorded_switch_or};
 
 /// The most linked files one search looks for.
 const MAX_LINKS: usize = 1_000;
@@ -170,7 +170,7 @@ pub(super) fn seconds_param(p: &Value, cmd: &str) -> Result<f64> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.findFiles";
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    if bool_or(p, "stop", false) {
+    if recorded_switch_or(p, "stop", false, C)? {
         if let Some(l) = &s.link_search {
             l.search.stop();
         }

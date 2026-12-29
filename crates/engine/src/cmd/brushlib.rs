@@ -25,7 +25,7 @@ use super::clipboard::resources::{Imported, SwatchChoices};
 use super::patterncmds::add_pattern;
 use super::swatchlib::names_param;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_switch_or, str_param};
 
 /// The extension of saved brush libraries: native documents.
 pub const BRUSHES_EXT: &str = vectorcraft_format::EXTENSION;
@@ -1349,7 +1349,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|n| seen.insert(n.clone()));
-    let apply = bool_or(p, "apply", false);
+    let apply = recorded_switch_or(p, "apply", false, C)?;
     if apply && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no brushes to apply", lib.name)));
     }
