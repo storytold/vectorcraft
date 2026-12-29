@@ -7,7 +7,7 @@ use craft_geom::Homography;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
-use super::warp::{map_bent, map_nonlinear, mapped_anchors};
+use super::warp::{map_bent, map_nonlinear, mapped_anchors, nonlinear_anchors};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
@@ -378,10 +378,36 @@ impl Plane {
         let mut out = n.clone();
         for (index, c) in out.children_mut().into_iter().flatten().enumerate() {
             let c = Arc::make_mut(c);
-            let drawn = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || c.extras().clip_pieces;
-            if index == 0 && drawn { self.draw_pieces(c) } else { self.mark(c) }
+            if index == 0 && Self::draws_clip(c) { self.draw_pieces(c) } else { self.mark(c) }
         }
         out
+    }
+
+    /// Does [`Self::with_drawn_clip`] draw `clip`, the first member of its group, instead of marking it?
+    fn draws_clip(clip: &Node) -> bool {
+        matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_pieces
+    }
+
+    /// The anchors of the paths that [`Self::move_shape`] makes of `n`.
+    fn shape_anchors(&self, n: &Node) -> usize {
+        match &n.kind {
+            NodeKind::Path { path, .. } => nonlinear_anchors(path, self.piece),
+            NodeKind::Compound { children, .. } => children.iter().map(|c| self.shape_anchors(c)).fold(0, usize::saturating_add),
+            _ => 0,
+        }
+    }
+
+    /// The anchors of the paths that [`Self::draw_pieces`] makes of `n`.
+    fn piece_anchors(&self, n: &Node) -> usize {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return self.shape_anchors(n);
+        }
+        n.children().into_iter().flatten().map(|c| self.piece_anchors(c)).fold(0, usize::saturating_add)
+    }
+
+    /// The anchors of the clipping path that [`Self::with_drawn_clip`] makes for `n`.
+    fn clip_anchors(&self, n: &Node) -> usize {
+        n.children().and_then(|c| c.first()).filter(|c| Self::draws_clip(c)).map_or(0, |c| self.piece_anchors(c))
     }
 }
 
@@ -592,6 +618,23 @@ impl Warper<'_> {
             used
         });
         prepaid == count || PlacementBudget::reserve(count - prepaid)
+    }
+
+    /// Is there room for the `anchors` of the paths that [`Self::plane`] is about to make, in a
+    /// placement budget that counts anchors? `reserved` are already paid for. The budget refuses paths
+    /// that do not fit before they are made, and takes nothing here: mapping the paths reserves them.
+    fn has_plane_room(&self, anchors: impl FnOnce(&Plane) -> usize, reserved: usize) -> bool {
+        let Some(plane) = self.plane.as_ref().filter(|_| placement_counts_anchors()) else { return true };
+        let fits = anchors(plane) <= PlacementBudget::left().saturating_add(reserved);
+        if !fits {
+            PlacementBudget::refuse();
+        }
+        fits
+    }
+
+    /// What is left of [`Self::prepaid`].
+    fn prepaid_left(&self) -> usize {
+        self.prepaid.map_or(0, Cell::get)
     }
 }
 
@@ -872,6 +915,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         if w.options.distort_appearance
             && let Some(bake) = w.hooks.piece_group_effects
         {
+            if !w.has_plane_room(|plane| plane.piece_anchors(&pieces), before - PlacementBudget::left()) {
+                return None;
+            }
             plane.draw_pieces(&mut pieces);
             // The solid that a 3D effect builds comes between the geometry effects around it. Without
             // one, they all reshape the flat pieces.
@@ -885,6 +931,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
     // the envelope bends it, as the page shows it.
+    if !w.has_plane_room(|plane| plane.shape_anchors(n), w.prepaid_left()) {
+        return None;
+    }
     // The plane takes the triangle that clips an image piece along with the image.
     let drawn = w.plane.and_then(|plane| {
         let shown = w.shown.and_then(|corners| plane.triangle(corners));
@@ -923,6 +972,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
     if w.clip_paint_bends(n) {
+        if !w.has_plane_room(|plane| plane.clip_anchors(n), w.prepaid_left()) {
+            return None;
+        }
         let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), w.on_page()));
         let (n, w) = drawn.as_ref().map_or((n, w), |(n, w)| (n, w));
         if let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n)) {
@@ -4594,6 +4646,97 @@ mod tests {
         // Drawn at x / (1 + x / 100), the triangle's corner at 43 is at 30, where the flat image has other cells.
         let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]])));
         assert_eq!(distorted.len(), 18, "the same cells of an image that the plane distorts");
+    }
+
+    /// The anchors that the plane of [`on_a_plane`] gives [`square`], more than it has when flat.
+    fn square_on_plane() -> usize {
+        let (flat, plane) = (square(1), on_a_plane(Hooks::default(), None).plane.unwrap());
+        let anchors = plane.draw(&flat).unwrap().own_anchors();
+        assert!(anchors > flat.own_anchors() + 11, "the plane cuts the square's sides");
+        anchors
+    }
+
+    fn square(id: u64) -> Node {
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())
+    }
+
+    /// A warper that leaves the page as it is, for flat art as large as [`square`] on a plane in
+    /// perspective.
+    fn on_a_plane<'a>(hooks: Hooks<'a>, prepaid: Option<&'a Cell<usize>>) -> Warper<'a> {
+        let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+        Warper {
+            f: &|p| p,
+            piece: f64::INFINITY,
+            eps: 0.5,
+            cells: 4,
+            shown: None,
+            hooks,
+            options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+            depth: 0,
+            type_outlines: false,
+            prepaid,
+            hidden: false,
+            scope: MaskScope::default(),
+            tiles: Tiles::None,
+            knocks_out: false,
+            plane: Some(Plane::of(map, &square(1), None)),
+            mask_plane: None,
+            member_mask_plane: None,
+            baked: false,
+            stands_for_instance: false,
+        }
+    }
+
+    /// A budget that counts anchors refuses a path, or the contours of a compound path, that has more
+    /// of them on its plane than fit, before it takes anything for the object.
+    #[test]
+    fn a_path_on_a_plane_is_refused_before_it_is_cut() {
+        let compound =
+            Node::new(NodeId(4), NodeKind::Compound { children: vec![Arc::new(square(2)), Arc::new(square(3))], rule: Default::default() });
+        let one = square_on_plane();
+        for (what, n, objects, anchors) in [("path", square(1), 1, one), ("compound path", compound, 3, 2 * one)] {
+            let map = |room: usize, prepaid: usize| {
+                let _budget = PlacementBudget::enter(room, true);
+                let prepaid = Cell::new(prepaid);
+                let mapped = map_node(&n, &on_a_plane(Hooks::default(), Some(&prepaid)));
+                (mapped.map(|n| placement_size(&n)), PlacementBudget::left())
+            };
+            let size = objects + anchors;
+            assert_eq!(map(size, 0), (Some(size), 0), "{what}");
+            assert_eq!(map(0, size), (Some(size), 0), "{what} paid for by what made it");
+            assert_eq!(map(anchors - 1, 0), (None, anchors - 1), "{what} past the room");
+            assert_eq!(map(anchors - 11, 10), (None, anchors - 11), "{what} past the room and what is paid for");
+        }
+    }
+
+    /// The pieces of an object's fills and strokes, and the clipping path whose stroke bends, are
+    /// drawn on their plane only when a budget that counts anchors has room for them: the hooks that
+    /// take them once they are drawn are not asked otherwise.
+    #[test]
+    fn pieces_and_clipping_paths_are_refused_before_a_plane_cuts_them() {
+        let asked = Cell::new(0);
+        let drawn = |_: &Node| -> Option<Node> {
+            asked.set(asked.get() + 1);
+            None
+        };
+        let pieces = |_: &Node| Some(Node::group(NodeId(5), vec![Arc::new(square(6)), Arc::new(square(7))]));
+        let baked = |_: &Node| -> Option<Node> { None };
+        let of_items = Hooks { item_pieces: Some(&pieces), piece_group_effects: Some(&drawn), ..Default::default() };
+        let of_clip = Hooks { appearance: Some(&baked), separate_clip_paint: Some(&drawn), ..Default::default() };
+        let clipped = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(square(2)), Arc::new(square(3))], clip: true });
+        let one = square_on_plane();
+        for (what, n, hooks, anchors) in [("pieces", square(1), of_items, 2 * one), ("clip", clipped, of_clip, one)] {
+            let asks = |room: usize, counts_anchors: bool| {
+                let _budget = PlacementBudget::enter(room, counts_anchors);
+                asked.set(0);
+                let mapped = map_node(&n, &on_a_plane(hooks, None));
+                (asked.get(), mapped.is_none() && PlacementBudget::refused())
+            };
+            assert_eq!(asks(usize::MAX, true), (1, false), "{what}");
+            assert_eq!(asks(anchors, true).0, 1, "{what} that just fit");
+            assert_eq!(asks(anchors - 1, true), (0, true), "{what} past the room");
+            assert_eq!(asks(anchors - 1, false), (1, false), "{what} in a budget of objects alone");
+        }
     }
 
     #[test]
