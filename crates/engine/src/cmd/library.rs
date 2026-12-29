@@ -1364,7 +1364,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects, stacked as in the document whatever the order of `ids` (an object inside a group that is listed too stays in the group), with every resource they use, an error when the copies of an opacity mask they share would hold more than 250,000 objects; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not kept, and `warning` names those it had: add it as a graphic to keep them (the flow needs the wrap objects it flows around too; a wrap object from another top-level layer can change it when it keeps its text wrap options as the graphic is placed, and so can a clipping path without the clip group or layer it clips); type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (what a text item does not keep of its object)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), sourceDocument?: uid of the open document that contains a named gradient or pattern swatch (default: the active document), sourceReverts?: that document's revert count when offered (refuses replaced contents), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects, stacked as in the document whatever the order of `ids` (an object inside a group that is listed too stays in the group), with every resource they use, an error when the copies of an opacity mask they share would hold more than 250,000 objects; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not kept, and `warning` names those it had: add it as a graphic to keep them (the flow needs the wrap objects it flows around too; a wrap object from another top-level layer can change it when it keeps its text wrap options as the graphic is placed, and so can a clipping path without the clip group or layer it clips); type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (what a text item does not keep of its object)}",
             has_doc,
             add
         ),
@@ -1628,13 +1628,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Read what is added before a library is made for it, so a failure makes none. A `swatch` that is
     // neither a string nor null is an error for every kind.
     let swatch = super::paint::swatch_name(p, C)?;
+    let source = swatch_source(s, p, swatch, &kind, C)?;
     let mut warning = None;
     let item = match kind {
         Kind::Graphic => Item::Graphic(graphic_of(s, p, C)?),
         Kind::FillColor | Kind::StrokeColor => Item::Color(color_of(s, p, swatch, kind.stroke(), C)?),
         Kind::ColorTheme => Item::Theme(theme_of(s, p, C)?),
-        Kind::FillGradient | Kind::StrokeGradient => Item::Gradient(gradient_of(s, p, swatch, kind.stroke(), C)?),
-        Kind::FillPattern | Kind::StrokePattern => pattern_of(s, p, swatch, kind.stroke(), C)?,
+        Kind::FillGradient | Kind::StrokeGradient => Item::Gradient(gradient_of(s, p, swatch, source, kind.stroke(), C)?),
+        Kind::FillPattern | Kind::StrokePattern => pattern_of(s, p, swatch, source, kind.stroke(), C)?,
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
@@ -1666,6 +1667,24 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         r["warning"] = json!(warning);
     }
     Ok(r)
+}
+
+/// The open document that owns a dragged gradient or pattern swatch, if specified.
+fn swatch_source<'a>(s: &'a Session, p: &Value, swatch: Option<&str>, kind: &Kind, cmd: &str) -> Result<Option<&'a Document>> {
+    if super::given(p, "sourceDocument").is_none() {
+        return if super::given(p, "sourceReverts").is_some() { Err(bad(cmd, "`sourceReverts` goes with `sourceDocument`")) } else { Ok(None) };
+    }
+    if swatch.is_none() || !matches!(kind, Kind::FillGradient | Kind::StrokeGradient | Kind::FillPattern | Kind::StrokePattern) {
+        return Err(bad(cmd, "`sourceDocument` needs a gradient or pattern `swatch`"));
+    }
+    let uid = super::u64_req(p, "sourceDocument", cmd)?;
+    let reverts = super::given(p, "sourceReverts").map(|_| super::u64_req(p, "sourceReverts", cmd)).transpose()?;
+    let state = s
+        .documents()
+        .iter()
+        .find(|d| d.uid == uid && reverts.is_none_or(|reverts| reverts == d.reverts))
+        .ok_or_else(|| bad(cmd, "the swatch's original document contents are no longer open"))?;
+    Ok(Some(&state.doc))
 }
 
 /// `item` added to `lib` where `place` says, called `given` (else its own name), made unique →
@@ -2200,10 +2219,14 @@ fn selected_paint(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Pai
 /// Gradient swatch `swatch` of the document, else the first selected object's fill (`stroke`:
 /// stroke) gradient, else the default one, as a library gradient ([`clean_gradient`]) named after
 /// its swatch, else "Gradient".
-fn gradient_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<LibraryGradient> {
+fn gradient_of(s: &Session, p: &Value, swatch: Option<&str>, source: Option<&Document>, stroke: bool, cmd: &str) -> Result<LibraryGradient> {
     let (name, paint) = match swatch {
         Some(name) => {
-            let sw = s.doc()?.doc.swatch(name).filter(|w| matches!(w.paint, Paint::Gradient(_)));
+            let doc = match source {
+                Some(doc) => doc,
+                None => &s.doc()?.doc,
+            };
+            let sw = doc.swatch(name).filter(|w| matches!(w.paint, Paint::Gradient(_)));
             (Some(name.to_string()), sw.ok_or_else(|| bad(cmd, format!("no gradient swatch `{name}`")))?.paint.clone())
         }
         None => (None, selected_paint(s, p, stroke, cmd)?),
@@ -2225,8 +2248,11 @@ fn gradient_item(name: String, mut g: Box<GradientPaint>, cmd: &str) -> Result<L
 
 /// Pattern swatch `swatch` of the document, else the first selected object's fill (`stroke`:
 /// stroke) pattern, else the default one, as a library pattern ([`pattern_item`]).
-fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<Item> {
-    let d = &s.doc()?.doc;
+fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, source: Option<&Document>, stroke: bool, cmd: &str) -> Result<Item> {
+    let d = match source {
+        Some(doc) => doc,
+        None => &s.doc()?.doc,
+    };
     let name = match swatch {
         Some(name) => match d.swatch(name).map(|w| &w.paint) {
             Some(Paint::Pattern { pattern, .. }) => pattern.clone(),

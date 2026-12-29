@@ -282,6 +282,67 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
 }
 
 #[test]
+fn foreign_gradient_and_pattern_drops_add_their_source_swatches_to_the_library() {
+    use crate::panel_drag::SwatchRows;
+    use vectorcraft_color::Color;
+
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let make = |app: &mut VectorcraftApp, color: &str, gradient: bool| {
+        if gradient {
+            let stops = json!([{"offset": 0, "color": color}, {"offset": 1, "color": "#ffffff"}]);
+            app.run("swatch.new", json!({"name": "Shared Gradient", "gradient": {"stops": stops}})).unwrap();
+        }
+        let rect = app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [rect], "color": color})).unwrap();
+        app.run("object.pattern.make", json!({"ids": [rect], "name": "Shared Pattern", "edit": false})).unwrap();
+    };
+    make(&mut app, "#ff0000", true);
+    let source = app.session.active().unwrap();
+    let foreign = |name: &str| PanelDrag::Paint {
+        paint: source.doc.swatch(name).unwrap().paint.clone(),
+        params: json!({"swatch": name}),
+        rows: Some(SwatchRows {
+            document: source.uid,
+            reverts: source.reverts,
+            grabbed: name.into(),
+            names: vec![name.into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        source: None,
+        library: None,
+    };
+    let gradient = foreign("Shared Gradient");
+    let pattern = foreign("Shared Pattern");
+    let mut stale = gradient.clone();
+    if let PanelDrag::Paint { rows: Some(rows), .. } = &mut stale {
+        rows.reverts += 1;
+    }
+
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    make(&mut app, "#0000ff", false);
+    let mut panel = Harness::new(app, with_source);
+    drop_at(&mut panel, stale, BELOW);
+    assert!(panel.app().session.libraries.get("Brand").unwrap().gradients.is_empty(), "a stale source doesn't add its swatch");
+
+    drop_at(&mut panel, gradient, BELOW);
+    drop_at(&mut panel, pattern, BELOW);
+    let app = panel.app();
+    let lib = app.session.libraries.get("Brand").unwrap();
+    let [gradient] = lib.gradients.as_slice() else { panic!("expected the dragged library gradient") };
+    assert_eq!(gradient.gradient.gradient.stops[0].color, Color::from_hex("#ff0000").unwrap());
+    let [pattern] = lib.patterns.as_slice() else { panic!("expected the dragged library pattern") };
+    let drawing = vectorcraft_format::load(&vectorcraft_format::base64_decode(&pattern.data).unwrap()).unwrap();
+    let art = &drawing.pattern(&pattern.pattern).unwrap().art[0];
+    assert_eq!(art.appearance.fill_paint().color(), Some(Color::from_hex("#ff0000").unwrap()));
+    let st = app.session.active().unwrap();
+    let art = &st.doc.pattern("Shared Pattern").unwrap().art[0];
+    assert_eq!(art.appearance.fill_paint().color(), Some(Color::from_hex("#0000ff").unwrap()));
+}
+
+#[test]
 fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();

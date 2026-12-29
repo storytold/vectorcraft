@@ -14244,6 +14244,8 @@ On one of several selected items the menu has only Copy To, Move To, Move to Gro
 
 Gradients and patterns are kinds of their own (the panel's + button lists Fill Gradient, Stroke Gradient, Fill Pattern
 and Stroke Pattern, and a gradient or pattern swatch dragged from the Swatches panel onto the list is added).
+For a named gradient or pattern `swatch`, `sourceDocument` picks the open drawing that owns it.
+Use `sourceReverts` with that document ID to reject the request if File › Revert replaced its contents.
 `library.add {kind: "fillGradient" | "strokeGradient", swatch?}` adds the first selected object's fill or stroke
 gradient (else the default one, or the gradient swatch `swatch`) without its placement or swatch links, named after its
 swatch, else `Gradient`; `library.use` paints the selection's fill or stroke with it, fitted to each object.
