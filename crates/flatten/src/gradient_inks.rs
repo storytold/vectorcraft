@@ -275,7 +275,8 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
     // White beside a Lab ink mixes with it on screen, and its tints in Lab.
     let lab = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| matches!(spot_color(d, n), Some(Color::Lab { .. })));
-    let lab_to_white = g.stops.windows(2).any(|w| (lab(&w[0]) && w[1].swatch.is_none()) || (lab(&w[1]) && w[0].swatch.is_none()));
+    let white = |s: &GradientStop| s.swatch.is_none() && is_white(&s.color);
+    let lab_to_white = g.stops.windows(2).any(|w| (lab(&w[0]) && white(&w[1])) || (white(&w[0]) && lab(&w[1])));
     let shifted = (!names.is_empty() && !g.method.is_classic())
         || lab_to_white
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
