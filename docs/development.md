@@ -869,6 +869,20 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in `xtask/src/test_lint/param_in_edit.rs`. Add functions that run their closure after ending typing to `EDITS` in that file. `edit_counted`, `gradient::edit_characters` and their callers, including the freeform commands, can check the closure before ending typing. When an edit needs the JSON params inside its closure, write `// test-lint: allow param-in-edit <reason>` on the line above.
 
+### Edits whose error is dropped
+
+`Session::edit` undoes an edit whose document is nested too deep or reaches past the canvas, and returns why. A command that ignores the error leaves the art as it was and gives no reason. Return the error, or give it as a warning in the reply. When a step can have nothing to do, compare the error with the one for that case and leave out no other.
+
+`dropped-edit` reads the code of `crates/engine/src/cmd` that ships. It reports a statement that drops the result (`let _ = …;`, `.ok();`, `drop(…);`) of:
+
+- a method `edit` or one whose name starts with `edit_` or `execute`;
+- a function in `EDITS` in `xtask/src/test_lint/dropped_edit.rs`;
+- a function that gets a `&mut Session` parameter or local as an argument;
+- a call that gets a closure whose last expression is the result of one of these;
+- `.map(…)` of one of these.
+
+The rule also reports a call that returns no error, such as a function that only reads the session. It does not report a method that gets the session as an argument, a function that gets it as `self` or in a field, an error that a closure gives with an early `return` or a `?`, or one that an `if let Ok(…)` or a `match` leaves out. When no error of the call matters to the user, write `// test-lint: allow dropped-edit <reason>` on the line above.
+
 ### Code that the pull request's checks refuse
 
 Five rules read the source for faults that the compiler, Clippy or a test finds only in a build of the whole workspace. The lint fails on a hit of any of them.

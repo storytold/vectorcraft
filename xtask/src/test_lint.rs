@@ -298,6 +298,9 @@
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
+//! `dropped-edit` also reads code that ships: an engine command that drops the error of an edit, which then
+//! leaves the art as it was without a reason ([`dropped_edit`]).
+//!
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
@@ -371,6 +374,7 @@ mod default_swatch;
 mod direct_files;
 mod document_date;
 mod double_borrow;
+mod dropped_edit;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
@@ -580,6 +584,7 @@ pub enum Rule {
     PathSlash,
     LostSetting,
     ParamInEdit,
+    DroppedEdit,
     DroppedNotes,
     EnglishLabel,
     IdleFrame,
@@ -680,6 +685,7 @@ impl Rule {
         Rule::PathSlash,
         Rule::LostSetting,
         Rule::ParamInEdit,
+        Rule::DroppedEdit,
         Rule::DroppedNotes,
         Rule::EnglishLabel,
         Rule::IdleFrame,
@@ -780,6 +786,7 @@ impl Rule {
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
+            Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::EnglishLabel => "english-label",
             Rule::IdleFrame => "idle-frame",
@@ -1003,6 +1010,9 @@ impl Rule {
             Rule::ParamInEdit => {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
             }
+            Rule::DroppedEdit => {
+                "return the error, or give it as a warning in the reply. If the command goes on when there is nothing to do, compare the error with that one and leave out no other. If no error of the call matters to the user, say why in an allow comment"
+            }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
             Rule::LostSetting => {
                 "count the value with `crate::lost::count` when it is dropped, so opening the file warns, or return the error. If leaving it out changes nothing the user can see, say so in an allow comment"
@@ -1128,8 +1138,8 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
-/// `english-label`, which read the code that ships too.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-edit`,
+/// `dropped-notes` and `english-label`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1145,6 +1155,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::PathSlash
             | Rule::LostSetting
             | Rule::ParamInEdit
+            | Rule::DroppedEdit
             | Rule::DroppedNotes
             | Rule::EnglishLabel
             | Rule::IdleFrame
@@ -3883,6 +3894,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
+    hits.extend(dropped_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
