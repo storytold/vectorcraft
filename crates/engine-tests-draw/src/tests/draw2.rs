@@ -5934,6 +5934,22 @@ fn set_handle_refuses_a_subpath_that_is_not_a_whole_number() {
 }
 
 #[test]
+fn a_saved_handle_edit_with_an_unknown_which_moves_the_outgoing_handle() {
+    let mut s = session();
+    let id = two_subpaths(&mut s);
+    let p = json!({"id": id.0, "anchor": 0, "which": "outer", "x": 140, "y": 250});
+    let want = "`which` must be one of in, out";
+    refuses_with(&mut s, "path.setHandle", &p, want);
+    let proportional = with(&p, json!({"proportional": true}));
+    assert!(matches!(s.replay("path.setHandle", &proportional), Err(EngineError::BadParams { msg, .. }) if msg == want));
+    let before = path(&s, id).subpaths[0].anchors[0];
+    s.replay("path.setHandle", &p).unwrap();
+    let after = path(&s, id).subpaths[0].anchors[0];
+    assert_eq!(after.h_out, Point::new(140.0, 250.0));
+    assert_eq!(after.h_in, before.h_in);
+}
+
+#[test]
 fn move_anchor_takes_its_handles_along_and_refuses_a_subpath_that_is_not_a_whole_number() {
     let mut s = session();
     let id = two_subpaths(&mut s);
@@ -5997,6 +6013,34 @@ fn convert_anchor_refuses_a_handle_position_given_as_text_or_alone() {
     }
     s.execute("path.convertAnchor", &p).unwrap();
     assert_eq!(path(&s, id).subpaths[0].anchors[1].h_out, Point::new(330.0, 150.0));
+}
+
+/// `path.convertAnchor` refuses a missing, misspelled or non-string `to` instead of retracting the
+/// anchor's handles. A saved step with such a `to` still retracts them, as it did when it was recorded.
+#[test]
+fn convert_anchor_refuses_a_missing_or_unknown_to() {
+    let mut s = session();
+    let id = curve(&mut s);
+    let p = json!({"id": id.0, "anchor": 1});
+    refuses_with(&mut s, "path.convertAnchor", &p, "missing `to`");
+    for to in [json!("smoth"), json!("Corner"), json!(5), json!(null)] {
+        let p = with(&p, json!({"to": to}));
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_steps(&s);
+        let error = s.execute("path.convertAnchor", &p).unwrap_err().to_string();
+        assert!(error.contains("`to`"), "{p}: {error}");
+        assert!(s.doc().unwrap().doc == before, "{p}");
+        assert_eq!(undo_steps(&s), undo, "{p}");
+    }
+    let end = |s: &Session| path(s, id).subpaths[0].anchors[1];
+    assert_ne!(end(&s).h_in, end(&s).p, "the refused calls left the handle");
+    let curved = end(&s);
+    for p in [p.clone(), with(&p, json!({"to": "round"}))] {
+        s.replay("path.convertAnchor", &p).unwrap();
+        assert_eq!(end(&s).h_in, end(&s).p, "{p}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(end(&s), curved, "{p}: undo");
+    }
 }
 
 /// The Curvature tool's edits and Add Anchor Point refuse a `t`, `x` or `y` given as text or as
@@ -10725,6 +10769,17 @@ fn shape_counts_that_are_not_whole_numbers_are_errors() {
 
 fn all_at(pts: &[Point], c: Point) -> bool {
     !pts.is_empty() && pts.iter().all(|p| (p.x - c.x).abs() < 1e-6 && (p.y - c.y).abs() < 1e-6)
+}
+
+#[test]
+fn a_saved_average_with_an_unknown_axis_averages_both_axes() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 200.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let p = json!({"axis": "diagonal"});
+    refuses_with(&mut s, "path.average", &p, "`axis` must be one of horizontal, vertical, both");
+    s.replay("path.average", &p).unwrap();
+    assert!(all_at(&anchor_points(&s, id), Point::new(50.0, 100.0)));
 }
 
 #[test]

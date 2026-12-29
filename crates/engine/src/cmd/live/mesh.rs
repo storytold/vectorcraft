@@ -27,7 +27,7 @@ use super::{
 pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.create";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let app = match str_param(p, "appearance") {
+    let app = match crate::cmd::text_param(p, "appearance", C)? {
         Some(a) => MeshAppearance::parse(a).ok_or_else(|| bad(C, "appearance must be flat|center|edge"))?,
         None => MeshAppearance::Flat,
     };
@@ -1173,8 +1173,8 @@ pub(in crate::cmd) fn is_top_object(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
 }
 
-/// A top object envelope's outline and the anchors its corners lie on.
-type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
+/// A top object envelope's outline, the anchors its corners lie on and the axes they are found in.
+type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>, Option<Affine>);
 
 /// The error of an edit of an envelope's points while its contents are edited.
 pub(super) fn contents_edited(cmd: &str) -> EngineError {
@@ -1184,11 +1184,11 @@ pub(super) fn contents_edited(cmd: &str) -> EngineError {
 /// The outline of top object envelope `n`, to edit; refused while its contents are edited.
 fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
     let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
-    let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let EnvelopeKind::TopObject { path, corners, axes } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
     if *editing {
         return Err(contents_edited(cmd));
     }
-    Ok((path, corners))
+    Ok((path, corners, axes.and_then(live::CornerAxes::frame)))
 }
 
 /// An edit of one anchor of a top object's outline, given its envelope's id.
@@ -1199,9 +1199,9 @@ type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
 /// outside the coordinate range).
 fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
     let id = n.id;
-    let (path, corners) = outline_mut(n, cmd)?;
+    let (path, corners, frame) = outline_mut(n, cmd)?;
     let far = far_outline_points(path);
-    live::reshape_outline(path, corners, |path| {
+    live::reshape_outline(path, corners, frame, |path| {
         let pairs = live::outline_anchor_pairs(path, points);
         if pairs.len() != points.len() {
             return Err(bad(cmd, "index out of range"));
@@ -1219,7 +1219,7 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
     if !d.is_editable(id) {
         return Err(bad(cmd, "the object is hidden or locked"));
     }
-    let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
+    let (path, corners, frame) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
     if points.last().is_some_and(|i| *i >= path.anchor_count()) {
         return Err(bad(cmd, "index out of range"));
     }
@@ -1234,7 +1234,7 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
         }
         start = end;
     }
-    if live::remove_outline_anchors(path, corners, points) {
+    if live::remove_outline_anchors(path, corners, frame, points) {
         let stayed = |(number, handle): &(usize, Option<usize>), p: &Point| kept.get(*number).and_then(|was| far.get(&(*was, *handle))) == Some(p);
         if !far_outline_points(path).iter().all(|(of, p)| stayed(of, p)) {
             return Err(out_of_range(cmd));
@@ -1275,9 +1275,9 @@ pub(super) fn place_outline_point(
 ) -> Result<()> {
     let independent = switch_or(p, "independent", false, cmd)?;
     let place = |n: &mut Node| {
-        let (path, corners) = outline_mut(n, cmd)?;
+        let (path, corners, frame) = outline_mut(n, cmd)?;
         let far = far_outline_points(path);
-        live::reshape_outline(path, corners, |path| {
+        live::reshape_outline(path, corners, frame, |path| {
             let past = || bad(cmd, "index out of range");
             let (si, ai) = live::outline_anchor(path, index).ok_or_else(past)?;
             let sp = path.subpaths.get_mut(si).ok_or_else(past)?;

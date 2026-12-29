@@ -4,6 +4,7 @@ use super::{
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 use crate::cmd::newart::NewArt;
+use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
 
 // ---------- brushes ----------
@@ -177,6 +178,21 @@ fn merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// The brush fields `params` with the key color of their `colorization` read as the Brush Options dialog
+/// reads it ([`stored_color_value`]) and held as a color object. A key left out or null stays as it is,
+/// and a key that gives no color is an error, except in a saved step, which keeps it as given.
+fn with_key_color(params: &Value, cmd: &str) -> Result<Value> {
+    let mut params = params.clone();
+    if let Some(key) = params.get_mut("colorization").and_then(|c| c.get_mut("key")).filter(|key| !key.is_null()) {
+        match stored_color_value(key) {
+            Some(color) => *key = json!(color),
+            None if is_reading_saved_step() => {}
+            None => return Err(bad(cmd, format!("bad color {key}"))),
+        }
+    }
+    Ok(params)
+}
+
 /// Sets brush `to` on the strokes in `items` that paint with brush `from`. A renamed brush keeps
 /// each stroke's own settings for it; a stroke left without a brush loses them.
 fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) {
@@ -311,7 +327,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked for a brush that takes no art from the document too.
     given_objects(s, p, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
-    let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty());
+    let given = trimmed_param(p, "name", C)?;
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
     let name = brush::unique_name(&lib, &base_name);
     if ty == "bristle" {
@@ -319,7 +335,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut v = json!({"name": name, "type": ty});
     if let Some(params) = p.get("params") {
-        merge(&mut v, params);
+        merge(&mut v, &with_key_color(params, C)?);
         v["name"] = json!(name);
         v["type"] = json!(ty);
     }
@@ -466,12 +482,12 @@ pub(super) fn brush_move(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn brush_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.duplicate";
     let names = names_param(p, C)?;
+    let given = trimmed_param(p, "newName", C)?.filter(|_| p.get("names").is_none());
     let before = brush::library(&s.doc()?.doc);
     let mut lib = before.clone();
     let mut out = vec![];
     for name in &names {
         let mut b = before.iter().find(|b| &b.name == name).cloned().ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
-        let given = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && p.get("names").is_none());
         let new_name = given.map_or_else(|| format!("{} copy", name.trim()), str::to_string);
         b.name = brush::unique_name(&lib, &new_name);
         out.push(b.name.clone());
@@ -597,7 +613,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = serde_json::to_value(&lib[i]).unwrap_or_default();
     if let Some(params) = p.get("params") {
         let original = v.clone();
-        merge(&mut v, params);
+        merge(&mut v, &with_key_color(params, C)?);
         if lib[i].kind.type_id() == "pattern" {
             let tiles = [
                 ("side_tile", "side"),
@@ -668,7 +684,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && *n != name).map(str::to_string);
+    let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);
     if let Some(nn) = &new_name {
         if lib.iter().any(|b| &b.name == nn) {
             return Err(bad(C, format!("a brush named `{nn}` exists")));
@@ -699,9 +715,9 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// own settings, `reset` clears them; without either, nothing changes and the settings are given.
 pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.objectOptions";
-    let params = match p.get("params") {
+    let params = match p.get("params").map(|params| with_key_color(params, C)).transpose()? {
         None | Some(Value::Null) => serde_json::Map::new(),
-        Some(Value::Object(o)) => o.clone(),
+        Some(Value::Object(o)) => o,
         Some(_) => {
             let key = "params";
             return Err(bad(C, format!("`{key}` must be an object")));
