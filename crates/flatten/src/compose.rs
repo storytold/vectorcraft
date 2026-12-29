@@ -5,6 +5,7 @@ use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
+use vectorcraft_doc::overprint::DiscardWhite;
 
 use crate::spots::stops_need_color_mix;
 
@@ -50,6 +51,8 @@ pub struct Fill {
     blend: BlendMode,
     pub paint: Paint,
     pub overprint: bool,
+    /// Whether it leaves the inks below it that it has none of ([`Builder::overprints`]).
+    leaves_inks: bool,
     /// A gradient fill's colors and opacity in each of [`Self::planes`], mixed as the renderer
     /// mixes them: its expanded stops turned into the plane, then mixed linearly.
     ramp: Option<Box<[Ramp; 2]>>,
@@ -263,6 +266,11 @@ impl Fill {
             && near(self.opacity, 1.0)
             && source.iter().zip(px).all(|(a, b)| near(*a, *b))
             && k.is_none_or(|k| near(ramps[1].at(t)[0], k))
+    }
+
+    /// Whether it is an opaque solid paint that leaves the inks below it.
+    pub(super) fn keeps_its_ink(&self) -> bool {
+        self.leaves_inks && self.covers() && matches!(self.paint, Paint::Solid { .. })
     }
 
     /// Whether nothing under it affects the colors it composites.
@@ -502,6 +510,9 @@ pub(super) struct Builder<'a> {
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
     pub(super) grid: effects::PixelGrid,
+    /// Set where overprinting fills leave the inks below them that they have none of: they knock out
+    /// where it discards their white.
+    pub(super) overprints: Option<DiscardWhite>,
     /// The spot inks the group keeps; `None` when it composites them as process colors.
     pub(super) spots: Option<SpotInks<'a>>,
 }
@@ -991,12 +1002,15 @@ impl Builder<'_> {
                     let mut ramp = None;
                     let mut fills = vec![];
                     for item in shown() {
+                        let discard_white = self.overprints.as_ref().filter(|_| item.overprint() && item.blend() == BlendMode::Normal);
+                        let leaves_inks = discard_white.is_some_and(|d| !d.discards(item.paint()));
                         let fill = |planes, ramp, plates| Fill {
                             planes,
                             opacity: item.opacity(),
                             blend: item.blend(),
                             paint: item.paint().clone(),
                             overprint: item.overprint(),
+                            leaves_inks,
                             ramp,
                             plates,
                         };
@@ -1070,7 +1084,8 @@ impl Builder<'_> {
             knockout_shape: n.knockout_shape,
             masked: masked(n) && warp_piece.is_none(),
             warp_piece,
-            blends: n.blends_through(),
+            // An overprint inside reaches the art below it as blending does.
+            blends: n.blends_through() || (self.overprints.is_some() && n.blend == BlendMode::Normal && n.has_overprint()),
             pass_through: n.passes_knockout_through(),
             shapes: start..self.shapes.len(),
             body,
@@ -1577,7 +1592,8 @@ pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
             let (safe, opaque) = match &e.body {
                 Body::Fills { shape, fills } if inside(*shape) => {
                     fills.iter().filter(|f| f.opacity > 0.0).fold((true, false), |(safe, opaque), f| {
-                        let covers = f.covers();
+                        // The colors under an overprint show in the inks it doesn't have.
+                        let covers = f.covers() && !f.leaves_inks;
                         (smooth(f.blend) && (covers || safe), opaque || covers)
                     })
                 }
@@ -1691,6 +1707,9 @@ impl Builder<'_> {
         result
     }
 }
+
+/// Less of an ink than this, of 1, is a rounding error in a color that has none of it.
+const NO_TRACE: f32 = 1e-5;
 
 fn premul(p: Px) -> Px {
     [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
@@ -1852,7 +1871,14 @@ impl<'a> Composer<'a> {
         match &e.body {
             Body::Fills { shape, fills } if self.inside(*shape) => fills.iter().fold(b, |acc, f| {
                 self.top = Some(f);
-                let ([r, g, b], a) = self.color(f);
+                let ([mut r, mut g, mut b], a) = self.color(f);
+                if f.leaves_inks {
+                    // A channel at 1 is an ink it has none of: it prints as much of it as is there, over
+                    // the paper that see-through art below lets through.
+                    for (ink, below) in [&mut r, &mut g, &mut b].into_iter().zip(acc) {
+                        *ink = if *ink >= 1.0 - NO_TRACE { 1.0 - acc[3] * (1.0 - below) } else { *ink };
+                    }
+                }
                 composite(f.blend, acc, [r, g, b, a])
             }),
             Body::Group { clip, children } if clip.is_none_or(|c| self.inside(c)) => {
@@ -2208,6 +2234,28 @@ mod tests {
         let (placed, converted) = (placed.into(), Default::default());
         let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
         assert_eq!(["a", "b", "c", "b"].map(|key| inks.index(key)), [Some(0), Some(0), Some(1), Some(0)]);
+    }
+
+    /// An opaque fill hides a gradient whose blend mode doesn't change smoothly, but not when it overprints
+    /// and leaves the inks below it.
+    #[test]
+    fn an_overprinting_fill_does_not_hide_a_blended_gradient() {
+        let square = |id: u64, paint: Paint| {
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))];
+        let mut below = square(1, Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+        below.blend = BlendMode::Overlay;
+        for overprint in [false, true] {
+            let mut black = square(2, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+            black.appearance.fill_mut().unwrap().overprint = overprint;
+            let mut builder = Builder { cmyk: true, overprints: Some(DiscardWhite::new(false)), ..Default::default() };
+            let elems: Vec<Elem> = [&below, &black].into_iter().filter_map(|n| builder.elem(n)).collect();
+            let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+            assert_eq!((elems.len(), sources.len()), (2, 2));
+            assert_eq!(smooth_region(&elems, &sources), !overprint, "overprint {overprint}");
+        }
     }
 
     /// Whether see-through or blended art shows in a region that all of the art covers.

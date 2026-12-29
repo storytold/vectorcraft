@@ -994,6 +994,7 @@ fn flatten_for(
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
+    o.prints_overprints = o.preserve_overprints;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
