@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -167,33 +167,44 @@ struct GroupPart<'a> {
     area: Option<Rect>,
     /// The mesh-warped image of the group that it is a piece of ([`vectorcraft_effects::warp_piece_images`]).
     image: Option<usize>,
+    /// The index of the lowest part of the hidden layer that holds it, whose art is drawn together. `None`
+    /// for an element.
+    hidden_from: Option<usize>,
 }
 
-/// The boxes of art in a knockout group: one for the pieces of each mesh-warped image, and one for all
-/// other art.
-#[derive(Default)]
-struct ArtBoxes(BTreeMap<Option<usize>, Rect>);
+/// The boxes of the parts of a knockout group, given in paint order, looked up by place.
+struct PartsBelow<'p, 'a> {
+    parts: &'p [GroupPart<'a>],
+    /// The boxes of all the parts, and of those in hidden layers, topmost first: what
+    /// [`PieceBoxes::above`] finds is below.
+    all: PieceBoxes,
+    hidden: PieceBoxes,
+}
 
-impl ArtBoxes {
-    fn add(&mut self, part: &GroupPart) {
-        let Some(area) = part.area else { return };
-        let of_image = self.0.entry(part.image).or_insert(area);
-        *of_image = of_image.union(area);
+impl<'p, 'a> PartsBelow<'p, 'a> {
+    fn new(parts: &'p [GroupPart<'a>]) -> Self {
+        let all = PieceBoxes::new(parts.iter().rev().map(|part| part.area), 0.0);
+        let hidden = PieceBoxes::new(parts.iter().rev().map(|part| part.area.filter(|_| part.hidden_from.is_some())), 0.0);
+        PartsBelow { parts, all, hidden }
     }
 
-    /// Whether `part` is over the box of art other than the pieces of its own image, which are cut to fit
-    /// each other.
-    fn meets(&self, part: &GroupPart) -> bool {
+    /// Whether the box of part `i` meets that of art below it: any art outside its own layer for a part of
+    /// a hidden layer, and the art of hidden layers for an element. The pieces of its own image, which are
+    /// cut to fit each other, don't count. True also when the lookups run out.
+    fn meets(&self, i: usize) -> bool {
+        let part = &self.parts[i];
+        let Some(area) = part.area else { return false };
+        let (boxes, from) = part.hidden_from.map_or((&self.hidden, i), |from| (&self.all, from));
+        let last = self.parts.len() - 1;
         let other = |image: Option<usize>| image.is_none() || image != part.image;
-        part.area.is_some_and(|area| self.0.iter().any(|(image, below)| other(*image) && rects_overlap(*below, area)))
+        boxes.above(last - from, Some(area)).is_none_or(|below| below.into_iter().any(|j| other(self.parts[last - j].image)))
     }
 }
 
-/// Sets the image of each part of `groups` that is a piece of a mesh-warped image, and returns the pieces
-/// of each image.
-fn find_piece_images<'a>(groups: &mut [(bool, Vec<GroupPart<'a>>)]) -> Vec<Vec<&'a Node>> {
-    let pieces: Vec<&mut GroupPart<'a>> =
-        groups.iter_mut().flat_map(|(_, parts)| parts.iter_mut()).filter(|part| part.node.knockout_outline().is_some()).collect();
+/// Sets the image of each of `parts` that is a piece of a mesh-warped image, and returns the pieces of
+/// each image.
+fn find_piece_images<'a>(parts: &mut [GroupPart<'a>]) -> Vec<Vec<&'a Node>> {
+    let pieces: Vec<&mut GroupPart<'a>> = parts.iter_mut().filter(|part| part.node.knockout_outline().is_some()).collect();
     let copies: Vec<Arc<Node>> = pieces.iter().map(|part| Arc::new(part.node.clone())).collect();
     let mut images: Vec<Vec<&'a Node>> = vec![];
     for (part, image) in pieces.into_iter().zip(vectorcraft_effects::warp_piece_images(&copies)) {
@@ -875,7 +886,12 @@ impl Exporter<'_> {
         }
         let around = isolated && hidden.iter().any(|h| self.mixes_below(h.node));
         if around {
-            self.warn(KNOCKOUT_ONE_LAYER);
+            // An import puts all the art of the group on one layer, which is right when one layer holds it.
+            let holds_layers = |n: &Node| n.children().is_some_and(|members| members.iter().any(|c| self.pdf_layer_of(c).is_some()));
+            let one_layer = elements.is_empty() && matches!(hidden.as_slice(), [only] if !holds_layers(only.node));
+            if !one_layer {
+                self.warn(KNOCKOUT_ONE_LAYER);
+            }
             s.push_isolated();
         }
         if elements.is_empty() {
@@ -910,27 +926,27 @@ impl Exporter<'_> {
 
     /// Whether one of the `hidden` layers of a knockout group, turned on in a reader, would knock out more
     /// of the art below it than it does drawn over that, or one of the `elements` above would knock out more
-    /// of it. The art below counts as a few boxes ([`ArtBoxes`]), so that a large group takes one pass. The
-    /// visible clipping path fill under pieces of a mesh-warped image (`fill_below`) counts as art below all
-    /// the elements.
+    /// of it. Art is below other art where their boxes meet ([`PartsBelow`]). The visible clipping path fill
+    /// under pieces of a mesh-warped image (`fill_below`) counts as art below all the elements.
     #[inline(never)]
     fn hidden_layers_knock_out(&self, elements: &[(&Node, Measured)], hidden: &[HiddenLayer], fill_below: Option<&Node>) -> bool {
         if hidden.is_empty() {
             return false;
         }
-        // The parts in paint order: those of a hidden layer together, and each element.
-        let mut groups: Vec<(bool, Vec<GroupPart>)> = vec![];
+        let mut parts: Vec<GroupPart> = vec![];
+        if let Some(node) = fill_below {
+            parts.push(GroupPart { node, area: self.measure(node).bounds, image: None, hidden_from: None });
+        }
         for i in 0..=elements.len() {
             for h in hidden_at(hidden, i) {
-                let mut parts = vec![];
-                self.hidden_layer_parts(h.node, &mut parts);
-                groups.push((true, parts));
+                let from = parts.len();
+                self.hidden_layer_parts(h.node, from, &mut parts);
             }
             if let Some((node, m)) = elements.get(i) {
-                groups.push((false, vec![GroupPart { node, area: m.bounds, image: None }]));
+                parts.push(GroupPart { node, area: m.bounds, image: None, hidden_from: None });
             }
         }
-        let images = find_piece_images(&mut groups);
+        let images = find_piece_images(&mut parts);
         // Each image is read once, and only when a piece of it is over other art.
         let translucent: Vec<std::cell::OnceCell<bool>> = images.iter().map(|_| std::cell::OnceCell::new()).collect();
         let more = |part: &GroupPart| {
@@ -944,23 +960,8 @@ impl Exporter<'_> {
             };
             shows_through || self.mixes_below(part.node)
         };
-        let (mut art_below, mut hidden_below) = (ArtBoxes::default(), ArtBoxes::default());
-        if let Some(node) = fill_below {
-            art_below.add(&GroupPart { node, area: self.measure(node).bounds, image: None });
-        }
-        for (is_hidden, parts) in &groups {
-            let below = if *is_hidden { &art_below } else { &hidden_below };
-            if parts.iter().any(|part| below.meets(part) && more(part)) {
-                return true;
-            }
-            for part in parts {
-                art_below.add(part);
-                if *is_hidden {
-                    hidden_below.add(part);
-                }
-            }
-        }
-        false
+        let below = PartsBelow::new(&parts);
+        parts.iter().enumerate().any(|(i, part)| below.meets(i) && more(part))
     }
 
     /// Whether a piece of a mesh-warped image among `pieces` can show what is below it inside its outline.
@@ -972,15 +973,16 @@ impl Exporter<'_> {
     }
 
     /// Add the elements of a knockout group that hidden layer `n` holds to `out`: the members of a plain
-    /// layer, those of the hidden layers written in it included, or `n` itself.
-    fn hidden_layer_parts<'c>(&self, n: &'c Node, out: &mut Vec<GroupPart<'c>>) {
+    /// layer, those of the hidden layers written in it included, or `n` itself. The lowest of all that the
+    /// layer holds is at `from`.
+    fn hidden_layer_parts<'c>(&self, n: &'c Node, from: usize, out: &mut Vec<GroupPart<'c>>) {
         match n.children() {
             Some(members) if n.passes_knockout_through() => {
                 for c in members.iter().filter(|c| !c.is_ruler_guide() && self.written().writes(c)) {
-                    self.hidden_layer_parts(c, out);
+                    self.hidden_layer_parts(c, from, out);
                 }
             }
-            _ => out.push(GroupPart { node: n, area: self.measure(n).bounds, image: None }),
+            _ => out.push(GroupPart { node: n, area: self.measure(n).bounds, image: None, hidden_from: Some(from) }),
         }
     }
 
@@ -1138,8 +1140,9 @@ impl Exporter<'_> {
     /// Draw the elements of a knockout group (with their boxes, and what they show in `areas`) through
     /// `masks`, the lowest one as `fill` when it is that one, and the `hidden` layers between them.
     ///
-    /// No mask holds the shape of a hidden layer. A program that draws the file with every layer on, or
-    /// one that does not read optional content in masks, would cut it out of the visible art.
+    /// No mask holds the shape of one of the `hidden` layers. A program that draws the file with every
+    /// layer on, or one that does not read optional content in masks, would cut it out of the visible art.
+    /// The shape of an element that holds a hidden layer has that layer's art as content of the layer.
     #[inline(never)]
     fn draw_masked(
         &mut self,

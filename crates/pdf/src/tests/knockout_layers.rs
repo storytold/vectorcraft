@@ -8,7 +8,7 @@ use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Dict, Object};
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Knockout, LayerColor, Node};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, LayerColor, Node, NodeKind, StrokeLayer};
 
 use super::blend::warped_pieces;
 use crate::*;
@@ -43,8 +43,13 @@ fn report(d: Document, sublayers: Vec<Node>) -> ExportReport {
 
 fn report_with_isolation(mut d: Document, sublayers: Vec<Node>, isolate: bool) -> ExportReport {
     let mut main = layer(&mut d, "Main", true, sublayers);
-    main.knockout = Knockout::On;
     main.isolate = isolate;
+    report_of(d, main)
+}
+
+/// `d` with the layer `main`, with Knockout Group on, as a PDF with PDF layers.
+fn report_of(mut d: Document, mut main: Node) -> ExportReport {
+    main.knockout = Knockout::On;
     d.layers = vec![main.into()];
     let mut options = PdfOptions::uncompressed();
     options.settings.create_layers = true;
@@ -230,6 +235,149 @@ fn a_hidden_sublayer_between_others_in_an_isolated_layer_warns() {
         assert_eq!(warned, isolate, "{:?}", report.warnings);
         let kept = sublayers(&report.bytes).contains(&("B".to_string(), false, 1));
         assert_eq!(kept, !isolate, "isolated: {isolate}");
+    }
+}
+
+/// Hidden sublayers with blending art in an isolated layer that shows nothing are written in its group.
+/// One alone is still a sublayer when the file is opened again. Two are not, and the export warns.
+#[test]
+fn hidden_blending_sublayers_alone_in_an_isolated_layer_warn_when_the_file_opens_without_one() {
+    for count in [1, 2] {
+        let mut d = Document::new(100.0, 50.0);
+        let members = (0..count).map(|i| {
+            let art = Node { blend: BlendMode::Multiply, ..square(&mut d, 10.0 + 40.0 * f64::from(i), BLUE) };
+            layer(&mut d, &format!("Hidden {i}"), false, vec![art])
+        });
+        let members = members.collect();
+        let report = report_with_isolation(d, members, true);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_ONE_LAYER);
+        assert_eq!(warned, count > 1, "{count}: {:?}", report.warnings);
+        let with_art = sublayers(&report.bytes).into_iter().filter(|(_, visible, members)| !visible && *members > 0).count();
+        assert_eq!(with_art, 1, "{count}");
+    }
+}
+
+/// See-through art of a hidden sublayer between two objects that it does not touch does not warn.
+#[test]
+fn a_hidden_sublayer_beside_the_art_below_it_does_not_warn() {
+    for (x, warns) in [(80.0, false), (30.0, true), (130.0, true)] {
+        let mut d = Document::new(200.0, 50.0);
+        let shown = vec![square(&mut d, 10.0, RED), square(&mut d, 150.0, GREEN)];
+        let off = Node { opacity: 0.5, ..square(&mut d, x, BLUE) };
+        let members = vec![layer(&mut d, "Shown", true, shown), layer(&mut d, "Hidden", false, vec![off])];
+        let report = report(d, members);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDDEN);
+        assert_eq!(warned, warns, "at {x}: {:?}", report.warnings);
+    }
+}
+
+/// A soft mask holds the shape of a sublayer with an opacity of its own whole: that of a hidden sublayer
+/// in it is content of the hidden one.
+#[test]
+fn a_mask_holds_a_hidden_sublayer_of_a_see_through_one_as_content_of_its_layer() {
+    let mut d = Document::new(100.0, 50.0);
+    let below = square(&mut d, 10.0, RED);
+    let below = layer(&mut d, "Below", true, vec![below]);
+    let off = square(&mut d, 30.0, GREEN);
+    let inner = layer(&mut d, "Inner", false, vec![off]);
+    let art = Node { opacity: 0.5, ..square(&mut d, 20.0, BLUE) };
+    let above = Node { opacity: 0.5, ..layer(&mut d, "Above", true, vec![art, inner]) };
+    let [art, masks] = layer_content(&exported(d, vec![below, above]));
+    assert_eq!(masks, [[Some(2)]]);
+    // The page has the art of the hidden sublayer once, and what the mask draws has it too.
+    let inner = art.iter().filter(|drawn| drawn.contains(&Some(3))).count();
+    assert!(inner > 1, "{art:?}");
+}
+
+/// A 30 pt square with its left edge at `x` and a brushed stroke, which no soft mask of a knockout group
+/// draws.
+fn brushed_square(d: &mut Document, x: f64, stroke_opacity: f32) -> Node {
+    let mut art = square(d, x, GREEN);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some("3 pt. Round".into());
+    stroke.opacity = stroke_opacity;
+    art.appearance.items.push(AppearanceItem::Stroke(stroke));
+    art
+}
+
+/// A hidden sublayer between two that a PDF knockout group holds, because of a brushed stroke, is in the
+/// group at its place, and the export warns that the file does not open with it as a sublayer.
+#[test]
+fn a_hidden_sublayer_in_a_pdf_knockout_group_warns() {
+    let mut d = Document::new(100.0, 50.0);
+    let arts = [square(&mut d, 10.0, RED), square(&mut d, 20.0, BLUE), Node { opacity: 0.5, ..brushed_square(&mut d, 30.0, 1.0) }];
+    let members =
+        [("A", true), ("B", false), ("C", true)].into_iter().zip(arts).map(|((name, visible), art)| layer(&mut d, name, visible, vec![art]));
+    let members = members.collect();
+    let report = report(d, members);
+    for warning in [crate::export::KNOCKOUT_BRUSHES, crate::export::KNOCKOUT_ONE_LAYER] {
+        assert!(report.warnings.iter().any(|w| w == warning), "{warning}: {:?}", report.warnings);
+    }
+    let [art, _] = layer_content(&report.bytes);
+    // The hidden sublayer is one element of the group, in a form that its mark is in.
+    assert!(art.contains(&vec![Some(1), None, Some(3)]) && art.contains(&vec![Some(2)]), "{art:?}");
+    let sublayers = sublayers(&report.bytes);
+    assert!(!sublayers.contains(&("B".to_string(), false, 1)), "{sublayers:?}");
+}
+
+/// A hidden sublayer of a layer with a filled clipping path is written over the fill and below the
+/// sublayer above it, where the fill is cut out with a soft mask and where it is written below the group.
+#[test]
+fn a_hidden_sublayer_over_a_clipping_path_fill_is_written_at_its_place() {
+    let masked: Drawn = vec![None, Some(1), Some(2)];
+    let below: Drawn = vec![Some(1), Some(2), Some(3)];
+    for (brushed, want) in [(false, masked), (true, below)] {
+        let mut d = Document::new(100.0, 50.0);
+        let mut clip =
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 95.0, 45.0)), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+        clip.set_clipping_path(true);
+        let mut children = vec![clip];
+        let see_through = Node { opacity: 0.5, ..square(&mut d, 30.0, BLUE) };
+        let see_through = layer(&mut d, "See-through", true, vec![see_through]);
+        let off = square(&mut d, 20.0, GREEN);
+        let off = layer(&mut d, "Hidden", false, vec![off]);
+        if brushed {
+            let top = brushed_square(&mut d, 50.0, 0.5);
+            let top = layer(&mut d, "Brushed", true, vec![top]);
+            children.extend([see_through, off, top]);
+        } else {
+            children.extend([off, see_through]);
+        }
+        let mut main = layer(&mut d, "Main", true, children);
+        if let NodeKind::Layer { clip, .. } = &mut main.kind {
+            *clip = true;
+        }
+        let report = report_of(d, main);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_FILL);
+        assert_eq!(warned, brushed, "{:?}", report.warnings);
+        let [art, _] = layer_content(&report.bytes);
+        assert!(art.contains(&want), "brushed: {brushed}: {art:?}");
+    }
+}
+
+/// A hidden sublayer between the sublayers of two pieces of a mesh-warped image is written between them.
+/// With a blending piece all three are in a PDF knockout group, and the export warns that the file does
+/// not open with the hidden one as a sublayer.
+#[test]
+fn a_hidden_sublayer_between_the_pieces_of_an_image_is_written_between_them() {
+    for blends in [false, true] {
+        let mut d = Document::new(50.0, 50.0);
+        let mut below = warped_pieces(&mut d, &image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, 255])), false);
+        let mut above = below.split_off(1);
+        if blends {
+            above[0].blend = BlendMode::Multiply;
+        }
+        let off = square(&mut d, 5.0, GREEN);
+        let members = vec![layer(&mut d, "Below", true, below), layer(&mut d, "Hidden", false, vec![off]), layer(&mut d, "Above", true, above)];
+        let report = report(d, members);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_ONE_LAYER);
+        assert_eq!(warned, blends, "{:?}", report.warnings);
+        let [art, _] = layer_content(&report.bytes);
+        // In the PDF knockout group the hidden sublayer is one element, in a form that its mark is in.
+        let hidden = if blends { None } else { Some(2) };
+        assert!(art.contains(&vec![Some(1), hidden, Some(3)]), "blends: {blends}: {art:?}");
+        let kept = sublayers(&report.bytes).contains(&("Hidden".to_string(), false, 1));
+        assert_eq!(kept, !blends, "blends: {blends}");
     }
 }
 
