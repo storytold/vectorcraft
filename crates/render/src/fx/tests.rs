@@ -9068,8 +9068,10 @@ fn a_rasterize_image_has_room_for_letters_in_copies_and_inline_symbols() {
     let members = d.layers[0].children().unwrap()[0].children().unwrap().clone();
     let (bar, square) = (Arc::clone(&members[0]), Arc::clone(&members[1]));
     let copies = repeated(&mut d, Arc::clone(&bar), 20.0);
-    // The step has the baseline 40, between those of the two keys.
-    let steps = blended(&mut d, moved_by(&bar, 0.0, -10.0), moved_by(&bar, 0.0, 10.0));
+    // The step has the baseline 40, between those of the two keys. The type box of the upper key starts
+    // 30.15 pt above its baseline, on the page, so the image starts at the page corner and its pixels are
+    // those of the page.
+    let steps = blended(&mut d, moved_by(&bar, 0.0, -9.0), moved_by(&bar, 0.0, 9.0));
     // The symbol's art starts at 0, 2.6 pt before the bar in it. The type puts the art at 10, at the
     // art's own size: the characters are as large as the art is high. The bar at 12.6 ends at
     // 21 23/30. It is drawn at 13, up to 22 1/6.
@@ -12125,7 +12127,8 @@ fn inner_glow_on_a_group_leaves_out_the_image_of_a_guide() {
     let [glow, _] = outline_effects();
     let mut d = rasterized_triangle(json!({"background": "white"}), &[]);
     let mut guide = Node::clone(&d.layers[0].children().unwrap()[0]);
-    let paint = Appearance { effects: vec![], ..guide.appearance.clone() };
+    let mut paint = Appearance::clone(&guide.appearance);
+    paint.effects.clear();
     let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
     *is_guide = true;
     let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(44.0, 20.0, 56.0, 34.0)), paint);
