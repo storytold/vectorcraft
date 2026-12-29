@@ -152,6 +152,24 @@ fn other_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     doc.graph_designs.iter().map(|g| &g.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()))
 }
 
+/// The names of the symbols that an instance in `doc`, or in the art `waiting` keeps beside it, has
+/// overrides for.
+pub(super) fn overridden_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(other_art(doc)).map(|n| &**n);
+    for n in art.chain(waiting.art.iter().map(|(_, art)| *art)) {
+        walk_with_masks(n, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && !n.extras().symbol_overrides.is_empty()
+                && !names.contains(symbol)
+            {
+                names.insert(symbol.clone());
+            }
+        });
+    }
+    names
+}
+
 /// Whether an instance paints the fill and the stroke of an object of its symbol's art, or `None` for one
 /// it leaves as the art has it.
 pub(super) type PaintsSet = [Option<bool>; 2];

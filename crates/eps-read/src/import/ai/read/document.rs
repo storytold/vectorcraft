@@ -3108,6 +3108,7 @@ impl<'a> Reader<'a> {
             unread: if left_out_kinds.is_some() { vec![] } else { self.unread.into_marks() },
             left_out_kinds,
             unread_elsewhere: self.unread_elsewhere,
+            type_fills: self.type_fills,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),

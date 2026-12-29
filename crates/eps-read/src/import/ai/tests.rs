@@ -4916,9 +4916,29 @@ fn header_strings_without_an_end_are_left_out() {
     assert_eq!(r.doc.swatch("Of the title"), None);
     // The next color of a full line, whether the line's string ends or not.
     let closed = format!("%%CMYKCustomColor: 0 1 0 0 ({})\n", "n".repeat(226));
-    for line in [closed, open] {
+    for line in [&closed, &open] {
         let r = read(stream_with_header(&format!("{line}%%+ 0 0 1 0 (Next)\n"), &square).as_bytes()).unwrap();
         assert_eq!(r.doc.swatch("Next").map(|s| s.paint.color()), Some(Some(Color::cmyk(0.0, 0.0, 1.0, 0.0))), "{line}");
+    }
+    // Every color after it, on a full line, on two lines or on a short one, up to the header's end or
+    // another comment.
+    let full = |c: char| format!("%%+ 0 0 1 0 ({})\n", c.to_string().repeat(241));
+    assert_eq!(full('a').len(), 256, "a full line");
+    let two_lines = format!("%%+ 0 0 1 0 ({}\n%%+ end)\n", "c".repeat(242));
+    let names = ["a".repeat(241), "b".repeat(241), format!("{}end", "c".repeat(242)), "Last".to_string()];
+    let colors = format!("{open}{}{}{two_lines}", full('a'), full('b'));
+    let last = "%%+ 0 0 1 0 (Last)\n";
+    let damaged = format!("%%+ 0 1 0 0 ({}\n", "d".repeat(242));
+    for (what, header, count) in [
+        ("a short line last", format!("{colors}{last}"), 4),
+        ("full lines alone", format!("{open}{}{}", full('a'), full('b')), 2),
+        ("two lines last", colors.clone(), 3),
+        ("another comment after them", format!("{colors}%%Title: (Art)\n{last}"), 3),
+        ("a second string without an end", format!("{open}{}{damaged}{}{two_lines}{last}", full('a'), full('b')), 4),
+    ] {
+        let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+        let read: Vec<&str> = r.doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(read, names[..count], "{what}");
     }
 }
 
@@ -14217,6 +14237,51 @@ fn a_changed_groups_knockout_setting_has_to_be_its_symbols() {
         } else {
             assert_eq!((art(&r.doc)[0].extras().symbol_overrides.len(), r.warnings.as_slice()), (kept, [].as_slice()), "{what}");
         }
+    }
+}
+
+/// An instance keeps its changes to type in its symbol's art and to an object after it: the opacity and
+/// blending mode of the type, and its paints where the instance hides the characters, alone or under one
+/// solid fill. Paints over characters that show are left out with a note.
+#[test]
+fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
+    use vectorcraft_doc::SymbolOverride;
+    let id = |id: &str| art_dictionary(&format!("({id}) /String (AI19SymbolIDKey) ,"));
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let (before, after) = (rect_path(-6.0, -2.0, -2.0, 2.0), rect_path(2.0, -2.0, 6.0, 2.0));
+    let label = dynamic_symbol("Label", &format!("{RED}{before}f\n{text}{}{RED}{after}f\n{}", id("T"), id("B")));
+    let simple = |ops: &str| format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, ops));
+    let rows = |filters: &[String]| stacked_style(filters).replace("(Stacked) /Name", "((Anon 1)) /Name");
+    let hidden =
+        |filters: &[String]| rows(filters).replace("(Conduit Filter) 0 0 /Filter ,\n1 /Visible", "(Conduit Filter) 0 0 /Filter ,\n0 /Visible");
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let green_row = fill_filter(GREEN.trim_end());
+    let none = || Some(Paint::None);
+    let change = |path: u32, fill: Option<Paint>, stroke: Option<Paint>, opacity: Option<f32>, blend: Option<BlendMode>| {
+        vec![SymbolOverride { path: vec![path], fill, stroke, opacity, blend, ..Default::default() }]
+    };
+    for (what, styles, part, kept) in [
+        ("half opacity", simple("0 0.5 0 2 0 Xy\n0 0 Xd\n"), "T", Some(change(1, None, None, Some(0.5), None))),
+        ("no opacity, multiplied", simple("1 0 0 2 0 Xy\n0 0 Xd\n"), "T", Some(change(1, None, None, Some(0.0), Some(BlendMode::Multiply)))),
+        ("as the symbol has it", simple("0 0 Xd\n"), "T", Some(vec![])),
+        ("hidden characters", hidden(&[]), "T", Some(change(1, none(), none(), None, None))),
+        ("a fill for the characters", hidden(std::slice::from_ref(&green_row)), "T", Some(change(1, Some(green.clone()), none(), None, None))),
+        ("a stroke for the characters", hidden(&[stroke_filter(1.0)]), "T", None),
+        ("a fill over the characters", rows(std::slice::from_ref(&green_row)), "T", None),
+        ("another knockout setting", simple("0 0.5 0 1 0 Xy\n0 0 Xd\n"), "T", None),
+        ("a path after the type", simple(&format!("{GREEN}0 1 Xd\n")), "B", Some(change(2, Some(green.clone()), None, None, None))),
+    ] {
+        let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[(part, 1)]);
+        let r = read_ok(&format!("{}{styles}{}", symbols(&label), layer(&placed)));
+        let Some(kept) = kept else {
+            assert_left_out(&r, 0, what);
+            continue;
+        };
+        assert!(r.unread.is_empty() && r.warnings.is_empty(), "{what}: {:?} {:?}", r.unread, r.warnings);
+        let id = art(&r.doc)[0].id;
+        let fills: Vec<(vectorcraft_doc::NodeId, Vec<u32>)> = (what == "a fill for the characters").then(|| (id, vec![1])).into_iter().collect();
+        assert_eq!(r.type_fills, fills, "{what}");
+        assert_eq!(art(&r.doc)[0].extras().symbol_overrides, kept, "{what}");
     }
 }
 
