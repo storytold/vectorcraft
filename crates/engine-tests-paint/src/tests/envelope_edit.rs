@@ -1203,13 +1203,13 @@ fn upright_envelope(s: &mut Session, d: &str) -> NodeId {
     s.execute("select.set", &json!({"ids": [t.0, top.0]})).unwrap();
     let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
     let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
-    let NodeKind::Envelope { kind, options, .. } = &mut n.kind else { panic!("expected an envelope") };
-    let EnvelopeKind::TopObject { corners, .. } = &mut **kind else { panic!("expected a top object envelope") };
-    (*corners, options.corner_axes) = (None, None);
+    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { corners, axes, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    (*corners, *axes) = (None, None);
     e
 }
 
-/// An envelope saved before its options had corner axes looks as it did when art is placed turned to be
+/// An envelope saved before top objects had corner axes looks as it did when art is placed turned to be
 /// drawn, and its contents turn with it once it is edited, whichever way it was turned before.
 #[test]
 fn an_older_top_object_envelope_keeps_its_look_until_it_is_turned() {

@@ -1183,12 +1183,12 @@ pub(super) fn contents_edited(cmd: &str) -> EngineError {
 
 /// The outline of top object envelope `n`, to edit; refused while its contents are edited.
 fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
-    let NodeKind::Envelope { kind, editing, options, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
-    let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let EnvelopeKind::TopObject { path, corners, axes } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
     if *editing {
         return Err(contents_edited(cmd));
     }
-    Ok((path, corners, options.corner_frame()))
+    Ok((path, corners, axes.and_then(live::CornerAxes::frame)))
 }
 
 /// An edit of one anchor of a top object's outline, given its envelope's id.

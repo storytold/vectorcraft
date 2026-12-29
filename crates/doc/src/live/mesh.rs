@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
+use super::envelope::{CornerAxes, EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
     Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
@@ -221,7 +221,7 @@ impl Coons {
     }
 
     /// [`Self::from_top_object`] as it is in the axes `frame` (a linear map to the document), where
-    /// corners are found too ([`super::EnvelopeOptions::corner_frame`]). `None`: in the page's axes.
+    /// corners are found too ([`super::CornerAxes::frame`]). `None`: in the page's axes.
     pub fn from_top_object_in(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<Self> {
         let Some(frame) = frame else { return Self::from_top_object(path, corners) };
         let mut c = Self::from_top_object(&path.transformed(frame.inverse()), corners)?;
@@ -2235,9 +2235,8 @@ fn warp_net(kind: &EnvelopeKind, src: Rect) -> Option<WarpNet> {
 
 /// The surface (u, v ∈ [0,1]) an envelope of `kind` maps content onto, for content whose bounds in
 /// the envelope's own `frame` (its axes → the document) are `src`: a warp bends along the frame's
-/// axes; a mesh's points and a top object's path are in the document already. A top object's
-/// corners are found in the axes `corner_frame` ([`super::EnvelopeOptions::corner_frame`]).
-pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine, corner_frame: Option<Affine>) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
+/// axes; a mesh's points and a top object's path are in the document already.
+pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
     let flat = move |u: f64, v: f64| frame * Point::new(src.x0 + u * src.width(), src.y0 + v * src.height());
     match kind {
         EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, .. } => {
@@ -2278,7 +2277,7 @@ pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine, c
             let (rows, cols) = (*rows as usize, *cols as usize);
             Box::new(move |u: f64, v: f64| grid_eval(rows, cols, points, u, v))
         }
-        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object_in(path, *corners, corner_frame) {
+        EnvelopeKind::TopObject { path, corners, axes } => match Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame)) {
             Some(co) => Box::new(move |u: f64, v: f64| co.eval(u, v)),
             None => Box::new(flat),
         },

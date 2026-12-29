@@ -20,8 +20,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
-    Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
-    envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
+    Coons, CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET,
+    envelope_content_boxes, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
 use vectorcraft_doc::{Node, NodeKind};
 
@@ -136,7 +136,7 @@ fn record(
             }
             (2, Some((r, c, pts)))
         }
-        EnvelopeKind::TopObject { path, corners } => (3, Some(top_object_grid(path, *corners, options.corner_frame())?)),
+        EnvelopeKind::TopObject { path, corners, axes } => (3, Some(top_object_grid(path, *corners, axes.and_then(CornerAxes::frame))?)),
     };
     if options.distort_appearance {
         let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY)?;

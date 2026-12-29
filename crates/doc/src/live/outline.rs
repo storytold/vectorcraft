@@ -110,7 +110,7 @@ pub fn set_outline_handle(sp: &mut SubPath, index: usize, handle: usize, at: Poi
 /// removing any) and keep its `corners` on the anchors they lie on, so that moving an anchor
 /// doesn't make the content jump to other corners. Corners found between two anchors, and those
 /// of an edit after which another subpath is the outline, are found from the outline again.
-/// `frame` is the axes they are found in ([`super::EnvelopeOptions::corner_frame`]).
+/// `frame` is the axes they are found in ([`super::CornerAxes::frame`]).
 pub fn reshape_outline<T, E>(
     path: &mut PathData,
     corners: &mut Option<[u32; 4]>,
@@ -369,17 +369,21 @@ mod tests {
         let places = || (0..=8).flat_map(|v| (0..=8).map(move |u| (f64::from(u) / 8.0, f64::from(v) / 8.0)));
         for (shape, sp) in outlines {
             for (turn, a) in turns {
-                let (mut path, mut corners) = (PathData::single(sp.clone()), None);
+                let EnvelopeKind::TopObject { mut path, corners, axes: Some(mut axes) } = EnvelopeKind::top_object(PathData::single(sp.clone()))
+                else {
+                    panic!("a new top object has corner axes")
+                };
                 let before = Coons::from_top_object(&path, None).unwrap();
-                let mut options = crate::live::EnvelopeOptions::NEW.with_corner_axes(&path, &mut corners);
                 let stretch = Affine::scale_non_uniform(2.0, 0.7);
                 let back = a.inverse() * stretch * a;
                 for (step, to) in [(a, a), (a, a * a), (a.inverse(), a), (stretch, stretch * a), (a.inverse(), back)] {
-                    options.turn_corner_axes(step);
+                    axes = axes.turned(step);
                     path.transform(step);
-                    let after = Coons::from_top_object_in(&path, corners, options.corner_frame()).unwrap();
-                    let off = places().map(|(u, v)| after.eval(u, v).distance(to * before.eval(u, v))).fold(0.0, f64::max);
-                    assert!(off < 1e-6, "{shape}, {turn}: the patch is {off} pt off");
+                    let after = Coons::from_top_object_in(&path, corners, axes.frame()).unwrap();
+                    for (u, v) in places() {
+                        let off = after.eval(u, v).distance(to * before.eval(u, v));
+                        assert!(off < 1e-6, "{shape}, {turn}: ({u}, {v}) is {off} pt off");
+                    }
                 }
             }
         }

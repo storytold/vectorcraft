@@ -1273,7 +1273,7 @@ impl Node {
             NodeKind::PlacedDocument(p) => p.xf = a * p.xf,
             NodeKind::SymbolInstance { xf, .. } => *xf = a * *xf,
             NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc, placed),
-            NodeKind::Envelope { content, kind, frame, options, .. } => {
+            NodeKind::Envelope { content, kind, frame, .. } => {
                 for c in content.iter_mut() {
                     Arc::make_mut(c).transform_scaled(a, sc, placed);
                 }
@@ -1290,11 +1290,12 @@ impl Node {
                             *h = (lin * h.to_point()).to_vec2();
                         }
                     }
-                    EnvelopeKind::TopObject { path, corners } => {
-                        if sc.start_corner_axes && options.corner_axes.is_none() && corners.is_none() && !keeps_gradient_fit(a) {
-                            *options = options.with_corner_axes(path, corners);
+                    EnvelopeKind::TopObject { path, corners, axes } => {
+                        if sc.start_corner_axes && axes.is_none() && corners.is_none() && !keeps_gradient_fit(a) {
+                            *corners = crate::live::Coons::top_object_corners(path, None, None);
+                            *axes = Some(crate::live::CornerAxes::PAGE);
                         }
-                        options.turn_corner_axes(a);
+                        *axes = axes.map(|x| x.turned(a));
                         path.transform(a);
                     }
                     EnvelopeKind::Warp { .. } => {}

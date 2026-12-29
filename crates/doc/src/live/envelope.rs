@@ -50,7 +50,57 @@ pub enum EnvelopeKind {
         /// the outline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<[u32; 4]>,
+        /// The axes the corners are found in where `corners` doesn't name them, so that the content
+        /// goes with an envelope that turns. `None` finds them along the page, which keeps the content
+        /// upright however the envelope turns, as envelopes saved before this existed draw. Such an
+        /// envelope gets axes when it is next turned ([`crate::Scaling::start_corner_axes`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axes: Option<CornerAxes>,
     },
+}
+
+impl EnvelopeKind {
+    /// The kind of a new envelope whose content maps onto the outline of `path` and turns with it.
+    /// Corners found on anchors are stored, so that no rounding can move them to others.
+    pub fn top_object(path: PathData) -> Self {
+        let corners = Coons::top_object_corners(&path, None, None);
+        Self::TopObject { path, corners, axes: Some(CornerAxes::PAGE) }
+    }
+}
+
+/// The axes in which the corners of a top object are found ([`EnvelopeKind::TopObject`]): the turns,
+/// reflections and slants of the envelope since they were first found, as the coefficients of a linear
+/// map to the document.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CornerAxes([f64; 4]);
+
+impl CornerAxes {
+    /// Along the page.
+    pub const PAGE: Self = Self([1.0, 0.0, 0.0, 1.0]);
+
+    /// The axes as a map to the document, `None` for those of the page and those of a damaged file.
+    pub fn frame(self) -> Option<Affine> {
+        let [a, b, c, d] = self.0;
+        Some(Affine::new([a, b, c, d, 0.0, 0.0])).filter(|m| self != Self::PAGE && usable_frame(*m))
+    }
+
+    /// The axes after transform `a` of the envelope. They keep their scale, so rounding can't shrink
+    /// them away. A stretch along the page leaves axes along the page as they are, and an envelope
+    /// flattened to a line keeps the axes it had.
+    pub(crate) fn turned(self, a: Affine) -> Self {
+        if self == Self::PAGE && envelope_frame(a) == Affine::IDENTITY {
+            return self;
+        }
+        let [p, q, r, s] = self.0;
+        let [ma, mb, mc, md, _, _] = (a * Affine::new([p, q, r, s, 0.0, 0.0])).as_coeffs();
+        let scale = (ma * md - mb * mc).abs().sqrt();
+        let axes = [ma, mb, mc, md].map(|v| v / scale);
+        if !axes.iter().all(|v| v.is_finite()) {
+            return self;
+        }
+        let turned_back = axes.iter().zip(Self::PAGE.0).all(|(v, w)| (v - w).abs() < 1e-12);
+        if turned_back { Self::PAGE } else { Self(axes) }
+    }
 }
 
 /// Envelope Options → Preserve Shape Using: how a distorted raster keeps the envelope's shape.
@@ -110,13 +160,6 @@ pub struct EnvelopeOptions {
     /// envelope whose file draws its strokes so. New envelopes have it off.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub keep_stroke_weight: bool,
-    /// The axes a top object's corners are found in, where its outline doesn't name them: the turns,
-    /// reflections and slants of the envelope since it was made (the coefficients of a linear map to
-    /// the document), so its content goes with it. `None` finds them along the page, which keeps the
-    /// content upright however the envelope turns, as envelopes saved before this existed draw. Such
-    /// an envelope gets axes when it is next turned ([`crate::Scaling::start_corner_axes`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub corner_axes: Option<[f64; 4]>,
 }
 
 impl Default for EnvelopeOptions {
@@ -129,7 +172,6 @@ impl Default for EnvelopeOptions {
             distort_pattern_fills: false,
             bounds_margin: [0.0; 4],
             keep_stroke_weight: false,
-            corner_axes: None,
         }
     }
 }
@@ -144,40 +186,7 @@ impl EnvelopeOptions {
         distort_pattern_fills: false,
         bounds_margin: [0.0; 4],
         keep_stroke_weight: false,
-        corner_axes: None,
     };
-
-    /// These options for a new top object envelope of outline `path`: its content turns with it.
-    /// `corners` found on anchors are stored, so that no rounding can move them to others.
-    pub fn with_corner_axes(self, path: &PathData, corners: &mut Option<[u32; 4]>) -> Self {
-        *corners = Coons::top_object_corners(path, *corners, None);
-        Self { corner_axes: Some([1.0, 0.0, 0.0, 1.0]), ..self }
-    }
-
-    /// The axes to find a top object's corners in, `None` for those of the page.
-    pub fn corner_frame(&self) -> Option<Affine> {
-        let [a, b, c, d] = self.corner_axes?;
-        Some(Affine::new([a, b, c, d, 0.0, 0.0])).filter(|m| *m != Affine::IDENTITY && usable_frame(*m))
-    }
-
-    /// Take transform `a` of the envelope into its corner axes. They keep their scale, so rounding
-    /// can't shrink them away. A stretch along the page leaves axes along the page as they are, and an
-    /// envelope flattened to a line keeps the axes it had.
-    pub(crate) fn turn_corner_axes(&mut self, a: Affine) {
-        const PAGE: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
-        let Some(was) = self.corner_axes else { return };
-        if was == PAGE && envelope_frame(a) == Affine::IDENTITY {
-            return;
-        }
-        let [p, q, r, s] = was;
-        let [ma, mb, mc, md, _, _] = (a * Affine::new([p, q, r, s, 0.0, 0.0])).as_coeffs();
-        let scale = (ma * md - mb * mc).abs().sqrt();
-        let axes = [ma, mb, mc, md].map(|v| v / scale);
-        if axes.iter().all(|v| v.is_finite()) {
-            let turned_back = axes.iter().zip(PAGE).all(|(v, w)| (v - w).abs() < 1e-12);
-            self.corner_axes = Some(if turned_back { PAGE } else { axes });
-        }
-    }
     /// Do gradients bend with the art?
     pub fn gradients(&self) -> bool {
         self.distort_appearance && self.distort_linear_gradients
@@ -741,7 +750,7 @@ pub const H_UP: usize = 3;
 
 /// The envelope's point map for content whose bounding box is `src` (page axes).
 pub fn envelope_mapper<'a>(kind: &'a EnvelopeKind, src: Rect) -> Box<dyn Fn(Point) -> Point + 'a> {
-    let s = surface_of(kind, src, Affine::IDENTITY, None);
+    let s = surface_of(kind, src, Affine::IDENTITY);
     let (w, h) = (src.width().max(1e-9), src.height().max(1e-9));
     Box::new(move |q: Point| s((q.x - src.x0) / w, (q.y - src.y0) / h))
 }
@@ -929,7 +938,6 @@ pub struct EnvelopeMap<'a> {
     src: Rect,
     frame: Affine,
     to_frame: Affine,
-    corner_frame: Option<Affine>,
     surface: Box<dyn Fn(f64, f64) -> Point + 'a>,
 }
 
@@ -945,8 +953,7 @@ impl<'a> EnvelopeMap<'a> {
         let frame = if usable_frame(frame) { frame } else { Affine::IDENTITY };
         let to_frame = frame.inverse();
         let src = options.source_box(measure(to_frame)?);
-        let corner_frame = options.corner_frame();
-        Some(Self { src, frame, to_frame, corner_frame, surface: surface_of(kind, src, frame, corner_frame) })
+        Some(Self { src, frame, to_frame, surface: surface_of(kind, src, frame) })
     }
 
     /// The map of envelope node `n` (`None` for other nodes).
@@ -1016,9 +1023,7 @@ impl<'a> EnvelopeMap<'a> {
         let src = self.src;
         let [across, down] = [(art.x0, art.x1, src.x0, src.width()), (art.y0, art.y1, src.y0, src.height())]
             .map(|(a, b, at, side)| [a, b].map(|x| (x - at) / side.max(1e-9)));
-        super::mesh::surface_extent(kind, src, (self.frame, self.corner_frame), across, down)
-            .or_else(|| self.peaks(across, down))
-            .filter(|r| r.is_finite())
+        super::mesh::surface_extent(kind, src, self.frame, across, down).or_else(|| self.peaks(across, down)).filter(|r| r.is_finite())
     }
 
     /// The bounds of the surface over `across` and `down`, sampled as finely as the surface itself is
@@ -1220,7 +1225,7 @@ mod tests {
     fn review_top_object_bounds_include_lone_anchors() {
         let mut path = craft_geom::shapes::rectangle(Rect::new(10.0, 15.0, 150.0, 55.0));
         path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(350.0, 225.0)], false));
-        let kind = EnvelopeKind::TopObject { path: path.clone(), corners: None };
+        let kind = EnvelopeKind::TopObject { path: path.clone(), corners: None, axes: None };
         for to in [Affine::IDENTITY, Affine::rotate(0.3)] {
             let actual = envelope_bounds_with(&[], &kind, Affine::IDENTITY, EnvelopeOptions::default(), to, |_, _| None).unwrap();
             let point = to * Point::new(350.0, 225.0);
@@ -1475,7 +1480,7 @@ mod tests {
         let path = PathData { subpaths: vec![craft_geom::SubPath::polyline(&outline, true)] };
         let mut envelope = mesh_node(1, vec![], vec![Arc::new(art_instance())]);
         let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
-        **kind = EnvelopeKind::TopObject { path, corners: Some([0, 1, 2, 6]) };
+        **kind = EnvelopeKind::TopObject { path, corners: Some([0, 1, 2, 6]), axes: None };
         let doc = doc_with_symbol(Rect::new(-10.0, -10.0, 10.0, 20.0));
         let got = envelope.visual_bounds_with(&doc.symbol_boxes()).unwrap();
         assert!((got.y1 - 90.0).abs() < 1e-6, "{got:?}");

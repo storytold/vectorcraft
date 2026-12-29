@@ -675,7 +675,7 @@ pub struct Scaling {
     /// where it takes the object's x axis, as before.
     pub keep_box_angle: bool,
     /// The content of an envelope made with a top object that has stayed upright so far, one saved
-    /// before its options had axes ([`crate::live::EnvelopeOptions::corner_axes`]), turns with it from
+    /// before top objects had corner axes ([`crate::live::CornerAxes`]), turns with it from
     /// here on. Set for edits: art placed to be drawn, as a symbol's, keeps the look it had.
     pub start_corner_axes: bool,
 }
