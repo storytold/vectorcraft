@@ -222,19 +222,21 @@ fn a_groups_adjustment_recolors_the_art_of_its_effects_or_its_members() {
     }
 }
 
-/// A group whose Transform effect moves a group with an Offset Path effect recolors the symbol instance that
-/// the inner effect reshapes.
+/// A group's color adjustment recolors the symbol art that its Transform effect moves, whether Offset Path
+/// reshapes the instance through an inner group or directly on the instance.
 #[test]
 fn a_moving_groups_adjustment_recolors_the_instance_reshaped_in_it() {
-    let inner = with_effects(
-        Node::group(NodeId(51), vec![Arc::new(instance(52, "Mark", craft_geom::Affine::IDENTITY))]),
-        &[("path.offsetPath", json!({"offset": 8.0}))],
-    );
+    let offset = [("path.offsetPath", json!({"offset": 8.0}))];
+    let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
+    let inner = with_effects(Node::group(NodeId(51), vec![Arc::new(mark.clone())]), &offset);
+    let reshaped = with_effects(mark, &offset);
     let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
-    let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(inner)]), &effects));
-    add_symbol(&mut d, "Mark", blue_square(2, 10.0));
-    let fills: Vec<String> = path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_hex).collect();
-    assert_eq!(fills, ["#ffff00"]);
+    for member in [inner, reshaped] {
+        let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects));
+        add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+        let fills: Vec<String> = path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_hex).collect();
+        assert_eq!(fills, ["#ffff00"]);
+    }
 }
 
 /// A group whose copies do not fit keeps its effects, with its members recolored once.

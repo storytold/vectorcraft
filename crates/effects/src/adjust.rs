@@ -505,8 +505,10 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
 /// make, as the canvas draws it ([`adjust_evaluated_art`])? That art holds what the effects make of the
 /// symbol instances in `n`, which [`recolor_node`] leaves as they are, and a Pathfinder effect combines the
 /// members by their own colors. Transform effects alone move the recolored members, whose type can then stay
-/// type, unless a group in `n` has such effects and they carry no Crop Marks to the copies. A 3D effect, a
-/// Vector Bevel and a Vector Halftone of `n` itself are made from the recolored members.
+/// type. When Transform carries no Crop Marks to the copies, the adjustments instead recolor the evaluated
+/// art if `n` holds a group or layer with a Pathfinder or reshaping effect, or a symbol instance with its
+/// own reshaping effect, at any depth. A 3D effect, a Vector Bevel and a Vector Halftone of `n` itself are
+/// made from the recolored members.
 pub fn adjusts_evaluated_art(n: &Node) -> bool {
     /// Is `n` a group or layer with an effect that combines its members or reshapes the instances in it?
     fn reshapes(n: &Node) -> bool {
@@ -514,7 +516,11 @@ pub fn adjusts_evaluated_art(n: &Node) -> bool {
             && (crate::has_pathfinder(n) || crate::reshape::reshapes_instance_art(&n.appearance.effects))
     }
     fn holds_reshaped(n: &Node) -> bool {
-        n.children().into_iter().flatten().any(|c| reshapes(c) || holds_reshaped(c))
+        n.children().into_iter().flatten().any(|c| {
+            reshapes(c)
+                || (matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::reshape::reshapes_instance_art(&c.appearance.effects))
+                || holds_reshaped(c)
+        })
     }
     let moves_reshaped = || {
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
