@@ -302,6 +302,9 @@
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
+//! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
+//! `label()` of its choices without `tl!` ([`english_label`]).
+//!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -365,6 +368,7 @@ mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
+mod english_label;
 mod exact_rounding;
 mod export_date;
 mod fill_presence;
@@ -565,6 +569,7 @@ pub enum Rule {
     LostSetting,
     ParamInEdit,
     DroppedNotes,
+    EnglishLabel,
     IdleFrame,
 }
 
@@ -660,6 +665,7 @@ impl Rule {
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
+        Rule::EnglishLabel,
         Rule::IdleFrame,
     ];
 
@@ -755,6 +761,7 @@ impl Rule {
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::EnglishLabel => "english-label",
             Rule::IdleFrame => "idle-frame",
         }
     }
@@ -983,6 +990,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::EnglishLabel => {
+                "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
         }
     }
@@ -1084,9 +1094,10 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit` and `dropped-notes`, which read the
-/// code that ships too, and of `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later
-/// call or statement can lead to it. An `idle-frame` hit also counts if a setup function lost its wait for fonts.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
+/// `english-label`, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose hit is on
+/// the row or the field while a later call or statement can lead to it.
+/// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1104,6 +1115,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
+            | Rule::EnglishLabel
             | Rule::IdleFrame
     )
 }
@@ -3798,6 +3810,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
+    hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

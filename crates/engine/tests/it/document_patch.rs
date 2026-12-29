@@ -479,6 +479,62 @@ fn a_patch_beneath_a_held_back_drag_keeps_the_drag() {
     assert_eq!(node(&mut s, b)["name"], "script");
 }
 
+/// The bounding box a move carries is measured again when a patch moves the object beneath the drag.
+#[test]
+fn a_patch_that_moves_a_held_back_drags_object_moves_the_box_the_drag_carries() {
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, _, [a, ..]) = three_rectangles();
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    for (kind, x) in [(PointerKind::Down, 25.0), (PointerKind::Drag, 35.0)] {
+        s.pointer(&PointerEvent::new(kind, x, 25.0), ViewInfo::default()).unwrap();
+    }
+    let carried = |s: &Session| s.move_drag_box().unwrap().rect.x0;
+    let before = carried(&s);
+    let mut moved = node(&mut s, a);
+    for anchor in moved["kind"]["path"]["subpaths"][0]["anchors"].as_array_mut().unwrap() {
+        anchor["p"][0] = json!(anchor["p"][0].as_f64().unwrap() + 100.0);
+    }
+    patch(&mut s, &json!({"replace": [moved]})).unwrap();
+    assert_eq!(carried(&s), before + 100.0);
+}
+
+/// The box a waiting resize shows is measured again when a patch moves the object beneath the drag:
+/// it is the box the release gives.
+#[test]
+fn a_patch_that_moves_a_held_back_drags_object_moves_the_box_of_its_resize() {
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    // A plain path, which has no width and height of its own as a live rectangle has.
+    let corners = json!([{"x": 10, "y": 10}, {"x": 40, "y": 10}, {"x": 25, "y": 40}]);
+    let a = id(&s.execute("path.create", &json!({"anchors": corners, "closed": true})).unwrap());
+    // Without Use Preview Bounds the resize is a matrix, which goes by where the object is.
+    for key in ["realTimeDrawing", "usePreviewBounds"] {
+        s.execute("prefs.set", &json!({"key": key, "value": false})).unwrap();
+    }
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let pointer = |s: &mut Session, kind, at: f64| s.pointer(&PointerEvent::new(kind, at, at), ViewInfo::default()).unwrap();
+    pointer(&mut s, PointerKind::Down, 40.0);
+    pointer(&mut s, PointerKind::Drag, 60.0);
+    let shown = |s: &mut Session| s.deferred_transform_box().unwrap().0.rect;
+    let before = shown(&mut s);
+    let mut moved = node(&mut s, a);
+    for anchor in moved["kind"]["path"]["subpaths"][0]["anchors"].as_array_mut().unwrap() {
+        anchor["p"][0] = json!(anchor["p"][0].as_f64().unwrap() + 100.0);
+    }
+    patch(&mut s, &json!({"replace": [moved]})).unwrap();
+    let after = shown(&mut s);
+    assert!(after.x0 > before.x0 + 100.0, "{after:?}, after {before:?}: the matrix scales the patch's 100 pt move too");
+    pointer(&mut s, PointerKind::Up, 60.0);
+    let kept = s.active().unwrap().doc.node(NodeId(a)).unwrap().geometric_bounds().unwrap();
+    assert!((kept.x0 - after.x0).abs() < 1e-6 && (kept.x1 - after.x1).abs() < 1e-6, "{kept:?}, not {after:?}");
+}
+
 /// Export assets let go of art a patch during a drag removes, as they do after an edit.
 #[test]
 fn assets_let_go_of_art_removed_beneath_a_drag() {
