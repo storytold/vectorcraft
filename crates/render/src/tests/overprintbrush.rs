@@ -121,13 +121,20 @@ fn brush_art_of_a_white_stroke_knocks_out_with_discard_white_overprint_on() {
     assert_eq!(inks(&mut r, &d), [[100.0, 0.0, 50.0, 0.0], [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]);
 }
 
-/// A stroke at half opacity fades its art as a whole over the art below.
+/// A stroke at half opacity, or an object at half opacity with that stroke, fades its art as a whole over the art
+/// below.
 #[test]
 fn half_opaque_overprinting_brush_art_knocks_out_half() {
-    let mut d = under_brush(art, cmyk(0.0, 0.0, 0.0, 0.0));
-    stroke(&mut d).opacity = 0.5;
-    let [beside, on_magenta, on_spot] = inks(&mut Renderer::new(), &d);
-    assert_eq!((beside, on_magenta, on_spot), ([100.0, 0.0, 25.0, 0.0], [50.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 50.0]));
+    for of_object in [false, true] {
+        let mut d = under_brush(art, cmyk(0.0, 0.0, 0.0, 0.0));
+        if of_object {
+            Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[2]).opacity = 0.5;
+        } else {
+            stroke(&mut d).opacity = 0.5;
+        }
+        let want = [[100.0, 0.0, 25.0, 0.0], [50.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 50.0]];
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "of the object: {of_object}");
+    }
 }
 
 /// A fill that the brush's group has of its own overprints as the fills of its members do, but for a white that

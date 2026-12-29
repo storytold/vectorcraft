@@ -1212,7 +1212,7 @@ impl Renderer {
             && (!blended || single_plain_fill(a))
             && !a.isolate
             && !fx::has_fx(a)
-            && (opacity >= 1.0 || painted_items(a) == 1)
+            && (opacity >= 1.0 || painted_items(a) == 1 && !self.draws_brush_shapes(f, a))
             && let Some(bp) = self.path_of(f.symbols, a)
         {
             self.alpha = opacity.clamp(0.0, 1.0);

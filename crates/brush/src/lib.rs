@@ -2590,6 +2590,7 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
 fn draws_type_apart(n: &Node) -> bool {
     fn holds_type(n: &Node) -> bool {
         n.visible
+            && n.opacity > 0.0
             && match &n.kind {
                 NodeKind::Text(_) => true,
                 NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds_type(c)),
