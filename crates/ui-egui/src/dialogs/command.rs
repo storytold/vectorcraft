@@ -1247,11 +1247,8 @@ mod tests {
         let (mut app, _) = prepared(command);
         let before = app.session.active().unwrap().doc.clone();
         let undo = app.session.active().unwrap().history.undo.len();
-        let (target, params) = crate::menus::click_target(
-            "Bounding/Inscribed Circle…",
-            command,
-            &json!({ "bounding": true, "offset": 0, "each": false }),
-        );
+        let (target, params) =
+            crate::menus::click_target("Bounding/Inscribed Circle…", command, &json!({ "bounding": true, "offset": 0, "each": false }));
         crate::menus::invoke(&mut app, &target, params.clone());
         set(&mut app, "preview", json!(true));
         assert!(app.session.in_interaction());

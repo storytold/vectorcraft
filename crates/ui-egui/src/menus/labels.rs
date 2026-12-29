@@ -384,7 +384,13 @@ pub(crate) fn item_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id:
 /// The shortcut the lists of menu items give the item that runs `id` with `p`: [`item_shortcut_in`], or the plain
 /// command's for an item whose params have no row of their own in Keyboard Shortcuts.
 pub(crate) fn listed_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id: &str, p: &Value) -> Option<Chord> {
-    item_shortcut_in(chord, id, p).or_else(|| if crate::shortcut_editor::has_item_row(id, p) { None } else { chord(&crate::keymap::command_of(id)) })
+    use crate::addons::pathtools::{BOUNDING_CIRCLE, CIRCLE};
+
+    let shortcut = item_shortcut_in(chord, id, p).or_else(|| {
+        if crate::shortcut_editor::has_item_row(id, p) { None } else { chord(&crate::keymap::command_of(id)) }
+    });
+    // Saved Bounding Circle shortcuts open the combined dialog.
+    if id == CIRCLE { shortcut.or_else(|| chord(&crate::keymap::command_of(BOUNDING_CIRCLE))) } else { shortcut }
 }
 
 /// Labels only the canvas context menu ([`context_items`]) shows, so the catalog tests can insist

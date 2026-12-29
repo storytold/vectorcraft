@@ -206,6 +206,14 @@ fn a_saved_bounding_circle_shortcut_opens_the_combined_dialog_in_bounding_mode()
     )
     .unwrap();
     let ctx = ready(&mut app);
+    let saved = crate::keymap::command_of(crate::addons::pathtools::BOUNDING_CIRCLE);
+    let chord = craft::ui::runtime::commands::chord(&ctx, &saved).expect("the imported shortcut is active");
+    let row = crate::menus::menu_entries(&app)
+        .into_iter()
+        .find(|entry| entry.command.as_deref() == Some(crate::addons::pathtools::CIRCLE))
+        .expect("the menu list contains the combined circle command");
+    assert_eq!(row.shortcut, chord.to_string());
+
     let st = app.session.active().unwrap();
     let selection: Vec<_> = st.selection.objects.iter().copied().collect();
     let source = st.doc.bounds_of(&selection, false).unwrap();

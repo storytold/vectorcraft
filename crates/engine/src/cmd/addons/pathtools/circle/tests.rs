@@ -65,6 +65,25 @@ fn positive_inscribed_offset_is_clearance_and_exhaustion_is_atomic() {
 }
 
 #[test]
+fn inscribed_offset_that_collapses_at_the_center_is_refused_atomically() {
+    let (mut s, source) = square();
+    let original = id(&s.execute(COMMAND, &json!({ "bounding": false })).unwrap());
+    let (center, radius) = circle(&s, original);
+    let offset = radius.next_down();
+    let remaining = radius - offset;
+    assert!(remaining > 0.0, "a positive radius can still collapse at this center");
+    assert_eq!(center.x - remaining, center.x + remaining);
+
+    s.execute("select.set", &json!({ "ids": [source] })).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute(COMMAND, &json!({ "bounding": false, "offset": offset })).unwrap_err();
+    assert!(error.to_string().contains("the offset leaves no room for an inscribed circle"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
 fn offsets_must_remain_nonnegative_in_both_modes() {
     for bounding in [true, false] {
         let (mut s, _) = square();

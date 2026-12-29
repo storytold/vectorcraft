@@ -360,6 +360,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-blur-radial.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Blur › Radial Blur…, on a custom toolbar |
 | `assets/icons/dc-blur-smart.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Blur › Smart Blur…, on a custom toolbar |
 | `assets/icons/dc-bounding-circle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Add Bounding Circle…, on a custom toolbar |
+| `assets/icons/dc-bounding-inscribed-circle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Bounding/Inscribed Circle…, on a custom toolbar |
 | `assets/icons/dc-bounding-rectangle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Add Bounding Rectangle…, on a custom toolbar |
 | `assets/icons/dc-break-text-glyphs.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Break Text into Glyphs, on a custom toolbar |
 | `assets/icons/dc-break-text-lines.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Break Text into Lines, on a custom toolbar |

@@ -83,10 +83,11 @@ fn add(s: &mut Session, offset: f64, command: &str) -> Result<Value> {
         })?;
         // Leave the live curves' margin and any requested clearance inside the outline.
         let radius = c.radius / (1.0 + CIRCLE_BULGE) - offset;
-        if !(radius.is_finite() && radius > 0.0) {
+        let at = c.center;
+        if !(radius.is_finite() && radius > 0.0) || at.x - radius == at.x + radius || at.y - radius == at.y + radius {
             return Err(bad(command, "the offset leaves no room for an inscribed circle"));
         }
-        circles.push((c.center, radius));
+        circles.push((at, radius));
     }
     // Path art: inside an isolated compound path, the circles join it, as Tangent Circle's do.
     let parent = s.doc()?.target_parent_for_path()?;
