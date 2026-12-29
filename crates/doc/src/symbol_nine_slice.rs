@@ -928,9 +928,14 @@ pub fn set_draws_mapped_symbols(f: DrawsMappedSymbols) {
 /// Whether the 3D effects of `n` draw symbol art ([`DrawsMappedSymbols`]). `false` for an object
 /// without effects, and when nothing is registered.
 pub(crate) fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
+    has_visible_effects(n) && DRAWS_MAPPED_SYMBOLS.get().is_some_and(|draws| draws(doc, n))
+}
+
+/// Whether an object, its paint layers, or its type path has any visible effect.
+pub(crate) fn has_visible_effects(n: &Node) -> bool {
     let has_effects = |a: &Appearance| a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible);
     let on_path = || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(has_effects));
-    (has_effects(&n.appearance) || on_path()) && DRAWS_MAPPED_SYMBOLS.get().is_some_and(|draws| draws(doc, n))
+    has_effects(&n.appearance) || on_path()
 }
 
 /// Whether opacity mask `mask` draws its art. An enabled mask draws its root whatever the stored

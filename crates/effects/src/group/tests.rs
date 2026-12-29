@@ -3891,6 +3891,13 @@ fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() 
     let mut clipping = stretched.clone();
     clipping.set_clipping_path(true);
     let clip = Node::new(NodeId(22), NodeKind::Group { children: vec![Arc::new(clipping)], clip: true });
+    let mut empty = TextObject::point(Point::ZERO, "", CharStyle::default());
+    empty.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    empty.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(blue), Paint::solid(Color::BLACK), 2.0)));
+    let mut empty = Node::new(NodeId(28), NodeKind::Text(Box::new(empty)));
+    empty.set_clipping_path(true);
+    assert!(crate::clip_outline(&empty).is_none());
+    let empty_clip = Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(empty)], clip: true });
     let up = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
     let mut shadow = FillLayer::new(Paint::None);
     shadow.effects.push(effect("stylize.dropShadow", serde_json::json!({})));
@@ -3905,6 +3912,7 @@ fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() 
         ("bent clip", in_an_envelope(Arc::new(clip.clone()))),
         ("type", Node::group(NodeId(20), vec![Arc::new(stretched)])),
         ("clip", Node::group(NodeId(23), vec![Arc::new(clip)])),
+        ("empty clip", Node::group(NodeId(30), vec![Arc::new(empty_clip)])),
         ("nested", Node::group(NodeId(24), vec![Arc::new(instance_of(7, "type"))])),
         ("nested effect", Node::group(NodeId(25), vec![Arc::new(with_effect(instance_of(8, "type"), up()))])),
     ]);
@@ -3927,19 +3935,19 @@ fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() 
             assert_eq!(moves_on(&art, Color::BLACK), [7.0], "stroke in {symbol:?}, own effect: {own}");
         }
     }
-    for symbol in ["clip", "nested clip", "bent clip"] {
+    for symbol in ["clip", "nested clip", "bent clip", "empty clip"] {
         for instance in [moved(symbol), with_effect(moved(symbol), up())] {
             let own = !instance.appearance.effects.is_empty();
             let art = instance_as_drawn(Some(&doc), &instance, &hook, &SymbolNodes::default()).unwrap();
             assert_eq!(moves_on(&art, blue), Vec::<f64>::new(), "fill of clipping type in {symbol:?}, own effect: {own}");
             assert_eq!(moves_on(&art, Color::BLACK), Vec::<f64>::new(), "stroke of clipping type in {symbol:?}, own effect: {own}");
-            if symbol == "bent clip" {
+            if matches!(symbol, "bent clip" | "empty clip") {
                 for color in [blue, Color::BLACK] {
                     let mut painted = false;
                     art.walk(&mut |n| {
                         painted |= n.appearance.items.iter().any(|item| crate::paints(item) && item.paint().color() == Some(color));
                     });
-                    assert!(painted, "the bent clip keeps its paint in {color:?}");
+                    assert!(painted, "{symbol:?} keeps its paint in {color:?}, own effect: {own}");
                 }
             }
         }

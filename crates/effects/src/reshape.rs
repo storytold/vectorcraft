@@ -5784,7 +5784,13 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let grouped = matches!(text.kind, NodeKind::Group { .. });
     let own = |p: Node| if grouped { pieces_art(p, &|p| own_effects_art(doc, p)) } else { own_effects_art(doc, &p).unwrap_or(p) };
-    let background = paint.background.map(|p| Arc::new(own(p)));
+    let mark = |mut part: Node| {
+        if MARKED_CHARACTER_STROKES.get() {
+            mark_clip_paint(&mut part);
+        }
+        Arc::new(part)
+    };
+    let background = paint.background.map(|p| mark(own(p)));
     let Some(clip) = clip_region_path(text) else {
         *n = without_clip_region(n.clone(), background, None);
         drop_clip_group_pathfinder(n);
@@ -5795,15 +5801,10 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     let art = |part: Option<Node>| {
         part.and_then(as_pieces).map(|mut a| {
             a.set_clipping_path(false);
-            Arc::new(a)
+            mark(a)
         })
     };
-    let [background, fill, stroke] = [background, art(paint.fill), art(paint.stroke)].map(|mut part| {
-        if let Some(part) = part.as_mut().filter(|_| MARKED_CHARACTER_STROKES.get()) {
-            mark_clip_paint(Arc::make_mut(part));
-        }
-        part
-    });
+    let (fill, stroke) = (art(paint.fill), art(paint.stroke));
     let id = n.id;
     let Some(ch) = n.children_mut() else { return };
     let Some(slot) = ch.get_mut(at) else { return };

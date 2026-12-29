@@ -18,7 +18,7 @@ pub use empty_instances::EmptyInstances;
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::{
-    MAX_SLICE_DEPTH, draws_mapped_symbols, draws_symbol_art_with, mask_draws, plain_paint, transformed, type_path_draws_symbols,
+    MAX_SLICE_DEPTH, draws_mapped_symbols, draws_symbol_art_with, has_visible_effects, mask_draws, plain_paint, transformed, type_path_draws_symbols,
 };
 use crate::{
     AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES, Symbol,
@@ -333,7 +333,7 @@ struct SlicedPaints {
     /// Whether it draws every visible paint in one color ([`crate::node::NodeExtras::repeater_color`]).
     one_color: bool,
     /// The objects it shows or hides by their opacity ([`crate::symbol_overrides::opacity_switches`])
-    /// whose type paths draw symbol art, since that paint counts only when the type draws
+    /// whose type paths or effects can draw symbol art, since the art counts only when the object draws
     /// ([`SymbolBoxes::opacity_places`]).
     switched: Vec<(Vec<u32>, bool)>,
 }
@@ -3223,8 +3223,8 @@ impl<'a> SymbolBoxes<'a> {
     /// Whether 9-slice guides can place the object that `path` names in `art`, the art of the symbol
     /// named `name`, another way once its opacity shows or hides it: a type path that then draws in it
     /// or in its opacity masks draws symbol art. The members of a group or layer are placed one by one
-    /// whatever its own opacity, and a 3D effect that draws a symbol does so only on an object that
-    /// shows. Each object is searched once.
+    /// whatever its own opacity. A visible effect can draw mapped symbol art once an override gives
+    /// it paint and the object shows. Each object is searched once.
     fn opacity_places(&self, name: &str, art: &Node, path: &[u32]) -> bool {
         let Some(n) = crate::symbol_overrides::part(art, path) else { return false };
         if path.len() < MAX_SLICE_DEPTH as usize && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
@@ -3233,12 +3233,12 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(&places) = self.opacity_placed.borrow().get(name).and_then(|paths| paths.get(path)) {
             return places;
         }
-        // As [`draws_symbol_art_with`] counts the paint of type paths and the 3D effects.
+        // A paint override can make a visible effect draw mapped art.
         let mut places = false;
         let mut stack = vec![n];
         while !places && let Some(n) = stack.pop() {
-            places = type_path_draws_symbols(n, |pattern| self.tile_draws_symbols(pattern)) || draws_mapped_symbols(self.doc, n);
-            stack.extend(n.children().into_iter().flatten().map(|c| &**c).filter(|c| !c.draws_nothing()));
+            places = type_path_draws_symbols(n, |pattern| self.tile_draws_symbols(pattern)) || has_visible_effects(n);
+            stack.extend(n.children().into_iter().flatten().map(|c| &**c).filter(|c| c.visible));
             stack.extend(n.extras().mask.as_ref().filter(|m| mask_draws(m)).map(|m| &*m.art));
         }
         self.opacity_placed.borrow_mut().entry(name.to_string()).or_default().insert(path.to_vec(), places);
