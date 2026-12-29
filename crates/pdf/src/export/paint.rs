@@ -72,6 +72,9 @@ struct MeshPlates {
     /// Whether the mesh is Registration tints and paper white ([`registration_tints`]): its white
     /// pieces print 0% of Registration, which is on every plate.
     registration: bool,
+    /// Whether the mesh prints spot inks that fit in no DeviceN space with its process inks: every piece
+    /// is then written in the process colors shown, also one whose own spot ink would fit.
+    process_only: bool,
     /// The space of those plates ([`Exporter::with_piece_space`]). `None` where a piece needs none, or
     /// where one has to be found for each piece.
     space: Option<PieceSpace>,
@@ -831,7 +834,43 @@ impl Exporter<'_> {
             self.warn(warning);
         }
         self.warn_gradient_knocks_out();
-        Some(self.col(color))
+        Some(self.covering_color(color, true))
+    }
+
+    /// [`Self::col`] for a color of a gradient or a mesh piece, which is drawn `flat` or in a shading. A flat
+    /// one that covers earlier art ([`Self::covers_art`]) sets every process plate
+    /// ([`Self::every_plate_color`]), as a shading does.
+    fn covering_color(&mut self, c: &Color, flat: bool) -> krilla::color::Color {
+        if flat && self.covers_art() { self.every_plate_color(c) } else { self.col(c) }
+    }
+
+    /// The flat color `c` as [`Self::col`] writes it, in a DeviceN space of the four process inks where that
+    /// is DeviceCMYK. With the overprint mode of the file (`/OPM 1`), a flat DeviceCMYK color leaves the
+    /// plates it has no ink for as they are; a DeviceN one sets the plates of all its colorants, zeros
+    /// included, and leaves spot inks (ISO 32000-1, 8.6.7). A PDF/A file holds no such space.
+    fn every_plate_color(&mut self, c: &Color) -> krilla::color::Color {
+        let page = self.page_color(c);
+        if let Color::Cmyk { c, m, y, k } = page
+            && self.calculators
+            && let Some(space) = DeviceNSpace::new(Process::ALL.map(Colorant::Process))
+            && let Some(inks) = krilla::color::device_n::Color::new_f32([c, m, y, k].map(clamp_tint).to_vec(), space)
+        {
+            return inks.into();
+        }
+        color(&page)
+    }
+
+    /// The flat color of gradient stop `stop`, which stands in for its whole gradient. Where that covers
+    /// earlier art ([`Self::covers_art`]), it sets every process plate beside the spot ink of the stop.
+    fn stop_color(&mut self, stop: &vectorcraft_color::GradientStop) -> krilla::color::Color {
+        if !self.covers_art() || registration_tint(stop).is_some() {
+            return self.solid(&stop.color, stop.swatch.as_deref(), stop.tint);
+        }
+        self.warn_gradient_knocks_out();
+        let own = vectorcraft_color::GradientStop { plates: None, ..stop.clone() };
+        let own = vectorcraft_color::Gradient { stops: vec![own], ..Default::default() };
+        let spot = self.spot_stops(&own).and_then(|stops| stops.into_iter().next());
+        spot.map_or_else(|| self.every_plate_color(&stop.color), |(_, color, _)| color)
     }
 
     /// Whether `colors`, as the page writes them ([`Self::page_color`]), put nothing down in one of
@@ -953,8 +992,9 @@ impl Exporter<'_> {
         }
         let shown = shown_points(&cut.mesh);
         let registration = registration_tints(&shown).is_some();
-        let every = MeshPlates { process: [true; 4], spots: vec![], registration, space: None };
         let points = mesh_points(&shown);
+        let process_only = !registration && self.prints_spot(&points);
+        let every = MeshPlates { process: [true; 4], spots: vec![], registration, process_only, space: None };
         if registration || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
             return Some(self.with_piece_space(every));
         }
@@ -989,7 +1029,7 @@ impl Exporter<'_> {
         if knocks_out || process != own {
             self.warn_gradient_knocks_out();
         }
-        let plates = MeshPlates { process, spots, registration, space: None };
+        let plates = MeshPlates { process, spots, registration, process_only: false, space: None };
         // The inks that mixed pieces add can be more than a DeviceN space holds.
         let white = self.piece_color(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), &plates);
         Some(self.with_piece_space(if white.is_some() { plates } else { every }))
@@ -1080,6 +1120,9 @@ impl Exporter<'_> {
             return Some(self.solid(&Color::BLACK, Some(REGISTRATION), 0.0));
         }
         let spot = link.is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
+        if spot && plates.process_only {
+            return Some(self.every_plate_color(color));
+        }
         if !spot {
             // DeviceGray, DeviceRGB and Lab colors set every process plate themselves. A gray written as
             // black ink leaves the other plates as they are.
@@ -1788,9 +1831,11 @@ impl Exporter<'_> {
                             && mixed
                             && !in_mask
                             && stops.iter().all(|(_, c, _)| gray(c) || matches!(self.page_color(&one(*c)), Color::Cmyk { .. }));
+                        // The PDF writer fills with a flat color for a gradient of one stop.
+                        let flat = stops.len() == 1;
                         let mut written = |c: Color| match c {
                             Color::Gray { k } if in_inks => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
-                            c => self.col(&one(c)),
+                            c => self.covering_color(&one(c), flat),
                         };
                         stops.into_iter().map(|(o, c, a)| (o, written(c), a)).collect()
                     }
@@ -1885,7 +1930,7 @@ impl Exporter<'_> {
                         for s in &mut gradient.stops {
                             s.color = self.ink_color(&s.color);
                         }
-                        Some(self.col(&average_color(&gradient)).into())
+                        Some(self.covering_color(&average_color(&gradient), true).into())
                     }
                 }
             }
@@ -2450,7 +2495,7 @@ impl Exporter<'_> {
             }
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
             self.draw_contour(s, &paint, style, page, |ex, s| {
-                let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
+                let paint = ex.stop_color(stop).into();
                 ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
             });
