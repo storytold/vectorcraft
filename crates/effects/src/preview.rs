@@ -2839,12 +2839,20 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(area)], clip: true }));
         }
         let transparent_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(z) if !z.white);
+        let clipped_art = |art, (outline, rule): (BezPath, FillRule)| {
+            let mut clip = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
+            clip.appearance = Appearance::default().into();
+            Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
+        };
         if images_copies(n) {
-            // The outer stack clips the carried effects to the union of the copies' outlines.
+            // The mask clips the copies' painted art to the union of their outlines.
             let outer = raster_effects_of(outer_effects(n), n.id.0);
             if outer.iter().all(transparent_rasterize) && has_raster_clip(&outer) && images_transform_art(n) && !cuts_to_stroke(n) {
-                let (outline, rule) = cut()?;
-                return Some(Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule));
+                let mut art = Arc::unwrap_or_clone(self.art_of(n)?);
+                let outline = crate::clip_outline(&art)?;
+                art.appearance.effects.retain(|e| e.id != crate::RASTERIZE);
+                art.extras_mut().mask = None;
+                return Some(clipped_art(art, outline));
             }
             return None;
         }
@@ -2854,11 +2862,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             // Each image with Create Clipping Mask on clips the art to the filled path, and no later one
             // brings back what it cuts off.
             if self.placed_group(n).is_none()
-                && let Some((outline, rule)) = cut()
+                && let Some(outline) = cut()
             {
-                let mut clip = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
-                clip.appearance = Appearance::default().into();
-                return Some(Node::new(n.id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+                return Some(clipped_art(art, outline));
             }
             return Some(art);
         }
@@ -5066,24 +5072,28 @@ mod tests {
     fn a_clipped_transparent_image_leaves_the_gap_between_copies_empty() {
         use serde_json::json;
         use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::hit::{HitOptions, hit_test_visible};
 
         let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
-        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-        let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
-        n.appearance.effects = vec![
-            effect("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0})),
-            effect("distort.transform", json!({"moveH": 80, "copies": 1})),
-            effect(crate::RASTERIZE, json!({"background": "transparent", "clippingMask": true})),
-            effect("distort.transform", json!({"moveH": 60})),
-        ];
-        let doc = Document::new(300.0, 300.0);
-        let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
-        let (outline, rule) = crate::clip_outline(&areas.children().unwrap()[0]).unwrap();
-        // The copies cover 60..100 pt and 140..180 pt.
-        for (x, inside) in [(80.0, true), (120.0, false), (160.0, true)] {
-            let winding = outline.winding(Point::new(x, 20.0));
-            let covered = if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
-            assert_eq!(covered, inside, "at {x}");
+        let black = || Paint::solid(Color::BLACK);
+        for filled in [false, true] {
+            let look = if filled { Appearance::basic(black(), Paint::None, 0.0) } else { Appearance::basic(Paint::None, black(), 4.0) };
+            let mut doc = Document::new(300.0, 300.0);
+            let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+            n.appearance.effects = vec![
+                effect("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0})),
+                effect("distort.transform", json!({"moveH": 80, "copies": 1})),
+                effect(crate::RASTERIZE, json!({"background": "transparent", "clippingMask": true})),
+                effect("distort.transform", json!({"moveH": 60})),
+            ];
+            let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+            let areas = doc.reid(&areas);
+            doc.insert(doc.default_layer(), 0, areas).unwrap();
+            let options = HitOptions { tol: 0.0, ..Default::default() };
+            for (x, painted) in [(59.0, false), (61.0, true), (80.0, filled), (120.0, false), (141.0, true), (160.0, filled)] {
+                let hit = hit_test_visible(&doc, Point::new(x, 20.0), options);
+                assert_eq!(hit.is_some(), painted, "at {x}, filled: {filled}");
+            }
         }
     }
 
