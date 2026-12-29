@@ -5,11 +5,11 @@ use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{Selection, SymbolBoxes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::analysis::{has_effects, painted};
+use super::analysis::painted;
 use super::apply::{
     Applied, OverprintReport, Plan, apply_with_repeat_placement, drops_shown_overprint, flattened_clip_layers, flattens_own_look, group_clip_layers,
     group_flattened_layers, holds_visible_objects, knocks_out_nothing, needs_selected_repeat_placement, normalize_own_transparency, opaque,
-    place_selected_repeat_sources, plan, plan_placed_sources, stroked,
+    paints_its_art, place_selected_repeat_sources, plan, plan_placed_sources, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
@@ -88,10 +88,10 @@ fn holds_painted_art<'a>(n: &'a Node, symbols: &SymbolBoxes<'a>, known: &mut Has
 /// Moves the art of each layer of `art` with a look that EPS and print output flatten in a group
 /// ([`flattens_own_look`]) into such groups, those of objects that do not overlap apart: a layer whose
 /// Isolate Blending or Knockout Group can change how its art looks, and one with effects that only
-/// reshape it. The art of a layer moves too when `o` drops the overprint of a fill or stroke of the
-/// layer itself where that shows ([`drops_shown_overprint`]). A layer with transparency of its own
-/// ([`composites`]) stays as it is, and so does one without a targeted object unless it loses an overprint
-/// of its own inside a clipping path that is targeted or hidden. Knockout Group that does not change the
+/// reshape it. The art of a layer with fills or strokes of its own moves too ([`paints_its_art`]): a
+/// see-through object can reach what only they paint. A layer with transparency of its own
+/// ([`composites`]) stays as it is, and so does one without a targeted object unless it has such paint
+/// inside a clipping path that is targeted or hidden. Knockout Group that does not change the
 /// art of its layer is turned off. In `targets`, the groups take the place of the objects in them. →
 /// those groups.
 fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &FlattenOptions) -> HashMap<NodeId, LayerGroup> {
@@ -100,23 +100,26 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
     // The layers whose art moves into groups, by position: a group with a random effect takes the id of
     // its layer.
     let mut moved: HashMap<usize, NodeId> = HashMap::new();
+    // The clipping paths that stand for the group that carries the paint of their layer.
+    let mut clip_paths = HashSet::new();
     for i in 0..art.layers.len() {
         let layer = &art.layers[i];
         if composites(layer) {
             continue;
         }
-        let drops_overprint = layer.visible && !layer.is_template() && drops_shown_overprint(art, layer, o);
+        // An overprint that shows is of a fill or stroke that paints.
+        let paints = paints_its_art(layer);
         if !layer.children().into_iter().flatten().any(|c| objects.contains(&c.id)) {
             // A hidden clipping path is not a target, but the layer's own fills and strokes paint inside it.
             let paints_clip = |clip: &Node| targets.clip_layers.contains(&layer.id) || (!clip.visible && all_art_targeted(layer, &objects));
-            let Some(clip) = layer.clipping_path().filter(|clip| drops_overprint && paints_clip(clip)) else {
+            let Some(clip) = layer.clipping_path().filter(|clip| paints && paints_clip(clip)) else {
                 continue;
             };
-            // The clipping path stands for the group that carries the layer's paint.
+            clip_paths.insert(clip.id);
             objects.insert(clip.id);
             targets.roots.push(clip.id);
         }
-        let (moves, idle) = (drops_overprint || flattens_own_look(layer, o, true), knocks_out_nothing(layer));
+        let (moves, idle) = (paints || flattens_own_look(layer, o, true), knocks_out_nothing(layer));
         if !moves && !idle {
             continue;
         }
@@ -149,11 +152,13 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
             let layer = *moved.get(&p[0])?;
             Some((layer, art.layers[p[0]].children()?.get(p[1])?, vec![p[0], p[1]]))
         });
-        // A group that paints nothing leaves its members as individual targets.
+        // A group that paints nothing leaves its members as individual targets, but for its clipping path.
         let Some((layer, g, path)) =
             holder.filter(|(_, g, _)| *group_paints.entry(g.id).or_insert_with(|| holds_painted_art(g, &symbols, &mut known)))
         else {
-            roots.push(id);
+            if !clip_paths.contains(&id) {
+                roots.push(id);
+            }
             continue;
         };
         let group = groups.entry(g.id).or_insert_with(|| {
@@ -454,7 +459,7 @@ impl FlattenReport {
     /// The report as `flattener.preview` answers: the highlighted objects (or areas) of `doc` and
     /// the counts, with a warning if an outline kept its inner lobes.
     pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
-        let art = self.prepared.as_ref().unwrap_or(doc);
+        let art = &*self.prepared.as_ref().unwrap_or(doc).with_open_fills_hidden();
         let symbols = art.symbol_boxes();
         let ids = self.objects(h);
         // A pattern of the group itself is the layer's, also when the group counts as its only member.
@@ -465,17 +470,11 @@ impl FlattenReport {
         // An object that holds other art too is measured without its symbol instances that draw nothing.
         let mut drawn: Vec<_> = ids.iter().filter_map(|id| art.node_arc(*id).cloned()).collect();
         art.empty_artless_objects(&mut drawn);
-        // The effects of a layer that only reshape its art can move it: its groups are measured where
-        // the canvas draws them.
-        let measure = |n: &Node| {
-            if self.layer_groups.contains_key(&n.id) && has_effects(n) && !composites(n) {
-                vectorcraft_render::drawn_bounds_with(&symbols, n)
-            } else {
-                n.visual_bounds_with(&symbols)
-            }
-        };
+        let reshaped = reshaped_members(art, &symbols, ids);
+        let measure = |n: &Node| drawn_box(&symbols, n);
         let objects = drawn.iter().filter_map(|n| {
-            let bounds = rect(measure(n).or_else(|| measure(art.node(n.id)?))?);
+            let bounds = reshaped.get(&n.id).copied().or_else(|| measure(n)).or_else(|| measure(art.node(n.id)?));
+            let bounds = rect(bounds?);
             let id = shown_as(n.id);
             Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&id)) {
                 json!({"id": id.0, "bounds": bounds})
@@ -500,7 +499,7 @@ impl FlattenReport {
             return None;
         }
         let mut tmp = doc.clone();
-        let mut art: Vec<Node> = ids.iter().filter_map(|id| doc.node(*id).cloned()).collect();
+        let mut art = highlighted_members(doc, ids);
         art.iter_mut().for_each(opaque);
         for path in areas {
             let mut n = shape_node(&mut tmp, path.clone(), None);
@@ -509,6 +508,119 @@ impl FlattenReport {
         }
         Some(isolated_doc(&tmp, art))
     }
+}
+
+/// Where the canvas draws `n` with its effects. The paths made into guides in it draw nothing: they count
+/// for those effects only. Art that draws nothing, and art whose effects make more copies than an export
+/// writes, has the box of its objects without the effects.
+fn drawn_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let drawn = vectorcraft_render::measured_within_limit(symbols, n, vectorcraft_render::drawn_bounds_without_guides_with);
+    drawn.flatten().or_else(|| n.without_guides().as_ref().unwrap_or(n).visual_bounds_with(symbols))
+}
+
+fn reshapes_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && (effects::has_geometry(&n.appearance.effects) || effects::has_pathfinder(n))
+}
+
+/// Group the listed objects by their outermost ancestor with geometry or Pathfinder effects.
+fn reshaping_holders<'a>(d: &'a Document, ids: &[NodeId]) -> HashMap<NodeId, (&'a Node, HashSet<NodeId>)> {
+    let holder = |path: &[usize]| {
+        let (first, rest) = path.split_first()?;
+        let mut n = &**d.layers.get(*first)?;
+        for i in rest {
+            if reshapes_members(n) {
+                return Some(n);
+            }
+            n = &**n.children()?.get(*i)?;
+        }
+        None
+    };
+    let mut holders: HashMap<NodeId, (&Node, HashSet<NodeId>)> = HashMap::new();
+    for (id, path) in d.index_paths(ids.iter().copied()) {
+        if let Some(n) = holder(&path) {
+            holders.entry(n.id).or_insert_with(|| (n, HashSet::new())).1.insert(id);
+        }
+    }
+    holders
+}
+
+/// Visit each listed piece in paint order. A piece includes its descendants with the same ID.
+fn visit_member_pieces(art: &Node, members: &HashSet<NodeId>, evaluate: impl Fn(&Node) -> Option<Node>, mut visit: impl FnMut(&Node)) {
+    fn walk(
+        n: &Node,
+        members: &HashSet<NodeId>,
+        ancestors: &mut HashSet<NodeId>,
+        evaluate: &impl Fn(&Node) -> Option<Node>,
+        visit: &mut impl FnMut(&Node),
+    ) {
+        let outer = members.contains(&n.id) && ancestors.insert(n.id);
+        if outer {
+            visit(n);
+        }
+        for child in n.children().into_iter().flatten() {
+            // Evaluate each child once and continue with the children of its result.
+            let drawn = if reshapes_members(child) { evaluate(child) } else { None };
+            walk(drawn.as_ref().unwrap_or(child), members, ancestors, evaluate, visit);
+        }
+        if outer {
+            ancestors.remove(&n.id);
+        }
+    }
+
+    walk(art, members, &mut HashSet::new(), &evaluate, &mut visit);
+}
+
+/// Measure the evaluated pieces of each listed object without clipping them to its ancestors.
+/// Omit objects with no piece and holders whose effects exceed the copy limit.
+fn reshaped_members(d: &Document, symbols: &SymbolBoxes, ids: &[NodeId]) -> HashMap<NodeId, Rect> {
+    let mut boxes = HashMap::new();
+    for (n, members) in reshaping_holders(d, ids).into_values() {
+        let measured = vectorcraft_render::measured_within_limit(symbols, n, |symbols, n| {
+            let mut pieces: HashMap<NodeId, Rect> = HashMap::new();
+            let evaluate = |n: &Node| effects::measuring_effects(|| effects::measuring_three_d_members(|| effects::drawn_container(Some(d), n)));
+            if let Some(drawn) = evaluate(n) {
+                visit_member_pieces(&drawn, &members, evaluate, |piece| {
+                    if let Some(b) = vectorcraft_render::drawn_bounds_without_guides_with(symbols, piece) {
+                        pieces.entry(piece.id).and_modify(|all| *all = all.union(b)).or_insert(b);
+                    }
+                });
+            }
+            pieces
+        });
+        boxes.extend(measured.into_iter().flatten());
+    }
+    boxes
+}
+
+/// Use the pieces each holder draws. Use the original object when it has no evaluated piece.
+fn highlighted_members(doc: &Document, ids: &[NodeId]) -> Vec<Node> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let drawn = doc.with_open_fills_hidden();
+    let mut pieces: HashMap<NodeId, Vec<Node>> = HashMap::new();
+    for (holder, members) in reshaping_holders(&drawn, ids).into_values() {
+        let evaluated = vectorcraft_render::evaluated_within_limit(holder, || {
+            let evaluate = |n: &Node| effects::drawing_three_d_members(false, || effects::drawn_container(Some(&drawn), n));
+            let mut found = Vec::new();
+            if let Some(art) = evaluate(holder) {
+                visit_member_pieces(&art, &members, evaluate, |piece| found.push(piece.clone()));
+            }
+            found
+        });
+        for piece in evaluated.into_iter().flatten() {
+            pieces.entry(piece.id).or_default().push(piece);
+        }
+    }
+    let mut art = Vec::new();
+    for id in ids {
+        if let Some(evaluated) = pieces.get(id) {
+            art.extend_from_slice(evaluated);
+        } else if let Some(n) = doc.node(*id) {
+            art.push(n.clone());
+        }
+    }
+    art
 }
 
 /// What flattening `roots` of `doc` with `o` would do. With [`FlattenOptions::in_layers`], a layer of
@@ -662,6 +774,63 @@ fn report_plan(doc: &Document, plan: &Plan) -> FlattenReport {
     }
     r.affected.sort_by_key(|id| doc.index_path(*id));
     r
+}
+
+/// A member of a group with a Crop effect has the box of the piece that the effect leaves of it, moved by the
+/// Transform effect after it. The front member, which leaves no piece, has no box.
+#[cfg(test)]
+#[test]
+fn a_member_of_a_pathfinder_group_is_measured_by_the_piece_the_effect_leaves() {
+    let mut doc = Document::new(100.0, 100.0);
+    let square = |id: u64, x: f64| {
+        let shape = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0));
+        Arc::new(Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let mut group = Node::group(NodeId(102), vec![square(100, 0.0), square(101, 20.0)]);
+    group.appearance.effects = vec![effect("pathfinder.crop", json!({"afterPaint": false}))];
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    let ids = [NodeId(100), NodeId(101)];
+    // To a thousandth of a point.
+    let boxes = |doc: &Document| -> Vec<(u64, [f64; 4])> {
+        let boxes = reshaped_members(doc, &doc.symbol_boxes(), &ids);
+        boxes.into_iter().map(|(id, b)| (id.0, [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 1000.0).round() / 1000.0))).collect()
+    };
+    assert_eq!(boxes(&doc), [(100, [20.0, 0.0, 40.0, 40.0])]);
+    doc.node_mut(NodeId(102)).unwrap().appearance.effects.push(effect("distort.transform", json!({"moveH": 30})));
+    assert_eq!(boxes(&doc), [(100, [50.0, 0.0, 70.0, 40.0])]);
+
+    let report = FlattenReport { affected: vec![NodeId(100)], ..FlattenReport::default() };
+    let highlight = report.highlight_art(&doc, Highlight::AllAffected).unwrap();
+    let bounds = highlight.layers[0].visual_bounds_with(&highlight.symbol_boxes()).unwrap();
+    let edges = [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(|v| (v * 1000.0).round() / 1000.0);
+    assert_eq!(edges, [50.0, 0.0, 70.0, 40.0]);
+}
+
+/// Trap keeps the inner group, whose Transform moves the bounds and highlight of its stroked member.
+#[cfg(test)]
+#[test]
+fn a_member_of_a_group_kept_by_trap_is_measured_and_highlighted_after_its_transform() {
+    let mut doc = Document::new(100.0, 100.0);
+    let id = doc.alloc_id();
+    let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 30.0, 50.0));
+    let path = Node::path(id, shape, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let mut inner = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+    inner.appearance.effects = vec![effect("distort.transform", json!({"moveH": 40}))];
+    let mut outer = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+    outer.appearance.effects = vec![effect("pathfinder.trap", json!({}))];
+    doc.insert(Some(doc.layers[0].id), 0, outer).unwrap();
+
+    let edges = |b: Rect| [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 1000.0).round() / 1000.0);
+    let expected = [49.0, 19.0, 71.0, 51.0];
+    let boxes = reshaped_members(&doc, &doc.symbol_boxes(), &[id]);
+    assert_eq!(edges(boxes[&id]), expected);
+
+    let report = FlattenReport { affected: vec![id], ..FlattenReport::default() };
+    let highlight = report.highlight_art(&doc, Highlight::AllAffected).unwrap();
+    let bounds = highlight.layers[0].visual_bounds_with(&highlight.symbol_boxes()).unwrap();
+    assert_eq!(edges(bounds), expected);
 }
 
 /// A fallback appears in the preview only when flattening would change the document.

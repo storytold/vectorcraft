@@ -4055,9 +4055,9 @@ pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = doc.clone();
-    // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency changes
-    // it (`normalize_layer_transparency`).
-    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || o.no_transparency.is_some());
+    // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency flattens its
+    // art, on a knockout page (`draws_unseen`).
+    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || (o.no_transparency.is_some() && d.page_knockout));
     let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
     let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let (mut changed, mut tiles) = (0, HashSet::new());
@@ -5376,7 +5376,13 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
-        if o.no_transparency.is_none() {
+        if o.no_transparency.is_some() {
+            if draws_unseen(l, d.page_knockout) {
+                leave_out_unseen_art(Arc::make_mut(l));
+                changed = true;
+                continue;
+            }
+        } else {
             // A layer at 0% opacity stays as it is, fills and clipping paint too: its art is not flattened.
             if l.opacity <= 0.0 {
                 continue;
@@ -5389,6 +5395,30 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     }
     d.layers = layers;
     changed
+}
+
+/// Whether `l`, a layer at the top of the document, is visible at 0% opacity and its art changes nothing:
+/// on a knockout page (`page_knockout`) that art still removes what is below it.
+fn draws_unseen(l: &Node, page_knockout: bool) -> bool {
+    l.visible && !l.is_template() && l.opacity <= 0.0 && !page_knockout
+}
+
+/// Take the art of `l`, a layer that [`draws_unseen`], out of it, with its transparency, fills, strokes and
+/// clipping. A file without transparency can't hold that art, and flattened with the art below, it would
+/// make flat art of that too. Ruler guides and hidden objects stay.
+fn leave_out_unseen_art(l: &mut Node) {
+    if let Some(children) = l.children_mut() {
+        children.retain(|c| c.is_ruler_guide() || !c.visible);
+    }
+    l.set_clips(false);
+    clear_transparency(l);
+}
+
+/// Whether the own fills and strokes of layer `n` paint: art that only they paint can lie under a
+/// see-through object, so the layer's art moves into groups that they paint
+/// ([`normalize_own_transparency`]).
+pub(super) fn paints_its_art(n: &Node) -> bool {
+    n.visible && !n.is_template() && n.appearance.items.iter().any(effects::draws)
 }
 
 /// Whether Knockout Group of layer `n` is on and does not change its art. A flattening turns it off: art
@@ -5694,9 +5724,7 @@ pub(super) fn normalize_own_transparency(d: &mut Document, n: &mut Node, o: &Fla
 
     // So do the fills and strokes of a layer: art that only they paint can lie under a see-through
     // object of the layer or of one above it, and flat regions hold only what is flattened.
-    let paints_its_art = n.visible && !n.is_template() && n.appearance.items.iter().any(effects::draws);
-
-    if is_layer && (has_transparency || clips_with_paint || paints_its_art) {
+    if is_layer && (has_transparency || clips_with_paint || paints_its_art(n)) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
         // The box of a layer leaves out hidden objects and that of a group does not, so they stay beside
         // the groups: gradients and effects then keep the box they had.
