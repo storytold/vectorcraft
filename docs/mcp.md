@@ -9584,10 +9584,12 @@ which it would take into mask editing; a call returns an error that ends "exit i
 `object.isolate` and `perspective.editText` are off, and a call returns an error that ends "stop editing the opacity
 mask first". Pattern editing mode does not count as isolation mode here.
 
-`view.transparencyGrid {on?}` (View → Show Transparency Grid; default: toggle) is view state of each open document,
-like the mask view: the grid shows behind the artboards of the documents that turn it on, on the canvas and in
-`ui.screenshot`, never in exports. It returns `{on}`, isn't undoable and doesn't mark the document changed.
-The command rejects an `on` value that is not a boolean. Omitting `on` toggles the current value.
+`view.transparencyGrid {on?}` (View → Show Transparency Grid; default: toggle) sets a document's view state.
+Documents without a saved choice use the `transparencyGridByDefault` preference, which starts off. A View menu
+choice overrides it, and native saves preserve explicit on and off choices. The grid appears behind transparent
+artboards on the canvas and in `ui.screenshot`. It stays outside exported artwork and undo history and leaves the
+document's modified state untouched. The command returns `{on}`. Omitting `on` or passing `null` toggles the
+effective visibility. Other inputs must be booleans.
 
 `view.globalRulers {global?}` (View → Rulers → Change to Global / Artboard Rulers, Cmd+Alt+R; default: toggle) is
 saved with the document and undoable. With artboard rulers (a new document's) the rulers count from the active
@@ -21303,8 +21305,8 @@ color profiles, or the working spaces where it has none. That is VectorCraft's o
 The shipped Film & Video profile starts its documents with View › Show Transparency Grid on
 (`view.transparencyGrid`), as the profile that has transparency grid options
 ([reference guide, page 68](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68)).
-The other shipped profiles, and a document made with `profile: null`, start with it off. An edited profile's own
-setting applies to its documents.
+The other shipped profiles, and documents made with `profile: null`, follow the `transparencyGridByDefault`
+preference. An edited profile's explicit on or off choice applies to its documents.
 
 A profile can supply a customized Default Graphic Style. `file.new` starts new art with that style's fills,
 strokes, and effects at full opacity. The new art has no link to the style. `paint.default` (Default Fill and Stroke)
@@ -22459,8 +22461,12 @@ one of them, in the layers, opacity-mask art, symbols, graph designs, patterns a
 errors, and nothing is relinked. Each call is one undo step. The Links panel's Relink… opens the `relink` dialog
 (`ui.relinkDialog`) with a Replace menu of these four choices. Its list groups links by their stored path and the file
 they find, if any, and gives each embedded image its own row. Rows with the same name also show the file's folder, or
-its path if the link finds a file with a different name. The list hides paths and folders outside the request's
-automation read roots.
+its path if the link finds a file with a different name. For an embedded image they show its layer and its artboard, if it is
+on one; for one in an opacity mask, the masked object as well; and for one in a symbol, graph design, pattern or brush,
+the name of that definition instead. If that text is the same for another embedded image of the name, both also show their
+positions, except in a definition. Images whose rows would still read the same are numbered from the front (`1/2`,
+`2/2`). When a linked file has the same name, the text of an embedded image starts with `Embedded:`. The list hides
+paths and folders outside the request's automation read roots.
 The web build cannot pick a file to link to, so there Relink… is dimmed and `ui.relinkDialog` is an error. Its OK relinks only in the document where the dialog
 opened; after File › Revert it relinks nothing and the status line reads "The document was reverted. Reopen this
 dialog to continue." A PNG, JPEG,
