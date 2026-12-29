@@ -1001,18 +1001,16 @@ impl Builder<'_> {
                     let one_ramp = shown().filter(|i| matches!(i.paint(), Paint::Gradient(g) if ramps(g))).count() == 1;
                     let mut ramp = None;
                     let mut fills = vec![];
-                    let discard_white = self.overprints.clone();
-                    let leaves_inks = |i: &vectorcraft_doc::AppearanceItem| {
-                        i.overprint() && i.blend() == BlendMode::Normal && discard_white.as_ref().is_some_and(|d| !d.discards(i.paint()))
-                    };
                     for item in shown() {
+                        let discard_white = self.overprints.as_ref().filter(|_| item.overprint() && item.blend() == BlendMode::Normal);
+                        let leaves_inks = discard_white.is_some_and(|d| !d.discards(item.paint()));
                         let fill = |planes, ramp, plates| Fill {
                             planes,
                             opacity: item.opacity(),
                             blend: item.blend(),
                             paint: item.paint().clone(),
                             overprint: item.overprint(),
-                            leaves_inks: leaves_inks(item),
+                            leaves_inks,
                             ramp,
                             plates,
                         };

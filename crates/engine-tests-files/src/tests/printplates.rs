@@ -4,7 +4,7 @@
 
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::{Rendered, Renderer};
@@ -535,6 +535,16 @@ fn a_flattened_page_keeps_the_ink_under_overprinting_art() {
                 ((190, 10), &[("Yellow", 100)]),
             ],
         );
+        // The exported files hold the yellow under the cyan square too: yellow takes the blue from it.
+        let eps = run(&mut s, "document.exportEps", json!({"level": 3, "previewFormat": "none", "thumbnails": false}));
+        let pdf = run(&mut s, "document.exportPdf", json!({"standard": "pdfX1a"}));
+        let bytes = |v: &Value| vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+        let pages = [("EPS", vectorcraft_eps::import(&bytes(&eps)).unwrap().document), ("PDF/X-1a", vectorcraft_pdf::import(&bytes(&pdf)).unwrap())];
+        for (format, page) in pages {
+            let origin = page.artboards[0].rect.origin();
+            let blue = Renderer::new().render_region(&page, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true).pixel(47, 47)[2];
+            assert!(if overprint { blue < 130 } else { blue > 200 }, "{format}, overprint {overprint}: {blue} blue");
+        }
     }
 }
 
@@ -582,7 +592,7 @@ fn an_overprinting_tint_replaces_the_same_ink_of_another_placed_file() {
 
 /// PostScript Level 2 can't print two spot inks together in flattened art. An overprinting square on
 /// another ink stays in its own ink there only where it is opaque: a see-through one never prints more
-/// of its ink than it has.
+/// of its ink than it has. See-through cyan that overprints both inks isn't written solid either.
 #[test]
 fn a_see_through_overprint_is_no_solid_of_its_ink_in_level_2() {
     for opacity in [100, 50] {
@@ -592,12 +602,23 @@ fn a_see_through_overprint_is_no_solid_of_its_ink_in_level_2() {
         let id = square(&mut s, 60.0, 100.0, json!({"swatch": "Blue Ink"}));
         run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
         run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
-        // See-through, and apart from the others.
-        square(&mut s, 170.0, 20.0, black());
-        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        // Over both inks, over the upper one alone and over the paper.
+        let id = square(&mut s, 90.0, 75.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
         let v = run(&mut s, "document.exportEps", json!({"level": 2, "previewFormat": "none", "thumbnails": false}));
         let eps = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
-        let tints = tints(&vectorcraft_eps::import(&eps).unwrap().document);
+        let page = vectorcraft_eps::import(&eps).unwrap().document;
+        let mut cyan = vec![];
+        page.walk(|n| {
+            for item in &n.appearance.items {
+                if let Paint::Solid { color: Color::Cmyk { c, .. }, swatch: None, .. } = item.paint() {
+                    cyan.push((c * 100.0).round() as i32);
+                }
+            }
+        });
+        assert!(cyan.contains(&50) && cyan.iter().all(|c| *c < 98), "{opacity}%: {cyan:?}% cyan");
+        let tints = tints(&page);
         let blue: Vec<i32> = tints.iter().filter(|(ink, _)| ink.as_deref() == Some("Blue Ink")).map(|(_, tint)| *tint).collect();
         assert!(!blue.is_empty() && blue.iter().all(|tint| *tint == opacity), "{opacity}%: {tints:?}");
     }
