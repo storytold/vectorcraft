@@ -1250,19 +1250,260 @@ fn a_symbol_librarys_type_color_defines_the_swatch_it_shares_with_a_mesh() {
     let process_type = spot_type.replace(" Xx\n", " Xk\n");
     let mut visible = Document::new(1.0, 1.0);
     visible.color_mode = ColorMode::Rgb;
-    let swatch = |styles: &str, kind: &str| {
+    let swatch = |styles: &str, kind: &str, name: &str| {
         let mesh = mesh_in(&format!("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /{kind}]"), "0.5");
         // A symbol's mesh is placed about the canvas's center, which the template box gives.
         let data = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{}", symbols(&symbol("Net", &mesh, 5))));
         let read = super::symbols(data.as_bytes(), &visible, &mut Names::default(), |_| None).expect("the library's symbol");
-        let swatch = read.swatches.into_iter().find(|s| s.name == "Ink Red").expect("the shared swatch");
+        let NodeKind::Mesh(mesh) = &mesh_node(&read.symbols[0].0.art).kind else { panic!("the symbol's mesh") };
+        assert_eq!(mesh.points[0].swatch.as_deref(), Some(name), "{kind}");
+        let swatch = read.swatches.into_iter().find(|s| s.name == name).expect("the mesh's swatch");
         (swatch.paint.color(), swatch.spot)
     };
+    let of_mesh = Some(Color::cmyk(0.5, 0.25, 0.0, 0.0));
     // GUARDS: the swatch had the mesh corner's CMYK color.
-    assert_eq!(swatch(&spot_type, "Process"), (Some(INK_RGB), true));
-    assert_eq!(swatch(&process_type, "Process"), (Some(INK_RGB), false));
+    assert_eq!(swatch(&spot_type, "Spot", "Ink Red"), (Some(INK_RGB), true));
+    assert_eq!(swatch(&process_type, "Process", "Ink Red"), (Some(INK_RGB), false));
     // GUARDS: the mesh's spot ink became the type's process color.
-    assert_eq!(swatch(&process_type, "Spot"), (Some(Color::cmyk(0.5, 0.25, 0.0, 0.0)), true));
+    assert_eq!(swatch(&process_type, "Spot", "Ink Red"), (of_mesh, true));
+    // GUARDS: the mesh's process color became the type's spot ink.
+    assert_eq!(swatch(&spot_type, "Process", "Ink Red 2"), (of_mesh, false));
+}
+
+/// The first mesh in `n`.
+fn mesh_node(n: &Node) -> &Node {
+    if matches!(n.kind, NodeKind::Mesh(_)) {
+        return n;
+    }
+    n.children().and_then(|c| c.first()).map_or(n, |c| mesh_node(c))
+}
+
+/// "Brand" as a spot ink and as a global process color, at 100%, with their colors and operators.
+const BRAND_SPOT: (&str, Color) = ("0 1 0 0 (Brand) 0 0 Xx\n", Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 });
+const BRAND_PROCESS: (&str, Color) = ("1 0 0 0 (Brand) 0 0 Xk\n", Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 });
+
+/// The name, tint, color and kind that `paint`'s swatch in `doc` gives it.
+fn linked(doc: &Document, paint: &Paint) -> (String, f32, Color, bool) {
+    let Paint::Solid { color, swatch: Some(name), tint } = paint else { panic!("not linked: {paint:?}") };
+    let swatch = doc.swatch(name).unwrap_or_else(|| panic!("no swatch {name}"));
+    assert!(swatch.global, "{swatch:?}");
+    let full = swatch.paint.color().unwrap();
+    assert_eq!(*color, full.tinted(*tint), "{name}");
+    (name.clone(), *tint, full, swatch.spot)
+}
+
+/// A name that art uses for a spot ink and for a global process color gets a swatch of each kind, the
+/// second under the first free number, whichever comes first, at every tint.
+#[test]
+fn a_spot_ink_and_a_process_color_of_one_name_get_a_swatch_each() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let yellow = "0 0 1 0 (Brand 2) 0 0 Xx\n";
+    for [(first, first_color), (second, second_color)] in [[BRAND_SPOT, BRAND_PROCESS], [BRAND_PROCESS, BRAND_SPOT]] {
+        for (more, number) in [("", "Brand 2"), (yellow, "Brand 3")] {
+            let tinted = |op: &str| op.replace(" 0 0 X", " 0.5 0 X");
+            let ops = [first.to_string(), second.to_string(), tinted(first), tinted(second), more.to_string()];
+            let body: String = ops.iter().filter(|op| !op.is_empty()).map(|op| format!("{op}{square}f\n")).collect();
+            let r = read_ok(&layer(&body));
+            let got: Vec<_> = art(&r.doc).iter().map(|n| linked(&r.doc, &fill(n))).collect();
+            let spot = first.ends_with("Xx\n");
+            let brand = |tint| ("Brand".to_string(), tint, first_color, spot);
+            let other = |tint| (number.to_string(), tint, second_color, !spot);
+            assert_eq!(got[..4], [brand(1.0), other(1.0), brand(0.5), other(0.5)], "{ops:?}");
+            for own in got.iter().skip(4) {
+                assert_eq!(*own, ("Brand 2".to_string(), 1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0), true));
+            }
+            assert!(!r.warnings.iter().any(|w| w.contains("share one swatch")), "{:?}", r.warnings);
+        }
+    }
+}
+
+/// A gradient mesh of two patches, one in the spot ink "Brand" and one in the process color, at the
+/// tints given.
+fn mesh_in_both(spot: &str, process: &str) -> String {
+    let spot = mesh_in("[0 1 0 0 /DeviceCMYK (Brand) /Spot]", spot);
+    let process = mesh_in("[1 0 0 0 /DeviceCMYK (Brand) /Process]", process).replace("%_[0 0] /P X#", "%_[0 1] /P X#");
+    format!("{}{}", spot.strip_suffix("/End X!\n").unwrap(), process.strip_prefix("/Mesh X!\n").unwrap())
+}
+
+/// Two patches of one gradient mesh, one in the spot ink and one in the process color of a name, are
+/// linked to a swatch each.
+#[test]
+fn a_mesh_keeps_a_spot_ink_and_a_process_color_of_one_name() {
+    let doc = read_ok(&layer(&mesh_in_both("0.5", "0.5"))).doc;
+    let mut got = std::collections::BTreeSet::new();
+    for node in art(&doc) {
+        node.walk(&mut |n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                got.extend(mesh.points.iter().map(|p| p.swatch.clone()));
+            }
+        });
+    }
+    assert_eq!(got, [Some("Brand".to_string()), Some("Brand 2".to_string())].into());
+    let color = |name: &str| doc.swatch(name).map(|s| (s.paint.color(), s.spot));
+    assert_eq!(color("Brand"), Some((Some(BRAND_SPOT.1), true)));
+    assert_eq!(color("Brand 2"), Some((Some(BRAND_PROCESS.1), false)));
+}
+
+/// The points that the anchors on a mesh's edge add are linked to the color of their corners, also where
+/// the mix of the corners isn't exactly the color at the mixed tint.
+#[test]
+fn the_points_added_to_a_mesh_keep_its_process_color_from_a_spot_ink_of_the_name() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    for tint in ["1", "0.5"] {
+        let anchors = "/N X#\n%_[0 13 0 9 0 17 1] /A X#\n%_[0 27 0 23 0 31 1] /A X#\n";
+        let mesh = mesh_in("[0.93 0.1 0 0 /DeviceCMYK (Brand) /Process]", tint).replacen("/N X#\n", anchors, 1);
+        let doc = read_ok(&layer(&format!("{}{square}f\n{mesh}", BRAND_SPOT.0))).doc;
+        let nodes = art(&doc);
+        assert_eq!(linked(&doc, &fill(&nodes[0])), ("Brand".to_string(), 1.0, BRAND_SPOT.1, true));
+        let NodeKind::Mesh(mesh) = &mesh_node(&nodes[1]).kind else { panic!("the mesh") };
+        assert_eq!((mesh.rows, mesh.cols), (3, 1));
+        for (i, p) in mesh.points.iter().enumerate() {
+            let (name, _, full, spot) = linked(&doc, &p.paint());
+            assert_eq!((name.as_str(), full, spot), ("Brand 2", Color::cmyk(0.93, 0.1, 0.0, 0.0), false), "{tint}, point {i}");
+        }
+    }
+}
+
+/// In a patch with corners in both colors of one name, the corners keep their links, and the points
+/// between them, whose color is of neither, have none, also at a tint so low that the two are close.
+#[test]
+fn the_points_between_two_colors_of_one_name_have_no_link() {
+    for (tint, half) in [("1", 0.5), ("0.001", 0.001 / 2.0)] {
+        let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Brand) /Spot]", tint);
+        let corners: Vec<&str> = mesh.lines().filter(|l| l.ends_with("/N X#")).collect();
+        let [a, b, c, d] = corners[..] else { panic!("{mesh}") };
+        let (spot, process) = ("%_[0 1 0 0 /DeviceCMYK (Brand) /Spot] /CS X#", "%_[1 0 0 0 /DeviceCMYK (Brand) /Process] /CS X#");
+        let patch = format!("{spot}\n%_[0 0] /P X#\n{a}\n%_[0 20 0 15 0 25 1] /A X#\n{process}\n{b}\n{c}\n{spot}\n{d}\n%_0 /E X#\n");
+        let doc = read_ok(&layer(&format!("/Mesh X!\n{patch}/End X!\n"))).doc;
+        let nodes = art(&doc);
+        let NodeKind::Mesh(mesh) = &mesh_node(&nodes[0]).kind else { panic!("the mesh") };
+        let links: Vec<Option<&str>> = mesh.points.iter().map(|p| p.swatch.as_deref()).collect();
+        assert_eq!(links, [Some("Brand"), Some("Brand"), None, None, Some("Brand 2"), Some("Brand 2")], "{tint}");
+        assert_eq!(mesh.points[2].color, Color::cmyk(half, half, 0.0, 0.0), "{tint}");
+    }
+}
+
+/// The art of a brush brings both colors of one name, and keeps its links to them.
+#[test]
+fn a_brushs_art_keeps_a_spot_ink_and_a_process_color_of_one_name() {
+    let square = rect_path(0.0, 0.0, 4.0, 4.0);
+    let art_ = format!("u\n{}{square}f\n{}{square}f\nU\n", BRAND_SPOT.0, BRAND_PROCESS.0);
+    let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{art_}%AI8_EndBrushPattern\n");
+    let doc = read_ok(&format!("{section}{}{}", plugin_object(SCATTER, "Spray", SPRAY), layer(""))).doc;
+    let mut got = vec![];
+    for n in vectorcraft_brush::library(&doc).iter().flat_map(|b| b.art()) {
+        n.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                got.push(linked(&doc, &fill(n)));
+            }
+        });
+    }
+    assert_eq!(got, [("Brand".to_string(), 1.0, BRAND_SPOT.1, true), ("Brand 2".to_string(), 1.0, BRAND_PROCESS.1, false)]);
+}
+
+/// Art at no tint of a color shows nothing of it, so a warning tells that its link follows the name when
+/// it is in the color that got another one.
+#[test]
+fn no_tint_of_the_second_color_of_a_name_is_told_of() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    for (last, told) in [(BRAND_PROCESS.0, true), (BRAND_SPOT.0, false)] {
+        let none = last.replace(" 0 0 X", " 1 0 X");
+        let r = read_ok(&layer(&format!("{}{square}f\n{}{square}f\n{none}{square}f\n", BRAND_SPOT.0, BRAND_PROCESS.0)));
+        assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, "Brand", "{none}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{none}: {:?}", r.warnings);
+    }
+}
+
+/// The corners of a gradient mesh at no tint of the second color give the warning too.
+#[test]
+fn zero_tint_of_the_second_color_in_a_mesh_warns() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    for (tint, warns) in [("0", true), ("0.5", false)] {
+        let mesh = mesh_in("[1 0 0 0 /DeviceCMYK (Brand) /Process]", tint);
+        let r = read_ok(&layer(&format!("{}{square}f\n{}{square}f\n{mesh}", BRAND_SPOT.0, BRAND_PROCESS.0)));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{tint}: {:?}", r.warnings);
+    }
+    // A mesh in both colors gives it for the second one only.
+    for (spot, process, warns) in [("0", "0.5", false), ("0.5", "0", true)] {
+        let r = read_ok(&layer(&format!("{}{square}f\n{}", BRAND_SPOT.0, mesh_in_both(spot, process))));
+        assert!(r.doc.swatch("Brand 2").is_some_and(|s| !s.spot), "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{spot}, {process}: {:?}", r.warnings);
+    }
+}
+
+/// The art of brushes at no tint of the second color gives the warning, in the art that has the color at
+/// 100% too and in the art of another brush.
+#[test]
+fn no_tint_of_the_second_color_in_a_brushs_art_is_told_of() {
+    let square = rect_path(0.0, 0.0, 4.0, 4.0);
+    let paths = |ops: &[&str]| ops.iter().map(|op| format!("{op}{square}f\n")).collect::<String>();
+    let none = |op: &str| op.replace(" 0 0 X", " 1 0 X");
+    let (spot, process) = (BRAND_SPOT.0, BRAND_PROCESS.0);
+    let mist = plugin_object(SCATTER, "Mist", &SPRAY.replace("Dot art", "Dash art"));
+    for (dot, dash, warns) in [
+        (paths(&[spot, process]), paths(&[process]), false),
+        (paths(&[spot, process, &none(process)]), paths(&[process]), true),
+        (paths(&[spot, process]), paths(&[&none(process)]), true),
+        (paths(&[spot, process, &none(spot)]), paths(&[&none(spot)]), false),
+    ] {
+        let section = |name: &str, body: &str| format!("%AI8_BeginBrushPattern\n({name})\n0 A\nu\n{body}U\n%AI8_EndBrushPattern\n");
+        let defs = format!("{}{}", section("Dot art", &dot), section("Dash art", &dash));
+        let r = read_ok(&format!("{defs}{}{mist}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+        assert!(r.doc.swatch("Brand 2").is_some_and(|s| !s.spot), "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{dot}, {dash}: {:?}", r.warnings);
+    }
+}
+
+/// A palette that lists both colors under the one name gives each art link its own of the two, and gets
+/// no third swatch.
+#[test]
+fn a_palettes_two_swatches_of_one_name_are_told_apart() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let cells: String = [BRAND_PROCESS.0, BRAND_SPOT.0].iter().map(|op| format!("{op}(Brand)\nPc\n")).collect();
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\n{cells}PB\n%AI5_EndPalette\n");
+    let body = format!("{}{square}f\n{}{square}f\n", BRAND_SPOT.0, BRAND_PROCESS.0);
+    let doc = read_ok(&format!("{palette}{}", layer(&body))).doc;
+    let got: Vec<_> = art(&doc).iter().map(|n| linked(&doc, &fill(n))).collect();
+    assert_eq!(got, [("Brand 2".to_string(), 1.0, BRAND_SPOT.1, true), ("Brand".to_string(), 1.0, BRAND_PROCESS.1, false)]);
+    let names: Vec<&str> = doc.swatches_iter().map(|s| s.name.as_str()).filter(|n| n.starts_with("Brand")).collect();
+    assert_eq!(names, ["Brand", "Brand 2"]);
+}
+
+/// A spot ink and a global process color with the same name and values keep the one swatch of the first,
+/// and a warning tells of it.
+#[test]
+fn a_spot_ink_and_a_process_color_that_look_alike_share_a_swatch_with_a_warning() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let process = BRAND_SPOT.0.replace("Xx", "Xk");
+    let r = read_ok(&layer(&format!("{}{square}f\n{process}{square}f\n", BRAND_SPOT.0)));
+    let got: Vec<_> = art(&r.doc).iter().map(|n| linked(&r.doc, &fill(n))).collect();
+    let brand = ("Brand".to_string(), 1.0, BRAND_SPOT.1, true);
+    assert_eq!(got, [brand.clone(), brand]);
+    assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{:?}", r.warnings);
+}
+
+/// Type in a spot ink whose name the art uses for a global process color keeps the ink.
+#[test]
+fn type_in_a_spot_ink_named_like_a_process_color_keeps_the_ink() {
+    let art_ = format!("1 0 0 0 (Ink Red) 0 0 Xk\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let r = read_ok(&format!("{}{}", type_ink_style(RGB_INK), layer(&art_)));
+    let of_type = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY)).expect("the type's color");
+    assert_eq!(linked(&r.doc, &of_type), ("Ink Red 2".to_string(), 1.0, INK_RGB, true));
+    assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[0])), ("Ink Red".to_string(), 1.0, BRAND_PROCESS.1, false));
+}
+
+/// The styles of a graphic style library keep a spot ink and a global process color of one name apart.
+#[test]
+fn a_style_library_keeps_a_spot_ink_and_a_process_color_of_one_name() {
+    let styles = [fill_style("A", BRAND_SPOT.0), fill_style("B", BRAND_PROCESS.0)];
+    let setup = styles_and_list(&styles, &["A", "B"]);
+    let library = graphic_styles(stream(&setup).as_bytes(), false, &[], ColorMode::Rgb, None, true, &mut Names::default());
+    let mut doc = Document::new(1.0, 1.0);
+    doc.swatches = library.swatches.into();
+    let got: Vec<_> = library.styles.iter().map(|s| (s.name.as_str(), linked(&doc, &s.appearance.fill_paint()))).collect();
+    let spot = ("Brand".to_string(), 1.0, BRAND_SPOT.1, true);
+    let process = ("Brand 2".to_string(), 1.0, BRAND_PROCESS.1, false);
+    assert_eq!(got, [("A", spot), ("B", process)]);
 }
 
 /// A gradient stop that names the same color as a mesh corner leaves the mesh's process swatch in place.

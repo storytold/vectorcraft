@@ -173,6 +173,9 @@ private editing data. VectorCraft:
   RGB color with the swatch for tints made after opening, also when only the palette has the ink's CMYK values or when an
   `.ai` with the ink is placed where the document has it in the same CMYK color, and a saved file holds it (#16233). Tints
   of images and of global process colors are scaled from the CMYK values.
+  A name that art, type, art styles or gradient meshes use for a spot color and for a global process color of another
+  value gives a swatch of each kind, the second as "Name 2", and each object is linked to its own. With the same value in
+  both kinds, the first one's swatch takes the links of both, with a warning.
   RGB in the PDF page's `ICCBased` spaces keeps the file's numbers in a `.ai` (the `uncalibrated_rgb`
   import option, on for editor documents, off for PDFs), so `.ai` files tagged with a non-sRGB RGB profile
   open with different, unconverted RGB colours than before.

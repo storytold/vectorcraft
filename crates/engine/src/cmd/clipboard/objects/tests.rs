@@ -2669,6 +2669,75 @@ fn copy_document_placed_by(
     (dir, clip)
 }
 
+/// A copied placed file, `name`, of a square in the spot ink "Ink" of `color`, at half its tint.
+fn placed_square_in_ink(name: &str, color: Color) -> (crate::tests_links::Folder, Clipboard) {
+    let ink = Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true };
+    let half = Paint::Solid { color: color.tinted(0.5), swatch: Some("Ink".into()), tint: 0.5 };
+    let square = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), vec![fill(half)]);
+    copy_document_placed_whole(name, &Clipboard { nodes: vec![square], swatches: vec![ink], ..Clipboard::default() }.to_document())
+}
+
+/// The spot ink, the swatch's name and the tint of each solid fill in the paths that stand in for the
+/// objects of `payload`.
+fn fallback_inks(payload: &Payload) -> Vec<(Option<&str>, Option<&str>, Option<f64>)> {
+    fn solids<'a>(n: &'a CoNode, out: &mut Vec<&'a Solid>) {
+        match &n.kind {
+            CoKind::Group(g) => g.children.iter().for_each(|c| solids(c, out)),
+            CoKind::Path(p) => out.extend(p.fills.iter().filter_map(|f| if let CoPaint::Solid(s) = f { Some(s) } else { None })),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    for n in &payload.nodes {
+        let Some(Fallback::Nodes(nodes)) = &n.fallback else { panic!("no paths: {:?}", n.fallback) };
+        nodes.iter().for_each(|n| solids(n, &mut found));
+    }
+    let name = |s: &Solid| s.swatch.map(|id| payload.swatches[id.0 as usize].name.as_str());
+    found.into_iter().map(|s| (s.colour.spot.as_deref(), name(s), s.tint)).collect()
+}
+
+/// A placed file's spot ink stays an ink in the paths that stand in for the file, at its tint, and a
+/// paste of them brings the ink's swatch.
+#[test]
+fn a_placed_files_spot_ink_is_copied_with_its_art() {
+    let (_dir, clip) = placed_square_in_ink("clipboard-placed-ink", Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let payload = to_objects(&clip);
+    // GUARDS: the paths had the tint's process color, without a swatch or an ink.
+    assert_eq!(fallback_inks(&payload), [(Some("Ink"), Some("Ink"), Some(0.5))]);
+    assert_eq!(payload.swatches.iter().map(|s| (s.name.as_str(), s.spot)).collect::<Vec<_>>(), [("Ink", true)]);
+
+    let (back, _) = round_trip(&clip);
+    let ink = back.swatches.iter().find(|s| s.name == "Ink").expect("the ink's swatch");
+    assert!(ink.spot && ink.global, "{ink:?}");
+    let mut links = vec![];
+    back.nodes[0].walk(&mut |n| {
+        if let Paint::Solid { swatch: Some(name), tint, .. } = n.appearance.fill_paint() {
+            links.push((name, tint));
+        }
+    });
+    assert_eq!(links, [("Ink".to_string(), 0.5)]);
+}
+
+/// Two placed files that define an ink alike share its swatch in a copy. The art of a file that defines
+/// another ink by the same name is not linked to the first file's.
+#[test]
+fn placed_files_share_a_copied_swatch_only_for_the_same_ink() {
+    let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    for (what, other, shared) in [("same", magenta, true), ("other", Color::cmyk(1.0, 0.0, 0.0, 0.0), false)] {
+        let (_first, mut clip) = placed_square_in_ink(&format!("clipboard-placed-ink-{what}-1"), magenta);
+        let (_second, second) = placed_square_in_ink(&format!("clipboard-placed-ink-{what}-2"), other);
+        clip.nodes.extend(second.nodes.into_iter().map(|n| Node { id: NodeId(9100), ..n }));
+        clip.images.extend(second.images.iter().map(|(key, blob)| (key.clone(), blob.clone())));
+
+        let payload = to_objects(&clip);
+        let inks = fallback_inks(&payload);
+        let [first, second] = inks[..] else { panic!("{what}: {inks:?}") };
+        assert_eq!(first, (Some("Ink"), Some("Ink"), Some(0.5)), "{what}");
+        assert_eq!((second.0 == Some("Ink"), second.1 == Some("Ink")), (shared, shared), "{what}: {second:?}");
+        assert_eq!(payload.swatches.iter().filter(|s| s.name == "Ink").count(), 1, "{what}");
+    }
+}
+
 /// What Object › Expand makes of a placed document counts against the room of the copy, also when it
 /// leaves no symbol instance.
 #[test]

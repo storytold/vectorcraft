@@ -297,6 +297,7 @@ impl<'a> CutOutput<'a> {
         let layer = cut_destination(doc, name)?;
         let stroke = stroke
             .map(|param| {
+                super::paint::check_tint(param, CMD)?;
                 super::paint::paint_from(s, param)?
                     .filter(|p| matches!(p, Paint::Solid { .. }))
                     .ok_or_else(|| bad(CMD, "`cutStroke` needs a solid color or swatch"))

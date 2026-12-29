@@ -346,6 +346,9 @@ fn fill_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Paint>> {
 
 /// The paint `p` gives for `key` (`"#rrggbb"` or `{color|swatch|gradient|pattern|none}`), as `fill` is read.
 fn paint_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<Paint>> {
+    if let Some(v) = p.get(key) {
+        super::paint::check_tint(v, cmd)?;
+    }
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v @ Value::Object(o)) if ["color", "swatch", "gradient", "pattern", "none"].iter().any(|k| o.contains_key(*k)) => {
