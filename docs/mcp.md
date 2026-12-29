@@ -12300,8 +12300,9 @@ without `item`, `fill` on a grayscale or 1-bit image colorized by
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
 it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). In an object
 or group with a blend mode, an overprinting paint leaves a plate that gets no ink from it as it is. A single plate in
-Separations Preview shows that for every mode, as printed separations do; several plates together and Overprint Preview
-show it for Multiply and Color Burn on paths, type and groups of them. The faces
+Separations Preview shows that for every mode on the fills and strokes of paths and type, in groups and symbols too, as
+printed separations do; several plates together and Overprint Preview show it for Multiply and Color Burn on paths, type
+and groups of them without effects or brushes. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

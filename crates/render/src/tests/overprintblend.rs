@@ -3,6 +3,7 @@
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeId, NodeKind, Symbol};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
@@ -125,6 +126,15 @@ fn an_isolated_group_still_blends_as_one_picture() {
     };
     assert_eq!(isolated(BlendMode::Multiply), [100.0, 50.0, 60.0]);
     assert_eq!(isolated(BlendMode::Screen), [0.0, 0.0, 0.0]);
+    // As a symbol. Another instance of it doesn't change that.
+    let instance = || Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    let mut one = blended(instance(), BlendMode::Screen);
+    one.isolate = true;
+    let mut other = blended(instance(), BlendMode::Multiply);
+    other.visible = false;
+    let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(one), Arc::new(other)]));
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
+    assert_eq!(inks(&d), [0.0, 0.0, 0.0]);
 }
 
 /// The preview keeps the art it prepared between frames. The member of the group is the same object throughout.
@@ -152,5 +162,15 @@ fn the_combined_previews_do_not_darken_below_an_overprinting_object_in_multiply(
         let multiplied = |overprint| pixel(blended(square(yellow(), overprint), BlendMode::Multiply));
         assert_eq!(multiplied(true), multiplied(false), "{what}");
         assert_ne!(multiplied(true), pixel(square(Paint::None, false)), "{what}: the yellow shows");
+        // Type, whose characters overprint.
+        let darkest = |blend, overprint| {
+            let fill = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 90.0, fill, overprint_fill: overprint, ..Default::default() };
+            let text = Node::new(NodeId(903), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 90.0), "H", style))));
+            let shown = Renderer::new().render(&over_inks(blended(text, blend)), 100, 100, Affine::IDENTITY, &opts);
+            shown.pixels.chunks_exact(4).map(|p| [p[1], p[0], p[2]]).min().unwrap()
+        };
+        assert_eq!(darkest(BlendMode::Multiply, true), darkest(BlendMode::Multiply, false), "{what}: type");
+        assert_ne!(darkest(BlendMode::Multiply, true), darkest(BlendMode::Normal, false), "{what}: type multiplies");
     }
 }

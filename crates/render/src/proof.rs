@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -1097,6 +1097,8 @@ struct Inputs {
     plates: Option<Plates>,
     /// With `plates`, the symbols and patterns whose art holds a 3D effect ([`How::three_d`]).
     three_d: ThreeDDefinitions,
+    /// With `plates`, the symbols drawn in a blend mode ([`blended_symbols`]).
+    blended_symbols: BTreeSet<String>,
 }
 
 /// The document's swatches and swatch groups, which name its spot inks ([`DiscardWhite`]): while
@@ -1167,6 +1169,8 @@ struct How<'a> {
     /// Whether the nodes being prepared are in a blend that can hold a brushed stroke
     /// ([`blends_brushed_stroke`], [`Self::keep_brush_paints`]).
     in_brushed_blend: Cell<bool>,
+    /// The symbols drawn in a blend mode ([`blended_symbols`]).
+    blended_symbols: &'a BTreeSet<String>,
     /// The groups around the node being prepared, with the node itself.
     around: Cell<Around>,
     /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
@@ -1190,16 +1194,56 @@ impl Around {
     }
 }
 
+static NO_SYMBOLS: BTreeSet<String> = BTreeSet::new();
+
+/// The symbols with overprints that `doc`'s layers draw in a blend mode ([`Around::blends`]) and never in an
+/// isolated group. Every instance of a symbol shares the art prepared for it, and in an isolated group that art
+/// covers what is below it there.
+fn blended_symbols(doc: &Document) -> BTreeSet<String> {
+    /// The art of each symbol by name, with what is around the instances of it found so far.
+    type Drawn<'a> = HashMap<&'a str, (&'a Node, Vec<Around>)>;
+    fn walk<'a>(n: &'a Node, around: Around, drawn: &mut Drawn<'a>) {
+        let around = around.with(n);
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && let Some((art, known)) = drawn.get_mut(symbol.as_str())
+            && !known.contains(&around)
+        {
+            known.push(around);
+            let art = *art;
+            walk(art, around, drawn);
+        }
+        for child in n.children().into_iter().flatten() {
+            walk(child, around, drawn);
+        }
+    }
+    if !doc.symbols.iter().any(|s| s.art.has_overprint() || character_overprints(&s.art)) {
+        return BTreeSet::new();
+    }
+    let mut drawn = Drawn::new();
+    for symbol in &doc.symbols {
+        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), Vec::new()));
+    }
+    for layer in &doc.layers {
+        walk(layer, Around::default(), &mut drawn);
+    }
+    let blended = |known: &[Around]| known.iter().any(|a| a.blends) && !known.iter().any(|a| a.isolated);
+    drawn.into_iter().filter(|(_, (_, known))| blended(known)).map(|(name, _)| name.to_string()).collect()
+}
+
 /// Whether `n`, an object in Multiply or Color Burn, only holds paths, type and groups of them, all in the
 /// Normal blend mode and some with overprints: drawn alone, its overprints darken inside it only.
 fn overprints_alone(n: &Node) -> bool {
     matches!(n.blend, BlendMode::Multiply | BlendMode::ColorBurn) && holds_plain_art(n) && (n.has_overprint() || character_overprints(n))
 }
 
-/// Whether what `n` paints is in the Normal blend mode, and is of paths, type and groups without brushes.
+/// Whether what `n` paints is in the Normal blend mode, and is of paths, type and groups without brushes
+/// or effects.
 fn holds_plain_art(n: &Node) -> bool {
     let plain = |ap: &vectorcraft_doc::Appearance| {
-        ap.items.iter().all(|i| i.blend() == BlendMode::Normal && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        let item = |i: &AppearanceItem| {
+            i.blend() == BlendMode::Normal && i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())
+        };
+        ap.effects.is_empty() && ap.items.iter().all(item)
     };
     let kind = match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
@@ -1225,6 +1269,7 @@ impl<'a> How<'a> {
             plates: Some(plates),
             three_d: OnceCell::new(),
             in_brushed_blend: Cell::new(false),
+            blended_symbols: &NO_SYMBOLS,
             around: Cell::default(),
             generated: true,
         }
@@ -1259,9 +1304,10 @@ impl How<'_> {
     }
 
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
-    /// an overprinting fill or stroke, or a colorized image whose color overprints.
+    /// an overprinting fill or stroke, a colorized image whose color overprints, or an object that is drawn alone
+    /// ([`overprints_alone`]).
     fn changes(&self, n: &Node) -> bool {
-        self.plates.is_some() || n.appearance.items.iter().any(|i| i.overprint()) || n.colorize_overprints()
+        self.plates.is_some() || n.appearance.items.iter().any(|i| i.overprint()) || n.colorize_overprints() || overprints_alone(n)
     }
 
     /// Whether type `n` has an overprinting character fill or stroke that Discard White Overprint
@@ -1459,6 +1505,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
         three_d: three_d.clone(),
+        blended_symbols: seps.map(|_| blended_symbols(doc)).unwrap_or_default(),
     };
     let earlier = kept.take().filter(|k| k.inputs == inputs);
     let how = How {
@@ -1467,16 +1514,15 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
         three_d: OnceCell::from(Cow::Owned(three_d)),
         in_brushed_blend: Cell::new(false),
+        blended_symbols: &inputs.blended_symbols,
         around: Cell::default(),
         generated: false,
     };
     let none = (vec![], vec![]);
     let (layers, art, placed) = earlier.as_ref().map_or((&none, &none, &none), |k| (&k.layers, &k.art, &k.placed));
     let made_layers = prepare_list(&doc.layers, &layers.0, &layers.1, &how);
-    // An instance of any symbol can have a blend mode.
-    how.around.set(Around { blends: true, isolated: false });
-    let made_art = prepare_list(&symbol_art, &art.0, &art.1, &how);
-    how.around.set(Around::default());
+    let around_symbol = |i: usize| Around { blends: doc.symbols.get(i).is_some_and(|s| how.blended_symbols.contains(&s.name)), isolated: false };
+    let made_art = prepare_list_in(&symbol_art, &art.0, &art.1, &how, &around_symbol);
     // The renderer prepares the art of the other placed files with their own documents.
     let (placed_keys, placed_art): (Vec<String>, Vec<Arc<Node>>) = doc.replaced_placed_art().into_iter().unzip();
     let made_placed = prepare_list(&placed_art, &placed.0, &placed.1, &how);
@@ -1537,6 +1583,13 @@ fn prepare_patterns(doc: &Document, earlier: Option<&Prepared>, how: &How) -> Ve
 /// node at its place when that node has its id, else the node with its id. `made` holds the art
 /// drawn for `was`, place by place.
 fn prepare_list(nodes: &[Arc<Node>], was: &[Arc<Node>], made: &[Arc<Node>], how: &How) -> Vec<Arc<Node>> {
+    let around = how.around.get();
+    prepare_list_in(nodes, was, made, how, &|_| around)
+}
+
+/// [`prepare_list`] with what `around` gives around each node, by its place.
+fn prepare_list_in(nodes: &[Arc<Node>], was: &[Arc<Node>], made: &[Arc<Node>], how: &How, around: &dyn Fn(usize) -> Around) -> Vec<Arc<Node>> {
+    let outer = how.around.get();
     let mut places: Option<HashMap<NodeId, usize>> = None;
     nodes
         .iter()
@@ -1546,7 +1599,10 @@ fn prepare_list(nodes: &[Arc<Node>], was: &[Arc<Node>], made: &[Arc<Node>], how:
                 Some(w) if w.id == n.id => Some(i),
                 _ => places.get_or_insert_with(|| was.iter().enumerate().map(|(j, w)| (w.id, j)).collect()).get(&n.id).copied(),
             };
-            prepare_node(n, at.and_then(|j| Some((was.get(j)?, made.get(j)?))), how)
+            how.around.set(around(i));
+            let node = prepare_node(n, at.and_then(|j| Some((was.get(j)?, made.get(j)?))), how);
+            how.around.set(outer);
+            node
         })
         .collect()
 }
