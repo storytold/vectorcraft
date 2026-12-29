@@ -743,10 +743,11 @@ fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
     });
 }
 
-/// `doc` with the layers that print as `which` says, without template layers. Symbol art and the other
-/// art of the document leave out the template sublayers that an appearance would read.
+/// `doc` with the layers that print as `which` says, without template layers and without the temporary
+/// layer of opacity mask or symbol editing. Symbol art and the other art of the document leave out the
+/// template sublayers that an appearance would read.
 fn select_print_layers(doc: &Document, which: PrintLayers) -> Document {
-    let mut selected = doc.clone();
+    let mut selected = doc.without_edit_modes().into_owned();
     vectorcraft_pdf::keep_layers(&mut selected.layers, which);
     omit_templates(&mut selected.layers);
     match selected.without_template_sublayers() {

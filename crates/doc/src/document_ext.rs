@@ -128,12 +128,18 @@ impl Document {
         self.views = kept;
     }
 
+    /// The layers of the opacity mask and the pattern that are being edited, which are drawn apart from the
+    /// page. Such a layer can be missing from the document.
+    pub(crate) fn layers_edited_apart(&self) -> [Option<NodeId>; 2] {
+        // Without its definition, a pattern is not drawn: its layer is one of the page then.
+        let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
+        [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)]
+    }
+
     /// Is object `id` art of an opacity mask or a pattern that is being edited, which is drawn apart from
     /// the page?
     pub fn is_edited_apart(&self, id: NodeId) -> bool {
-        // Without its definition, a pattern is not drawn: its layer is one of the page then.
-        let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
-        let edited = [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)];
+        let edited = self.layers_edited_apart();
         if edited == [None, None] {
             return false;
         }

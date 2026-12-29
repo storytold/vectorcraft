@@ -48,6 +48,7 @@ struct Row {
     /// - `.name()`: a call of a method of that name, whatever its type is;
     /// - `.name(_, _)`: such a call with as many arguments as there are `_`;
     /// - `a.b`: any use of that field, and not a call of a method of that name;
+    /// - `.b`: a use of that field of any value, and not an assignment to it;
     /// - `a.b =`: an assignment to that field, also one such as `+=`. `.b =` is an assignment to that field of
     ///   any value;
     /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
@@ -395,6 +396,114 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[".page_knockout"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`Document::in_knockout_page(id)`",
+        reason: "the art of an opacity mask or a pattern that is being edited is drawn apart from the page, so it is in no knockout page",
+        keeps: &[
+            Keep { file: "crates/doc/src/document_ext.rs", function: "Document::in_knockout_page", why: "it is the shared method" },
+            Keep { file: "crates/doc/src/document.rs", function: "Document::same_outside_layers", why: "it compares the setting of two documents" },
+            Keep {
+                file: "crates/engine/src/cmd/effectcmd.rs",
+                function: "expand_brushed_art",
+                why: "it turns the setting off while the art of a mask takes the place of the layers, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/outlines.rs",
+                function: "TypeOutliner::objects",
+                why: "it turns the setting off while the art of a mask or a definition takes the place of the layers, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fonts.rs",
+                function: "Printed::new",
+                why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
+            },
+            Keep { file: "crates/engine/src/cmd/library.rs", function: "document_notes", why: "it reads the setting of the page" },
+            Keep { file: "crates/engine/src/cmd/opacitymask.rs", function: "flag", why: "it changes the setting of the page" },
+            Keep { file: "crates/engine/src/cmd/opacitymask.rs", function: "toggle_page", why: "it changes the setting of the page" },
+            Keep { file: "crates/engine/src/cmd/opacitymask.rs", function: "info", why: "it reports the setting of the page" },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "rasterize_effect_image",
+                why: "it turns the setting off while it draws a copy that is in no layer, and puts it back",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "staged_document",
+                why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/rasterfx.rs",
+                function: "flatten",
+                why: "the document of an output has no layer of an edited mask, and the writers draw that of an edited pattern in the page's group",
+            },
+            Keep {
+                file: "crates/eps-read/src/import/native/symbols_left_out.rs",
+                function: "Instances::of",
+                why: "a document that is being read from such a file has no layer that is being edited",
+            },
+            Keep {
+                file: "crates/flatten/src/apply.rs",
+                function: "with_page_knockout",
+                why: "it compares the setting with the one that the copy gets",
+            },
+            Keep {
+                file: "crates/flatten/src/place.rs",
+                function: "Places::new",
+                why: "it makes the frame of the page, and one beside it for the layers that the shared method leaves out",
+            },
+            Keep {
+                file: "crates/pdf/src/export/entry.rs",
+                function: "export_with_report_inner",
+                why: "a page that is a knockout group has no PDF layers, whatever its objects are",
+            },
+            Keep {
+                file: "crates/pdf/src/export/entry.rs",
+                function: "writes_hidden_layers",
+                why: "a page that is a knockout group has no PDF layers, whatever its objects are",
+            },
+            Keep {
+                file: "crates/pdf/src/export/exporter.rs",
+                function: "Exporter::new",
+                why: "the exported document has no layer of an edited mask, and the page's group holds every layer of it",
+            },
+            Keep { file: "crates/pdf/src/export/writer.rs", function: "Writer::page", why: "it writes the group of the page" },
+            Keep {
+                file: "crates/render/src/changed.rs",
+                function: "moved_rigidly",
+                why: "it asks for the page, and gives up while a mask or a pattern is edited",
+            },
+            Keep {
+                file: "crates/render/src/encode/psd.rs",
+                function: "Parts::add_parts",
+                why: "the exported document has no layer of an edited mask, and the parts are drawn as art of the page",
+            },
+            Keep {
+                file: "crates/render/src/encode/psd.rs",
+                function: "Parts::over",
+                why: "the exported document has no layer of an edited mask, and the parts are drawn as art of the page",
+            },
+            Keep {
+                file: "crates/render/src/renderer.rs",
+                function: "Renderer::draw_page",
+                why: "it draws the group of the page, without the layer that is being edited",
+            },
+            Keep {
+                file: "crates/render/src/renderer/clipped_art.rs",
+                function: "Renderer::clipped_isolated_art",
+                why: "it draws nothing while a mask is edited, and is not called for the pattern that is being edited",
+            },
+            Keep {
+                file: "crates/svg/src/export.rs",
+                function: "write",
+                why: "the exported document has no layer of an edited mask, and the page's group holds every layer of it",
+            },
+            Keep { file: "crates/ui-egui/src/panels/transparency.rs", function: "menu_states", why: "it shows the setting of the page" },
+        ],
+        older: &[],
+    },
 ];
 
 /// The captions that were placed by hand before their row.
@@ -529,6 +638,8 @@ enum Call {
     /// A name, and the number of arguments when the text gives one.
     Method(&'static str, Option<usize>),
     Field(Vec<&'static str>),
+    /// A field of any value that is not assigned.
+    Read(&'static str),
     Assigned(Vec<&'static str>),
     /// The name of the widget that draws the caption.
     Caption(&'static str),
@@ -545,8 +656,11 @@ impl Call {
         match text.strip_prefix('.').and_then(|call| call.strip_suffix(')')).and_then(|call| call.split_once('(')) {
             Some((name, "")) => Call::Method(name, None),
             Some((name, arguments)) => Call::Method(name, Some(arguments.split(", ").count())),
-            None if text.contains('.') => Call::Field(text.split('.').collect()),
-            None => Call::Path(text.split("::").collect()),
+            None => match text.strip_prefix('.') {
+                Some(field) if !field.contains('.') => Call::Read(field),
+                _ if text.contains('.') => Call::Field(text.split('.').collect()),
+                _ => Call::Path(text.split("::").collect()),
+            },
         }
     }
 
@@ -558,7 +672,7 @@ impl Call {
                 [.., owner, name] if owner.starts_with(|c: char| c.is_ascii_uppercase()) => vec![owner, name],
                 path => path.last().copied().into_iter().collect(),
             },
-            Call::Method(name, _) | Call::Caption(name) => vec![name],
+            Call::Method(name, _) | Call::Caption(name) | Call::Read(name) => vec![name],
             Call::Field(fields) | Call::Assigned(fields) => fields.iter().copied().filter(|field| !field.is_empty()).collect(),
         }
     }
@@ -576,6 +690,7 @@ impl Call {
             }
             Call::Caption(widget) => captions(m, file.src, widget),
             Call::Field(fields) => fields_that(m, fields, is_field),
+            Call::Read(field) => fields_that(m, &["", field], is_read),
             Call::Assigned(fields) => fields_that(m, fields, is_assigned),
         };
         let Some(cfgs) = cfgs else { return uses(m) };
@@ -683,6 +798,31 @@ fn fields_that(m: &[u8], fields: &[&str], is: fn(&[u8], &[&str], usize) -> bool)
 fn is_field(m: &[u8], fields: &[&str], at: usize) -> bool {
     let Some((last, owners)) = fields.split_last() else { return false };
     m.get(skip_turbofish(m, skip_ws(m, at + last.len()))) != Some(&b'(') && is_of_owners(m, owners, at)
+}
+
+/// [`is_field`] without an assignment to the field. `&mut` of it counts.
+fn is_read(m: &[u8], fields: &[&str], at: usize) -> bool {
+    let Some(last) = fields.last() else { return false };
+    // An `=` after a bracket is for what the brackets hold.
+    let closes = matches!(m.get(skip_ws(m, at + last.len())), Some(b')' | b']'));
+    is_field(m, fields, at) && (closes || !is_assigned(m, fields, at)) && !in_assigned_brackets(m, at)
+}
+
+/// Whether `at` is in parentheses, a tuple or an array that is assigned to: `(d.a, [d.b, d.c]) = value;`.
+fn in_assigned_brackets(m: &[u8], at: usize) -> bool {
+    let mut inside = at;
+    while let Some(open) = enclosing_open(m, inside).filter(|&open| matches!(m[open], b'(' | b'[')) {
+        // The arguments of a call and an index are read: `*slot(d.a) = 1;`. A tuple can follow a block.
+        if has_left(m, open) && !m[..open].trim_ascii_end().ends_with(b"}") {
+            return false;
+        }
+        let Some(close) = matching(m, open) else { return false };
+        if is_assignment(m, skip_ws(m, close + 1)) {
+            return true;
+        }
+        inside = open;
+    }
+    false
 }
 
 /// Whether the last of `fields`, at `at`, is assigned.
@@ -1047,9 +1187,7 @@ mod tests {
         match Call::of(text) {
             Call::Path(parts) => parts.into_iter().all(ident),
             Call::Method(name, count) => ident(name) && count.is_none_or(|count| text.ends_with(&format!("({})", vec!["_"; count].join(", ")))),
-            Call::Caption(widget) => ident(widget),
-            // `.guess` names a field and no owner.
-            Call::Field(fields) if fields.len() == 2 && fields[0].is_empty() => false,
+            Call::Caption(name) | Call::Read(name) => ident(name),
             Call::Field(fields) | Call::Assigned(fields) => fields.strip_prefix(&[""]).unwrap_or(&fields).iter().all(|name| ident(name)),
         }
     }
@@ -1066,11 +1204,11 @@ mod tests {
     #[test]
     fn malformed_call_forms_are_rejected() {
         let caption = "Text::new(caption) before its control";
-        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", "a.b =", ".a.b =", ".b =", caption] {
+        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".b", "a.b =", ".a.b =", ".b =", caption] {
             assert!(has_call_form(valid), "{valid}");
         }
         let short = "Text::new(caption)";
-        for invalid in ["", ".guess", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", "a.b=", "..a.b", "..a.b =", "a. =", short] {
+        for invalid in ["", ".", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", "a.b=", "..a.b", "..a.b =", "a. =", short] {
             assert!(!has_call_form(invalid), "{invalid}");
         }
     }
@@ -1194,6 +1332,25 @@ mod tests {
         let other = "struct Host { show: u8 }\nfn f(app: &App, show: u8) {\n    app.show;\n    app.ghost.show;\n    app.host.show(path);\n    app.host.shows;\n    Host { show };\n    // app.host.show\n}\n";
         assert_eq!(lines("crates/doc/src/a.rs", other), [0; 0]);
         assert_eq!(lines("crates/svg/src/a.rs", src), [0; 0], "the row is for another crate");
+    }
+
+    /// `&mut` of the field counts, and an assignment to it does not.
+    #[test]
+    fn a_read_of_the_page_knockout_goes_through_the_shared_method() {
+        const READ: &str = ".page_knockout";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let file = "crates/engine/src/cmd/fileio/outlines.rs";
+        let reads = "fn document(doc: &mut Document) {\n    let used = Use { knocks_out: doc.page_knockout };\n    let was = std::mem::take(&mut self.doc\n        .page_knockout);\n    if src.page_knockout == was {}\n    *slot(doc.page_knockout) = 2;\n    let (a, b) = (doc.page_knockout, 1);\n}\n";
+        assert_eq!(told(file, reads), [(2, READ), (4, READ), (5, READ), (6, READ), (7, READ)]);
+        let others = "fn f(doc: &mut Document, page_knockout: bool) {\n    doc.page_knockout = page_knockout;\n    (doc.page_isolate, doc.page_knockout) = (false, false);\n    (doc.page_knockout, [doc.page_isolate, on]) = flags;\n    [doc.page_knockout, on] = flags;\n    let on = doc.in_knockout_page(id);\n    doc.page_knockout();\n    Self { page_knockout, on }\n}\n";
+        assert_eq!(told(file, others), [(0, ""); 0]);
+        let kept = "impl TypeOutliner {\n    fn objects(&mut self, doc: &mut Document) {\n        let was = std::mem::take(&mut doc.page_knockout);\n    }\n    fn document(&mut self, doc: &Document) {\n        self.masks(doc.page_knockout);\n    }\n}\n";
+        assert_eq!(told(file, kept), [(6, READ)]);
+        let tested = "#[cfg(test)]\nmod tests {\n    fn f(doc: &Document) {\n        assert!(doc.page_knockout);\n    }\n}\n";
+        assert_eq!(told(file, tested), [(0, ""); 0]);
     }
 
     #[test]
