@@ -304,7 +304,7 @@ fn reads_type(argument: &[u8]) -> bool {
 /// Whether the key at `at` goes to a call that can refuse the value: one that also takes the params, as
 /// `check_numbers(p, &["size"], C)`, or `p.get("size")`. A key in a list that a loop or an iterator goes
 /// through counts too. A call that only tells whether the param was given (`given(p, "size").is_some()`)
-/// does not.
+/// does not, except a `str_param` whose `is_none()` leads straight to an error.
 fn refusing(m: &[u8], at: usize) -> bool {
     let is_params = |span: Span| {
         let (from, to) = unborrowed(m, span);
@@ -322,11 +322,15 @@ fn refusing(m: &[u8], at: usize) -> bool {
     }
     let Some(open) = open.filter(|&open| m[open] == b'(') else { return false };
     let Some(close) = matching(m, open) else { return false };
-    let after = &m[skip_ws(m, close + 1)..];
-    if after.starts_with(b".is_some()") || after.starts_with(b".is_none()") {
+    let name = m[..open].iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+    let method = skip_ws(m, close + 1);
+    if m[method..].starts_with(b".is_some()") {
         return false;
     }
-    let name = m[..open].iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+    // `str_param` gives a `None` for another type too, so an error for the `None` refuses the value.
+    if m[method..].starts_with(b".is_none()") && !(&m[name..open] == b"str_param" && none_returns_error(m, (name, method + b".is_none()".len()))) {
+        return false;
+    }
     (&m[name..open] == b"get" && is_params(receiver(m, name))) || split_args(m, open + 1, close).into_iter().any(is_params)
 }
 
@@ -410,6 +414,7 @@ mod tests {
             // Asking whether the param was given does not refuse another type.
             "    let given = p.get(\"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    let given = given(p, \"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if p.get(\"axis\").is_none() { return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             // A key that the function writes to its answer, or names in a message.
             "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    reply.insert(\"axis\", json!(axis));",
             "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    note(\"axis\");",
