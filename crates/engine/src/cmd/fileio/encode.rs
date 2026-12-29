@@ -1989,6 +1989,9 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
         "dxf" | "dwg" => HiddenArtwork::PdfLayers,
         _ => HiddenArtwork::Omitted,
     };
+    if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
+        return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
+    }
     crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden)
 }
 

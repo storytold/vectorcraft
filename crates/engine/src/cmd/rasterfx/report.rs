@@ -114,6 +114,11 @@ impl SvgPreviews {
         }
     }
 
+    /// Counts `keys`, placed documents past the limits of drawing that the SVG shows nothing of.
+    pub(in crate::cmd) fn left_out(&self, keys: BTreeSet<String>) {
+        self.direct.borrow_mut().placed_limited.extend(keys);
+    }
+
     pub(in crate::cmd) fn warn(self, warnings: &mut Vec<String>) {
         let mut sources = self.direct.into_inner();
         for key in self.written.into_inner() {

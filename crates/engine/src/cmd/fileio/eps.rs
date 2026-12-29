@@ -478,6 +478,21 @@ fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) 
     Ok(out)
 }
 
+/// The document that the file's editing data holds: `original`, and with `include_linked` the files that
+/// `full`, its copy for output, got back. Missing, relinkable objects stay as they are. With it, a
+/// warning for the files that it does not include.
+fn editing_document<'a>(original: &'a Document, full: &Document, include_linked: bool) -> (Cow<'a, Document>, Vec<String>) {
+    use crate::cmd::place::document::{warn_links_not_included, with_files_of};
+
+    let mut warnings = Vec::new();
+    if !include_linked {
+        return (Cow::Borrowed(original), warnings);
+    }
+    let included = with_files_of(original, full);
+    warn_links_not_included(&included, &mut warnings);
+    (Cow::Owned(included), warnings)
+}
+
 /// Prepare the printable art and write the requested EPS files.
 fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -489,8 +504,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let (full, previews) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
-    // Include available bytes while retaining missing, relinkable objects in the attachment.
-    let editing = if set.include_linked { Cow::Owned(crate::cmd::place::document::with_files_of(original, doc)) } else { Cow::Borrowed(original) };
+    let (editing, not_included) = editing_document(original, doc, set.include_linked);
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;
@@ -634,6 +648,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     };
     enc.warnings.retain(|warning| !warnings.contains(warning));
     enc.warnings.splice(..0, warnings);
+    enc.warnings.extend(not_included);
     enc.areas = Some(regions);
     Ok(enc)
 }

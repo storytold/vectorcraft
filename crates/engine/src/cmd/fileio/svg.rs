@@ -450,6 +450,8 @@ fn encode_flattening(
     lost.note_over(source, regions.as_deref(), hidden, opts.profile == vectorcraft_svg::Profile::Tiny12, &mut enc.warnings);
     checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
+        let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
+        previews.left_out(crate::cmd::fonts::placed_left_out(over.as_ref().unwrap_or(doc), hidden));
         previews.warn(&mut enc.warnings);
     }
     if written_blend_loss.get() {

@@ -1310,7 +1310,89 @@ pub(crate) fn read_own(d: &Document, s: &Source, placed: &PlacedDocument) {
 /// that leaves art out gives those of the art it draws
 /// ([`crate::cmd::fonts::drawn_preview_warnings`]).
 pub(crate) fn full_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    let (full, mut warnings) = included_documents(d, base);
+    warn_past_limits(&full, false, &mut warnings);
+    (full, warnings)
+}
+
+/// [`full_documents`] for a file that holds the placed files themselves ([`with_files_of`]): the
+/// documents inside them that are past the limits of drawing are still in it, so they give no warning.
+pub(in crate::cmd) fn included_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
     full_documents_for(d, base, super::super::links::OutputArt::All)
+}
+
+/// Adds the warning for the documents inside the placed files of `full`, a copy for output, that show
+/// their previews because they are past the limits of drawing ([`Document::placed_past_limits`]).
+/// `editable`: the copy's placed documents become groups. Only a file that holds a placed document is
+/// looked through.
+fn warn_past_limits(full: &Document, editable: bool, warnings: &mut Vec<String>) {
+    use super::super::links::with_brush_art;
+
+    let holds_placed = |read: &ReadDocument| {
+        let mut held = false;
+        walk_with_masks(&read.art, &mut |n| held |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+        held || with_brush_art(&read.doc).has_placed()
+    };
+    // An editable copy also has the template sublayers, which the art of a read leaves out.
+    if !full.kept_placed_reads().any(|read| editable || holds_placed(read)) {
+        return;
+    }
+    let _reads = full.use_prepared_placed_reads();
+    let stored = with_brush_art(full);
+    warn_placed_preview_limit(vectorcraft_brush::with_placed_brushes(&stored).placed_past_limits(editable), warnings);
+}
+
+/// Adds the warning for the placed files that `saved`, a document to save with the files it links to,
+/// holds without files that they link to themselves: the saved file has the bytes of each placed file,
+/// in which those are links with their previews. It counts links in template sublayers and in files placed
+/// inside a placed file, and looks through at most [`MAX_PLACED_READS`] files.
+pub(in crate::cmd) fn warn_links_not_included(saved: &Document, warnings: &mut Vec<String>) {
+    let stored = super::super::links::with_brush_art(saved);
+    let mut placed: BTreeMap<&str, &PlacedDocument> = BTreeMap::new();
+    stored.visit_placed(|_, p| {
+        placed.entry(p.key.as_str()).or_insert(p);
+    });
+    let mut left = MAX_PLACED_READS;
+    match placed.into_values().filter(|p| saved.images.get(&p.key).is_some_and(|blob| lacks_linked_files(p, blob, &mut left))).count() {
+        0 => {}
+        1 => warnings.push(
+            "1 placed document links to files that the saved file does not include: where they can't be found, their saved previews show".into(),
+        ),
+        n => warnings.push(format!(
+            "{n} placed documents link to files that the saved file does not include: where they can't be found, their saved previews show"
+        )),
+    }
+}
+
+/// Whether the art of `p`, whose file is stored as `blob`, or of a file placed in it links to a file of
+/// which only the preview is stored. `false` when only the preview of `p` is stored, and past the files
+/// `left` to look through.
+fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) -> bool {
+    if blob.is_proxy() || *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    let Some(_drawing) = Drawing::enter() else { return false };
+    // The stored bytes alone, with no linked file read.
+    let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw");
+    let Ok(mut opened) = opened else { return false };
+    let art = group(std::mem::take(&mut opened.nodes), opened.clip);
+    let used = used_images(&opened.doc, &art);
+    let images = &opened.doc.images;
+    if used.iter().any(|key| images.get(key).is_some_and(ImageBlob::is_proxy)) {
+        return true;
+    }
+    let mut inner: BTreeMap<String, PlacedDocument> = BTreeMap::new();
+    let mut add = |n: &Node| {
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && used.contains(&p.key)
+        {
+            inner.entry(p.key.clone()).or_insert_with(|| (**p).clone());
+        }
+    };
+    walk_with_masks(&art, &mut add);
+    super::super::links::with_brush_art(&opened.doc).visit_placed(|n, _| add(n));
+    inner.values().any(|p| images.get(&p.key).is_some_and(|blob| lacks_linked_files(p, blob, left)))
 }
 
 /// `original` with the files that `full`, its copy for output ([`full_documents`]), got back, for a file
@@ -1345,7 +1427,9 @@ pub(in crate::cmd) fn with_files_of(original: &Document, full: &Document) -> Doc
 /// drawing leaves out of a placed file's art are found too. Linked images that keep only their
 /// previews give a warning when `image_warnings` is set.
 pub(in crate::cmd) fn editable_documents<'a>(d: &'a Document, base: LinkBase<'_>, image_warnings: bool) -> (Cow<'a, Document>, Vec<String>) {
-    full_documents_for(d, base, super::super::links::OutputArt::Editable { image_warnings })
+    let (full, mut warnings) = full_documents_for(d, base, super::super::links::OutputArt::Editable { image_warnings });
+    warn_past_limits(&full, true, &mut warnings);
+    (full, warnings)
 }
 
 fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {

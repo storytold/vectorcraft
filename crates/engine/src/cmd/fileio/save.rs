@@ -978,9 +978,15 @@ impl ArtboardNotes {
 }
 
 /// Parts of the notes that count or list what they are about: RGB colors and images in a CMYK
-/// document, placed documents and linked images written as their previews, and missing fonts.
-const COUNTING: [&[&str]; 4] =
-    [&[vectorcraft_pdf::CMYK_DOCUMENT], &["placed document", " output as "], &["linked image", " output as "], &["that aren't available"]];
+/// document, placed documents and linked images written as their previews, placed documents whose linked
+/// files are not included, and missing fonts.
+const COUNTING: [&[&str]; 5] = [
+    &[vectorcraft_pdf::CMYK_DOCUMENT],
+    &["placed document", " output as "],
+    &["linked image", " output as "],
+    &["placed document", " files that the saved file does not include"],
+    &["that aren't available"],
+];
 
 /// Whether `whole`, a note of the file of the whole document, says what `note` of an artboard's
 /// file says. One that counts or lists things ([`COUNTING`]) has those on every artboard, one on a

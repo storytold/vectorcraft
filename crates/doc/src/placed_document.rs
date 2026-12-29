@@ -4295,6 +4295,27 @@ impl Document {
         self.collect_placed_art(Some(MAX_PLACED_READS), None, true).0
     }
 
+    /// Whether the placed documents of `key` show nothing in this document, whose files are mounted
+    /// ([`Self::with_placed_art`]), because they are past the limits and have no preview.
+    pub fn placed_left_out(&self, key: &str) -> bool {
+        matches!(self.placed_reads.files.get(key), Some(None)) && self.placed_preview_read_limit.contains(&format!("{}preview", prefix(key)))
+    }
+
+    /// How many documents placed inside the placed files show their saved previews, or nothing without
+    /// one, in [`Self::with_placed_art`], or with `editable` in [`Self::with_editable_placed_art`],
+    /// because they are [`MAX_DEPTH`] files deep or past the first [`MAX_PLACED_READS`].
+    pub fn placed_past_limits(&self, editable: bool) -> usize {
+        let (mounted, _) = self.collect_placed_art(Some(MAX_PLACED_READS), None, editable);
+        // Mounting notes each of them under the name of its preview.
+        let made_here = |key: &str| key.starts_with(RESOURCE_PREFIX) && key.ends_with("/preview") && !self.placed_preview_read_limit.contains(key);
+        mounted.placed_preview_read_limit.iter().filter(|key| made_here(key)).count()
+    }
+
+    /// The reads of placed files kept with this output document ([`Self::keep_placed_read`]).
+    pub fn kept_placed_reads(&self) -> impl Iterator<Item = &ReadDocument> {
+        self.prepared_placed.values().map(Arc::as_ref)
+    }
+
     /// This document with the resources of its placed files that are read already, under the names
     /// their art asks for once expanded ([`RESOURCE_PREFIX`]), for effects and live objects. They come
     /// from the read the art comes from ([`PlacedDocument::art_read`]).
@@ -4591,7 +4612,12 @@ impl Document {
                     key = parent;
                 }
             }
-            let Some(e) = read else { continue };
+            let Some(e) = read else {
+                if limited {
+                    self.placed_preview_read_limit.insert(format!("{}preview", prefix(&p.key)));
+                }
+                continue;
+            };
             let namespace = e.resource_prefix(&p.key);
             // The files placed in one follow it in the queue, before the next placement at depth 0.
             note_alias(&mut aliases, depth, original, &p.key);
