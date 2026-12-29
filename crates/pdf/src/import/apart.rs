@@ -24,6 +24,22 @@ const MAX_WIDTH: f64 = 10_000.0;
 /// The most steps one import takes to compare areas: the elements of paths and the pairs of sides looked at.
 const MAX_WORK: usize = 1 << 26;
 
+/// [`MAX_WORK`], lowered by tests that need an import past it.
+#[cfg(not(test))]
+fn max_work() -> usize {
+    MAX_WORK
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MAX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WORK) };
+}
+
+#[cfg(test)]
+fn max_work() -> usize {
+    TEST_MAX_WORK.with(std::cell::Cell::get)
+}
+
 /// The most sides of all the areas compared, for their memory.
 const MAX_SIDES: usize = 1 << 21;
 
@@ -111,7 +127,7 @@ pub(super) struct Areas {
 
 impl Default for Areas {
     fn default() -> Self {
-        Self { of: HashMap::new(), work: MAX_WORK, sides_left: MAX_SIDES }
+        Self { of: HashMap::new(), work: max_work(), sides_left: MAX_SIDES }
     }
 }
 
@@ -207,6 +223,25 @@ mod tests {
         ] {
             let (a, b) = (path(1, outer, stroked), path(2, inner, false));
             assert_eq!([Areas::default().may_overlap(&a, &b), Areas::default().may_overlap(&b, &a)], [overlap; 2], "{outer} | {inner}");
+        }
+    }
+
+    /// With the nonzero rule, a contour inside another one is a hole only when it runs the other way round.
+    #[test]
+    fn a_hole_of_the_nonzero_rule_runs_the_other_way_round() {
+        const OTHER_WAY: &str = "M0 0 H100 V100 H0 Z M20 20 V80 H80 V20 Z";
+        let inside = path(2, "M30 30 H70 V70 H30 Z", false);
+        for (outer, fill_rule, overlap) in [
+            (RING, FillRule::EvenOdd, false),
+            (RING, FillRule::NonZero, true),
+            (OTHER_WAY, FillRule::EvenOdd, false),
+            (OTHER_WAY, FillRule::NonZero, false),
+        ] {
+            let mut ring = path(1, outer, false);
+            if let NodeKind::Path { rule, .. } = &mut ring.kind {
+                *rule = fill_rule;
+            }
+            assert_eq!(Areas::default().may_overlap(&ring, &inside), overlap, "{outer} {fill_rule:?}");
         }
     }
 

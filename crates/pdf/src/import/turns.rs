@@ -3,7 +3,7 @@
 //! all of its art in one place. Where the layers as the pages mark them would draw overlapping art in
 //! another order than a page does, they are stacked so that they don't, or the import warns.
 //!
-//! The boxes of all the objects that a page paints in one turn tell first what overlaps. Where that allows
+//! The import first compares the boxes of all the objects that a page paints in one turn. Where they allow
 //! no order, each object counts on its own, and paths are compared by the areas they paint.
 
 use std::cmp::Reverse;
@@ -115,7 +115,7 @@ struct Piece {
 struct Look {
     /// How many comparisons of boxes the import may still make ([`MAX_COMPARISONS`]).
     left: usize,
-    /// Compares the objects whose boxes overlap by the areas they paint. `None`: their boxes tell.
+    /// Compares the objects whose boxes overlap by the areas they paint. `None`: only their boxes count.
     areas: Option<Areas>,
 }
 

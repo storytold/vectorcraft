@@ -346,6 +346,13 @@ fn an_opaque_transparency_group_keeps_the_art_of_a_hidden_layer() {
         first + 2
     );
     let deep = format!("{}/M gs Q Q Q Q /X0 Do", "q ".repeat(4100));
+    // Multiply is set in 4000 saved states and restored. With 600 clips before, the states can take more
+    // bytes than are kept.
+    let clipped = |clips: usize| {
+        let clips = "0 0 100 100 re W n ".repeat(clips);
+        format!("q {clips}Q {}/M gs {}/X0 Do", "q ".repeat(4000), "Q ".repeat(4000))
+    };
+    let (few, many) = (clipped(500), clipped(600));
     for (page_content, outer, content, entries, left_out) in [
         ("/X0 Do", "", both, "", false),
         ("/X0 Do", "", both, "/I false /K false", false),
@@ -361,12 +368,20 @@ fn an_opaque_transparency_group_keeps_the_art_of_a_hidden_layer() {
         ("/H gs /M gs /S gs /N gs /X0 Do", "", both, "", false),
         ("/M gs /X1 Do", "/X0 Do", both, "", true),
         (in_hidden, "/X0 Do", hidden, "", false),
+        (in_hidden, "/X0 Do", hidden, "/I true", true),
+        (in_hidden, "/X0 Do", hidden, "/K true", true),
+        (in_hidden, "/H gs /X0 Do", hidden, "", true),
+        (in_hidden, "/S gs /X0 Do", hidden, "", true),
         (in_hidden, "/M gs /X0 Do", hidden, "", true),
         (in_hidden, "q /M gs Q /X0 Do", hidden, "", false),
         ("/M gs /OC /MC1 BDC /X1 Do EMC", "/X0 Do", hidden, "", true),
         // The four restores leave Multiply active when the form draws.
         (deep.as_str(), "", both, "", true),
         (in_hidden, deep.as_str(), hidden, "", true),
+        (few.as_str(), "", both, "", false),
+        (many.as_str(), "", both, "", true),
+        (in_hidden, few.as_str(), hidden, "", false),
+        (in_hidden, many.as_str(), hidden, "", true),
     ] {
         let case = format!("{page_content:.60} | {outer:.60} | {entries}");
         let (objs, catalog, ids) = groups(1, "/OFF [{B}]");

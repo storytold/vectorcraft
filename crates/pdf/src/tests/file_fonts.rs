@@ -30,7 +30,8 @@ fn type_in_a_file_font_knocks_out_where_the_overprint_cant_be_read() {
                       /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>";
     let extra = [descriptor.as_bytes().to_vec(), stream(&format!("/Length1 {}", program.len()), &program)];
     let resources = "/ExtGState << /On << /OP true /op true >> >> /Shading << /Sh0 << /ShadingType 99 >> >>";
-    for (content, overprints) in [("/On gs (WAVE) Tj", true), ("/Sh0 sh /On gs (WAVE) Tj", false)] {
+    // The type is read as overprinting in both: the shading comes after it.
+    for (content, overprints) in [("/On gs (WAVE) Tj", true), ("/On gs (WAVE) Tj /Sh0 sh", false)] {
         let r = import_with_report(&custom_pdf(content, font.as_bytes(), resources, &extra), &ImportOptions::default()).unwrap();
         let lines = texts(&r.document);
         assert_eq!(lines.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["WAVE"], "{content}");

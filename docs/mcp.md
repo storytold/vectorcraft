@@ -4426,8 +4426,8 @@ an object written as a fill and then a stroke of the same outline is one path wi
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
 (layers with no art come in empty). Where a page paints shown layers in turns and their art overlaps, they stack in an order that
-keeps how it looks, with sublayers between the art of their layer. Boxes tell first what overlaps; where they allow no order, paths are
-compared by the areas they paint, so art in the hole of a ring doesn't overlap the ring. When no order of the shown layers does that, or there are too many objects
+keeps how it looks, with sublayers between the art of their layer. The import first compares boxes; where they allow no order, it compares
+paths by the areas they paint, so art in the hole of a ring doesn't overlap the ring. When no order of the shown layers does that, or there are too many objects
 to compare, they stay as marked and the import warns with the names of the layers. Hidden layers alone cause no new order and no warning:
 their art keeps its order only where the shown layers and the limit on comparisons allow it, so it can be stacked in another order than in
 the file once such a layer is shown. Art that is off comes in as a hidden layer. Art that shows or prints while its group is
