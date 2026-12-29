@@ -93,11 +93,30 @@ impl Annotator {
         self.freeform.lines.iter().position(|l| l.last() == Some(&i)).or_else(|| self.freeform.lines.iter().position(|l| l.first() == Some(&i)))
     }
 
-    /// The line that directly joins points `a` and `b`: the active `line` when it does, else the
-    /// first line that does.
+    /// The line that directly joins points `a` and `b`: when there is a valid active `line`, only
+    /// that line; otherwise the first line that directly joins them.
     fn direct_line(&self, a: usize, b: usize, line: Option<usize>) -> Option<usize> {
         let direct = |l: &Vec<usize>| l.windows(2).any(|w| (w[0] == a && w[1] == b) || (w[0] == b && w[1] == a));
-        line.filter(|l| self.freeform.lines.get(*l).is_some_and(direct)).or_else(|| self.freeform.line_between(a, b))
+        if let Some(l) = line.filter(|l| *l < self.freeform.lines.len()) {
+            return direct(&self.freeform.lines[l]).then_some(l);
+        }
+        self.freeform.line_between(a, b)
+    }
+
+    /// The line index and points after connecting `to` at `from` on `line` (the engine's
+    /// `connect_on`), or `None` when the connection is not valid.
+    fn line_joining(&self, from: usize, to: usize, line: Option<usize>) -> Option<(usize, Vec<usize>)> {
+        let mut f = self.freeform.clone();
+        let next = f.connect_on(from, to, line)?;
+        Some((next, f.lines[next].clone()))
+    }
+
+    /// The line index and points after adding a point joined at `from` on `line`.
+    fn line_adding(&self, from: usize, line: Option<usize>) -> Option<(usize, Vec<usize>)> {
+        let mut f = self.freeform.clone();
+        let to = f.add_point(FreeformPoint::new(Point::new(0.0, 0.0), Color::BLACK));
+        let next = f.connect_on(from, to, line)?;
+        Some((next, f.lines[next].clone()))
     }
 
     /// The line a connection or joined point at `from` extends or creates: the active `line`
@@ -160,6 +179,13 @@ pub(super) struct Lines {
     /// The line the open drawing extends, when known: continuing through a point shared with
     /// another line extends this line instead of the older one.
     line: Option<usize>,
+    /// The points of `line` as the tool last left it. When the gradient's line at `line` is not
+    /// these points (an outside edit removed, added or reordered lines, or Undo), `line` is
+    /// cleared so the next click picks the line there again.
+    line_points: Option<Vec<usize>>,
+    /// History moved outside the tool since its last event: check `line` against the gradient on
+    /// the next event.
+    history_moved: bool,
     /// Where the pointer hovers over the art (the line's rubber band runs there).
     hover: Option<Point>,
 }
@@ -172,11 +198,43 @@ impl Lines {
     fn close(&mut self) {
         self.open = false;
         self.line = None;
+        self.line_points = None;
+        self.history_moved = false;
     }
 
-    fn restart(&mut self, line: Option<usize>) {
+    fn restart(&mut self, line: Option<usize>, points: Option<Vec<usize>>) {
         self.open = true;
         self.line = line;
+        self.line_points = points;
+        self.history_moved = false;
+    }
+
+    pub(super) fn mark_history_moved(&mut self) {
+        self.history_moved = true;
+    }
+
+    /// Clear the active line when the gradient's lines are not the ones the tool last left.
+    pub(super) fn sync(&mut self, lines: &[Vec<usize>]) {
+        let moved = std::mem::take(&mut self.history_moved);
+        let Some(l) = self.line else {
+            self.line_points = None;
+            return;
+        };
+        let current = lines.get(l);
+        let same = match (&self.line_points, current) {
+            (Some(seen), Some(cur)) => seen == cur,
+            // A line set without recorded points (tests, or no edit yet): take it now unless an
+            // outside history change makes its identity unknown.
+            (None, Some(cur)) if !moved => {
+                self.line_points = Some(cur.clone());
+                true
+            }
+            _ => false,
+        };
+        if !same {
+            self.line = None;
+            self.line_points = None;
+        }
     }
 }
 
@@ -198,7 +256,7 @@ enum Grab {
 
 /// A Lines-mode connection of two existing points, prepared at press time on the paint the press
 /// was on: a focus switch between press and release cannot redirect it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Join {
     from: usize,
     to: usize,
@@ -206,6 +264,9 @@ struct Join {
     line: Option<usize>,
     /// The line that continues after the release.
     next: usize,
+    /// The points of the line that continues after the release, checked against the gradient on
+    /// the next event.
+    active: Option<Vec<usize>>,
     /// A line already joins the two points directly: the release only selects and continues from
     /// it, without `connectPoints`.
     direct: bool,
@@ -213,12 +274,14 @@ struct Join {
 
 /// A Lines-mode join of a new point (a click on the art while a line is open), prepared at press
 /// time on the paint the press was on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct AddJoin {
     /// The line to extend at the selected point (None: the engine picks the line there).
     line: Option<usize>,
     /// The line that continues after the new point joins it.
     next: usize,
+    /// The points of the line that continues after the new point joins it.
+    active: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +298,8 @@ pub(super) struct Gesture {
     /// In Lines mode, a click on a point that joins nothing: the line open at press, or the line
     /// that starts at the clicked point (`Some(None)`: a new line).
     point_line: Option<Option<usize>>,
+    /// The points of the line `point_line` names, checked against the gradient on the next event.
+    point_line_active: Option<Vec<usize>>,
     /// The line was open at press: a press that continues it, not one that starts it. Escape
     /// while the button is held ends it, and its release leaves it closed.
     was_open: bool,
@@ -394,7 +459,7 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
     // In Lines mode, a click on another existing point joins it to the open line: prepare the
     // connection here, on the gradient and line the press sees, before the press selects the
     // clicked point.
-    let (join, point_line) = match &grab {
+    let (join, point_line, point_line_active) = match &grab {
         Grab::Point(i) if mode == FreeformMode::Lines => {
             let i = *i;
             if let Some(from) = was_open.then(|| a.selected(cx)).flatten().filter(|from| *from != i) {
@@ -403,20 +468,32 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
                     Some(l) => (None, l),
                     None => a.connect_target(from, lines.line),
                 };
-                (Some(Join { from, to: i, line, next, direct: direct.is_some() }), None)
+                let active = match direct {
+                    Some(l) => a.freeform.lines.get(l).cloned(),
+                    None => a.line_joining(from, i, line).map(|(l, points)| {
+                        debug_assert_eq!(l, next);
+                        points
+                    }),
+                };
+                (Some(Join { from, to: i, line, next, active, direct: direct.is_some() }), None, None)
             } else {
                 // Continuing an open line keeps its active line; otherwise the line at the clicked
                 // point (when it lies on one) is the one a new line extends.
                 let line = if was_open { lines.line } else { a.line_at_point(i) };
-                (None, Some(line))
+                let active = line.and_then(|l| a.freeform.lines.get(l).cloned());
+                (None, Some(line), active)
             }
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let add_join = match &grab {
         Grab::Add if was_open => a.line_open(cx, lines).map(|from| {
-            let (line, next) = a.connect_target(from, lines.line);
-            AddJoin { line, next }
+            let (line, predicted) = a.connect_target(from, lines.line);
+            let (next, active) = match a.line_adding(from, line) {
+                Some((next, points)) => (next, Some(points)),
+                None => (predicted, None),
+            };
+            AddJoin { line, next, active }
         }),
         _ => None,
     };
@@ -428,6 +505,7 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
             join,
             add_join,
             point_line,
+            point_line_active,
             was_open,
             id: a.id,
             points: a.freeform.points.len(),
@@ -508,11 +586,11 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
         // while the button is held ended the line: the release joins nothing and leaves it
         // closed.
         Grab::Point(_) => {
-            if let Some(j) = g.join {
+            if let Some(j) = g.join.as_ref() {
                 if !lines.open {
                     return vec![];
                 }
-                lines.restart(Some(j.next));
+                lines.restart(Some(j.next), j.active.clone());
                 if j.direct {
                     return vec![];
                 }
@@ -526,7 +604,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if g.mode != FreeformMode::Lines {
                     lines.close();
                 } else if !(g.was_open && !lines.open) {
-                    lines.restart(g.point_line.flatten());
+                    lines.restart(g.point_line.flatten(), g.point_line_active.clone());
                 }
                 vec![]
             }
@@ -546,9 +624,9 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 let params = on_press_proxy(cx, &g, json!({ "at": at, "line": false }));
                 return vec![Action::Exec("paint.freeform.addPoint".into(), params)];
             }
-            let Some(j) = g.add_join else {
+            let Some(j) = g.add_join.as_ref() else {
                 // The first click of a line: the new point starts one.
-                lines.restart(None);
+                lines.restart(None, None);
                 let params = on_press_proxy(cx, &g, json!({ "at": at, "line": false }));
                 return vec![Action::Exec("paint.freeform.addPoint".into(), params)];
             };
@@ -557,7 +635,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 params["lineIndex"] = json!(l);
             }
             let params = on_press_proxy(cx, &g, params);
-            lines.restart(Some(j.next));
+            lines.restart(Some(j.next), j.active.clone());
             vec![Action::Exec("paint.freeform.addPoint".into(), params)]
         }
         Grab::Clear => {
@@ -860,6 +938,67 @@ mod tests {
         assert_eq!(click(&mut t, &cx, 140.0, 140.0), vec![add]);
     }
 
+    /// With an active line [A, B] and another line [B, C], clicking C from B extends the active
+    /// line to [A, B, C]; it does not switch to the other line that ends at B.
+    #[test]
+    fn lines_mode_extends_the_active_line_instead_of_switching_to_a_neighbor_line() {
+        let (mut d, s) = doc(FreeformMode::Lines);
+        let id = s.objects[0];
+        set_freeform_lines(&mut d, id, vec![vec![0, 1], vec![1, 2]]);
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        let mut t = GradientTool::default();
+        cx.freeform_point = Some(1);
+        t.lines.open = true;
+        t.lines.line = Some(0);
+        let connect = Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false}));
+        assert_eq!(click(&mut t, &cx, 150.0, 180.0), vec![select(Some(2)), connect]);
+    }
+
+    /// An outside edit that removes a line before the active one shifts its index onto another
+    /// line: the active line is cleared, so the next click extends the line at the point again.
+    #[test]
+    fn an_external_line_removal_clears_the_active_line() {
+        let (mut d, s) = doc(FreeformMode::Lines);
+        let id = s.objects[0];
+        {
+            let Some(Paint::Gradient(g)) = d.node_mut(id).and_then(|n| n.appearance.fill_mut()).map(|f| &mut f.paint) else {
+                panic!("freeform fill")
+            };
+            let f = g.freeform.as_mut().unwrap();
+            let pt = |x, y| FreeformPoint { spread: 0.2, ..FreeformPoint::new(Point::new(x, y), Color::rgb(1.0, 0.0, 0.0)) };
+            // X, Y, A, B, Z, C: [X, Y], [A, B], [Z, B].
+            f.points = vec![pt(110.0, 110.0), pt(190.0, 110.0), pt(120.0, 160.0), pt(180.0, 160.0), pt(110.0, 180.0), pt(160.0, 190.0)];
+            f.lines = vec![vec![0, 1], vec![2, 3], vec![4, 3]];
+        }
+        let p = paint();
+        let mut t = GradientTool::default();
+        // Start drawing on line 1 ([A, B]) at B, which records the line the tool left.
+        {
+            let mut cx = cx(&d, &s, &p);
+            cx.freeform_point = Some(3);
+            t.lines.open = true;
+            t.lines.line = Some(1);
+            t.pointer(&cx, &ev(PointerKind::Move, 150.0, 160.0));
+        }
+        // An outside deletePoint of X drops [X, Y] and moves [A, B] to index 0; index 1 is now
+        // [Z, B]. B remains selected at index 2, and C moves to index 4.
+        {
+            let Some(Paint::Gradient(g)) = d.node_mut(id).and_then(|n| n.appearance.fill_mut()).map(|f| &mut f.paint) else {
+                panic!("freeform fill")
+            };
+            let f = g.freeform.as_mut().unwrap();
+            f.points.remove(0);
+            f.lines = vec![vec![1, 2], vec![3, 2]];
+        }
+        let mut cx = cx(&d, &s, &p);
+        cx.freeform_point = Some(2);
+        t.history_moved();
+        // Clicking C extends [A, B] (index 0) at B, not the stale index 1 ([Z, B]).
+        let connect = Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 2, "to": 4, "stroke": false}));
+        assert_eq!(click(&mut t, &cx, 160.0, 190.0), vec![select(Some(4)), connect]);
+    }
+
     /// Clicking a neighboring point in Lines mode only selects it and continues from the line
     /// that already joins them: no segment is drawn twice.
     #[test]
@@ -949,26 +1088,35 @@ mod tests {
         let id = s.objects[0];
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let pt = |x, y| FreeformPoint::new(Point::new(x, y), Color::rgb(0.0, 0.0, 1.0));
-        g.freeform =
-            Some(Freeform { points: vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)], lines: vec![vec![0, 1]], mode: FreeformMode::Lines, ..Default::default() });
+        g.freeform = Some(Freeform {
+            points: vec![pt(120.0, 120.0), pt(180.0, 120.0), pt(150.0, 180.0)],
+            lines: vec![vec![0, 1]],
+            mode: FreeformMode::Lines,
+            ..Default::default()
+        });
         d.node_mut(id).unwrap().appearance.set_stroke(Paint::Gradient(Box::new(g)));
         let p = paint();
-        let mut cx = cx(&d, &s, &p);
         let mut t = GradientTool::default();
-        // Press on C with Fill active: the join from B to C extends fill line 0.
-        cx.fill_active = true;
-        cx.freeform_point = Some(1);
-        t.lines.open = true;
-        t.lines.line = Some(0);
-        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0)), vec![select(Some(2))]);
-        // Focus switches to Stroke before the release.
-        cx.fill_active = false;
-        cx.freeform_point = Some(2);
-        assert_eq!(
-            t.pointer(&cx, &ev(PointerKind::Up, 150.0, 180.0)),
-            vec![Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false}))]
-        );
-        // The same holds for a new point joined to the open line.
+        {
+            let mut cx = cx(&d, &s, &p);
+            // Press on C with Fill active: the join from B to C extends fill line 0.
+            cx.fill_active = true;
+            cx.freeform_point = Some(1);
+            t.lines.open = true;
+            t.lines.line = Some(0);
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0)), vec![select(Some(2))]);
+            // Focus switches to Stroke before the release.
+            cx.fill_active = false;
+            cx.freeform_point = Some(2);
+            assert_eq!(
+                t.pointer(&cx, &ev(PointerKind::Up, 150.0, 180.0)),
+                vec![Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false}))]
+            );
+        }
+        // The same holds for a new point joined to the open line. (The engine has extended fill
+        // line 0 to [0, 1, 2], as the release set the tool's active line.)
+        set_freeform_lines(&mut d, id, vec![vec![0, 1, 2]]);
+        let mut cx = crate::testutil::cx(&d, &s, &p);
         cx.fill_active = true;
         cx.freeform_point = Some(1);
         t.lines.open = true;
