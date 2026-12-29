@@ -4419,6 +4419,32 @@ fn a_move_snaps_to_its_neighbors_only_when_copying() {
     }
 }
 
+/// A neighbor that a command locks during the move no longer moves, so the move snaps to it, until it is unlocked.
+#[test]
+fn a_move_snaps_to_a_neighbor_locked_on_the_way() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_rect();
+    let neighbor = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
+    let mut locked = d.clone();
+    locked.node_mut(neighbor).unwrap().locked = true;
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let smart = ToolContext { snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let point = ToolContext { smart_guides: false, ..smart };
+    let (held, by) = (Point::new(200.0, 200.0), Vec2::new(99.0, 99.0));
+    for context in [&smart, &point] {
+        let mut snap = MoveSnap::with_neighbors(context, false, vec![neighbor]);
+        for (revision, doc, to) in [(1, &d, by), (2, &locked, Vec2::new(100.0, 100.0)), (3, &d, by)] {
+            let now = ToolContext { doc, interaction_doc: Some(doc), interaction_base: Some((&s, revision)), ..*context };
+            assert_eq!(snap.snap(&now, held, by, false).0, to, "revision {revision}");
+        }
+    }
+}
+
 /// A shape that changes with the move is no object to space the selection evenly with either: 21 pt after a square
 /// that stands 20 pt after another, the selection goes to 20 pt only when that square stays.
 #[test]

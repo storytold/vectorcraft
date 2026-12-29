@@ -485,7 +485,9 @@ impl MoveSnap {
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
         let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), by)).flatten();
         let edges = measured(Measure::default());
-        let moving: Vec<NodeId> = cx.selection.objects.iter().chain(&neighbors).copied().collect();
+        // A neighbor locked or hidden during the move stays in place.
+        let editable = cx.doc.editable();
+        let moving: Vec<NodeId> = cx.selection.objects.iter().chain(neighbors.iter().filter(|id| editable(**id))).copied().collect();
         Self {
             bounds: selection_bounds(cx),
             edges,

@@ -223,6 +223,29 @@ fn independent_handle_moves_only_update_listed_handles_on_edited_anchors() {
     assert_eq!(anchor(&s, follower, 0).h_out, Point::new(310.0, 450.0));
 }
 
+/// An independent edit leaves the other handle of each listed anchor, also one that ended where a moved handle did.
+#[test]
+fn an_independent_edit_leaves_an_unlisted_handle_that_met_a_moved_one() {
+    for command in ["path.setHandle", "path.moveHandles"] {
+        let mut s = session();
+        let ids = [([240, 300], [360, 300]), ([360, 300], [330, 240])].map(|(incoming, outgoing)| {
+            shape(&mut s, json!([{"x": 300, "y": 300, "in": incoming, "out": outgoing}, {"x": 500, "y": 300}, {"x": 300, "y": 500}]))
+        });
+        let handles = ids.map(|id| json!({"id": id, "anchor": 0, "which": "out"}));
+        let (params, moved) = if command == "path.setHandle" {
+            let params = json!({"id": ids[0], "anchor": 0, "which": "out", "x": 360, "y": 360, "independent": true, "with": &handles[1..]});
+            (params, [(360.0, 360.0); 2])
+        } else {
+            (json!({"handles": handles, "dx": 0, "dy": 60, "independent": true, "shared": true}), [(360.0, 360.0), (330.0, 300.0)])
+        };
+        let undo = undo_len(&s);
+        run(&mut s, command, params);
+        assert_eq!(ids.map(|id| anchor(&s, id, 0).h_out), moved.map(Point::from), "{command}");
+        assert_eq!(ids.map(|id| anchor(&s, id, 0).h_in), [Point::new(240.0, 300.0), Point::new(360.0, 300.0)], "{command}");
+        assert_eq!(undo_len(&s), undo + 1, "{command}");
+    }
+}
+
 /// The handles at the common point of [`quarters`] are shared, wherever the other ends are.
 fn quarters_meet_at_point(s: &Session, ids: [NodeId; 4]) {
     let [above, right, left, below] = [(0, 1), (1, 0), (2, 0), (3, 0)].map(|(n, i): (usize, usize)| anchor(s, ids[n], i));
