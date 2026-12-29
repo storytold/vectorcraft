@@ -1506,7 +1506,7 @@ fn a_pathfinder_effect_on_a_blend_does_not_apply_to_its_staged_group() {
     let flat = crate::flatten_raster_effects(&d).unwrap();
     let group = &flat.layers[0].children().unwrap()[0];
     assert!(matches!(group.kind, NodeKind::Group { .. }));
-    assert!(group.appearance.effects.iter().all(|e| !e.visible || e.id != "pathfinder.add"));
+    assert_eq!(group.appearance.effects.iter().filter(|e| e.visible && e.id == "pathfinder.add").count(), 0);
     let (mut paths, mut images) = (0, 0);
     group.walk(&mut |n| {
         paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
