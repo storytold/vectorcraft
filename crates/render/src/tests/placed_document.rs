@@ -3831,11 +3831,11 @@ fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() 
         };
         let before = later_reads(key).len();
         let first = shown(&settings[0]);
-        assert_eq!(first[1..], red[1..], "{key}: the preview");
+        assert_eq!(first, red, "{key}: the preview");
         assert_eq!(later_reads(key).len(), before, "{key}: not read for it");
         let second = shown(&settings[1]);
         assert!(later_reads(key).len() > before, "{key}: read in the other settings");
-        assert_eq!(second[1..], other[1..], "{key}: what shows then");
+        assert_eq!(second, other, "{key}: what shows then");
     }
 }
 

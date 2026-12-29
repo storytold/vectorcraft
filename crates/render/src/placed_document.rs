@@ -94,7 +94,8 @@ const PREVIEW_IDS: usize = 4096;
 /// A number for the contents of a saved preview: equal previews in two buffers have the same one.
 fn preview_id(bytes: &Arc<Vec<u8>>) -> u64 {
     /// By the buffer's address, which no other buffer has while the weak pointer is kept.
-    static IDS: LazyLock<Mutex<HashMap<usize, (Weak<Vec<u8>>, u64)>>> = LazyLock::new(Default::default);
+    type Ids = HashMap<usize, (Weak<Vec<u8>>, u64)>;
+    static IDS: LazyLock<Mutex<Ids>> = LazyLock::new(Default::default);
     let at = Arc::as_ptr(bytes).addr();
     if let Some((_, id)) = lock(&IDS).get(&at) {
         return *id;

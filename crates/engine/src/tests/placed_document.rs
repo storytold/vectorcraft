@@ -638,7 +638,8 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
 }
 
 /// A document that places `card` and is assigned other CMYK profile `cmyk` after that, with the key of
-/// the file, the preview made as it was placed, and the one made in the document's color settings.
+/// the file, the preview made as it was placed, and the one made in the document's color settings. The
+/// profile changes the color settings of the process: a test that calls this runs in one of its own.
 fn placed_before_a_profile(card: &str, cmyk: &str) -> (Session, String, [std::sync::Arc<Vec<u8>>; 2]) {
     let mut s = session();
     let id = place(&mut s, card);
@@ -657,6 +658,9 @@ fn placed_before_a_profile(card: &str, cmyk: &str) -> (Session, String, [std::sy
 #[test]
 fn a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors() {
     use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("tests::placed_document::a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors") {
+        return;
+    }
     let dir = Folder::new("placed-saved-colors");
     let card = dir.file("card.vectorcraft");
     card_with_image(&dir, &card, true);
@@ -682,6 +686,9 @@ fn a_save_refreshes_the_preview_of_a_placed_file_after_another_read() {
     use vectorcraft_color::cms;
     use vectorcraft_doc::{ImageBlob, placed_document::prime};
 
+    if !crate::tests::in_own_process("tests::placed_document::a_save_refreshes_the_preview_of_a_placed_file_after_another_read") {
+        return;
+    }
     let dir = Folder::new("placed-saved-new-read");
     let card = dir.file("card.vectorcraft");
     card_with_image(&dir, &card, true);
@@ -709,6 +716,9 @@ fn a_save_refreshes_the_preview_of_a_placed_file_after_another_read() {
 #[test]
 fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
     use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("tests::placed_document::a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned") {
+        return;
+    }
     let dir = Folder::new("placed-opened-colors");
     let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
     card_with_image(&dir, &card, true);
@@ -736,6 +746,9 @@ fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
 /// Placing a file again after a profile was assigned gives the document the preview made then.
 #[test]
 fn placing_a_file_again_replaces_a_preview_in_other_colors() {
+    if !crate::tests::in_own_process("tests::placed_document::placing_a_file_again_replaces_a_preview_in_other_colors") {
+        return;
+    }
     let dir = Folder::new("placed-again-colors");
     let card = dir.file("card.vectorcraft");
     card_with_image(&dir, &card, true);
@@ -749,6 +762,9 @@ fn placing_a_file_again_replaces_a_preview_in_other_colors() {
 
 #[test]
 fn equal_placed_files_in_different_folders_keep_the_stored_preview() {
+    if !crate::tests::in_own_process("tests::placed_document::equal_placed_files_in_different_folders_keep_the_stored_preview") {
+        return;
+    }
     let dir = Folder::new("placed-colors-first");
     let other = Folder::new("placed-colors-second");
     let card = dir.file("card.vectorcraft");

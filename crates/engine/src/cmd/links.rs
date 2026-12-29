@@ -2299,9 +2299,10 @@ pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
     Cow::Owned(apart.unwrap_or(current))
 }
 
-/// `d` with an image for each way its objects show one. Where linked objects show one CMYK image both through the document's profile and through the one its file embeds, each
-/// way of showing it has an image with a preview of its own: the objects that show it through the
-/// embedded profile get a copy of the image, its key with a copy number ([`matches_image_key`]).
+/// `d` with an image for each way its objects show one. Where linked objects show one CMYK image both
+/// through the document's profile and through the one its file embeds, each way of showing it has an
+/// image with a preview of its own: the objects that show it through the embedded profile get a copy
+/// of the image, its key with a copy number ([`matches_image_key`]).
 /// An image whose pixels `d` does not have stays as it is, and one whose previews can't both be made,
 /// such as for lack of memory, is stored whole.
 fn with_image_previews_apart(d: &Document) -> Cow<'_, Document> {

@@ -885,8 +885,8 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
 }
 
 /// Whether `read`, `depth` files deep, shows every file it links to, and so do the files placed in it as
-/// deep as they are drawn. `seen` tracks each file by key and link folder. More than
-/// [`MAX_PLACED_READS`] distinct pairs count as not whole.
+/// deep as they are drawn, those in the art of its stored brushes too. `seen` tracks each file by key and
+/// link folder. More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
 fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, String)>) -> bool {
     if read.is_stand_in() || unread_links(&read.doc) > 0 {
         return false;
@@ -901,7 +901,7 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, Stri
         }
     };
     walk_with_masks(&read.art, &mut add);
-    read.doc.visit_placed(|n, _| add(n));
+    super::super::links::with_brush_art(&read.doc).visit_placed(|n, _| add(n));
     placed.into_iter().all(|(file, p)| {
         if !seen.insert(file) {
             return true;
@@ -1721,6 +1721,7 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_doc::placed_document::{prime_with_inks, read, unread_links};
     use vectorcraft_doc::{
         Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
@@ -1728,8 +1729,9 @@ mod tests {
 
     use super::{MIME, is_whole};
 
+    /// A file placed in an opacity mask or in a stored brush's art counts as the others do.
     #[test]
-    fn a_placement_in_an_opacity_mask_with_a_missing_link_is_not_whole() {
+    fn a_placement_with_a_missing_link_in_a_mask_or_a_brush_is_not_whole() {
         let placement = |name: &str| PlacedDocument {
             link: LinkInfo::new(format!("{name}.vectorcraft")),
             key: name.into(),
@@ -1740,8 +1742,7 @@ mod tests {
             xf: Affine::IDENTITY,
             placement: PlacementOptions::default(),
         };
-        let inner = placement("is-whole-mask-inner");
-        let outer = placement("is-whole-mask-outer");
+        let inner = placement("is-whole-inner");
         let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
 
         let mut inner_doc = Document::new(40.0, 20.0);
@@ -1760,17 +1761,27 @@ mod tests {
                 pixels: None,
             })),
         );
-        let inner_blob = ImageBlob::new(MIME, b"mask placement".to_vec());
+        let inner_blob = ImageBlob::new(MIME, b"inner placement".to_vec());
         prime_with_inks(&inner, inner_blob.bytes.clone(), None, (inner_doc, image, frame));
         assert_eq!(unread_links(&read(&inner, &inner_blob.bytes).unwrap().doc), 1);
 
-        let mut doc = Document::new(40.0, 20.0);
-        doc.images.insert(inner.key.clone(), inner_blob);
-        let mask = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner)));
-        let mut art = Node::group(NodeId(3), vec![]);
-        art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
-        let outer_read = prime_with_inks(&outer, Arc::new(b"masked art".to_vec()), None, (doc, art, frame));
-
-        assert!(!is_whole(&outer_read, 0, &mut BTreeSet::new()));
+        for (place, whole) in [("mask", false), ("brush", false), ("nothing", true)] {
+            let mut doc = Document::new(40.0, 20.0);
+            doc.images.insert(inner.key.clone(), inner_blob.clone());
+            let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner.clone())));
+            let mut art = Node::group(NodeId(3), vec![]);
+            match place {
+                "mask" => art.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true))),
+                "brush" => {
+                    let scatter = Scatter { art: placed, ..Default::default() };
+                    vectorcraft_brush::store(&mut doc, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(scatter) }]);
+                }
+                _ => {}
+            }
+            let outer = placement(&format!("is-whole-outer-{place}"));
+            let bytes = Arc::new(format!("outer art, {place}").into_bytes());
+            let outer_read = prime_with_inks(&outer, bytes, None, (doc, art, frame));
+            assert_eq!(is_whole(&outer_read, 0, &mut BTreeSet::new()), whole, "the file is placed in: {place}");
+        }
     }
 }
