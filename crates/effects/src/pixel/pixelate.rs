@@ -4,11 +4,14 @@
 //! centre, so they keep their size at any zoom or resolution and move with the object. The random
 //! ones hash the pattern's cell indices: every redraw gives the same result.
 
+use std::collections::HashMap;
+use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Vec2};
 
-use super::{Channels, PixelSpace, Px16, gaussian, pick, to16};
+use super::texture::{edge, nearest_two, premultiply, straight};
+use super::{Channels, Gauss, PixelSpace, Px16, gaussian, pick, to16, with_margin};
 use crate::util::noise;
 
 /// Mezzotint's patterns, in its Type menu's order: (label, parameter value).
@@ -64,6 +67,21 @@ impl Mezzotint {
     pub fn parse(value: &str) -> Self {
         pick(&MEZZOTINT_TYPES, &MEZZOTINT_KINDS, value, Self::FINE_DOTS)
     }
+
+    /// Tone `v` (0..1) with more contrast around the middle, blobs the most: large dots keep the
+    /// picture readable that way.
+    fn contrast(self, v: f64) -> f64 {
+        match self {
+            Mezzotint::Dots { smooth: true, .. } => v * v * v * (v * (6.0 * v - 15.0) + 10.0),
+            _ => v * v * (3.0 - 2.0 * v),
+        }
+    }
+
+    /// How much wider than 0..1 the thresholds are spread. Blended noise keeps nearer the middle
+    /// than single grains do: it is spread wider.
+    fn spread(self) -> f64 {
+        if matches!(self, Mezzotint::Dots { smooth: true, .. }) { 2.0 } else { 1.5 }
+    }
 }
 
 /// Seeds of the filters' noise ("PIXELATE" and a filter number).
@@ -88,8 +106,9 @@ pub(super) struct Place {
     pub(super) to_px: Affine,
     /// A pixel's size in document units.
     pub(super) px: f64,
-    w: usize,
-    h: usize,
+    /// The raster's size in pixels.
+    pub(super) w: usize,
+    pub(super) h: usize,
 }
 
 impl Place {
@@ -102,6 +121,27 @@ impl Place {
     /// The centre of pixel (`x`, `y`).
     pub(super) fn at(&self, x: usize, y: usize) -> Point {
         self.to_rel * Point::new(x as f64 + 0.5, y as f64 + 0.5)
+    }
+
+    /// What pixel (`x`, `y`) shows of `field`, random values around 0 for the cells of a grid of
+    /// points. A pixel up to a point in size shows the cell at its centre. A larger one shows about
+    /// the mean of the cells it covers: that of up to 25 samples spread over it, made fainter past
+    /// four points as the mean of more cells would be.
+    pub(super) fn evened(&self, x: usize, y: usize, field: impl Fn(i64, i64) -> f64) -> f64 {
+        let at = |dx: f64, dy: f64| {
+            let q = self.to_rel * Point::new(x as f64 + dx, y as f64 + dy);
+            cell(q.x).zip(cell(q.y)).map_or(0.0, |(i, j)| field(i, j))
+        };
+        let mean = |side: u32| {
+            let step = |n: u32| (f64::from(n) + 0.5) / f64::from(side);
+            (0..side * side).map(|n| at(step(n % side), step(n / side))).sum::<f64>() / f64::from(side * side)
+        };
+        // Between two whole sizes it blends their means, so the grain doesn't jump as a view zooms.
+        let size = self.px.clamp(1.0, 4.0);
+        let (side, between) = (size as u32, size.fract());
+        let shown = mean(side);
+        let shown = if between > 0.0 { shown + (mean(side + 1) - shown) * between } else { shown };
+        shown / (0.25 * self.px).max(1.0)
     }
 
     /// The index of the pixel holding point `p`; `None` outside the raster.
@@ -174,9 +214,10 @@ impl<T: Copy> Around<T> {
     }
 }
 
-/// The random point of cell (`i`, `j`) of pattern `salt`, in cells.
-pub(super) fn point_in(salt: u64, i: i64, j: i64) -> Point {
-    Point::new(i as f64 + rand(salt, i, j, 0), j as f64 + rand(salt, i, j, 1))
+/// A random point of cell (`i`, `j`) of pattern `salt` within `jitter` (0..1, a share of the
+/// cell) of its centre, in cells.
+pub(super) fn jittered(salt: u64, i: i64, j: i64, jitter: f64) -> Point {
+    Point::new(i as f64 + 0.5 + jitter * (rand(salt, i, j, 0) - 0.5), j as f64 + 0.5 + jitter * (rand(salt, i, j, 1) - 0.5))
 }
 
 /// How far cell `c` lies from coordinate `t` (in cells) along one axis.
@@ -190,135 +231,232 @@ pub(super) fn value_noise(salt: u64, x: f64, y: f64) -> f64 {
     let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
     let (fx, fy) = (smooth(x - i as f64), smooth(y - j as f64));
     let at = |di: i64, dj: i64| rand(salt, i.wrapping_add(di), j.wrapping_add(dj), 0);
-    let top = at(0, 0) + (at(1, 0) - at(0, 0)) * fx;
-    let bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * fx;
+    let top_left = at(0, 0);
+    let bottom_left = at(0, 1);
+    let top = top_left + (at(1, 0) - top_left) * fx;
+    let bottom = bottom_left + (at(1, 1) - bottom_left) * fx;
     top + (bottom - top) * fy
 }
 
-/// Crystallize: every pixel takes the colour at the nearest of one random point per `cell` ×
-/// `cell` square (a Voronoi diagram over a jittered grid): polygon crystals of solid colour.
+/// How far apart Crystallize's crystals lie, in Cell Sizes.
+const CRYSTAL_PITCH: f64 = 0.69;
+/// How far a crystal's point lies from the middle of its square of the grid, as a share of the square.
+const CRYSTAL_JITTER: f64 = 0.9;
+/// How many pixels wide the blend between two crystals is.
+const CRYSTAL_BLEND: f64 = 1.5;
+
+/// How far (points) from a pixel the content that decides Crystallize's lies.
+pub(super) fn crystallize_reach(cell_size: f64) -> f64 {
+    pane_reach(CRYSTAL_PITCH * cell_size)
+}
+
+/// Crystallize: every pixel takes the object's color at the nearest of the random points about 0.7
+/// `cell_size` apart: polygon crystals of solid color, blended where they meet. The object keeps
+/// its outline.
 pub(super) fn crystallize(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, cell_size: f64) {
     let Some(place) = Place::new(space, w, h) else { return };
     if !(cell_size.is_finite() && cell_size > 0.0) {
         return;
     }
-    let src = px.to_vec();
+    let pitch = CRYSTAL_PITCH * cell_size;
+    let mut panes = Panes::new(px, &place, pitch);
     let mut around = Around::new();
     place.each(px, |x, y, out| {
+        if out[3] == 0 {
+            return;
+        }
         let q = place.at(x, y);
-        let (u, v) = (q.x / cell_size, q.y / cell_size);
-        let (Some(i), Some(j)) = (cell(u), cell(v)) else { return };
-        let mut best = (f64::INFINITY, None);
-        for (k, (di, dj)) in AROUND.iter().enumerate() {
-            // A cell farther than the best point so far can't hold a nearer one.
-            let (ci, cj) = (i.wrapping_add(*di), j.wrapping_add(*dj));
-            if gap(ci, u).hypot(gap(cj, v)) >= best.0 {
-                continue;
-            }
-            if let Some(p) = around.get((i, j), k, |a, b| point_in(1, a, b)) {
-                let d = (p.x - u).hypot(p.y - v);
-                if d < best.0 {
-                    best = (d, Some(p));
-                }
+        let (u, v) = (q.x / pitch, q.y / pitch);
+        let Some((near, next)) = nearest_two(u, v, &mut around, |i, j| jittered(1, i, j, CRYSTAL_JITTER)) else { return };
+        let own = straight(*out);
+        let mut c = panes.color(near).unwrap_or(own);
+        let share = (edge(u, v, near, next).0 * pitch / (CRYSTAL_BLEND * place.px) + 0.5).min(1.0) as f32;
+        if share < 1.0 {
+            for (c, other) in c.iter_mut().zip(panes.color(next).unwrap_or(own)) {
+                *c = other + (*c - other) * share;
             }
         }
-        if let Some(p) = best.1 {
-            let at = Point::new(p.x * cell_size, p.y * cell_size);
-            *out = place.index(at).and_then(|i| src.get(i)).copied().unwrap_or([0; 4]);
-        }
+        *out = premultiply(c, f32::from(out[3]) / 255.0);
     });
 }
 
-/// The object's colours softened by a Gaussian of `sigma` pixels, with its coverage as it is: what
-/// the cell filters (Pointillize, Patchwork, Stained Glass) fill their cells with.
+/// The colors of Crystallize's crystals and Stained Glass's panes, spaced `pitch` points apart.
+/// Read each color at its random point or search the circles around it for nearby color.
+pub(super) struct Panes {
+    soft: Soft,
+    /// Where the pixels of `soft` lie: the raster's, with clear ones around them.
+    place: Place,
+    pitch: f64,
+    /// The two panes read last, with their colors.
+    last: [Option<(Point, Option<[f32; 3]>)>; 2],
+    /// The colors of the panes whose point lies beside the object, by the point's bits.
+    beside: HashMap<[u64; 2], Option<[f32; 3]>>,
+}
+
+/// The circles around a pane's point, an eighth of a pane apart, that a color is looked for on.
+const PANE_RINGS: i32 = 11;
+
+/// How far (points) from a pixel the color of its pane or of the one next to it is read, `pitch`
+/// being how far apart the panes' points lie.
+pub(super) fn pane_reach(pitch: f64) -> f64 {
+    // The point next to a pixel lies within 2.33 panes of it.
+    (2.33 + f64::from(PANE_RINGS) / 8.0) * pitch + CELL_SOFT
+}
+
+/// The most pixels (standard deviation) that [`Panes::new`] softens over, which bounds the clear
+/// pixels it adds on each side to about 256 where a point is more than 170 pixels.
+const PANE_SOFT_PIXELS: f64 = 85.0;
+
+impl Panes {
+    /// The panes of the raster `px`, softened with clear pixels around it as far as the softening
+    /// carries, so that the colors are the same whether the raster ends at the object or past it.
+    pub(super) fn new(px: &[[u8; 4]], place: &Place, pitch: f64) -> Self {
+        let sigma = (DOT_SOFT / place.px).min(PANE_SOFT_PIXELS);
+        let margin = Gauss::of(sigma).map_or(0, Gauss::spread);
+        let (w, h) = (place.w + 2 * margin, place.h + 2 * margin);
+        let padded = with_margin(px, place.w, place.h, margin);
+        let shift = Vec2::new(margin as f64, margin as f64);
+        let place = Place { to_rel: place.to_rel * Affine::translate(-shift), to_px: Affine::translate(shift) * place.to_px, px: place.px, w, h };
+        Self { soft: Soft::new(&padded, w, sigma), place, pitch, last: [None; 2], beside: HashMap::new() }
+    }
+
+    /// The straight color (0..1) of the pane around `at` (in panes); `None` where no part of the
+    /// object is near.
+    pub(super) fn color(&mut self, at: Point) -> Option<[f32; 3]> {
+        if let Some((_, c)) = self.last.iter().flatten().find(|(p, _)| *p == at) {
+            return *c;
+        }
+        let center = Point::new(at.x * self.pitch, at.y * self.pitch);
+        let read = |way: Vec2| self.soft.straight(self.place.index(center + way * self.pitch));
+        // A point beside the object takes the nearest color on circles around it, out to the farthest
+        // pixel of its pane.
+        let around = |ring: i32| {
+            let way = |k: i32| Vec2::from_angle(TAU * f64::from(k) / f64::from(8 * ring)) * f64::from(ring) / 8.0;
+            (0..8 * ring).find_map(|k| read(way(k)))
+        };
+        let c =
+            read(Vec2::ZERO).or_else(|| *self.beside.entry([at.x.to_bits(), at.y.to_bits()]).or_insert_with(|| (1..=PANE_RINGS).find_map(around)));
+        self.last = [Some((at, c)), self.last[0]];
+        c
+    }
+}
+
+/// The object's colours softened by a Gaussian of `sigma` pixels: what the cell filters
+/// (Crystallize, Pointillize, Patchwork, Stained Glass) fill their cells with.
 pub(super) struct Soft {
     colour: Vec<Px16>,
-    alpha: Vec<u8>,
 }
 
 impl Soft {
     pub(super) fn new(px: &[[u8; 4]], w: usize, sigma: f64) -> Self {
         let mut colour = to16(px);
         gaussian(&mut colour, w, sigma);
-        Self { colour, alpha: px.iter().map(|p| p[3]).collect() }
+        Self { colour }
     }
 
-    /// The colour around pixel `k` (premultiplied, 0..1), as opaque as the object is at `k`; clear
-    /// outside the raster.
-    pub(super) fn at(&self, k: Option<usize>) -> [f32; 4] {
-        let a = k.and_then(|k| self.alpha.get(k)).map_or(0.0, |a| f32::from(*a) / 255.0);
-        match k.and_then(|k| self.colour.get(k)) {
-            Some(p) if p[3] > 0 => {
-                let s = a / f32::from(p[3]);
-                [f32::from(p[0]) * s, f32::from(p[1]) * s, f32::from(p[2]) * s, a]
-            }
-            _ => [0.0; 4],
-        }
+    /// The straight colour (0..1) around pixel `k`, also just beside the object; `None` where there
+    /// is none within the blur.
+    pub(super) fn straight(&self, k: Option<usize>) -> Option<[f32; 3]> {
+        let p = self.colour.get(k?)?;
+        // Under a thousandth of the blur's coverage the colour is only rounding.
+        let a = f32::from(p[3]);
+        (p[3] >= 64).then(|| [p[0], p[1], p[2]].map(|v| (f32::from(v) / a).min(1.0)))
     }
 }
 
-/// One of Pointillize's dots: where (in cells), its radius (document units), its stacking order
-/// and its colour (premultiplied, 0..1).
-#[derive(Clone, Copy)]
-struct Dot {
-    at: Point,
-    radius: f64,
-    z: f64,
-    colour: [f32; 4],
+/// Pointillize's dots, in Cell Sizes: how far apart they lie, and their radius.
+const DOT_PITCH: f64 = 0.71;
+const DOT_RADIUS: f64 = 0.455;
+/// How far a dot lies from the middle of its square of the grid, as a share of the square.
+const DOT_JITTER: f64 = 1.0;
+/// How far each channel of a dot's colour can stray from the object's.
+const DOT_STRAY: f64 = 64.0 / 255.0;
+/// How far (points) the colour a dot takes is softened.
+const DOT_SOFT: f64 = 0.5;
+/// How far (points) from the point of a dot, a crystal or a pane its colour comes from.
+pub(super) const CELL_SOFT: f64 = 3.0 * DOT_SOFT;
+
+/// How far (points) from a pixel the content that decides Pointillize's lies: its two nearest dots
+/// and the softened colour at their centres.
+pub(super) fn pointillize_reach(cell_size: f64) -> f64 {
+    2.0 * std::f64::consts::SQRT_2 * DOT_PITCH * cell_size + CELL_SOFT
 }
 
-/// The smallest dot radius and the spread above it, in cells.
-const DOT_RADIUS: (f64, f64) = (0.45, 0.25);
-
-/// Pointillize: a dot at one random point per `cell` × `cell` square, of random size around the
-/// cell's, coloured by the (softened) object there, over a white canvas where the object is.
+/// Pointillize: the object as round dots `cell` across, packed closely at random on a white canvas,
+/// each the object's colour at its centre with every channel a little off at random. Dots stop
+/// where they meet, and the object keeps its outline.
 pub(super) fn pointillize(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, cell_size: f64) {
     let Some(place) = Place::new(space, w, h) else { return };
     if !(cell_size.is_finite() && cell_size > 0.0) {
         return;
     }
-    // Each dot takes the colour around its centre, not of a single pixel there, and is as opaque
-    // as the object at its centre (whole dots on the object, none beside it).
-    let soft = Soft::new(px, w, cell_size / place.px / 4.0);
-    let dot = |i: i64, j: i64| {
-        let at = point_in(2, i, j);
-        let colour = soft.at(place.index(Point::new(at.x * cell_size, at.y * cell_size)));
-        Dot { at, radius: (DOT_RADIUS.0 + DOT_RADIUS.1 * rand(2, i, j, 2)) * cell_size, z: rand(2, i, j, 3), colour }
+    let (pitch, radius) = (DOT_PITCH * cell_size, DOT_RADIUS * cell_size);
+    let soft = Soft::new(px, w, DOT_SOFT / place.px);
+    // The colour of the dot at `at` (in squares of the grid): the object's at its centre, or the
+    // mean of what the dot covers when its centre lies beside the object; `None` without either.
+    let colour = |at: Point| {
+        let read = |x: f64, y: f64| soft.straight(place.index(Point::new(at.x * pitch + x * radius, at.y * pitch + y * radius)));
+        let c = read(0.0, 0.0).or_else(|| {
+            let (mut sum, mut n) = ([0.0; 3], 0.0);
+            for k in 0..64 {
+                let (x, y) = (f64::from(k % 8) / 3.5 - 1.0, f64::from(k / 8) / 3.5 - 1.0);
+                if let Some(c) = Some((x, y)).filter(|(x, y)| x.hypot(*y) <= 1.0).and_then(|(x, y)| read(x, y)) {
+                    sum.iter_mut().zip(c).for_each(|(sum, c)| *sum += c);
+                    n += 1.0;
+                }
+            }
+            (n > 0.0).then(|| sum.map(|c| c / n))
+        })?;
+        Some(stray(c, at, space.channels))
     };
     let mut around = Around::new();
+    let mut last: Option<(Point, Option<[f32; 3]>)> = None;
     place.each(px, |x, y, out| {
+        if out[3] == 0 {
+            return;
+        }
         let q = place.at(x, y);
-        let (u, v) = (q.x / cell_size, q.y / cell_size);
-        let (Some(i), Some(j)) = (cell(u), cell(v)) else { return };
-        // The dots covering the pixel (only the 3 × 3 cells around it reach it), bottom first.
-        let mut hits: [(f64, f32, [f32; 4]); 9] = [(0.0, 0.0, [0.0; 4]); 9];
-        let mut n = 0;
-        for k in 0..9 {
-            let Some(d) = around.get((i, j), k, dot) else { continue };
-            let dist = (d.at.x - u).hypot(d.at.y - v) * cell_size;
-            let cover = ((d.radius - dist) / place.px + 0.5).clamp(0.0, 1.0) as f32;
-            if cover > 0.0
-                && d.colour[3] > 0.0
-                && let Some(slot) = hits.get_mut(n)
-            {
-                *slot = (d.z, cover, d.colour);
-                n += 1;
+        let (u, v) = (q.x / pitch, q.y / pitch);
+        let Some((near, next)) = nearest_two(u, v, &mut around, |i, j| jittered(2, i, j, DOT_JITTER)) else { return };
+        // For a dot that covers too little of the object to read a colour there.
+        let own = straight(*out);
+        let found = match last {
+            Some((at, c)) if at == near => c,
+            _ => colour(near),
+        };
+        last = Some((near, found));
+        // The dot's colour where it lies, white beside it.
+        let shown = |at: Point, c: Option<[f32; 3]>| {
+            let dist = (at.x - u).hypot(at.y - v) * pitch;
+            let cover = ((radius - dist) / place.px + 0.5).clamp(0.0, 1.0) as f32;
+            c.unwrap_or_else(|| stray(own, at, space.channels)).map(|v| 1.0 + (v - 1.0) * cover)
+        };
+        let mut c = shown(near, found);
+        let share = (edge(u, v, near, next).0 * pitch / place.px + 0.5).min(1.0) as f32;
+        if share < 1.0 {
+            for (c, other) in c.iter_mut().zip(shown(next, colour(next))) {
+                *c = other + (*c - other) * share;
             }
         }
-        let hits = hits.get_mut(..n).unwrap_or_default();
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let alpha = f32::from(out[3]) / 255.0;
-        let mut acc = [alpha; 4];
-        for (_, cover, c) in hits.iter() {
-            let keep = 1.0 - c[3] * cover;
-            for (a, v) in acc.iter_mut().zip(c) {
-                *a = v * cover + *a * keep;
-            }
-        }
-        let a = (acc[3].clamp(0.0, 1.0) * 255.0).round();
-        let v = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round().min(a) as u8;
-        *out = [v(acc[0]), v(acc[1]), v(acc[2]), a as u8];
+        *out = premultiply(c, f32::from(out[3]) / 255.0);
     });
+}
+
+/// Colour `c` of the dot at `at`, each of its `channels` off by up to [`DOT_STRAY`] (mostly by less).
+fn stray(c: [f32; 3], at: Point, channels: Channels) -> [f32; 3] {
+    let (Some(i), Some(j)) = (cell(at.x), cell(at.y)) else { return c };
+    let off = |k: u64| (DOT_STRAY * (rand(2, i, j, k) + rand(2, i, j, k + 1) - 1.0)) as f32;
+    if channels == Channels::KPlane {
+        // One ink, and none where the object has next to none: black doesn't dirty its colours.
+        let share = c.map(|v| ((1.0 - v) / DOT_STRAY as f32).clamp(0.0, 1.0));
+        let off = off(4);
+        return std::array::from_fn(|k| (c[k] + off * share[k]).clamp(0.0, 1.0));
+    }
+    let mut k = 2;
+    c.map(|v| {
+        k += 2;
+        (v + off(k)).clamp(0.0, 1.0)
+    })
 }
 
 /// A pixel's colour as the channels the Pixelate filters treat apart (straight, 0..1; see
@@ -512,39 +650,57 @@ pub(super) fn color_halftone(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
 }
 
 /// Mezzotint: every channel turned fully on or off where it is above or below a random threshold
-/// pattern (each channel its own), so the image becomes dots or streaks of pure colours.
+/// pattern, the same for all channels: greys become dots or streaks of black and white, colours add
+/// the pure colours between.
 pub(super) fn mezzotint(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, kind: Mezzotint) {
     let Some(place) = Place::new(space, w, h) else { return };
-    let channels = space.channels;
+    // Inks that share a pattern print over each other: a grey split into four inks would come out
+    // too light. So a CMYK document's screen colours are taken as three, and the K plane has a
+    // pattern of its own.
+    let (channels, salt) = match space.channels {
+        Channels::Cmyk => (Channels::CmyPlane, SALT_MEZZOTINT),
+        Channels::KPlane => (Channels::KPlane, SALT_MEZZOTINT + 1),
+        channels => (channels, SALT_MEZZOTINT),
+    };
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
         }
         let q = place.at(x, y);
         let (mut v, n) = split(*p, channels);
-        for (c, value) in v.iter_mut().enumerate().take(n) {
-            let t = threshold(kind, 16 + c as u64, q);
-            *value = if f64::from(*value) > t { 1.0 } else { 0.0 };
+        let mut t = threshold(kind, salt, q);
+        if channels == Channels::KPlane && t < 0.5 {
+            // No scatter of black ink where the art has none: the coloured inks bring it.
+            t = (0.5 - (0.5 - t) / kind.spread()).max(0.0);
+        }
+        for value in v.iter_mut().take(n) {
+            *value = if kind.contrast(f64::from(*value)) > t { 1.0 } else { 0.0 };
         }
         *p = join(v, channels, p[3]);
     });
 }
 
-/// Mezzotint's threshold in [0, 1) at point `q` (document units around the centre) of pattern
-/// `salt`.
+/// Mezzotint's seed.
+const SALT_MEZZOTINT: u64 = 16;
+
+/// Mezzotint's threshold at point `q` (document units around the centre) of pattern `salt`. It
+/// passes 0 and 1 at both ends, so black and white get a scatter of dots too.
 fn threshold(kind: Mezzotint, salt: u64, q: Point) -> f64 {
     let grain = |size: f64| match (cell(q.x / size), cell(q.y / size)) {
         (Some(i), Some(j)) => rand(salt, i, j, 1),
         _ => 0.5,
     };
-    match kind {
+    let noise = match kind {
         Mezzotint::Dots { size, smooth: false, .. } => grain(f64::from(size)),
         Mezzotint::Dots { size, grainy, .. } => {
-            let s = f64::from(size);
-            let blob = value_noise(salt, q.x / s, q.y / s);
-            if grainy { 0.5 * (blob + grain(1.0)) } else { blob }
+            // Rough blobs, a little wider than high.
+            let s = 0.9 * f64::from(size);
+            let blob = value_noise(salt, q.x / s, 1.25 * q.y / s);
+            let rough = if grainy { 0.5 } else { 0.22 };
+            blob + (grain(1.0) - blob) * rough
         }
         // Blended along x only: whole rows.
         Mezzotint::Lines { length, width } => value_noise(salt, q.x / f64::from(length), (q.y / f64::from(width)).floor()),
-    }
+    };
+    0.5 + kind.spread() * (noise - 0.5)
 }

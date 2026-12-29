@@ -25,12 +25,14 @@ use egui::{Rect, pos2, vec2};
 use serde_json::{Map, Value};
 
 use crate::panel_docking::{self, CANVAS};
+use crate::settings::read_values;
 use crate::state::{CustomToolbar, DockTab, FloatingFlyout, FloatingPanels, ICON_PANEL_GROUPS, ICON_PANELS, LegacyDock, UiState};
 use crate::toolbar::{self, Owner};
 use crate::workspaces::Workspaces;
 
 /// Saved preferences, and whether reading them discarded anything.
 pub struct ReadPreferences {
+    /// The state with every value that could be read.
     pub ui: UiState,
     /// False when unreadable docking data, or a layout that could not be converted, was dropped:
     /// the caller keeps a copy of the file before saving over it.
@@ -38,6 +40,10 @@ pub struct ReadPreferences {
     /// True when a layout saved in an older shape was converted: the caller keeps a copy of the
     /// file as it was.
     pub converted: bool,
+    /// The settings read one value at a time with a value that could not be read, by dotted key path
+    /// without the names the user chose. A docking one among them clears `intact` too. In `ui` each has
+    /// its default, and a map only lacks its unreadable entries.
+    pub unread: Vec<String>,
 }
 
 /// Floating groups read from one legacy list; more are dropped.
@@ -57,8 +63,8 @@ const COLUMN_MAX: f32 = 720.0;
 const ICON_WIDTH: f32 = 38.0;
 
 impl UiState {
-    /// Read saved preferences. None when the file is not a preferences file at all; unreadable
-    /// docking data alone does not reset the other settings or the saved workspaces.
+    /// Read saved preferences. None when the file is not a preferences file at all; a value that
+    /// cannot be read does not reset the other settings or the saved workspaces.
     pub fn read_preferences(bytes: &[u8]) -> Option<ReadPreferences> {
         let mut saved: Value = serde_json::from_slice(bytes).ok()?;
         let fields = saved.as_object_mut()?;
@@ -91,15 +97,21 @@ impl UiState {
             }
         }
         let mut outcome = Outcome { intact, converted: false };
+        let mut unread = Vec::new();
         if !records.is_empty() {
-            // PLAN: assumed `Workspaces::from_legacy(&Value, &[DockTab]) -> (Workspaces, Outcome)` (chrome-w14, ch.P12).
-            let (workspaces, converted) = Workspaces::from_legacy(&Value::Object(records), &order);
+            let (workspaces, converted, reset) = Workspaces::from_legacy(&Value::Object(records), &order);
+            unread = reset;
             outcome = outcome.and(converted);
             fields.insert("workspaces".into(), serde_json::to_value(&workspaces).ok()?);
         }
-        let mut ui: UiState = serde_json::from_value(saved).ok()?;
+        let (mut ui, reset) = read_values::<UiState>(fields)?;
+        if !reset.is_empty() && read_values::<LegacyDock>(fields).is_none_or(|(_, dock)| !dock.is_empty()) {
+            // A docking value was reset, so the layout below is not the saved one.
+            outcome.intact = false;
+        }
+        unread.extend(reset);
         let outcome = outcome.and(migrate_ui(&mut ui));
-        Some(ReadPreferences { ui, intact: outcome.intact, converted: outcome.converted })
+        Some(ReadPreferences { ui, intact: outcome.intact, converted: outcome.converted, unread })
     }
 }
 
@@ -214,9 +226,9 @@ pub(crate) fn migrate_ui(ui: &mut UiState) -> Outcome {
 /// with nothing to convert, or one that could not be converted, gets the default layout.
 pub(crate) fn legacy_layout(record: &Value, order: &[DockTab]) -> (Workspace<String>, Outcome) {
     // PLAN: the contract row for ch.P3 lacks `order` and the outcome; the sheet's Writer note 9 adds both.
-    let (mut legacy, readable) = match serde_json::from_value::<LegacyDock>(record.clone()) {
-        Ok(legacy) => (legacy, true),
-        Err(_) => (LegacyDock::default(), false),
+    let (mut legacy, readable) = match record.as_object().and_then(read_values::<LegacyDock>) {
+        Some((legacy, unread)) => (legacy, unread.is_empty()),
+        None => (LegacyDock::default(), false),
     };
     legacy.dock_tab_order = order.to_vec();
     let mut toolbars: Vec<CustomToolbar> = record.get("toolbars").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
@@ -554,9 +566,9 @@ fn slot_memory(slot_tool: &BTreeMap<String, String>) -> LastUsed<String> {
     memory
 }
 
-/// A slot's id: the index of its first tool among all tools.
+/// A slot's id: the toolbar's key for a slot led by `first` ([`crate::toolbar::saved_slot_id`]).
 fn slot_of(first: &str) -> Option<SlotId> {
-    vectorcraft_tools::catalog::all_tools().position(|t| t.id == first).and_then(|i| SlotId::try_from(i).ok())
+    crate::toolbar::saved_slot_id(first).filter(|id| *id != SlotId::MAX)
 }
 
 /// The canvas beside a dock of `columns` (from the window edge inwards) at the end edge.

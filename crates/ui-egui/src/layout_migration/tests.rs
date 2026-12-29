@@ -1,5 +1,8 @@
 use super::*;
+use crate::VectorcraftApp;
 use serde_json::json;
+
+include!("../tests/support/layout_migration/tests.rs");
 
 /// `ui.json` as VectorCraft 0.16 (8bf090b25) saved it after: Swatches moved below Layers;
 /// Color, then Stroke onto it, floated; Gradient floated with Transparency below it (a set);
@@ -11,44 +14,14 @@ const SAVED_BY_0_16: &str = include_str!("../../tests/fixtures/ui-before-canvas-
 /// Preferences as the production app saves them, with Tools on the right, toolbars and strips.
 const PRODUCTION_TOOLBARS: &str = include_str!("../../tests/fixtures/ui-production-toolbars.json");
 
-fn read(saved: &Value) -> ReadPreferences {
-    UiState::read_preferences(&serde_json::to_vec(saved).unwrap()).unwrap()
-}
-
 /// The file's `dock_tab_order`, which its workspace records convert with.
 fn tab_order(saved: &Value) -> Vec<DockTab> {
     serde_json::from_value(saved["dock_tab_order"].clone()).unwrap_or_default()
 }
 
-/// The id of the workspace `name`.
-fn id_of(ui: &UiState, name: &str) -> String {
-    crate::workspaces::find(ui, name).expect("the workspace is kept").id.clone()
-}
-
 /// Whether the workspace `name` is kept.
 fn has_workspace(ui: &UiState, name: &str) -> bool {
     crate::workspaces::names(ui).iter().any(|n| n == name)
-}
-
-#[test]
-fn legacy_help_bar_visibility_follows_each_layouts_status_bar() {
-    let prefs = read(&json!({
-        "status_bar": false,
-        "custom_workspaces": [{"name":"Hidden", "statusBar": false}, {"name":"Shown", "statusBar":true}],
-        "workspace_changes": [{"name":"Shown", "statusBar":false}]
-    }));
-    let ui = &prefs.ui;
-    assert!(!ui.help_bar);
-    assert!(!ui.workspaces.records[&id_of(ui, "Hidden")].help_bar);
-    assert!(ui.workspaces.records[&id_of(ui, "Shown")].help_bar);
-    assert!(!ui.workspaces.edited[&id_of(ui, "Shown")].help_bar, "the changes kept for a workspace follow their own status bar");
-    assert!(read(&json!({})).ui.help_bar);
-    for (status, help) in [(true, false), (false, true)] {
-        let prefs = read(&json!({"status_bar":status, "help_bar":help,
-            "custom_workspaces":[{"name":"Explicit", "statusBar":status, "helpBar":help}]}));
-        assert_eq!(prefs.ui.help_bar, help);
-        assert_eq!(prefs.ui.workspaces.records[&id_of(&prefs.ui, "Explicit")].help_bar, help);
-    }
 }
 
 /// The columns of the dock at `side` of a valid workspace.
@@ -241,8 +214,137 @@ fn unreadable_docking_data_is_dropped_and_reported() {
         assert!(read.ui.dock_workspace.validate().is_ok(), "{key}: what is left still converts");
     }
     assert!(UiState::read_preferences(b"[1, 2]").is_none());
-    // `toolbar` (Window › Tools) is the layout's now, so another of the old fields stands in.
-    assert!(UiState::read_preferences(br#"{"toolbar_compact": "invalid"}"#).is_none(), "other fields stay strict");
+}
+
+/// Preferences and a workspace that hold panels and settings this version does not have load as if they were not there,
+/// and nothing is reported.
+#[test]
+fn removed_panels_and_settings_are_left_out_without_a_report() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let removed = [("glyphs", "generateImage"), ("navigator", "artcraftLibrary")];
+    for (panel, _) in removed {
+        app.run("window.panel", json!({ "panel": panel })).unwrap();
+        assert!(panel_docking::layout_of(&app.ui).contains(&panel.to_string()), "{panel}");
+    }
+    crate::workspaces::save_as(&mut app.ui, "Studio").unwrap();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    for key in ["dock", "workspaces"] {
+        let mut text = saved[key].to_string();
+        for (panel, id) in removed {
+            text = text.replace(&format!("\"{panel}\""), &format!("\"{id}\""));
+            assert!(text.contains(id), "{key}: {id}");
+        }
+        saved[key] = serde_json::from_str(&text).unwrap();
+    }
+    saved["artcraft"] = json!({"on": false, "known": "0123456789abcdef"});
+    saved["image_trace_enlarge"] = json!(false);
+
+    let read = read(&saved);
+    assert!(read.intact && !read.converted && read.unread.is_empty(), "{:?}", read.unread);
+    app.ui = read.ui.sanitized();
+    for workspace in [None, Some("Essentials"), Some("Studio")] {
+        if let Some(name) = workspace {
+            crate::workspaces::switch(&mut app, name).unwrap();
+        }
+        let layout = panel_docking::layout_of(&app.ui);
+        assert!(app.ui.dock_workspace.validate().is_ok() && layout.contains(&CANVAS.to_string()), "{workspace:?}");
+        for (_, id) in removed {
+            assert!(!layout.contains(&id.to_string()), "{workspace:?}: {id}");
+        }
+    }
+    assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None));
+    let again = serde_json::to_value(&app.ui).unwrap();
+    assert!(again.get("artcraft").is_none() && again.get("image_trace_enlarge").is_none());
+}
+
+/// A value of an unknown kind or the wrong type gets its default and is reported by its key; every
+/// other value, beside it in the same object too, is read.
+#[test]
+fn an_unreadable_value_resets_only_itself() {
+    let read = read(&json!({
+        "brightness": "Light",
+        "toolbar_compact": "invalid",
+        "toolbar_advanced": true,
+        "flattener_preview": {"highlight": "futureHighlight", "showOptions": true},
+        "strips_hidden_with": {"tools": ["strip"], "layers": 7},
+        "window": {"maximized": "yes", "pos": [1, 2], "size": [300.0, 200.0]},
+        "recent_files": ["a.svg", 7],
+        "recent_keys": {"/home/user/a.svg": 7},
+    }));
+    let ui = &read.ui;
+    assert_eq!((ui.brightness, ui.toolbar_compact, ui.toolbar_advanced), (crate::theme::Brightness::Light, false, true));
+    let highlight = UiState::default().flattener_preview.highlight;
+    assert_eq!((ui.flattener_preview.highlight, ui.flattener_preview.show_options), (highlight, true));
+    assert_eq!(ui.strips_hidden_with, BTreeMap::from([("tools".to_string(), vec!["strip".to_string()])]));
+    let window = ui.legacy_window.as_ref().map(|w| (w.pos, w.size, w.maximized));
+    assert_eq!(window, Some((Some([1, 2]), [300.0, 200.0], false)), "a position reads beside the size it needs");
+    assert!(ui.recent_files.is_empty(), "a list is reset whole");
+    assert!(read.intact, "the docking data is untouched");
+    let mut unread = read.unread;
+    unread.sort_unstable();
+    let expected = ["flattener_preview.highlight", "recent_files", "recent_keys", "strips_hidden_with", "toolbar_compact", "window"];
+    assert_eq!(unread, expected, "by the settings' names, without the user's");
+}
+
+/// A reset docking value changes the layout, so the file is kept as it was, and the values beside it are read.
+#[test]
+fn an_unreadable_docking_value_keeps_the_file() {
+    let read = read(&json!({"dock_width": 400.0, "dock_collapsed": "invalid", "toolbar_compact": "invalid"}));
+    assert!(!read.intact);
+    let mut unread = read.unread;
+    unread.sort_unstable();
+    assert_eq!(unread, ["dock_collapsed", "toolbar_compact"]);
+    assert_eq!(dock(&read.ui.dock_workspace, DockEdge::End)[0].width, Some(400.0));
+}
+
+/// Workspace lists of another type are reported and keep the file; a current workspace of another type is reported.
+#[test]
+fn workspace_data_of_another_type_is_reported() {
+    for (saved, intact, reported) in [
+        (json!({"custom_workspaces": {}}), false, vec!["custom_workspaces"]),
+        (json!({"workspace_changes": "x", "custom_workspaces": 1}), false, vec!["custom_workspaces", "workspace_changes"]),
+        (json!({"workspace": 5, "custom_workspaces": []}), true, vec!["workspace"]),
+        (json!({"workspace": null, "custom_workspaces": null, "workspace_changes": null}), true, vec![]),
+    ] {
+        let read = read(&saved);
+        assert_eq!(read.intact, intact, "{saved}");
+        assert_eq!(read.unread, reported, "{saved}");
+        assert_eq!(crate::workspaces::current_name(&read.ui), "Essentials", "{saved}");
+    }
+}
+
+/// An object without a value it needs, and with no default for it, is reset whole.
+#[test]
+fn an_object_that_cannot_be_completed_is_reset_whole() {
+    let read = read(&json!({"window": {"pos": [1, 2]}, "toolbar_advanced": true}));
+    assert!(read.ui.legacy_window.is_none() && read.ui.toolbar_advanced);
+    assert_eq!(read.unread, ["window"]);
+}
+
+/// Toolbar edits saved without a version are version 0 still when another of their values is reset,
+/// so they are brought up to date.
+#[test]
+fn a_reset_value_leaves_a_missing_one_beside_it_missing() {
+    let read = read(&json!({"toolbar_edits": {"basic": 7}}));
+    assert_eq!(read.ui.toolbar_edits.version, 0);
+    assert_eq!(read.unread, ["toolbar_edits.basic"]);
+}
+
+/// A workspace saved with a value that cannot be read keeps its other settings and its layout.
+#[test]
+fn an_unreadable_value_of_a_workspace_resets_only_itself() {
+    let record = json!({"name": "Mine", "controlBar": true, "rulers": "yes", "dockWidth": 400.0, "dockCollapsed": "yes"});
+    let changes = json!({"name": "Mine", "controlBar": true, "statusBar": 7});
+    let file = json!({"custom_workspaces": [record, 7], "workspace_changes": [changes]});
+    let (workspaces, outcome, unread) = Workspaces::from_legacy(&file, &[]);
+    assert!(!outcome.intact, "part of the layout is reset");
+    assert_eq!(unread, ["custom_workspaces.rulers", "custom_workspaces", "workspace_changes.statusBar"]);
+    assert_eq!(workspaces.set.saved.len(), 1, "a workspace that is not an object is left out");
+    let saved = &workspaces.set.saved[0];
+    let kept = &workspaces.records[&saved.id];
+    assert_eq!((kept.control_bar, kept.rulers), (true, false));
+    assert!(workspaces.edited[&saved.id].control_bar && workspaces.edited[&saved.id].status_bar);
+    assert_eq!(dock(&saved.layout, DockEdge::End)[0].width, Some(400.0));
 }
 
 /// A hand-edited file: unknown and repeated panels, sizes out of range, more groups than any
@@ -308,6 +410,13 @@ fn a_production_preferences_file_loads_into_the_same_arrangement() {
     let slot = slot_of("pen").unwrap();
     assert_eq!(ui.tools_last_used.get(slot).map(String::as_str), Some("addAnchor"));
     assert!(ui.tools_last_used.get(slot_of("selection").unwrap()).is_none());
+}
+
+/// An old `slot_tool` entry for a Circle slot is remembered under the key the toolbar reads for it.
+#[test]
+fn an_old_circle_slot_memory_keys_the_slot_the_toolbar_reads() {
+    let memory = slot_memory(&BTreeMap::from([("circle".to_string(), "curvatureCircle".to_string())]));
+    assert_eq!(memory.get(crate::toolbar::slot_id("circle")).map(String::as_str), Some("curvatureCircle"));
 }
 
 #[test]

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_presets};
 
 use super::fileio::pdf::{find_preset, resolve};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, str_param, switch_or};
+use crate::store::preset_file;
 
 /// The `format` of a PDF presets file, also its extension.
 pub const PRESET_FORMAT: &str = "vcpdfpresets";
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save PDF Preset",
             [],
             None,
-            "{name?: (default: a new \"PDF Preset N\"), newName?: rename it, description?, preset?: the preset to start from (default: the saved preset `name`, else VectorCraft Default), …options of document.exportPdf} create or change a saved preset (built-in presets are read-only; passwords are never stored) → {name, created, settings}. A key PDF doesn't take, and an unknown key inside one of the option objects, are refused",
+            "{name?: (default: a new \"PDF Preset N\"), newName?: rename it, description?, preset?: the preset to start from (default: the saved preset `name`, else VectorCraft Default), …options of document.exportPdf (but tagged, which no preset keeps)} create or change a saved preset (built-in presets are read-only; passwords are never stored) → {name, created, settings}. A key PDF doesn't take, and an unknown key inside one of the option objects, are refused, and so is a preset that takes over 1 MB as a file",
             always,
             save
         ),
@@ -65,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import PDF Presets",
             [],
             None,
-            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcpdfpresets file (as pdf.preset.export writes) to the saved ones → {imported: [names]}",
+            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcpdfpresets file (as pdf.preset.export writes) to the saved ones → {imported: [names]}. A file with a preset that takes over 1 MB on its own is refused",
             always,
             import
         ),
@@ -94,6 +95,26 @@ impl Session {
     /// `except`.
     fn pdf_preset_taken(&self, name: &str, except: Option<usize>) -> bool {
         builtin_preset(name, APP).is_some() || self.pdf_saved_index(name).is_some_and(|i| Some(i) != except)
+    }
+
+    /// A number that grows by one with each command that changes the saved PDF or flattener presets
+    /// (`pdf.preset.*` and `flattener.presets.*` saves, deletes and imports), and when replacing the
+    /// preferences or reading the preset store changes them. A save that leaves the presets as they
+    /// were keeps the number, and a change that is later undone by another one still counts.
+    pub fn export_presets_revision(&self) -> u64 {
+        self.export_presets_revision
+    }
+
+    /// Count a change of the saved PDF or flattener presets.
+    pub(crate) fn export_presets_changed(&mut self) {
+        self.export_presets_revision = self.export_presets_revision.wrapping_add(1);
+    }
+
+    /// Count a change of the saved PDF or flattener presets that replacing the preferences with `next` makes.
+    pub(crate) fn note_export_presets(&mut self, next: &crate::Prefs) {
+        if next.pdf_presets != self.prefs.pdf_presets || next.flattener_presets != self.prefs.flattener_presets {
+            self.export_presets_changed();
+        }
     }
 }
 
@@ -134,10 +155,21 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
+    preset_file(&preset).map_err(|e| bad(C, format!("`{name}` can't be kept: {e}")))?;
     s.store_pdf_preset(old_name.as_deref(), &preset);
-    match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
-        Some(slot) => *slot = preset,
-        None => s.prefs.pdf_presets.push(preset),
+    let changed = match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
+        Some(slot) if *slot == preset => false,
+        Some(slot) => {
+            *slot = preset;
+            true
+        }
+        None => {
+            s.prefs.pdf_presets.push(preset);
+            true
+        }
+    };
+    if changed {
+        s.export_presets_changed();
     }
     Ok(json!({ "name": name, "created": at.is_none(), "settings": settings }))
 }
@@ -150,6 +182,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = s.pdf_saved_index(name).ok_or_else(|| bad(C, format!("no saved PDF preset named `{name}`")))?;
     let deleted = s.prefs.pdf_presets.remove(i).name;
+    s.export_presets_changed();
     s.unstore_pdf_preset(&deleted);
     Ok(json!({ "deleted": deleted }))
 }
@@ -199,28 +232,44 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a PDF presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
+    // Compared one preset at a time: a file can name a preset twice and leave it as it was.
+    let mut changed = false;
+    let before = s.prefs.pdf_presets.clone();
+    let mut stored = vec![];
     for mut preset in file.presets {
         preset.settings.clear_passwords();
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("PDF Preset").to_string();
-        match s.pdf_saved_index(&base).filter(|_| replace) {
-            Some(i) => {
-                if let Some(slot) = s.prefs.pdf_presets.get_mut(i) {
-                    preset.name = slot.name.clone();
-                    imported.push(preset.name.clone());
-                    *slot = preset.clone();
-                    s.store_pdf_preset(Some(&preset.name), &preset);
-                }
+        let at = s.pdf_saved_index(&base).filter(|_| replace);
+        preset.name = match at.and_then(|i| s.prefs.pdf_presets.get(i)) {
+            Some(slot) => slot.name.clone(),
+            None => super::unique_name_from(&base, &mut next, str::to_ascii_lowercase, |n| s.pdf_preset_taken(n, None)),
+        };
+        // The name it gets counts too, so the size is checked here, before any file is written.
+        if let Err(e) = preset_file(&preset) {
+            s.prefs.pdf_presets = before;
+            return Err(bad(C, format!("`{}` can't be kept: {e}", preset.name)));
+        }
+        imported.push(preset.name.clone());
+        stored.push(at.unwrap_or(s.prefs.pdf_presets.len()));
+        match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
+            Some(slot) => {
+                changed |= *slot != preset;
+                *slot = preset;
             }
             None => {
-                preset.name = super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None));
-                imported.push(preset.name.clone());
-                s.store_pdf_preset(None, &preset);
                 s.prefs.pdf_presets.push(preset);
+                changed = true;
             }
         }
+    }
+    for preset in stored.iter().filter_map(|i| s.prefs.pdf_presets.get(*i)) {
+        s.store_pdf_preset(None, preset);
+    }
+    if changed {
+        s.export_presets_changed();
     }
     Ok(json!({ "imported": imported }))
 }

@@ -35,6 +35,22 @@
       </match>
     </magic>
   </mime-type>
+  <mime-type type="application/x-freehand">
+    <comment>FreeHand document</comment>
+    <glob pattern="*.fh"/>
+    <glob pattern="*.fh3"/>
+    <glob pattern="*.fh4"/>
+    <glob pattern="*.fh5"/>
+    <glob pattern="*.fh7"/>
+    <glob pattern="*.fh8"/>
+    <glob pattern="*.fh9"/>
+    <glob pattern="*.fh10"/>
+    <glob pattern="*.fh11"/>
+    <glob pattern="*.ft8"/>
+    <glob pattern="*.ft9"/>
+    <glob pattern="*.ft10"/>
+    <glob pattern="*.ft11"/>
+  </mime-type>
   <!-- shared-mime-info types .dwg files as image/vnd.dwg and .hpgl files as
        application/vnd.hp-hpgl, but has no glob for the other names of those files. -->
   <mime-type type="image/x-dwg-standards">

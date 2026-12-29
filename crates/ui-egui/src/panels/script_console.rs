@@ -18,7 +18,7 @@ use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection};
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, LeastWidth, Props as _, ScrollAnchor, Show, ShowCollection, ShowContainer, Sizing, clicked};
+use craft::ui::contract::{Bind, CollectionEvent, Props as _, ScrollAnchor, Show, ShowCollection, ShowContainer, Sizing, clicked};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowInk};
@@ -179,8 +179,7 @@ fn footer(ui: &mut Ui, buttons: [(&'static str, &'static str, bool); 3]) -> Opti
     let mut picked = None;
     Row::new().fill_width().align(RowAlign::End).wrap(true).show(ui, |ui, _| {
         for (id, title, on) in buttons {
-            let button = Button::new(title).id_salt(id).least_width(LeastWidth::DialogButton).enabled(on);
-            if clicked(&button.show(ui)) {
+            if clicked(&Button::new(title).id_salt(id).enabled(on).show(ui)) {
                 picked = Some(id);
             }
         }
@@ -252,6 +251,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 fn run_ui(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
-        app.ui.status = e;
+        app.status(e);
     }
 }

@@ -7,19 +7,7 @@ use vectorcraft_text::FontDb;
 
 use super::*;
 
-/// The Type tool editing `text` in a new document.
-fn editing(text: &str) -> (VectorcraftApp, Value) {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.session.select_tool("type", Default::default()).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": text})).unwrap()["id"].clone();
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    (app, id)
-}
-
-fn select(app: &mut VectorcraftApp, start: usize, end: usize) {
-    app.session.set_tool_option("select", &json!({"start": start, "end": end}));
-}
+include!("../../tests/support/panels/glyphs/tests.rs");
 
 fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
@@ -339,6 +327,131 @@ fn alternates_for_current_selection_lists_and_replaces_the_selected_character() 
     assert!(listed(&mut app, "Entire Font").len() > 7);
 }
 
+/// A ligature a feature makes of the selected character and the next one is listed after the character's own glyph: a double-click
+/// draws both with it as one undo step, and one on the separate glyph takes it apart. A contextual form is listed the same way.
+#[test]
+fn a_double_click_makes_a_ligature_and_takes_it_apart() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = FontDb::global().face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let cell = |c| GlyphCell::Glyph(face.glyph_for(c));
+    let g = |c| face.glyph_for(c);
+    let (mut app, id) = editing("fiab");
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY})).unwrap();
+    show_category(&mut app, "Alternates for Selection");
+    let drawn = glyph_ids(&app, &id);
+    assert_eq!(drawn, [g('f'), g('i'), g('C'), g('b')]);
+
+    select(&mut app, 0, 1);
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [cell('f'), cell('W')]);
+    let undo = undo_len(&app);
+    activate(&mut app, cell('W'));
+    assert_eq!(undo_len(&app), undo + 1, "one undo step; status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &id), [g('W'), g('C'), g('b')], "one glyph for the f and the i");
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "fiab", "the text keeps its characters");
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [cell('W'), cell('f')], "the ligature, then the f by itself");
+    assert_eq!(marked_cell(&mut app), Some(cell('W')));
+    activate(&mut app, cell('f'));
+    assert_eq!(undo_len(&app), undo + 2);
+    assert_eq!(glyph_ids(&app, &id), drawn, "the letters apart again");
+
+    // The a before b is drawn with its contextual form; the plain a turns that off for it alone.
+    select(&mut app, 2, 3);
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [cell('C'), cell('a')]);
+    activate(&mut app, cell('a'));
+    assert_eq!(glyph_ids(&app, &id), [g('f'), g('i'), g('a'), g('b')], "status: {}", app.ui.status);
+}
+
+/// The ligature of a stylistic set comes apart from its second character too, on both characters, in one undo step.
+#[test]
+fn a_stylistic_sets_ligature_comes_apart_from_its_last_character() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = FontDb::global().face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let (d, i, joined) = (face.glyph_for('d'), face.glyph_for('i'), face.glyph_for('U'));
+    let (mut app, id) = editing("di");
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY, "features": ["ss04"]})).unwrap();
+    show_category(&mut app, "Alternates for Selection");
+    assert_eq!(glyph_ids(&app, &id), [joined]);
+    select(&mut app, 1, 2);
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [GlyphCell::Glyph(i)]);
+    let undo = undo_len(&app);
+    activate(&mut app, GlyphCell::Glyph(i));
+    assert_eq!(undo_len(&app), undo + 1, "one undo step; status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &id), [d, i]);
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+    assert_eq!(text.runs.iter().map(|r| r.style.features.len()).sum::<usize>(), 0, "the set is off on both characters");
+}
+
+/// The ligature that is drawn already stays as it is, with no undo step: the other stylistic set of its characters, which the
+/// change that draws the ligature turns off, stays on. From the Alternates list, from Entire Font and from a cell's pop-up alike.
+#[test]
+fn a_ligature_that_is_drawn_already_is_left_as_it_is() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = FontDb::global().face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let (d, joined) = (face.glyph_for('d'), face.glyph_for('U'));
+    let (mut app, id) = editing("di");
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY, "features": ["ss03", "ss04"]})).unwrap();
+    let features = |app: &VectorcraftApp| {
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+        text.runs.iter().map(|r| (r.text.clone(), r.style.features.clone())).collect::<Vec<_>>()
+    };
+    let both = [("di".to_string(), vec!["ss03".to_string(), "ss04".to_string()])];
+    assert_eq!(features(&app), both);
+    assert_eq!(glyph_ids(&app, &id), [joined]);
+    show_category(&mut app, "Alternates for Selection");
+    select(&mut app, 0, 1);
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [GlyphCell::Glyph(d), GlyphCell::Glyph(joined)]);
+    let Ok(Pick::Change(change)) = verdict(&mut app, &face, joined) else { panic!("the ligature is drawn by a feature change") };
+    assert_eq!(change.changes, ["-ss03", "ss04"]);
+
+    let undo = undo_len(&app);
+    for (category, popup) in [("Alternates for Selection", false), ("Entire Font", false), ("Entire Font", true)] {
+        show_category(&mut app, category);
+        if popup {
+            pick(&mut app, GlyphCell::Char('d'), GlyphCell::Glyph(joined));
+        } else {
+            activate(&mut app, GlyphCell::Glyph(joined));
+        }
+        assert_eq!(undo_len(&app), undo, "{category}, pop-up {popup}: no undo step; status: {}", app.ui.status);
+        assert_eq!(features(&app), both, "{category}, pop-up {popup}");
+    }
+}
+
+/// The default glyph that is drawn already stays as it is as well, a ligature (`cb` in `liga`, which is on by default)
+/// too: the stylistic set of the character, which draws no other glyph there, stays on.
+#[test]
+fn a_default_glyph_that_is_drawn_already_is_left_as_it_is() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = FontDb::global().face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let joined = face.glyph_for('V');
+    let (mut app, id) = editing("cb");
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY, "features": ["ss03"]})).unwrap();
+    let features = |app: &VectorcraftApp| {
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+        text.runs.iter().map(|r| (r.text.clone(), r.style.features.clone())).collect::<Vec<_>>()
+    };
+    let set = [("cb".to_string(), vec!["ss03".to_string()])];
+    assert_eq!((glyph_ids(&app, &id), features(&app)), (vec![joined], set.to_vec()));
+    show_category(&mut app, "Alternates for Selection");
+    select(&mut app, 0, 1);
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [GlyphCell::Glyph(joined), GlyphCell::Glyph(face.glyph_for('c'))]);
+
+    let undo = undo_len(&app);
+    for (category, popup) in [("Alternates for Selection", false), ("Entire Font", false), ("Entire Font", true)] {
+        show_category(&mut app, category);
+        if popup {
+            pick(&mut app, GlyphCell::Char('c'), GlyphCell::Glyph(joined));
+        } else {
+            activate(&mut app, GlyphCell::Glyph(joined));
+        }
+        assert_eq!(undo_len(&app), undo, "{category}, pop-up {popup}: no undo step; status: {}", app.ui.status);
+        assert_eq!(features(&app), set, "{category}, pop-up {popup}");
+    }
+}
+
 /// The alternates and the glyph drawn are found once per document revision: a change that does not count as an edit leaves what
 /// was found as it was, and the next revision finds them again.
 #[test]
@@ -354,6 +467,9 @@ fn alternates_are_found_once_per_revision() {
         app.canvas.glyphs_found.as_ref().map(|(k, _)| *k).expect("the alternates were found")
     };
     let first = key(&mut app);
+    let first_found = app.canvas.glyphs_found.as_ref().and_then(|(_, found)| found.clone()).expect("the selected character has alternates");
+    let read = alternates_found(&mut app, first.2, first.3, first.4).expect("the cached alternates are available");
+    assert!(std::sync::Arc::ptr_eq(&first_found, &read), "readers share the cached alternates without copying them");
     assert_eq!(marked_cell(&mut app), listed(&mut app, "Alternates for Selection").first().copied(), "the default glyph is drawn");
     let face = FontDb::global().face(alternates_family(true), "Regular").expect("the test face");
     let node = NodeId(id.as_u64().unwrap());
@@ -363,6 +479,8 @@ fn alternates_are_found_once_per_revision() {
     assert_eq!(key(&mut app), first, "the same revision keeps what was found");
     app.session.active_mut().unwrap().revision += 1;
     assert_ne!(key(&mut app), first, "the next revision finds the chosen glyph");
+    let after = app.canvas.glyphs_found.as_ref().and_then(|(_, found)| found.as_ref()).expect("the refreshed alternates");
+    assert!(!std::sync::Arc::ptr_eq(&first_found, after), "the next revision replaces the cached allocation");
 }
 
 /// A font whose `aalt` does not list the default glyph (here no `aalt` at all) still lists it, first, so a chosen alternate can
@@ -425,6 +543,7 @@ fn a_double_click_applies_a_feature_value_to_one_letter_of_a_joined_word() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(glyph_ids(&app, &id), [g('B'), g('u'), g('M')]);
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+    assert!(!text.runs.is_empty());
     assert!(text.runs.iter().all(|r| r.style.features.is_empty()), "undo restores the features");
 }
 
@@ -792,23 +911,6 @@ fn the_show_menu_lists_the_fonts_opentype_categories() {
     assert_eq!(app.ui.glyphs_panel.category, "Entire Font", "a category the face lacks leaves Entire Font shown");
 }
 
-/// The panel's remembered state is saved with the preferences: a `serde(skip)` slip would lose it, and an older preferences file
-/// reads the default.
-#[test]
-fn the_preview_step_is_kept_in_the_ui_preferences() {
-    let mut ui = crate::state::UiState::default();
-    let default = ui.glyphs_panel.clone();
-    ui.glyphs_panel.category = "Currency".into();
-    ui.glyphs_panel.zoom = 1.5;
-    let saved = serde_json::to_value(&ui).unwrap();
-    assert_eq!(saved["glyphs_panel"]["category"], json!("Currency"), "the category is saved");
-    assert!(saved["glyphs_panel"].get("zoom").is_some(), "the zoom is saved");
-    let back: crate::state::UiState = serde_json::from_value(saved).unwrap();
-    assert_eq!(back.glyphs_panel, ui.glyphs_panel);
-    let old: crate::state::UiState = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(old.glyphs_panel, default, "an older preferences file reads the default");
-}
-
 /// Applying each alternate of the final letter of a word in Kufi Murabba PIIIX Heavy, with the letter selected as the Type tool
 /// selects it (the UTF-8 byte range of the character, the last one of a right-to-left word), by activating its cell in
 /// Alternates for Selection and in Entire Font: the same glyph, one undo step, the rest of the word as it was. Persian yeh,
@@ -894,8 +996,8 @@ fn a_glyph_that_cannot_go_on_the_selection_is_dimmed_and_says_why() {
 }
 
 /// A glyph no feature reaches (`a.a`, `a.b` of a font with no feature for them) is applied by Entire Font to the selected
-/// character as a glyph choice, not dimmed; one the font's naming gives to another letter (`a.a` on `y`) stays dimmed, and so
-/// does every glyph with no character selected.
+/// character as a glyph choice, not dimmed; one the font's naming gives to another letter (`a.a` on `y`) stays dimmed. At a caret
+/// that letter is inserted, drawn with the glyph.
 #[test]
 fn entire_font_applies_a_glyph_no_feature_reaches_to_its_letter() {
     use vectorcraft_text::test_fonts::alternates_family;
@@ -906,14 +1008,20 @@ fn entire_font_applies_a_glyph_no_feature_reaches_to_its_letter() {
     let cell = GlyphCell::Glyph(glyph);
     show_category(&mut app, "Entire Font");
     let plain = glyph_ids(&app, &id);
-    // Another letter, and nothing selected: dimmed, and activating changes nothing.
-    for (start, end) in [(2, 3), (0, 0)] {
-        select(&mut app, start, end);
-        assert!(verdict(&mut app, &face, glyph).is_err());
-        assert!(cell_info(&mut app, cell).dimmed, "{start}..{end}: dimmed");
-        activate(&mut app, cell);
-        assert_eq!(glyph_ids(&app, &id), plain);
-    }
+    // Another letter: dimmed, and activating changes nothing.
+    select(&mut app, 2, 3);
+    assert!(verdict(&mut app, &face, glyph).is_err());
+    assert!(cell_info(&mut app, cell).dimmed);
+    activate(&mut app, cell);
+    assert_eq!(glyph_ids(&app, &id), plain);
+    // A caret after another letter: the glyph's own letter goes in.
+    select(&mut app, 3, 3);
+    assert!(!cell_info(&mut app, cell).dimmed);
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xaya", "status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &id), [plain[0], plain[1], plain[2], glyph]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(glyph_ids(&app, &id), plain);
     // The letter itself: enabled, one undo step, drawn with that glyph.
     select(&mut app, 1, 2);
     assert!(matches!(verdict(&mut app, &face, glyph), Ok(Pick::Glyph(g)) if g == glyph));
@@ -922,6 +1030,343 @@ fn entire_font_applies_a_glyph_no_feature_reaches_to_its_letter() {
     activate(&mut app, cell);
     assert_eq!(undo_len(&app), undo + 1);
     assert_eq!(glyph_ids(&app, &id), [plain[0], glyph, plain[2]]);
+}
+
+/// The Type tool editing `text` set in the typed ligatures font with `features`, and the font's face.
+fn typed_ligatures(text: &str, features: &[&str]) -> (VectorcraftApp, Value, Arc<FontFace>) {
+    use vectorcraft_text::test_fonts::{TYPED_LIGATURES_FAMILY, typed_ligatures_font};
+    FontDb::global().add_font(typed_ligatures_font(TYPED_LIGATURES_FAMILY).expect("the test font builds"));
+    let (mut app, id) = editing(text);
+    app.run("text.setRangeStyle", json!({"id": id, "font": TYPED_LIGATURES_FAMILY, "features": features})).unwrap();
+    show_category(&mut app, "Entire Font");
+    let face = FontDb::global().face(TYPED_LIGATURES_FAMILY, "Regular").expect("the test face");
+    (app, id, face)
+}
+
+/// The glyph that Source Sans 3 has for `c`, which the typed ligatures font keeps.
+fn sans(c: char) -> u32 {
+    u32::from(vectorcraft_text::test_fonts::source_sans_gid(c).expect("a glyph"))
+}
+
+/// A double-click on a glyph that a ligature gives inserts the characters of the ligature at the caret or over the selection,
+/// in one undo step, and leaves the caret after them.
+#[test]
+fn a_ligatures_glyph_inserts_the_characters_it_joins() {
+    let (mut app, id, _) = typed_ligatures("ab", &[]);
+    let text = id.as_u64().unwrap();
+    let cell = GlyphCell::Glyph(sans('W'));
+    select(&mut app, 1, 1);
+    let info = cell_info(&mut app, cell);
+    assert!(!info.dimmed);
+    assert!(info.note.expect("a note").contains("/m5"), "the tooltip names the characters");
+    let undo = undo_len(&app);
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, text), "a/m5b", "status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('W'), sans('b')]);
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(text), 4, 4)), "the caret is after the characters");
+    // The same glyph goes in once more after itself.
+    activate(&mut app, cell);
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('W'), sans('W'), sans('b')], "status: {}", app.ui.status);
+    // Over a selection.
+    select(&mut app, 7, 8);
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, text), "a/m5/m5/m5");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_of(&app, text), "a/m5/m5b");
+}
+
+/// The feature that makes the ligature is turned on for the inserted characters alone when the style there has it off.
+#[test]
+fn a_ligatures_glyph_turns_its_feature_on_for_its_characters() {
+    let cases = [
+        ('W', "/m5", vec!["-calt"], vec!["calt"]),
+        ('Q', "qx", vec![], vec!["dlig"]),
+        ('E', "/m5", vec![], vec!["calt", "salt=2"]),
+        ('J', "jk", vec!["-calt"], vec!["calt"]),
+    ];
+    for (glyph, typed, off, on) in cases {
+        let (mut app, id, _) = typed_ligatures("ab", &off);
+        select(&mut app, 1, 1);
+        activate(&mut app, GlyphCell::Glyph(sans(glyph)));
+        assert_eq!(glyph_ids(&app, &id), [sans('a'), sans(glyph), sans('b')], "{typed}; status: {}", app.ui.status);
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+        let runs: Vec<_> = text.runs.iter().map(|r| (r.text.as_str(), r.style.features.clone())).collect();
+        let tags = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        assert_eq!(runs, [("a", tags(&off)), (typed, tags(&on)), ("b", tags(&off))]);
+    }
+}
+
+/// A retry disables an alternate that blocks the ligature and keeps the other feature settings.
+#[test]
+fn a_ligature_retry_keeps_unrelated_features() {
+    let (mut app, id, _) = typed_ligatures("ab", &["salt", "ss01", "-liga"]);
+    select(&mut app, 1, 1);
+    activate(&mut app, GlyphCell::Glyph(sans('X')));
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('X'), sans('b')], "{}", app.ui.status);
+    let node_id = NodeId(id.as_u64().unwrap());
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(node_id).unwrap().kind else { panic!("text") };
+    let inserted = style_at(text, 1).expect("the inserted characters");
+    let features = vectorcraft_text::OtFeatures::from_tags(inserted.features.iter().map(String::as_str));
+    assert_eq!(features.feature_value("salt"), None);
+    assert_eq!(features.feature_value("ss01"), Some(1));
+    assert!(inserted.features.iter().any(|f| f == "-liga"));
+}
+
+/// Characters that the text around them joins into another glyph are not inserted: the status says why.
+#[test]
+fn a_ligatures_glyph_that_the_text_around_it_changes_is_not_inserted() {
+    let (mut app, id, face) = typed_ligatures("x", &[]);
+    select(&mut app, 0, 0);
+    let undo = undo_len(&app);
+    activate(&mut app, GlyphCell::Glyph(sans('W')));
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
+    assert_eq!(undo_len(&app), undo);
+    let name = glyph_label(&face, sans('W'));
+    assert_eq!(app.ui.status, format!("{name} is not drawn here: the characters around it or their style give other glyphs."));
+}
+
+/// The characters of a ligature go into vertical type and right-to-left text the same way.
+#[test]
+fn a_ligatures_glyph_goes_into_vertical_and_right_to_left_text() {
+    let (mut app, id, _) = typed_ligatures("ab", &[]);
+    app.run("type.orientation.vertical", json!({"ids": [id]})).unwrap();
+    select(&mut app, 1, 1);
+    activate(&mut app, GlyphCell::Glyph(sans('W')));
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('W'), sans('b')], "vertical; status: {}", app.ui.status);
+
+    let (mut app, id, _) = typed_ligatures("\u{5D0}\u{5D0}", &[]);
+    select(&mut app, 2, 2);
+    activate(&mut app, GlyphCell::Glyph(sans('R')));
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "\u{5D0}\u{5D0}\u{5D1}\u{5D0}", "status: {}", app.ui.status);
+    // `M` and `R` are the glyphs of alef and of the ligature of alef and bet.
+    assert_eq!(glyph_ids(&app, &id), [sans('M'), sans('R'), sans('M')]);
+}
+
+/// Characters inserted at the end of a full frame of threaded text flow on to the next frame, with the caret after them.
+#[test]
+fn a_ligatures_glyph_follows_its_characters_to_the_next_frame() {
+    use vectorcraft_text::test_fonts::TYPED_LIGATURES_FAMILY;
+    let (_, _, face) = typed_ligatures("x", &[]);
+    let pt = |c| face.advance(sans(c)) * 12.0 / face.units_per_em();
+    let width = pt('a') + 2.0 * pt(' ') + 2.0 * pt('x') + pt('x') / 2.0;
+    let (mut app, ids) = threaded("a xx xx", json!({"width": width, "height": 16}), &[json!([200, 10, 150, 60])]);
+    for id in &ids {
+        app.run("text.setRangeStyle", json!({"id": id, "font": TYPED_LIGATURES_FAMILY})).unwrap();
+    }
+    show_category(&mut app, "Entire Font");
+    let (a, b) = (ids[0], ids[1]);
+    assert_eq!((plain_of(&app, a), plain_of(&app, b)), ("a xx ".to_string(), "xx".to_string()));
+    let end = "a xx ".len();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": end, "caret": end}));
+    let undo = undo_len(&app);
+    activate(&mut app, GlyphCell::Glyph(sans('Q')));
+    assert_eq!((plain_of(&app, a), plain_of(&app, b)), ("a xx ".to_string(), "qxxx".to_string()), "status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &json!(b)), [sans('Q'), sans('x'), sans('x')]);
+    assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(b), 2, 2)), "the caret is after the characters");
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+}
+
+/// "a bb bb" in two threaded frames, with bytes `anchor..caret` selected, while a Character panel gesture previews its
+/// fourth character at 48 pt, which moves that character to the second frame.
+fn moved_by_a_size_preview(anchor: usize, caret: usize) -> (VectorcraftApp, u64, u64) {
+    use crate::panels::character::{apply_text_event, run_on_text, text_editing};
+    use craft::behavior::{EditEvent, GestureId, Mixed};
+    let (_, _, face) = typed_ligatures("a", &[]);
+    let pt = |c| face.advance(face.glyph_for(c)) * 12.0 / face.units_per_em();
+    let width = pt('a') + 2.0 * pt(' ') + 2.0 * pt('b') + pt('b') / 2.0;
+    let story = "a bb bb";
+    let (mut app, ids) = threaded(story, json!({"width": width, "height": 16}), &[json!([200, 10, 150, 100])]);
+    let (a, b) = (ids[0], ids[1]);
+    for id in ids {
+        app.run("text.setRangeStyle", json!({"id": id, "font": face.family})).unwrap();
+    }
+    assert_eq!(plain_of(&app, a), "a bb ");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": anchor, "caret": caret}));
+    show_category(&mut app, "Entire Font");
+
+    let gesture = GestureId::new(81);
+    let apply = |app: &mut VectorcraftApp, size: &f64| {
+        run_on_text(app, "text.setRangeStyle", json!({"id": a, "start": 3, "end": 4, "size": size})).unwrap();
+    };
+    apply_text_event(&mut app, &EditEvent::begin(gesture, Mixed::Same(12.0), "Character".into(), None), apply);
+    apply_text_event(&mut app, &EditEvent::update(gesture, 48.0), apply);
+    assert!(plain_of(&app, a).len() <= 3, "the selected character moved to the second frame");
+    assert_eq!(text_editing(&app), Some((NodeId(a), anchor, caret)), "the gesture still uses the baseline range");
+    (app, a, b)
+}
+
+/// Inserting after a Character preview follows the selection or the caret into its new frame. The preview stays as an undo
+/// step of its own.
+#[test]
+fn a_ligature_replaces_the_selection_where_a_character_preview_moves_it() {
+    for (anchor, expected) in [(3, "a bqx bb"), (4, "a bbqx bb")] {
+        let (mut app, a, b) = moved_by_a_size_preview(anchor, 4);
+        let story = |app: &VectorcraftApp| plain_of(app, a) + &plain_of(app, b);
+        let previewed = (plain_of(&app, a), plain_of(&app, b));
+        activate(&mut app, GlyphCell::Glyph(sans('Q')));
+        assert_eq!(story(&app), expected, "{}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &json!(b)).iter().filter(|g| **g == sans('Q')).count(), 1, "from byte {anchor}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((plain_of(&app, a), plain_of(&app, b)), previewed, "Undo keeps the previewed size");
+    }
+}
+
+/// A selection that a preview splits between two frames is not replaced in part, also when tried again, and the preview
+/// stays open.
+#[test]
+fn a_ligature_does_not_replace_a_selection_that_a_preview_splits() {
+    let (mut app, a, b) = moved_by_a_size_preview(0, 4);
+    let previewed = (plain_of(&app, a), plain_of(&app, b));
+    assert_eq!(previewed.0.clone() + &previewed.1, "a bb bb");
+    let undo = undo_len(&app);
+    for _ in 0..2 {
+        app.status("");
+        activate(&mut app, GlyphCell::Glyph(sans('Q')));
+        assert_eq!((plain_of(&app, a), plain_of(&app, b)), previewed);
+        assert_eq!(app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        assert_eq!(undo_len(&app), undo);
+        assert!(app.session.in_interaction(), "the preview stays open");
+    }
+}
+
+/// A glyph inserted at the start of a paragraph takes the character attributes of that paragraph's style, not of the
+/// paragraph before it.
+#[test]
+fn a_glyph_at_the_start_of_a_paragraph_takes_its_paragraph_style() {
+    let (mut app, id, _) = typed_ligatures("a\nb", &[]);
+    app.run("paraStyle.new", json!({"name": "Large", "attrs": {}, "charAttrs": {"size": 48.0}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Large", "id": id, "start": 2, "end": 3})).unwrap();
+    let size_at = |app: &VectorcraftApp, byte: usize| {
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+        style_at(text, byte).expect("a style").size
+    };
+    assert_eq!(size_at(&app, 2), 48.0);
+    assert_ne!(size_at(&app, 0), 48.0);
+    select(&mut app, 2, 2);
+    activate(&mut app, GlyphCell::Glyph(sans('Q')));
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "a\nqxb", "status: {}", app.ui.status);
+    assert_eq!(size_at(&app, 2), 48.0, "the inserted characters");
+}
+
+/// At a caret, a glyph that no character stands for goes in as U+FFFD drawn with it, in the font the panel shows, which has no
+/// glyph for U+FFFD; so does one that only a feature without a style tag gives. A form of a letter goes in as the letter.
+#[test]
+fn a_glyph_without_a_character_goes_in_at_the_caret() {
+    for (glyph, typed) in [('S', '\u{FFFD}'), ('T', '\u{FFFD}'), ('B', 'b'), ('D', 'd')] {
+        let (mut app, id, face) = typed_ligatures("ay", &[]);
+        let text = id.as_u64().unwrap();
+        assert!(!face.covers('\u{FFFD}'));
+        select(&mut app, 1, 1);
+        let cell = GlyphCell::Glyph(sans(glyph));
+        assert!(!cell_info(&mut app, cell).dimmed, "{glyph}");
+        let undo = undo_len(&app);
+        activate(&mut app, cell);
+        assert_eq!(plain_of(&app, text), format!("a{typed}y"), "{glyph}; status: {}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &id), [sans('a'), sans(glyph), sans('y')]);
+        assert_eq!(undo_len(&app), undo + 1, "{glyph}: one undo step");
+        let after = 1 + typed.len_utf8();
+        assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(text), after, after)));
+        activate(&mut app, cell);
+        assert_eq!(glyph_ids(&app, &id), [sans('a'), sans(glyph), sans(glyph), sans('y')], "{glyph}: once more");
+    }
+}
+
+/// A lowercase alternate uses its feature when it can, and a glyph choice when All Caps hides it.
+#[test]
+fn a_listed_alternate_goes_in_even_in_all_caps_text() {
+    let [_, glyph, ..] = vectorcraft_text::test_fonts::unencoded_glyphs().expect("unencoded glyphs");
+    for all_caps in [false, true] {
+        let (mut app, id) = basic_latin_of_the_alternates_font("xy");
+        app.run("text.setRangeStyle", json!({"id": id, "allCaps": all_caps})).unwrap();
+        show_category(&mut app, "Entire Font");
+        select(&mut app, 1, 1);
+        let before = glyph_ids(&app, &id);
+        let undo = undo_len(&app);
+        activate(&mut app, GlyphCell::Glyph(glyph));
+        let id_number = id.as_u64().unwrap();
+        assert_eq!(plain_of(&app, id_number), "xay", "status: {}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &id), [before[0], glyph, before[1]]);
+        assert_eq!(undo_len(&app), undo + 1);
+        assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(id_number), 2, 2)));
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id_number)).unwrap().kind else { panic!("text") };
+        let style = style_at(text, 1).expect("the inserted character's style");
+        assert_eq!(style.glyph_alternate.is_some(), all_caps);
+        if !all_caps {
+            assert!(style.features.iter().any(|tag| tag == "ss01"));
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(plain_of(&app, id_number), "xy");
+    }
+}
+
+/// A selected placeholder takes another glyph of its own in its place; the glyph it has already is no edit.
+#[test]
+fn a_selected_placeholder_takes_another_glyph() {
+    let (mut app, id, _) = typed_ligatures("ay", &[]);
+    select(&mut app, 1, 1);
+    activate(&mut app, GlyphCell::Glyph(sans('S')));
+    select(&mut app, 1, 4);
+    let undo = undo_len(&app);
+    activate(&mut app, GlyphCell::Glyph(sans('S')));
+    assert_eq!(undo_len(&app), undo);
+    activate(&mut app, GlyphCell::Glyph(sans('T')));
+    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "a\u{FFFD}y", "status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('T'), sans('y')]);
+    select(&mut app, 1, 4);
+    assert!(on_canvas(&mut app).is_none(), "the canvas offers no sign for an unknown character");
+    // The glyph with the same id in another font is another glyph.
+    let other = "Typed Ligature Sans Two";
+    FontDb::global().add_font(vectorcraft_text::test_fonts::typed_ligatures_font(other).expect("the test font builds"));
+    app.ui.glyphs_font = Some((other.to_string(), "Regular".to_string()));
+    activate(&mut app, GlyphCell::Glyph(sans('T')));
+    assert_eq!(undo_len(&app), undo + 2, "status: {}", app.ui.status);
+    let face = FontDb::global().face(other, "Regular").expect("the other face");
+    let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+    assert_eq!(vectorcraft_text::glyph_drawn_at(FontDb::global(), text, 1), Some((face.id(), sans('T'), 1..4)));
+}
+
+/// Picking the placeholder's glyph again replaces a selection that includes more text.
+#[test]
+fn a_selection_that_starts_with_a_placeholder_is_replaced_by_its_glyph() {
+    let (mut app, id, _) = typed_ligatures("ay", &[]);
+    let id_number = id.as_u64().unwrap();
+    let cell = GlyphCell::Glyph(sans('S'));
+    select(&mut app, 1, 1);
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, id_number), "a\u{FFFD}y");
+    select(&mut app, 1, "a\u{FFFD}y".len());
+    let undo = undo_len(&app);
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, id_number), "a\u{FFFD}", "status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), sans('S')]);
+    assert_eq!(undo_len(&app), undo + 1);
+}
+
+/// Picking the placeholder's glyph again replaces the entire selected story.
+#[test]
+fn a_selected_story_that_starts_with_a_placeholder_is_replaced_by_its_glyph() {
+    let (_, _, face) = typed_ligatures("a", &[]);
+    let (mut app, ids) = threaded("中中中", json!({"width": 16, "height": 16}), &[json!([200, 10, 150, 60])]);
+    let (a, b) = (ids[0], ids[1]);
+    for id in ids {
+        app.run("text.setRangeStyle", json!({"id": id, "font": face.family})).unwrap();
+    }
+    show_category(&mut app, "Entire Font");
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    let cell = GlyphCell::Glyph(sans('S'));
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, a), "\u{FFFD}");
+    assert_eq!(plain_of(&app, b), "中中中");
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(a), 0, PLACEHOLDER.len_utf8())));
+    assert!(crate::panels::character::text_story(&app).is_some());
+    let undo = undo_len(&app);
+    activate(&mut app, cell);
+    assert_eq!(plain_of(&app, a), "\u{FFFD}");
+    assert!(plain_of(&app, b).is_empty(), "status: {}", app.ui.status);
+    assert_eq!(glyph_ids(&app, &json!(a)), [sans('S')]);
+    assert_eq!(undo_len(&app), undo + 1);
 }
 
 /// A presentation form activated in Entire Font (beh medial, U+FE92) with the caret before the last letter would be a fixed
@@ -1280,16 +1725,25 @@ fn right_clicking_a_glyph_cell_offers_insert_glyph() {
     assert_eq!(plain_of(&panel.app(), id), "a");
 }
 
+/// The context menu inserts an unencoded ligature at the caret in one undo step.
 #[test]
-fn insert_glyph_is_disabled_without_a_text_target() {
-    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, aliased_joining_font};
-    FontDb::global().add_font(aliased_joining_font().expect("the test font builds"));
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-    app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.to_string(), "Regular".to_string()));
+fn right_clicking_an_unencoded_ligature_offers_insert_glyph() {
+    let (mut app, id, face) = typed_ligatures("ab", &[]);
+    let glyph = sans('W');
+    let name = glyph_cell_name(&face, glyph);
+    select(&mut app, 1, 1);
+    let undo = undo_len(&app);
     let mut panel = crate::tests::panel_harness::Panel::new(app, super::show);
-    panel.secondary_click("B, U+0042");
-    assert!(!panel.menu_item_enabled("Insert Glyph"));
+    panel.secondary_click(&name);
+    assert!(panel.menu_item_enabled("Insert Glyph"));
+    panel.click_menu_item("Insert Glyph");
+    let mut app = panel.app();
+    let node = id.as_u64().unwrap();
+    assert_eq!(plain_of(&app, node), "a/m5b");
+    assert_eq!(glyph_ids(&app, &id), [sans('a'), glyph, sans('b')]);
+    assert_eq!(undo_len(&app), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_of(&app, node), "ab");
 }
 
 /// In Alternates for Selection a right-click offers Apply Alternate in one undo step.
@@ -1362,6 +1816,8 @@ fn the_font_list_offers_the_font_menus_families() {
     assert_eq!(glyph_families(&menu, &composites, "inter"), names(&["Inter", "Source Sans 3"]));
     assert_eq!(glyph_families(&menu, &composites, ".Hidden UI"), names(&["Inter", "Source Sans 3", ".Hidden UI"]));
     assert_eq!(glyph_families(&menu, &composites, ""), names(&["Inter", "Source Sans 3"]));
+    assert!(matches!(glyph_families(&menu, &[], "inter"), Cow::Borrowed(families) if families == menu.as_slice()));
+    assert_eq!(glyph_families(&menu, &[], ".Hidden UI"), names(&["Zeta Mixed", "Inter", "Source Sans 3", ".Hidden UI"]));
 }
 
 /// Font warnings survive presentation-form normalization, but successful available-font insertions stay quiet.
@@ -1425,7 +1881,7 @@ fn type_tool_glyph_insertion_failure_preserves_the_error() {
     }
 }
 
-/// A glyph follows pending text in the same undo step with live and deferred drawing.
+/// A glyph follows the text just typed in the same undo step, with Real-time Drawing on and off.
 #[test]
 fn glyph_insertion_after_typing_preserves_text_and_undo() {
     for real_time in [false, true] {
@@ -1444,21 +1900,27 @@ fn glyph_insertion_after_typing_preserves_text_and_undo() {
     }
 }
 
-/// A glyph replaces pending marked text even when drawing is deferred.
+/// Encoded and unencoded glyphs replace marked text with Real-time Drawing off.
 #[test]
-fn glyph_insertion_replaces_deferred_preedit() {
-    let (mut app, id) = editing("BB");
-    app.session.prefs.real_time_drawing = false;
-    select(&mut app, 1, 1);
-    let before = undo_len(&app);
-    let view = app.view_info();
-    app.session.tool_preedit("xy", None, view).unwrap();
-    insert(&mut app, 'z').unwrap();
-    crate::panels::character::end_typing(&mut app);
-    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BzB");
-    assert_eq!(undo_len(&app), before + 1);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BB");
+fn glyph_insertion_replaces_preedit() {
+    for (cell, expected, drawn) in [(GlyphCell::Char('z'), "aza", sans('z')), (GlyphCell::Glyph(sans('W')), "a/m5a", sans('W'))] {
+        let (mut app, id, _) = typed_ligatures("aba", &[]);
+        app.session.prefs.real_time_drawing = false;
+        select(&mut app, 1, 2);
+        let before = undo_len(&app);
+        let view = app.view_info();
+        app.session.tool_preedit("xy", None, view).unwrap();
+        let node = id.as_u64().unwrap();
+        assert_eq!(plain_of(&app, node), "axya");
+        activate(&mut app, cell);
+        crate::panels::character::end_typing(&mut app);
+        assert_eq!(plain_of(&app, node), expected);
+        assert_eq!(glyph_ids(&app, &id), [sans('a'), drawn, sans('a')]);
+        assert!(!app.session.tool_composing());
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(plain_of(&app, node), "aba");
+    }
 }
 
 /// Explicit and implicit choices of the text's font preserve its instance, even with an unavailable style.

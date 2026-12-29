@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 // PLAN: assumed import paths through the `craft_ui` facade, as in `prefs_dialog.rs`.
+use craft::behavior::IconId;
 use craft::host::{PickKind, PickRequest};
 use craft::theme::Rgba;
 use craft::ui::buttons::Button;
@@ -17,10 +18,10 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{GridSize, Unit};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
+use super::{APP_TITLE_BAR_SHOWN, FOLDER_ROWS, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -42,6 +43,10 @@ pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
     }
     RowKind::choice(value, options)
 }
+
+/// The preferences that give every open document their grid when `prefs.set` names them. A reset that leaves one at its
+/// value is not applied, so documents keep the grid they were saved with.
+const GRID_SIZE_ROWS: [&str; 2] = ["gridlineEvery", "gridSubdivisions"];
 
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
@@ -65,14 +70,80 @@ pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
     ("openGlyphSnapOptions", "Snap to Glyph Options…", "snap snapping glyph baseline"),
 ];
 
+/// A setting a tool shows in the Control bar in place of a row of the window. A search that matches it lists a button
+/// that goes there.
+pub(super) struct Elsewhere {
+    /// The key of the button's row.
+    pub(super) row: &'static str,
+    /// The setting's key in the preferences.
+    setting: &'static str,
+    /// The page that lists it, by its id.
+    page: &'static str,
+    /// The tool whose options hold it (`tool.options`).
+    tool: &'static str,
+    /// Where it is, in English.
+    pub(super) place: &'static str,
+    /// What it needs while the Control bar can't show it, in English.
+    pub(super) off: &'static str,
+    /// What to do first while the window holds changes to apply, in English.
+    pub(super) unapplied: &'static str,
+}
+
+/// The settings a search of the window finds in the Control bar.
+pub(super) const ELSEWHERE: &[Elsewhere] = &[Elsewhere {
+    row: "showWidthToolStartArrow",
+    setting: "widthToolStartArrow",
+    page: "Selection & Anchor Display",
+    tool: "width",
+    place: tl_later!("This switch is in the Control bar while the Width tool is active."),
+    off: tl_later!(
+        "This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode."
+    ),
+    unapplied: tl_later!(
+        "This switch is in the Control bar while the Width tool is active. Before you go there, choose Apply to keep the changes in this window or Cancel to discard them."
+    ),
+}];
+
+/// A preference that is changed in a tool's options.
+#[derive(Clone, Copy)]
+pub(super) struct Moved {
+    key: &'static str,
+    /// The page a search lists it on.
+    page: &'static str,
+    tool: &'static str,
+    /// The field of the tool's options that holds the setting.
+    field: &'static str,
+}
+
+/// The preferences with a control in a tool's options that a search in the window still finds. Such a row says where
+/// the setting is, and its button opens the options over the window; it shows only during a search, and Reset Section
+/// leaves the setting alone.
+pub(super) const MOVED: &[Moved] = &[
+    Moved { key: "easeArcEnds", page: "General", tool: "arc", field: "easeEnds" },
+    Moved { key: "keepEllipseAnchorsLive", page: "General", tool: "ellipse", field: "live" },
+    Moved { key: "paintbrushClickDrawsDot", page: "General", tool: "paintbrush", field: "clickDrawsDot" },
+];
+
+/// The title of `tool`'s options, as their dialog writes it.
+fn options_title(tool: &str) -> String {
+    use crate::dialogs::{shapes, tool_options};
+    if shapes::OPTION_TOOLS.contains(&tool) { shapes::options_title(tool) } else { tool_options::title(tool) }
+}
+
 /// The options dialog a row's button opened over the window.
 pub(super) struct OptionsAsked {
     pub(super) id: DialogId,
+    /// The preference group its OK sets, or the preference of a [`MOVED`] row.
     group: &'static str,
     /// The values it opened with: OK with the same values runs nothing.
     opening: DialogFields,
     /// What its OK runs.
     pub(super) ok: HeldOk<ParamResult>,
+}
+
+/// An options dialog of `vectorcraft-ui-dialogs`, with what its OK runs taking the app itself.
+fn of_app((dialog, mut ok): (HostedParamDialog, vectorcraft_ui_dialogs::host::HeldOk<ParamResult>)) -> (HostedParamDialog, HeldOk<ParamResult>) {
+    (dialog, Box::new(move |app, result| ok(app, result)))
 }
 
 /// Copies the leaves that differ from `before` into `target`. A boolean Eyedropper branch supplies the value for
@@ -131,14 +202,28 @@ fn remove_option_changes(value: &mut Value, changes: &Value) {
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
 
-/// Preferences › AI Integrations: the framework's Agents page over the agent settings in the draft. With the suite's
-/// `AI-MCP` flag the ArtCraft Launcher's switch decides and the page shows the link, the folders and the closed-app
-/// choice. Without it, Let AI agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent)
-/// comes first, under a line that says what it does, then the page's Allow Agent Control (a veto either way) and
-/// Control Port. A pass driven by the agent link or the control channel (a simulated click or key) changes none of
-/// them: an agent can't grant itself access. Returns whether the draft changed.
+/// Preferences › AI Integrations: the agent settings ([`agent_settings`]), then the setup command for an AI app
+/// ([`super::agent_setup`]), a section apart as the groups of the other pages are. Returns whether the draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
+    use craft::ui::contract::{Gap, ShowContainer as _};
+    use craft::ui::layout_components::Stack;
+    let mut changed = false;
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+        Stack::new().id_salt("prefs-agent-settings").fill_width().show(ui, |ui, _| changed = agent_settings(live, ui));
+        super::agent_setup::show(live.app, live.w, ui);
+    });
+    changed
+}
+
+/// The framework's Agents page over the agent settings in the draft. With the suite's `AI-MCP` flag the ArtCraft
+/// Launcher's switch decides and the page shows the link, the folders and the closed-app choice. Without it, Let AI
+/// agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent) comes first, under a line that
+/// says what it does, then the page's Allow Agent Control (a veto either way) and Control Port. A pass driven by the
+/// agent link or the control channel (a simulated click or key) changes none of them: an agent can't grant itself
+/// access. Returns whether the draft changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     use craft::ui::display::{Shade, Text};
@@ -187,7 +272,7 @@ pub(super) struct Live<'a> {
 /// `text` as a string that lives for the process, once per distinct text: rows borrow their help and search text,
 /// and a row's help joins translated notes, so it has no owner to borrow from. The set is bounded by the notes and
 /// descriptions in the catalogs.
-fn intern(text: String) -> &'static str {
+pub(super) fn intern(text: String) -> &'static str {
     static POOL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&known) = pool.get(text.as_str()) {
@@ -206,6 +291,7 @@ fn counted(unit: &str) -> Option<UnitKind> {
         "px" => Some(UnitKind::Pixels),
         "%" => Some(UnitKind::Percent),
         "min" => Some(UnitKind::Minutes),
+        "s" => Some(UnitKind::Seconds),
         _ => None,
     }
 }
@@ -221,7 +307,7 @@ fn applies_at_start() -> String {
 
 /// The search text of the row `key` labeled `english`: the label, the key, its section's title in the interface's
 /// language and in English, and other words people search for it by.
-fn keywords(key: &str, english: &str) -> &'static str {
+pub(super) fn keywords(key: &str, english: &str) -> &'static str {
     keywords_in(crate::i18n::current(), key, english)
 }
 
@@ -235,6 +321,75 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
     intern(words.iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" "))
 }
 
+/// Whether the window shows the row `key` on this platform and with `app`'s host services.
+pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
+    on_this_platform(key)
+        && match key {
+            // Only where the session keeps script grants: not without a settings folder, and not on the web.
+            script_access::KEY => app.session.script_data_dir().is_some(),
+            "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
+            // Only where a hosting page can hand files over (the web).
+            "hostSaveInPlace" => app.services.page_inbox.is_some(),
+            _ => true,
+        }
+}
+
+/// Whether the preference `key` has an effect in the app on this platform.
+pub(super) fn on_this_platform(key: &str) -> bool {
+    match key {
+        key if UNREAD.contains(&key) => false,
+        // macOS always has the system's title bar, the web has none.
+        "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
+        "appTitleBar" => APP_TITLE_BAR_SHOWN,
+        "linuxDisplayServer" => cfg!(target_os = "linux"),
+        "explorerAppIcon" => cfg!(windows),
+        // The macOS menu bar is the system's, and Alt (Option) does not reach it.
+        "altSelectsMenuBar" => !cfg!(target_os = "macos"),
+        "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+        // On the web a document has no folder next to it.
+        "loadDocumentFonts" => !cfg!(target_arch = "wasm32"),
+        // The web build reads no .zip archives.
+        "pluginZipArchives" => !cfg!(target_arch = "wasm32"),
+        // The web saves by downloading: it makes no automatic saves.
+        "saveToFileAutomatically" | "saveToFileInterval" => !cfg!(target_arch = "wasm32"),
+        // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
+        // the label's semibold face.
+        "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
+        _ => true,
+    }
+}
+
+/// The names of the row `key` as the window shows it in `app`, each in English and in `lang`: the row's label, or the
+/// labels of its buttons. Empty for a row the window hides here and for a key that names no row.
+pub(super) fn row_names(app: &VectorcraftApp, lang: Lang, key: &'static str) -> Vec<(&'static str, &'static str)> {
+    if !shown_here(app, key) {
+        return Vec::new();
+    }
+    let english: &[&'static str] = match key {
+        placement::PREFS_FILE_KEY if crate::io::is_web(app) => &["Export Preferences…", "Reset All Preferences…"],
+        placement::PREFS_FILE_KEY => &["Export Preferences…", "Import Preferences…", "Reset All Preferences…"],
+        RESET_WARNINGS_KEY => &["Reset All Warning Dialogs"],
+        script_access::KEY => &["Script File Access"],
+        "editOriginal" => &["Edit Original with:"],
+        controls::AUTO_THREADS_KEY => &[controls::AUTO_THREADS_LABEL],
+        _ => {
+            let Some(label) = label_of(key) else { return Vec::new() };
+            // A label that names a modifier key names the platform's.
+            let shown = controls::modifier_name(key, crate::keymap::platform().is_mac()).unwrap_or(label);
+            return vec![(shown, crate::i18n::tr(lang, shown))];
+        }
+    };
+    english.iter().map(|label| (*label, crate::i18n::tr(lang, label))).collect()
+}
+
+/// The English label of the row `key` that is a preference, a UI-only field or an options dialog's button.
+pub(super) fn label_of(key: &str) -> Option<&'static str> {
+    spec(key)
+        .map(|sp| sp.label)
+        .or_else(|| UI_FIELDS.iter().find(|field| field.0 == key).map(|field| field.2))
+        .or_else(|| OPTION_DIALOGS.iter().find(|dialog| dialog.0 == key).map(|dialog| dialog.1))
+}
+
 impl Live<'_> {
     fn bool_of(&self, key: &str) -> bool {
         self.w.draft.get::<bool>(key).unwrap_or(false)
@@ -246,6 +401,18 @@ impl Live<'_> {
 
     fn text_of(&self, key: &str) -> &str {
         self.w.strings.get(key).map_or("", String::as_str)
+    }
+
+    /// Whether Render Threads is automatic (-1, or any value under 0 a settings file holds). A whole number written
+    /// as `8.0` is a count, as the engine reads it.
+    fn threads_automatic(&self) -> bool {
+        self.num_of("renderThreads").is_none_or(|n| n < 0.0)
+    }
+
+    /// Whether the panels are drawn dark at the window's Brightness.
+    fn dark(&self) -> bool {
+        use crate::theme::Brightness;
+        matches!(Brightness::parse(self.text_of("uiBrightness")).unwrap_or_default(), Brightness::Dark | Brightness::MediumDark)
     }
 
     /// Can the draft or a workspace override supply picas to a length field?
@@ -265,7 +432,12 @@ impl Live<'_> {
             "animatedZoom" => self.bool_of("gpuPerformance"),
             // Draws the samples that Enable in-menu font previews shows.
             "fontSamplesOnWhite" => self.bool_of("fontPreview"),
+            // Warichu Settings is in the Character panel menu only with the East Asian options.
+            "warichuPreview" => self.bool_of("showEastAsianOptions"),
             "keyHoldDelay" => self.bool_of("holdShortcuts"),
+            // Automatic Render Threads holds -1 while it is on. The web version always draws without worker threads.
+            "renderThreads" => !cfg!(target_arch = "wasm32") && !self.threads_automatic(),
+            controls::AUTO_THREADS_KEY => !cfg!(target_arch = "wasm32"),
             // VECTORCRAFT_TITLEBAR chooses the frame while it is set.
             "systemTitleBar" => !self.app.titlebar_from_env,
             // System Title Bar and VECTORCRAFT_TITLEBAR take precedence over it.
@@ -273,28 +445,19 @@ impl Live<'_> {
             // The Classic colour scheme has its own accent.
             "uiAccent" => crate::theme::Scheme::parse(self.text_of("uiColorScheme")).unwrap_or_default() == crate::theme::Scheme::Modern,
             "editOriginal" => !self.bool_of("editOriginalSystemDefaults"),
+            // The interval of Save Changes to File Automatically.
+            "saveToFileInterval" => self.bool_of("saveToFileAutomatically"),
+            // A window without inversion support still lets users turn it off.
+            "invertTextSelection" => self.app.services.invert_triangles.is_some() || self.bool_of("invertTextSelection"),
             _ => true,
         }
     }
 
-    /// Whether the window shows the row `key` on this platform.
+    /// Whether the window shows the row `key`.
     fn visible(&self, key: &str) -> bool {
         match key {
-            key if UNREAD.contains(&key) => false,
-            // macOS always has the system's title bar, the web has none.
-            "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
-            "appTitleBar" => APP_TITLE_BAR_SHOWN,
-            "linuxDisplayServer" => cfg!(target_os = "linux"),
-            // The macOS menu bar is the system's, and Alt (Option) does not reach it.
-            "altSelectsMenuBar" => !cfg!(target_os = "macos"),
-            "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
-            // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in
-            // the label's semibold face.
-            "regularWidthTabTitles" => vectorcraft_text::craft_fonts::has_tab_title_face(),
-            // Only where the session keeps script grants: not without a settings folder, and not on the web.
             script_access::KEY => self.w.script_access.is_some(),
-            "editOriginal" => self.app.services.check_application.is_some() && self.app.services.open_in_application.is_some(),
-            _ => true,
+            _ => shown_here(self.app, key),
         }
     }
 
@@ -340,6 +503,10 @@ impl Live<'_> {
                 tl!("If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.").to_string(),
             ],
             "monitorProfileDisplay" => vec![self.app.display_profile.note(self.bool_of(key))],
+            "invertTextSelection" if self.app.services.invert_triangles.is_none() => {
+                vec![tl!("This window cannot invert the colors under selected text.").to_string()]
+            }
+            "hyphenationExceptions" => vec![tl!("Separate the words with commas.").to_string()],
             _ => Vec::new(),
         }
     }
@@ -363,18 +530,30 @@ impl Live<'_> {
     /// The row of the preference `sp`.
     fn spec_row(&self, sp: &'static PrefSpec) -> RowSpec<'_> {
         let key = sp.key;
-        let label = tl!(sp.label);
+        // A label that names a modifier key names the platform's.
+        let label = controls::modifier_label(key, crate::keymap::platform().is_mac()).unwrap_or_else(|| tl!(sp.label));
         let custom = |label: &'static str| self.row(key, label, sp.label, RowKind::Custom);
+        let (decimals, step) = controls::number(key);
+        let mut segments = false;
         let kind = match sp.kind {
             PrefKind::Bool => RowKind::Bool(self.bool_of(key)),
             PrefKind::Num { .. } | PrefKind::Int { .. } if matches!(key, "uiScaling" | "anchorSize") => return custom(label),
             PrefKind::Num { min, max, unit } => {
-                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, 3);
+                let field = RowKind::float(self.num_of(key).unwrap_or(min), min..=max, decimals);
                 match counted(unit) {
                     Some(kind) => field.counting(kind),
                     None if !unit.is_empty() => field.unit_text(tl!(unit)),
                     None => field,
                 }
+            }
+            // Under Automatic Render Threads: dimmed while it is on, showing the count it gives.
+            PrefKind::Int { max, .. } if key == "renderThreads" => {
+                let (threads, max) = match self.num_of(key) {
+                    Some(n) if n >= 0.0 => (n.round() as i64, max),
+                    // `VECTORCRAFT_RENDER_THREADS` can make the automatic count larger than a count the field takes.
+                    _ => (self.w.automatic_threads, max.max(self.w.automatic_threads)),
+                };
+                RowKind::int(threads, 0..=max)
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
@@ -385,24 +564,56 @@ impl Live<'_> {
                 let lengths = crate::fields::bare_points(lengths, self.bool_of("numbersWithoutUnitsArePoints"));
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)
             }
-            PrefKind::Int { min, max } => RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max),
+            PrefKind::Int { min, max } => {
+                let field = RowKind::int(self.w.draft.get::<i64>(key).unwrap_or(min), min..=max);
+                match controls::int_unit(key) {
+                    Some(unit) => field.counting(unit),
+                    None => field,
+                }
+            }
             PrefKind::Choice(opts) => {
                 let value = opts.iter().find(|o| o.0 == self.text_of(key)).map_or("", |o| o.0);
-                RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect())
+                segments = controls::segmented(key, opts.iter().map(|o| tl!(o.1)));
+                let choice = RowKind::choice(value, opts.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect());
+                // Each accent's swatch beside its name.
+                if key == "uiAccent" { choice.colors(controls::accent_colors(self.dark())) } else { choice }
             }
             PrefKind::Color => {
                 let hex = self.w.draft.get::<String>(key).unwrap_or_default();
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
             PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
-            // File Handling › Data Recovery › Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
-            // typed, or picked where the host has a folder picker (not on the web).
-            PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {
-                return self.row(key, "", sp.label, RowKind::Custom);
+            // The folder rows: typed, or picked where the host has a folder picker (not on the web).
+            PrefKind::Text if FOLDER_ROWS.contains(&key) && crate::file_asks::can(self.app, PickKind::Folder) => {
+                let mut row = custom("");
+                if label != sp.label {
+                    row.keywords = intern(format!("{} {label}", row.keywords));
+                }
+                return row;
+            }
+            PrefKind::Text if FOLDER_ROWS.contains(&key) => {
+                return self.row(key, label, sp.label, RowKind::Text(self.text_of(key))).placeholder(self.folder_hint(key));
             }
             PrefKind::Text => RowKind::Text(self.text_of(key)),
         };
-        self.row(key, label, sp.label, kind)
+        let row = self.row(key, label, sp.label, kind);
+        let row = if segments { row.pills(true) } else { row };
+        match step {
+            Some(step) => row.step(step),
+            None => row,
+        }
+    }
+
+    /// What the empty field of the folder row `key` shows: the folder used while the setting is empty.
+    fn folder_hint(&self, key: &str) -> &'static str {
+        match key {
+            // The web keeps copies in the browser's storage; a desktop app without a default folder keeps none.
+            "recoveryFolder" if crate::io::is_web(self.app) => tl!("Browser storage"),
+            "recoveryFolder" => self.app.session.recovery.default_folder().map_or(tl!("None"), |f| intern(f.to_string())),
+            // No default where there is no home folder (the web).
+            "templatesFolder" => self.w.templates_default.as_deref().map_or(tl!("None"), |f| intern(f.to_string())),
+            _ => tl!("None"),
+        }
     }
 
     /// The row `key` as [`placement`] places it: a UI-only row, a preference, or one of the window's own rows.
@@ -423,25 +634,94 @@ impl Live<'_> {
             script_access::KEY => (tl!("Script File Access"), "Script File Access revoke read write file folder", RowKind::CustomRows),
             "editOriginal" => ("", "Edit Original with PhotoCraft", RowKind::Custom),
             TRANSPARENCY_GRID_PREVIEW => ("", "Transparency Grid Preview", RowKind::Custom),
+            controls::AUTO_THREADS_KEY => (tl!("Automatic Render Threads"), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
             _ => return None,
         };
         Some(self.row(key, label, english, kind))
     }
 
-    /// The page `placed`: its sections, each a group of its rows.
+    /// The row a search finds for a setting that is elsewhere, in a group without a title: the setting's name and the
+    /// button that goes to it.
+    fn elsewhere_group(&self, elsewhere: &Elsewhere) -> Option<GroupSpec<'_>> {
+        let setting = spec(elsewhere.setting)?;
+        let row = self.row(elsewhere.row, tl!(setting.label), intern(format!("{} {}", setting.label, setting.key)), RowKind::Custom);
+        Some(GroupSpec::new(None, vec![row.help(tl!(self.elsewhere_blocked(elsewhere).unwrap_or(elsewhere.place)))]))
+    }
+
+    /// Why the button that goes to the setting is disabled, in English: the Control bar can't show the setting, or the
+    /// window, which closes on the way there, holds changes to apply.
+    fn elsewhere_blocked(&self, elsewhere: &Elsewhere) -> Option<&'static str> {
+        if crate::toolbar::width_options_off(self.app).is_some() { Some(elsewhere.off) } else { self.differs().then_some(elsewhere.unapplied) }
+    }
+
+    /// Goes to the setting: its tool's options show, and the window closes.
+    fn go_elsewhere(&mut self, elsewhere: &Elsewhere) {
+        match self.app.run("tool.options", json!({ "tool": elsewhere.tool })) {
+            Ok(_) => self.w.leave = true,
+            Err(e) => self.app.status(e),
+        }
+    }
+
+    /// The page `placed`: its sections, each a group of its rows, then the settings a search finds in the Control bar
+    /// ([`ELSEWHERE`]) and, during a search, the preferences of its category whose control is elsewhere ([`moved`]).
     fn page(&self, placed: &'static placement::Page) -> PageSpec<'_> {
-        let groups = placed
+        let mut groups: Vec<_> = placed
             .sections
             .iter()
             .map(|section| {
                 let title = (!section.title.is_empty()).then(|| tl!(section.title));
-                GroupSpec::new(title, section.keys.iter().filter_map(|&key| self.placed_row(key)).collect())
+                let mut rows: Vec<_> = section.keys.iter().filter_map(|&key| self.placed_row(key)).collect();
+                let mut threads = rows.iter_mut().filter(|row| matches!(row.key, controls::AUTO_THREADS_KEY | "renderThreads"));
+                if let (Some(automatic), Some(manual)) = (threads.next(), threads.next()) {
+                    let keywords = intern(
+                        [automatic.label, automatic.keywords, automatic.help.unwrap_or(""), manual.label, manual.keywords, manual.help.unwrap_or("")]
+                            .join("\n"),
+                    );
+                    automatic.keywords = keywords;
+                    manual.keywords = keywords;
+                }
+                GroupSpec::new(title, rows)
             })
+            .chain(ELSEWHERE.iter().filter(|e| self.w.searched && e.page == placed.id).filter_map(|e| self.elsewhere_group(e)))
             .collect();
+        if self.w.searching {
+            groups.extend(moved::group(self, placed.id));
+        }
         // The id is the English category (the window's `selected`, `prefs_dialog::page`).
         let mut page = PageSpec::new(placed.id, tl!(placed.id), Vec::new());
         page.groups = groups;
+        if self.w.searching {
+            let rows: Vec<_> = MOVED.iter().filter(|moved| moved.page == placed.id).filter_map(|moved| self.moved_row(moved)).collect();
+            if !rows.is_empty() {
+                page.groups.push(GroupSpec::new(Some(tl!("In the Tools' Own Options")), rows));
+            }
+        }
         page
+    }
+
+    /// The row a search shows for a preference of [`MOVED`]: its name, where it is changed and a button that leads there.
+    fn moved_row(&self, &Moved { key, tool, .. }: &Moved) -> Option<RowSpec<'_>> {
+        let sp = spec(key)?;
+        let help = crate::i18n::fmt(tl!("Change this setting in {dialog}."), &[("dialog", &options_title(tool))]);
+        // The dialog says what the setting does; a search finds the row by those words too.
+        let does = match key {
+            "easeArcEnds" => crate::dialogs::shapes::ease_ends_help(),
+            "keepEllipseAnchorsLive" => crate::dialogs::shapes::live_help(),
+            "paintbrushClickDrawsDot" => crate::dialogs::freehand::click_dot_help(),
+            _ => "",
+        };
+        let mut row = self.row(key, tl!(sp.label), sp.label, RowKind::Custom).help(intern(help));
+        row.keywords = intern(format!("{} {does}", row.keywords));
+        Some(row)
+    }
+
+    /// The button of a [`MOVED`] row, with the tool's icon.
+    fn moved_button(&mut self, ui: &mut egui::Ui, &Moved { key, tool, .. }: &Moved) {
+        let icons = crate::icons::ToolIcons::of(&self.app.session.prefs);
+        let icon = vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| icons.tool_icon(t.icon));
+        if Button::new(format!("{}…", options_title(tool))).icon(IconId::new(icon)).show(ui).clicked() {
+            self.open_options(key);
+        }
     }
 
     /// Sets every key of the draft to its default, the UI-only rows ([`UI_FIELDS`]) included, as the answered
@@ -487,13 +767,16 @@ impl Live<'_> {
             return;
         }
         let Some(ctx) = self.app.ui_ctx.clone() else { return };
-        use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
+        use crate::dialogs::{eyedropper, freehand, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options, shapes};
         let (group, opened) = match key {
-            "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
-            "openPathfinderOptions" => ("pathfinder", Some(pathfinder_options::dialog(self.app, &ctx))),
-            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
-            "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
-            "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
+            "easeArcEnds" => ("easeArcEnds", Some(shapes::options_dialog(self.app, &ctx, "arc"))),
+            "keepEllipseAnchorsLive" => ("keepEllipseAnchorsLive", Some(shapes::options_dialog(self.app, &ctx, "ellipse"))),
+            "paintbrushClickDrawsDot" => ("paintbrushClickDrawsDot", Some(freehand::dialog(self.app, &ctx, "paintbrush"))),
+            "openEyedropperOptions" => ("eyedropper", Some(of_app(eyedropper::dialog(self.app, &ctx)))),
+            "openPathfinderOptions" => ("pathfinder", Some(of_app(pathfinder_options::dialog(self.app, &ctx)))),
+            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx).map(of_app)),
+            "openPixelSnapOptions" => ("pixelSnap", Some(of_app(pixel_snap_options::dialog(self.app, &ctx)))),
+            "openGlyphSnapOptions" => ("glyphSnap", Some(of_app(glyph_snap_options::dialog(self.app, &ctx)))),
             _ => return,
         };
         if let Some((dialog, ok)) = opened {
@@ -503,7 +786,8 @@ impl Live<'_> {
         }
     }
 
-    /// Sends changed fields to the options command and copies the accepted values into the Preferences draft.
+    /// Sends changed fields to the options command and copies the accepted values into the Preferences draft. The options
+    /// of a [`MOVED`] row are sent whole: their OK sets what changed.
     /// A command error keeps the dialog open with the reason. Returns the result, or `None` if there is no OK to process.
     pub(super) fn take_options_answer(&mut self) -> Option<Result<(), String>> {
         let mut asked = self.w.options_asked.take()?;
@@ -511,7 +795,19 @@ impl Live<'_> {
         let verdict = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok).map(|mut answer| {
             let opening = Value::Object(form::json_of(&[], &asked.opening));
             let accepted = Value::Object(form::json_of(&[], &answer.fields));
-            let verdict = if let Some(Value::Object(changes)) = option_changes(Some(&opening), &accepted) {
+            let changes = option_changes(Some(&opening), &accepted);
+            let verdict = if let Some(moved) = MOVED.iter().find(|moved| moved.key == asked.group) {
+                // The dialog holds a tool's options beside the preference, and its OK takes all the fields.
+                let switched = crate::dialogs::tool_options::switch_changed(&answer.fields, moved.field);
+                (asked.ok)(self.app, &answer).map(|()| {
+                    // Also when a command set the same value meanwhile: OK then replaces a staged reset of the setting.
+                    if switched {
+                        let now = self.app.session.prefs.to_json()[asked.group].clone();
+                        self.w.read(asked.group, &now);
+                        self.w.opened.set(asked.group, &now);
+                    }
+                })
+            } else if let Some(Value::Object(changes)) = changes {
                 answer.fields = form::fields_of(&[], &changes);
                 (asked.ok)(self.app, &answer).map(|()| self.merge_options(asked.group, &Value::Object(changes)))
             } else {
@@ -585,13 +881,43 @@ impl PreferencesModel for Live<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.app.agents.is_some() {
             use crate::agents::PAGE_TITLE;
-            let keywords = "agents AI MCP ArtCraft Launcher control port folders";
+            let keywords = "agents AI MCP ArtCraft Launcher control port folders setup command JSON Claude Code vectorcraft-cli";
             pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
         }
         pages
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
+        // Automatic Render Threads sets Render Threads: -1 when turned on, and the count it gives when turned off.
+        if key == controls::AUTO_THREADS_KEY {
+            if let PrefValue::Bool(on) = value
+                && on != self.threads_automatic()
+            {
+                if !on {
+                    self.w.automatic_threads = controls::automatic_threads();
+                    let threads = self.w.automatic_threads.min(controls::MAX_THREADS);
+                    let before = (!self.w.edited("renderThreads")).then(|| self.w.draft.get::<i64>("renderThreads")).flatten();
+                    let _ = self.w.put("renderThreads", &json!(threads));
+                    // Kept after the write, which clears it.
+                    self.w.render_threads_before_toggle = before;
+                } else if self.w.render_threads_before_toggle == Some(controls::AUTO_THREADS)
+                    && let Some(value) = self.w.source.get::<Value>("renderThreads")
+                {
+                    // Back at the value the window read before the toggle, the row shows the value it last read, which
+                    // a command may have changed since, and is unedited.
+                    self.w.read("renderThreads", &value);
+                    self.w.opened.set("renderThreads", &value);
+                } else {
+                    let _ = self.w.put("renderThreads", &json!(controls::AUTO_THREADS));
+                }
+            }
+            return;
+        }
+        // The field is dimmed while Automatic Render Threads is on: a count it commits in the pass that turned the box
+        // on comes after the box's edit, and leaves the box on.
+        if key == "renderThreads" && self.threads_automatic() {
+            return;
+        }
         let value = match value {
             PrefValue::Bool(b) => json!(b),
             PrefValue::Int(i) => json!(i),
@@ -612,6 +938,23 @@ impl PreferencesModel for Live<'_> {
                 self.open_options(key);
             }
             // Nothing of the draft changes: the dialog applies its own options.
+            return false;
+        }
+        if let Some(moved) = moved::of(key) {
+            if moved::button(ui, moved) {
+                self.w.leave_for = Some(moved);
+            }
+            return false;
+        }
+        if let Some(elsewhere) = ELSEWHERE.iter().find(|e| e.row == key) {
+            let on = self.elsewhere_blocked(elsewhere).is_none();
+            if Button::new(tl!("Show in the Control Bar")).enabled(on).show(ui).clicked() {
+                self.go_elsewhere(elsewhere);
+            }
+            return false;
+        }
+        if let Some(moved) = MOVED.iter().find(|moved| moved.key == key) {
+            self.moved_button(ui, moved);
             return false;
         }
         match key {
@@ -669,9 +1012,16 @@ impl PreferencesModel for Live<'_> {
             _ => {
                 // The folder rows: typed, or picked with Browse….
                 let Some(sp) = spec(key) else { return false };
-                let changed = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).show(ui).changed;
+                let hint = self.folder_hint(key);
+                let output = PathSetting::new(tl!(sp.label), key, &mut self.w.draft, PickRequest::folder(key)).placeholder(hint).show(ui);
+                let touched = output.changed || output.picked.is_some();
+                if touched {
+                    self.w.note_folder_edit(key, output.picked.is_some());
+                    // OK saves the folder set in the window, even if Browse picks the folder the field already shows.
+                    self.w.touched.insert(key.to_string());
+                }
                 self.w.sync_strings();
-                changed
+                touched
             }
         }
     }
@@ -703,12 +1053,54 @@ impl PreferencesModel for Live<'_> {
     fn nested(&mut self, ui: &mut egui::Ui) {
         // Called each pass from the window's body, so `ui` is in the window's viewport.
         self.w.viewport = Some(ui.ctx().viewport_id());
+        crate::dialogs::tool_options::sync(self.app);
+        // A run that only measures the window can't announce the change.
+        if !craft::ui::runtime::measure::active(ui.ctx())
+            && let Some(asked) = self.w.options_asked.as_ref().filter(|asked| asked.group == "easeArcEnds")
+            && let Some(dialog) = self.w.nested.get_by_id::<HostedParamDialog>(asked.id)
+        {
+            crate::dialogs::shapes::sync_arc_picture(ui.ctx(), self.app, dialog.fields());
+        }
         self.w.nested.run(ui);
+        if let Some(asked) = &self.w.options_asked
+            && MOVED.iter().any(|moved| moved.key == asked.group)
+            && let Some(dialog) = self.w.nested.get_mut_by_id::<HostedParamDialog>(asked.id)
+        {
+            crate::dialogs::tool_options::announce_move(ui.ctx(), asked.group, dialog);
+        }
         self.take_answers();
     }
 
     fn nested_open(&self) -> bool {
         !self.w.nested.is_empty()
+    }
+}
+
+impl Live<'_> {
+    /// Saves the edited rows with one `prefs.set`. A folder that automation gave has to lie inside the window's
+    /// automation roots; one that the person gave does not.
+    fn save_values(&mut self, values: Map<String, Value>, document_units: bool) -> Result<Value, String> {
+        use vectorcraft_engine::{cmd::prefscmds::with_folder_roots, file_access};
+        let folders = FOLDER_ROWS.into_iter().filter_map(|key| {
+            let path = values.get(key)?.as_str()?;
+            let given = self.w.given_folders.get(key).is_some_and(|paths| paths.contains(path));
+            (!path.is_empty()).then_some((key, given))
+        });
+        let (given, personal): (Vec<_>, Vec<_>) = folders.partition(|(_, given)| *given);
+        let roots = self.app.automation_roots.clone().filter(|_| !given.is_empty());
+        let params = json!({ "values": values, "documentUnits": document_units });
+        let run = || self.app.run("prefs.set", params);
+        if let Some(roots) = roots.as_ref()
+            && !personal.is_empty()
+        {
+            // Keep both kinds of edits in one save.
+            return with_folder_roots(roots.clone(), given.into_iter().map(|(key, _)| key).collect(), run);
+        }
+        let roots = roots.map(|roots| match file_access::current() {
+            Some(current) if !std::sync::Arc::ptr_eq(&current, &roots) => current.intersect(&roots),
+            _ => roots,
+        });
+        file_access::confine(roots.as_ref(), run)
     }
 }
 
@@ -720,6 +1112,7 @@ impl PreferencesDraft for Live<'_> {
     }
 
     fn apply(&mut self) -> Result<(), String> {
+        self.w.remember_folder_edits();
         // A `prefs.reset` run since the last frame shows in the draft before OK reads it.
         super::apply_prefs_resets_to(self.app, Some(&mut *self.w));
         // Only the rows changed in the window: a setting changed outside it while it is open keeps its new value.
@@ -730,8 +1123,10 @@ impl PreferencesDraft for Live<'_> {
             .to::<Map<String, Value>>()
             .unwrap_or_default()
             .into_iter()
-            .filter(|(k, _)| {
+            .filter(|(k, v)| {
                 self.w.edited(k)
+                    && (!FOLDER_ROWS.contains(&k.as_str()) || current.get(k) != Some(v))
+                    && (!GRID_SIZE_ROWS.contains(&k.as_str()) || current.get(k).and_then(Value::as_f64) != v.as_f64())
                     && (k != "keyHoldDelay"
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))
@@ -775,7 +1170,7 @@ impl PreferencesDraft for Live<'_> {
         }
         // A refused folder, typed or picked, comes back here as the engine's message.
         if !values.is_empty()
-            && let Err(e) = self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))
+            && let Err(e) = self.save_values(values, document_units)
         {
             // The agent settings were saved: the window shows them as saved (its own edits among them, a change made
             // outside it kept), and Apply doesn't send them again.
@@ -831,6 +1226,7 @@ impl PreferencesDraft for Live<'_> {
         self.w.opened = self.w.draft.clone();
         self.w.source = self.w.draft.clone();
         self.w.touched.clear();
+        self.w.render_threads_before_toggle = None;
         self.w.reset_units = None;
         self.w.sync_strings();
         Ok(())

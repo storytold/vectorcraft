@@ -3,18 +3,35 @@
 //! or the document's raster effects resolution), and a flattener preset
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
+//! PostScript separations flatten each plate instead ([`flatten_plate`]).
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
+use vectorcraft_brush::Brush;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel;
+use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::outset;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LayerColor, Node, NodeKind};
-use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
-use vectorcraft_render::{AntiAlias, RenderOptions};
+use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
+use vectorcraft_doc::symbol_overrides::repaints;
+use vectorcraft_doc::{
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
+    TextObject, live,
+};
+use vectorcraft_eps::Level;
+use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
+use vectorcraft_render::{AntiAlias, RenderOptions, effects};
+use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document};
+use super::flatten::{
+    FlattenOptions, FlattenedArt, FlattenerPreset, OverWhite, flatten_document_noting_undecoded, live_instance_warning, mask_drops_on,
+};
 use super::menucmds::{MAX_PIXELS, unique_key};
+use super::rasterfx::{contour_counts, contour_warnings};
 use super::{EngineError, Result, bad};
 
 /// The flattener options of `set`'s preset (`None`: transparency prints live); an error naming
@@ -34,18 +51,72 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, &mut vec![])
+    prepare_noting(cmd, doc, set, saved, rich_black, JobFormat::Pdf(DocumentColors::Profile), &mut PreparedNotes::default())
+}
+
+/// The kind of file a print job makes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum JobFormat {
+    /// A PDF, and how it writes a CMYK document's colors without a printer profile.
+    Pdf(DocumentColors),
+    /// PostScript of a language level, which prints the document's colors and takes no printer
+    /// profile, and see-through image pixels over white ([`FlattenOptions::over_white`]).
+    PostScript(Level),
+}
+
+impl JobFormat {
+    fn colors(self) -> Option<DocumentColors> {
+        match self {
+            Self::Pdf(colors) => Some(colors),
+            Self::PostScript(_) => None,
+        }
+    }
+
+    fn level(self) -> Option<Level> {
+        match self {
+            Self::Pdf(_) => None,
+            Self::PostScript(level) => Some(level),
+        }
+    }
+}
+
+/// What [`prepare_noting`] reports about the art it prepares for printing.
+#[derive(Default)]
+pub(crate) struct PreparedNotes {
+    /// Notes on the options, such as an image Print as Bitmap prints below its resolution.
+    pub(crate) notes: Vec<String>,
+    /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
+    /// distortion, which the job that prints the art cannot find in it.
+    pub(crate) losses: Vec<String>,
+    /// PostScript only: transparent art was flattened into art on the printed sheets, or pattern fills
+    /// were expanded for the images in their tiles.
+    pub(crate) transparency_flattened: bool,
+    /// Type and strokes that the outline options leave as they are on the plates of
+    /// [`flatten_plate`], for one [`live_instance_warning`] about all of them.
+    pub(crate) live_text: bool,
+    pub(crate) live_strokes: bool,
+    /// The contour gradients that the flattener drew with their first stop, and at a lower resolution
+    /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
+    /// notes for those that print.
+    pub(crate) flattened_contours: (usize, usize),
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
-/// added to `notes`.
+/// added to `output.notes`. `output.losses` takes what the printed copy lost
+/// ([`vectorcraft_pdf::printed_document_noting`]). It also records decode failures that leave art
+/// missing from an image made by Print as Bitmap or the flattener, the type and strokes the preset's
+/// outline options leave, contour gradients that the flattener draws with their first stop or at a
+/// lower resolution, and what the flattener did to art that nests too deep in placed files.
+/// These notes use the final sheet areas when available. When the sheets cannot be laid out, losses
+/// anywhere in the art count.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
-    notes: &mut Vec<String>,
+    format: JobFormat,
+    output: &mut PreparedNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
     let bitmap = set.advanced.print_as_bitmap && composite;
@@ -53,16 +124,827 @@ pub(crate) fn prepare_noting(
     if !bitmap && flattener.is_none() {
         return Ok(None);
     }
-    let printed = vectorcraft_pdf::printed_document(doc, set);
+    let (mut printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
+    output.losses.extend(losses);
     if bitmap {
-        let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
-        notes.extend(capped_note(set, lowest));
+        let failed = vectorcraft_render::decode_failures();
+        let (out, resolutions) = bitmap_document(cmd, &printed, set, rich_black)?;
+        let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);
+        if vectorcraft_render::decode_failures() > failed {
+            // The areas come from the bitmap document that prints.
+            let pages = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
+            let undecoded = match pages.as_deref() {
+                Some(pages) => bitmap_draws_undecoded(cmd, &printed, set, rich_black, pages)?,
+                None => true,
+            };
+            if undecoded {
+                output.losses.push(super::rasterfx::UNDECODED.to_owned());
+            }
+        }
+        output.notes.extend(capped_note(set, lowest));
         return Ok(Some(out));
     }
     let Some(mut o) = flattener else { return Ok(None) };
-    // Composite overprints that were discarded or simulated aren't preserved either.
+    if composite && set.advanced.overprints == PrintOverprints::Simulate {
+        outline_simulated_characters(cmd, printed.to_mut(), MAX_CHARACTER_OUTLINE_WORK)?;
+    }
+    // Composite overprints that were discarded or simulated aren't preserved either. Discarding them
+    // leaves the spot inks.
+    o.discards_overprints = o.preserve_overprints && composite && set.advanced.overprints == PrintOverprints::Discard;
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
-    Ok(Some(flatten_document(&printed, &o)?.unwrap_or_else(|| printed.into_owned())))
+    o.converts_spots = !composite && set.output.spots_to_process;
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, format.colors());
+    o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());
+    // Level 3 masks fully clear pixels out; Level 2 writes them white too.
+    o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
+    o.ink_images = true;
+    o.process_images = match format {
+        JobFormat::Pdf(colors) => !vectorcraft_pdf::prints_spot_plates(&printed, set, colors),
+        JobFormat::PostScript(level) => level != Level::Three,
+    };
+    o.process_mixes = o.process_images && matches!(format, JobFormat::Pdf(_));
+    // Ignoring artboards or skipping blank ones makes the sheets depend on the art. When flattening
+    // changes the sheets, check damaged images, art that stays live, art nested too deep and flattened
+    // PostScript art on the new sheets.
+    let mut pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
+    let postscript = format.level().is_some();
+    let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+    let mut art = (postscript && follows_art).then(FlattenedArt::default);
+    let contours = contour_counts();
+    let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
+    if let Some(flat) = &mut flat {
+        vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
+    }
+    let spots_in_process = notes.spots;
+    if follows_art {
+        let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
+        output.losses.extend(notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
+        if sheets_changed(pages.as_deref(), after.as_deref()) {
+            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere {
+                // Recheck all the losses in one flattening using the new sheet areas.
+                notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1;
+            }
+            if let Some(art) = art {
+                notes.flattened_on_pages = art.shows_on(after.as_deref());
+            }
+        }
+        pages = after;
+    } else {
+        output.losses.extend(notes.lost_inks_warning(pages.as_deref()).map(str::to_owned));
+    }
+    // See-through images over bare paper are not flattened, and neither is a pattern fill that is
+    // not expanded when nothing else is flattened.
+    output.transparency_flattened = postscript && notes.flattened_on_pages;
+    note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
+    if notes.undecoded {
+        output.losses.push(super::rasterfx::UNDECODED.to_owned());
+    }
+    output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
+    output.losses.extend(notes.clipping_text_warning().map(str::to_owned));
+    if spots_in_process {
+        output.losses.push(super::flatten::SPOTS_IN_PROCESS.to_owned());
+    }
+    output.losses.extend(notes.nested);
+    Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// Count in `output` the contour gradients drawn with their first stop or at a lower resolution since
+/// [`contour_counts`] stood at `before`, when `doc` was flattened with `o`, and add the notes for those
+/// that show on `pages` to its losses, once each. `None` for `pages`: those anywhere.
+fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>, before: (usize, usize), output: &mut PreparedNotes) {
+    use super::fileio::{HiddenArtwork, flattened_contour_warnings_over};
+
+    let drew_contours = contour_warnings(before).next().is_some();
+    // No sheet means that no artwork is printed.
+    if drew_contours && pages.is_none_or(|pages| !pages.is_empty()) {
+        let areas = super::print::shown_areas(pages.unwrap_or_default(), false);
+        let flattener = (o.line_art_ppi.min(o.gradient_ppi), false);
+        let flatten = |art: &Document| flatten_document_noting_undecoded(art, o, None, None).ok().and_then(|(flat, _)| flat);
+        for warning in flattened_contour_warnings_over(doc, &areas, flattener, HiddenArtwork::Omitted, flatten) {
+            if !output.losses.iter().any(|loss| loss == warning) {
+                output.losses.push(warning.to_owned());
+            }
+        }
+    }
+    let drawn = contour_counts();
+    output.flattened_contours.0 += drawn.0 - before.0;
+    output.flattened_contours.1 += drawn.1 - before.1;
+}
+
+/// The document as it prints that separations of `set` start from when they flatten each plate with
+/// `preset`: placed documents are groups of their art, so that their colors take each plate's ink
+/// where they flatten, and the art's own overprints are gone when `preset` doesn't preserve
+/// overprints ([`FlattenOptions::preserve_overprints`]). A plate shows no overprint that put none of
+/// its ink down, so they can't be dropped once the plates are made. Overprint Black
+/// ([`vectorcraft_pdf::PrintOutput::overprint_black`]) is a setting of the job and applies when the
+/// plates are made, whatever `preset` says. `None` when that leaves `doc` as it is. `output.losses`
+/// takes what the printed copy lost.
+pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &FlattenOptions, output: &mut PreparedNotes) -> Option<Document> {
+    // What brushes draw counts too, also the symbols and patterns that only their art uses.
+    let brushes_overprint = || {
+        let resources = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        vectorcraft_brush::library(doc).iter().any(brush_art_overprints)
+            || vectorcraft_brush::mounted_libraries(doc).any(|(_, library)| library.values().any(brush_art_overprints))
+            || resources.map(Arc::as_ref).any(any_overprints)
+    };
+    let drops = !preset.preserve_overprints && (doc.has_overprint() || brushes_overprint());
+    if !drops && !doc.has_placed() {
+        return None;
+    }
+    let (printed, losses) = vectorcraft_pdf::printed_document_noting(doc, set);
+    output.losses.extend(losses);
+    let mut out = printed.into_owned();
+    out.placed_as_groups();
+    if !preset.preserve_overprints {
+        let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
+        let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+        out.layers.iter_mut().chain(symbols).chain(tiles).for_each(clear_overprints);
+        clear_brush_overprints(&mut out);
+    }
+    Some(out)
+}
+
+/// Whether the art of `brush` holds anything set to overprint.
+fn brush_art_overprints(brush: &Brush) -> bool {
+    brush.art().into_iter().any(any_overprints)
+}
+
+/// Stop the art of the brushes of `doc` and of its placed documents overprinting.
+fn clear_brush_overprints(doc: &mut Document) {
+    let clear = |brush: &mut Brush| {
+        for art in brush.art_mut() {
+            let mut cleared = Arc::new(art.clone());
+            clear_overprints(&mut cleared);
+            *art = Arc::unwrap_or_clone(cleared);
+        }
+    };
+    let mut brushes = vectorcraft_brush::library(doc);
+    if brushes.iter().any(brush_art_overprints) {
+        brushes.iter_mut().for_each(clear);
+        vectorcraft_brush::store(doc, &brushes);
+    }
+    let mut mounted = vec![];
+    for (key, library) in vectorcraft_brush::mounted_libraries(doc) {
+        for (name, mut brush) in library.into_iter().filter(|(_, b)| brush_art_overprints(b)) {
+            clear(&mut brush);
+            let source = doc.mounted_brush_art(key, &name).map_or(name.as_str(), |(source, _)| source).to_owned();
+            mounted.push((key.to_owned(), name, source, brush.art().into_iter().cloned().collect()));
+        }
+    }
+    for (key, name, source, art) in mounted {
+        doc.set_mounted_brush_art(&key, name, source, art);
+    }
+}
+
+/// `plate`, the grays of one ink, with its transparency flattened with `preset` for PostScript of
+/// `level`, or `None` when it has none to flatten. Each ink is composited by itself, so art in a
+/// spot ink stays on that ink's plate. `pages`: the parts of the document that the sheets of the
+/// plate print. `output` takes what the plate reports, once for all the plates of a job.
+pub(crate) fn flatten_plate(
+    plate: &Document,
+    preset: &FlattenOptions,
+    level: Level,
+    pages: &[Rect],
+    output: &mut PreparedNotes,
+) -> Result<Option<Document>> {
+    cancel::check()?;
+    // The overprints left on a plate put its ink down, and the art they show is composited here.
+    let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
+    o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+    let contours = contour_counts();
+    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
+    output.transparency_flattened |= notes.flattened_on_pages;
+    note_flattened_contours(plate, &o, Some(pages), contours, output);
+    output.live_text |= notes.live_text;
+    output.live_strokes |= notes.live_strokes;
+    if notes.undecoded && !output.losses.iter().any(|loss| loss == super::rasterfx::UNDECODED) {
+        output.losses.push(super::rasterfx::UNDECODED.to_owned());
+    }
+    Ok(flat)
+}
+
+fn sheets_changed(before: Option<&[Rect]>, after: Option<&[Rect]>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            before.len() != after.len()
+                || !before.iter().zip(after).all(|(a, b)| {
+                    (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
+                })
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// Shared limit on artwork copied or generated while outlining simulated character overprints.
+const MAX_CHARACTER_OUTLINE_WORK: usize = 100_000;
+
+/// The flattener needs the simulated glyphs' blend on their drawn paths. Ordinary vector PDF
+/// printing can simulate them as live text. Mask text has no inks to overprint.
+pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remaining: usize) -> Result<()> {
+    cancel::check()?;
+    // Overrides can supply paint or give a stroke weight, so only the flags are known here.
+    if !doc.any_node(has_character_overprint_flags) {
+        return Ok(());
+    }
+    let symbols = doc.symbol_boxes().quick();
+    let inline_bounds = doc.inline_bounds();
+    let remaining = Cell::new(remaining);
+    let pass = CharacterOutlines {
+        cmd,
+        doc,
+        white: DiscardWhite::of(doc),
+        symbols: &symbols,
+        inline_bounds: &inline_bounds,
+        remaining: &remaining,
+        row_effects: effects::InstanceEffectTransfer::new(&symbols),
+        reaches: RefCell::default(),
+    };
+    let placed = pass.run()?;
+    cancel::check()?;
+    *doc = placed;
+    Ok(())
+}
+
+fn has_character_overprint_flags(node: &Node) -> bool {
+    matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|run| has_overprint_flags(&run.style)))
+}
+
+fn has_overprint_flags(style: &CharStyle) -> bool {
+    style.overprint_fill || style.overprint_stroke
+}
+
+/// Hidden and fully transparent subtrees paint nothing, so they need no simulated copy.
+fn paints(node: &Node) -> bool {
+    node.visible && node.opacity > 0.0
+}
+
+/// Can interpolating `keys` give a step a flagged character row with paint? A step takes its
+/// flags from one key and its paint from both, so the flag and the paint may come from different
+/// keys. Symbol references can repaint characters, so keys holding them count as inking.
+fn blend_may_ink(keys: &[Arc<Node>]) -> bool {
+    let (mut fill_flag, mut fill_paint, mut stroke_flag, mut stroke_paint, mut stroke_width, mut references) =
+        (false, false, false, false, false, false);
+    for key in keys {
+        key.walk(&mut |node| match &node.kind {
+            NodeKind::Text(text) => {
+                for run in &text.runs {
+                    references |= run.inline.is_some();
+                    let style = &run.style;
+                    fill_flag |= style.overprint_fill;
+                    fill_paint |= !style.fill.is_none();
+                    stroke_flag |= style.overprint_stroke;
+                    stroke_paint |= !style.stroke.is_none();
+                    stroke_width |= style.stroke_width > 0.0;
+                }
+            }
+            NodeKind::SymbolInstance { .. } => references = true,
+            _ => {}
+        });
+    }
+    references || (fill_flag && fill_paint) || (stroke_flag && stroke_paint && stroke_width)
+}
+
+fn has_simulated_ink(style: &CharStyle, white: &DiscardWhite) -> bool {
+    let inks = |flag: bool, paint: &Paint| flag && !paint.is_none() && !white.discards(paint);
+    inks(style.overprint_fill, &style.fill) || (style.stroke_width > 0.0 && inks(style.overprint_stroke, &style.stroke))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CharacterScan {
+    Flags,
+    Ink,
+    /// At the drawing limit, require the run to contribute an outlined glyph or decoration.
+    DrawnInk,
+    PossibleFlags,
+    PossibleInk,
+}
+
+impl CharacterScan {
+    /// A screen ignores the layout and any costly paint overrides.
+    fn possible(self) -> Self {
+        match self {
+            Self::Flags | Self::PossibleFlags => Self::PossibleFlags,
+            Self::Ink | Self::DrawnInk | Self::PossibleInk => Self::PossibleInk,
+        }
+    }
+
+    fn matches_style(self, style: &CharStyle, white: &DiscardWhite) -> bool {
+        match self {
+            Self::Flags | Self::PossibleFlags => has_overprint_flags(style),
+            Self::Ink | Self::DrawnInk | Self::PossibleInk => has_simulated_ink(style, white),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutlineDepth<'a> {
+    remaining: usize,
+    // Added levels on this branch so far, and the enclosing slice groups in this placement.
+    slice_levels: usize,
+    clip_groups: Option<&'a HashSet<*const Node>>,
+    // The art is what an envelope bends. The envelope draws the art of type and symbol instances in
+    // perspective on their planes itself, outside the live objects in it (`in_live`).
+    in_envelope: bool,
+    in_live: bool,
+}
+
+impl OutlineDepth<'_> {
+    fn descend(self, levels: usize, slice_levels: usize) -> Self {
+        // Once the drawing depth runs out, only the source levels displaced by slicing remain.
+        let beyond = levels.saturating_sub(self.remaining);
+        OutlineDepth {
+            remaining: self.remaining.saturating_sub(levels),
+            slice_levels: (self.slice_levels + slice_levels).saturating_sub(beyond),
+            clip_groups: None,
+            in_envelope: self.in_envelope,
+            in_live: self.in_live,
+        }
+    }
+}
+
+type ReachCache<'a> = HashMap<(&'a str, usize, u32, CharacterScan), bool>;
+type RowOutliner<'a> = &'a dyn Fn(&Node, usize, usize, bool) -> Option<Node>;
+
+struct CharacterOutlines<'a> {
+    cmd: &'a str,
+    doc: &'a Document,
+    white: DiscardWhite,
+    symbols: &'a SymbolBoxes<'a>,
+    inline_bounds: &'a InlineBounds<'a>,
+    remaining: &'a Cell<usize>,
+    row_effects: effects::InstanceEffectTransfer<'a>,
+    reaches: RefCell<ReachCache<'a>>,
+}
+
+impl<'a> CharacterOutlines<'a> {
+    fn run(&self) -> Result<Document> {
+        let mut placed = self.doc.clone();
+        // A definition can be drawn at several inline depths. Outline its actual placements and
+        // keep the shared original, including its geometry for inline layout.
+        let symbols = std::mem::take(&mut placed.symbols);
+        let mut roots: Vec<_> = placed.art_roots().cloned().collect();
+        for root in &mut roots {
+            self.replace(root, &mut placed, MAX_DRAWN_DEPTH, false)?;
+        }
+        for (root, outlined) in placed.art_roots_mut().zip(roots) {
+            *root = outlined;
+        }
+        placed.symbols = symbols;
+        Ok(placed)
+    }
+
+    /// The scans follow the same symbol and inline depth limits.
+    fn reaches_characters(&self, node: &Node, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        cancel::check()?;
+        if depth == 0 {
+            return Ok(false);
+        }
+        match &node.kind {
+            NodeKind::Text(text) => {
+                return self.text_reaches_characters(text, depth, inline_depth, scan);
+            }
+            NodeKind::SymbolInstance { symbol, .. } if matches!(scan, CharacterScan::Ink | CharacterScan::DrawnInk) => {
+                return self.instance_reaches_ink(node, symbol, depth - 1, inline_depth, scan);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let scan = if scan == CharacterScan::PossibleInk && repaints(node) { CharacterScan::PossibleFlags } else { scan };
+                return self.symbol_reaches_characters(symbol, depth - 1, inline_depth, scan);
+            }
+            NodeKind::Blend { children, .. } => {
+                // Interpolation can produce visible ink even when a key is hidden or has no drawn ink.
+                // At the drawing limit, a step can take a key's flag and a paint mixed from both keys.
+                if scan == CharacterScan::DrawnInk && !blend_may_ink(children) {
+                    return Ok(false);
+                }
+                for child in children {
+                    if self.reaches_characters(child, depth - 1, inline_depth, CharacterScan::PossibleFlags)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {
+                // Symbol and inline roots draw as placed. Ordinary children obey visibility.
+                let skipped = node.clipping_path_index().filter(|_| clipping_text(node).is_none());
+                let members = node.children().into_iter().flatten().enumerate().filter(|(i, child)| skipped != Some(*i) && paints(child));
+                for (_, child) in members {
+                    if self.reaches_characters(child, depth - 1, inline_depth, scan)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn text_reaches_characters(&self, text: &TextObject, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        let own_ink = text.runs.iter().any(|run| scan.matches_style(&run.style, &self.white));
+        if own_ink && !matches!(scan, CharacterScan::Ink | CharacterScan::DrawnInk) {
+            return Ok(true);
+        }
+        // Candidate scans recurse through references without layout or repainted copies.
+        let possible = scan.possible();
+        let mut inline_candidate = false;
+        if inline_depth < MAX_INLINE_DEPTH && depth > 1 {
+            for graphic in text.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, possible)? {
+                    inline_candidate = true;
+                    break;
+                }
+            }
+        }
+        if scan == possible || !(own_ink || inline_candidate) {
+            return Ok(inline_candidate);
+        }
+        let text = self.inline_bounds.resolve(text);
+        let db = FontDb::global();
+        let drawn = layout(db, &text);
+        if own_ink {
+            let inks = |run: usize| text.runs.get(run).is_some_and(|run| has_simulated_ink(&run.style, &self.white));
+            if drawn.glyphs.iter().chain(&drawn.ruby).any(|g| !g.outline.elements().is_empty() && inks(g.run))
+                || decorations(&drawn, db, &text).into_iter().any(|(run, _)| inks(run))
+            {
+                return Ok(true);
+            }
+        }
+        if inline_candidate {
+            for inline in drawn.inlines {
+                let Some(graphic) = text.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+                if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, scan)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn instance_reaches_ink(&self, node: &Node, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        // Placements with unchanged paints share the definition's ink result.
+        if !repaints(node) {
+            return self.symbol_reaches_characters(name, depth, inline_depth, scan);
+        }
+        // Repainting preserves character flags and symbol references, so reuse the definition's flag result.
+        if !self.symbol_reaches_characters(name, depth, inline_depth, CharacterScan::Flags)? {
+            return Ok(false);
+        }
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
+        self.charge_copy(&symbol.art)?;
+        let painted = vectorcraft_render::instance_art(&symbol.art, node);
+        self.reaches_characters(&painted, depth, inline_depth, scan)
+    }
+
+    fn symbol_reaches_characters(&self, name: &str, depth: usize, inline_depth: u32, scan: CharacterScan) -> Result<bool> {
+        cancel::check()?;
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
+        let key = (symbol.name.as_str(), depth, inline_depth, scan);
+        if let Some(&reaches) = self.reaches.borrow().get(&key) {
+            return Ok(reaches);
+        }
+        let reaches = self.reaches_characters(&symbol.art, depth, inline_depth, scan)?;
+        self.reaches.borrow_mut().insert(key, reaches);
+        Ok(reaches)
+    }
+
+    /// Replace the type and symbol instances under `node` that draw simulated ink with their outlines.
+    /// `in_envelope` says whether an envelope around `node` bends them later.
+    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
+        cancel::check()?;
+        if depth == 0 || !paints(node) {
+            return Ok(());
+        }
+        if matches!(node.kind, NodeKind::Blend { .. }) {
+            if let Some(mut art) = self.expand_character_blend(node, depth, 0)? {
+                super::live::fix_ids(placed, &mut art);
+                self.replace_children(&mut art, placed, depth - 1, in_envelope)?;
+                *node = Arc::new(art);
+            }
+            return Ok(());
+        }
+        if let Some(clip) = clipping_text(node)
+            && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
+            && let Some(mut separated) = effects::try_separate_type_clip_reserving(
+                node,
+                |nodes| self.charge(nodes),
+                |child| self.replace(child, placed, depth - 1, in_envelope),
+            )?
+        {
+            effects::fresh_ids(placed, &mut separated, &mut Default::default());
+            *node = Arc::new(separated);
+        } else if matches!(node.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+            && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
+        {
+            // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
+            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope };
+            self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
+            darken_overprints(node, &self.white, &placed.images);
+            clear_overprints(node);
+            *node = Arc::new(placed.reid(node));
+        } else if node.children().is_some() {
+            self.replace_children(Arc::make_mut(node), placed, depth - 1, in_envelope)?;
+        }
+        Ok(())
+    }
+
+    fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
+        let in_envelope = in_envelope || matches!(node.kind, NodeKind::Envelope { .. });
+        let clip = node.clipping_path_index();
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
+        for (_, child) in node.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
+            self.replace(child, placed, depth, in_envelope)?;
+        }
+        Ok(())
+    }
+
+    fn expand_character_blend(&self, node: &Node, depth: usize, inline_depth: u32) -> Result<Option<Node>> {
+        let NodeKind::Blend { children, .. } = &node.kind else { return Ok(None) };
+        // Steps whose flagged rows can never take paint draw no simulated ink.
+        if !blend_may_ink(children) || !self.reaches_characters(node, depth, inline_depth, CharacterScan::PossibleFlags)? {
+            return Ok(None);
+        }
+        let failure = Cell::new(None);
+        let reserve = |nodes| match self.charge(nodes) {
+            Ok(()) => true,
+            Err(error) => {
+                failure.set(Some(error));
+                false
+            }
+        };
+        let steps = live::expand_live_hooks(node, live::Hooks { reserve: Some(&reserve), ..Default::default() });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
+        // Match the live expansion, including its knockout rules for opaque steps and for the solids
+        // of a 3D effect. The group keeps the Blend's object effects, as the flattener's own
+        // expansion does.
+        let mut group = live::expanded_group_with_children(node, steps);
+        group.take_effects_as_group(node);
+        if effects::builds_solid(node) {
+            group.knockout = Knockout::Off;
+        }
+        Ok(Some(group))
+    }
+
+    /// Reserve the nodes a placement will copy before transforming or painting the definition.
+    fn charge_copy(&self, art: &Node) -> Result<()> {
+        self.charge(1)?;
+        if let Some(mask) = &art.extras().mask {
+            self.charge_copy(&mask.art)?;
+        }
+        for child in art.children().into_iter().flatten() {
+            self.charge_copy(child)?;
+        }
+        Ok(())
+    }
+
+    fn charge(&self, nodes: usize) -> Result<()> {
+        cancel::check()?;
+        let remaining = self.remaining.get().checked_sub(nodes).ok_or_else(|| self.artwork_limit())?;
+        self.remaining.set(remaining);
+        Ok(())
+    }
+
+    fn row_effect_error(&self) -> EngineError {
+        if cancel::is_cancelled() { EngineError::Cancelled } else { self.artwork_limit() }
+    }
+
+    fn artwork_limit(&self) -> EngineError {
+        bad(self.cmd, "Simulated character overprints exceed the print artwork limit")
+    }
+
+    fn check_outline_depth(&self, node: &Node, depth: OutlineDepth, inline_depth: u32) -> Result<()> {
+        // Outside the drawing budget, only ink the added groups pushed past the boundary
+        // can require simulation. Use the same visibility, layout and effective-ink checks.
+        if self.reaches_characters(node, depth.slice_levels, inline_depth, CharacterScan::DrawnInk)? {
+            return Err(self.artwork_limit());
+        }
+        Ok(())
+    }
+
+    fn outline(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        cancel::check()?;
+        let Some(remaining) = depth.remaining.checked_sub(1) else {
+            return self.check_outline_depth(node, depth, inline_depth);
+        };
+        let mut depth = OutlineDepth { remaining, ..depth };
+        if depth.clip_groups.is_some_and(|groups| groups.contains(&Arc::as_ptr(node))) {
+            // The enclosing group and the cell group each take one of the source object's levels.
+            depth.slice_levels += 2;
+        }
+        // Live objects are made from art that is on its plane.
+        depth.in_live |= live::is_live(node);
+        depth.in_envelope |= matches!(node.kind, NodeKind::Envelope { .. });
+        let art = match &node.kind {
+            NodeKind::Text(_) => effects::outline_text_with_inlines(
+                self.symbols,
+                self.inline_bounds,
+                node,
+                rows,
+                |nodes| self.charge(nodes),
+                |art, placement| self.place_inline(art, placement, depth, inline_depth, rows),
+            )?,
+            NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
+            NodeKind::Blend { .. } => {
+                if let Some(art) = self.expand_character_blend(node, remaining + 1, inline_depth)? {
+                    *node = Arc::new(art);
+                    self.outline_children(node, depth, inline_depth, rows)?;
+                }
+                return Ok(());
+            }
+            _ => return self.outline_children(node, depth, inline_depth, rows),
+        };
+        if let Some(mut art) = art {
+            // An object with a 3D effect draws the solid of its flat art.
+            let projection = node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)));
+            let flat = depth.in_envelope && !depth.in_live;
+            if let Some(projection) = projection.filter(|_| !flat) {
+                let _fitted = effects::FittedGradients::enter(depth.in_envelope);
+                // The live objects in the art and in linked masks are evaluated for projection, so
+                // charge what they make too.
+                let failure = Cell::new(None);
+                let reserve = |nodes| match self.charge(nodes) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        failure.set(Some(error));
+                        false
+                    }
+                };
+                if !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
+                    return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
+                }
+            }
+            let mut art = super::flatten::carry(self.doc, node, art, false);
+            art.knockout = Knockout::Off;
+            art.visible = node.visible;
+            if let Some(projection) = projection.filter(|_| flat) {
+                art.extras_mut().flat_of = Some(Box::new(projection));
+            }
+            *node = Arc::new(art);
+        }
+        Ok(())
+    }
+
+    fn place_inline(
+        &self,
+        art: &Node,
+        placement: InlinePlacement,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        rows: &effects::InstanceRowEffects,
+    ) -> Result<Option<Arc<Node>>> {
+        cancel::check()?;
+        if inline_depth >= MAX_INLINE_DEPTH {
+            return Ok(None);
+        }
+        if depth.remaining == 0 {
+            // Ink the slice groups pushed past the boundary still needs the explicit limit error.
+            self.check_outline_depth(art, depth, inline_depth + 1)?;
+            if depth.slice_levels == 0 {
+                // The source drawing depth already omits this inline, so it needs no copy.
+                return Ok(None);
+            }
+        }
+        self.charge_copy(art)?;
+        let depth = OutlineDepth { clip_groups: None, ..depth };
+        let mut placed = art.clone();
+        placed.visible = true;
+        placement.place(&mut placed);
+        self.with_row_transfer(depth, inline_depth + 1, |reserve, outline| {
+            self.row_effects.transfer_inline(rows, &mut placed, reserve, outline).then_some(())
+        })?;
+        let mut placed = Arc::new(placed);
+        self.outline(&mut placed, depth, inline_depth + 1, rows)?;
+        Ok(Some(placed))
+    }
+
+    /// Envelope evaluation needs the placement callback before it maps the text and inline art.
+    /// The outliner returns an optional node, so keep a failure until the transfer unwinds.
+    fn with_row_transfer<T>(
+        &self,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        transfer: impl FnOnce(&dyn Fn(usize) -> bool, RowOutliner<'_>) -> Option<T>,
+    ) -> Result<T> {
+        let failure = RefCell::new(None);
+        let reserve = |nodes| failure.borrow().is_none() && self.charge(nodes).is_ok();
+        let held = effects::inline_graphics_held();
+        let outline = |node: &Node, levels, slice_levels, clipping| {
+            // Symbol instances are placed before the warp, as ordinary evaluation places them.
+            let instance = matches!(node.kind, NodeKind::SymbolInstance { .. });
+            if !(instance || matches!(node.kind, NodeKind::Text(_))) || (instance && clipping) || failure.borrow().is_some() {
+                return None;
+            }
+            // Count inline graphics entered since this outliner was created.
+            let inline_depth = inline_depth.saturating_add(effects::inline_graphics_held().saturating_sub(held));
+            let depth = OutlineDepth { in_envelope: true, in_live: false, ..depth.descend(levels, slice_levels) };
+            // An envelope or a geometry effect reshapes the outlines as the canvas does, with a fill and
+            // stroke on one path.
+            let _shapes = effects::TypeOnOnePath::enter();
+            // Transfer the enclosing effects after warping. Outlining records which filled
+            // pieces came from character strokes so they still take the instance's stroke effects.
+            let result = if clipping {
+                // Clip geometry is independent of the text artwork's drawing limit.
+                effects::clipping_type_art(node, self.inline_bounds, |nodes| self.charge(nodes))
+            } else if depth.remaining == 0 {
+                self.check_outline_depth(node, depth, inline_depth).map(|()| None)
+            } else {
+                let mut art = Arc::new(node.clone());
+                self.outline(&mut art, depth, inline_depth, &effects::InstanceRowEffects::default()).map(|()| Some(Arc::unwrap_or_clone(art)))
+            };
+            match result {
+                Ok(art) => art,
+                Err(error) => {
+                    failure.replace(Some(error));
+                    None
+                }
+            }
+        };
+        let result = transfer(&reserve, &outline);
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => result.ok_or_else(|| self.row_effect_error()),
+        }
+    }
+
+    fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        let clip = clipping_text(node);
+        if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
+            self.check_outline_depth(clip, depth, inline_depth)?;
+        }
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
+        let mut outline = |child: &mut Arc<Node>| {
+            if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
+        };
+        if clip.is_some()
+            && depth.remaining > 0
+            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), &mut outline)?
+        {
+            *node = Arc::new(separated);
+            return Ok(());
+        }
+        let clip = node.clipping_path_index();
+        if node.children().is_some()
+            && let Some(children) = Arc::make_mut(node).children_mut()
+        {
+            for (_, child) in children.iter_mut().enumerate().filter(|(i, _)| clip != Some(*i)) {
+                outline(child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn place_instance(&self, node: &Node, name: &str, xf: Affine, depth: OutlineDepth, inline_depth: u32) -> Result<Option<Node>> {
+        let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
+        self.charge_copy(&symbol.art)?;
+        let mut painted = vectorcraft_render::instance_art(&symbol.art, node);
+        painted.visible = true;
+        cancel::check()?;
+        let sheared = vectorcraft_doc::orient::has_shear(xf);
+        let (mut placed, paths) = if let Some(slice) = self.symbols.slice_map(name, xf) {
+            let estimate = slice.most_placed_with(&painted, self.symbols);
+            if estimate > MAX_SYMBOL_NODES {
+                return Err(self.artwork_limit());
+            }
+            self.charge(usize::try_from(estimate).unwrap_or(usize::MAX))?;
+            slice.keeping_box_angle(sheared).place_with_clip_groups(&painted, self.symbols)
+        } else {
+            let sc = vectorcraft_doc::Scaling { keep_box_angle: sheared, ..Default::default() };
+            painted.transform(xf, sc);
+            (painted, Vec::new())
+        };
+        placed.visible = true;
+        let turn = if sheared { node.bbox_angle } else { vectorcraft_doc::orient::placed_turn(node.bbox_angle, xf) };
+        if turn != 0.0 {
+            placed.turn_boxes(turn);
+        }
+        let clip_groups = |root: &Node| -> HashSet<_> {
+            paths
+                .iter()
+                .filter_map(|path| path.iter().try_fold(root, |node, &i| Some(node.children()?.get(i)?.as_ref())))
+                .map(std::ptr::from_ref)
+                .collect()
+        };
+        let groups = clip_groups(&placed);
+        let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+            self.row_effects.transfer_instance(node, &mut placed, reserve, outline, &groups)
+        })?;
+        let mut placed = Arc::new(placed);
+        // Resolve identities after the placement's mutations. A clipping text split can shift
+        // child indices while keeping the original Arc of each child it visits.
+        let clip_groups = clip_groups(&placed);
+        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
+        // The instance's effects go on the group around its art.
+        let _shapes = effects::TypeOnOnePath::in_members_of(node);
+        self.outline(&mut placed, depth, inline_depth, &rows)?;
+        let mut group = Node::group(node.id, vec![placed]);
+        group.bbox_angle = node.bbox_angle;
+        Ok(Some(group))
+    }
+}
+
+/// A clipping text's glyph region and painted artwork must be processed separately.
+fn clipping_text(node: &Node) -> Option<&Node> {
+    let clip = node.clipping_path()?;
+    (clip.visible && clip.clips_as_type()).then_some(clip)
 }
 
 /// Leave guides out of `nodes`: guide paths (the renderer draws them; they never print) and ruler
@@ -135,34 +1017,111 @@ pub(crate) fn bitmap_notes(cmd: &str, doc: &Document, set: &PrintSettings) -> Re
     let printed = vectorcraft_pdf::printed_document(doc, set);
     let regions = vectorcraft_pdf::print_regions(&printed, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, &printed);
-    let lowest = regions
+    let resolutions = regions
         .iter()
         .map(|(_, r)| (outset(*r, bleed), placed_scale(&printed, set, *r)))
         .filter(|(area, _)| vectorcraft_pdf::prints_art_in(&printed, *area))
         .map(|(area, placed)| {
             let (x, y) = bitmap_scale(area, asked, placed);
-            (x / placed.0).min(y / placed.1) * 72.0
-        })
-        .reduce(f64::min);
+            (area, (x / placed.0).min(y / placed.1) * 72.0)
+        });
+    let lowest = lowest_printed_resolution(&printed, &printed, set, resolutions);
     Ok(capped_note(set, lowest).into_iter().collect())
+}
+
+/// The lowest capped resolution among regions with artwork on a selected sheet.
+fn lowest_printed_resolution(
+    source: &Document,
+    laid_out: &Document,
+    set: &PrintSettings,
+    resolutions: impl IntoIterator<Item = (Rect, f64)>,
+) -> Option<f64> {
+    let asked = set.advanced.bitmap_resolution;
+    let mut capped = resolutions.into_iter().filter(|(_, ppi)| asked > 0.0 && ppi.is_finite() && *ppi < asked - 1e-6).peekable();
+    capped.peek()?;
+    let pages = vectorcraft_pdf::preview(laid_out, set).ok().map(|pv| super::print::areas(&pv));
+    capped
+        .filter(|(area, _)| {
+            pages.as_ref().is_none_or(|pages| {
+                pages.iter().any(|page| {
+                    let intersection = area.intersect(*page);
+                    intersection.area() > 0.0 && vectorcraft_pdf::prints_art_in(source, intersection)
+                })
+            })
+        })
+        .map(|(_, ppi)| ppi)
+        .reduce(f64::min)
+}
+
+/// The options Print as Bitmap draws `doc` with.
+fn bitmap_options(doc: &Document, set: &PrintSettings, rich_black: bool) -> RenderOptions {
+    let anti_alias = if doc.raster_effects.anti_alias { AntiAlias::Art } else { AntiAlias::None };
+    RenderOptions {
+        skip_templates: true,
+        anti_alias,
+        rich_black,
+        overprint_preview: set.advanced.overprints == PrintOverprints::Simulate,
+        rasterize_bands: true,
+        ..Default::default()
+    }
+}
+
+/// Whether a printed part of a region could lose masked art or counts an image decode failure
+/// when drawn at the region's horizontal and vertical bitmap scales.
+fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool, pages: &[Rect]) -> Result<bool> {
+    let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
+    let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
+    let mut art = doc.clone();
+    drop_guides(&mut art.layers);
+    let opts = bitmap_options(doc, set, rich_black);
+    let ppi = bitmap_ppi(doc, set);
+    let mut renderer = vectorcraft_render::Renderer::new();
+    for (_, r) in regions {
+        cancel::check()?;
+        let area = outset(r, bleed);
+        let placed = placed_scale(doc, set, r);
+        let scale = bitmap_scale(area, ppi, placed);
+        if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
+            continue;
+        }
+        for &page in pages {
+            cancel::check()?;
+            let intersection = area.intersect(page);
+            if intersection.area() <= 0.0 {
+                continue;
+            }
+            let width = whole_pixels(intersection.width() * scale.0) as u32;
+            let height = whole_pixels(intersection.height() * scale.1) as u32;
+            let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-intersection.x0, -intersection.y0));
+            let failed = vectorcraft_render::decode_failures();
+            renderer.render(&art, width, height, view, &opts);
+            cancel::check()?;
+            if vectorcraft_render::decode_failures() > failed {
+                return Ok(true);
+            }
+            // Check the mask within the raster if the sheet draw does not detect a decode failure.
+            if mask_drops_on(doc, art.layers.iter().map(Arc::as_ref), intersection, area, scale, &opts)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
 /// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
-/// where nothing is drawn get none. Also the lowest resolution an image prints at (ppi), `None`
-/// without images.
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Option<f64>)> {
+/// where nothing is drawn get none. Also the region and resolution of each image (ppi).
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>)> {
     let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
     let ppi = bitmap_ppi(doc, set);
     let mut art = doc.clone();
     drop_guides(&mut art.layers);
-    let anti_alias = if doc.raster_effects.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    let opts = RenderOptions { skip_templates: true, anti_alias, rich_black, ..Default::default() };
+    let opts = bitmap_options(doc, set, rich_black);
     let mut out = doc.clone();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];
-    let mut lowest: Option<f64> = None;
+    let mut resolutions = vec![];
     for (_, r) in regions {
         let area = outset(r, bleed);
         let placed = placed_scale(doc, set, r);
@@ -184,12 +1143,39 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         let image = ImageObject { key, width: img.width, height: img.height, xf, link: None, placement: Default::default(), pixels: None };
         images.push(Arc::new(Node::new(out.alloc_id(), NodeKind::Image(Box::new(image)))));
         let printed_ppi = (scale.0 / placed.0).min(scale.1 / placed.1) * 72.0;
-        lowest = Some(lowest.map_or(printed_ppi, |l| l.min(printed_ppi)));
+        resolutions.push((area, printed_ppi));
     }
     let mut layer = Node::layer(out.alloc_id(), "Bitmap", LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = images;
     }
     out.layers = vec![Arc::new(layer)];
-    Ok((out, lowest))
+    Ok((out, resolutions))
+}
+
+#[cfg(test)]
+#[test]
+fn bitmap_resolution_note_only_counts_art_on_selected_tiles() {
+    use serde_json::json;
+
+    let mut session = crate::Session::new();
+    session.execute("file.new", &json!({"width": 9000, "height": 2})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 8990, "y": 0, "width": 10, "height": 2})).unwrap();
+    let settings = json!({
+        "scaling": "tileFull", "autoRotate": false,
+        "advanced": {"printAsBitmap": true, "bitmapResolution": 600}
+    });
+    let all = session.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let last_tile = all["tiles"][0]["tiles"].as_array().unwrap().len();
+    assert!(last_tile > 1);
+    for (tile, expected) in [(1, false), (last_tile, true)] {
+        let mut settings = settings.clone();
+        settings["tileRange"] = json!(tile.to_string());
+        for command in ["print.preview", "file.print"] {
+            let result = session.execute(command, &json!({"settings": settings})).unwrap();
+            let capped =
+                result["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().starts_with("Print as Bitmap prints at"));
+            assert_eq!(capped, expected, "{command}, tile {tile}");
+        }
+    }
 }

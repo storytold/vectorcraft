@@ -3,80 +3,32 @@
 //! in the background reaches the documents once it ends.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::packs::{self, Backend, Cancel, Pack};
 use crate::*;
 
-/// Tests that set the process-wide packs backend take turns.
-fn packs_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
+include!("support/packs.rs");
 
-/// Puts the process back to no packs and no background installs when dropped, also when the test
-/// panicked: the jobs still running are cancelled and waited for, so none outlives its test. Then
-/// it deletes the test's folder.
-struct Reset(PathBuf);
-
-impl Drop for Reset {
-    fn drop(&mut self) {
-        while packs::busy() {
-            for (locale, _, _) in packs::status().installing {
-                packs::cancel(&locale);
-            }
-            packs::cancel("");
-            std::thread::yield_now();
-        }
-        packs::run_in_background(false);
-        packs::set_backend(None);
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A new folder for one test.
-fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vc-packs-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
-/// Writes a small Dutch pack into `packs/nl`, laid out as the font store unpacks one.
-fn write_dutch_pack(packs: &Path) {
-    let dir = packs.join("nl");
+/// Writes a small Swedish pack with patterns into `packs/sv`. Its words are made up: VectorCraft has
+/// no break points of its own in Swedish, so any it uses come from the pack.
+fn write_swedish_pack(packs: &Path) {
+    let dir = packs.join("sv");
     std::fs::create_dir_all(dir.join("LICENCES")).unwrap();
-    std::fs::write(dir.join("pack.toml"), "locale = \"nl\"\nname = \"Nederlands (test)\"\nlicence = \"MIT\"\n").unwrap();
+    std::fs::write(dir.join("pack.toml"), "locale = \"sv\"\nname = \"Svenska (test)\"\nlicence = \"MIT\"\n").unwrap();
     std::fs::write(dir.join("LICENCES").join("COPYING"), "Test licence text.").unwrap();
-    std::fs::write(dir.join("spelling.aff"), "SET UTF-8\nTRY esianrtolducgmphbykfvwjzxq\n").unwrap();
-    std::fs::write(dir.join("spelling.dic"), "5\nhet\nhuis\nen\nde\nfiets\n").unwrap();
-}
-
-/// A session with a new document holding Dutch point type with one misspelt word, `fietz`.
-fn dutch_session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Het huis en de fietz"})).unwrap()["id"].clone();
-    s.execute("text.setFormat", &json!({"ids": [id], "language": "Dutch"})).unwrap();
-    s
-}
-
-/// The unknown words a check lists, as (word, lang).
-fn unknown(s: &mut Session) -> Vec<(String, String)> {
-    let r = s.execute("text.spelling.check", &json!({})).unwrap();
-    r["words"].as_array().unwrap().iter().map(|w| (w["word"].as_str().unwrap().into(), w["lang"].as_str().unwrap().into())).collect()
-}
-
-fn installed_locales(s: &mut Session) -> Vec<String> {
-    let r = s.execute("proof.packs", &json!({})).unwrap();
-    r["installed"].as_array().unwrap().iter().map(|p| p["locale"].as_str().unwrap().to_string()).collect()
+    std::fs::write(dir.join("spelling.aff"), "SET UTF-8\n").unwrap();
+    std::fs::write(dir.join("spelling.dic"), "1\nhuizenblok\n").unwrap();
+    std::fs::write(dir.join("hyphenation.pat"), "hui1zen1blok\n").unwrap();
 }
 
 #[test]
 fn a_pack_in_the_font_store_checks_its_language_until_it_is_removed() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::a_pack_in_the_font_store_checks_its_language_until_it_is_removed") {
+        return;
+    }
     let root = folder("store");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();
@@ -97,260 +49,446 @@ fn a_pack_in_the_font_store_checks_its_language_until_it_is_removed() {
     assert!(s.execute("proof.removePack", &json!({"locale": "nl"})).is_err(), "no longer installed");
 }
 
-/// A stand-in for the font store: it lists a Dutch pack and installs it by writing its files.
-struct Fake {
-    dir: PathBuf,
-    downloads: bool,
-    /// While set, an install waits until it is cleared.
-    hold: AtomicBool,
+/// Writes a small Portuguese pack into `packs/<locale>` that knows one `word` and has one hyphenation
+/// `pattern`.
+fn write_portuguese_pack(packs: &Path, locale: &str, word: &str, pattern: &str) {
+    let dir = packs.join(locale);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pack.toml"), format!("locale = \"{locale}\"\nname = \"Portuguese (test)\"\nlicence = \"MIT\"\n")).unwrap();
+    std::fs::write(dir.join("spelling.aff"), "SET UTF-8\n").unwrap();
+    std::fs::write(dir.join("spelling.dic"), format!("1\n{word}\n")).unwrap();
+    std::fs::write(dir.join("hyphenation.pat"), format!("{pattern}\n")).unwrap();
 }
 
-impl Backend for Fake {
-    fn packs_dir(&self) -> PathBuf {
-        self.dir.clone()
-    }
-
-    fn downloads_on(&self) -> bool {
-        self.downloads
-    }
-
-    fn cached_index(&self) -> Vec<Pack> {
-        let nl = Pack {
-            locale: "nl".into(),
-            name: "Nederlands".into(),
-            size: 2,
-            licence: "MIT".into(),
-            class: "Embeddable".into(),
-            spelling: true,
-            hyphenation: false,
-        };
-        vec![nl]
-    }
-
-    fn fetch_index(&self, _: &Cancel) -> std::result::Result<Vec<Pack>, String> {
-        Ok(self.cached_index())
-    }
-
-    fn install(&self, locale: &str, cancel: &Cancel, progress: &mut dyn FnMut(u64, u64)) -> std::result::Result<(), String> {
-        progress(1, 2);
-        while self.hold.load(Ordering::Relaxed) {
-            if cancel.is_cancelled() {
-                return Err("cancelled".into());
-            }
-            std::thread::yield_now();
-        }
-        // The index lists only Dutch, which `packs::install` checks first.
-        if locale != "nl" {
-            return Err(format!("asked to install {locale}"));
-        }
-        write_dutch_pack(&self.dir);
-        Ok(())
-    }
-
-    fn remove(&self, locale: &str) -> std::result::Result<(), String> {
-        std::fs::remove_dir_all(self.dir.join(locale)).map_err(|e| e.to_string())
-    }
-}
-
-fn error(s: &mut Session, id: &str, p: Value) -> String {
-    s.execute(id, &p).unwrap_err().to_string()
-}
-
-#[test]
-fn an_install_needs_downloads_on_and_a_pack_the_index_lists() {
-    let _turn = packs_lock();
-    let root = folder("fake");
-    let _reset = Reset(root.clone());
-    let mut s = dutch_session();
-    assert!(error(&mut s, "proof.installPack", json!({"locale": "nl"})).contains("aren't available"), "no store, no packs");
-    packs::set_backend(Some(Arc::new(Fake { dir: root.clone(), downloads: false, hold: AtomicBool::new(false) })));
-    assert!(error(&mut s, "proof.installPack", json!({"locale": "nl"})).contains("downloading is turned off"));
-    assert!(error(&mut s, "proof.packs", json!({"refresh": true})).contains("downloading is turned off"));
-    assert!(installed_locales(&mut s).is_empty(), "nothing installed");
-    packs::set_backend(Some(Arc::new(Fake { dir: root.clone(), downloads: true, hold: AtomicBool::new(false) })));
-    for bad in [json!({}), json!({"locale": ""}), json!({"locale": "../nl"}), json!({"locale": 5})] {
-        assert!(s.execute("proof.installPack", &bad).is_err(), "{bad} is refused");
-    }
-    assert!(!root.exists(), "a refused locale writes nothing");
-    assert!(error(&mut s, "proof.installPack", json!({"locale": "fy"})).contains("no Language pack for fy"));
-    assert!(s.execute("proof.packs", &json!({})).unwrap()["errors"]["fy"].is_string(), "the failure is reported");
-    let before = s.doc().unwrap().revision;
-    assert!(error(&mut s, "proof.installPack", json!({"locale": "nl_NL"})).contains("no Language pack for nl-nl"), "nl_NL reads as nl-nl");
-    assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["installed"], true);
-    assert!(s.doc().unwrap().revision > before, "the document is laid out again");
-    assert_eq!(unknown(&mut s), [("fietz".to_string(), "nl".to_string())]);
-    let listed = s.execute("proof.packs", &json!({})).unwrap();
-    assert_eq!(listed["packs"][0]["installed"], true);
-}
-
-#[test]
-fn an_install_in_the_background_reaches_the_documents_when_it_ends() {
-    let _turn = packs_lock();
-    let root = folder("background");
-    let _reset = Reset(root.clone());
-    let mut s = dutch_session();
-    let without = unknown(&mut s);
-    let fake = Arc::new(Fake { dir: root.clone(), downloads: true, hold: AtomicBool::new(true) });
-    packs::set_backend(Some(fake.clone()));
-    packs::run_in_background(true);
-    assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["started"], true);
-    assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["started"], true, "asked again, it is the same install");
-    let listed = s.execute("proof.packs", &json!({})).unwrap();
-    assert_eq!(listed["installing"][0]["locale"], "nl");
-    assert!(error(&mut s, "proof.removePack", json!({"locale": "nl"})).contains("still installing"));
-    assert_eq!(unknown(&mut s), without, "not used before it is installed");
-    let before = s.doc().unwrap().revision;
-    fake.hold.store(false, Ordering::Relaxed);
-    while s.poll_language_packs() {
-        std::thread::yield_now();
-    }
-    s.poll_language_packs();
-    assert!(s.doc().unwrap().revision > before, "the document is laid out again");
-    assert_eq!(unknown(&mut s), [("fietz".to_string(), "nl".to_string())]);
-}
-
-#[test]
-fn a_cancelled_background_install_installs_nothing() {
-    let _turn = packs_lock();
-    let root = folder("cancel");
-    let _reset = Reset(root.clone());
-    let mut s = dutch_session();
-    packs::set_backend(Some(Arc::new(Fake { dir: root.clone(), downloads: true, hold: AtomicBool::new(true) })));
-    packs::run_in_background(true);
-    assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["started"], true);
-    packs::cancel("nl");
-    while packs::busy() {
-        std::thread::yield_now();
-    }
-    assert!(installed_locales(&mut s).is_empty());
-    assert!(s.execute("proof.packs", &json!({})).unwrap()["errors"]["nl"].as_str().unwrap_or_default().contains("cancelled"));
-}
-
-/// A caller confined to automation roots lists the packs but can't fetch, install or remove them:
-/// the store they are written into is outside its roots.
-#[test]
-fn a_confined_caller_lists_packs_but_cannot_change_them() {
-    let _turn = packs_lock();
-    let root = folder("confined");
-    let _reset = Reset(root.clone());
-    let roots_dir = folder("confined-roots");
-    std::fs::create_dir_all(&roots_dir).unwrap();
-    let mut s = dutch_session();
-    write_dutch_pack(&root);
-    packs::set_backend(Some(Arc::new(Fake { dir: root.clone(), downloads: true, hold: AtomicBool::new(false) })));
-    let roots = crate::file_access::AutomationRoots::new(&[roots_dir.as_path()], &[roots_dir.as_path()]).unwrap();
-    let mut confined = |cmd: &str, p: Value| crate::file_access::confine(roots.as_ref(), || s.execute(cmd, &p)).map_err(|e| e.to_string());
-    for (cmd, p) in
-        [("proof.installPack", json!({"locale": "nl"})), ("proof.removePack", json!({"locale": "nl"})), ("proof.packs", json!({"refresh": true}))]
-    {
-        let e = confined(cmd, p).unwrap_err();
-        assert!(e.contains("automation path rejected"), "{cmd}: {e}");
-    }
-    assert_eq!(confined("proof.packs", json!({})).unwrap()["installed"][0]["locale"], "nl", "listing is allowed");
-    assert!(root.join("nl").join("pack.toml").exists(), "the pack is still there");
-    let _ = std::fs::remove_dir_all(&roots_dir);
-}
-
-/// A script's rollback cannot put back what an install writes into the shared font store, so a
-/// script cannot run the pack commands.
-#[test]
-fn a_script_cannot_install_a_pack() {
-    let _turn = packs_lock();
-    let root = folder("script");
-    let _reset = Reset(root.clone());
-    let mut s = dutch_session();
-    packs::set_backend(Some(Arc::new(Fake { dir: root.clone(), downloads: true, hold: AtomicBool::new(false) })));
-    let e = error(&mut s, "script.run", json!({"source": "vc.run('proof.installPack', {locale: 'nl'});", "name": "t.js"}));
-    assert!(e.contains("a script cannot run `proof.installPack`"), "{e}");
-    assert!(installed_locales(&mut s).is_empty(), "nothing installed");
-    assert_eq!(s.execute("proof.installPack", &json!({"locale": "nl"})).unwrap()["installed"], true, "outside a script it installs");
-}
-
-/// A backend that only lists `packs` (the index fetched last), for what the missing-pack bar offers.
-struct Listing {
-    dir: PathBuf,
-    packs: Vec<Pack>,
-}
-
-impl Backend for Listing {
-    fn packs_dir(&self) -> PathBuf {
-        self.dir.clone()
-    }
-
-    fn downloads_on(&self) -> bool {
-        false
-    }
-
-    fn cached_index(&self) -> Vec<Pack> {
-        self.packs.clone()
-    }
-
-    fn fetch_index(&self, _: &Cancel) -> std::result::Result<Vec<Pack>, String> {
-        Err("downloading is off".into())
-    }
-
-    fn install(&self, _: &str, _: &Cancel, _: &mut dyn FnMut(u64, u64)) -> std::result::Result<(), String> {
-        Err("downloading is off".into())
-    }
-
-    fn remove(&self, _: &str) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
-
-fn pack(locale: &str) -> Pack {
+fn listed_pack(locale: &str) -> Pack {
     Pack { locale: locale.into(), name: locale.into(), size: 1, licence: "MIT".into(), class: "Embeddable".into(), spelling: true, hyphenation: true }
 }
 
-/// `proof.packs`'s `missing`, as (lang, locale).
-fn missing(s: &mut Session) -> Vec<(String, Value)> {
-    let r = s.execute("proof.packs", &json!({})).unwrap();
-    r["missing"].as_array().unwrap().iter().map(|m| (m["lang"].as_str().unwrap().to_string(), m["locale"].clone())).collect()
+/// The pack offered for a tag is the one craft-proof reads the tag from: Brazil's for Portuguese with
+/// no region, Portugal's where Portuguese is written as in Portugal, and Switzerland's for the German
+/// of Liechtenstein. A pack listed under the tag itself comes first.
+#[test]
+fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
+    let index = ["de", "de-at", "de-ch", "es", "es-ar", "es-mx", "pt-br", "pt-pt", "sr", "sr-latn"].map(listed_pack);
+    let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.as_str());
+    for (tag, locale) in [
+        ("pt", "pt-br"),
+        ("PT", "pt-br"),
+        ("pt-US", "pt-br"),
+        ("por", "pt-br"),
+        ("pt-BR", "pt-br"),
+        ("pt-PT", "pt-pt"),
+        ("pt-AO", "pt-pt"),
+        ("pt_MZ", "pt-pt"),
+        ("por-PT", "pt-pt"),
+        ("de", "de"),
+        ("de-AT", "de-at"),
+        ("de-CH", "de-ch"),
+        ("de-LI", "de-ch"),
+        ("de-LU", "de"),
+        ("deu", "de"),
+        ("deu-AT", "de-at"),
+        ("de_AT.UTF-8", "de-at"),
+        ("deu_AT.UTF-8", "de-at"),
+        ("de_AT@euro", "de-at"),
+        ("pt@br", "pt-br"),
+        ("sr@latin", "sr-latn"),
+        ("es-419", "es"),
+        ("spa-MX", "es-mx"),
+        ("spa-Latn-MX", "es-mx"),
+        ("spa_MX.UTF-8", "es-mx"),
+        ("es-Latn-MX", "es-mx"),
+        ("es-Latn-AR", "es-ar"),
+        ("spa-Latn-AR", "es-ar"),
+        ("de-Latn-AT", "de-at"),
+        ("de-x-at", "de"),
+        ("es-UY", "es"),
+        ("spa", "es"),
+        ("sr-RS", "sr"),
+        ("sr-Latn-RS", "sr-latn"),
+    ] {
+        assert_eq!(found(tag), Some(locale), "{tag}");
+    }
+    for tag in ["en", "eng", "zxx", "fy", "no", ""] {
+        assert_eq!(found(tag), None, "{tag}");
+    }
+    let own = ["pt", "pt-ao", "pt-br", "pt-pt"].map(listed_pack);
+    for (tag, locale) in [("pt", "pt"), ("pt-AO", "pt-ao"), ("pt-BR", "pt-br"), ("pt-PT", "pt-pt")] {
+        assert_eq!(packs::pack_for_tag(tag, &own).map(|p| p.locale.as_str()), Some(locale), "{tag}: a pack of its own");
+    }
+    let script = ["es-latn", "es-mx", "es-uy"].map(listed_pack);
+    for (tag, locale) in [("es-Latn-MX", "es-mx"), ("spa-Latn-UY", "es-uy"), ("es-Latn-AR", "es-latn")] {
+        assert_eq!(packs::pack_for_tag(tag, &script).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region before the script");
+    }
+    let variant = ["de", "de-at", "de-latn-1996", "es", "es-ar", "es-latn", "es-latn-tradnl"].map(listed_pack);
+    for (tag, locale) in [
+        ("es-Latn-AR-tradnl", "es-latn-tradnl"),
+        ("spa-Latn-AR-tradnl", "es-latn-tradnl"),
+        ("de-Latn-AT-1996", "de-latn-1996"),
+        ("es-Latn-AR-abcde", "es-ar"),
+        ("es-Latn-AR-u-ca-gregory", "es-ar"),
+        ("es-Latn-AR", "es-ar"),
+    ] {
+        assert_eq!(packs::pack_for_tag(tag, &variant).map(|p| p.locale.as_str()), Some(locale), "{tag}: the variant, the region, the script");
+    }
+    let three_letter = ["spa-latn", "es-ar"].map(listed_pack);
+    for (tag, locale) in [("spa-Latn-AR-tradnl", "es-ar"), ("spa-Latn-AR", "es-ar"), ("spa-Latn", "spa-latn")] {
+        assert_eq!(packs::pack_for_tag(tag, &three_letter).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region under either code");
+    }
+    let portugal_only = [listed_pack("pt-pt")];
+    for (tag, locale) in [("pt", Some("pt-pt")), ("por", Some("pt-pt")), ("pt-BR", None)] {
+        assert_eq!(packs::pack_for_tag(tag, &portugal_only).map(|p| p.locale.as_str()), locale, "{tag}: Brazil's pack is not listed");
+    }
 }
 
-/// The missing-pack bar offers the languages of the document's type that have no dictionary: a
-/// pack the index lists, or, before the index was ever fetched, the language alone; never one the
-/// fetched index has no pack for, nor English.
+/// Spanish under its three-letter code breaks at the points of the pack it is offered, which Spanish
+/// under `es` does not read.
 #[test]
-fn the_languages_with_no_dictionary_are_offered_their_pack() {
-    let _turn = packs_lock();
-    let root = folder("missing");
+fn a_three_letter_code_needs_its_pack_to_hyphenate() {
+    let mexico = listed_pack("es-mx");
+    assert!(packs::needs_pack_to_hyphenate("spa-MX", Some(&mexico)));
+    assert!(!packs::needs_pack_to_hyphenate("spa-MX", Some(&Pack { hyphenation: false, ..mexico.clone() })), "a pack without patterns");
+    assert!(!packs::needs_pack_to_hyphenate("es-MX", Some(&mexico)), "VectorCraft's own patterns");
+}
+
+/// The list of offers holds sixteen. A region of Portuguese that comes after them is still offered when
+/// plain Portuguese is among them, which leaves the list for it.
+#[test]
+fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
+    if !crate::tests::in_own_process("tests::packs::a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese") {
+        return;
+    }
+    let root = folder("portuguese-limit");
     let _reset = Reset(root.clone());
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "The house"})).unwrap();
-    // Konkani: no system has a Hunspell dictionary for it, so the check can't depend on the machine.
-    let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "घर"})).unwrap()["id"].clone();
-    s.execute("text.setFormat", &json!({"ids": [id], "language": "Konkani"})).unwrap();
-    assert!(missing(&mut s).is_empty(), "no store, nothing to offer");
-    let listing = |packs: Vec<Pack>| Some(Arc::new(Listing { dir: root.clone(), packs }) as Arc<dyn Backend>);
-    packs::set_backend(listing(vec![]));
-    assert_eq!(missing(&mut s), [("kok".to_string(), Value::Null)], "before the first fetch, the language alone");
-    packs::set_backend(listing(vec![pack("nl"), pack("kok")]));
-    assert_eq!(missing(&mut s), [("kok".to_string(), json!("kok"))], "the pack the index lists");
-    packs::set_backend(listing(vec![pack("nl")]));
-    assert!(missing(&mut s).is_empty(), "the index has no pack for it");
+    // Private-use codes: no system has a dictionary for them.
+    let others: Vec<String> = ('a'..='q').map(|c| format!("qa{c}")).collect();
+    let index = others.iter().map(String::as_str).chain(["pt-br", "pt-pt"]).map(listed_pack).collect::<Vec<_>>();
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index })));
+    let offered = |tags: &[&str]| packs::missing_of(tags.iter().copied()).into_iter().map(|m| m.tag).collect::<Vec<_>>();
+    // A Hunspell dictionary that the system has serves its language without a pack.
+    let without_system = |tag: &'static str| craft_proof::missing_dictionary(Some(tag)).map(|_| tag);
+    for count in [15, 17] {
+        let others: Vec<&str> = others.iter().take(count).map(String::as_str).collect();
+        let offered_with = |last: Option<&'static str>| {
+            let tags: Vec<&str> = std::iter::once("pt").chain(others.iter().copied()).chain(last).collect();
+            offered(&tags)
+        };
+        let plain: Vec<&str> = without_system("pt").into_iter().chain(others.iter().copied()).take(16).collect();
+        assert_eq!(offered_with(None), plain, "no region after {count} others");
+        let room = 16 - usize::from(without_system("pt").is_some());
+        for region in ["pt-PT", "pt-BR"] {
+            let before = others.iter().copied().take(room);
+            let expected = without_system(region).map_or_else(|| plain.clone(), |region| before.chain([region]).take(16).collect());
+            assert_eq!(offered_with(Some(region)), expected, "{region} after {count} others");
+        }
+    }
+    // Before the first fetch no pack is known, so each of these tags is an offer of its own.
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
+    let first: Vec<&str> = ["pt", "por"].into_iter().chain(others.iter().take(14).map(String::as_str)).collect();
+    let both_regions = offered(&[first.as_slice(), &["pt-PT", "pt-BR"]].concat());
+    for region in ["pt-PT", "pt-BR"] {
+        assert_eq!(both_regions.iter().any(|tag| tag == region), without_system(region).is_some(), "{region} before the first fetch");
+    }
 }
 
-/// A pack is found for a tag's region and variant forms (`sr-Latn-RS` is `sr-latn`'s, `nl-BE`
-/// is `nl`'s), not for English.
+/// Type in Portuguese with no region is offered Brazil's pack, once for `pt` and `pt-BR`, and after
+/// the pack of a region that other type names. Either installed pack serves it, so nothing more is
+/// offered then. With both installed, it is spelled and hyphenated with Brazil's, and type of Angola
+/// with Portugal's.
 #[test]
-fn a_tag_finds_its_pack_without_its_region() {
-    let index = [pack("nl"), pack("sr-latn"), pack("ca-valencia"), pack("pt-pt")];
-    let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.clone());
-    assert_eq!(found("nl-BE").as_deref(), Some("nl"));
-    assert_eq!(found("sr-Latn-RS").as_deref(), Some("sr-latn"));
-    assert_eq!(found("ca-ES-valencia").as_deref(), Some("ca-valencia"));
-    assert_eq!(found("pt_PT").as_deref(), Some("pt-pt"));
-    assert_eq!(found("en-NL"), None);
-    assert_eq!(found("fy"), None);
+fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
+    use craft_proof::ProofLang;
+
+    if !crate::tests::in_own_process("tests::packs::portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack") {
+        return;
+    }
+    let root = folder("portuguese");
+    let _reset = Reset(root.clone());
+    let index = ["pt-br", "pt-pt", "qaa"].map(listed_pack);
+    let read_packs = || packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index.to_vec() })));
+    let offered = |tags: &[&str]| {
+        let missing = packs::missing_of(tags.iter().copied());
+        missing.into_iter().map(|m| (m.tag, m.pack.map(|p| p.locale))).collect::<Vec<_>>()
+    };
+    // A Hunspell dictionary that the system has serves its language without a pack.
+    let without_system = |rows: &[(&str, Option<&str>)]| {
+        let missing = rows.iter().filter(|(tag, _)| craft_proof::missing_dictionary(Some(*tag)).is_some());
+        missing.map(|(tag, locale)| (tag.to_string(), locale.map(str::to_string))).collect::<Vec<_>>()
+    };
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
+    assert_eq!(offered(&["pt", "pt-PT"]), without_system(&[("pt-PT", None), ("pt", None)]), "before the first fetch");
+    read_packs();
+    assert_eq!(offered(&["pt", "por"]), without_system(&[("pt", Some("pt-br"))]), "no region");
+    let both = without_system(&[("pt-PT", Some("pt-pt")), ("pt", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", "pt-PT"]), both, "Portugal's pack first");
+    for plain in ["pt-x-br", "pt-a-br", "pt-u-br", "pt_US_br", "pt@br", "pt.UTF-8@br"] {
+        let portugal_first = without_system(&[("pt-PT", Some("pt-pt")), (plain, Some("pt-br"))]);
+        assert_eq!(offered(&[plain, "pt-PT"]), portugal_first, "{plain} does not name Brazil as its region");
+    }
+    assert_eq!(offered(&["pt", "pt-u-br", "pt-PT"]), both, "an extension does not take the place of pt");
+    let in_document_order = without_system(&[("pt-PT", Some("pt-pt")), ("pt-BR", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", "pt-PT", "pt-BR"]), in_document_order, "the regions keep the order of the type");
+    let spaced = without_system(&[(" pt-PT ", Some("pt-pt")), ("pt", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", " pt-PT "]), spaced, "spaces around the tag");
+    for brazil in [" pt-BR ", "pt_BR.UTF-8", "pt-Latn-BR", "pt-BR-u-ca-gregory"] {
+        let in_place = without_system(&[(brazil, Some("pt-br")), ("pt-PT", Some("pt-pt"))]);
+        assert_eq!(offered(&["pt", brazil, "pt-PT"]), in_place, "{brazil} names Brazil");
+    }
+    let regions = without_system(&[("pt-BR", Some("pt-br")), ("pt-AO", Some("pt-pt"))]);
+    assert_eq!(offered(&["pt", "pt-BR", "pt-AO"]), regions, "each pack once");
+    let brazil_first = without_system(&[("por-BR", Some("pt-br")), ("pt-PT", Some("pt-pt"))]);
+    assert_eq!(offered(&["por-BR", "pt-PT"]), brazil_first, "por-BR names its region");
+    // A private-use code: no system has a dictionary for it.
+    let in_order = without_system(&[("pt", Some("pt-br")), ("qaa", Some("qaa"))]);
+    assert_eq!(offered(&["pt", "qaa"]), in_order, "before another language that comes later");
+
+    write_portuguese_pack(&root, "pt-pt", "facto", "com1putador");
+    read_packs();
+    assert!(offered(&["pt"]).is_empty(), "Portugal's pack installed");
+    std::fs::remove_dir_all(root.join("pt-pt")).unwrap();
+    write_portuguese_pack(&root, "pt-br", "fato", "comp1utador");
+    read_packs();
+    assert!(offered(&["pt"]).is_empty(), "Brazil's pack installed");
+
+    write_portuguese_pack(&root, "pt-pt", "facto", "com1putador");
+    read_packs();
+    let open = vectorcraft_doc::HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    for (tag, known, other, point) in
+        [("pt", "fato", "facto", 4), ("pt-BR", "fato", "facto", 4), ("pt-PT", "facto", "fato", 3), ("pt-AO", "facto", "fato", 3)]
+    {
+        let marked = |word: &str| craft_proof::check_spelling_in(word, ProofLang::from_tag(Some(tag))).len();
+        assert_eq!((marked(known), marked(other)), (0, 1), "{tag}: spelling");
+        let points = vectorcraft_text::hyphen::hyphen_points_for_language("computador", &open, Some(tag));
+        assert_eq!(points, [point], "{tag}: hyphenation");
+    }
+}
+
+/// Swedish area type on screen breaks a line at the pack's point once the pack is installed, and stops
+/// once it is removed: a renderer that drew it before draws what a new one does, both times.
+#[test]
+fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
+    if !crate::tests::in_own_process("tests::packs::hyphenated_type_is_laid_out_again_when_its_pack_changes") {
+        return;
+    }
+    let root = folder("hyphenation");
+    let _reset = Reset(root.clone());
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok", "size": 24, "area": {"width": 128, "height": 150}}));
+    let id = made.unwrap()["id"].clone();
+    s.execute("text.setFormat", &json!({"ids": [id], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let region = craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0);
+    let fresh = |s: &Session| vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, true).pixels;
+    let store = packs::font_store_in(root.clone());
+    packs::set_backend(Some(store.clone()));
+    let mut kept = vectorcraft_render::Renderer::new();
+    let mut drawn = |s: &Session| kept.render_region(&s.doc().unwrap().doc, region, 1.0, true).pixels;
+    let without = drawn(&s);
+    assert_eq!(without, fresh(&s));
+    // A pack another Craft app installed.
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store));
+    let hyphenated = drawn(&s);
+    assert_ne!(hyphenated, without, "the pack's break is on screen");
+    assert_eq!(hyphenated, fresh(&s), "as a new renderer draws it");
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
+    assert_eq!(drawn(&s), without, "the word is whole again");
+}
+
+/// The first part of a word at the start of the second frame moves up into the free line at the end
+/// of the first when a pack lets the word break, though no frame's own text wraps another way.
+/// Without the pack the word is whole again. When laying the document out with the pack failed, the
+/// word moves at the next change of the fonts.
+#[test]
+fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
+    if !crate::tests::in_own_process("tests::packs::a_word_at_a_frame_boundary_moves_when_its_pack_changes") {
+        return;
+    }
+    let root = folder("thread-boundary");
+    let _reset = Reset(root.clone());
+    let store = packs::font_store_in(root.clone());
+    packs::set_backend(Some(store.clone()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    // One line of 24 pt type fits the first frame, and the whole word fits the second.
+    let made = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok", "size": 24, "area": {"width": 128, "height": 40}}));
+    let first = made.unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 128, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "no pack");
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store.clone()));
+    s.poll_language_packs();
+    assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"]);
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "the pack removed");
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store));
+    let st = s.doc_mut().unwrap();
+    st.measuring_failed(st.doc.clone(), crate::cmd::fonts::generation());
+    crate::cmd::fonts::fonts_changed();
+    let written = s.with_layout_now(|s| frames(s, [first, second]));
+    assert_eq!(written, ["Het huizen", "blok"], "a copy laid out to be written after a layout that failed");
+    assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "the open document stays as it was");
+    s.poll_fonts();
+    assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"], "after a layout that failed");
+}
+
+/// A Sanskrit word breaks between two linked frames with no pack. A pack that lists the word as one
+/// that never breaks moves it whole into the second frame, until the pack is removed.
+#[test]
+fn a_sanskrit_word_moves_between_frames_when_a_pack_lists_it_as_an_exception() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    if !crate::tests::in_own_process("tests::packs::a_sanskrit_word_moves_between_frames_when_a_pack_lists_it_as_an_exception") {
+        return;
+    }
+    let root = folder("thread-exception");
+    let _reset = Reset(root.clone());
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let store = packs::font_store_in(root.clone());
+    packs::set_backend(Some(store.clone()));
+    let word = "किकिकिकि";
+    let text = format!("Het {word}");
+    // The first frame takes one line with half of the word and its hyphen, in whichever font has the letters.
+    let width = |text: &str| {
+        let style = CharStyle { size: 24.0, ..CharStyle::default() };
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject::point(craft_geom::Point::ZERO, text, style));
+        laid.glyphs.iter().map(|g| g.advance).sum::<f64>()
+    };
+    let (half, whole) = (width("Het किकि"), width(&text));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    let area = json!({"width": (half + whole) / 2.0, "height": 40});
+    let first = s.execute("text.create", &json!({"x": 10, "y": 10, "text": text, "size": 24, "area": area})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Sanskrit", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": whole, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het किकि", "किकि"], "no pack");
+    let dir = store.packs_dir().join("sa");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pack.toml"), "locale = \"sa\"\nname = \"Sanskrit (test)\"\nlicence = \"MIT\"\n").unwrap();
+    std::fs::write(dir.join("hyphenation.pat"), format!("\\hyphenation{{{word}}}\nक1ख\n")).unwrap();
+    packs::set_backend(Some(store));
+    s.poll_language_packs();
+    assert_eq!(frames(&s, [first, second]), ["Het", word], "the pack's exception");
+    s.execute("proof.removePack", &json!({"locale": "sa"})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het किकि", "किकि"], "the pack removed");
+}
+
+/// A copy the fonts change under while it is laid out to be written is not marked as laid out in the
+/// new ones, so it is laid out again.
+#[test]
+fn a_copy_the_fonts_change_under_is_not_marked_as_laid_out_in_them() {
+    use crate::cmd::fonts::{fonts_changed, generation};
+
+    if !crate::tests::in_own_process("tests::packs::a_copy_the_fonts_change_under_is_not_marked_as_laid_out_in_them") {
+        return;
+    }
+    let mut doc = Arc::new(Document::new(200.0, 200.0));
+    Session::lay_out_copy(&mut doc, |doc| {
+        Arc::make_mut(doc).title = "laid out".into();
+        fonts_changed();
+        Ok(None)
+    });
+    assert_eq!(doc.title, "laid out");
+    assert_ne!(doc.type_measured.get(), 0, "it was laid out in the fonts before");
+    assert_ne!(doc.type_measured.get(), generation());
+}
+
+/// The text of each of the frames `ids`, without the space at its end.
+fn frames(s: &Session, ids: [u64; 2]) -> [String; 2] {
+    ids.map(|id| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text().trim().to_string(),
+        _ => panic!("not text"),
+    })
+}
+
+/// A story in two linked frames flows between them again when its pack changes: the pack's break
+/// makes room for two more words in the first frame. It is not an edit.
+#[test]
+fn a_story_in_linked_frames_flows_again_when_its_pack_changes() {
+    if !crate::tests::in_own_process("tests::packs::a_story_in_linked_frames_flows_again_when_its_pack_changes") {
+        return;
+    }
+    let root = folder("threads");
+    let _reset = Reset(root.clone());
+    let store = packs::font_store_in(root.clone());
+    packs::set_backend(Some(store.clone()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    // Two lines of 24 pt type fit the first frame.
+    let made =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok en de fiets", "size": 24, "area": {"width": 128, "height": 68}}));
+    let first = made.unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 128, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "en de fiets"], "no pack");
+    s.doc_mut().unwrap().mark_saved();
+    let steps = s.doc().unwrap().history.undo.len();
+    // A pack another Craft app installed.
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store));
+    s.poll_language_packs();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok en de", "fiets"], "Het huizen-, blok en de");
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "en de fiets"], "the pack removed");
+    let st = s.doc().unwrap();
+    assert!(!st.is_dirty(), "a saved document stays saved");
+    assert_eq!(st.history.undo.len(), steps, "no undo step");
+}
+
+/// Removing a pack while the Type tool types keeps the typing as its own undo step, and the caret
+/// follows its text into the second frame: what is typed next goes right after it.
+#[test]
+fn typing_goes_on_after_the_same_letter_when_a_pack_change_moves_it_to_another_frame() {
+    if !crate::tests::in_own_process("tests::packs::typing_goes_on_after_the_same_letter_when_a_pack_change_moves_it_to_another_frame") {
+        return;
+    }
+    let root = folder("typing");
+    let _reset = Reset(root.clone());
+    let store = packs::font_store_in(root.clone());
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    let made =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Het huizenblok en de fiets", "size": 24, "area": {"width": 128, "height": 68}}));
+    let first = made.unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [first], "language": "Swedish", "hyphenate": true, "composer": "singleLine"})).unwrap();
+    let second = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 128, "height": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok en de", "fiets"], "Het huizen-, blok en de");
+    s.execute("select.set", &json!({"ids": [first]})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let caret = "Het huizenblok en".len();
+    s.set_tool_option("textSelection", &json!({"editing": first, "anchor": caret, "caret": caret}));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.tool_text("i", ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the typing is its own undo step");
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "eni de fiets"], "the pack removed");
+    assert_eq!(s.tool_options()["editing"], second, "the Type tool edits the frame that holds the caret's text");
+    s.tool_text("l", ViewInfo::default()).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!(frames(&s, [first, second]), ["Het huizenblok", "enil de fiets"], "typed after the same letter");
 }
 
 /// Downloading is turned on in the shared store only by the app for the person's click
 /// (`packs::enable_downloads`); a backend that can't (a stand-in) refuses.
 #[test]
 fn the_persons_click_turns_downloading_on_in_the_shared_store() {
-    let _turn = packs_lock();
+    if !crate::tests::in_own_process("tests::packs::the_persons_click_turns_downloading_on_in_the_shared_store") {
+        return;
+    }
     let root = folder("consent");
     let _reset = Reset(root.clone());
     let mut s = dutch_session();

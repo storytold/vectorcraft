@@ -1,6 +1,5 @@
 //! File › Scripts › Check Script… (`ui.checkScript`): the report on a script written for the reference
-//! app, read without running it, in the framework's hosted report; File › Open of `.jsx`, `.jsxinc`
-//! and `.jsxbin` files.
+//! app, read without running it. File › Open and the script picker show the same report.
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -8,30 +7,13 @@ use vectorcraft_engine::Session;
 use super::picks::{poll, scripted};
 use crate::{VectorcraftApp, dialogs, io, menus};
 
-/// An app reading files from disk, whose window has a dialog host.
-fn app() -> VectorcraftApp {
-    let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    app.adopt_context(&crate::testing::ui_context());
-    app
-}
-
-/// The context of the app's window.
-fn window(app: &VectorcraftApp) -> egui::Context {
-    app.ui_ctx.clone().expect("the app's window")
-}
+include!("../tests/support/tests/script_check.rs");
 
 /// One headless frame of the app's dialog host.
 fn frame(app: &VectorcraftApp) {
     let host = app.dialogs().expect("the app has a dialog host");
     let mut out = window(app).run_ui(Default::default(), |ui| host.with(|h| h.run(ui)));
     out.textures_delta.clear();
-}
-
-/// Closes every open dialog as its Close button does.
-fn close_all(app: &VectorcraftApp) {
-    let ctx = window(app);
-    app.dialogs().unwrap().with(|h| h.open_dialogs().iter().for_each(|d| assert!(h.cancel_by_id(&ctx, d.id))));
 }
 
 /// A script with a little of everything the report shows.
@@ -45,22 +27,6 @@ const SCRIPT: &str = concat!(
     "if (x.typename == 'AcmeShape') {}\n",
     "var s = 'open;\n",
 );
-
-/// The fields of the open report: `lines` and `groups`.
-fn fields(app: &VectorcraftApp) -> Value {
-    let host = app.dialogs().expect("the app has a dialog host");
-    host.with(|h| h.open_dialogs().into_iter().find_map(|d| d.fields)).expect("the report is shown")
-}
-
-/// The report's groups. PLAN: assumed `json_fields()["groups"]` is `[{heading, notes}]`.
-fn groups(app: &VectorcraftApp) -> Vec<Value> {
-    fields(app)["groups"].as_array().cloned().unwrap_or_default()
-}
-
-/// The heading of the first group: the script's name.
-fn name(app: &VectorcraftApp) -> String {
-    groups(app).first().and_then(|g| g["heading"].as_str()).unwrap_or_default().to_string()
-}
 
 #[test]
 fn check_script_shows_the_report_and_copy_report_copies_it() {
@@ -100,6 +66,8 @@ fn each_kind_of_file_draws_its_verdict() {
         ("a.jsx", b"import a from 'a';\n".as_slice(), "module"),
         ("a.jsx", b"\0\0\0".as_slice(), "notText"),
         ("a.jsx", b"".as_slice(), "script"),
+        ("a.js", b"var color = 1;\n".as_slice(), "script"),
+        ("a.MJS", b"export default 1;\n".as_slice(), "module"),
     ] {
         let mut app = app();
         io::open_bytes(&mut app, name, bytes, None).unwrap();
@@ -149,7 +117,7 @@ fn file_open_of_a_script_checks_it_with_what_it_includes() {
     assert_eq!(requests.len(), 1);
     let filters: Vec<(&str, Vec<&str>)> =
         requests[0].filters.iter().map(|f| (f.name.as_str(), f.extensions.iter().map(String::as_str).collect())).collect();
-    assert_eq!(filters, [("Scripts", vec!["jsx", "jsxinc", "jsxbin"])]);
+    assert_eq!(filters, [("Scripts", vec!["js", "mjs", "jsx", "jsxinc", "jsxbin"])]);
     picker.answer(&[&path]);
     let ctx = window(&app);
     poll(&mut app, &ctx);
@@ -181,31 +149,9 @@ fn a_script_opens_at_once_where_documents_open_off_the_ui_thread() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Check Script… asks for its script through the picker, and acts on no document: the answer shows the
-/// report even when the document that was active closed meanwhile.
 #[test]
-fn check_script_asks_off_the_ui_thread_and_needs_no_document() {
-    let dir = std::env::temp_dir().join(format!("vc-ui-script-pick-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("picked.jsx");
-    std::fs::write(&path, "alert('picked');\n").unwrap();
-    let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
-    let picker = scripted(&mut app);
-    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
-    let pending = menus::run_ui_command(&mut app, "ui.checkScript", &json!({})).unwrap().unwrap();
-    assert_eq!(pending["pending"], "fileDialog");
-    let requests = picker.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].filters.first().map(|f| f.name.as_str()), Some("Scripts"));
-    app.run("file.close", json!({})).unwrap();
-    picker.answer(&[&path.to_string_lossy()]);
-    let ctx = window(&app);
-    poll(&mut app, &ctx);
-    assert_eq!(name(&app), "picked.jsx", "{}", app.ui.status);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
+// test-lint: allow census an id the dialog has no label for is the fault this looks for
+// test-lint: allow only-weak a missing label is the fault this looks for
 fn every_id_a_report_holds_has_a_label() {
     use dialogs::script_check::{need_label, outside_label, problem_label, status_label};
     use vectorcraft_engine::cmd::scripts::{IncludeStatus, Need, OUTSIDE, PROBLEMS};
@@ -220,23 +166,5 @@ fn every_id_a_report_holds_has_a_label() {
     }
     for code in PROBLEMS {
         assert!(problem_label(code).is_some(), "{code}");
-    }
-}
-
-/// `ui.checkScript` with a script opens the report that `ui.inspect` lists with key null and the fields its params text
-/// names.
-#[test]
-fn params_text_matches_what_ui_inspect_lists() {
-    const COMMAND: &str = "ui.checkScript";
-    let doc = menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
-    let mut app = app();
-    menus::run_ui_command(&mut app, COMMAND, &json!({"data": "var a = 1;", "name": "Clean.jsx"})).unwrap().unwrap();
-    let ui = crate::control::inspect(&app, &window(&app));
-    let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
-    assert!(entry["key"].is_null(), "{COMMAND}: {entry}");
-    assert!(doc.contains("with key null"), "{COMMAND} opens a dialog with key null, which its params text does not say");
-    for field in ["lines", "notes", "groups"] {
-        assert!(entry["fields"].get(field).is_some(), "{COMMAND}: ui.inspect does not list `{field}`");
-        assert!(doc.contains(&format!("`{field}`")), "{COMMAND}: its params text does not name `{field}`");
     }
 }

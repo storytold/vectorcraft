@@ -6,7 +6,7 @@ use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::Label;
 use serde_json::Value;
-use vectorcraft_doc::NodeId;
+pub(crate) use vectorcraft_ui_dialogs::text_export::SelectionSource;
 
 use super::export_host::{self, After, Export, Open, options};
 use super::form;
@@ -31,22 +31,6 @@ fn params(can_select: bool) -> Vec<Param> {
         Param::new("lineEndings", tl!("Line Endings:"), ParamKind::choice(options(&LINE_ENDINGS, &LINE_ENDING_LABELS), None)),
         selection_only,
     ]
-}
-
-/// The drawing and selected objects a Selection Only export started with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SelectionSource {
-    drawing: (u64, u64),
-    objects: Vec<NodeId>,
-}
-
-impl SelectionSource {
-    fn of(app: &VectorcraftApp) -> Option<Self> {
-        let state = app.session.active()?;
-        let mut objects = state.selection.objects.clone();
-        objects.sort_unstable();
-        Some(Self { drawing: (state.uid, state.reverts), objects })
-    }
 }
 
 /// Open the options for exporting the document's text to `path`; `selection` when Export Selection opened them.
@@ -88,38 +72,29 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, source: Option<&Sel
 mod tests {
     use serde_json::json;
 
-    use super::super::tests_export::{app_saving, frame, kind, set, try_confirm};
+    use super::super::tests_export::{app_saving, kind, try_confirm};
 
     #[test]
-    fn selection_only_text_export_stays_on_the_opening_artwork() {
-        for export_selection in [true, false] {
-            let (mut app, written) = app_saving(1, |_| "/output/selection.txt".into());
-            let first = app.run("text.create", json!({"x": 5, "y": 10, "text": "First text"})).unwrap()["id"].clone();
-            let second = app.run("text.create", json!({"x": 5, "y": 25, "text": "Second text"})).unwrap()["id"].clone();
-            app.run("select.set", json!({"ids": [first]})).unwrap();
-            if export_selection {
-                app.run("document.exportSelection", json!({})).unwrap();
-                frame(&mut app);
-            } else {
-                app.run("file.exportAs", json!({"format": "txt"})).unwrap();
-                try_confirm(&mut app).unwrap();
-                set(&mut app, "selectionOnly", json!(true));
+    fn a_written_text_file_becomes_the_export_as_default() {
+        for fails in [true, false] {
+            let (mut app, written) = app_saving(1, |_| "/output/copy.txt".into());
+            app.run("text.create", json!({"x": 5, "y": 10, "text": "Copy"})).unwrap();
+            if fails {
+                app.services.write = Some(Box::new(|_, _| Err("disk full".into())));
             }
-            assert_eq!(kind(&app).as_deref(), Some("txtOptions"));
-
-            app.run("select.set", json!({"ids": [second]})).unwrap();
-            let why = try_confirm(&mut app).expect_err("the original selection is required");
-            assert!(why.contains("original artwork"));
-            assert_eq!(kind(&app).as_deref(), Some("txtOptions"));
-            assert!(written.borrow().is_empty());
-
-            app.run("select.set", json!({"ids": [first]})).unwrap();
+            app.run("file.exportAs", json!({"format": "txt", "useArtboards": true})).unwrap();
             try_confirm(&mut app).unwrap();
-            let output = written.borrow();
-            assert_eq!(output.len(), 1);
-            let contents = std::str::from_utf8(&output[0].1).unwrap();
-            assert!(contents.contains("First text"));
-            assert!(!contents.contains("Second text"));
+            assert_eq!(kind(&app).as_deref(), Some("txtOptions"));
+            let exported = try_confirm(&mut app);
+            let last = app.ui.export_as_last.as_ref().map(|last| (last.format.as_str(), last.use_artboards));
+            if fails {
+                assert_eq!(exported, Err("disk full".into()));
+                assert_eq!(last, None);
+            } else {
+                assert_eq!(exported, Ok(()));
+                assert_eq!(written.borrow().len(), 1);
+                assert_eq!(last, Some(("txt", true)));
+            }
         }
     }
 }

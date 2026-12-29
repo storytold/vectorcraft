@@ -49,11 +49,12 @@ fn texts(d: &Document) -> Vec<String> {
     out
 }
 
-/// The bounds of the paths of `d` (the outlines type imports as), all together.
+/// The bounds of the paths of `d` that draw (the outlines type imports as), all together.
 fn ink(d: &Document) -> Rect {
     let mut b: Option<Rect> = None;
     d.walk(|n| {
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke())
             && let Some(r) = n.geometric_bounds()
         {
             b = Some(b.map_or(r, |b| b.union(r)));
@@ -169,14 +170,52 @@ fn line_break_hyphens_are_written_as_text_where_the_canvas_draws_them() {
     assert!(off < 0.5, "{real:?} vs {outlined:?}");
 }
 
+/// The hyphen that a font without one takes from the fallback font is written as text in that font:
+/// reopened, the export reads back whole, each hyphen where the canvas draws it.
+#[test]
+fn a_line_break_hyphen_from_the_fallback_font_is_written_as_text() {
+    let font = vectorcraft_text::test_fonts::limited_font("Pdfnohyphen Sans", "PdfnohyphenSans-Regular", "internatolz ").unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let st = CharStyle { font_family: "Pdfnohyphen Sans".into(), ..style(20.0) };
+    let d = doc(vec![hyphenated("internationalization internationalization", st, true)]);
+    let (drawn, hyphens) = drawn_with_hyphens(&d);
+    assert!(!hyphens.is_empty(), "the layout hyphenates: {drawn}");
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    assert_eq!(solid(&texts(&back).concat()), solid(&drawn));
+    let got = hyphen_origins(&back);
+    for p in &hyphens {
+        assert!(got.iter().any(|g| g.distance(*p) < 0.1), "a hyphen at {p:?}: {got:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned language data; run in packed-hyphenation workflow"]
+fn rfc93_packed_regional_pdf_de_ch() {
+    assert!(std::env::var_os("VECTORCRAFT_EXPECT_PROOF_PATTERNS").is_some(), "packed data is required for this validation");
+    let text = "Silbentrennung Silbentrennung Silbentrennung Silbentrennung";
+    let mut s = style(14.0);
+    s.language = Some("de-CH".into());
+    let d = doc(vec![hyphenated(text, s, true)]);
+    let (drawn, hyphens) = drawn_with_hyphens(&d);
+    assert!(!hyphens.is_empty(), "de-CH layout must use embedded patterns: {drawn:?}");
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let all = texts(&back).concat();
+    assert_eq!(solid(&all), solid(&drawn), "exported text must follow the canvas layout");
+    let got = hyphen_origins(&back);
+    for p in &hyphens {
+        assert!(got.iter().any(|g| g.distance(*p) < 0.1), "hyphen at {p:?}: {got:?}");
+    }
+}
+
 /// Right-to-left area type broken at its soft hyphens writes each hyphen as text where the canvas
 /// draws it, and its letters come back in their order. Skipped without a font that covers Hebrew.
 #[test]
 fn line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canvas_draws_them() {
     let db = FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canvas_draws_them; no font covers Hebrew");
         return;
     };
     let text = "שלוםעולם\u{AD}גדולמאוד\u{AD}ומאוד ירושלים\u{AD}שלזהב\u{AD}ובתלאביב";
@@ -211,6 +250,8 @@ fn kashidas_are_not_written_as_hyphens() {
         .filter_map(|f| db.face(f, "Regular"))
         .find(|f| f.covers('ب') && f.covers('د') && f.covers('\u{0640}'))
     else {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: kashidas_are_not_written_as_hyphens; no font covers Arabic and the tatweel");
         return;
     };
     let text = "كتب ورد محمد";
@@ -283,7 +324,8 @@ fn real_text_lands_within_half_a_point_of_the_outlines() {
     mixed.runs = vec![
         TextRun { text: "x".into(), style: style(20.0), inline: None },
         TextRun { text: "2".into(), style: CharStyle { baseline_shift: 8.0, v_scale: 140.0, ..style(12.0) }, inline: None },
-        TextRun { text: " ok".into(), style: CharStyle { rotation: 20.0, ..style(20.0) }, inline: None },
+        TextRun { text: " o".into(), style: CharStyle { rotation: 20.0, ..style(20.0) }, inline: None },
+        TextRun { text: "k".into(), style: CharStyle { rotation: 90.0, ..style(20.0) }, inline: None },
     ];
     let mut on_path = TextObject::point(Point::ZERO, "along the arc", style(18.0));
     on_path.kind = TextKind::OnPath { path: arc(), start: 0.0, end: None };
@@ -622,6 +664,25 @@ fn variable_font_settings_are_real_text_in_their_own_glyphs() {
     assert!(widths[0] * 1.1 < widths[1] && widths[1] < widths[2], "{widths:?}");
 }
 
+/// A font whose `post` table ends inside its version, or whose list of glyph names is missing, is
+/// embedded all the same: such a table once made the whole export fail.
+#[test]
+fn type_in_a_font_with_a_damaged_post_table_is_real_text() {
+    use vectorcraft_text::test_fonts::{limited_font, with_tables};
+    let mut no_list = vec![0; 32];
+    no_list[1] = 2;
+    for (family, postscript, post) in
+        [("Pdfshortpost Sans", "PdfshortpostSans-Regular", vec![0, 3]), ("Pdfcutpost Sans", "PdfcutpostSans-Regular", no_list)]
+    {
+        let font = limited_font(family, postscript, "Type").unwrap();
+        assert_eq!(FontDb::global().add_font(with_tables(&font, &[(b"post", Some(post))]).unwrap()), 1, "{family}");
+        let st = CharStyle { font_family: family.into(), ..style(24.0) };
+        let r = pdf(&doc(vec![TextObject::point(Point::new(20.0, 60.0), "Type", st)]), false);
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Type"], "{family}");
+    }
+}
+
 #[test]
 fn gradients_on_real_text_stay_where_they_were() {
     let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
@@ -709,6 +770,16 @@ fn subset_thresholds_below_100_percent_are_accepted_with_a_warning() {
     assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Subset"]);
 }
 
+/// The outlines in `d` draw, and all of its paths, also those without paint, are below y = 100.
+fn assert_only_the_visible_line(d: &Document, what: &str) {
+    let drawn = ink(d);
+    assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+    d.walk(|n| {
+        let path = n.path_data().and_then(|p| p.bounds());
+        assert!(path.is_none_or(|b| b.y0 > 100.0), "{what}: an outline of the invisible text: {path:?}");
+    });
+}
+
 /// Characters with neither fill nor stroke (a scanned page's recognized text, as a PDF opens) are
 /// written as invisible text, in rendering mode 3: searchable, drawing nothing, and type without
 /// paint again when the file opens. Compressed or not, in PDF/X-1a and PDF/A too (#2675).
@@ -744,13 +815,12 @@ fn type_without_paint_is_written_as_invisible_text() {
         });
         assert_eq!(paints, [true, false], "{what}: only the recognized text has no paint");
         // It draws nothing: as outlines, only the visible text is there (its baseline on 160).
-        let drawn = ink(&import_as(&bytes, TextAs::Outlines));
-        assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+        assert_only_the_visible_line(&import_as(&bytes, TextAs::Outlines), what);
     }
     // Text exported as outlines has no invisible text: there is nothing to draw.
     let outlined = import_as(&pdf(&d, true).bytes, TextAs::Text);
     assert!(texts(&outlined).is_empty());
-    assert!(ink(&outlined).y0 > 100.0);
+    assert_only_the_visible_line(&outlined, "outlined");
 }
 
 #[test]
@@ -988,6 +1058,35 @@ fn dithered_type_keeps_its_resolution_when_scaled_and_stays_searchable() {
     let ops = String::from_utf8_lossy(&scaled).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(ops.contains("3 Tr"), "the characters as invisible text");
     assert_eq!(texts(&import_as(&scaled, TextAs::Text)), ["Dither"]);
+}
+
+/// Japanese type in the default font and Arabic type in Noto Sans Arabic draw in the craft-fonts
+/// faces, which desktop builds read from the font folder, and are written as text in embedded
+/// subsets of those faces.
+#[test]
+fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
+    use skrifa::MetadataProvider;
+    let fonts = vectorcraft_text::craft_fonts::document_fonts();
+    let (Some(jp), Some(ar)) = (fonts.iter().find(|f| f.has_script("Jpan")), fonts.iter().find(|f| f.family == "Noto Sans Arabic")) else {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "the Japanese and Arabic craft-fonts faces are required");
+        eprintln!("SKIPPED: needs the craft-fonts Japanese faces and Noto Sans Arabic");
+        return;
+    };
+    let postscript = |f: &vectorcraft_text::EmbeddedFace| {
+        let font = skrifa::FontRef::from_index(vectorcraft_text::craft_fonts::with_bytes(f).bytes, f.index).unwrap();
+        font.localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME).english_or_first().unwrap().to_string()
+    };
+    let d = doc(vec![
+        TextObject::point(Point::new(20.0, 60.0), "日本語の文字", style(24.0)),
+        TextObject::point(Point::new(20.0, 120.0), "مرحبا", CharStyle { font_family: ar.family.to_string(), ..style(24.0) }),
+    ]);
+    let r = pdf(&d, false);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let text = String::from_utf8_lossy(&r.bytes);
+    for face in [jp, ar] {
+        assert!(text.contains(&format!("+{}", postscript(face))), "a subset of {} {}", face.family, face.style);
+    }
+    assert!(texts(&import_as(&r.bytes, TextAs::Text)).iter().any(|t| t == "日本語の文字"), "the Japanese type comes back as text");
 }
 
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.
@@ -1229,4 +1328,232 @@ fn mark_text_reader_round_trip_harakat() {
 fn mark_text_reader_round_trip_dots() {
     let Some(t) = mark_text("شنطة") else { return };
     assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["شنطة"]);
+}
+
+/// Type `runs` (with no paint of their own) styled by one solid fill under a solid stroke `weight`
+/// wide, at `size` and scaled `scale` times.
+fn fill_under_stroke(runs: Vec<TextRun>, size: f64, scale: f64, weight: f64) -> Document {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let mut t = TextObject::point(Point::new(20.0, 60.0), "", style(size));
+    t.runs = runs;
+    t.xf *= Affine::scale(scale);
+    let mut d = doc(vec![t]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.items = vec![
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.7, 0.2)))),
+        AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.3, 0.1)), weight)),
+    ];
+    d
+}
+
+/// A run of `text` with no paint, at `size`.
+fn unpainted(text: &str, size: f64) -> TextRun {
+    TextRun { text: text.into(), style: CharStyle { fill: Paint::None, ..style(size) }, inline: None }
+}
+
+/// The operators of `d`'s export with real text, space-separated.
+fn ops(d: &Document) -> String {
+    String::from_utf8_lossy(&pdf(d, false).bytes).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Type whose characters have no paint, styled by one solid fill under one solid stroke, is
+/// written as its own text, filled then stroked (rendering mode 2), not as outlines with invisible
+/// text: a PDF editor that changes the text changes what shows (#9311). The stroke keeps its
+/// weight through the type's scale. A stroke under the fill paints differently from text that is
+/// filled then stroked, so that stays as it was.
+#[test]
+fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() {
+    let d = fill_under_stroke(vec![unpainted("Styled", 24.0)], 24.0, 2.0, 1.5);
+    let written = ops(&d);
+    assert!(written.contains("2 Tr") && !written.contains("3 Tr"), "filled and stroked text, no invisible copy");
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    assert_eq!(texts(&back), ["Styled"]);
+    let mut weights = vec![];
+    back.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let scale = t.xf.determinant().abs().sqrt();
+            weights.extend(t.runs.iter().filter(|r| !r.style.fill.is_none() && r.style.has_stroke()).map(|r| r.style.stroke_width * scale));
+        }
+    });
+    assert!(!weights.is_empty() && weights.iter().all(|w| (w - 1.5).abs() < 0.05), "the stroke's weight on the page: {weights:?}");
+    let mut under = d.clone();
+    let id = under.layers[0].children().unwrap()[0].id;
+    under.node_mut(id).unwrap().appearance.items.reverse();
+    let under = ops(&under);
+    assert!(!under.contains("2 Tr") && under.contains("3 Tr"), "a stroke under the fill stays outlines with invisible text");
+}
+
+/// Type whose characters have no paint, styled by a see-through solid fill under (or over) a
+/// stroke, is written as text filled at that opacity, with the stroke as a path, not as outlines
+/// with invisible text. An overprinting fill, which text isn't written for, stays outlines.
+#[test]
+fn type_with_a_see_through_fill_of_its_own_is_written_as_filled_text() {
+    let styled = |overprint| {
+        let mut d = fill_under_stroke(vec![unpainted("Styled", 24.0)], 24.0, 1.0, 1.5);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+            (f.opacity, f.overprint) = (0.5, overprint);
+        }
+        d
+    };
+    let d = styled(false);
+    assert!(!ops(&d).contains("3 Tr"), "no invisible copy");
+    let mut filled = vec![];
+    import_as(&pdf(&d, false).bytes, TextAs::Text).walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            filled.push((t.plain_text(), t.first_style().fill.color()));
+        }
+    });
+    assert_eq!(filled.len(), 1, "one type object: {filled:?}");
+    assert_eq!(filled[0].0, "Styled");
+    assert!(filled[0].1.is_some(), "the text itself is filled");
+    assert!(ops(&styled(true)).contains("3 Tr"), "an overprinting fill stays outlines with invisible text");
+    // The stroke under the characters, the fill over them.
+    let mut under = styled(false);
+    let id = under.layers[0].children().unwrap()[0].id;
+    let ap = &mut under.node_mut(id).unwrap().appearance;
+    ap.items.swap(0, 1);
+    ap.set_contents_at(1);
+    assert!(!ops(&under).contains("3 Tr"), "no invisible copy over a stroke either");
+}
+
+/// The style's stroke paints over every fill. A strikethrough bar is a path: it is filled before
+/// the text and stroked after it, so its fill doesn't cover the glyphs' stroke. Type whose glyphs
+/// overlap, stroke included, stays outlines, where one path takes the fill and then the stroke.
+#[test]
+fn the_stroke_of_type_written_filled_and_stroked_stays_over_every_fill() {
+    let struck = TextRun { style: CharStyle { strikethrough: true, ..unpainted("Struck", 48.0).style }, ..unpainted("Struck", 48.0) };
+    let written = ops(&fill_under_stroke(vec![struck], 48.0, 1.0, 1.0));
+    // The page's content stream: the one that writes the text.
+    let bt = written.find(" BT ").unwrap();
+    let content = &written[written[..bt].rfind(" stream ").unwrap()..];
+    let content = &content[..content.find(" endstream ").unwrap()];
+    let (bt, et) = (content.find(" BT ").unwrap(), content.rfind(" ET ").unwrap());
+    assert!(content[..bt].contains(" f ") && !content[..bt].contains(" S "), "the bar filled before the text: {content}");
+    assert!(content[et..].contains(" S ") && !content[et..].contains(" f "), "the bar stroked after it: {content}");
+    // Glyphs tracked into each other stay outlines: filled and stroked text paints glyph by glyph,
+    // so the second H's fill would cover the first's stroke.
+    let tracked = TextRun { style: CharStyle { tracking: -300.0, ..unpainted("HH", 48.0).style }, ..unpainted("HH", 48.0) };
+    let written = ops(&fill_under_stroke(vec![tracked], 48.0, 1.0, 1.0));
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping glyphs stay outlines with invisible text");
+    // So do the lines of one run set on 1 pt leading: the second line's stems reach the first's.
+    let tight = TextRun { style: CharStyle { leading: Some(1.0), ..unpainted("H", 48.0).style }, ..unpainted("H\nH", 48.0) };
+    let tight = fill_under_stroke(vec![tight], 48.0, 1.0, 1.0);
+    let written = ops(&tight);
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "overlapping lines stay outlines with invisible text");
+    // So does a glyph that holds another's later part well clear of its edges: a square over the
+    // dot of an exclamation mark, under its stem.
+    let mark = TextRun { style: CharStyle { kerning: Some(-300.0), ..unpainted("!", 100.0).style }, ..unpainted("!", 100.0) };
+    let square = TextRun { style: CharStyle { baseline_shift: -11.55, ..unpainted("\u{25A0}", 50.0).style }, ..unpainted("\u{25A0}", 50.0) };
+    let written = ops(&fill_under_stroke(vec![mark, square], 100.0, 1.0, 1.0));
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "a glyph inside another stays outlines with invisible text");
+    // The stroke's corners count: two x's whose mitered tips reach each other stay outlines, though
+    // with beveled corners they stay clear and are written as text.
+    let joined = |join| {
+        let xx = TextRun { style: CharStyle { tracking: 26.0, ..unpainted("xx", 48.0).style }, ..unpainted("xx", 48.0) };
+        let mut d = fill_under_stroke(vec![xx], 48.0, 1.0, 4.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let vectorcraft_doc::AppearanceItem::Stroke(st) = &mut d.node_mut(id).unwrap().appearance.items[1] {
+            st.join = join;
+        }
+        ops(&d)
+    };
+    let (mitered, beveled) = (joined(vectorcraft_doc::LineJoin::Miter), joined(vectorcraft_doc::LineJoin::Bevel));
+    assert!(!mitered.contains("2 Tr") && mitered.contains("3 Tr"), "mitered tips that reach a neighbour stay outlines");
+    assert!(beveled.contains("2 Tr"), "the same type with beveled corners is written as text");
+}
+
+/// With Trim Inner Stroke Lobes on, a stroke wide enough to fold inside a glyph's tight curves is
+/// drawn as its trimmed outline, as other strokes are: type with it stays outlines, which text
+/// filled and stroked can't paint. The same type with trimming off is written as text.
+#[test]
+fn type_whose_stroke_trims_inner_lobes_stays_outlines() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+    let d = fill_under_stroke(vec![unpainted("e", 12.0)], 12.0, 1.0, 4.0);
+    let (trimmed, kept) = (with_trim_inner_lobes(true, || ops(&d)), with_trim_inner_lobes(false, || ops(&d)));
+    assert!(!trimmed.contains("2 Tr") && trimmed.contains("3 Tr"), "a trimmed stroke stays outlines with invisible text");
+    assert!(kept.contains("2 Tr"), "the same type without trimming is written as text");
+    // Lobes are found on the page: the same stroke on type set 100 times smaller and scaled up
+    // 100 times stays outlines too.
+    let scaled = fill_under_stroke(vec![unpainted("e", 0.12)], 0.12, 100.0, 4.0);
+    let trimmed = with_trim_inner_lobes(true, || ops(&scaled));
+    assert!(!trimmed.contains("2 Tr") && trimmed.contains("3 Tr"), "a trimmed stroke on scaled type stays outlines");
+}
+
+/// A stroke whose width in text space passes the writer's coordinate limit is not written as text:
+/// it takes the outline route. A narrower stroke on the same type is written as text.
+#[test]
+fn type_whose_stroke_is_too_wide_to_write_stays_outlines() {
+    let wide = ops(&fill_under_stroke(vec![unpainted("H", 24.0)], 24.0, 1e-3, 2e6));
+    let narrow = ops(&fill_under_stroke(vec![unpainted("H", 24.0)], 24.0, 1e-3, 1e-3));
+    assert!(!wide.contains("2 Tr"), "a stroke past the coordinate limit is not written as text");
+    assert!(narrow.contains("2 Tr"), "a stroke within it is written as text");
+}
+
+/// Exporting type reads its glyphs a fixed number of times, not once for each of its runs: type in
+/// 60 runs reads as many glyphs as the same type in one run, as text, as outlines, as invisible
+/// text, as filled and stroked text and with ruby. The bars of 60 underlined runs, one for each
+/// run, are each read twice: into the index and out of it.
+#[test]
+fn type_in_many_runs_reads_its_glyphs_as_often_as_in_one() {
+    const CHARS: usize = 60;
+    let runs = |n: usize, st: CharStyle| -> Vec<TextRun> { (0..n).map(|_| TextRun::new("n".repeat(CHARS / n), st.clone())).collect() };
+    let typed = |runs: Vec<TextRun>| TextObject { runs, ..TextObject::point(Point::new(20.0, 60.0), "", style(6.0)) };
+    let painted = |n: usize| doc(vec![typed(runs(n, style(6.0)))]);
+    let invisible = |n: usize| doc(vec![typed(runs(n, CharStyle { fill: Paint::None, ..style(6.0) }))]);
+    let filled_and_stroked = |n: usize| fill_under_stroke(runs(n, CharStyle { fill: Paint::None, ..style(6.0) }), 6.0, 1.0, 0.05);
+    let ruby = |n: usize| doc(vec![TextObject { ruby: vec![vectorcraft_doc::RubySpan::new(0, 1, "x")], ..typed(runs(n, style(6.0))) }]);
+    let reads = |d: &Document, outline: bool| {
+        let before = vectorcraft_text::test_fonts::run_items_on_this_thread();
+        pdf(d, outline);
+        vectorcraft_text::test_fonts::run_items_on_this_thread() - before
+    };
+    assert!(ops(&filled_and_stroked(CHARS)).contains("2 Tr"), "filled and stroked text");
+    type Build<'a> = &'a dyn Fn(usize) -> Document;
+    let cases: [(&str, Build, bool); 5] = [
+        ("text", &painted, false),
+        ("outlines", &painted, true),
+        ("invisible text", &invisible, false),
+        ("filled and stroked text", &filled_and_stroked, false),
+        ("ruby", &ruby, false),
+    ];
+    for (name, build, outline) in cases {
+        let one = reads(&build(1), outline);
+        assert!(one >= 2 * CHARS as u64, "{name}: every glyph is read into the index and out of it: {one}");
+        assert_eq!(reads(&build(CHARS), outline), one, "{name}");
+    }
+    let underlined = doc(vec![typed(runs(CHARS, CharStyle { underline: true, ..style(6.0) }))]);
+    assert_eq!(reads(&underlined, false) - reads(&painted(CHARS), false), 2 * CHARS as u64, "a bar for each run");
+}
+
+/// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
+/// small on the page) is drawn as the outlines it stands for, as type with this style was before.
+#[test]
+fn a_filled_and_stroked_line_too_long_to_write_as_text_is_drawn_as_outlines() {
+    let d = fill_under_stroke(vec![unpainted(&"H".repeat(16_000), 100_000.0)], 100_000.0, 1e-4, 1.0);
+    let drawn = ink(&import_as(&pdf(&d, false).bytes, TextAs::Outlines));
+    let outlined = ink(&import_as(&pdf(&d, true).bytes, TextAs::Outlines));
+    assert!(drawn.width() > outlined.width() * 0.99, "{drawn:?} against {outlined:?}");
+}
+
+/// The see-through fill of a line real text leaves out is drawn as outlines too, not lost: a fill
+/// of the object's own that the characters' text would stand in for.
+#[test]
+fn a_see_through_line_too_long_to_write_as_text_keeps_its_fill() {
+    let mut d = fill_under_stroke(vec![unpainted(&"H".repeat(16_000), 100_000.0)], 100_000.0, 1e-4, 1.0);
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+        f.opacity = 0.5;
+    }
+    let filled = |outline_text| {
+        let mut widths = vec![];
+        import_as(&pdf(&d, outline_text).bytes, TextAs::Outlines).walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.fill().is_some() {
+                widths.extend(n.geometric_bounds().map(|b| b.width()));
+            }
+        });
+        widths.into_iter().fold(0.0, f64::max)
+    };
+    let (drawn, outlined) = (filled(false), filled(true));
+    assert!(outlined > 400.0 && drawn > outlined * 0.99, "{drawn} against {outlined}");
 }

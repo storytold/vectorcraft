@@ -33,6 +33,8 @@ struct Mock {
     cancel_after_read: Option<std::sync::Arc<Control>>,
     /// Cancels this control while the port drops unread input.
     cancel_during_discard: Option<std::sync::Arc<Control>>,
+    /// Cancels this control on the given pause, counted from 1.
+    cancel_on_pause: Option<(usize, std::sync::Arc<Control>)>,
     /// A reply that arrives after the first read that times out, and waits to be read.
     late: Option<&'static [u8]>,
     /// What has arrived and not been read.
@@ -99,6 +101,11 @@ impl Port for &mut Mock {
     }
     fn pause(&mut self) {
         self.events.push(Event::Paused);
+        if let Some((pause, control)) = &self.cancel_on_pause
+            && self.count(&Event::Paused) == *pause
+        {
+            control.cancel();
+        }
     }
     fn close(&mut self) -> io::Result<()> {
         self.events.push(Event::Closed);
@@ -331,6 +338,7 @@ fn a_silhouette_without_media_or_that_never_gets_ready_sends_no_program() {
     let unloaded = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo3), &program, &control);
     assert!(matches!(unloaded, Err(SendError::NoMedia)), "{unloaded:?}");
     assert_eq!(port.writes(), [INIT, STATUS]);
+    assert!(!control.program_write_attempted());
     assert_eq!(port.events.last(), Some(&Event::Closed));
     let mut port = Mock { forever: Some(b"1\x03"), ..Mock::default() };
     let busy = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo3), &program, &control);
@@ -342,16 +350,33 @@ fn a_silhouette_without_media_or_that_never_gets_ready_sends_no_program() {
 }
 
 #[test]
+fn a_cancel_during_the_final_status_pause_takes_priority_over_not_ready() {
+    let control = std::sync::Arc::new(Control::default());
+    let mut port =
+        Mock { forever: Some(b"1\x03"), cancel_on_pause: Some((READY_POLLS as usize, std::sync::Arc::clone(&control))), ..Mock::default() };
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo3), &marked(None), &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.count(&Event::Paused), READY_POLLS as usize);
+    let writes = port.writes();
+    assert_eq!(writes.len(), 1 + READY_POLLS as usize);
+    assert_eq!(writes[0], INIT);
+    assert!(writes[1..].iter().all(|write| *write == STATUS));
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
 fn a_job_with_marks_needs_a_port_that_answers() {
     let control = Control::default();
     let mut port = Mock { files: true, ..Mock::default() };
     let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &marked(Some(2)), &control);
     assert!(matches!(sent, Err(SendError::NoReplies)), "{sent:?}");
     assert!(port.writes().is_empty());
+    assert!(!control.program_write_attempted());
     // Without marks, a file takes the whole program with no handshake.
     let mut port = Mock { files: true, ..Mock::default() };
     send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &marked(None), &control).unwrap();
     assert_eq!(port.writes(), [marked(None).to_stream().as_slice()]);
+    assert!(control.program_write_attempted());
 }
 
 #[test]

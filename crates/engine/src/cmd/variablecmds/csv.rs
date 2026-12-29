@@ -2,11 +2,13 @@ use super::{
     BTreeMap, BTreeSet, DataSet, DataValue, EngineError, MAX_NAME, Result, Session, Value, Variable, VariableKind, Variables, absolute_path, bad,
     json, read_file_head, str_param, variables_unlocked, write_file,
 };
-use crate::cmd::place::text::windows_1252;
+pub use vectorcraft_engine_art::utf16_order_without_mark;
+use vectorcraft_engine_art::{semicolon_separated, separator_line, tab_separated};
+use vectorcraft_text_import::text::windows_1252;
+
 use crate::cmd::{MAX_GRAPH_DATA_FILE, text_param};
 
-/// Cap on a graph variable's CSV (MCP and files are untrusted).
-pub(super) const MAX_GRAPH_CSV: usize = 256 * 1024;
+pub(super) use vectorcraft_doc::graph::MAX_GRAPH_CSV;
 
 /// Caps on a datasets CSV (paths and MCP payloads are untrusted).
 const MAX_CSV_BYTES: usize = 1_048_576;
@@ -60,30 +62,6 @@ fn utf16(bytes: &[u8], le: bool) -> Option<String> {
     char::decode_utf16(units).collect::<std::result::Result<String, _>>().ok().filter(|_| odd.is_empty())
 }
 
-/// The byte order of `bytes`, which hold NUL bytes and no byte-order mark, read as UTF-16:
-/// `Some(true)` for little-endian, or `None` when they don't read as UTF-16. At least half of the
-/// two-byte units must hold a NUL byte, as characters from U+0001 to U+00FF do; a file with fewer,
-/// such as UTF-8 or Windows-1252 text with stray NUL bytes, is refused. The byte order is the one
-/// that reads a line break (`\n` or `\r`). The other order reads one only from U+0A00 or U+0D00,
-/// so a file that reads one in both orders is refused. A file that reads none in either order (one
-/// line) is big-endian when more of its units start with a NUL byte than end with one, as
-/// characters from U+0001 to U+00FF do in that order, and little-endian otherwise. An odd last
-/// byte is left out of the count.
-pub fn utf16_order_without_mark(bytes: &[u8]) -> Option<bool> {
-    let units = bytes.as_chunks::<2>().0;
-    if units.iter().filter(|c| c.contains(&0)).count() * 2 < units.len() {
-        return None;
-    }
-    let is_line_break = |u: u16| matches!(u, 0x0A | 0x0D);
-    let lines_le = units.iter().any(|&c| is_line_break(u16::from_le_bytes(c)));
-    let lines_be = units.iter().any(|&c| is_line_break(u16::from_be_bytes(c)));
-    match (lines_le, lines_be) {
-        (true, true) => None,
-        (false, false) => Some(units.iter().filter(|c| c[0] == 0).count() <= units.iter().filter(|c| c[1] == 0).count()),
-        (_, lines_be) => Some(!lines_be),
-    }
-}
-
 /// `bytes`, which hold NUL bytes and no byte-order mark, as UTF-16 in the byte order
 /// [`utf16_order_without_mark`] gives, or `None`. The file must have an even length, and the text
 /// must be valid UTF-16 in that order and hold no NUL character.
@@ -94,59 +72,46 @@ fn utf16_without_mark(bytes: &[u8]) -> Option<String> {
 /// A row of a datasets CSV: the file line it starts on, its cells, and for each cell whether it was quoted.
 type CsvRow = (usize, Vec<String>, Vec<bool>);
 
-/// Whether a datasets CSV separates its cells with tabs: its header row (the first line that
-/// isn't blank), read with tabs between cells, has a tab outside quotes and no comma outside
-/// quotes.
-fn tab_separated(text: &str) -> bool {
-    // `start`: nothing but `\r` read yet in this cell. `blank`: no cell on this line holds
-    // anything but white space yet.
-    let (mut in_quotes, mut start, mut blank, mut tab) = (false, true, true, false);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if in_quotes => {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    blank = false;
-                } else {
-                    in_quotes = false;
-                }
-            }
-            '"' if start => in_quotes = true,
-            c if in_quotes => blank &= c.is_whitespace(),
-            ',' => return false,
-            '\t' => {
-                tab = true;
-                start = true;
-                continue;
-            }
-            '\r' => continue,
-            '\n' if blank => {
-                tab = false;
-                start = true;
-                continue;
-            }
-            '\n' => return tab,
-            c => blank &= c.is_whitespace(),
-        }
-        start = false;
+/// The separator between the cells of a datasets CSV, the text that holds its rows, and the file
+/// line that text starts on: the separator a first line such as `sep=;` names
+/// ([`separator_line`]), which is left out of the text; else a semicolon ([`semicolon_separated`],
+/// first, as only it reads a tab in a quoted cell after a semicolon), a tab ([`tab_separated`]) or a
+/// comma. A semicolon and a line that names a separator other than a tab yield to a file of one
+/// comma-separated column whose header names an existing variable ([`names_a_variable`]), as an
+/// older export wrote it.
+fn separated<'a>(text: &'a str, kinds: &BTreeMap<String, VariableKind>, cmd: &str) -> (char, &'a str, usize) {
+    match separator_line(text) {
+        Some((separator, rows)) if separator == '\t' || !names_a_variable(text, kinds, cmd) => (separator, rows, 2),
+        Some(_) => (',', text, 1),
+        None if semicolon_separated(text) => (if names_a_variable(text, kinds, cmd) { ',' } else { ';' }, text, 1),
+        None if tab_separated(text) => ('\t', text, 1),
+        None => (',', text, 1),
     }
-    tab
 }
 
-/// Parse a datasets CSV into rows of cells (no header interpretation yet). Cells are separated
-/// by commas, or by tabs when [`tab_separated`] says so. `"` quotes a cell (doubled inside),
+/// Whether `text`, read with commas between cells, has one cell in every row, written as
+/// [`csv_escape`] writes it, and its header names a variable of `kinds`.
+fn names_a_variable(text: &str, kinds: &BTreeMap<String, VariableKind>, cmd: &str) -> bool {
+    csv_rows(text, ',', 1, cmd).is_ok_and(|rows| {
+        let Some(header) = rows.first().and_then(|(_, cells, _)| cells.first()) else { return false };
+        // An export puts a cell with a quote in it in quotes.
+        let exported = |cell: &String, quoted: &bool| *quoted || !cell.contains('"');
+        rows.iter().all(|(_, cells, quoted)| cells.len() == 1 && cells.iter().zip(quoted).all(|(cell, quoted)| exported(cell, quoted)))
+            && header_variable(header.trim(), 1, kinds, &mut Vec::new(), cmd).is_ok_and(|(name, _)| kinds.contains_key(&name))
+    })
+}
+
+/// Parse rows of cells with separator `sep`, starting at file line `first`.
+/// `"` quotes a cell (doubled inside),
 /// which may then hold separators and line breaks, as [`csv_escape`] writes them. An unquoted
 /// cell is trimmed. A quoted cell keeps what its quotes hold as written, spaces included, and
 /// drops white space after the closing quote at the end of the cell. A line whose cells are all
 /// blank and unquoted is skipped; a quoted empty cell keeps its line as a row.
-fn parse_datasets_csv(text: &str, cmd: &str) -> Result<Vec<CsvRow>> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let sep = if tab_separated(text) { '\t' } else { ',' };
+fn csv_rows(text: &str, sep: char, first: usize, cmd: &str) -> Result<Vec<CsvRow>> {
     let (mut rows, mut row, mut quoted, mut cur) = (Vec::new(), Vec::<String>::new(), Vec::<bool>::new(), String::new());
     // `closed`: where the closing quote of a quoted cell falls in `cur`. `start`: the line the
     // current row starts on.
-    let (mut in_quotes, mut closed, mut line, mut start) = (false, None, 1usize, 1usize);
+    let (mut in_quotes, mut closed, mut line, mut start) = (false, None, first, first);
     let mut chars = text.chars().peekable();
     loop {
         let c = chars.next();
@@ -213,7 +178,16 @@ fn end_csv_cell(cur: &mut String, closed: &mut Option<usize>) -> String {
     }
 }
 
-fn csv_escape(s: &str) -> String {
+/// A header cell as [`datasets_to_csv`] writes it: [`csv_escape`], and also quoted when the cell holds
+/// a semicolon or starts with `sep=`, so that the import doesn't take the file for one separated by
+/// semicolons or the header for a line that names the separator.
+fn header_escape(cell: &str) -> String {
+    let escaped = csv_escape(cell);
+    let names_separator = cell.get(..4).is_some_and(|key| key.eq_ignore_ascii_case("sep="));
+    if (cell.contains(';') || names_separator) && !escaped.starts_with('"') { format!("\"{cell}\"") } else { escaped }
+}
+
+pub(crate) fn csv_escape(s: &str) -> String {
     // An empty string is quoted so that it reads back as an empty value, not as a missing one. A
     // tab is quoted so that a header of one variable whose name holds a tab isn't read as
     // tab-separated.
@@ -320,7 +294,7 @@ fn datasets_to_csv(vars: &Variables, cmd: &str) -> Result<String> {
             let (name, other) = (&v.name, &cell);
             return Err(bad(cmd, format!("the header `{cell}` for `{name}` would read back as the variable `{other}`: rename one of them")));
         }
-        header.push(csv_escape(&cell));
+        header.push(header_escape(&cell));
     }
     let mut out = header.join(",");
     out.push('\n');
@@ -461,7 +435,8 @@ fn graph_file_value(files: &mut GraphFiles, path: &str, base: Option<&str>, var:
 /// ([`graph_file_value`]); a relative one is taken from the folder `base` gives, else from the
 /// folder of the file `path` names. The rows replace every dataset of the document and are named
 /// "Data Set 1", "Data Set 2" and so on, in file order. The document's variables and their bindings
-/// stay. One undo step, and none when the variables and datasets stay as they were.
+/// stay. One undo step, and none when the variables and datasets stay as they were. The reply's
+/// `separator` is the character read between the cells ([`separated`]).
 pub(super) fn dataset_import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "dataset.import";
     let base = match text_param(p, "base", C)? {
@@ -472,11 +447,12 @@ pub(super) fn dataset_import(s: &mut Session, p: &Value) -> Result<Value> {
     let (bytes, given_as_text) = datasets_csv_bytes(p, C)?;
     // `data` and `csv` are already text, NUL characters included (`dataset.export` writes them).
     let text = if given_as_text { String::from_utf8(bytes).map_err(|_| bad(C, "CSV is not UTF-8"))? } else { datasets_csv_text(&bytes, C)? };
-    let rows = parse_datasets_csv(&text, C)?;
+    let kinds: BTreeMap<String, VariableKind> = s.doc()?.doc.variables.variables.iter().map(|v| (v.name.clone(), v.kind)).collect();
+    let (separator, text, first) = separated(text.strip_prefix('\u{feff}').unwrap_or(&text), &kinds, C);
+    let rows = csv_rows(text, separator, first, C)?;
     let Some((_, header, _)) = rows.first() else {
         return Err(bad(C, "CSV is empty"));
     };
-    let kinds: BTreeMap<String, VariableKind> = s.doc()?.doc.variables.variables.iter().map(|v| (v.name.clone(), v.kind)).collect();
     // Each column: its index, its variable and kind, and whether its cells are graph data files.
     let mut columns: Vec<(usize, String, VariableKind, bool)> = Vec::new();
     let mut defined: Vec<Variable> = Vec::new();
@@ -533,7 +509,7 @@ pub(super) fn dataset_import(s: &mut Session, p: &Value) -> Result<Value> {
         vars.active_dataset = None;
         Ok(())
     })?;
-    Ok(json!({"imported": names.len(), "names": names, "defined": new_variables, "deletedDataSets": deleted}))
+    Ok(json!({"imported": names.len(), "names": names, "separator": separator, "defined": new_variables, "deletedDataSets": deleted}))
 }
 
 /// Export every dataset as CSV ([`datasets_to_csv`]: one column per variable, no dataset names).

@@ -19,8 +19,10 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::sections::Section;
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_render::effects::stroke::trim_key;
 
 use crate::VectorcraftApp;
+use crate::field_grid::controls_line;
 use crate::menus::{Sep, c, cp, sub};
 use crate::panels::empty_state;
 
@@ -41,16 +43,16 @@ fn replace_fonts() -> Value {
     json!({ "font": vectorcraft_doc::CharStyle::default().font_family })
 }
 
-/// A row of the panel's text tools: a label above (if any), then its buttons (label, what a
-/// modifier click does, command, params).
-type TextRow = (Option<&'static str>, Vec<(&'static str, Option<&'static str>, &'static str, Value)>);
+/// A button of the panel's text tools: (label, what a modifier click does, command, params).
+type TextButton = (&'static str, Option<&'static str>, &'static str, Value);
 
-fn text_rows() -> [TextRow; 5] {
+/// The text tools that stand under a label: (label, buttons).
+fn text_rows() -> [(&'static str, Vec<TextButton>); 2] {
     let align = |a: &str| json!({ "align": a });
     let by = |b: &str| json!({ "by": b });
     [
         (
-            Some("Set Alignment, Keep Position:"),
+            "Set Alignment, Keep Position:",
             vec![
                 ("Left", None, "addon.cleanup.alignInPlace", align("left")),
                 ("Center", None, "addon.cleanup.alignInPlace", align("center")),
@@ -58,27 +60,30 @@ fn text_rows() -> [TextRow; 5] {
             ],
         ),
         (
-            Some("Break Text into:"),
+            "Break Text into:",
             vec![
                 ("Lines", Some("Shift-click: break into paragraphs"), "addon.cleanup.breakText", by("lines")),
                 ("Words", None, "addon.cleanup.breakText", by("words")),
                 ("Glyphs", None, "addon.cleanup.breakText", by("glyphs")),
             ],
         ),
-        (
-            None,
-            vec![
-                ("Split at Cursor", None, "addon.cleanup.splitText", json!({})),
-                ("Reset Transform", Some("Alt-click: reset the horizontal scale too"), "addon.cleanup.resetTextTransform", json!({})),
-            ],
-        ),
-        (None, vec![("Combine Point Text", None, "addon.cleanup.combineText", json!({}))]),
-        (None, vec![("Join Point Text", None, "addon.cleanup.joinText", json!({}))]),
     ]
 }
 
-/// The text tools one to a row below the others: (label, command, params).
-fn text_singles() -> [(&'static str, &'static str, Value); 3] {
+/// The text tools without a label, below the others.
+fn text_tool_buttons() -> Vec<TextButton> {
+    let mut buttons = vec![
+        ("Split at Cursor", None, "addon.cleanup.splitText", json!({})),
+        ("Reset Transform", Some("Alt-click: reset the horizontal scale too"), "addon.cleanup.resetTextTransform", json!({})),
+        ("Combine Point Text", None, "addon.cleanup.combineText", json!({})),
+        ("Join Point Text", None, "addon.cleanup.joinText", json!({})),
+    ];
+    buttons.extend(text_fixes().map(|(label, id, p)| (label, None, id, p)));
+    buttons
+}
+
+/// The last text tools, which the panel and the submenu name alike: (label, command, params).
+fn text_fixes() -> [(&'static str, &'static str, Value); 3] {
     [
         ("Remove Line Breaks", "addon.cleanup.removeBreaks", json!({ "kind": "line" })),
         ("Remove Paragraph Breaks", "addon.cleanup.removeBreaks", json!({ "kind": "paragraph" })),
@@ -123,7 +128,7 @@ pub fn menu() -> Vec<Node> {
         cp("Reset Text Transform", "addon.cleanup.resetTextTransform", json!({})),
         cp("Reset Text Transform and Scale", "addon.cleanup.resetTextTransform", json!({ "scale": true })),
     ]);
-    items.extend(text_singles().into_iter().map(|(label, id, p)| cp(label, id, p)));
+    items.extend(text_fixes().into_iter().map(|(label, id, p)| cp(label, id, p)));
     items
 }
 
@@ -136,6 +141,8 @@ pub(crate) struct Results {
     doc: u64,
     /// The revision of that document it looked at.
     revision: u64,
+    /// The stroke trimming key when the check ran.
+    trim: u64,
     /// What it found: (kind, label, count).
     rows: Vec<(String, String, u64)>,
     /// The rows picked in the list, by position in `rows`.
@@ -150,7 +157,11 @@ impl Results {
     /// An empty result for `scope` of the active document as it is now.
     fn blank(app: &VectorcraftApp, scope: &str) -> Results {
         let (doc, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-        Results { scope: scope.to_string(), doc, revision, ..Results::default() }
+        Results { scope: scope.to_string(), doc, revision, trim: trim_key(), ..Results::default() }
+    }
+
+    fn is_stale(&self, revision: u64) -> bool {
+        self.revision != revision || self.trim != trim_key()
     }
 
     /// The kinds of the picked rows.
@@ -202,6 +213,9 @@ fn check(app: &mut VectorcraftApp, scope: Option<&str>) {
             let row = |f: &Value| Some((f["kind"].as_str()?.to_string(), f["label"].as_str()?.to_string(), f["count"].as_u64()?));
             r.rows = v["findings"].as_array().into_iter().flatten().filter_map(row).collect();
             app.addon_panels.cleanup = Some(r);
+            if let Some(warning) = v["warning"].as_str() {
+                app.status(warning);
+            }
         }
         Err(e) => app.status(e.to_string()),
     }
@@ -261,16 +275,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if let Some(r) = app.addon_panels.cleanup.as_mut() {
         results(ui, r, &mut action);
-        if r.revision != revision {
+        if r.is_stale(revision) {
             Text::new(tl!("Changed since the last check.").to_string()).show(ui);
         }
     }
     Divider::horizontal().show(ui);
-    for (label, id, p) in tools() {
-        if push(ui, tl!(label), selected, None).is_some() {
-            action = Some(Action::Run(label, id, p));
+    controls_line(ui, "cleanup-tools", |ui| {
+        for (label, id, p) in tools() {
+            if push(ui, tl!(label), selected, None).is_some() {
+                action = Some(Action::Run(label, id, p));
+            }
         }
-    }
+    });
     let editing = app.session.tool_options().get("editing").is_some_and(|v| !v.is_null());
     Section::new(tl!("Text").to_string()).show(ui, |ui, _| text_tools(ui, selected, editing, &mut action));
     match action {
@@ -290,7 +306,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The text tools: rows of buttons, then one to a row. Each is enabled when its command can act:
+/// The text tools: rows of buttons under a label, then the others. Each is enabled when its command can act:
 /// Split at Cursor while a Type tool edits text, Replace Missing Fonts always, the others with a
 /// selection.
 fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Action>) {
@@ -308,18 +324,18 @@ fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Ac
         }
     };
     for (heading, buttons) in text_rows() {
-        if let Some(h) = heading {
-            Text::new(tl!(h).to_string()).show(ui);
-        }
-        Row::new().wrap(true).show(ui, |ui, _| {
+        Text::new(tl!(heading).to_string()).show(ui);
+        controls_line(ui, heading, |ui| {
             for (label, tip, id, p) in buttons.clone() {
                 button(ui, label, tip, id, p);
             }
         });
     }
-    for (label, id, p) in text_singles() {
-        button(ui, label, None, id, p);
-    }
+    controls_line(ui, "cleanup-text-tools", |ui| {
+        for (label, tip, id, p) in text_tool_buttons() {
+            button(ui, label, tip, id, p);
+        }
+    });
 }
 
 /// The list of what the check found (click picks a row, Ctrl/Cmd- or Shift-click adds one), the
