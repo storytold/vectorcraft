@@ -110,7 +110,9 @@ pub use encode::{
     export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
 pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
-pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, OutputCrops, shows_blend_left_out};
+pub(crate) use export::{
+    EXPORT_PARAMS, HiddenArtwork, ObjectCrops, OutputCrops, drawn_definitions, drawn_ids, ids_with_masks, shown_art, shows_blend_left_out,
+};
 pub use export::{
     NativeSelection, encode_native_into, expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params,
     unused_option_notes, write_native_with,
@@ -189,7 +191,7 @@ pub use screens::{
     PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenExportSettings, ScreenSize,
     builtin_presets as screen_export_builtin_presets, file_names as screen_file_names, first_file as screen_first_file,
     first_file_at as screen_first_file_at, naming_time as screen_naming_time, preset_list as screen_export_preset_list,
-    preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
+    preset_rows as screen_preset_rows, readable_settings as readable_screen_settings, validate_naming as validate_screen_naming,
 };
 pub(crate) use screens_last::first_folders as first_screen_folders;
 pub(crate) use svg::{

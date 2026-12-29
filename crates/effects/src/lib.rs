@@ -97,9 +97,9 @@ pub use bake::{
     UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within, bake_container_appearance,
     bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within, bake_document_placing_symbols,
     bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance, blend_steps_left_out,
-    blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_patterns, draws_members, evaluating_before_raster,
-    expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
-    group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
+    blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_definitions, drawn_patterns, draws_members,
+    evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
+    fresh_ids_with, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake, needs_reshaping,
     preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
@@ -111,8 +111,8 @@ pub use clip::{
     warp_pieces_translucent, warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{
-    TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_growth,
-    transform_move, valid_placement_map,
+    TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
+    transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
@@ -139,7 +139,7 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
-pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
+pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, has_random, place_from_file, plain_transforms, settle_random};
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
@@ -229,7 +229,7 @@ pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, level_range, number_range,
     plugin_effects, raster_px_range, texture_surface_range,
 };
-pub use distort::transform_translation;
+pub use distort::{transform_places, transform_translation};
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,

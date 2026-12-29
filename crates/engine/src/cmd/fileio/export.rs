@@ -370,6 +370,164 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     Some(Arc::new(copy))
 }
 
+/// [`resource_reference_art`] without the disabled opacity masks in it, and without the hidden objects
+/// in the art of the others. The root of a mask's art shows also when it is hidden.
+fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    fn has_mask(n: &Node) -> bool {
+        n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
+    }
+    fn show_masks(n: &mut Arc<Node>) {
+        if !has_mask(n) {
+            return;
+        }
+        let n = Arc::make_mut(n);
+        if n.extras().mask.is_some() {
+            let mask = &mut n.extras_mut().mask;
+            mask.take_if(|m| m.disabled);
+            if let Some(m) = mask
+                && let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&m.art), HiddenArtwork::Omitted)
+            {
+                m.art = art;
+            }
+        }
+        n.children_mut().into_iter().flatten().for_each(show_masks);
+    }
+    let mut shown = resource_reference_art(node, hidden)?;
+    show_masks(&mut shown);
+    Some(shown)
+}
+
+/// `doc` with the art over `regions` that `hidden` lets the file hold. An empty region list includes
+/// the whole document. Clipping paths stay with their groups, and disabled opacity masks come off.
+/// The symbols and patterns keep the art that the file can show.
+pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> Document {
+    let shown = |art: &[Arc<Node>]| -> Vec<Arc<Node>> { art.iter().filter_map(|n| shown_node(n, hidden)).collect() };
+    let mut out =
+        if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
+    out.layers = shown(&out.layers);
+    for symbol in &mut out.symbols {
+        if let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden) {
+            symbol.art = art;
+        }
+    }
+    for pattern in &mut out.patterns {
+        pattern.art = shown(&pattern.art);
+    }
+    out
+}
+
+/// The symbols that the 3D effects of `n` that draw map onto its surfaces.
+fn mapped_symbols(n: &Node) -> Vec<String> {
+    use vectorcraft_render::effects::appearance_graphic_symbols;
+
+    if appearance_graphic_symbols(&n.appearance).is_empty() {
+        return vec![];
+    }
+    let mut drawn = n.appearance.clone();
+    drawn.items.retain(AppearanceItem::visible);
+    drawn.effects.retain(|e| e.visible);
+    drawn.items.iter_mut().for_each(|item| item.effects_mut().retain(|e| e.visible));
+    appearance_graphic_symbols(&drawn)
+}
+
+/// The ids of the objects in the layers of `doc`, those in opacity masks included.
+pub(crate) fn ids_with_masks(doc: &Document) -> HashSet<NodeId> {
+    let mut ids = HashSet::new();
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+            ids.insert(n.id);
+        });
+    }
+    ids
+}
+
+/// The ids of the objects that can draw in the layers of `doc`.
+pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
+    let mut ids = HashSet::new();
+    for layer in &doc.layers {
+        walk_drawn(layer, false, false, &mut |n, _| {
+            ids.insert(n.id);
+        });
+    }
+    ids
+}
+
+/// Visit objects that can draw, including blend members and the roots of enabled masks.
+fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node, bool)) {
+    if n.is_ruler_guide() || (!root && !in_blend && n.opacity <= 0.0) {
+        return;
+    }
+    let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    visit(n, in_blend || members);
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+        walk_drawn(&mask.art, true, false, visit);
+    }
+    for child in n.children().into_iter().flatten() {
+        walk_drawn(child, false, members, visit);
+    }
+}
+
+/// The symbols (`false`) and patterns (`true`), by name, that the layers of `art` draw
+/// ([`vectorcraft_render::effects::drawn_definitions`]): also through one another, in the art of the
+/// files placed there and of the brushes that strokes there draw with, and on the surfaces that 3D
+/// effects map symbols onto.
+pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
+    use vectorcraft_render::effects;
+
+    let mut definitions: HashMap<(bool, String), Vec<Arc<Node>>> = HashMap::new();
+    for symbol in &art.symbols {
+        definitions.entry((false, symbol.name.clone())).or_insert_with(|| vec![symbol.art.clone()]);
+    }
+    for pattern in &art.patterns {
+        definitions.entry((true, pattern.name.clone())).or_insert_with(|| pattern.art.clone());
+    }
+    let instance = |symbol| Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY }));
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut drawn = art.clone();
+    // Every name in the stored brush library would count.
+    drawn.unknown.remove(vectorcraft_brush::DOC_KEY);
+    // Each brush tile counts once across all strokes.
+    let (mut files, mut painting) = (HashSet::new(), HashSet::new());
+    let mut used = HashSet::new();
+    let mut look: Vec<_> = drawn.layers.iter().cloned().map(|n| (n, false)).collect();
+    // Each round looks at the art that the round before it found.
+    while !look.is_empty() {
+        let mut held: Vec<Arc<Node>> = vec![];
+        for (part, root) in &look {
+            walk_drawn(part, *root, false, &mut |n, in_blend| {
+                held.extend(mapped_symbols(n).into_iter().map(instance));
+                if let NodeKind::PlacedDocument(p) = &n.kind
+                    && files.insert(p.key.clone())
+                {
+                    held.extend(art.placed_art_of(&p.key).and_then(|n| shown_node(&n, HiddenArtwork::Omitted)));
+                }
+                let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
+                for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
+                    if let AppearanceItem::Stroke(stroke) = item
+                        && (in_blend || (stroke.visible && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
+                        && let Some((brush, stroke)) = brushes.resolved_stroke(art, stroke)
+                    {
+                        let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
+                        let tiles = brush.drawn_art(n, &stroke, path);
+                        held.extend(
+                            tiles
+                                .into_iter()
+                                .filter(|(tile, _)| painting.insert((Arc::as_ptr(&brush), *tile)))
+                                .filter_map(|(_, n)| shown_node(&Arc::new(n.clone()), HiddenArtwork::Omitted)),
+                        );
+                    }
+                }
+            });
+        }
+        drawn.layers.extend(held.iter().cloned());
+        let found = effects::drawn_definitions(&drawn, true);
+        look = held.into_iter().map(|n| (n, false)).collect();
+        look.extend(found.difference(&used).flat_map(|key| definitions.get(key).into_iter().flatten().map(move |n| (n.clone(), !key.0))));
+        used = found;
+    }
+    used
+}
+
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
 /// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
 /// appears as a whole string value in the document's saved form, so instances, inline graphics, symbol
@@ -1104,6 +1262,7 @@ pub(super) fn trim_raster_export_source<'a>(doc: &'a Document, regions: &[craft_
 #[derive(Clone, Copy)]
 enum ArtboardCrop {
     Artwork,
+    Shown,
     BeforeRasterEffects { raster_symbols: bool },
 }
 
@@ -1114,8 +1273,45 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
     if prepare_raster_effects { raster_art_over_any(doc, regions) } else { Cow::Owned(art_over_any(doc, regions)) }
 }
 
+/// The parts of `regions` in the box of the clipping path `clip`. `None` when its stored shape does not
+/// give that box: for type, a group or a live object, and for a path with effects, which can reshape it.
+fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Option<Vec<craft_geom::Rect>> {
+    let mut plain = true;
+    clip.walk(&mut |n| {
+        let look = &n.appearance;
+        plain &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && look.effects.is_empty()
+            && look.items.iter().all(|i| i.effects().is_empty());
+    });
+    let shape = clip.visual_bounds_with(symbols).filter(|_| plain)?;
+    let meets = |r: &&craft_geom::Rect| shape.x0 <= r.x1 && r.x0 <= shape.x1 && shape.y0 <= r.y1 && r.y0 <= shape.y1;
+    Some(regions.iter().filter(meets).map(|r| r.intersect(shape)).collect())
+}
+
 /// Keep artwork that reaches any requested export region.
 fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut vectorcraft_render::Renderer, crop: ArtboardCrop) -> Document {
+    fn reaches(
+        n: &Arc<Node>,
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> bool {
+        let over = |b: craft_geom::Rect| regions.iter().any(|r| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1);
+        let mut holds_instance = false;
+        n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        // Measured in boxes of its own, which find symbols through the same index.
+        let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
+        let reach = vectorcraft_brush::reach_within(symbols, n);
+        let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
+        let prepared = || match crop {
+            ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
+                crate::cmd::rasterfx::raster_export_reaches(symbols.document(), n, raster_symbols, &over)
+            }
+            ArtboardCrop::Artwork | ArtboardCrop::Shown => false,
+        };
+        n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared()
+    }
     fn kept(
         n: &Arc<Node>,
         symbols: &SymbolBoxes,
@@ -1130,32 +1326,25 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         // keep their places.
         let plain_layer = matches!(n.kind, NodeKind::Layer { clip: false, .. });
         let plain_group = matches!(n.kind, NodeKind::Group { clip: false, .. });
-        if (plain_layer || plain_group) && n.appearance.items.is_empty() && n.appearance.effects.is_empty() {
-            let skipped = n.children().map_or(0, Vec::len).saturating_sub(n.editing_children().len());
+        let clip = matches!(crop, ArtboardCrop::Shown).then(|| n.clipping_path_index()).flatten();
+        if (plain_layer || plain_group || clip.is_some()) && n.appearance.items.is_empty() && n.appearance.effects.is_empty() {
+            if clip.is_some() && !reaches(n, symbols, regions, renderer, crop) {
+                return None;
+            }
+            let skipped = if clip.is_some() { 0 } else { n.children().map_or(0, Vec::len).saturating_sub(n.editing_children().len()) };
             let mut container = Node::clone(n);
             let children = container.children_mut()?;
+            // A clip group shows its members inside its clipping path only.
+            let inside = clip.and_then(|at| clipped_regions(children.get(at)?, symbols, regions));
+            let regions = inside.as_deref().unwrap_or(regions);
             *children = children
                 .iter()
                 .enumerate()
-                .filter_map(|(i, c)| if i < skipped { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) })
+                .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) })
                 .collect();
             return (plain_layer || children.len() > skipped).then(|| Arc::new(container));
         }
-        let over = |b: craft_geom::Rect| regions.iter().any(|r| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1);
-        let mut holds_instance = false;
-        n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
-        // Measured in boxes of its own, which find symbols through the same index.
-        let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
-        let reach = vectorcraft_brush::reach_within(symbols, n);
-        let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
-        let prepared = || match crop {
-            ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
-                crate::cmd::rasterfx::raster_export_reaches(symbols.document(), n, raster_symbols, &over)
-            }
-            ArtboardCrop::Artwork => false,
-        };
-        (n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared())
-            .then(|| n.clone())
+        reaches(n, symbols, regions, renderer, crop).then(|| n.clone())
     }
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut d = doc.clone();

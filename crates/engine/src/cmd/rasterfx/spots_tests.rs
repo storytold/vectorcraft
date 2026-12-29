@@ -5,6 +5,7 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
@@ -479,6 +480,16 @@ fn placed_files_that_define_the_same_ink_blend_on_one_plate() {
         assert!(covers.len() == want.len() && covers.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 2), "{color}: {covers:?}, not {want:?}");
         let (process, process_art) = found.process(&d, &art);
         assert_eq!(coverage_at(&process, process_art), 0, "{color}: no process ink");
+
+        // A tint that overprints the first file's ink replaces it when it is the same ink.
+        let tint = |name: &String, tint| square(Paint::Solid { color: Color::BLACK, swatch: Some(name.clone()), tint });
+        let (solid, mut over) = (tint(&names[0], 1.0), tint(&names[1], 0.3));
+        *over.appearance.items[0].overprint_mut() = true;
+        let art = Node::group(NodeId(107), vec![Arc::new(solid), Arc::new(over)]);
+        let found = FlattenedSpots::of(&d, &art, &BTreeSet::new()).overprinting(Some(DiscardWhite::of(&d)));
+        let FlattenedSpots::Kept(found) = found else { panic!("{color}: art in spot inks alone") };
+        let (_, plate) = found.plate(&d, &art, found.inks().next().unwrap());
+        assert_eq!(plate.children().unwrap()[1].appearance.items[0].overprint(), !one_ink, "{color}: the tint over the first ink");
     }
 }
 

@@ -176,6 +176,11 @@ const ROWS: &[Row] = &[
                 function: "all_crops",
                 why: "the copy is searched for placed files and not written, which the next row checks",
             },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "shown_art",
+                why: "the copy is searched for the objects and definitions that the pages draw",
+            },
             Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
             Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
             Keep {
