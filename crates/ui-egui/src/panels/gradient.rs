@@ -1690,11 +1690,9 @@ pub(crate) fn shown_points(g: &GradientPaint) -> std::borrow::Cow<'_, Freeform> 
     g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0))
 }
 
-/// Points behind the active proxy, fitted to the type bounds for selected characters.
+/// Points behind the active proxy, fitted to the art when that proxy has an art source.
 pub(crate) fn shown_proxy_points<'a>(app: &VectorcraftApp, g: &'a GradientPaint) -> std::borrow::Cow<'a, Freeform> {
-    if app.session.proxy_text_selection().is_some()
-        && let Some((f, _)) = app.session.proxy_freeform(!app.session.fill_active)
-    {
+    if let Some((f, _)) = app.session.proxy_freeform(!app.session.fill_active) {
         return std::borrow::Cow::Owned(f);
     }
     shown_points(g)

@@ -56,7 +56,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points, shown_proxy_points, try_edit_point};
+use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_proxy_points, try_edit_point};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -772,17 +772,15 @@ fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) ->
         swatches,
         swatch_kinds,
         selected_swatch,
-        displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| {
-            !paints.all_paints_match(|paint| {
+        displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| !match target {
+            Target::Stop(shown, i) => paints.all_paints_match(|paint| {
                 let Paint::Gradient(paint) = paint else { return false };
-                match target {
-                    Target::Stop(shown, i) => paint.gradient.stops.get(*i).is_some_and(|stop| {
-                        let shown = &shown.gradient.stops[*i];
-                        stop.swatch == shown.swatch && stop.tint == shown.tint && stop.color == shown.color
-                    }),
-                    Target::Point(_, shown, i) => shown_points(paint).points.get(*i).is_some_and(|point| point.color == shown.color),
-                }
-            })
+                paint.gradient.stops.get(*i).is_some_and(|stop| {
+                    let shown = &shown.gradient.stops[*i];
+                    stop.swatch == shown.swatch && stop.tint == shown.tint && stop.color == shown.color
+                })
+            }),
+            Target::Point(_, shown, i) => paints.all_freeform_point_colors_match(*i, shown.color),
         }),
         values: crate::panels::color::shown_values(app, &shown, &target.color()),
         shown,
@@ -1123,6 +1121,7 @@ mod tests {
 
     use super::*;
     use crate::dialogs::host;
+    use crate::panels::gradient::shown_points;
 
     /// A rectangle with a three-stop gradient from (100, 150) to (200, 150), the Gradient tool
     /// and stop 1 selected, in an app with the window context that hosts the popover.
@@ -1149,6 +1148,19 @@ mod tests {
     fn open_popover(app: &mut VectorcraftApp) {
         open_at(app, 1, opener());
         assert!(is_open(app), "the popover opened");
+    }
+
+    #[test]
+    fn the_wide_freeform_gradient_opens_its_sixth_point() {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 5})).unwrap();
+        let fitted = app.session.proxy_freeform(false).unwrap().0;
+        let expected = *fitted.points.get(5).expect("the wide rectangle fits at least six points");
+        open_at(&mut app, 5, opener());
+        assert!(is_open(&app));
+        assert!(matches!(selected(&app), Some(Target::Point(_, point, 5)) if point == expected));
     }
 
     /// An app whose plug-in run holds the documents, with the swatch Ink and stop 1 selected on a rectangle's gradient,

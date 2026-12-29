@@ -482,7 +482,25 @@ impl GradientEditPaints {
     /// Whether every edited paint satisfies `matches`.
     /// A target without a paint row counts as `Paint::None`.
     pub fn all_paints_match(&self, mut matches: impl FnMut(&Paint) -> bool) -> bool {
-        self.0.iter().all(|target| if target.paints.is_empty() { matches(&Paint::None) } else { target.paints.iter().all(&mut matches) })
+        self.0
+            .iter()
+            .all(|target| if target.paints.is_empty() { matches(&Paint::None) } else { target.paints.iter().all(|paint| matches(&paint.paint)) })
+    }
+
+    /// Whether every edited paint has a freeform point at `index` with this color.
+    pub fn all_freeform_point_colors_match(&self, index: usize, color: Color) -> bool {
+        self.0.iter().all(|target| {
+            !target.paints.is_empty()
+                && target.paints.iter().all(|paint| {
+                    let Paint::Gradient(gradient) = &paint.paint else { return false };
+                    gradient.gradient.kind == GradientKind::Freeform
+                        && gradient
+                            .freeform_on(paint.freeform_bounds.unwrap_or(Rect::ZERO))
+                            .points
+                            .get(index)
+                            .is_some_and(|point| point.color == color)
+                })
+        })
     }
 }
 
@@ -490,7 +508,39 @@ impl GradientEditPaints {
 struct EditedPaint {
     id: NodeId,
     item: Option<usize>,
-    paints: Vec<Paint>,
+    paints: Vec<GradientTargetPaint>,
+}
+
+#[derive(PartialEq)]
+struct GradientTargetPaint {
+    paint: Paint,
+    freeform_bounds: Option<Rect>,
+}
+
+impl GradientTargetPaint {
+    fn new(paint: Paint, bounds: impl FnOnce() -> Option<Rect>) -> Self {
+        let freeform_bounds = match &paint {
+            Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && !g.has_freeform_points() => bounds(),
+            _ => None,
+        };
+        Self { paint, freeform_bounds }
+    }
+
+    fn character(paint: Paint, text: &TextObject, stroke: bool, stroke_width: f64) -> Self {
+        Self::new(paint, || {
+            let bounds = text.local_bounds();
+            Some(if stroke { stroke_paint_bounds(bounds, stroke_width) } else { bounds })
+        })
+    }
+
+    fn row(node: &Node, index: Option<usize>, stroke: bool) -> Vec<Self> {
+        node.appearance
+            .paint_at(index, !stroke)
+            .cloned()
+            .into_iter()
+            .map(|paint| Self::new(paint, || item_paint_bounds(node, index, !stroke)))
+            .collect()
+    }
 }
 
 impl Session {
@@ -530,7 +580,7 @@ impl Session {
             let story = super::textedit::editing_story(self);
             let ranges = if story.is_empty() { vec![(id, start, end)] } else { story.into_iter().map(|id| (id, 0, usize::MAX)).collect() };
             let out = self.character_edit_paints(false, ranges)?;
-            let first = out.iter().flat_map(|target| &target.paints).next().cloned().unwrap_or(Paint::None);
+            let first = out.iter().flat_map(|target| &target.paints).next().map_or(Paint::None, |target| target.paint.clone());
             return Ok((first, GradientEditPaints(out)));
         }
         Ok((self.proxy_paints().0, self.gradient_edit_paints(false)?))
@@ -551,7 +601,7 @@ impl Session {
                 if let Paint::Gradient(ramp) = &mut paint {
                     ramp.transform(text.xf);
                 }
-                paints.push(paint);
+                paints.push(GradientTargetPaint::character(paint, text, stroke, style.stroke_width));
             });
             out.push(EditedPaint { id, item: None, paints });
         }
@@ -579,7 +629,7 @@ impl Session {
             for id in paths {
                 let Some(shape) = doc.node(id).and_then(super::typepath::shape_of) else { continue };
                 let item = index.or_else(|| shape.appearance.items.iter().rposition(|row| row.is_fill() != stroke));
-                let paints = shape.appearance.paint_at(index, !stroke).cloned().into_iter().collect();
+                let paints = GradientTargetPaint::row(&shape, index, stroke);
                 out.push(EditedPaint { id, item, paints });
             }
             return Ok(GradientEditPaints(out));
@@ -594,10 +644,17 @@ impl Session {
             let (item, paints) = if index.is_none()
                 && let NodeKind::Text(text) = &node.kind
             {
-                (None, text.proxy_styles().map(|style| if stroke { style.stroke.clone() } else { style.fill.clone() }).collect())
+                let paints = text
+                    .proxy_styles()
+                    .map(|style| {
+                        let paint = if stroke { &style.stroke } else { &style.fill };
+                        GradientTargetPaint::character(paint.clone(), text, stroke, style.stroke_width)
+                    })
+                    .collect();
+                (None, paints)
             } else {
                 let item = index.or_else(|| node.appearance.items.iter().rposition(|row| row.is_fill() != stroke));
-                (item, node.appearance.paint_at(index, !stroke).cloned().into_iter().collect())
+                (item, GradientTargetPaint::row(node, index, stroke))
             };
             out.push(EditedPaint { id, item, paints });
         }
