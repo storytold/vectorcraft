@@ -8,7 +8,8 @@
 //! In the code of the engine that ships, the rule reads the closures, written in place or in a local, that
 //! are given to a method `edit` or `edit_…`, other than those in [`NO_EDIT`], or to a function in
 //! [`EDITS`]. The params are a `&Value` parameter of the function around the closure, a local that borrows or
-//! clones one, or a local called like one or `params` that a function makes from one. A function whose name
+//! clones one, or a local called like one or `params` that a function makes from one. The local can be in the
+//! closure or before it. A function whose name
 //! ends in `_param` or `_or`, or starts with `parse` or `checked`, counts as giving a checked value. The rule
 //! reports
 //!
@@ -71,8 +72,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         }
         let Some(params) = params_around(m, &all, at) else { continue };
         for argument in edit_arguments(m, at) {
-            let Some((start, body)) = closure(m, &all, argument, at) else { continue };
-            found.extend(refusals(m, &all, &params, start, body));
+            let Some(body) = closure(m, &all, argument, at) else { continue };
+            found.extend(refusals(m, &all, &params, body));
         }
     }
     // An edit inside the closure of another one reads the same code.
@@ -93,7 +94,7 @@ fn edit_arguments(m: &[u8], at: usize) -> Vec<Span> {
     let mut parts = parts.into_iter().peekable();
     let mut args = vec![];
     while let Some((from, mut to)) = parts.next() {
-        if let Some((_, pipe)) = closure_pipe(m, (from, to))
+        if let Some(pipe) = closure_pipe(m, (from, to))
             && let Some(list) = closure_params_end(m, pipe, to)
             && m.get(skip_ws(m, list + 1)..limit).is_some_and(|tail| tail.starts_with(b"->"))
         {
@@ -118,8 +119,8 @@ struct Params {
     names: Vec<String>,
 }
 
-/// The params at `at`, with the names of the locals that can hold the JSON: those that borrow or clone it, and
-/// `params`. Another local that a call makes from the params (`let ids = targets(s, p)?`) has another value.
+/// The params of the edit call at `at`, with the names of the locals before the end of the call that can hold the
+/// JSON: those that borrow or clone it, and `params`. Another local that a call makes from the params (`let ids = targets(s, p)?`) has another value.
 fn params_around(m: &[u8], all: &[Callable], at: usize) -> Option<Params> {
     let (index, function) =
         all.iter().enumerate().filter(|(_, c)| c.scope.is_none() && c.body.0 < at && at < c.body.1).max_by_key(|(_, c)| c.body.0)?;
@@ -132,7 +133,8 @@ fn params_around(m: &[u8], all: &[Callable], at: usize) -> Option<Params> {
         let (name, kind) = text.split_once(':')?;
         let kind = kind.trim().strip_prefix('&')?;
         let last = kind.split_whitespace().last()?.rsplit("::").next()?;
-        (last == "Value").then(|| name.trim().to_owned())
+        // `flow::binding` knows a `mut p` by the name `p`.
+        (last == "Value").then(|| name.trim().trim_start_matches("mut ").trim_start().to_owned())
     };
     let original: Vec<String> = split_args(m, from, to).into_iter().filter_map(is_params).collect();
     if original.is_empty() {
@@ -140,7 +142,8 @@ fn params_around(m: &[u8], all: &[Callable], at: usize) -> Option<Params> {
     }
     let mut names = original.clone();
     names.push("params".to_owned());
-    for (name, value) in words(m, b"let", function.body.0, at).into_iter().filter_map(|at| plain_let(m, at)) {
+    let end = arguments(m, at).last().map_or(at, |&(_, end)| end);
+    for (name, value) in words(m, b"let", function.body.0, end).into_iter().filter_map(|at| plain_let(m, at)) {
         if held_name(m, value).is_some_and(|(from, to)| names.iter().any(|known| known.as_bytes() == &m[from..to])) {
             names.push(name);
         }
@@ -170,21 +173,21 @@ fn held_name(m: &[u8], value: Span) -> Option<Span> {
     (from < end && end <= to && (end == to || norm(&m[end..to]) == ".clone()")).then_some((from, end))
 }
 
-/// Where the inline closure and its parameter list start.
-fn closure_pipe(m: &[u8], argument: Span) -> Option<(usize, usize)> {
+/// Where the parameter list of the inline closure starts.
+fn closure_pipe(m: &[u8], argument: Span) -> Option<usize> {
     let (from, to) = unborrowed(m, argument);
     let moved = m[from..to].strip_prefix(b"move").is_some_and(|rest| !rest.first().is_some_and(|&c| is_ident(c)));
     let pipe = if moved { skip_ws(m, from + "move".len()) } else { from };
-    (m.get(pipe) == Some(&b'|')).then_some((from, pipe))
+    (m.get(pipe) == Some(&b'|')).then_some(pipe)
 }
 
-/// Where the closure that is `argument` of the call at `call` starts, and its body: one written there, or
-/// the one that a local of that name holds.
-fn closure(m: &[u8], all: &[Callable], argument: Span, call: usize) -> Option<(usize, Span)> {
-    if let Some((from, pipe)) = closure_pipe(m, argument) {
+/// The body of the closure that is `argument` of the call at `call`: one written there, or the one that a
+/// local of that name holds.
+fn closure(m: &[u8], all: &[Callable], argument: Span, call: usize) -> Option<Span> {
+    if let Some(pipe) = closure_pipe(m, argument) {
         let to = argument.1;
         let close = closure_params_end(m, pipe, to)?;
-        return Some((from, (closure_body_start(m, close, to), to)));
+        return Some((closure_body_start(m, close, to), to));
     }
     let (from, to) = unborrowed(m, argument);
     if from == to || name_at(m, from).1 != to {
@@ -194,17 +197,16 @@ fn closure(m: &[u8], all: &[Callable], argument: Span, call: usize) -> Option<(u
     let (bound, Some(Source::Let(_))) = binding(m, all, name, call)? else { return None };
     let local = all.iter().find(|c| c.span.0 == bound && c.scope.is_some())?;
     let end = local.body.1 + 1;
-    Some((local.span.0, (closure_body_start(m, local.body.0, end), end)))
+    Some((closure_body_start(m, local.body.0, end), end))
 }
 
-/// The expressions in the closure `body` that read the params and whose error leaves the closure. The
-/// closure starts at `start`.
-fn refusals(m: &[u8], all: &[Callable], params: &Params, start: usize, body: Span) -> Vec<Span> {
+/// The expressions in the closure `body` that read the params and whose error leaves the closure.
+fn refusals(m: &[u8], all: &[Callable], params: &Params, body: Span) -> Vec<Span> {
     let mut found = vec![];
     for name in &params.names {
         for at in words(m, name.as_bytes(), body.0, body.1) {
             let Some(read) = read(m, at, at + name.len()) else { continue };
-            if is_given(m, all, params, name, at, start)
+            if is_given(m, all, params, name, (at, at), false)
                 && let Some(end) = refuses(m, all, read, body)
             {
                 found.push((read.0, end));
@@ -214,14 +216,25 @@ fn refusals(m: &[u8], all: &[Callable], params: &Params, start: usize, body: Spa
     found
 }
 
-/// Whether `name` at `at` is the params from outside the closure that starts at `start`: a parameter, or a
-/// local made from the params. Each reference in an initializer uses the binding in scope there.
-fn is_given(m: &[u8], all: &[Callable], params: &Params, name: &str, at: usize, start: usize) -> bool {
-    match binding(m, all, name, at).filter(|&(from, _)| from < start) {
-        Some((_, Some(Source::Param(own, _)))) => own == params.function && params.original.iter().any(|param| param == name),
-        Some((bound, Some(Source::Let(value)))) => param_inputs(m, value).into_iter().any(|(from, to)| {
-            name_at(m, from).1 == to && std::str::from_utf8(&m[from..to]).is_ok_and(|name| is_given(m, all, params, name, from, bound))
-        }),
+/// Whether `name` at `at` is the params: a parameter of the command, or a local made from the params. Each
+/// reference in an initializer uses the binding in scope there, which has to start before `before`, so the
+/// search ends. A function makes the params only for a local called like one, `params` or the local that it
+/// gets, and with `made` for the locals that lead to it. Any other local has to borrow or clone them.
+fn is_given(m: &[u8], all: &[Callable], params: &Params, name: &str, (at, before): (usize, usize), made: bool) -> bool {
+    let original = params.original.iter().any(|param| param == name);
+    match binding(m, all, name, at).filter(|&(from, _)| from < before) {
+        Some((_, Some(Source::Param(own, _)))) => own == params.function && original,
+        Some((bound, Some(Source::Let(value)))) => {
+            let mut inputs = param_inputs(m, value);
+            // `let given = with_defaults(&given);` keeps what `given` stands for.
+            let made = made || original || name == "params" || inputs.iter().any(|&(from, to)| &m[from..to] == name.as_bytes());
+            if !made {
+                inputs = held_name(m, value).into_iter().collect();
+            }
+            inputs.into_iter().any(|(from, to)| {
+                name_at(m, from).1 == to && std::str::from_utf8(&m[from..to]).is_ok_and(|name| is_given(m, all, params, name, (from, bound), made))
+            })
+        }
         _ => false,
     }
 }
@@ -267,7 +280,7 @@ fn refuses(m: &[u8], all: &[Callable], expression: Span, body: Span) -> Option<u
         call_with(m, argument).filter(|_| !PREDICATES.iter().any(|name| head.ends_with(name.as_bytes())))
     };
     let Some(own) = own else {
-        let end = leaves(m, expression, closure(m, all, span, span.0)?.1)?;
+        let end = leaves(m, expression, closure(m, all, span, span.0)?)?;
         return runs(runner(span)).then_some(end);
     };
     let Callable { name, body: (list, close), scope, .. } = &all[own];
@@ -471,6 +484,12 @@ mod tests {
             "let p = &with_frame(p)?; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
             "let q = p.clone(); let p = &q; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
             "let linked = link_stops(&s.doc()?.doc, p).map_err(|e| bad(C, e))?; let linked = link_stop_edit(d, linked)?; let p = &linked; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
+            "let given = p.clone(); let given = with_defaults(&given); s.edit(\"Grid\", |d, _| {\nset_rows(d, &given)?;\nOk(())\n})?;",
+            // Params that a local inside the edit holds.
+            "s.edit(\"Grid\", |d, _| { let given = p.clone();\nset_rows(d, &given)?;\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| { let given = &p; let mut rows = given.clone();\nset_rows(d, &rows)?;\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| { let params = without_nulls(p);\nset_rows(d, &params)?;\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| { ids.iter().try_for_each(|id| { let given = p;\nset_rows(d, id, given) }) })?;",
             // A missing value becomes an error again.
             "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").and_then(Value::as_u64).or(p.get(\"count\").and_then(Value::as_u64)).ok_or_else(|| bad(C, \"rows\"))?;\nd.set(rows)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").or_else(|| p.get(\"count\")).ok_or(MISSING)?;\nd.set(rows)\n})?;",
@@ -523,6 +542,11 @@ mod tests {
             "let params = number_or(p, \"rows\", 1, C)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             "let params = parse_rows(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             "let params = checked_rows(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
+            "s.edit(\"Grid\", |d, _| {\nlet params = checked_rows(p).unwrap_or_default();\nset_rows(d, &params)?;\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet rows = p[\"rows\"].clone();\nset_rows(d, &rows)?;\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet given = p.clone();\nlet given = d.rows();\nd.set(given)?;\nOk(())\n})?;",
+            "let ids = super::targets(s, p)?;\ns.edit(\"Grid\", |d, _| {\nd.wrap(&ids)?;\nlet ids = p.clone();\nd.keep(ids);\nOk(())\n})?;",
+            "let given = rows;\ns.edit(\"Grid\", |d, _| {\nd.set(given)?;\nlet given = p.clone();\nd.keep(given);\nOk(())\n})?;",
             // An error that stays inside the edit, and a branch whose value is not the one of the closure.
             "s.edit(\"Grid\", |d, _| {\nlet row = || -> Result<u64> { Ok(count(p)?) };\nd.rows = row().unwrap_or(1);\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nd.rows = Some(1).map(|n| count(p, n)).and_then(Result::ok).unwrap_or(1);\nOk(())\n})?;",
@@ -567,7 +591,7 @@ mod tests {
     fn only_params_and_code_of_the_engine_that_ships_are_read() {
         let command =
             |params: &str| format!("fn grid(s: &mut Session, {params}) -> Result<()> {{\n    s.edit(\"Grid\", |d, _| set_rows(d, p))\n}}\n");
-        for params in ["p: &Value", "p: &'a serde_json::Value", "ids: &[NodeId], p: &Value"] {
+        for params in ["p: &Value", "mut p: &Value", "p: &'a serde_json::Value", "ids: &[NodeId], p: &Value"] {
             assert_eq!(hits_in(COMMAND, &command(params)).len(), 1, "{params}");
         }
         let generic = command("p: &Value").replace("grid(", "grid<F: Fn(u8) -> u8>(");
