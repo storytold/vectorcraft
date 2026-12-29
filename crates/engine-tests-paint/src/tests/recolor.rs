@@ -2303,6 +2303,49 @@ fn theme_picker_leaves_out_hidden_fills_and_clipped_art() {
     assert_eq!(pick_theme(&mut s, json!({"picks": [{"rect": [30, 12, 55, 20]}]})), ["rgb 255 0 0"]);
 }
 
+/// Art in nested clip groups whose clipping paths cross too often to combine gives no color, and the
+/// reply says that the palette is incomplete.
+#[test]
+fn theme_picker_reports_clipping_paths_it_cannot_combine() {
+    use craft_geom::{PathData, Rect, shapes::rectangle};
+
+    let mut s = session();
+    let red = rect(&mut s, json!("#ff0000"));
+    // Each side of it runs inside one of the bars below.
+    let square = rectangle(Rect::new(5.1, 5.1, 90.1, 90.1));
+    let mut inside = red;
+    let mut clip = red;
+    for _ in 0..2 {
+        clip = rect(&mut s, json!("#0000ff"));
+        set_path(&mut s, clip, square.clone());
+        run(&mut s, "select.set", json!({"ids": [inside.0, clip.0]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        inside = s.doc().unwrap().doc.parent_of(clip).unwrap();
+    }
+    let pick = json!({"picks": [{"rect": [0, 0, 100, 100]}]});
+    let r = run(&mut s, "recolor.pickTheme", pick.clone());
+    assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec!["rgb 255 0 0".to_string()], &json!(false)));
+
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bar = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let across = rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+        across.subpaths.into_iter().chain(rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+    };
+    set_path(&mut s, clip, PathData::new((0..1100).flat_map(bar).collect()));
+    let r = run(&mut s, "recolor.pickTheme", pick);
+    assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec![], &json!(true)));
+}
+
+/// Give path `id` the outline `path`.
+fn set_path(s: &mut Session, id: NodeId, path: craft_geom::PathData) {
+    s.edit("path", |d, _| {
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = path;
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// An image in a clip group gives only the pixels inside its clipping path, by a click or a
 /// marquee.
 #[test]

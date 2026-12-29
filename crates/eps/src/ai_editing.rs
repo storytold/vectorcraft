@@ -295,7 +295,8 @@
 //! pattern fills in another pattern's tile, in large-canvas symbols or of a period of more than
 //! 20,000 objects as their tiles cut to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
-//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), images that can't be
+//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), art that cannot
+//! be cut to a clipping object left out, images that can't be
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
 //! a channel at 8 bits, copies of images past 512 MB of image data in all left out, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their

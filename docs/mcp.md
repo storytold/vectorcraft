@@ -13413,7 +13413,8 @@ model. Colors that no row holds, such as preserved White and Black, and excluded
 
 `recolor.pickTheme {picks, colors?, hideTemplates?}` is the dialog's Color Theme Picker: it returns the color palette of the art picked
 as `colors` (keys, the most used first), `objects` (how many objects it read), and `clipWorkLimited` (whether
-clipping visibility checks left artwork out for lack of work budget), and changes nothing. Each pick is
+artwork was left out because the clipping visibility checks reached their limit or because clipping paths cross too often
+to combine), and changes nothing. Each pick is
 `{at: [x, y]}`, a click that reads the object a Selection tool click there takes with everything inside it, or
 `{rect: [x0, y0, x1, y1]}`, a marquee that reads every painted object it touches and the part of each image inside it
 (document points; 1 to 256 picks, which add up). It reads visible fills and strokes, gradient stops, text, mesh points,
@@ -13425,7 +13426,7 @@ clips, it reads only what shows inside the clipping path or the mask art, and a 
 marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all, as on the canvas,
 and an instance whose art would pass that is left out. Clipping visibility checks share a limit of 4,000,000 path
 elements, including bounding-box rejection and filled geometry. Artwork whose visibility cannot be checked within
-that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+that limit, or whose clipping paths cross too often to combine, is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
@@ -15210,7 +15211,9 @@ Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `preci
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
 line encloses no area and does not change the result's shape. When a selected object is or holds such a path, the reply's
 `warning` says so and names Object › Path › Outline Stroke. When such a path leaves the result empty (Intersect, a line
-at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide with open paths among
+at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide closes a filled open path
+only when its fill rule gives it an area or the area is too complex to measure. The other open paths cut the filled
+objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. Divide with open paths among
 the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
@@ -21459,7 +21462,7 @@ be placed linked" and change nothing. The plates are read from the file (`%%Plat
 from the plate files it names (`%%PlateFile: (name) EPS Local file`, and the `%%CyanPlate:`, `%%MagentaPlate:`,
 `%%YellowPlate:` and `%%BlackPlate:` comments of DCS 1.0), which are looked for by file name in the DCS file's folder.
 Each plate is the one image its program draws, and a dark pixel is ink; a plate program that draws more than one
-image, art besides its image, or its image through a clipping path is an error naming the plate. Each spot plate adds a spot swatch (when
+image, art besides its image, or its image through a clipping path is an error naming the plate. Clipping paths around the composite that cross too often to combine are an error too. Each spot plate adds a spot swatch (when
 the file is placed, and when `links.update` or `links.relink` reads it) in the
 CMYK values of the file's `%%CMYKCustomColor:` comment (else `%%RGBCustomColor:`; black, with a warning, when the file
 gives neither). A swatch of the same name that the document already has is kept, with a warning (in `warnings` of
@@ -30551,6 +30554,7 @@ click when the pointer went no farther during the drag.
 With `pickColorFrom` `swatches`, the run takes the current fill as its stroke. The tool sends `openFilledAsClosed`,
 `pickColorFrom`, the gap length (`gap`, 0 with Gap Detection off) and, for such a click, `splitStroke: true` with
 `shapeBuilder.merge`, which takes them all as params, and `shapeBuilder.regions` takes `openFilledAsClosed` and `gap`.
+The `area` of a region in the reply of `shapeBuilder.regions` is `null` when it cannot be measured, as when its outline is too complex.
 `shapeBuilder.merge` with `splitStroke` returns the run's id as `split`. A closed path that crosses itself is cut along
 its own outline, so each area its lines enclose is a region, and a merge keeps its lines outside the merged regions.
 When the selected paths have more than 65,536 segments together, a path's own crossings do not divide its filled area.

@@ -4947,6 +4947,28 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
 }
 
+/// A fill whose outline crosses itself too often to be cut to a clipping mask is not taken for one that the
+/// mask hides: its outline goes to the ones that could not be cut.
+#[test]
+fn fill_area_clip_reports_a_fill_too_complex_to_cut() {
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bars = (0..1100)
+        .map(|i| f64::from(i) * 0.5)
+        .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+        .flat_map(|r| shapes::rectangle(r).subpaths)
+        .collect();
+    let bars = PathData::new(bars);
+    let mask = super::mask::Area::new(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), FillRule::NonZero);
+    let mut unresolved = vec![];
+    assert!(super::fill_area::clip_to(po::Shape::new(bars.clone(), FillRule::NonZero, 1), true, &mask, &mut unresolved).is_none());
+    assert!(unresolved == [bars], "{} outlines", unresolved.len());
+    let mut unresolved = vec![];
+    let square = shapes::rectangle(Rect::new(150.0, 150.0, 300.0, 300.0));
+    let kept = super::fill_area::clip_to(po::Shape::new(square, FillRule::NonZero, 1), true, &mask, &mut unresolved);
+    let kept = kept.and_then(|shape| shape.path.bounds()).expect("the part inside the mask");
+    assert!((kept.x1 - 200.0).abs() < 1e-6 && (kept.y1 - 200.0).abs() < 1e-6 && unresolved.is_empty(), "{kept:?}");
+}
+
 /// Clipped outlines on either side of a narrow ring remain boundaries with samples inside the
 /// filled band.
 #[test]

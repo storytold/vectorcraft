@@ -3036,6 +3036,48 @@ fn divide_keeps_implicitly_closed_filled_paths_including_zero_signed_area() {
     }
 }
 
+/// Divide takes a filled open contour traced twice by its fill rule: under evenodd its fill paints
+/// nothing, so its lines cut the art below, and under nonzero it is an area like any other.
+#[test]
+fn divide_cuts_along_a_filled_open_contour_whose_rule_paints_nothing() {
+    let paint = Paint::solid(Color::rgb(0.1, 0.7, 0.2));
+    // The areas of the pieces, smallest first, in the paint of the square and in that of the triangle.
+    let areas = |rule: &str| {
+        let mut s = session();
+        let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        // The triangle runs past three sides of the square.
+        let twice = "M-20 50L120 50L120 130L-20 50L120 50L120 130";
+        let triangle = NodeId(s.execute("path.create", &json!({ "d": twice })).unwrap()["id"].as_u64().unwrap());
+        s.execute("path.setFillRule", &json!({"rule": rule, "ids": [triangle.0]})).unwrap();
+        s.edit("fill", |d, _| {
+            d.node_mut(triangle).unwrap().appearance = Appearance::basic(paint.clone(), Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [square.0, triangle.0]})).unwrap();
+        let group = ids(&s.execute("object.pathfinder.divide", &json!({})).unwrap())[0];
+        let (mut below, mut own) = (vec![], vec![]);
+        for piece in node(&s, group).children().unwrap() {
+            if piece.appearance.fill_paint() == paint { &mut own } else { &mut below }.push(area_of(&s, piece.id));
+        }
+        below.sort_by(f64::total_cmp);
+        (below, own)
+    };
+
+    // The top half of the square, what the triangle covers of the rest, and the corner below its long side.
+    let corner = 67.5 * 270.0 / 7.0 / 2.0;
+    let (below, own) = areas("evenOdd");
+    assert!(own.is_empty(), "{own:?}");
+    assert_eq!(below.len(), 3, "{below:?}");
+    for (area, expected) in below.iter().zip([corner, 5000.0 - corner, 5000.0]) {
+        assert!((area - expected).abs() < 0.5, "{below:?}");
+    }
+
+    let (below, own) = areas("nonZero");
+    assert!((own.iter().sum::<f64>() - 5600.0).abs() < 0.5, "{own:?}");
+    assert!((below.iter().sum::<f64>() - 5000.0 - corner).abs() < 0.5, "{below:?}");
+}
+
 /// #1570: Trim, Merge and Crop remove the objects' strokes; Merge then merges same-coloured
 /// fills whatever their strokes were.
 #[test]

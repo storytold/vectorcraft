@@ -1968,6 +1968,7 @@ fn combined_members(
     };
     let area = po::boolean_n(&refs, covers);
     // An empty area is that of members leaving none, or of members refused.
+    // test-lint: allow refused-boolean `try_boolean_n` tells the two apart where the caller asks
     if strict && area.is_empty() && po::try_boolean_n(&refs, covers).is_err() {
         charges.take_back();
         return Err(None);
