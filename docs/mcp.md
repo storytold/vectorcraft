@@ -12718,7 +12718,11 @@ an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, w
 opacity. When one of them covers other art of the same stroke or tiles, every one there that is not set to overprint
 itself knocks out. Gradients and meshes with a spot color that is not set to overprint itself knock out there too: they set
 every process plate beside their spot inks, with a warning, or are written in process colors where one DeviceN color space
-can't hold those inks and in a PDF/A file.
+can't hold those inks and in a PDF/A file. Where the covered art prints spot inks, every one there also sets the
+plates of those inks, at 0%, and its RGB and Lab colors are written in CMYK. The spot inks below still print, with a
+warning, through a contour gradient, an image in RGB colors, and any gradient or mesh in a PDF/A file. The same applies
+to RGB colors along or across a stroke and in a composite print job, and to the covered inks past the most that one
+color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
 A gradient with a spot color along a stroke is written in process colors where the stroke has no
 spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
 warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK

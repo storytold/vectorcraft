@@ -17,6 +17,7 @@ use vectorcraft_doc::pattern::{
     TOUCHING_TILE_OBJECTS as TOUCHING, touching_tile_objects,
 };
 
+use super::covered_spots::{CoveredSpots, InkSet, SpotInks};
 use super::nodes::opaque_paint;
 use super::paint::{may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::{Affine, AppearanceItem, BlendMode, Color, Exporter, HashMap, Node, NodeKind, Paint, Rect};
@@ -92,6 +93,8 @@ struct Found {
     visited: usize,
     /// The transform of document-anchored paints in the current tile object. None if it can vary by instance.
     paint_frame: Option<Affine>,
+    /// The spot inks of the pieces ([`Piece::inks`]).
+    spots: SpotInks,
 }
 
 impl Found {
@@ -109,7 +112,7 @@ impl Found {
 }
 
 /// Whether `i` is drawn. A row at zero opacity can still knock out paint below it.
-fn paints(i: &AppearanceItem) -> bool {
+pub(super) fn paints(i: &AppearanceItem) -> bool {
     let width = !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
     i.visible() && width && !i.paint().is_none()
 }
@@ -169,59 +172,77 @@ struct Piece {
     area: Rect,
     /// Whether it can hold a gradient that does not overprint on its own.
     gradient: bool,
+    /// The spot inks it prints, as a set of [`SpotInks`].
+    inks: InkSet,
 }
 
-/// Whether a gradient of `pieces`, in paint order, reaches over an earlier piece.
-fn gradient_covers(pieces: &[Piece]) -> bool {
-    pieces.iter().enumerate().any(|(i, above)| {
-        above.gradient
-            && pieces.iter().take(i).any(|below| {
-                let shared = above.area.intersect(below.area);
-                shared.width() > TOUCHING && shared.height() > TOUCHING
-            })
-    })
+/// The spot inks of the pieces that a gradient of `pieces`, in paint order, reaches over. `None` when no
+/// gradient reaches over an earlier piece.
+fn gradient_covers(pieces: &[Piece]) -> Option<InkSet> {
+    let all = pieces.iter().fold(0, |inks, p| inks | p.inks);
+    let mut covered = None;
+    for (i, above) in pieces.iter().enumerate().filter(|(_, above)| above.gradient) {
+        for below in pieces.iter().take(i) {
+            if covered.is_some_and(|inks: InkSet| below.inks & !inks == 0) {
+                continue;
+            }
+            let shared = above.area.intersect(below.area);
+            if shared.width() > TOUCHING && shared.height() > TOUCHING {
+                let inks = covered.unwrap_or(0) | below.inks;
+                if inks == all {
+                    return Some(inks);
+                }
+                covered = Some(inks);
+            }
+        }
+    }
+    covered
 }
 
 impl Exporter<'_> {
     /// Whether a gradient in the `pieces` of one brush stroke covers art drawn before it in that stroke, by
-    /// the boxes of the objects. Also true when the art can't be compared: it holds type, live art, effects
-    /// or too many objects. In an overprinting form, a gradient written in only its own inks would mix with
+    /// the boxes of the objects: the spot inks of the covered art, or `None` when no gradient does. When the
+    /// art can't be compared, because it holds type, live art, effects or too many objects, a gradient counts
+    /// as covering all of it. In an overprinting form, a gradient written in only its own inks would mix with
     /// that art.
     #[inline(never)]
-    pub(super) fn gradient_covers_pieces(&mut self, pieces: &[Node]) -> bool {
+    pub(super) fn gradient_covers_pieces(&mut self, pieces: &[Node]) -> Option<CoveredSpots> {
         let (mut found, mut drawn) = (Found::default(), vec![]);
-        pieces.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) || gradient_covers(&drawn)
+        let compared = pieces.iter().all(|n| self.find_pieces(n, (&mut found, &mut drawn), 0, true).is_some());
+        let inks = if compared { gradient_covers(&drawn)? } else { found.spots.art(self, pieces) };
+        Some(found.spots.named(inks))
     }
 
     /// [`Self::gradient_covers_pieces`] for the tiles of `def`, over the instances that reach into one
     /// period.
     #[inline(never)]
-    pub(super) fn gradient_covers_tiles(&mut self, def: &PatternDef) -> bool {
+    pub(super) fn gradient_covers_tiles(&mut self, def: &PatternDef) -> Option<CoveredSpots> {
         let (mut found, mut drawn) = (Found::default(), vec![]);
-        if def.art.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) {
-            return true;
+        if !def.art.iter().all(|n| self.find_pieces(n, (&mut found, &mut drawn), 0, true).is_some()) {
+            let inks = found.spots.art(self, def.art.iter().map(|n| &**n));
+            return Some(found.spots.named(inks));
         }
         if !drawn.iter().any(|p| p.gradient) {
-            return false;
+            return None;
         }
         let (width, height) = def.period();
         let cell = Rect::new(0.0, 0.0, width, height);
         let offsets = def.offsets_covering(cell);
         if offsets.is_empty() || offsets.len().saturating_mul(drawn.len()) > MAX_PIECES {
-            return true;
+            return Some(found.spots.named(drawn.iter().fold(0, |inks, p| inks | p.inks)));
         }
         let mut placed = vec![];
         for o in offsets {
             let shift = def.instance_xf(o).translation();
             placed.extend(drawn.iter().map(|p| Piece { area: (p.area + shift).intersect(cell), ..*p }));
         }
-        gradient_covers(&placed)
+        gradient_covers(&placed).map(|inks| found.spots.named(inks))
     }
 
     /// Adds what `n` paints to `drawn`, in paint order. `None` when the art can't be compared by the boxes
-    /// of its objects, and past the limits.
+    /// of its objects, and past the limits. Fully transparent art keeps its boxes and adds no ink.
     #[inline(never)]
-    fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize) -> Option<()> {
+    fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize, parent_prints: bool) -> Option<()> {
         found.visit(1)?;
         if !n.visible || n.is_template() || n.is_guide() {
             return Some(());
@@ -230,6 +251,7 @@ impl Exporter<'_> {
             return None;
         }
         let painted = n.appearance.items.iter().any(paints);
+        let prints = parent_prints && n.opacity > 0.0;
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                 let Some(area) = self.painted_box(n).filter(|_| painted) else { return Some(()) };
@@ -239,34 +261,37 @@ impl Exporter<'_> {
                     }
                     let brushed = matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
                     let solid = matches!(i.paint(), Paint::Solid { .. }) && !brushed;
-                    drawn.push(Piece { area, gradient: !solid && !self.overprints(i.overprint(), i.paint()) });
+                    let gradient = !solid && !self.overprints(i.overprint(), i.paint());
+                    let inks = if prints { found.spots.item(self, i) } else { 0 };
+                    drawn.push(Piece { area, gradient, inks });
                 }
             }
             NodeKind::Mesh(_) | NodeKind::Image(_) if !painted => {
                 let Some(area) = self.painted_box(n) else { return Some(()) };
-                drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)) });
+                let inks = if prints { found.spots.art(self, [n]) } else { 0 };
+                drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)), inks });
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if !painted => {
                 // A clipping path's stroke is painted over the art it clips, and its fill under it.
                 if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
                 }
-                n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
+                n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1, prints))?;
             }
             // Two objects can meet anywhere in the warp, so only one alone, or no gradient, can be compared.
             NodeKind::Envelope { content, .. } if !painted => {
                 let mut inside = vec![];
-                content.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut inside), level + 1))?;
+                content.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut inside), level + 1, prints))?;
                 let gradient = inside.iter().any(|p| p.gradient);
                 if gradient && inside.len() > 1 {
                     return None;
                 }
                 let Some(area) = self.painted_box(n).filter(|_| !inside.is_empty()) else { return Some(()) };
-                drawn.push(Piece { area, gradient });
+                drawn.push(Piece { area, gradient, inks: inside.iter().fold(0, |inks, p| inks | p.inks) });
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = self.instance(n, symbol, *xf, found)?;
-                self.find_pieces(&art, (found, &mut *drawn), level + 1)?;
+                self.find_pieces(&art, (found, &mut *drawn), level + 1, prints)?;
             }
             _ => return None,
         }
