@@ -104,8 +104,10 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
     while let Some((step, _)) = steps.split_once('(') {
         let open = step.len();
         let Some(close) = matching(steps.as_bytes(), open) else { break };
+        let count = &steps[open + 1..close];
+        let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(");
         match step {
-            ".take" if constant(&steps[open + 1..close]) => return None,
+            ".take" if few => return None,
             ".rev" | ".copied" | ".cloned" | ".enumerate" | ".skip" => steps = &steps[close + 1..],
             _ => break,
         }
@@ -165,6 +167,8 @@ mod tests {
         for body in [
             PLAIN,
             "for i in items {\n    if !sheet.rows.iter().filter(|r| r.shown).take(8).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
+            "for i in items {\n    if !sheet.rows.iter().take(sheet.rows.len() + Row::EXTRA).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
+            "for i in items {\n    if !sheet.rows.iter().take(8).chain(more.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             // A name compared without its case, and a loop that empties another list.
             "let mut paper: Vec<(i64, Def)> = vec![];\nfor i in items.iter().filter(|i| i.shown) {\n    let Some(name) = i.label() else { continue };\n    if !paper.iter().any(|(_, l)| l.name.eq_ignore_ascii_case(name)) {\n        paper.push((i.at, Def { name: name.to_string() }));\n    }\n}",
             "for (name, size) in std::mem::take(&mut self.waiting) {\n    if !sheet.rows.iter().any(|r| r.name == name) {\n        sheet.rows.push(Row { name, size });\n    }\n}",
