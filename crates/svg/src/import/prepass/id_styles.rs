@@ -178,7 +178,7 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
 /// and without writing into XML entity values or adding rules usvg doesn't read: it reads only the first
 /// child of a `<style>`, if that is text, and an XML comment splits the text.
 pub(super) fn can_preserve(svg: &str, xml: &roxmltree::Document) -> bool {
-    can_preserve_within(svg, xml, MAX_STYLES)
+    can_preserve_within(svg, xml, styles_room())
 }
 
 /// [`can_preserve`] for [`preserve_within`], with room for `remaining` bytes of declarations.
