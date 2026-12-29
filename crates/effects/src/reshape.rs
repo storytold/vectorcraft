@@ -871,7 +871,9 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
             return separate_type_paint(node);
         }
         let paint = first.clip_paint();
-        Some(without_clip_region(node.clone(), paint.background.map(Arc::new), paint.stroke.map(Arc::new)))
+        // Without a region, a group of clipping pieces draws only its Crop Marks over the art.
+        let stroke = if matches!(first.kind, NodeKind::Group { .. }) { first.clip_crop_marks() } else { paint.stroke };
+        Some(without_clip_region(node.clone(), paint.background.map(Arc::new), stroke.map(Arc::new)))
     };
     // Tiles are copies of the swatch's art, charged before they are made, as placed symbols are. The
     // tiles of a fill are marked, so that they take the instance's effects as one fill. Art whose
