@@ -5193,7 +5193,7 @@ axis	Both	Оба
 @msg	Script has 256 files open	У скрипта открыто 256 файлов
 @msg	Script file path exceeds 32,767 characters	Путь к файлу скрипта длиннее 32 767 символов
 @msg	Script folder mask takes too many steps to match	Сопоставление маски папки скрипта требует слишком много шагов
-@msg	the script opened more file data than one run may open (32 MiB)	скрипт открыл больше данных файлов, чем может открыть один запуск (32 МиБ)
+@msg	the script opened more file data than one run may open (32 MiB)	скрипт превысил допустимый объём чтения данных за один запуск (32 МиБ)
 @msg	File.seek: takes a position and a mode	File.seek: принимает позицию и режим
 @msg	vc.run: give a command id, as a string	vc.run: укажите идентификатор команды в виде строки
 @msg	vc.run: takes a command id and an object of parameters	vc.run: принимает идентификатор команды и объект параметров
@@ -5291,9 +5291,9 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	vc.document{place} is too large for a script	vc.document{place} слишком велик для скрипта
 @msg	vc.log: the log of this run is full	vc.log: журнал этого запуска заполнен
 @msg	this function's script run has ended	запуск скрипта этой функции завершён
-@msg	the script made more host calls than one run may make	скрипт сделал больше вызовов хоста, чем разрешено одному запуску
-@msg	the script passed more data to and from commands than one run may pass	скрипт передал командам и получил от них больше данных, чем разрешено одному запуску
-@msg	the script added more objects and data to the documents than one run may add	скрипт добавил в документы больше объектов и данных, чем разрешено одному запуску
+@msg	the script made more host calls than one run may make	скрипт превысил допустимое количество вызовов хоста за один запуск
+@msg	the script passed more data to and from commands than one run may pass	скрипт превысил допустимый объём обмена данными с командами за один запуск
+@msg	the script added more objects and data to the documents than one run may add	скрипт добавил в документы больше объектов и данных, чем разрешено за один запуск
 @msg	{what}: the object is not a File or a Folder	{what}: объект не является ни File, ни Folder
 @msg	{what}: the count must be a finite number, 0 or more	{what}: количество должно быть конечным числом, 0 или больше
 @msg	File.seek: the position must be a finite number	File.seek: позиция должна быть конечным числом
@@ -5341,7 +5341,7 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	Script files cannot make aliases	Файлы скрипта не могут создавать псевдонимы
 @msg	Script file hidden setting cannot be changed	Нельзя изменить параметр скрытости файла скрипта
 @msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: файловый диалог нельзя открыть внутри обратного вызова встроенной функции, геттера, преобразования или файла, который выполняет $.evalFile; вызовите его из собственного кода скрипта
-@msg	the script wrote more file data than one run may write (32 MiB)	скрипт записал больше данных файлов, чем может записать один запуск (32 MiB)
+@msg	the script wrote more file data than one run may write (32 MiB)	скрипт превысил допустимый объём записи данных за один запуск (32 МиБ)
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` для файлового диалога скрипта должен быть одним из: once, always, deny, stop
 @msg	choose a file or folder first, or deny	сначала выберите файл или папку либо откажите
 @msg	the script file permissions could not be saved: {e}	не удалось сохранить разрешения скриптов на файлы: {e}
