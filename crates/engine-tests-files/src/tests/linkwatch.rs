@@ -448,14 +448,18 @@ fn commands_that_read_linked_files_are_noted_while_changed_files_are_read() {
     let dir = Folder::new("watch-newer");
     let (mut s, id, path) = changed_link(&dir, "automatically");
     let changed = files_to_read(&mut s);
-    let update = |s: &mut Session, params: Value| s.execute("links.update", &params).unwrap()["updated"].clone();
     std::fs::write(&path, png(40, 40, RED)).unwrap();
-    assert_eq!(update(&mut s, json!({})), json!([]), "the document has this content");
+    assert_eq!(s.execute("links.update", &json!({})).unwrap()["updated"], json!([]), "the document has this content");
     assert!(s.take_newer_updates(&changed).is_empty(), "no file was given out yet");
-    for (params, updated) in [(json!({}), json!([])), (json!({"ids": [id.0]}), json!([id.0]))] {
+    let ways = [
+        ("links.update", json!({}), "updated", json!([])),
+        ("links.update", json!({"ids": [id.0]}), "updated", json!([id.0])),
+        ("links.relink", json!({"ids": [id.0], "path": path}), "relinked", json!([id.0])),
+    ];
+    for (command, params, key, read) in ways {
         assert!(s.read_changed_links(&changed).is_some());
-        assert_eq!(update(&mut s, params), updated);
-        assert_eq!(s.take_newer_updates(&changed), BTreeSet::from([id.0]));
+        assert_eq!(s.execute(command, &params).unwrap()[key], read, "{command}");
+        assert_eq!(s.take_newer_updates(&changed), BTreeSet::from([id.0]), "{command}");
         assert!(s.take_newer_updates(&changed).is_empty());
     }
 }

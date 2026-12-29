@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Changed Links",
             [],
             None,
-            "{} read again the active document's linked files that changed on disk since they were last seen (size, modification time or content), whatever Preferences → File Handling → Update Links says; the desktop app looks every two seconds and follows that preference. A file that is not at its link's path is looked for as links.check does. Files seen for the first time are only remembered. One undo step → {updated: [ids], ask: [], modified: []}",
+            "{} read again the active document's linked files that changed on disk since they were last seen (size, modification time or content), except those whose content the document already shows, whatever Preferences → File Handling → Update Links says; the desktop app looks every two seconds and follows that preference. A file that is not at its link's path is looked for as links.check does. Files seen for the first time are only remembered. One undo step → {updated: [ids], ask: [], modified: []}",
             has_doc,
             crate::link_watch::update_changed
         ),
@@ -330,7 +330,8 @@ impl WatchedLink {
 pub(crate) struct KeptFiles(std::collections::HashMap<u64, Rc<(LinkInfo, Vec<PlateFile>)>>);
 
 impl KeptFiles {
-    /// Those of `d`. An object whose content still has to be read from its file is left out.
+    /// Those of `d`. An object whose content still has to be read from its file is left out, except a placed
+    /// document that shows its saved preview, which counts as read ([`read_blob`]).
     pub(crate) fn of(d: &Document) -> Self {
         let mut kept = std::collections::HashMap::new();
         for g in groups(d, None).into_iter().filter(|g| !stale(d, g)) {

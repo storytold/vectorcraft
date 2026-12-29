@@ -32,7 +32,7 @@ use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::cmd::{check_paste, reading_saved_step};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
 #[cfg(not(target_arch = "wasm32"))]
-use vectorcraft_engine::link_watch::{ChangedLinks, FollowedLinks};
+use vectorcraft_engine::link_watch::{ChangedLinks, FollowLinks, FollowedLinks};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
@@ -804,13 +804,7 @@ pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks
     if let Some((job, follow)) = app.session.read_changed_links(&changed) {
         let name = job.name();
         let label = format!("Updating {name}");
-        let read = move || {
-            let mut followed = follow.find();
-            let read = job.only(|id| followed.objects().contains(&id)).read().map_err(|e| e.to_string())?;
-            // The own file of a link can be back by now, and was not read then.
-            followed.find_again();
-            Ok(Read::Changed(Box::new(read), followed))
-        };
+        let read = move || read_followed(follow, |objects| job.only(|id| objects.contains(&id)).read());
         app.placing.update_lanes.retain(|doc, _| app.session.documents().iter().any(|st| st.uid == *doc));
         let lane = app.session.active().map(|st| app.placing.update_lane(st.uid)).unwrap_or_default();
         match changed.within(|| new_read(app, &lane, name, label, read)) {
@@ -824,6 +818,17 @@ pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks
         return;
     }
     app.session.pass_changed_links(&mut changed);
+}
+
+/// Finds the changed files that `follow` looks for and reads them with `read`, which gets the objects whose links
+/// lead to them.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_followed(follow: FollowLinks, read: impl FnOnce(&BTreeSet<u64>) -> vectorcraft_engine::Result<UpdateRead>) -> Result<Read, String> {
+    let mut followed = follow.find();
+    let read = read(followed.objects()).map_err(|e| e.to_string())?;
+    // The own file of a link can be back by now, and was not read then.
+    followed.find_again();
+    Ok(Read::Changed(Box::new(read), followed))
 }
 
 /// Whether files of the active document that changed on disk are being read ([`update_changed`]).
@@ -1972,6 +1977,7 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         clear_status(app, &p);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut changed) = p.changed.take() {
+            app.session.take_newer_updates(&changed);
             app.session.pass_changed_links(&mut changed);
         }
         if let Some(on_cancel) = p.on_cancel.take().filter(|_| there) {
