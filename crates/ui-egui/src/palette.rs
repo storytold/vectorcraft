@@ -887,7 +887,7 @@ fn path_and_label(e: &HelpEntry) -> (String, &str) {
     let left_out = e.home().is_some_and(|home| {
         let home = home.as_str();
         let unkeyed = e.ids().first().and_then(|id| label.strip_suffix(&format!(" ({id})"))).unwrap_or(label);
-        home == path || after_path(home, &path).is_some_and(|item| without_ellipsis(item) == without_ellipsis(unkeyed))
+        home == path || after_path(home, &path).is_some_and(|item| [label, unkeyed].map(without_ellipsis).contains(&without_ellipsis(item)))
     });
     let own = if left_out { label } else { after_path(label, &path).unwrap_or(label) };
     (path, own)
@@ -2321,11 +2321,14 @@ mod tests {
         let row = HelpEntry::new(CommandRef::new("test.row"), "File › Export › Large…").with_path(["File".to_string()]).with_home("No menu item");
         let text = button_text_of(&row);
         assert_eq!((text.label.as_str(), text.name.as_str()), ("Export › Large", "File › Export › Large…"));
-        // The home names the item, so the label has no path in front of it, with or without the id after it.
-        for label in ["File › Large", "File › Large (test.row)"] {
+        // The home names the item, so the label has no path in front of it: alone, with the id after it that makes its
+        // name distinct, and with that id as a part of the item's own label.
+        for (label, item) in
+            [("File › Large", "File › Large…"), ("File › Large (test.row)", "File › Large…"), ("File › Large (test.row)", "File › Large (test.row)…")]
+        {
             let row = HelpEntry::new(CommandRef::new("test.row"), label)
                 .with_path(["File".to_string()])
-                .with_home("File › File › Large…")
+                .with_home(format!("File › {item}"))
                 .with_ids(["test.row"]);
             let text = button_text_of(&row);
             assert_eq!((text.label, text.name), (label.to_string(), format!("File › {label}")));

@@ -24,7 +24,7 @@ use super::{full_name, last_segment, own_label, without_ellipsis};
 use crate::VectorcraftApp;
 use crate::dialogs::revolve::Place;
 use crate::dialogs::three_d::setting_names;
-use crate::i18n::{Lang, fmt, in_language, tr, tr_id};
+use crate::i18n::{Lang, LangExt as _, fmt, in_language, tr, tr_id};
 
 /// A setting's name in English and in the interface language.
 type Name = (String, String);
@@ -1472,7 +1472,7 @@ fn plugin_window(target: &str, opens: &HelpEntry) -> Option<Name> {
     let own = crate::shortcut_editor::own_plugin_text_of(target).map(|(_, label)| label);
     let english = own.as_deref().unwrap_or(in_english);
     let id = format!(" ({target})");
-    let english = if english_of(opens).ends_with(&id) { format!("{english}{id}") } else { without_ellipsis(english).to_string() };
+    let english = if opens.label().as_str().ends_with(&id) { format!("{english}{id}") } else { without_ellipsis(english).to_string() };
     Some((english, own_label(opens).to_string()))
 }
 
