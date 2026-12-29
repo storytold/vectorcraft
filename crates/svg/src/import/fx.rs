@@ -18,6 +18,7 @@ use craft_svg::tree::usvg::filter::{
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::lab::linear_to_srgb;
 use vectorcraft_doc::{Document, Effect};
 
 use super::filter_budget::{Held, Past};
@@ -524,8 +525,9 @@ impl V {
     }
 
     /// A silhouette (or the blurred source, by its alpha) painted by a colour matrix that ignores
-    /// the colour channels: the matrix's constant colour, at its alpha scale.
-    fn color_matrix(self, m: &[f32], blurs: Blurs) -> Option<V> {
+    /// the colour channels: the matrix's constant colour, at its alpha scale. The matrix works on linear
+    /// RGB values when `linear`.
+    fn color_matrix(self, m: &[f32], linear: bool, blurs: Blurs) -> Option<V> {
         let shape = match self {
             V::Alpha(s) => s,
             V::Blurred(sd, _) => Shape { sd, ..Shape::default() },
@@ -536,11 +538,17 @@ impl V {
         let colour_only = [r, g, b].iter().all(|row| row.iter().take(4).all(|v| *v == 0.0));
         let alpha_only = a.iter().take(3).all(|v| *v == 0.0) && a.get(4) == Some(&0.0);
         let (Some(cr), Some(cg), Some(cb), Some(k)) = (r.get(4), g.get(4), b.get(4), a.get(3)) else { return None };
-        // Blurring a solid silhouette gives it fractional alpha again.
-        let stronger = (shape.normalized || blurs == Blurs::Exact && shape.solid && shape.sd > 0.0) && *k > 1.0;
+        // Multiplying fractional alpha by more than 1 isn't an opacity. A solid silhouette has none until
+        // it is blurred.
+        let fractional = !shape.solid || shape.sd > 0.0;
+        let stronger = (shape.normalized || blurs == Blurs::Exact && fractional) && *k > 1.0;
+        let channel = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if linear { linear_to_srgb(v) } else { v }
+        };
         (colour_only && alpha_only && !stronger).then(|| V::Paint {
             shape,
-            color: Color::rgb(cr.clamp(0.0, 1.0), cg.clamp(0.0, 1.0), cb.clamp(0.0, 1.0)),
+            color: Color::rgb(channel(*cr), channel(*cg), channel(*cb)),
             opacity: k.clamp(0.0, 1.0),
             clipped: false,
         })
@@ -625,13 +633,15 @@ fn sd(x: f32, y: f32, even: bool, blurs: Blurs) -> Option<f64> {
     (blurs == Blurs::Nearest || !uneven).then_some((x as f64 + y as f64) / 2.0)
 }
 
-/// How [`effects`] reads a blur that differs by direction in the document, which the effects
-/// draw the same in every direction, and a primitive that cuts its result ([`cuts`]), which they don't.
+/// How [`effects`] reads what the effects don't draw: a blur that differs by direction in the document, a
+/// blur or an offset past their limits, a primitive that cuts its result ([`cuts`]), and a color matrix that
+/// multiplies fractional alpha by more than 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Blurs {
     /// Not as an effect: the filter is left for an SVG Filters effect ([`kept`]), which draws it.
     Exact,
-    /// As the even blur of the mean standard deviation, and as an effect that isn't cut.
+    /// Each as the nearest an effect has: the even blur of the mean standard deviation, the limit, an effect
+    /// (other than a Feather) without the cut, and full opacity. The import warns about it.
     Nearest,
 }
 
@@ -653,14 +663,19 @@ pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &Reco
 /// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
 /// else as the live effects nearest them ([`Blurs::Nearest`]). With
 /// whether they are live effects. `None` when neither takes them. `take` counts what effects that keep
-/// the filters will hold before any XML is copied; what it refuses is the error.
+/// the filters will hold before any XML is copied; what it refuses is the error. In an `alpha_mask` the
+/// nearest live effects come first when a shadow or glow paints a color other than white.
 pub(super) fn fallback_effects(
     filters: &[Arc<Filter>],
     ts: Affine,
     metadata: &RecordedFilters,
     sources: &HashMap<String, Source>,
+    alpha_mask: bool,
     take: impl FnOnce(Held) -> Result<(), Past>,
 ) -> Result<Option<(Vec<Effect>, bool)>, Past> {
+    if let Some(fx) = alpha_mask.then(|| nearest_in_alpha_mask(filters, ts, metadata)).flatten() {
+        return Ok(Some((fx, true)));
+    }
     let Some(sources) = sources_kept(filters, ts, sources) else {
         return Ok(effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true)));
     };
@@ -671,9 +686,28 @@ pub(super) fn fallback_effects(
 
 /// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
 /// XML is copied to find out.
-pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, sources: &HashMap<String, Source>) -> bool {
+pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, sources: &HashMap<String, Source>, alpha_mask: bool) -> bool {
     let draws = |blurs| effects(filters, ts, metadata, blurs).is_some();
-    draws(Blurs::Exact) || draws(Blurs::Nearest) && sources_kept(filters, ts, sources).is_none()
+    draws(Blurs::Exact)
+        || alpha_mask && nearest_in_alpha_mask(filters, ts, metadata).is_some()
+        || draws(Blurs::Nearest) && sources_kept(filters, ts, sources).is_none()
+}
+
+/// The nearest live effects when a shadow or glow has positive opacity and paints a color other than
+/// white. An alpha mask makes live shadows and glows white. An SVG Filters effect keeps its color.
+fn nearest_in_alpha_mask(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters) -> Option<Vec<Effect>> {
+    let paints = |e: &Effect| match e.id.as_str() {
+        "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow" => {
+            let nonwhite = if e.params["shade"] == "darkness" {
+                e.params["darkness"].as_f64().is_some_and(|percent| percent > 0.0)
+            } else {
+                e.params["color"] != "#ffffff"
+            };
+            e.params["opacity"].as_f64().is_some_and(|percent| percent > 0.0) && nonwhite
+        }
+        _ => false,
+    };
+    effects(filters, ts, metadata, Blurs::Nearest).filter(|fx| fx.iter().any(paints))
 }
 
 fn color(c: usvg::Color) -> Color {
@@ -807,7 +841,10 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
                 }
             }
             Kind::ColorMatrix(c) => match c.kind() {
-                ColorMatrixKind::Matrix(m) => input(c.input())?.color_matrix(m, blurs)?,
+                ColorMatrixKind::Matrix(m) => {
+                    let linear = p.color_interpolation() == ColorInterpolation::LinearRGB;
+                    input(c.input())?.color_matrix(m, linear, blurs)?
+                }
                 _ => return None,
             },
             Kind::ComponentTransfer(c) => {
@@ -839,23 +876,40 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
     Some(last)
 }
 
+fn num(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+/// Round a finite length within the live effect's limits.
+fn live_length(v: f64, min: f64, max: f64, blurs: Blurs) -> Option<f64> {
+    if !v.is_finite() {
+        return None;
+    }
+    match blurs {
+        // Clamp before rounding to avoid overflow.
+        Blurs::Nearest => Some(num(v.clamp(min, max))),
+        Blurs::Exact => {
+            let rounded = num(v);
+            (min..=max).contains(&rounded).then_some(rounded)
+        }
+    }
+}
+
 /// The live effects for `filters` in the order they apply, mapped to the document by `ts`.
 /// `metadata` holds the values recorded by [`filter_metadata`], and `blurs` controls how to read
-/// a blur that differs by direction and a primitive that cuts its result. Returns `None` when the canvas
+/// what the effects don't draw. Returns `None` when the canvas
 /// cannot draw one of the effects.
 fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blurs: Blurs) -> Option<Vec<Effect>> {
     let k = ts.determinant().abs().sqrt();
     let even = even_space(ts);
     let [a, b, c, d, _, _] = ts.as_coeffs();
-    let along = |dx: f64, dy: f64| Vec2::new(a * dx + c * dy, b * dx + d * dy);
-    let num = |v: f64| (v * 1000.0).round() / 1000.0;
-    let mut out = vec![];
-    let blur = |sd: f64| num(2.0 * sd * k);
-    // Keep oversized blurs when possible. Live effects clamp the radius when drawn.
-    let radius = |sd: f64| {
-        let r = blur(sd);
-        (blurs == Blurs::Nearest || (0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS).contains(&r)).then_some(r)
+    // An offset in the document. The canvas draws one up to a limit too.
+    let along = |dx: f64, dy: f64| {
+        let limit = vectorcraft_effects::SHADOW_MAX_OFFSET;
+        Some(Vec2::new(live_length(a * dx + c * dy, -limit, limit, blurs)?, live_length(b * dx + d * dy, -limit, limit, blurs)?))
     };
+    let mut out = vec![];
+    let radius = |sd: f64| live_length(2.0 * sd * k, 0.0, vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS, blurs);
     for f in filters {
         let cut = cuts(f);
         if cut && blurs == Blurs::Exact {
@@ -880,8 +934,8 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
                 {
                     let (color, opacity) = paint(*color, *opacity);
                     if shape.moved {
-                        let v = along(shape.dx, shape.dy);
-                        let p = json!({ "x": num(v.x), "y": num(v.y), "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode });
+                        let v = along(shape.dx, shape.dy)?;
+                        let p = json!({ "x": v.x, "y": v.y,"blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode });
                         ("stylize.dropShadow", p)
                     } else {
                         ("stylize.outerGlow", json!({ "blur": radius(shape.sd)?, "color": color, "opacity": opacity, "mode": mode }))
@@ -890,9 +944,9 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
                 // A fixed subtraction before blur maps to Darkness; proportional intermediate
                 // color filters must not be reinterpreted as a different-looking effect.
                 [V::Shade { sd, linear, dx, dy, keep, subtract, opacity }, V::Graphic] if *keep == 0.0 || !*linear && *keep == 1.0 => {
-                    let v = along(*dx, *dy);
+                    let v = along(*dx, *dy)?;
                     let (darkness, opacity) = (num(if *keep == 0.0 { 100.0 } else { *subtract as f64 * 100.0 }), num(*opacity as f64 * 100.0));
-                    let p = json!({ "x": num(v.x), "y": num(v.y), "blur": radius(*sd)?, "shade": "darkness", "darkness": darkness, "opacity": opacity, "mode": mode });
+                    let p = json!({ "x": v.x, "y": v.y, "blur": radius(*sd)?, "shade": "darkness", "darkness": darkness, "opacity": opacity, "mode": mode });
                     ("stylize.dropShadow", p)
                 }
                 [V::Graphic, V::Paint { shape, color, opacity, clipped: true }] if !shape.moved && !shape.dilated => {

@@ -410,7 +410,7 @@ fn import_after(
         nested_svg_images: 0,
         checked: 0,
         discovering: false,
-        in_mask: false,
+        in_mask: None,
         wanted: wanted.clone(),
         found: HashMap::new(),
     };
@@ -707,8 +707,8 @@ struct Importer {
     checked: u64,
     /// Whether conversion is only finding filter wrappers ([`Importer::discover_filter_wrappers`]).
     discovering: bool,
-    /// Whether the art being converted is a mask's.
-    in_mask: bool,
+    /// The kind of the mask whose art is being converted.
+    in_mask: Option<usvg::MaskType>,
     /// The element ids whose objects [`import_finding`] looks for.
     wanted: HashSet<String>,
     /// The object made of each element `wanted` lists, by its id.

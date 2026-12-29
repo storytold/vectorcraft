@@ -3555,11 +3555,17 @@ symbol (named after its `data-name`, else its id) with an instance per `<use>`; 
 (paint inherited from the `<use>`, a viewport that cuts the art) or that the canvas would draw otherwise (a scaled
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
-filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
-`svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. In an SVG shown as an image no
-filter is kept as an `svg.filter` effect. There, and where that effect can't hold the filter, one of the usual filters
-with such a primitive becomes its live effect without the cut, and one whose blur differs by direction gets an even blur,
-both without a warning. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
+filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
+colour matrix multiplies partly transparent alpha by more than 1, or one with a blur radius over 1000 pt or a shadow moved
+more than 10,000 pt along an axis, is kept as an `svg.filter` effect when possible. SVGs shown as images cannot keep
+`svg.filter` effects. The approximation warning appears only when the importer falls back to the nearest live effect,
+including when that fallback leaves no effect.
+It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
+that no live effect draws exactly. A filter that cannot be imported is left out and listed in `warnings`.
+A blur that differs by direction gets an even blur, primitive cuts are dropped,
+and radii and offsets stop at their limits. A Feather with a cut is left out if it cannot be kept as `svg.filter`.
+A colour matrix that boosts alpha usually gives 100% opacity. If it boosts a silhouette that export normalized
+with a recorded gain, the fallback leaves the filter out. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
 whose `href` leads into a circle of links it is not part of, the SVG, or an SVG image in it, opens with one link of the circle left out, and a
 warning says so. `<image>` files (relative links are
