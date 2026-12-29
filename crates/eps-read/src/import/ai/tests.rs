@@ -10715,6 +10715,48 @@ fn a_clipping_path_in_legacy_wraparound_text_clips_the_clipping_group_around_it(
     assert_eq!(children.len(), 2, "{children:?}");
 }
 
+/// The copy of a `W` path in wraparound text goes out of the groups and the other wraparound text around that text too, and
+/// clips what follows them in the clipping group (§5.6.2). It stays in a hidden group, and in one whose own clipping path
+/// before it paints.
+#[test]
+fn a_clipping_path_in_nested_legacy_wraparound_text_clips_the_clipping_group_around_it() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let text = format!("*w\n{}{}*W\n", wrapped_area("0"), clip_rect([20.0, 20.0, 40.0, 40.0], false));
+    for nested in [
+        format!("u\n{text}U\n"),
+        format!("u\nu\n{text}U\nU\n"),
+        format!("u\n{text}{square}U\n"),
+        format!("*w\n{text}*W\n"),
+        format!("*w\nu\n{text}U\n*W\n"),
+    ] {
+        let r = legacy_read(&format!("q\n{nested}{square}Q\n"));
+        assert_eq!(r.warnings, Vec::<String>::new(), "{nested}");
+        let a = art(&r.doc);
+        let (copy, clipped) = clip_and_art(&a[0]);
+        assert!(matches!(copy.kind, NodeKind::Path { clipping: true, .. }), "{nested}: {:?}", copy.kind);
+        assert_eq!(copy.geometric_bounds(), Some(craft_geom::Rect::new(20.0, 60.0, 40.0, 80.0)), "{nested}");
+        assert_eq!((fill(copy), wrap_of(copy).is_none()), (Paint::None, true), "{nested}");
+        let [group, after] = clipped else { panic!("{nested}: {clipped:?}") };
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "{nested}: {group:?}");
+        assert!(matches!(after.kind, NodeKind::Path { clipping: false, .. }), "{nested}: {after:?}");
+    }
+    let painted = format!("0 0 1 Xa\n{}h\nW\nf\n", rect_path(10.0, 10.0, 60.0, 60.0));
+    for nested in [format!("1 Xw\nu\n0 Xw\n{text}U\n"), format!("u\n{painted}{text}U\n")] {
+        let r = legacy_read(&format!("q\n{nested}{square}Q\n"));
+        let a = art(&r.doc);
+        let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{nested}: {:?}", a[0].kind) };
+        let [group, _] = children.as_slice() else { panic!("{nested}: {children:?}") };
+        assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }), "{nested}: {group:?}");
+    }
+    // Of two copies with the painted path between them, the first goes out and the second stays.
+    let r = legacy_read(&format!("q\nu\n{text}{painted}{}U\n{square}Q\n", text.replace("20 ", "30 ")));
+    let a = art(&r.doc);
+    let (copy, clipped) = clip_and_art(&a[0]);
+    assert_eq!(copy.geometric_bounds(), Some(craft_geom::Rect::new(20.0, 60.0, 40.0, 80.0)), "{copy:?}");
+    let [_, after] = clipped else { panic!("{clipped:?}") };
+    assert!(matches!(after.kind, NodeKind::Path { clipping: false, .. }), "{after:?}");
+}
+
 /// Hidden groups keep their type masks. A visible group passes its lock to the type mask it lifts.
 #[test]
 fn legacy_wraparound_type_used_as_a_mask_keeps_its_group_state() {

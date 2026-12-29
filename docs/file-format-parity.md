@@ -730,8 +730,9 @@ private editing data. VectorCraft:
   the compound path's paths by its fill rule, as a group or a compound shape whose type stays editable. The frames of
   type in linked areas are one part there, a group in that group or shape, painted or not. Type in
   wraparound text clips what is around that text too, and still flows around the text's objects. So does a `W` path in
-  visible wraparound text directly in a clipping group (`q` … `Q`), by an unpainted copy that clips the group.
-  The copy also cuts the path's own stroke to the inside of the path, and the fill of an earlier `W` path there to the
+  visible wraparound text in a clipping group (`q` … `Q`), also through groups and other wraparound text, by an
+  unpainted copy that clips the group. The copy stays in a hidden group, and in one after a painted clipping path of
+  that group's own. The copy also cuts the path's own stroke to the inside of the path, and the fill of an earlier `W` path there to the
   inside of a later one, with a warning. Area type in
   wraparound text that follows an object with text wrap in the same group clips only its own text's objects (or
   the group in between, with the other type in it), with a warning. So does type in wraparound text directly in the

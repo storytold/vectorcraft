@@ -302,6 +302,7 @@ impl<'a> Reader<'a> {
             }
             return self.add_parts(&kind, kids, &clips, opened_hidden || hidden);
         }
+        let clips_out = self.take_out_wraparound_clips(&kind, &mut kids, &mut clips, &gs, opened_hidden || hidden)?;
         let has_clips = matches!(kind, Kind::Group) && !mask_owner_left_out && unread.is_empty() && !clips.is_empty();
         if has_clips && self.take_out_clips(&mut kids, &clips, &gs, opened_hidden || hidden, holds_lifted)? {
             return Ok(());
@@ -372,6 +373,8 @@ impl<'a> Reader<'a> {
         if type_alone {
             self.type_groups.insert(node.id);
         }
+        // They leave with the group when something else takes its place ([`remove_group`]).
+        self.wrapped_masks.extend(clips_out.into_iter().map(|id| (id, node.id)));
         if compound_members {
             self.compound_groups.insert(node.id);
         }
@@ -517,6 +520,64 @@ impl<'a> Reader<'a> {
         {
             parent.wraps.note(parent.children.len());
         }
+    }
+
+    /// Is the open container a clipping group (`q` … `Q`), looking past groups, wraparound text and legacy text?
+    fn in_clipping_group(&self) -> bool {
+        let around = self.frames.iter().rev().find(|f| !matches!(f.kind, Kind::Group | Kind::Wrap) && !is_legacy_text(f));
+        around.is_some_and(|f| matches!(f.kind, Kind::Clip))
+    }
+
+    /// The copies of clipping paths that wraparound text left in a group (`u` … `U`) that ends ([`Self::end_wraparound`]) go
+    /// to its parent, below the group, as they clip until the `Q` around it. `kids`: the group's objects, with the clipping
+    /// paths at `clips`. The copies stay in a hidden group, as do those after a clipping path of the group's own that paints,
+    /// as they don't clip that paint. Returns the ids of those that went out.
+    fn take_out_wraparound_clips(
+        &mut self,
+        kind: &Kind,
+        kids: &mut Vec<Node>,
+        clips: &mut Vec<usize>,
+        gs: &GState,
+        hidden: bool,
+    ) -> Result<Vec<NodeId>, String> {
+        if self.wrap_clips.is_empty() || !matches!(kind, Kind::Group) || gs.hidden || !self.in_clipping_group() {
+            return Ok(vec![]);
+        }
+        let clip_indices: HashSet<usize> = clips.iter().copied().collect();
+        // The first clipping path of the group that paints, or the paint beside it.
+        let paints_here = |(i, n): (usize, &Node)| {
+            let clip = clip_indices.contains(&i) && (paints(n) || is_painted(n));
+            clip || self.clip_fills.contains(&n.id) || self.type_paints.contains_key(&n.id)
+        };
+        let end = kids.iter().enumerate().position(paints_here).unwrap_or(kids.len());
+        if !kids.iter().take(end).any(|n| self.wrap_clips.contains(&n.id)) {
+            return Ok(vec![]);
+        }
+        clips.clear();
+        let mut out = vec![];
+        for (i, n) in std::mem::take(kids).into_iter().enumerate() {
+            if i < end && self.wrap_clips.contains(&n.id) {
+                out.push(n);
+                continue;
+            }
+            if clip_indices.contains(&i) {
+                clips.push(kids.len());
+            }
+            kids.push(n);
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            let at = parent.children.len();
+            parent.wraps.insert(at, out.len());
+            parent.clips.extend(at..at + out.len());
+        }
+        let ids = out.iter().map(|n| n.id).collect();
+        // `add` counts them again.
+        self.nodes = self.nodes.saturating_sub(out.len());
+        for mut n in out {
+            n.locked |= gs.locked;
+            self.add(n, hidden)?;
+        }
+        Ok(ids)
     }
 
     /// Is the open container wraparound text, looking past groups?
@@ -1070,11 +1131,13 @@ impl<'a> Reader<'a> {
     /// container also clips its own group, with a warning. So does type right in the art of a symbol, a pattern or a
     /// brush, or anywhere in the kept art of legacy text.
     ///
-    /// A `W` path clips until the `Q` of the clipping group around it (§5.6.2), so visible wraparound text right in a
-    /// clipping group leaves copies of its clipping paths there ([`Self::clips_out_of_wraparound`]). The paths themselves
-    /// stay in the text's group with what they paint, under the group's transparency. The copies clip that group too, so a
-    /// path's stroke loses what is outside the path, and its fill what is outside a later path, with a warning. A hidden
-    /// path in that text clips too, as one right in the clipping group does.
+    /// A `W` path clips until the `Q` of the clipping group around it (§5.6.2), so visible wraparound text in a clipping
+    /// group, also through groups and other wraparound text, leaves copies of its clipping paths in the container around
+    /// it ([`Self::clips_out_of_wraparound`]). Those in a group go on to its parent
+    /// ([`Self::take_out_wraparound_clips`]). The paths themselves stay in the text's group with what they paint, under the
+    /// group's transparency. The copies clip that group too, so a path's stroke loses what is outside the path, and its fill
+    /// what is outside a later path, with a warning. A hidden path in that text clips too, as one right in the clipping
+    /// group does.
     /// Returns true when the type or such copies go out and the group of other objects is added with the unread kinds in
     /// `unread`, noted as partly read since `counts` ([`Self::note_partly_read`]).
     fn end_wraparound(
@@ -1089,7 +1152,9 @@ impl<'a> Reader<'a> {
         let mut type_masks: HashSet<usize> = clips.iter().copied().filter(|&i| kids.get(i).is_some_and(holds_type)).collect();
         for (i, k) in kids.iter_mut().enumerate() {
             let guide = matches!(k.kind, NodeKind::Path { guide: true, .. });
-            if !guide && !is_type(k) && !type_masks.contains(&i) && slot_of(k.name.as_deref()).is_none() && k.extras().wrap.is_none() {
+            // The copy of a clipping path is beside the group that holds the path itself.
+            let apart = guide || is_type(k) || type_masks.contains(&i) || self.wrap_clips.contains(&k.id);
+            if !apart && slot_of(k.name.as_deref()).is_none() && k.extras().wrap.is_none() {
                 k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
             }
         }
@@ -1099,9 +1164,10 @@ impl<'a> Reader<'a> {
         // Only wrap objects above the type can wrap it.
         let wraps = kids.iter().enumerate().any(|(i, k)| !type_masks.contains(&i) && is_wrap_object(k));
         let no_place = self.right_in_definition() || self.frames.iter().any(is_legacy_text);
+        let clips_group = self.in_clipping_group() && !no_place && !hidden;
         let Some(parent) = self.frames.last_mut() else { return Ok(false) };
         let wraps_before = parent.wraps.any();
-        let paths: HashSet<usize> = if matches!(parent.kind, Kind::Clip) && !no_place && !hidden {
+        let paths: HashSet<usize> = if clips_group {
             let is_path = |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
             clips.iter().copied().filter(|&i| kids.get(i).is_some_and(is_path)).collect()
         } else {
@@ -1195,6 +1261,7 @@ impl<'a> Reader<'a> {
             self.count_copies(self.copy_weight(&read, 1).saturating_sub(1))?;
             let copy = self.copy_of(&read);
             self.spare_clips.insert(copy.id);
+            self.wrap_clips.insert(copy.id);
             copies.push((i, copy));
         }
         Ok(copies)

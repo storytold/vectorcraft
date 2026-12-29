@@ -1440,6 +1440,8 @@ struct Reader<'a> {
     /// compound clipping path whose type doesn't clip ([`Self::without_type_clips`], [`Self::take_deep_linked_members`]),
     /// and copies of the clipping paths in wraparound text ([`Self::clips_out_of_wraparound`]).
     spare_clips: HashSet<NodeId>,
+    /// The copies of the clipping paths in wraparound text ([`Self::clips_out_of_wraparound`]).
+    wrap_clips: HashSet<NodeId>,
     /// The groups of wraparound text whose references don't reach all the type masks that went out of it.
     shared_type_stand_ins: HashSet<NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
@@ -1925,6 +1927,7 @@ impl<'a> Reader<'a> {
             linked_clips: HashMap::new(),
             wrapped_masks: HashMap::new(),
             spare_clips: HashSet::new(),
+            wrap_clips: HashSet::new(),
             shared_type_stand_ins: HashSet::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),

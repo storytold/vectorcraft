@@ -1605,13 +1605,19 @@ impl Interp<'_> {
             return Ok(());
         }
         let at = self.user_point()?;
-        let (t, layout, adv) = self.set_type(s, at)?;
+        let set = self.set_type(s, at)?;
+        self.outline_type(set, at)
+    }
+
+    /// The glyph outlines of type set at user point `at` ([`Self::set_text`]) added to the path, and the current
+    /// point moved past it.
+    fn outline_type(&mut self, (t, layout, moved): (TextObject, TextLayout, Vec2), at: Point) -> Res {
         for g in &layout.glyphs {
             let mut o = g.outline.clone();
             o.apply_affine(t.xf);
             self.extend_path(o)?;
         }
-        self.g.cur = Some(self.xf() * (at + adv));
+        self.g.cur = Some(self.xf() * (at + moved));
         Ok(())
     }
 }
@@ -2677,28 +2683,57 @@ impl Interp<'_> {
             self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
             return Ok(Vec2::ZERO);
         }
-        // Set as type in the descendant's font, under the composite font's matrix.
-        // `show` reads the code through the descendant's encoding.
-        let c = g.name.as_deref().map_or(char::from(g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
-        let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
+        // Set as type in the descendant's font, under the composite font's matrix: the character that the
+        // glyph name says, else the one that the descendant's encoding gives the code.
+        let said = g.name.as_deref().map(|n| named_char(0, n).or_else(|| super::symbol::char_named(n)));
+        if said == Some(None) {
+            self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
+            return Ok(Vec2::ZERO);
+        }
         let sized = self.transformed(&g.font, g.outer)?;
         let held = font_bytes(&g.font);
         let saved = self.g.font.replace(sized);
-        let r = match paint {
-            Draw::Fill => {
-                self.g.cur = Some(self.xf() * at);
-                self.show(&[byte]).and_then(|()| self.user_point()).map(|p| p - at)
-            }
-            Draw::Path => {
-                self.g.cur = Some(self.xf() * at);
-                self.char_path(&[byte]).and_then(|()| self.user_point()).map(|p| p - at)
-            }
-            Draw::No => self.set_type(&[byte], at).map(|t| t.2),
+        let r = match said.flatten() {
+            Some(c) => self.named_glyph(c, at, paint),
+            None => self.coded_glyph(g.code, at, paint),
         };
         self.g.font = saved;
         // The copy goes with the character.
         self.unalloc(held);
         r
+    }
+
+    /// Code `code` of the current font as type at user point `at` → its width (user space).
+    fn coded_glyph(&mut self, code: u8, at: Point, paint: Draw) -> Res<Vec2> {
+        match paint {
+            Draw::Fill => {
+                self.g.cur = Some(self.xf() * at);
+                self.show(&[code])?;
+            }
+            Draw::Path => {
+                self.g.cur = Some(self.xf() * at);
+                self.char_path(&[code])?;
+            }
+            Draw::No => return self.set_type(&[code], at).map(|t| t.2),
+        }
+        Ok(self.user_point()? - at)
+    }
+
+    /// [`Self::coded_glyph`] for character `c`, which the font's encoding may have no code for.
+    fn named_glyph(&mut self, c: char, at: Point, paint: Draw) -> Res<Vec2> {
+        if paint == Draw::Fill {
+            self.g.cur = Some(self.xf() * at);
+            self.show_chars(None, vec![Some(c)], &[0], &Spacing::Plain)?;
+            return Ok(self.user_point()? - at);
+        }
+        // A control character has no glyph.
+        let text = if c.is_control() { String::new() } else { c.to_string() };
+        let set = self.set_text(&text, at)?;
+        let moved = set.2;
+        if paint == Draw::Path {
+            self.outline_type(set, at)?;
+        }
+        Ok(moved)
     }
 
     /// BuildChar can draw the notdef glyph only if the font's encoding gives it a code.
@@ -2741,7 +2776,7 @@ impl Interp<'_> {
         let (outline, w) = match glyph {
             Some(g) => g,
             None => {
-                let carried = font.borrow().contains_key(&Key::name("sfnts"));
+                let carried = !self.missing_cid_font(font);
                 self.note_left_out(Unsure { no_glyph: carried, no_font: !carried, ..Unsure::default() }, paint);
                 (craft_geom::BezPath::new(), em)
             }
