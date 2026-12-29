@@ -1392,9 +1392,9 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                     run.is_some_and(|r| r.style.warichu && !(t.vertical && r.style.tate_chu_yoko))
                 };
                 let hangs = |(i, c): (usize, char)| space(c) && (c == '\t' || !in_block(line_start + i));
-                let a = plain.get(line_start..b).map_or(b, |line| {
-                    line_start + line.char_indices().rev().find(|&at| !hangs(at)).map_or(0, |(i, c)| i + c.len_utf8())
-                });
+                let a = plain
+                    .get(line_start..b)
+                    .map_or(b, |line| line_start + line.char_indices().rev().find(|&at| !hangs(at)).map_or(0, |(i, c)| i + c.len_utf8()));
                 vectorcraft_text::edit::replace_range(&mut t.runs, a, b, "\u{2028}");
                 t.ruby_after_replace(a, b, '\u{2028}'.len_utf8());
                 // A word hyphenated there keeps its hyphen, before the break, as text.
