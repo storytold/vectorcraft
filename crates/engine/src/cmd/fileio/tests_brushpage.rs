@@ -233,6 +233,49 @@ fn an_export_page_holds_the_brush_art_of_a_placed_file_not_read_yet() {
     nib_sized(png_size(&b64(&r["images"][0])), "the CSS picture");
 }
 
+/// A plot and a drawing of the selection are cropped to what the file of a placed document draws, also
+/// past the box it was placed by and before the file is read. The effect of the file's layer moves its line
+/// 40 pt to the right, out of that box.
+#[test]
+fn a_plot_of_a_placed_file_holds_what_its_file_draws_past_its_box() {
+    let (mut file, _, _) = nib_session();
+    let layer = file.doc().unwrap().doc.layers[0].id;
+    file.execute("effect.apply", &json!({"ids": [layer.0], "item": null, "effect": "distort.transform", "params": {"moveH": 40}})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("plots-placed-line");
+    let path = dir.join("moved.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file.doc().unwrap().doc)).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let r = s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"})).unwrap();
+    s.execute("select.set", &json!({"ids": r["ids"]})).unwrap();
+    let forget = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+        assert!(vectorcraft_render::encode::output_bounds(doc).unwrap().x1 < 235.0, "only the box is measured");
+    };
+    for format in ["hpgl", "dxf"] {
+        let whole = output_art_bounds(&s.doc().unwrap().doc, format).unwrap();
+        assert!(whole.x1 > 235.0, "{format}: the file draws past its box: {whole:?}");
+        for read in ["not read", "read"] {
+            if read == "not read" {
+                forget(&s);
+            }
+            let r = s.execute("document.exportSelection", &json!({"format": format})).unwrap();
+            let b: Vec<f64> = r["bounds"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
+            assert!(near(Rect::new(b[0], b[1], b[0] + b[2], b[1] + b[3]), whole, 0.5), "{format}, {read}: {r}");
+            if format == "hpgl" {
+                assert!(String::from_utf8(b64(&r)).unwrap().contains("PD"), "{read}: the line is plotted");
+            }
+            if read == "not read" {
+                forget(&s);
+            }
+            let row = json!({"selection": "one", "formats": [{"format": format}]});
+            let screens = s.execute("document.exportForScreens", &row).unwrap();
+            assert_eq!(b64(&screens["files"][0]), b64(&r), "{format}, {read}: Export for Screens");
+        }
+    }
+}
+
 /// Exporting an asset, a layer or the selection opens the placed files those objects show and no
 /// others, and measuring the art of a document does not open a file that only a hidden layer shows.
 #[test]

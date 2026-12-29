@@ -427,6 +427,7 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     let clip = Clipboard { source_artboard: boards.first().map(|a| a.rect), artboards: boards, ..Clipboard::copy(st, &art, false) };
     let copied = clip.nodes.len();
     if cut {
+        clip.check_mask_copies(1)?;
         s.edit("Cut Artboard", |d, sel| {
             super::layer::remove_artboards(d, sel, &indices)?;
             d.remove_many(&art)?;

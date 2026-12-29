@@ -33,6 +33,7 @@ use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
 
+use crate::inline::InlineSizes;
 use crate::source_icc::{InkSource, note_inks, watch_inks};
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
@@ -4514,15 +4515,18 @@ impl Document {
 
     /// Give each symbol with 9-slice guides, and each that shows one of them, a copy without guides
     /// under a free name ([`Self::unsliced_copy`]), for the art of [`Self::give_placed_art`] that a
-    /// placement scales ([`show_unsliced`]).
+    /// placement scales ([`show_unsliced`]). Type that shows a copy inline gives it the size of the
+    /// symbol with its guides.
     pub fn add_unsliced_copies(&mut self) {
         let src = self.clone();
         let sliced = src.symbols_with_slices();
+        let sizes = InlineSizes::new(&src);
         let mut added = vec![];
         for s in src.symbols.iter().filter(|s| sliced.contains(s.name.as_str()) && src.unsliced_copy(&s.name).is_none()) {
             let name = self.unique_symbol_name(&s.name);
             self.set_unsliced_copy(&s.name, &name);
             self.copy_symbol_natural_size(&src, &s.name, &name);
+            self.keep_inline_size(&sizes, &s.name, &name);
             self.symbols.push(Symbol { name: name.clone(), ..s.clone() });
             added.push(name);
         }
@@ -5012,6 +5016,7 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
     let taken = |name: &str| name.starts_with(RESOURCE_PREFIX).then(|| name.to_string());
     let mut symbols: HashSet<String> = d.symbols.iter().filter_map(|s| taken(&s.name)).collect();
     let sliced = if prefix.is_empty() { HashSet::new() } else { src.symbols_with_slices() };
+    let sizes = InlineSizes::new(src);
     for s in &src.symbols {
         let name = format!("{prefix}{}", s.name);
         let copy = sliced.contains(s.name.as_str()).then(|| unsliced_name(prefix, &s.name));
@@ -5029,7 +5034,8 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
             let mut copy = Symbol { name: copy, ..s.clone() };
             point_at_unsliced(Arc::make_mut(&mut copy.art), &sliced, prefix, None);
             d.copy_symbol_natural_size(src, &s.name, &copy.name);
-            d.copy_kept_inline_size(src, &s.name, &copy.name);
+            // The guides can change the size of the art, and the type in the file is laid out with them.
+            d.keep_inline_size(&sizes, &s.name, &copy.name);
             Arc::make_mut(&mut d.placed_reads.unsliced_symbols).insert(copy.name.clone());
             Arc::make_mut(&mut d.placed_reads.mounted).symbols.insert(copy.name.clone());
             d.symbols.push(copy);
@@ -5179,6 +5185,36 @@ pub(crate) mod tests {
         for name in ["placed:kept.unsliced/Panel", "placed:kept/Panel"] {
             assert_eq!(host.symbol_art_bounds(name), Some(emptied), "{name}");
             assert_eq!(host.inline_art_bounds(name), Some(whole), "{name}");
+        }
+    }
+
+    /// 9-slice guides place an instance that crosses them in one piece, by the scale of the middle cell,
+    /// so a symbol whose art shows such guides at three times their size is 50 pt wide with them and
+    /// 30 pt without. The copies without guides, for a file placed at another scale, keep the size that
+    /// the type in the file is laid out with.
+    #[test]
+    fn copies_without_guides_keep_the_inline_size_of_the_guided_symbol() {
+        let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default());
+        let show = |id, symbol: &str, scale: f64| {
+            Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(scale) }))
+        };
+        let mut file = Document::new(100.0, 100.0);
+        for (name, art) in [("Mark", Arc::new(square)), ("Panel", show(42, "Mark", 1.0)), ("Holder", show(43, "Panel", 3.0))] {
+            file.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+        }
+        file.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25).unwrap()));
+        let guided = file.inline_art_bounds("Holder").unwrap();
+        assert!(guided.width() > 31.0, "{guided:?}");
+
+        let mut host = Document::new(100.0, 100.0);
+        add_resources(&mut host, &file, "guided", &prefix("guided"));
+        let mut own = file.clone();
+        own.add_unsliced_copies();
+        for (doc, name) in [(&host, "placed:guided/Holder"), (&own, "Holder")] {
+            let copy = doc.unsliced_copy(name).unwrap();
+            assert!((doc.symbol_art_bounds(copy).unwrap().width() - 30.0).abs() < 1e-6, "{name}");
+            assert_eq!(doc.inline_art_bounds(copy), Some(guided), "{name}");
+            assert_eq!(doc.inline_art_bounds(name), Some(guided), "{name}");
         }
     }
 
