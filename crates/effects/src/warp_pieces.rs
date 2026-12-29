@@ -723,9 +723,10 @@ mod tests {
         let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
         for masked in [false, true] {
             let group = mesh_warp_image(&n, &im, &|p| p, 4, false, masked);
-            let wide: Vec<Node> = group.children().unwrap().iter().map(|c| page_warp_piece(c, Affine::IDENTITY, true).unwrap()).collect();
+            let cut: Vec<&Node> = group.children().unwrap().iter().map(|c| &**c).collect();
+            let wide: Vec<Node> = cut.iter().map(|c| page_warp_piece(c, Affine::IDENTITY, true).unwrap()).collect();
             assert_eq!(wide.len(), 32);
-            let seams = crate::WarpSeams::new(&doc, &wide.iter().collect::<Vec<_>>());
+            let seams = crate::WarpSeams::new(&doc, &cut, false).drawn_as(&wide.iter().collect::<Vec<_>>());
             // The two triangles of the first cell, and those of the last one.
             assert!(seams.shows_through(0, 1), "masked {masked}");
             assert!(!seams.shows_through(30, 31), "masked {masked}");
