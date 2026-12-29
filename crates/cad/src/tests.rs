@@ -1112,13 +1112,7 @@ fn a_fill_with_very_many_overlaps_is_written_as_one_outline() {
         bp.close_path();
     }
     let written = |bp: &craft_geom::BezPath, fill_rule| {
-        let d = doc_with(|d| {
-            let mut n = path(d, PathData::from_bezpath(bp), Paint::solid(Color::BLACK), Paint::None, 0.0);
-            if let NodeKind::Path { rule, .. } = &mut n.kind {
-                *rule = fill_rule;
-            }
-            vec![n]
-        });
+        let d = filled_doc(bp, fill_rule);
         let out = export(&d, &opts(&d)).unwrap();
         let loops = entities(&out).iter().find(|e| kind(e) == "HATCH").and_then(|h| get(h, 91)?.trim().parse::<usize>().ok());
         let outlines = kinds(&out).iter().filter(|k| *k == "LWPOLYLINE").count();
@@ -1134,6 +1128,246 @@ fn a_fill_with_very_many_overlaps_is_written_as_one_outline() {
     }
     bp.close_path();
     assert_eq!(written(&bp, FillRule::NonZero), (801, Some(801), true));
+    // Without hatches the warning is about the outlines alone.
+    let d = filled_doc(&bp, FillRule::NonZero);
+    for o in [DxfOptions { version: DxfVersion::R12, ..opts(&d) }, DxfOptions { include_hatches: false, ..opts(&d) }] {
+        let out = export(&d, &o).unwrap();
+        let warnings = art_warnings(&out);
+        assert!(warnings.contains(&crate::scene::UNRESOLVED_OUTLINES), "{:?}: {warnings:?}", o.version);
+        assert!(!warnings.contains(&crate::scene::UNRESOLVED_FILLS), "{:?}: {warnings:?}", o.version);
+    }
+}
+
+/// A black fill of `bp` by `fill_rule`, without a stroke.
+fn filled_doc(bp: &craft_geom::BezPath, fill_rule: craft_geom::FillRule) -> Document {
+    doc_with(|d| {
+        let mut n = path(d, PathData::from_bezpath(bp), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+        *rule = fill_rule;
+        vec![n]
+    })
+}
+
+/// The corners of each outline that a black fill of `bp` by `fill_rule` is written with in `version`,
+/// and of each loop of its hatch.
+fn outlines_and_loops(bp: &craft_geom::BezPath, fill_rule: craft_geom::FillRule, version: DxfVersion) -> (Vec<usize>, Vec<usize>) {
+    let d = filled_doc(bp, fill_rule);
+    let e = entities(&export(&d, &DxfOptions { version, ..opts(&d) }).unwrap());
+    let outlines = (0..e.len()).filter(|i| matches!(kind(&e[*i]), "LWPOLYLINE" | "POLYLINE")).map(|i| vertices(&e, i).len()).collect();
+    let loops = e.iter().filter(|o| kind(o) == "HATCH").flat_map(|h| all(h, 93)).map(|n| n as usize).collect();
+    (outlines, loops)
+}
+
+/// Two overlapping squares of one path are written as the outline of both, in R12 as in later
+/// versions. Those of an even-odd fill leave their overlap open, and each keeps its outline.
+#[test]
+fn overlapping_subpaths_of_a_non_zero_fill_have_one_outline_in_every_version() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.extend(shapes::rectangle(Rect::new(40.0, 40.0, 90.0, 90.0)).to_bezpath().elements().iter().copied());
+    assert_eq!(outlines_and_loops(&bp, NonZero, DxfVersion::R12), (vec![8], vec![]));
+    assert_eq!(outlines_and_loops(&bp, NonZero, DxfVersion::R2018), (vec![8], vec![8]));
+    assert_eq!(outlines_and_loops(&bp, EvenOdd, DxfVersion::R12), (vec![4, 4], vec![]));
+    assert_eq!(outlines_and_loops(&bp, EvenOdd, DxfVersion::R2018), (vec![4, 4], vec![4, 4]));
+}
+
+/// Two lines of one path enclose no area. R12, which has no fills, keeps both, also beside a square.
+#[test]
+fn r12_keeps_the_lines_of_a_fill_without_an_area() {
+    let mut bp = shapes::line(Point::new(10.0, 10.0), Point::new(60.0, 60.0)).to_bezpath();
+    bp.extend(shapes::line(Point::new(60.0, 10.0), Point::new(10.0, 60.0)).to_bezpath().elements().iter().copied());
+    let written = |bp: &craft_geom::BezPath| {
+        let d = filled_doc(bp, craft_geom::FillRule::NonZero);
+        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap())
+    };
+    assert_eq!(written(&bp), ["LINE", "LINE"]);
+    bp.extend(shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath().elements().iter().copied());
+    let square = ["POLYLINE", "VERTEX", "VERTEX", "VERTEX", "VERTEX", "SEQEND"];
+    assert_eq!(written(&bp), [&square[..], &["LINE", "LINE"]].concat());
+
+    // A corner drawn out and back, and a bar too thin to unite.
+    let mut thin = shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath();
+    thin.move_to((10.0, 10.0));
+    [(10.0, 60.0), (60.0, 60.0), (10.0, 60.0)].into_iter().for_each(|p| thin.line_to(p));
+    thin.close_path();
+    thin.extend(shapes::rectangle(Rect::new(20.0, 10.0, 20.005, 40.0)).to_bezpath().elements().iter().copied());
+    assert_eq!(written(&thin), [square, square, square].concat());
+
+    // Two alike squares that wind against each other cover nothing.
+    let mut canceled = shapes::rectangle(Rect::new(70.0, 10.0, 90.0, 30.0)).to_bezpath();
+    canceled.extend(canceled.reverse_subpaths());
+    assert_eq!(written(&canceled), Vec::<String>::new());
+}
+
+/// R12 writes the square's outline and the line outside it.
+#[test]
+fn r12_omits_a_thin_subpath_inside_the_united_fill() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.move_to((20.0, 30.0));
+    bp.line_to((40.0, 30.0));
+    bp.move_to((70.0, 30.0));
+    bp.line_to((90.0, 30.0));
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    assert_eq!(kinds(&out), ["POLYLINE", "VERTEX", "VERTEX", "VERTEX", "VERTEX", "SEQEND", "LINE"]);
+    let e = entities(&out);
+    let line = e.last().unwrap();
+    assert_eq!(all(line, 10), [70.0]);
+    assert_eq!(all(line, 11), [90.0]);
+}
+
+/// R12 keeps the line in the hole and omits the line in the filled ring.
+#[test]
+fn r12_keeps_a_thin_subpath_in_a_hole() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)).to_bezpath();
+    bp.extend(shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)).to_bezpath().reverse_subpaths());
+    bp.move_to((40.0, 50.0));
+    bp.line_to((60.0, 50.0));
+    bp.move_to((20.0, 20.0));
+    bp.line_to((20.0, 80.0));
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let lines: Vec<_> = e.iter().filter(|entity| kind(entity) == "LINE").collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(all(lines[0], 10), [40.0]);
+    assert_eq!(all(lines[0], 11), [60.0]);
+}
+
+/// `n` points around (50, 50), each `step` of a turn after the one before, at the distances
+/// `radii` in turn, as one closed subpath.
+fn around(n: u32, step: f64, radii: [f64; 2]) -> craft_geom::BezPath {
+    let mut bp = craft_geom::BezPath::new();
+    for (i, r) in (0..n).zip(radii.into_iter().cycle()) {
+        let p = Point::new(50.0, 50.0) + r * craft_geom::Vec2::from_angle(f64::from(i) * step * std::f64::consts::TAU + 0.2);
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    bp
+}
+
+/// A star drawn as one line of five strokes covers its middle twice. A non-zero fill of it is its
+/// outside with five tips and five inner corners; an even-odd fill keeps the line.
+#[test]
+fn a_non_zero_fill_that_crosses_itself_is_written_as_its_outside() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let star = around(5, 0.4, [40.0, 40.0]);
+    assert_eq!(outlines_and_loops(&star, NonZero, DxfVersion::R2018), (vec![10], vec![10]));
+    assert_eq!(outlines_and_loops(&star, NonZero, DxfVersion::R12), (vec![10], vec![]));
+    assert_eq!(outlines_and_loops(&star, EvenOdd, DxfVersion::R2018), (vec![5], vec![5]));
+}
+
+/// An open spiral that turns twice has one outline and one hatch loop.
+#[test]
+fn a_non_zero_fill_of_an_open_spiral_has_one_outline() {
+    use std::f64::consts::FRAC_PI_2;
+
+    use craft_geom::Vec2;
+
+    let center = Point::new(50.0, 50.0);
+    let sample = |i: i32| {
+        let radius = 20.0 + 2.0 * f64::from(i);
+        let angle = f64::from(i) * FRAC_PI_2;
+        let point = center + radius * Vec2::from_angle(angle);
+        let handle = (0.5523 * radius) * Vec2::from_angle(angle + FRAC_PI_2);
+        (point, handle)
+    };
+    let mut spiral = craft_geom::BezPath::new();
+    spiral.move_to(sample(0).0);
+    for i in 0..8 {
+        let (start, start_handle) = sample(i);
+        let (end, end_handle) = sample(i + 1);
+        spiral.curve_to(start + start_handle, end - end_handle, end);
+    }
+
+    let d = filled_doc(&spiral, craft_geom::FillRule::NonZero);
+    let r2018 = export(&d, &DxfOptions { version: DxfVersion::R2018, ..opts(&d) }).unwrap();
+    let e = entities(&r2018);
+    assert_eq!(e.len(), 2, "one outline and its hatch: {:?}", kinds(&r2018));
+    assert_eq!((kind(&e[1]), get(&e[1], 91)), ("HATCH", Some("1")));
+
+    let r12 = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    assert_eq!(kinds(&r12).iter().filter(|kind| !matches!(kind.as_str(), "VERTEX" | "SEQEND")).count(), 1);
+}
+
+/// One line that goes around a square three times fills it by either rule. A non-zero fill of it is
+/// written with the square once.
+#[test]
+fn a_non_zero_fill_that_goes_around_three_times_has_one_outline() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    let mut square = craft_geom::BezPath::new();
+    square.move_to((10.0, 10.0));
+    let corners = [(60.0, 10.0), (60.0, 60.0), (10.0, 60.0), (10.0, 10.0)];
+    corners.into_iter().cycle().take(11).for_each(|p| square.line_to(p));
+    square.close_path();
+    assert_eq!(outlines_and_loops(&square, NonZero, DxfVersion::R2018), (vec![4], vec![4]));
+    assert_eq!(outlines_and_loops(&square, NonZero, DxfVersion::R12), (vec![4], vec![]));
+    assert_eq!(outlines_and_loops(&square, EvenOdd, DxfVersion::R2018), (vec![12], vec![12]));
+
+    // Around one square three times, then around one at its corner three times the other way.
+    let mut squares = craft_geom::BezPath::new();
+    squares.move_to((50.0, 50.0));
+    let one = [(50.0, 10.0), (10.0, 10.0), (10.0, 50.0), (50.0, 50.0)];
+    let other = [(90.0, 50.0), (90.0, 90.0), (50.0, 90.0), (50.0, 50.0)];
+    [one, one, one, other, other, other].into_iter().flatten().for_each(|p| squares.line_to(p));
+    squares.close_path();
+    for version in [DxfVersion::R12, DxfVersion::R2018] {
+        // The corner that they share is one of each.
+        let (outlines, _) = outlines_and_loops(&squares, NonZero, version);
+        assert_eq!(outlines.iter().sum::<usize>(), 8, "{version:?}: {outlines:?}");
+    }
+}
+
+/// A single subpath that goes around a bar twice keeps its original outline with a warning
+/// when the union's cleanup drops the bar.
+#[test]
+fn a_non_zero_fill_too_thin_to_unite_keeps_its_outline_with_a_warning() {
+    let mut bp = craft_geom::BezPath::new();
+    bp.move_to((10.0, 10.0));
+    let corners = [(40.0, 10.0), (40.0, 10.005), (10.0, 10.005), (10.0, 10.0)];
+    corners.into_iter().cycle().take(7).for_each(|p| bp.line_to(p));
+    bp.close_path();
+
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    for (version, warning) in [(DxfVersion::R12, crate::scene::UNRESOLVED_OUTLINES), (DxfVersion::R2018, crate::scene::UNRESOLVED_FILLS)] {
+        let out = export(&d, &DxfOptions { version, ..opts(&d) }).unwrap();
+        assert!(art_warnings(&out).contains(&warning), "{version:?}: {:?}", out.warnings);
+        assert_eq!(vertices(&entities(&out), 0).len(), 8, "{version:?}");
+    }
+}
+
+/// A single subpath with about 4.5 million pairs of overlapping edge boxes exceeds the area
+/// probe's limit of 4,194,304 pairs. The fill keeps its original outline with a warning.
+#[test]
+fn a_non_zero_fill_too_complex_to_probe_keeps_its_outline_with_a_warning() {
+    let bp = around(3001, 1500.0 / 3001.0, [40.0, 40.0]);
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R2018, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let outlines: Vec<_> = (0..e.len()).filter(|&i| kind(&e[i]) == "LWPOLYLINE").map(|i| vertices(&e, i).len()).collect();
+    assert_eq!(outlines, [3001]);
+    assert!(art_warnings(&out).contains(&crate::scene::UNRESOLVED_FILLS));
+}
+
+/// The outline of a star turns as often as a line that goes around twice, and has no overlap. Its
+/// corners are written as they were drawn, in their order.
+#[test]
+fn a_non_zero_fill_without_an_overlap_keeps_its_line() {
+    let star = around(10, 0.1, [15.0, 40.0]);
+    let drawn: Vec<Point> = star.elements().iter().filter_map(craft_geom::PathEl::end_point).collect();
+    assert_eq!(drawn.len(), 10);
+    let d = filled_doc(&star, craft_geom::FillRule::NonZero);
+    for version in [DxfVersion::R12, DxfVersion::R2018] {
+        let e = entities(&export(&d, &DxfOptions { version, ..opts(&d) }).unwrap());
+        let written = vertices(&e, 0);
+        assert_eq!(written.len(), drawn.len(), "{version:?}");
+        for (p, (x, y, _)) in drawn.iter().zip(written) {
+            // y runs up from the bottom of the artboard, which is 100 high.
+            assert!(p.distance(Point::new(x, 100.0 - y)) < 1e-4, "{version:?}: {p:?} is written at {x}, {y}");
+        }
+    }
 }
 
 #[test]
@@ -1902,17 +2136,20 @@ fn the_hatch_of_stroked_type_follows_the_contours_of_its_font() {
     assert_eq!((shown(29.0), shown(35.0)), (true, false));
 }
 
-/// R12 writes a fill as lines. Those of stroked type go around the outside of each letter.
+/// R12 writes the fill of stroked type as the lines around the area that the hatch of later versions
+/// fills.
 #[test]
-fn r12_draws_the_fill_of_stroked_type_around_its_letters() {
-    let polylines = |fill: Paint| {
-        let d = crossed_type_doc(fill);
-        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap()).iter().filter(|k| *k == "POLYLINE").count()
-    };
-    let unfilled = polylines(Paint::None);
-    let filled = polylines(Paint::solid(Color::BLACK));
-    // The `H` and the bar.
-    assert_eq!(filled - unfilled, 2);
+fn r12_draws_the_fill_of_stroked_type_around_its_area() {
+    let filled = crossed_type_doc(Paint::solid(Color::BLACK));
+    // The fill is written before the stroke.
+    let e = entities(&export(&filled, &opts(&filled)).unwrap());
+    let fill = e.iter().position(|o| kind(o) == "HATCH").unwrap();
+    let later: Vec<_> = (0..fill).map(|i| vertices(&e, i)).collect();
+    let e = entities(&export(&filled, &DxfOptions { version: DxfVersion::R12, ..opts(&filled) }).unwrap());
+    let starts: Vec<usize> = (0..e.len()).filter(|i| kind(&e[*i]) == "POLYLINE").collect();
+    let r12: Vec<_> = starts.iter().take(later.len()).map(|i| vertices(&e, *i)).collect();
+    assert!(later.len() > 1, "the bar cuts the letter: {later:?}");
+    assert_eq!(r12, later);
 }
 
 /// Type written as outlines has the art of its inline graphics.

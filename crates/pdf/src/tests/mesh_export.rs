@@ -466,6 +466,33 @@ fn a_spot_mesh_with_an_rgb_or_lab_point_keeps_its_ink() {
     }
 }
 
+/// A CMYK point among points of a spot ink keeps its inks when the export converts colors to RGB, with a
+/// warning. Without that conversion there is none.
+#[test]
+fn a_spot_mesh_with_a_cmyk_point_keeps_its_inks_with_an_rgb_destination() {
+    for converted in [true, false] {
+        let mut d = doc(|_, _| Color::WHITE, 1.0);
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        for p in &mut m.points[1..] {
+            p.set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+        }
+        m.points[0].set_paint(&Paint::solid(Color::cmyk(0.6, 0.0, 0.0, 0.0)));
+        let mut options = PdfOptions::uncompressed();
+        if converted {
+            options.settings.output.conversion = ColorConversion::Destination;
+            options.settings.output.destination = vectorcraft_color::cms::SRGB.into();
+        }
+        let report = export_with_report(&d, &options).unwrap();
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert!(text.contains("/ShadingType 6") && text.contains("[/DeviceN[/Cyan/Gold]"), "converted {converted}: {text}");
+        let reported = report.warnings.iter().filter(|w| *w == crate::export::CMYK_KEPT_BESIDE_SPOT).count();
+        assert_eq!(reported, usize::from(converted), "converted {converted}: {:?}", report.warnings);
+    }
+}
+
 /// A colorant set that PDF cannot encode falls back with a warning, while a small set shades.
 #[test]
 fn mesh_ink_shadings_reject_too_many_colorants() {
@@ -670,7 +697,11 @@ fn mesh_ink_loss_warnings_follow_exported_pieces() {
                         kind: Box::new(if nested == 1 {
                             EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }
                         } else {
-                            EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(20.0 + offset, 20.0, 420.0 + offset, 180.0)), corners: None }
+                            EnvelopeKind::TopObject {
+                                path: shapes::rectangle(Rect::new(20.0 + offset, 20.0, 420.0 + offset, 180.0)),
+                                corners: None,
+                                axes: None,
+                            }
                         }),
                         fidelity: 50.0,
                         editing: false,

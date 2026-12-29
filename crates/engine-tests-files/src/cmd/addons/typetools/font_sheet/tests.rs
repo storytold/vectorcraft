@@ -51,3 +51,12 @@ fn an_artboard_deletion_guard_covers_every_command_that_deletes_artboards() {
     s.execute("artboard.cut", &json!({"index": 2})).unwrap();
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 2, "another artboard is cut");
 }
+
+/// A sheet without `allStyles` samples each family in its default style.
+#[test]
+fn a_font_sheet_of_families_samples_their_default_style() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let sheet = s.execute("addon.type.fontSheet", &json!({"families": ["Inter", "Source Sans 3"], "labels": false, "text": "Ab"})).unwrap();
+    assert_eq!((&sheet["count"], &sheet["skipped"]), (&json!(2), &json!([])), "{sheet}");
+}
