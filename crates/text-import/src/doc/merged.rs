@@ -434,6 +434,11 @@ impl Cells {
         }
         self.covered.get(self.next).filter(|cell| cell.text.start <= at)
     }
+
+    /// Is character `at` of the text, which is not before the last one asked for, in a covered cell?
+    pub(super) fn cover(&mut self, at: usize) -> bool {
+        self.at(at).is_some()
+    }
 }
 
 impl Reader<'_> {

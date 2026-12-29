@@ -22495,7 +22495,7 @@ are the same for a file of any length. For a `.docx` document, the text limits a
 parts unpacked, the file and picture limits are for each 4 MiB of the package, and the unpacked part sizes are for
 each 64 KiB of the package. A file that needs more memory than is free is refused with an error that says so, and a
 picture that does is left out with a warning. So are a `.docx` document's headers, footers, notes and lists past what a
-package of 64 KiB may unpack to, and list definitions past one part's in a `.docx` or RTF file. When the memory for more than one 4 MiB part's worth isn't free, a
+package of 64 KiB may unpack to, and list definitions past one part's in a `.docx`, `.doc` or RTF file. When the memory for more than one 4 MiB part's worth isn't free, a
 `.doc` file's list of more than 100,000 sections is not read, the properties of its sections are left out if they take its
 formatting properties past 16 MiB, no more than one part's records of its drawings are read, and the merged cells
 of the tables past one part's properties or paragraphs keep their text. In the web app the limits are for the whole file, and a text or RTF
@@ -22523,7 +22523,7 @@ The number or bullet of a paragraph in a list places as a Word document's does (
 file's list tables (`\ls`), else from the paragraph's `\pn`, counted on from the number in `\pntext`, else from the text in
 `\listtext` or `\pntext`, which places whole, without its hidden characters and line-end codes, and with the tab after it
 going to a hanging paragraph's left indent; `warnings` names what was changed in list markers and says when list
-definitions past 16 MiB of them were not read. The lists of the text, of the footnotes and of the endnotes count apart.
+definitions past 16 MiB of them were not read. A list starts again in each footnote and endnote.
 The list tables are not used in headers and footers, so a marker there comes from the paragraph's `\pn`, `\listtext` or
 `\pntext`. A file whose list markers take more than 4 MB is refused.
 The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
@@ -22761,8 +22761,11 @@ and one without a preview is left out.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
-font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
-numbers and bullets are left out. Its main
+font, the paragraph style and the character style (and the styles each is based on) and direct formatting. The number or
+bullet of a paragraph in a list places as a `.docx` document's does, from the file's list tables, and the lists start
+again in each text box, note, header and footer. The indents of the list level replace the paragraph's own unless the file
+says to keep those. A picture bullet places as the character the level has for it, with a warning. A paragraph whose
+list or level can't be read places without a marker, with a warning. Its main
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
@@ -22800,7 +22803,8 @@ position that holds no anchor; the text boxes of headers and footers have a list
 that no text box takes are those of floating pictures and shapes. A text box, note, header or footer with only blank text places nothing, and no
 warning says that it was placed; an automatic number that shows in a note's own text is not blank.
 A paragraph whose formatting is stored apart from the text and can't be read there places in the default paragraph style.
-`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, paragraph formatting that can't be read, symbols that can't be read, text that names
+`warnings` names the kinds of content left out or changed (drawn shapes, floating pictures and shapes that can't be read, paragraph formatting that can't be read, changes of the type size by font levels, list
+markers that were changed or can't be read, symbols that can't be read, text that names
 a symbol but isn't marked as one, fields, tracked changes, tables, text boxes, footnotes, endnotes, note numbers that
 differ from the document's, headers and footers, and comments), each warning once; content of one kind
 that was partly placed and partly left out has a warning for each, except the text boxes left out with a header or

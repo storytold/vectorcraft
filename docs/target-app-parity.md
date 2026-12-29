@@ -914,7 +914,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Save As for older `.ai` versions: the versions between 7 and the current form, apart from 14, 15 and 16;
 
-- Word import leaves out comments and pictures that are only linked, and `.doc` import also leaves out list numbers and bullets;
+- Word import leaves out comments and pictures that are only linked;
 
 - the spot channels of 8- and 16-bit Multichannel PSD and PSB files come in printed together as one RGB image, without plates of their own, 32-bit Multichannel files are refused, and EPS CIDFonts that the file doesn't carry are not drawn when neither a predefined CMap nor a known character collection gives their characters
 

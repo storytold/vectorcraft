@@ -86,6 +86,11 @@ struct Word97 {
     rects: Vec<[i32; 4]>,
     /// The OfficeArtContent, which holds the shapes of the anchors; empty: there is none.
     drawing: Vec<u8>,
+    /// The PlfLst, the LVLs that follow it, which its size doesn't count, and the PlfLfo; empty: there is
+    /// none.
+    lists: Vec<u8>,
+    list_levels: Vec<u8>,
+    list_overrides: Vec<u8>,
     /// Bytes the WordDocument stream holds from its byte 900 on (904 with an `nfib_new`).
     delayed: Vec<u8>,
     /// Characters `ccpText` gives beyond the pieces.
@@ -325,6 +330,13 @@ impl Word97 {
         if !self.drawing.is_empty() {
             pairs[50] = (table.len() as u32, self.drawing.len() as u32);
             table.extend(&self.drawing);
+        }
+        for (index, part, after) in [(73, &self.lists, &self.list_levels), (74, &self.list_overrides, &Vec::new())] {
+            if !part.is_empty() {
+                pairs[index] = (table.len() as u32, part.len() as u32);
+                table.extend(part);
+                table.extend(after);
+            }
         }
         let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
         let flags = self.flags | if self.zero_table { 0 } else { 0x0200 };
