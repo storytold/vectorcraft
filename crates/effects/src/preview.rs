@@ -408,7 +408,16 @@ pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rec
     // to every side spans as much as in the document ([`grown_in`]).
     let (across, down) = (p.hypot(s), q.hypot(t));
     let frame = Affine::scale_non_uniform(1.0 / across, 1.0 / down) * a;
-    measured(frame).map(|b| Affine::scale_non_uniform(across, down).transform_rect_bbox(b))
+    let mut bounds = measured(frame)?;
+    if !crate::reshape::is_similarity(frame) {
+        // Restroking a skewed centerline can miss the original stroke's corners.
+        let margin = drawn.visual_bounds(n).zip(n.geometric_bounds_with(symbols)).map_or(0.0, |(v, g)| farthest_side(v, g));
+        bounds = grown_square_in(bounds, margin, frame);
+        if let Some(page) = measured(Affine::IDENTITY) {
+            bounds = bounds.intersect(frame.transform_rect_bbox(page));
+        }
+    }
+    Some(Affine::scale_non_uniform(across, down).transform_rect_bbox(bounds))
 }
 
 /// `n` as plain art with the geometry effects in it applied, at every depth, symbol instances
@@ -1055,8 +1064,13 @@ impl RasterBounds {
             };
             return Self { frame, page: self.page.map(|_| whole), extent, empty };
         }
-        let blurred = |blur| blurs.of(fx, blur, 72.0 / ppi);
-        Self { frame: spread_in(fx, self.frame, a, blurred), page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY, blurred)), extent, empty }
+        let line = 72.0 / ppi;
+        Self {
+            frame: spread_in(fx, self.frame, a, blurs, line),
+            page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY, blurs, line)),
+            extent,
+            empty,
+        }
     }
 
     /// [`Self::extent`] after `fx`.
@@ -1088,6 +1102,12 @@ fn grown_in(r: Rect, d: f64, a: Affine) -> Rect {
     r.inflate(d * p.hypot(s), d * q.hypot(t))
 }
 
+/// Grow `r` by a square of half side `d` aligned to the document axes, measured in frame `a`.
+fn grown_square_in(r: Rect, d: f64, a: Affine) -> Rect {
+    let [p, q, s, t, ..] = a.as_coeffs();
+    r.inflate(d * (p.abs() + s.abs()), d * (q.abs() + t.abs()))
+}
+
 /// How far the blur of a shadow, glow or Gaussian Blur counts past what it blurs.
 #[derive(Clone, Copy)]
 enum BlurReach {
@@ -1099,26 +1119,31 @@ enum BlurReach {
 }
 
 impl BlurReach {
-    /// The reach in points of a blur of size `blur` that `fx` draws, with lines of the document's raster
-    /// grid `line` apart.
-    fn of(self, fx: &RasterFx, blur: f64, line: f64) -> f64 {
+    /// The reach in points of a blur of size `blur`.
+    fn of(self, blur: f64) -> f64 {
         match self {
             BlurReach::Preview => blur,
-            BlurReach::Drawn => 1.5 * blur + fx.silhouette_growth(line),
+            BlurReach::Drawn => 1.5 * blur,
         }
     }
 }
 
-/// The reach of a raster effect in the measurement frame. `blurred` gives how far a blur of a size
-/// reaches ([`BlurReach::of`]). Rasterize is handled by [`RasterBounds::spread`].
-fn spread_in(fx: &RasterFx, r: Rect, a: Affine, blurred: impl Fn(f64) -> f64) -> Rect {
+/// The reach of a raster effect in the measurement frame, with raster grid lines `line` points apart.
+/// Rasterize is handled by [`RasterBounds::spread`].
+fn spread_in(fx: &RasterFx, r: Rect, a: Affine, blurs: BlurReach, line: f64) -> Rect {
     let [p, q, s, t, _, _] = a.as_coeffs();
     let linear = [p, q, s, t] == [1.0, 0.0, 0.0, 1.0];
     let grow = |r: Rect, d: f64| grown_in(r, d, a);
     match fx {
-        RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), blurred(*blur))),
-        RasterFx::OuterGlow { blur, .. } => grow(r, blurred(*blur)),
-        RasterFx::GaussianBlur { radius, .. } => grow(r, blurred(*radius)),
+        RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), blurs.of(*blur))),
+        RasterFx::OuterGlow { blur, .. } => {
+            let silhouette = match blurs {
+                BlurReach::Preview => r,
+                BlurReach::Drawn => grown_square_in(r, fx.silhouette_growth(line), a),
+            };
+            grow(silhouette, blurs.of(*blur))
+        }
+        RasterFx::GaussianBlur { radius, .. } => grow(r, blurs.of(*radius)),
         RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } | RasterFx::Rasterize(_) => r,
         RasterFx::Pixel(px) => {
             let in_doc = if linear { r } else { a.inverse().transform_rect_bbox(r) };

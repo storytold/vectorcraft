@@ -455,6 +455,56 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
     assert!(largest_difference(twice.map(|v| 2.0 * v), once) < 0.1, "{twice:?} is not half of {once:?}");
 }
 
+/// A skewed filter region encloses the corners of a butt stroke and its shadow.
+#[test]
+fn a_skewed_live_filter_region_encloses_butt_stroke_corners() {
+    let path = shapes::line(Point::new(50.0, 100.0), Point::new(150.0, 100.0));
+    let mut line = Node::path(NodeId(0), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+    let stroke = line.appearance.stroke_mut().unwrap();
+    stroke.cap = vectorcraft_doc::LineCap::Butt;
+    stroke.effects.push(Effect { params: json!({"x": 0.0, "y": 40.0, "blur": 0.0}), ..fx("stylize.dropShadow") });
+
+    let [x, y, w, h] = live_filter_region(Document::new(400.0, 400.0), line, json!({"axes": [1.0, 0.0, 1.0, 1.0]}));
+    let found = Rect::new(x, y, x + w, y + h);
+    // The shadow's lower left corner and the stroke's upper right corner set the x limits.
+    let expected = Rect::new(50.0 - 145.0, 95.0, 150.0 - 95.0, 145.0);
+    assert!(
+        found.x0 <= expected.x0 + 0.01 && found.y0 <= expected.y0 + 0.01 && found.x1 >= expected.x1 - 0.01 && found.y1 >= expected.y1 - 0.01,
+        "{found:?} should enclose {expected:?}"
+    );
+}
+
+/// An inline graphic's shadow widens the enclosing live filter region even inside nested groups.
+#[test]
+fn a_live_filter_region_holds_an_inline_graphics_shadow() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{InlineArt, Symbol, TextRun};
+
+    let offset = 120.0;
+    let region = |visible| {
+        let mut d = Document::new(400.0, 400.0);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut square = Node::path(NodeId(1000), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        square.appearance.effects.push(Effect { visible, params: json!({"x": offset, "y": 0.0, "blur": 0.0}), ..fx("stylize.dropShadow") });
+        d.symbols.push(Symbol { name: "Square".into(), dynamic: false, art: Arc::new(square) });
+
+        let style = CharStyle { size: 40.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt::new("Square"), style)];
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &d.inline_resolved(&t)).bounds);
+        let text = Node::new(NodeId(1001), NodeKind::Text(Box::new(t)));
+        let inner = Node::group(NodeId(1002), vec![Arc::new(text)]);
+        let outer = Node::group(NodeId(0), vec![Arc::new(inner)]);
+        live_filter_region(d, outer, json!({}))
+    };
+    let hidden = region(false);
+    let shown = region(true);
+    assert_eq!([shown[0], shown[1], shown[3]], [hidden[0], hidden[1], hidden[3]], "the shadow falls to the right only");
+    // The box of the type can go a little past the graphic.
+    let wider = shown[2] - hidden[2];
+    assert!((offset - 20.0..offset + 0.5).contains(&wider), "wider by {wider}, not {offset}");
+}
+
 /// In a turned filter space, the region encloses reshaped Art brush artwork and its stroke's shadow.
 #[test]
 fn a_turned_live_filter_region_encloses_art_brush_effects() {

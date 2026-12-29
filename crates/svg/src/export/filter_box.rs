@@ -2,7 +2,7 @@
 //! the box that the filter's region is measured against, with brushed strokes counted by their art.
 
 use super::paint::{MAX_BOX_OBJECTS, has_raster, holds_effects, without_brushed_strokes};
-use super::{Affine, AppearanceItem, Arc, Color, Node, NodeKind, Paint, Rect};
+use super::{Affine, AppearanceItem, Arc, Color, FontDb, Node, NodeId, NodeKind, Paint, Rect};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{Appearance, Effect, SymbolBoxes};
 
@@ -48,10 +48,12 @@ pub(super) fn without_template_layers(n: &Node) -> Node {
 
 /// The box of what the raster effects in `n` paint, in the space `to` maps the document to
 /// ([`vectorcraft_effects::preview::raster_paint_in`]), those of brushed strokes and of objects with them
-/// painted from the brush art. `n` is as [`with_live_brush_art`] gives it.
+/// painted from the brush art. Inline graphics count as placed symbols.
+/// `n` is as [`with_live_brush_art`] gives it.
 pub(super) fn raster_paint_box(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node, to: Affine) -> Option<Rect> {
     let mut art = BrushArt { symbols, brushes, to, beyond: None, left: MAX_BOX_OBJECTS };
-    let laid = art.laid(n, false);
+    let shown = with_inline_art(symbols, n);
+    let laid = art.laid(&shown, false);
     let raster = vectorcraft_effects::preview::raster_paint_in(symbols, &laid, to);
     let bounds = craft_geom::union_opt(raster, art.beyond);
     if symbols.bounds_work_limit_hit() {
@@ -60,6 +62,46 @@ pub(super) fn raster_paint_box(symbols: &SymbolBoxes, brushes: &BrushLookup, n: 
         return craft_geom::union_opt(bounds, fallback);
     }
     bounds
+}
+
+/// Give visible type's inline graphics their own instances so their raster effects can be measured.
+/// Recurse through plain containers and keep their clipping paths as they are.
+fn with_inline_art(symbols: &SymbolBoxes, n: &Node) -> Node {
+    if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+        return n.clone();
+    }
+    if let NodeKind::Text(t) = &n.kind
+        && t.runs.iter().any(|r| r.inline.is_some())
+        && !holds_reshaped(&n.appearance)
+        && n.projection().is_none()
+    {
+        let doc = symbols.document();
+        let t = doc.inline_resolved(t);
+        let lay = vectorcraft_text::layout(FontDb::global(), &t);
+        let instances = lay.inlines.iter().filter_map(|ig| {
+            let art = t.runs.get(ig.run)?.inline.as_ref()?;
+            symbols.symbol(&art.symbol)?;
+            let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
+            Some(doc.inline_instance(NodeId(u64::MAX), &art.symbol, placement))
+        });
+        let mut bare = n.clone();
+        bare.appearance.effects.clear();
+        let members: Vec<_> = std::iter::once(bare).chain(instances).collect();
+        if members.len() > 1 {
+            return around(n, members, &n.appearance.effects);
+        }
+        return n.clone();
+    }
+    let mut shown = n.clone();
+    if plain_container(n) {
+        let clip = n.clipping_path_index();
+        for (i, child) in shown.children_mut().into_iter().flatten().enumerate() {
+            if clip != Some(i) {
+                *child = Arc::new(with_inline_art(symbols, child));
+            }
+        }
+    }
+    shown
 }
 
 /// Objects given with the art of their brushes in place of the brushed strokes, for measuring the
