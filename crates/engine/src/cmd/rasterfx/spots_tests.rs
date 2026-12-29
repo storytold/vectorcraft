@@ -4,14 +4,16 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::swatch::REGISTRATION;
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
     PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
-use vectorcraft_flatten::spots::{FlattenedSpots, Spots, coverage, uncolor};
+use vectorcraft_flatten::inks::InkPixels;
+use vectorcraft_flatten::spots::{FlattenedSpots, Process, Spots, coverage, group, uncolor};
 
 fn document() -> Document {
     let mut s = crate::Session::new();
@@ -271,6 +273,42 @@ fn a_stain_around_a_stained_instance_decides_its_overprint() {
         let NodeKind::SymbolInstance { symbol, .. } = &art.children().unwrap()[1].kind else { panic!("an instance") };
         assert_eq!(shown_overprint(&out, &out.symbol(symbol).unwrap().art), kept);
     }
+}
+
+/// Registration beside spot art in a job with more spot inks than one image has plates for prints on all of
+/// them, in several images, and the art keeps the plate of its own ink.
+#[test]
+fn registration_prints_on_more_spot_plates_than_one_image_holds() {
+    let mut d = document();
+    let mut separate = BTreeSet::from(["Ink".to_owned(), REGISTRATION.to_owned()]);
+    for i in 0..61 {
+        let name = format!("Other {i}");
+        let paint = Paint::solid(Color::rgb(0.0, 0.4, 0.8));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        separate.insert(name);
+    }
+    let art = Node::group(NodeId(103), vec![Arc::new(square(Paint::registration())), Arc::new(square(ink()))]);
+    let found = Spots::for_plates(&d, &art, Some(&separate)).expect("the art keeps its inks");
+    assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
+    assert_eq!(found.images(), 5, "the ink, the process colors, the mask and two images with the other plates");
+    let plates = found.plates(&d, &art, &mut |_| Some(vec![255; 4])).unwrap();
+    let pixels = InkPixels::new(2, 2, vec![0; 16], vec![255; 4]);
+    let place = |d: &mut Document, blob: ImageBlob| {
+        let key = blob.content_key();
+        d.images.insert(key.clone(), blob);
+        let image = ImageObject { key, width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+    };
+    let images = group(&mut d, Process::Inks(pixels), plates, true, &place).unwrap();
+    let mut printed = BTreeSet::new();
+    images.walk(&mut |n| {
+        let NodeKind::Image(im) = &n.kind else { return };
+        for (name, _) in d.images[&im.key].spot_plates() {
+            assert!(printed.insert(name), "one image holds each plate");
+        }
+    });
+    separate.retain(|name| name.starts_with("Other"));
+    assert_eq!(printed, separate);
 }
 
 /// The plate of a swatch named like a process ink takes overprints only from art in that swatch. Another
