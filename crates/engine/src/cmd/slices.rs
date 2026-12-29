@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Slice"],
             None,
-            "{ids?} make each selected object (or ids, which can name layers) an object slice: its slice follows the object's bounds; without ids, a targeted layer (layer.target) is sliced itself, not each object in it. An id inside another listed layer or object is left out, also when the outer one is sliced already. A layer's slice follows the art the layer and its sublayers show (not hidden objects, guides or template sublayers), and a layer that is hidden, a template or shows no art has no slice area → {ids: the new object slices}",
+            "{ids?} make each selected object (or ids, which can name layers) an object slice: its slice follows the object's bounds; without ids, a targeted layer (layer.target) is sliced itself, not each object in it. An id inside another listed layer or object is left out, also when the outer one is sliced already. A layer's slice follows the art the layer and its sublayers show (not hidden objects, guides or template sublayers), and a layer that is hidden, a template or shows no art has no slice area. A group of just a sliced object and its crop marks, as effect.expandAppearance makes, stands for that object's slice and gets no second one → {ids: the new object slices}",
             can_make,
             make
         ),
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Slice"],
             None,
-            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); in isolation mode a layer that is not inside the isolated layer is not targeted, and only its art inside the isolated layer is selected (none with a group isolated) → {ids}",
+            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group, for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); in isolation mode a layer that is not inside the isolated layer is not targeted, and only its art inside the isolated layer is selected (none with a group isolated) → {ids}",
             slices_targeted,
             release
         ),
@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Slices",
             [],
             None,
-            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects, and a layer's slice moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides is on (one in a group moves with its group); an object slice inside another one's object moves once, with that object → {ids}",
+            "{slices?: [id…] (default: the selected slices; the group of a sliced object and its crop marks stands for its slice), dx, dy} move the slices: user slices move, object slices move their objects, with the crop marks around them, and a layer's slice moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides is on (one in a group moves with its group); an object slice inside another one's object moves once, with that object → {ids}",
             has_doc,
             move_slices
         ),
@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Slices",
             [],
             None,
-            "{slices?: [id…] (default: the selected slices)} delete the user slices and release the object slices (their objects stay) → {count}",
+            "{slices?: [id…] (default: the selected slices; the group of a sliced object and its crop marks stands for its slice)} delete the user slices and release the object slices (their objects stay) → {count}",
             has_doc,
             delete
         ),
@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Slices",
             [],
             None,
-            "{slices?: [id…] (user slice ids or ids of objects with an object slice; none: deselect the slices), toggle?: bool (Shift: add the unselected ones, drop the selected ones)} select slices as the Slice Selection tool does; the objects are deselected → {selected: [id…]}",
+            "{slices?: [id…] (user slice ids, or ids of objects with an object slice or of the groups of such objects and their crop marks; none: deselect the slices), toggle?: bool (Shift: add the unselected ones, drop the selected ones)} select slices as the Slice Selection tool does; the objects are deselected → {selected: [id…]}",
             has_doc,
             select
         ),

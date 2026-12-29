@@ -312,6 +312,118 @@ fn expand_appearance_keeps_the_faces_of_a_3d_effect_around_the_object() {
     }
 }
 
+/// A 3D effect on a group leaves out the own paint of a group in it and most effects of its members, and
+/// builds nothing from an image. Expand Appearance leaves such objects as they are in the group, and
+/// makes art of them without the 3D effect.
+#[test]
+fn expand_appearance_keeps_what_the_faces_of_a_3d_effect_leave_out() {
+    let turn = effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}));
+    let members = || vec![square(101, 20.0, 60.0), square(102, 120.0, 60.0)];
+    let with = |id: &str, params: Value| {
+        let mut n = Node::clone(&square(100, 60.0, 60.0));
+        n.appearance.effects.push(effect(id, params));
+        n
+    };
+    let mut clipped = painted_group(100, vec![square(101, 60.0, 60.0), square(102, 70.0, 70.0)]);
+    let NodeKind::Group { clip, .. } = &mut clipped.kind else { panic!("a group") };
+    *clip = true;
+    let mut combined = Node::group(NodeId(100), members());
+    combined.appearance.effects.push(effect("pathfinder.add", json!({})));
+    let mut offset_fill = Node::clone(&dot(100, 60.0, 60.0));
+    offset_fill.appearance = red_fill().into();
+    offset_fill.appearance.items[0].effects_mut().push(effect("path.offsetPath", json!({"offset": 6})));
+    let objects = [
+        ("a group with a stroke", painted_group(100, members())),
+        ("a clipping group with a stroke", clipped),
+        ("a group with a Pathfinder effect", combined),
+        ("an instance with an effect on its fill", offset_fill),
+        ("a shadow", with("stylize.dropShadow", json!({}))),
+        ("a blur", with("blur.gaussian", json!({"radius": 4}))),
+        ("a color adjustment", with("adjust.hueSaturation", json!({"hue": 120}))),
+        ("crop marks", with("cropMarks", json!({}))),
+        ("a 3D effect of its own", with("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 60.0, "rotationZ": 0.0}))),
+    ];
+    for (what, n) in objects {
+        let mut around = Node::group(NodeId(200), vec![Arc::new(n), square(201, 20.0, 150.0)]);
+        let mut flat = holding(vec![around.clone()], &[100]);
+        let layers = flat.doc().unwrap().doc.layers.clone();
+        flat.execute("effect.expandAppearance", &json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(flat.doc().unwrap().doc.layers != layers, "{what}: expands without the 3D effect");
+
+        around.appearance.effects.push(turn.clone());
+        let mut s = holding(vec![around], &[100]);
+        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("3D effect around"), "{what}: {error}");
+        assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "{what}: nothing changed");
+    }
+}
+
+/// A live-effect plug-in on a blend is given the blend's own stroke in the faces of a 3D effect around
+/// the blend, and the paint of each path in the art.
+#[test]
+fn expand_appearance_keeps_a_plugin_effect_that_reads_other_paint_in_3d_faces() {
+    let plugin = "test.engine.facestroke";
+    let manifest = vectorcraft_plugins::wat::manifest(plugin, "effect", "{}");
+    let large = shapes::rectangle(Rect::new(10.0, 10.0, 190.0, 190.0));
+    let output = json!({"objects": [{"path": large}]}).to_string();
+    let module = vectorcraft_plugins::wat::when_given(&manifest, vectorcraft_plugins::wat::Given::Input, r#""width":6.0"#, &output);
+    vectorcraft_plugins::registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let art = |solid: bool, stroke: bool| {
+        let mut n = blend(100, vec![square(101, 20.0, 60.0), square(102, 120.0, 60.0)]);
+        if stroke {
+            n.appearance = red_stroke().into();
+        }
+        n.appearance.effects.push(effect(&format!("plugin.{plugin}"), json!({})));
+        let mut around = Node::group(NodeId(200), vec![Arc::new(n)]);
+        if solid {
+            around.appearance.effects.push(effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0})));
+        }
+        vec![around]
+    };
+    let mut s = holding(art(true, true), &[100]);
+    assert!(differing(&render(&holding(art(true, false), &[])), &render(&s), 32) > 100, "the faces follow the stroke");
+    let layers = s.doc().unwrap().doc.layers.clone();
+    let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("3D effect around"), "{error}");
+    assert!(s.doc().unwrap().doc.layers == layers, "nothing changed");
+
+    let mut flat = holding(art(false, true), &[100]);
+    let before = render(&flat);
+    run(&mut flat, "effect.expandAppearance", json!({}));
+    assert_eq!(live_objects(&flat), (0, 0), "the blend expands without the 3D effect");
+    assert_eq!(differing(&before, &render(&flat), 32), 0, "pixels that changed");
+    vectorcraft_plugins::registry::remove(plugin);
+}
+
+/// Object › Expand leaves the gradient fill and the stroke of a path in a group that Expand Appearance
+/// leaves, with a warning, and expands those of another path.
+#[test]
+fn expand_keeps_the_fills_and_strokes_in_an_object_that_3d_faces_read() {
+    let ramp = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+    let painted = |id: u64, x: f64, y: f64| {
+        let mut n = Node::clone(&square(id, x, y));
+        n.appearance = Appearance::basic(ramp.clone(), Paint::solid(Color::rgb8(255, 0, 0)), 6.0).into();
+        Arc::new(n)
+    };
+    for (what, params) in [
+        ("fills", json!({"object": true, "fill": true, "stroke": false, "steps": 4})),
+        ("strokes", json!({"object": true, "fill": false, "stroke": true})),
+    ] {
+        let mut group = Node::group(NodeId(100), vec![painted(101, 20.0, 60.0)]);
+        group.appearance.effects.push(effect("path.outlineStroke", json!({})));
+        let mut around = Node::group(NodeId(200), vec![Arc::new(group), square(201, 20.0, 150.0)]);
+        around.appearance.effects.push(effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0})));
+        let mut s = holding(vec![around, Node::clone(&painted(300, 120.0, 120.0))], &[100, 300]);
+        let (held, other) = (node(&s, NodeId(100)), node(&s, NodeId(300)));
+
+        let reply = run(&mut s, "object.expand", params);
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("3D effect around")), "{what}: {reply}");
+        assert!(node(&s, NodeId(100)) == held, "{what}: the group stays as it was");
+        assert!(s.doc().unwrap().doc.node(NodeId(300)).is_none_or(|n| *n != other), "{what}: the other path expands");
+    }
+}
+
 /// Outline Stroke outlines the same default stroke in the faces and in the art when no shown object has
 /// a stroke, so a group in a group with a 3D effect expands. A hidden object with a stroke does not count.
 #[test]

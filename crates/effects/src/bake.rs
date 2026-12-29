@@ -2798,17 +2798,18 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
     around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
 }
 
-/// Adds to `out` the objects in `n`, itself included, whose effects Expand Appearance preserves to
+/// Adds to `out` the objects in `n`, itself included, that Expand Appearance leaves as they are to
 /// keep the faces that a 3D effect around `n` builds from it ([`in_faces`]). The effects of a group,
 /// a symbol instance or a live object read its own strokes and fills in the faces, and those of each
-/// path it draws in the art ([`reads_other_paint`]). An object whose expansion makes art of such a
-/// member is listed with it. Hidden objects and those with a 3D effect of their own are left out, and
-/// so are clipping paths. Returns whether `n` is or holds a listed object.
+/// path it draws in the art ([`reads_other_paint`]). The faces also leave out part of what the art
+/// shows ([`shows_more_than_faces`]). An object whose expansion makes art of such a member is listed
+/// with it. Hidden objects are left out, and so are clipping paths. Returns whether `n` is or holds a
+/// listed object.
 pub fn list_face_readers(doc: &Document, n: &Node, out: &mut HashSet<NodeId>) -> bool {
-    if !n.visible || crate::has_solid(n) || crate::has_revolve(n) {
+    if !n.visible {
         return false;
     }
-    let mut listed = reads_other_paint(doc, n);
+    let mut listed = shows_more_than_faces(n) || places_more_than_faces(doc, n) || reads_other_paint(doc, n);
     if !listed {
         let clip = n.clipping_path_index();
         for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
@@ -2826,6 +2827,33 @@ pub fn list_face_readers(doc: &Document, n: &Node, out: &mut HashSet<NodeId>) ->
     true
 }
 
+/// Has `n` fills, strokes or effects of its own that Expand Appearance makes art of, and that the faces
+/// of a 3D effect around `n` leave out? Those faces take the geometry effects of `n` itself. They take
+/// no other effect of `n`, no effect of its fills and strokes, and no fill or stroke of a group or layer.
+/// A 3D effect builds nothing from the image that a raster effect becomes. The own fills and strokes of
+/// a live object do not draw, and a compound shape draws one path in its own.
+fn shows_more_than_faces(n: &Node) -> bool {
+    if n.is_guide() {
+        return false;
+    }
+    let other = |e: &Effect| e.visible && (crate::is_raster(&e.id) || crate::is_adjustment(&e.id) || crate::is_three_d(&e.id));
+    let on_paint = |i: &AppearanceItem| crate::draws_effects(n, i) && i.effects().iter().any(|e| e.visible && !is_pathfinder(&e.id));
+    (!n.is_compound_shape() && (has_own_paint(n) || has_pathfinder(n)))
+        || n.appearance.effects.iter().any(other)
+        || has_crop_marks(n)
+        || crate::has_vector_bevel(n)
+        || crate::addons::halftone::has_halftone(n)
+        || (!vectorcraft_doc::live::is_live(n) && n.appearance.items.iter().any(on_paint))
+}
+
+/// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
+/// places, and does an object in that art [`shows_more_than_faces`]? Placed documents count as having one.
+fn places_more_than_faces(doc: &Document, n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+        && n.appearance.effects.iter().any(|e| e.visible)
+        && draws_with(doc, n, false, &|c, _| shows_more_than_faces(c), 0, &mut HashMap::new())
+}
+
 /// Has `n`, a group, layer, symbol instance or live object, an effect that reads other strokes or fills
 /// in the faces of a 3D effect around it than in its art? Outline Stroke does unless neither `n` nor what
 /// it draws has a stroke, when both outline the same default one. A live-effect plug-in gets those strokes
@@ -2836,32 +2864,33 @@ fn reads_other_paint(doc: &Document, n: &Node) -> bool {
     }
     let effects = &n.appearance.effects;
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some();
-    let stroke = |ap: &Appearance| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
+    let stroke = |_: &Node, ap: &Appearance| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
     (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, false, &stroke, 0, &mut HashMap::new()))
-        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|ap| !ap.items.is_empty(), 0, &mut HashMap::new()))
+        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new()))
 }
 
-/// Has `n`, an object it shows or the art of a symbol placed in it fills and strokes that `picked` takes?
-/// Guides are skipped. Type in its characters' own paint and placed documents count as having them.
+/// Does `picked` take `n`, an object it shows or one in the art of a symbol placed in it? `picked` gets
+/// each object with its appearance, and type also with that of each run of characters. Guides are
+/// skipped. A placed document always counts as taken.
 /// `in_blend` is as for [`shows_hidden_members`]. `seen` records the shallowest visit to each symbol,
 /// keyed also by instance when that instance changes the symbol's art.
 fn draws_with(
     doc: &Document,
     n: &Node,
     in_blend: bool,
-    picked: &dyn Fn(&Appearance) -> bool,
+    picked: &dyn Fn(&Node, &Appearance) -> bool,
     symbol_depth: usize,
     seen: &mut HashMap<(String, Option<NodeId>), usize>,
 ) -> bool {
     if n.is_guide() || (symbol_depth >= MAX_DEPTH && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
         return false;
     }
-    if picked(&n.appearance) {
+    if picked(n, &n.appearance) {
         return true;
     }
     match &n.kind {
         NodeKind::Text(t) => {
-            t.runs.iter().any(|run| picked(&Appearance::basic(run.style.fill.clone(), run.style.stroke.clone(), run.style.stroke_width)))
+            t.runs.iter().any(|run| picked(n, &Appearance::basic(run.style.fill.clone(), run.style.stroke.clone(), run.style.stroke_width)))
         }
         NodeKind::PlacedDocument(_) => true,
         // The members of a compound path draw in its fills and strokes.

@@ -1270,7 +1270,7 @@ struct FillEffects {
 }
 
 impl FillEffects {
-    /// Does path `l` keep its fills because Expand Appearance preserved effects to keep 3D faces,
+    /// Does path `l` keep its fills because Expand Appearance left it to keep 3D faces,
     /// or because it is in a compound shape ([`only_shapes`])? `own_fill` tells whether it has a fill to expand.
     fn stays(&self, d: &Document, l: &Node, own_fill: bool) -> bool {
         self.objects.held.contains(&l.id) || ((own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l))

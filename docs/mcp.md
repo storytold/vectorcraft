@@ -12839,9 +12839,11 @@ read, an export writes its preview without the solid. An image, alone or in a gr
 with Object › Image Trace › Make", a placed document whose file can't be read with its file's name, and the command changes nothing. On a group, an opacity mask on a member, or on a group inside
 it, masks that member's solids ([three-d.md](three-d.md#groups)).
 Outline Stroke and plug-in effects on a group, symbol instance or live object read its own strokes and fills when a 3D
-effect on an object around it builds the faces. Expand Appearance leaves such an object and its effects, with a warning, or an
-error when nothing else expands, because its expanded art would make other faces. Expand the object with the 3D effect
-instead (VectorCraft's own rule).
+effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
+any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
+effects, and the effects of its fills and strokes. Expand Appearance leaves an object with any of these as it is, with a
+warning, or an error when nothing else expands, because its expanded art would make other faces or an image, from which a 3D
+effect builds nothing. Expand the object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
 `cap` (true solid, false hollow), `bevel` (`none`, `classic`, `rounded`, `cove`, `step`, `ogee`), `bevelWidth`
