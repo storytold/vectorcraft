@@ -11707,7 +11707,8 @@ fn inner_glow_on_a_group_leaves_out_the_image_of_a_guide() {
     let [glow, _] = outline_effects();
     let mut d = rasterized_triangle(json!({"background": "white"}), &[]);
     let mut guide = Node::clone(&d.layers[0].children().unwrap()[0]);
-    let paint = Appearance { effects: vec![], ..guide.appearance.clone() };
+    let mut paint = Appearance::clone(&guide.appearance);
+    paint.effects.clear();
     let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
     *is_guide = true;
     let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(44.0, 20.0, 56.0, 34.0)), paint);
