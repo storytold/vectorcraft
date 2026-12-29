@@ -2173,7 +2173,17 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
     if let Some((group, stage_group_own)) = live_images_group(out, n, report) {
         return Some(staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group));
     }
-    let drawn = if report.groups_live { None } else { drawn_before_images(out, n) };
+    // Only a live object past the limits still holds images that move here.
+    let past_limits = !report.groups_live && !report.keeps_parts && moves_live_images(n);
+    let drawn = if past_limits {
+        let mut plain = n.clone();
+        strip_member_images(&mut plain, report.which);
+        Some(plain)
+    } else if report.groups_live {
+        None
+    } else {
+        drawn_before_images(out, n)
+    };
     let evaluated = drawn.is_some();
     let mut m = drawn.unwrap_or_else(|| n.clone());
     let mask = staged_mask(out, &mut m, report);
@@ -2336,9 +2346,12 @@ fn recolored_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) 
     let art = placed_instance_art(out, &source, n, report)?;
     let mut budget = report.live_raster;
     let reserved = reserve_stage_images(out, &art, 1, Some(&report.spot_plates), &mut budget).is_some();
-    let recolored = effects::adjust_in_document(out, &art, None)?;
+    let mut recolored = effects::adjust_in_document(out, &art, None)?;
     if !reserved {
         report.record_staging_fallback(n);
+        if !report.groups_live {
+            strip_live_images(&mut recolored, report.which);
+        }
         return Some(recolored);
     }
     report.live_raster = budget;
@@ -2391,12 +2404,47 @@ fn holds_raster_clip(n: &Node) -> bool {
     n.clipping_path().is_some_and(|clip| has_raster(clip)) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_raster_clip(c)))
 }
 
+/// Remove the raster effects of the members of live object `n`, at any depth, that `which` turns into
+/// images, those of their painted type frames and opacity masks included. The bake writes `n` as the
+/// objects it draws, and each copy of a member would get an image of its own past the export's limits.
+fn strip_member_images(n: &mut Node, which: Which) {
+    fn strip(n: &mut Node, which: Which) {
+        if let Some(mut frame) = n.type_path_shape().filter(|frame| imaged(frame, which)) {
+            strip_raster(&mut frame, false);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.type_path_paint = Some(Box::new((*frame.appearance).clone()));
+            }
+        }
+        if imaged(n, which) {
+            strip_raster(n, false);
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| !m.disabled) {
+            strip(Arc::make_mut(&mut mask.art), which);
+        }
+        strip_member_images(n, which);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        strip(Arc::make_mut(c), which);
+    }
+}
+
+/// [`strip_member_images`] for each live object in `n` that [`moves_live_images`] finds.
+fn strip_live_images(n: &mut Node, which: Which) {
+    if moves_live_images(n) {
+        strip_member_images(n, which);
+    } else if is_container(n) {
+        for c in n.children_mut().into_iter().flatten() {
+            strip_live_images(Arc::make_mut(c), which);
+        }
+    }
+}
+
 /// The group of the objects that `n` draws, with the effects and attributes of `n`, for a live object
 /// whose members' images move ([`moves_live_images`]): each of those objects then gets its image as one in
 /// a group does. The color adjustments of `n` recolor the objects in the group. A repeat or an Intertwine
 /// group stays one element of a knockout group around it. `None` for any other object, and when expansion
-/// or the members' images exceed the export's remaining work. The flag tells the caller whether
-/// to stage the group's own effects.
+/// or the members' images exceed the export's remaining work: [`staged`] then leaves these images out
+/// ([`strip_member_images`]). The flag tells the caller whether to stage the group's own effects.
 fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<(Node, bool)> {
     if report.keeps_parts || !moves_live_images(n) {
         return None;

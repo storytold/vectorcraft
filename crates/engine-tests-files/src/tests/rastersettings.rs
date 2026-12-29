@@ -1374,9 +1374,21 @@ fn a_color_adjustment_leaves_the_white_behind_the_turned_images_in_exports() {
     }
 }
 
+/// Checks that the first object of `flat`, flattened from a repeat with `copies` copies, holds an object for
+/// each copy and has no Rasterize effect left. Returns whether `flat` has images.
+fn draws_copies_as_images(flat: &Document, copies: usize) -> bool {
+    let object = &flat.layers[0].children().unwrap()[0];
+    let drawn = object.children().unwrap().iter().filter(|copy| copy.geometric_bounds().is_some()).count();
+    assert_eq!(drawn, copies, "copies that draw");
+    let mut effects = 0;
+    object.walk(&mut |n| effects += n.appearance.effects.iter().filter(|e| e.id == "rasterize").count());
+    assert_eq!(effects, 0, "Rasterize effects left");
+    !flat.images.is_empty()
+}
+
 /// A grid repeat of `source` with `rows` rows and `cols` columns, all copies in one place, in PDF export:
-/// whether it stays a repeat.
-fn stays_a_repeat_in_pdf(mut d: Document, source: std::sync::Arc<vectorcraft_doc::Node>, (rows, cols): (u32, u32)) -> bool {
+/// whether its copies become images.
+fn repeats_images_in_pdf(mut d: Document, source: std::sync::Arc<vectorcraft_doc::Node>, (rows, cols): (u32, u32)) -> bool {
     use vectorcraft_doc::{Node, RepeatKind, RepeatSpec};
 
     let mut repeat = RepeatSpec::grid(vec![source], 0.0, 0.0);
@@ -1387,17 +1399,14 @@ fn stays_a_repeat_in_pdf(mut d: Document, source: std::sync::Arc<vectorcraft_doc
     let live = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
     d.insert(Some(d.layers[0].id), 0, live).unwrap();
 
-    let flat = crate::flatten_raster_effects(&d).unwrap();
-    let stays = matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_));
-    assert_eq!(flat.images.is_empty(), stays, "images are made only for a repeat that becomes a group");
-    stays
+    draws_copies_as_images(&crate::flatten_raster_effects(&d).unwrap(), copies)
 }
 
-/// A repeat whose images would pass the image count limit stays live in PDF export: 1,400 places of a
+/// A repeat whose images would pass the image count limit has no image in PDF export: 1,400 places of a
 /// square in one spot ink, which count three images each. Without Preserve Spot Colors each place has one
 /// image, and the images are made.
 #[test]
-fn a_repeat_past_the_staged_image_limit_stays_live_in_pdf() {
+fn a_repeat_past_the_staged_image_limit_has_no_images_in_pdf() {
     let (mut s, square) = inked("rgb", 100);
     let raster = json!({"useDocumentResolution": false, "resolution": 72});
     for (effect, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 1}))] {
@@ -1409,14 +1418,14 @@ fn a_repeat_past_the_staged_image_limit_stays_live_in_pdf() {
         let layer = d.layers[0].id;
         let mut source = d.children_mut(Some(layer)).unwrap().remove(0);
         std::sync::Arc::make_mut(&mut source).transform(craft_geom::Affine::scale(0.1), false);
-        assert_eq!(stays_a_repeat_in_pdf(d, source, (35, 40)), preserve, "Preserve Spot Colors: {preserve}");
+        assert_eq!(repeats_images_in_pdf(d, source, (35, 40)), !preserve, "Preserve Spot Colors: {preserve}");
     }
 }
 
-/// A repeat that would expand to more than 8,009 objects stays live in PDF export, although it makes only
-/// 200 images: 200 copies of a letter with 43 squares. Without the squares the images are made.
+/// A repeat that would expand to more than 8,009 objects has no image in PDF export, although it would
+/// make only 200 images: 200 copies of a letter with 43 squares. Without the squares the images are made.
 #[test]
-fn a_repeat_past_the_staged_object_limit_stays_live_in_pdf() {
+fn a_repeat_past_the_staged_object_limit_has_no_images_in_pdf() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node};
 
@@ -1429,7 +1438,7 @@ fn a_repeat_past_the_staged_object_limit_stays_live_in_pdf() {
             members.push(Arc::new(Node::path(d.alloc_id(), path, Appearance::default_art())));
         }
         let source = Arc::new(Node::group(d.alloc_id(), members));
-        assert_eq!(stays_a_repeat_in_pdf(d, source, (10, 20)), squares > 0, "{squares} squares");
+        assert_eq!(repeats_images_in_pdf(d, source, (10, 20)), squares == 0, "{squares} squares");
     }
 }
 
@@ -1642,9 +1651,10 @@ fn a_repeated_clip_group_keeps_its_rasterized_clipping_path() {
     }
 }
 
-/// Five grid cells that each place one image 1,001 times exceed the placement budget and stay live.
+/// Five grid cells that each place one image 1,001 times exceed the placement budget and have no image, and
+/// the export warns of it.
 #[test]
-fn a_repeat_past_the_staged_placement_budget_stays_live_in_pdf() {
+fn a_repeat_past_the_staged_placement_budget_has_no_images_in_pdf() {
     use std::sync::Arc;
     use vectorcraft_doc::{Node, RepeatKind, RepeatSpec};
 
@@ -1661,20 +1671,19 @@ fn a_repeat_past_the_staged_placement_budget_stays_live_in_pdf() {
     d.insert(Some(layer), 0, repeat).unwrap();
 
     let flat = crate::flatten_raster_effects(&d).unwrap();
-    assert!(flat.images.is_empty());
-    assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_)));
+    assert!(!draws_copies_as_images(&flat, 5));
 
     let mut s = session();
     s.doc_mut().unwrap().doc = Arc::new(d);
     let exported = s.execute("document.exportPdf", &json!({})).unwrap();
     let mut warnings = exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("turned images"));
-    assert!(warnings.next().is_some_and(|w| w.starts_with("One object holds") && w.ends_with("the images stay unturned.")));
+    assert!(warnings.next().is_some_and(|w| w.starts_with("One object holds") && w.ends_with("its images are left out or stay unturned.")));
     assert_eq!(warnings.next(), None);
 }
 
-/// A repeat stays live when its high-resolution inner stages exceed the pixel budget, even though its final images are small.
+/// A repeat has no image when its high-resolution inner stages exceed the pixel budget, even though its final images would be small.
 #[test]
-fn a_repeat_past_the_nested_stage_pixel_budget_stays_live_in_pdf() {
+fn a_repeat_past_the_nested_stage_pixel_budget_has_no_images_in_pdf() {
     use vectorcraft_doc::{Effect, Node, RepeatKind, RepeatSpec};
 
     let mut s = session();
@@ -1699,8 +1708,7 @@ fn a_repeat_past_the_nested_stage_pixel_budget_stays_live_in_pdf() {
     d.insert(Some(layer), 0, repeat).unwrap();
 
     let flat = crate::flatten_raster_effects(&d).unwrap();
-    assert!(flat.images.is_empty());
-    assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_)));
+    assert!(!draws_copies_as_images(&flat, 100));
 }
 
 /// A repeat of type with Rasterize and then Transform that clips a group still clips by the outlines of

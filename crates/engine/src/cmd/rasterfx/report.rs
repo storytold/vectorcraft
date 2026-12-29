@@ -442,12 +442,12 @@ impl FlattenReport {
             0 => {}
             1 => warnings.push(
                 "One object holds more turned images than the export can make, so its Transform effects move the art \
-                 and the images stay unturned."
+                 and its images are left out or stay unturned."
                     .into(),
             ),
             _ => warnings.push(format!(
                 "{count} objects hold more turned images than the export can make, so their Transform effects move the art \
-                 and the images stay unturned."
+                 and their images are left out or stay unturned."
             )),
         }
         warnings
