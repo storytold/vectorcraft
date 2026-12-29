@@ -209,6 +209,53 @@ fn a_warp_piece_reads_an_edge_tile_when_it_fits() {
     assert_eq!(image_decodes() - decodes, 2);
 }
 
+/// A warp piece uses the remaining room for its drawing window and grayscale conversion.
+#[test]
+fn a_warp_piece_does_not_charge_for_held_tiles_again() {
+    let mut d = document(pattern(23));
+    view(&d, 1.0, 160, &hard_pixels());
+    clip_warp_piece(&mut d, Rect::new(0.0, 0.0, f64::from(SIDE), f64::from(SIDE)));
+    let group = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(group).unwrap().extras_mut().warp_piece = true;
+    let opts = RenderOptions { outline: true, ..hard_pixels() };
+    let want = (0..100 * 100)
+        .map(|i| {
+            let [r, g, b] = color(160 + i % 100, 160 + i / 100, 23).map(f32::from);
+            [(0.2126 * r + 0.7152 * g + 0.0722 * b + 0.5) as u8; 3]
+        })
+        .collect::<Vec<_>>();
+    let decodes = image_decodes();
+    // One tile takes 4 MiB. The first draw adds a window and gray tile, and the second reuses the gray tile.
+    for room in [9_000_000, 5_000_000] {
+        let shown = paint::with_decode_room(room, || view(&d, 1.0, 160, &opts));
+        assert!(near(&shown, &want), "{room} bytes");
+    }
+    assert_eq!(image_decodes(), decodes);
+}
+
+/// A standalone piece reads its tiles even when a mesh prepass would have refused them.
+#[test]
+fn a_warp_piece_reads_its_tiles_without_a_prepass() {
+    let mut d = document(pattern(24));
+    clip_warp_piece(&mut d, Rect::new(150.0, 150.0, 280.0, 280.0));
+    let group = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(group).unwrap().extras_mut().warp_piece = true;
+    let opts = hard_pixels();
+    let want = (0..100 * 100).map(|i| color(160 + i % 100, 160 + i / 100, 24)).collect::<Vec<_>>();
+    let decodes = image_decodes();
+    // The clipped window fits beside one tile, but the prepass reserves room for two.
+    let reduced = paint::with_decode_room(6_000_000, || view(&d, 1.0, 160, &opts));
+    assert!(!near(&reduced, &want));
+    assert_eq!(image_decodes() - decodes, 1);
+
+    let image = &d.layers[0].children().unwrap()[0].children().unwrap()[1];
+    let shown =
+        with_allowance(ALLOWANCE, || Renderer::new().render_node_with(&d, image, 100, 100, Affine::translate((-160.0, -160.0)), &opts).unwrap());
+    let shown: Vec<_> = (0..100 * 100).map(|i| shown.pixel(i % 100, i / 100)).collect();
+    assert_eq!(shown, want.iter().map(|&[r, g, b]| [r, g, b, 255]).collect::<Vec<_>>());
+    assert_eq!(image_decodes() - decodes, 2);
+}
+
 /// Wraps the image in a clipping group marked as a warp piece and enables Outline images.
 fn clip_warp_piece(d: &mut Document, bounds: Rect) {
     d.setup.outline_images = true;
@@ -292,6 +339,35 @@ fn a_stack_keeps_every_ink_for_the_next_view() {
     assert_eq!(image_decodes() - decodes, 3);
 }
 
+/// Complementary plates cover the page in a kept view that uses a reduced stack mip.
+#[test]
+fn a_kept_reduced_stack_covers_the_page() {
+    let plate = |inverse: bool| {
+        let img = image::GrayImage::from_fn(SIDE, SIDE, |x, y| {
+            // The alternating bands stay binary when reduced to 387 pixels.
+            let black = if y < 128 { is_black(x, y, 16) } else { (x * 387 / SIDE).is_multiple_of(2) };
+            image::Luma([if black == inverse { 255 } else { 0 }])
+        });
+        encoded(image::DynamicImage::ImageLuma8(img), image::ImageFormat::Png)
+    };
+    let mut d = document(plate(false));
+    stacked_with(&mut d, plate(true), false);
+    let opts = RenderOptions { background: Some([255; 4]), image_mips: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let decodes = image_decodes();
+    r.set_stack_budget(2 * u64::from(SIDE).pow(2));
+    with_allowance(ALLOWANCE, || r.render(&d, 100, 100, Affine::scale(0.5), &opts));
+    assert_eq!(r.stats.stacks_deferred, 0);
+    assert_eq!(image_decodes() - decodes, 3);
+
+    r.set_stack_budget(u64::MAX);
+    with_allowance(ALLOWANCE, || r.render(&d, 100, 100, Affine::scale(0.5), &opts));
+    let kept = view(&d, 0.125, 48, &RenderOptions { kept_images_only: true, ..opts });
+    let other: Vec<_> = kept.iter().filter(|&&[r, g, b]| g > 2 || r.abs_diff(127) > 2 || b.abs_diff(128) > 2).collect();
+    assert_eq!((kept.len(), other), (100 * 100, vec![]));
+    assert_eq!(image_decodes() - decodes, 3);
+}
+
 /// The room for stack tiles counts their dimensions at the mip being drawn.
 #[test]
 fn a_stack_reads_its_partial_mip_tiles_when_they_fit() {
@@ -320,9 +396,9 @@ fn a_stack_reuses_its_tiles_when_only_the_windows_fit() {
     let want = draw();
     let decodes = image_decodes();
     assert_eq!(decodes - before, 3);
-    // The window spans one 601 × 601 tile, so each takes about 1.4 MB.
-    let shown = paint::with_decode_room(2_000_000, draw);
-    assert_eq!(shown, want);
+    // Each image's window spans one 601 × 601 tile and takes about 1.4 MB.
+    assert_eq!(paint::with_decode_room(3_000_000, draw), want);
+    assert_ne!(paint::with_decode_room(2_000_000, draw), want, "neither image draws its tiles when only one window fits");
     assert_eq!(image_decodes(), decodes);
 }
 
@@ -382,6 +458,25 @@ fn recoloring_a_halved_image_past_the_limit_is_charged_for_the_files_pixels() {
     }
 }
 
+/// Tile reads charge the source pixels for every adjustment in a chain.
+#[test]
+fn tiled_adjustments_charge_for_the_whole_chain() {
+    use vectorcraft_effects::render_allowance::{self, Allowance};
+    let mut d = document(pattern(25));
+    let id = image_id(&d);
+    let curve =
+        |points: [[u8; 2]; 2]| vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": points }), visible: true };
+    d.node_mut(id).unwrap().appearance.effects.push(curve([[0, 255], [255, 0]]));
+    let image = d.layers[0].children().unwrap()[0].clone();
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![image], clip: false });
+    group.appearance.effects.push(curve([[0, 0], [255, 128]]));
+    d.children_mut(Some(d.layers[0].id)).unwrap()[0] = Arc::new(group);
+    let decodes = image_decodes();
+    let allowance = Allowance { images: 10, pixels: 2 * u64::from(SIDE).pow(2) - 1, refused: false };
+    let (_, left) = render_allowance::with_allowance(allowance, || view(&d, 0.5, 450, &hard_pixels()));
+    assert_eq!((left.refused, image_decodes() - decodes), (true, 1));
+}
+
 /// One pass over the files of a stack makes the tiles of all its images, when there is room.
 #[test]
 fn the_tiles_of_a_stack_need_room_for_each_image() {
@@ -397,6 +492,34 @@ fn the_tiles_of_a_stack_need_room_for_each_image() {
     let sizes: Vec<_> = read(&files, 6_000_000).unwrap().iter().flatten().map(|pm| (pm.width(), pm.height())).collect();
     assert_eq!((sizes, image_decodes() - decodes), (vec![(601, 601); 2], 1));
     assert!(read(&files[..1], 6_000_000).is_none(), "a tint without an image");
+}
+
+/// Stack tile reads require matching files, a supported mip level, and readable rows.
+#[test]
+fn stack_tiles_reject_invalid_or_canceled_reads() {
+    let file = |bytes| paint::StackFile { bytes: Arc::new(bytes), recolor: Vec::new() };
+    let bottom = file(plate(17));
+    let upper = file(plate(18));
+    let smaller = image::GrayImage::from_fn(SIDE, SIDE - 1, |x, y| image::Luma([if is_black(x, y, 19) { 0 } else { 255 }]));
+    let different = file(encoded(image::DynamicImage::ImageLuma8(smaller), image::ImageFormat::Png));
+    let short = file(upper.bytes[..upper.bytes.len() / 2].to_vec());
+    let tints = [images::Tint::OPAQUE, images::Tint::OPAQUE];
+    let tiles = [(0, 0)];
+    let read = |files: &[paint::StackFile], mip| paint::decode_stack_tiles(files, &tints, mip, &tiles).map(|made| made.len());
+    with_allowance(ALLOWANCE, || {
+        paint::with_decode_room(6_000_000, || {
+            let bottom = || paint::StackFile { bytes: bottom.bytes.clone(), recolor: Vec::new() };
+            assert_eq!(read(&[bottom(), different], 1), None);
+            assert_eq!(read(&[bottom(), short], 1), None);
+            let files = [bottom(), upper];
+            assert_eq!(read(&files, 1), Some(1));
+            assert_eq!(read(&files, 17), None);
+            assert!(!paint::stack_tiles_fit(&files, 17, &tiles));
+            let token = vectorcraft_doc::cancel::CancelToken::new();
+            token.cancel();
+            assert_eq!(vectorcraft_doc::cancel::scope(&token, None, || read(&files, 1)), None);
+        })
+    });
 }
 
 fn hard_pixels() -> RenderOptions {
@@ -444,7 +567,7 @@ fn changing_the_look_keeps_a_preview_without_reading_the_file_again() {
     let outline = RenderOptions { outline: true, ..hard_pixels() };
     let decodes = image_decodes();
     view(&d, 1.0, 0, &outline);
-    let kept = view(&d, 1.0, 1080, &RenderOptions { kept_images_only: true, ..outline });
+    let kept = view(&d, 1.0, 1080, &RenderOptions { kept_images_only: true, ..outline.clone() });
     assert_eq!(image_decodes(), decodes);
     let reduced = paint::with_decode_room(200_000, || view(&d, 1.0, 1080, &outline));
     assert!(reduced.windows(2).any(|p| p[0] != p[1]));
@@ -453,6 +576,33 @@ fn changing_the_look_keeps_a_preview_without_reading_the_file_again() {
     images::store().remove(&blobs::blob_key(&d.images["large"]).0);
     view(&d, 1.0, 0, &outline);
     assert_eq!(image_decodes(), decodes);
+}
+
+/// The mip of an adjusted opaque preview averages tinted samples.
+#[test]
+fn an_adjusted_opaque_preview_tints_before_averaging() {
+    let (w, h) = (4200, 64);
+    let img = image::GrayImage::from_fn(w, h, |x, y| image::Luma([if x < 32 { if x % 4 < 2 { 0 } else { 255 } } else { color(x, y, 26)[2] }]));
+    let mut d = document_of(encoded(image::DynamicImage::ImageLuma8(img), image::ImageFormat::Png), (w, h));
+    let id = image_id(&d);
+    let n = d.node_mut(id).unwrap();
+    n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::lab(50.0, 80.0, 70.0))));
+    n.extras_mut().colorize_opaque = true;
+    n.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "adjust.curves".into(),
+        params: serde_json::json!({ "points": [[0, 255], [255, 0]] }),
+        visible: true,
+    });
+    let mut r = Renderer::new();
+    with_allowance(1_056_000, || r.render(&d, 100, 64, Affine::IDENTITY, &hard_pixels()));
+    let adjust = r.adjusts.values().next().map(|(_, hash, _)| *hash);
+    assert!(adjust.is_some());
+    let key = images::ImageKey { adjust, ..blobs::blob_key(&d.images["large"]).0 };
+    let pm = images::store().peek(&key).unwrap();
+    let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+    let want = images::stacked_region(&[pm], std::slice::from_ref(&tint), 1, (0, 0, 2, 2)).unwrap();
+    let preview = images::store().peek(&images::ImageKey { tint: Some(tint), mip: 1, ..key }).unwrap();
+    assert_eq!(preview.sample(0, 0), want[0].sample(0, 0));
 }
 
 /// At half its size, each pixel is the mean of the four it covers.
@@ -629,6 +779,23 @@ fn a_recolored_bilevel_scan_charges_the_files_pixels() {
     assert_eq!(scan(pixels - 1, &maps), (None, pixels - 1, true));
     assert_eq!(scan(pixels, &maps), (Some(true), 0, false));
     assert_eq!(scan(0, &[]), (Some(true), 0, false));
+    let chain = [maps[0].clone(), maps[0].clone()];
+    assert_eq!(scan(pixels, &chain), (None, 0, true));
+    assert_eq!(scan(2 * pixels, &chain), (Some(true), 0, false));
+}
+
+/// A binary stencil allows clear white and refuses partly transparent white.
+#[test]
+fn a_binary_stencil_requires_binary_alpha() {
+    let scan = |alpha| {
+        let img = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+            let value = if is_black(x, y, 20) { 0 } else { 255 };
+            image::Rgba(if (x, y) == (0, 0) { [255, 255, 255, alpha] } else { [value, value, value, 255] })
+        });
+        let bytes = encoded(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png);
+        with_allowance(ALLOWANCE, || paint::rows_bilevel(&bytes, &[], paint::Stencil::Binary))
+    };
+    assert_eq!([scan(128), scan(0)], [Some(false), Some(true)]);
 }
 
 /// A block at the image's edge is the mean of the pixels it has. Tiles aren't read after a cancel, and

@@ -409,10 +409,6 @@ impl Renderer {
     /// A level kept is found by the stack's keys ([`Self::stack_keys`]), worked out once for all
     /// its images. One missing is made for every image of the stack at once, in one pass.
     fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, tint: images::Tint, m: Affine) -> Option<Shown> {
-        let key = |keys: &crate::stacked::StackKeys, at: usize, tint: images::Tint, level: u8| {
-            let ((own, _), above) = (keys.own.get(at)?, keys.above.get(at)?);
-            Some(images::ImageKey { tint: Some(tint), mip: level, stack: *above, ..own.clone() })
-        };
         // Kept: found by the keys of the decoded pixels, without decoding or touching them.
         let mut charged = false;
         if let Some(keys) = self.stack_keys(f.doc, stack) {
@@ -423,9 +419,9 @@ impl Renderer {
                 return (1..=level)
                     .rev()
                     .chain(level + 1..=16)
-                    .find_map(|l| s.peek(&key(&keys, stack.at, tint.clone(), l)?).map(|pm| Shown::mip(pm, (w, h), l)));
+                    .find_map(|l| s.peek(&keys.mip_key(stack.at, tint.clone(), l)?).map(|pm| Shown::mip(pm, (w, h), l)));
             }
-            if let Some(pm) = lookup(&key(&keys, stack.at, tint.clone(), level)?, true) {
+            if let Some(pm) = lookup(&keys.mip_key(stack.at, tint.clone(), level)?, true) {
                 return Some(Shown::mip(pm, (w, h), level));
             }
             // Past the budget, nothing is decoded either.
@@ -462,7 +458,7 @@ impl Renderer {
         let keys = crate::stacked::StackKeys::new(own);
         let &(_, (w, h)) = keys.own.get(stack.at)?;
         let level = mip_level(m, w, h).max(1);
-        let wanted = key(&keys, stack.at, tint.clone(), level)?;
+        let wanted = keys.mip_key(stack.at, tint.clone(), level)?;
         if let Some(pm) = lookup(&wanted, true) {
             return Some(Shown::mip(pm, (w, h), level));
         }
@@ -475,7 +471,7 @@ impl Renderer {
         for (at, pm) in images::stacked(&pixels, &tints, level)?.into_iter().enumerate() {
             let Some(mut tint) = tints.get(at).cloned() else { continue };
             tint.direct = false;
-            let Some(k) = key(&keys, at, tint, level) else { continue };
+            let Some(k) = keys.mip_key(at, tint, level) else { continue };
             let pm = images::store().insert(k.clone(), Arc::new(pm));
             if k == wanted {
                 made = Some(Shown::mip(pm, (w, h), level));

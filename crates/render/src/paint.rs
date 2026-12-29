@@ -401,7 +401,8 @@ pub(crate) fn rows_bilevel(bytes: &[u8], recolor: &[Arc<ColorMap>], stencil: Ste
     }
     let mut rows = FileRows::open(bytes, &r, recolor)?;
     vectorcraft_doc::cancel::check().ok()?;
-    if !recolor.is_empty() && !vectorcraft_effects::render_allowance::take_pixels(u64::from(r.size.0) * u64::from(r.size.1)) {
+    let pixels = u64::from(r.size.0) * u64::from(r.size.1);
+    if !recolor.iter().all(|_| vectorcraft_effects::render_allowance::take_pixels(pixels)) {
         return None;
     }
     let alpha = |a: u8| match stencil {
@@ -522,6 +523,9 @@ pub(crate) fn stack_tiles_fit(files: &[StackFile], mip: u8, tiles: &[(u32, u32)]
 
 /// How [`decode_stack_tiles`] reads each of `files`, and the part of them under each of `tiles`.
 fn stack_reading(files: &[StackFile], mip: u8, tiles: &[(u32, u32)]) -> Option<(Vec<Reduction>, Vec<TileSpan>)> {
+    if mip > 16 {
+        return None;
+    }
     let read: Vec<Reduction> = files.iter().map(|file| tiled(&file.bytes)).collect::<Option<_>>()?;
     let size = read.first()?.size;
     if read.iter().any(|r| r.size != size) {

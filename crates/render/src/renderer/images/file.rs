@@ -8,8 +8,8 @@ use vectorcraft_effects::ColorMap;
 
 use super::{
     Affine, Arc, Area, Document, Frame, HashMap, ImageLevel, Ink, Node, NodeKind, Pixmap, Rect, Renderer, Shape, Shown, Window, blob_key_with,
-    frame_image_tint, grey_pixmap, image_mip, image_tint, images, lookup, mip_level, reduced_opaque, shown_key, shown_pixmap, shows_embedded,
-    visible_tiles,
+    frame_image_tint, grey_pixmap, image_mip, image_tint, images, lookup, mip_level, opaque_mip, reduced_opaque, shown_key, shown_pixmap,
+    shows_embedded, visible_tiles,
 };
 use crate::paint::{DecodeMark, Tiled, decode_room};
 
@@ -83,9 +83,10 @@ fn file_window(f: &Frame, sizes: Tiled, (im, area): (&ImageObject, Option<Area>)
     fits.then_some((mip, window))
 }
 
-/// The bytes of the tiles that `window` lies in and of its own pixels.
-fn window_bytes(window: &Window) -> u64 {
-    pixel_bytes(Window::of_tiles(window.cols, window.rows, window.level).size) + pixel_bytes(window.size)
+/// Returns the bytes needed for the window and any source tiles the frame has yet to hold.
+fn window_bytes(window: &Window, tiles_held: bool) -> u64 {
+    let tiles = if tiles_held { 0 } else { pixel_bytes(Window::of_tiles(window.cols, window.rows, window.level).size) };
+    tiles + pixel_bytes(window.size)
 }
 
 /// `window` put together from its tiles `tiles`, counted among the pixels that the frame holds.
@@ -155,12 +156,15 @@ pub(crate) struct WarpTiles {
     /// [`FileImage::key`].
     key: images::ImageKey,
     sizes: Tiled,
-    /// Held until the pieces are drawn, in case the store drops some for the others.
-    _held: Vec<Arc<Pixmap>>,
+    /// Holds the tiles until the pieces are drawn. A failed prepass stores `None`.
+    held: Option<Vec<Arc<Pixmap>>>,
 }
 
 /// A tile of an image's file: how many times the image is halved, and the tile's row and column.
 type FileTile = (u8, u32, u32);
+
+/// The column and row of a tile of a [`Window`], and its pixels as the frame shows them once they are kept.
+type WindowTile = ((u32, u32), Option<Arc<Pixmap>>);
 
 /// An image that pieces of mesh-warped images show, while the tiles in view of its file are found.
 struct WantedTiles {
@@ -193,7 +197,9 @@ impl WantedTiles {
 
 /// An image of a stack as it is drawn.
 pub(super) struct StackPart<'a> {
+    /// Identifies the stack and the image's place in it.
     pub stack: &'a crate::stacked::Stack,
+    /// Holds the image with the pixels being drawn, which can differ from the node's own image.
     pub im: &'a ImageObject,
     /// All that shows of the image, when it is known.
     pub area: Option<Area<'a>>,
@@ -212,10 +218,6 @@ pub(super) struct StackShown {
     pub own: bool,
 }
 
-/// A tile made for an image of a stack: the image's place in the stack, the tile's column and row, and
-/// its pixels.
-type MadeTile = (usize, (u32, u32), Arc<Pixmap>);
-
 /// The images of a stack and their files, `None` for a stack that isn't read in tiles.
 pub(crate) type FoundStack = (Arc<[Arc<Node>]>, Option<Arc<StackFiles>>);
 
@@ -232,8 +234,8 @@ pub(crate) struct StackFiles {
 impl StackFiles {
     /// The key of tile (`col`, `row`) at mip `mip` of the stack's image `at`, colorized.
     fn tile_key(&self, at: usize, mip: u8, (col, row): (u32, u32)) -> Option<images::ImageKey> {
-        let ((own, _), above, tint) = (self.keys.own.get(at)?, self.keys.above.get(at)?, self.tints.get(at)?);
-        Some(images::ImageKey { tint: Some(tint.clone()), mip, stack: *above, tile: Some((col as u16, row as u16)), ..own.clone() })
+        let key = self.keys.mip_key(at, self.tints.get(at)?.clone(), mip)?;
+        Some(images::ImageKey { tile: Some((col as u16, row as u16)), ..key })
     }
 }
 
@@ -259,8 +261,8 @@ impl Renderer {
     /// What shows of image `im`, drawn through `m` (unit square → device pixels), when it is kept at
     /// reduced size ([`crate::paint::drawn_in_tiles`]) and drawn larger than that: the tiles in view of
     /// its file's own pixels, with `mips` halved as [`mip_level`] says, each kept on its own. Those that
-    /// aren't kept are read from the file in one pass. For a `piece` of a mesh-warped image they were
-    /// read before ([`Self::read_warp_tiles`]). `None` to draw the copy of reduced size instead: for any
+    /// aren't kept are read from the file in one pass unless the prepass already looked at the image
+    /// ([`Self::read_warp_tiles`]). Returns `None` to draw the reduced copy instead: for any
     /// other image, where that copy is as fine as the device pixels, for a tiny area, when there is no
     /// room for the tiles or they can't be read, and with [`RenderOptions::kept_images_only`] when one of
     /// them isn't kept. `Some(None)` after a cancel or when the preview read finds an undecodable image.
@@ -274,17 +276,23 @@ impl Renderer {
         (m, mips): (Affine, bool),
         piece: bool,
     ) -> Option<Option<Shown>> {
-        if piece && self.warp_tiles.is_empty() {
-            return None;
-        }
         let file = self.file_image(f.doc, im, look.embedded)?;
-        let sizes = if piece { self.warp_tiles.iter().find(|read| read.key == file.key)?.sizes } else { file.tiled(im)? };
+        let prepass = piece.then(|| self.warp_tiles.iter().rfind(|read| read.key == file.key)).flatten();
+        let sizes = match prepass {
+            Some(read) => {
+                read.held.as_ref()?;
+                read.sizes
+            }
+            None => file.tiled(im)?,
+        };
+        let prepassed = prepass.is_some();
+        let tiles_held = prepassed && !f.opts.kept_images_only;
         let (mip, window) = file_window(f, sizes, (im, area), (m, mips))?;
-        if window_bytes(&window) > decode_room() || images::store().is_undecodable(&file.key.content) {
+        if window_bytes(&window, tiles_held) > decode_room() || images::store().is_undecodable(&file.key.content) {
             return None;
         }
         let keep = !f.opts.kept_images_only;
-        let previews = !piece && wants_preview(f, &file, sizes, look);
+        let previews = !prepassed && wants_preview(f, &file, sizes, look);
         let preview_failures = previews.then(DecodeMark::now);
         if previews && preview_blocks_tiles(&file.key.content, || self.keep_preview(f, im, look, file.blob)) {
             return Some(None);
@@ -295,9 +303,9 @@ impl Renderer {
             if !keep {
                 return None;
             }
-            match read_tiles(f, (&file, sizes), look, (mip, &window), &mut tiles, piece) {
+            match read_tiles(f, (&file, sizes), look, (mip, &window), &mut tiles, tiles_held) {
                 Some(()) => {}
-                None => return (!piece && vectorcraft_doc::cancel::is_cancelled()).then_some(None),
+                None => return (!prepassed && vectorcraft_doc::cancel::is_cancelled()).then_some(None),
             }
         }
         let tiles = tiles.into_iter().map(|(tile, shown)| Some((tile, shown?))).collect::<Option<Vec<_>>>()?;
@@ -319,6 +327,12 @@ impl Renderer {
             return false;
         };
         let view = preview_view((f64::from(pm.width()), f64::from(pm.height())));
+        let level = mip_level(view, pm.width(), pm.height());
+        if level > 0
+            && let Some(tint) = early_tint(late)
+        {
+            return opaque_mip(key, pm, tint.clone(), level, None).is_some();
+        }
         let drawn = key.tint.is_some();
         let (key, pm) = image_mip(key, pm, view);
         if !drawn {
@@ -374,8 +388,11 @@ impl Renderer {
             let _none = self.want_tiles(f, piece, clipped, &mut wanted);
         }
         for image in wanted {
-            if let Some(read) = self.read_wanted(f, &image) {
-                self.warp_tiles.push(read);
+            if let Some(sizes) = image.sizes
+                && let Some(file) = self.file_image(f.doc, &image.im, image.embedded)
+            {
+                let held = self.read_wanted(f, &image, &file, sizes);
+                self.warp_tiles.push(WarpTiles { key: file.key, sizes, held });
             }
         }
         before
@@ -419,18 +436,18 @@ impl Renderer {
     /// The tiles of `wanted`, those the store doesn't hold read from the file in one pass for each tint.
     /// `None` when they don't fit or can't be read. With [`crate::RenderOptions::kept_images_only`]
     /// nothing is read.
-    fn read_wanted(&mut self, f: &Frame, wanted: &WantedTiles) -> Option<WarpTiles> {
-        let sizes = wanted.sizes.filter(|_| wanted.tiles.iter().any(|(_, tiles)| !tiles.is_empty()))?;
-        let file = self.file_image(f.doc, &wanted.im, wanted.embedded)?;
-        let read = WarpTiles { key: file.key.clone(), sizes, _held: Vec::new() };
+    fn read_wanted(&mut self, f: &Frame, wanted: &WantedTiles, file: &FileImage, sizes: Tiled) -> Option<Vec<Arc<Pixmap>>> {
+        if wanted.tiles.is_empty() {
+            return None;
+        }
         if f.opts.kept_images_only {
-            return Some(read);
+            return Some(Vec::new());
         }
         if images::store().is_undecodable(&file.key.content) {
             return None;
         }
         let look = Look { embedded: wanted.embedded, grey: f.opts.outline, tint: wanted.tint.as_ref() };
-        let previews = wants_preview(f, &file, sizes, look);
+        let previews = wants_preview(f, file, sizes, look);
         let preview_failures = previews.then(DecodeMark::now);
         if previews && preview_blocks_tiles(&file.key.content, || self.keep_preview(f, &wanted.im, look, file.blob)) {
             return None;
@@ -450,7 +467,7 @@ impl Renderer {
             }
             // The pieces are drawn from windows of about as many pixels.
             let bytes: u64 = missing.iter().map(|&(mip, tile)| tile_bytes(ImageLevel::new(sizes.size, mip), tile)).sum();
-            if bytes.saturating_mul(2) > decode_room() || !takes_recolored(!file.recolor.is_empty(), sizes.size, &missing) {
+            if bytes.saturating_mul(2) > decode_room() || !takes_recolored(file.recolor.len(), sizes.size, &missing) {
                 return None;
             }
             for ((mip, tile), pm) in missing.iter().zip(crate::paint::decode_tiles(&file.blob.bytes, &missing, &file.recolor, early)?) {
@@ -460,7 +477,7 @@ impl Renderer {
         if let Some(failures) = preview_failures {
             failures.restore();
         }
-        Some(WarpTiles { _held: held, ..read })
+        Some(held)
     }
 
     /// How `part`, colorized with `tint`, is drawn through `m` (unit square → device pixels) in its stack:
@@ -480,47 +497,71 @@ impl Renderer {
     }
 
     /// Draws the stack member from the visible tiles of its file. Missing tiles are made for all
-    /// members in one pass. Returns `None` to use the reduced copies. Returns `Some(None)` when the
-    /// render is canceled, the stack budget is exhausted, or a frame that draws only made stacks
-    /// needs a missing tile.
+    /// members in one pass. Returns `None` to use the reduced copies, which the members above then use
+    /// too. Returns `Some(None)` when the render is canceled, the stack budget is exhausted, or a frame
+    /// that draws only made stacks needs a missing tile.
     fn stacked_tiles(&mut self, f: &Frame, part: &StackPart, tint: &images::Tint, m: Affine) -> Option<Option<Shown>> {
         let file = self.file_image(f.doc, part.im, part.embedded)?;
         let sizes = file.tiled(part.im)?;
         let (mip, window) = file_window(f, sizes, (part.im, part.area), (m, true)).filter(|(mip, _)| *mip > 0)?;
         let stack = self.stack_files(f, part.stack, tint)?;
-        let mut tiles: HashMap<(u32, u32), Arc<Pixmap>> = HashMap::new();
+        let Some(made) = self.hold_stack_tiles(f, part.stack.at, &stack, (mip, &window)) else {
+            self.stack_files = Some((part.stack.members.clone(), None));
+            self.stack_tiles.retain(|(id, _)| *id != stack.id);
+            return None;
+        };
+        let Some(made) = made else { return Some(None) };
+        if made || part.stack.at == 0 {
+            self.keep_stack_previews(f, part.stack, &stack.tints, m);
+        } else {
+            self.keep_stack_preview(f, part.im, &file, sizes, Look { embedded: part.embedded, grey: false, tint: Some(tint) });
+        }
+        let tile_of = |tile| Some((tile, lookup(&stack.tile_key(part.stack.at, mip, tile)?, !f.opts.kept_images_only)?));
+        let tiles = window.tiles().map(tile_of).collect::<Option<Vec<_>>>()?;
+        Some(Some(put_together(&window, tiles)))
+    }
+
+    /// Holds the tiles of `window` at mip `mip` for the member `at` of `stack`, and for the bottom member
+    /// those of all members, until the stack is drawn ([`Self::stack_tiles`]). Returns whether some were
+    /// made. Returns `None` when there is no room for them beside the windows of the members still to
+    /// draw, and `Some(None)` as [`Self::stacked_tiles`] does.
+    fn hold_stack_tiles(&mut self, f: &Frame, at: usize, stack: &StackFiles, (mip, window): (u8, &Window)) -> Option<Option<bool>> {
+        let count = stack.files.len();
+        let members = if at == 0 { 0..count } else { at..at + 1 };
         let mut missing = Vec::new();
         for tile in window.tiles() {
-            match lookup(&stack.tile_key(part.stack.at, mip, tile)?, !f.opts.kept_images_only) {
-                Some(pm) => {
-                    tiles.insert(tile, pm);
+            let mut whole = true;
+            for member in members.clone() {
+                match lookup(&stack.tile_key(member, mip, tile)?, !f.opts.kept_images_only) {
+                    Some(pm) => self.stack_tiles.push((stack.id, pm)),
+                    None => whole = false,
                 }
-                None => missing.push(tile),
+            }
+            if !whole {
+                missing.push(tile);
             }
         }
         if self.made_stacks_only && !missing.is_empty() {
             self.stats.stacks_deferred += 1;
             return Some(None);
         }
-        let window_bytes = pixel_bytes(window.size);
-        let room = decode_room().checked_sub(window_bytes)?;
-        if !missing.is_empty() {
-            if f.opts.kept_images_only {
-                return None;
-            }
-            let Some(made) = self.make_stack_tiles(&stack, (mip, &missing), room)? else { return Some(None) };
-            tiles.extend(made.into_iter().filter(|(at, ..)| *at == part.stack.at).map(|(_, tile, pm)| (tile, pm)));
-            self.keep_stack_previews(f, &part.stack.members);
-        } else {
-            self.keep_stack_preview(f, part.im, &file, sizes, Look { embedded: part.embedded, grey: false, tint: Some(tint) });
+        let windows = pixel_bytes(window.size).saturating_mul(count.saturating_sub(at) as u64);
+        let room = decode_room().checked_sub(windows)?;
+        if missing.is_empty() {
+            return Some(Some(false));
         }
-        let tiles = window.tiles().map(|tile| Some((tile, tiles.remove(&tile)?))).collect::<Option<Vec<_>>>()?;
-        Some(Some(put_together(&window, tiles)))
+        if f.opts.kept_images_only {
+            return None;
+        }
+        Some(self.make_stack_tiles(stack, (mip, &missing), room)?.map(|()| true))
     }
 
-    /// Keeps the reduced copy of every member when the stack's tiles are made.
-    fn keep_stack_previews(&mut self, f: &Frame, members: &[Arc<Node>]) {
-        for node in members {
+    /// Keeps individual reduced previews and a mip made from them for the stack.
+    fn keep_stack_previews(&mut self, f: &Frame, stack: &crate::stacked::Stack, tints: &[images::Tint], m: Affine) {
+        if f.opts.kept_images_only || self.made_stacks_only {
+            return;
+        }
+        for node in stack.members.iter() {
             if let NodeKind::Image(im) = &node.kind {
                 let im = f.doc.shown_image(node, im);
                 let embedded = shows_embedded(f.doc, node.extras());
@@ -532,6 +573,45 @@ impl Renderer {
                 }
             }
         }
+        let _kept = self.keep_reduced_stack(f, stack, tints, m);
+    }
+
+    /// Makes a stack mip from cached reduced copies in one pass.
+    fn keep_reduced_stack(&mut self, f: &Frame, stack: &crate::stacked::Stack, tints: &[images::Tint], m: Affine) -> Option<()> {
+        let keys = self.stack_keys(f.doc, stack)?;
+        let &(_, (w, h)) = keys.own.get(stack.at)?;
+        let level = mip_level(m, w, h).max(1);
+        let mip_keys = tints.iter().enumerate().map(|(at, tint)| keys.mip_key(at, tint.clone(), level)).collect::<Option<Vec<_>>>()?;
+        let store = images::store();
+        if mip_keys.iter().all(|key| store.contains(key)) {
+            return Some(());
+        }
+        let mut sampling = tints.to_vec();
+        let pixels = keys
+            .own
+            .iter()
+            .zip(&mut sampling)
+            .map(|((own, _), tint)| {
+                let mut key = own.clone();
+                key.tint = tint.paper.is_some().then(|| tint.clone());
+                tint.direct = key.tint.is_some();
+                store.peek(&key)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        drop(store);
+        let pixels_per_image = u64::from(w) * u64::from(h);
+        let work = pixels_per_image * pixels.len() as u64;
+        if self.stack_work.saturating_add(work) > self.stack_budget
+            || vectorcraft_doc::cancel::is_cancelled()
+            || images::StackSums::bytes(pixels.len() as u64, level, (u32::from(w), u32::from(h))) > decode_room()
+            || !self.charge_stack_work(work)
+        {
+            return None;
+        }
+        for (key, pm) in mip_keys.into_iter().zip(images::stacked(&pixels, &sampling, level)?) {
+            images::store().keep(key, Arc::new(pm));
+        }
+        Some(())
     }
 
     /// Keeps a stack member's reduced copy without counting a failed preview against the tiles.
@@ -543,11 +623,11 @@ impl Renderer {
         }
     }
 
-    /// Make the tiles `missing` of each image of `stack` at mip `mip` in one pass over their files: each with
-    /// its image's place in the stack. They are held until the stack is drawn, in case the store drops some
-    /// for the others ([`Self::stack_tiles`]). `None` when there is no `room` for them or they can't be read,
-    /// `Some(None)` after a cancel and past the frame's budget ([`Self::charge_stack_work`]).
-    fn make_stack_tiles(&mut self, stack: &StackFiles, (mip, missing): (u8, &[(u32, u32)]), room: u64) -> Option<Option<Vec<MadeTile>>> {
+    /// Make the tiles `missing` of each image of `stack` at mip `mip` in one pass over their files. They are
+    /// held until the stack is drawn, in case the store drops some for the others ([`Self::stack_tiles`]).
+    /// `None` when there is no `room` for them or they can't be read, `Some(None)` after a cancel and past
+    /// the frame's budget ([`Self::charge_stack_work`]).
+    fn make_stack_tiles(&mut self, stack: &StackFiles, (mip, missing): (u8, &[(u32, u32)]), room: u64) -> Option<Option<()>> {
         let level = ImageLevel::new(stack.size, mip);
         let bytes: u64 = missing.iter().map(|&tile| tile_bytes(level, tile)).sum();
         if bytes.saturating_mul(stack.files.len() as u64) > room || !crate::paint::stack_tiles_fit(&stack.files, mip, missing) {
@@ -560,20 +640,19 @@ impl Renderer {
             return Some(None);
         }
         let of_file: Vec<_> = missing.iter().map(|tile| (mip, *tile)).collect();
-        if !stack.files.iter().all(|file| takes_recolored(!file.recolor.is_empty(), stack.size, &of_file)) {
+        if !stack.files.iter().all(|file| takes_recolored(file.recolor.len(), stack.size, &of_file)) {
             return None;
         }
         let Some(made) = crate::paint::decode_stack_tiles(&stack.files, &stack.tints, mip, missing) else {
             return vectorcraft_doc::cancel::is_cancelled().then_some(None);
         };
-        let mut tiles = Vec::new();
         for (tile, of_images) in missing.iter().zip(made) {
             for (at, pm) in of_images.into_iter().enumerate() {
-                tiles.push((at, *tile, images::store().insert(stack.tile_key(at, mip, *tile)?, Arc::new(pm))));
+                let pm = images::store().insert(stack.tile_key(at, mip, *tile)?, Arc::new(pm));
+                self.stack_tiles.push((stack.id, pm));
             }
         }
-        self.stack_tiles.extend(tiles.iter().map(|(.., pm)| (stack.id, pm.clone())));
-        Some(Some(tiles))
+        Some(Some(()))
     }
 
     /// The files of `stack`'s images, when each is read in tiles, all are of one size and this frame
@@ -613,10 +692,9 @@ impl Renderer {
     }
 }
 
-/// Charge the pixels that reading `tiles` of a `recolored` image of `size` pixels recolors: those of the
-/// file under each tile, before they are averaged. False when the allowance refuses them.
-fn takes_recolored(recolored: bool, size: (u32, u32), tiles: &[(u8, (u32, u32))]) -> bool {
-    if !recolored {
+/// Charges each adjustment for the source pixels under the tiles before averaging.
+fn takes_recolored(adjustments: usize, size: (u32, u32), tiles: &[(u8, (u32, u32))]) -> bool {
+    if adjustments == 0 {
         return true;
     }
     let span = |at: u32, mip: u8, side: u32| {
@@ -624,24 +702,32 @@ fn takes_recolored(recolored: bool, size: (u32, u32), tiles: &[(u8, (u32, u32))]
         u64::from(side).saturating_sub(u64::from(at) * long).min(long)
     };
     let pixels = tiles.iter().map(|(mip, (col, row))| span(*col, *mip, size.0) * span(*row, *mip, size.1)).sum();
-    vectorcraft_effects::render_allowance::take_image(pixels)
+    (0..adjustments).all(|_| vectorcraft_effects::render_allowance::take_image(pixels))
 }
 
-/// Fill in the `tiles` of `window` (`file` halved `mip` times and shown with `look`) that aren't kept. The
-/// pixels they are made of are read from the file when the store doesn't hold them, but not for a
-/// `piece` of a mesh-warped image. `None` when that fails or there is no room.
+/// Fills in the window's missing tiles from the file unless the warp prepass already holds them.
+/// Returns `None` when a tile cannot be read or there is no room.
 fn read_tiles(
     f: &Frame,
     (file, sizes): (&FileImage, Tiled),
     look: Look,
     (mip, window): (u8, &Window),
-    tiles: &mut [((u32, u32), Option<Arc<Pixmap>>)],
-    piece: bool,
+    tiles: &mut [WindowTile],
+    tiles_held: bool,
 ) -> Option<()> {
     let early = early_tint(look.tint);
     let whole = Window::of_tiles(window.cols, window.rows, window.level).size;
-    let tile_bytes = pixel_bytes((whole.0.min(images::TILE), whole.1.min(images::TILE)));
-    if tile_bytes * tile_conversion_copies(f, look) > decode_room().saturating_sub(window_bytes(window)) {
+    let largest = pixel_bytes((whole.0.min(images::TILE), whole.1.min(images::TILE)));
+    let copies = tile_conversion_copies(f, look);
+    let converted = if tiles_held && copies > 0 {
+        let outputs: u64 = tiles.iter().filter(|(_, shown)| shown.is_none()).map(|(tile, _)| tile_bytes(window.level, *tile)).sum();
+        outputs + largest * (copies - 1)
+    } else {
+        largest * copies
+    };
+    let room = decode_room();
+    let window_cost = window_bytes(window, tiles_held);
+    if converted > room.saturating_sub(window_cost) || tiles_held && window_cost > room {
         return None;
     }
     // Held here until they are drawn, in case the store drops some for the others.
@@ -656,7 +742,7 @@ fn read_tiles(
         }
     }
     if !missing.is_empty() {
-        if piece || !takes_recolored(!file.recolor.is_empty(), sizes.size, &missing) {
+        if tiles_held || !takes_recolored(file.recolor.len(), sizes.size, &missing) {
             return None;
         }
         let made = crate::paint::decode_tiles(&file.blob.bytes, &missing, &file.recolor, early)?;
