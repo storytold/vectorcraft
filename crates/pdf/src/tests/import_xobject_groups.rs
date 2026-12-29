@@ -1,10 +1,11 @@
 //! Forms and images with an optional content group of their own (`/OC` in their dictionary): their art
 //! prints as that group and the content round it say.
 
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, source::Chunks};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
 
 use super::import_layer_nesting::{BLUE, GREEN, NESTED, RED, rows};
+use crate::import_scan::{FontNames, Ocgs, scan_page};
 use crate::tests_import_fidelity::stream;
 use crate::*;
 
@@ -120,6 +121,48 @@ fn a_membership_dictionary_puts_a_form_on_the_layer_of_a_group_that_is_on() {
     let groups = [("Draft", ""), ("Notes", NO_PRINT)];
     let any = form("/OC << /Type /OCMD /OCGs [{0} {1}] >>", BLUE);
     assert_eq!(opened(&file(&groups, &[any], DRAWN, "/OFF [{0}]")), ["0 Notes withheld", "1 blue"]);
+}
+
+#[test]
+fn a_membership_dictionary_uses_the_print_state_of_a_group_outside_the_catalog() {
+    let off = first_extra(1);
+    let (loose, member, xobject) = (off + 1, off + 2, off + 3);
+    let catalog = format!("/OCProperties << /OCGs [{off} 0 R] /D << /OFF [{off} 0 R] >> >>");
+    let loose_group = format!("<< /Type /OCG /Name (Loose) {NO_PRINT} >>");
+    let membership = format!("<< /Type /OCMD /OCGs [{off} 0 R {loose} 0 R] >>");
+    let blue = form(&format!("/OC {member} 0 R"), BLUE);
+    let objects = ["<< /Type /OCG /Name (Off) >>", &loose_group, &membership, &blue];
+    let resources = format!("/Properties << /M {member} 0 R >> /XObject << /X0 {xobject} 0 R >>");
+    for drawn in [format!("/OC /M BDC {BLUE} EMC"), DRAWN.to_owned()] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &format!("{RED} {drawn}")) };
+        let bytes = pdf_with_catalog(&[page], &objects, &catalog, None);
+        assert_eq!(opened(&bytes), ["0 Page 1", "1 red", "0 Loose withheld", "1 blue"]);
+
+        // Check the first walk, when only the catalog groups are known.
+        let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
+        let mut groups = Ocgs::read(&pdf);
+        let most = pdf.decode_limits().max_decoded_stream();
+        let scan = scan_page(&pdf.pages()[0], &mut groups, false, &mut FontNames::new(), most, Chunks::default()).unwrap();
+        let layer = scan.tags.iter().find_map(|&(_, layer)| layer).unwrap();
+        assert_eq!(groups.list[layer].name, "Loose");
+        assert!(scan.withheld.contains(&layer));
+    }
+}
+
+/// The dictionary names its groups in a visibility expression alone.
+#[test]
+fn a_visibility_expression_puts_a_form_or_an_image_on_the_layer_of_its_group() {
+    let groups = [("Draft", ""), ("Notes", NO_PRINT)];
+    let member = "/OC << /Type /OCMD /VE [/And [/Not {0}] {1}] >>";
+    for (xobject, drawn, row) in [(form(member, BLUE), DRAWN, "1 blue"), (image(member), DRAWN_IMAGE, "1 other")] {
+        let rows = opened(&file(&groups, &[xobject], &format!("{RED} {drawn}"), "/OFF [{0}]"));
+        assert_eq!(rows, ["0 Page 1", "1 red", "0 Notes withheld", row]);
+    }
+    // The expression takes precedence over the group in `/OCGs`, which is on too.
+    let groups = [("Draft", ""), ("Off", ""), ("Notes", NO_PRINT)];
+    let member = "/OC << /Type /OCMD /OCGs [{0}] /VE [/Or [/And {0} {1}] {2}] >>";
+    let rows = opened(&file(&groups, &[form(member, BLUE)], &format!("{RED} {DRAWN}"), "/OFF [{1}]"));
+    assert_eq!(rows, ["0 Page 1", "1 red", "0 Notes withheld", "1 blue"]);
 }
 
 #[test]
