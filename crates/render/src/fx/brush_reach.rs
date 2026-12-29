@@ -227,28 +227,88 @@ fn brushed_strokes(
     }
 }
 
-/// The art that blend, envelope, repeat, Intertwine or symbol instance `n` draws, where it draws it, with
-/// the brushes on its strokes, for [`each_brushed_stroke_in_art`]. It leaves out the Crop Marks around
-/// `n`. The objects made come off `left`. `symbols`: those of the document that holds `n`. `None` for
-/// another kind of object, without a brushed stroke in what `n` shows, and when the art needs more than
-/// `left`. Also `None` for `n` in perspective, with a 3D effect, a Vector Bevel or a Vector Halftone, for
-/// a live object whose effects are only raster effects or color adjustments, and when it shows a placed
-/// document, whose brushes are those of its own file.
-pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Node> {
-    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. });
-    if !(instance || live) || *left == 0 || !shows_brushed_stroke(symbols, n) {
+/// `n` without its effects that draw its art again in place or around it, and how far they draw past that
+/// art: a Vector Halftone alone, or the raster effects, color adjustments and Crop Marks of an object that
+/// has no other visible effects. The brushes of `n` draw within that distance of those of the object given
+/// back. `None` when it has none of these effects, and with a Vector Bevel. `None` as well when another
+/// effect reshapes the art, and with a pixel filter, such as a Radial Blur, an SVG filter or Crystallize,
+/// which can carry the colors of a piece farther. `bounds` gives where an object paints.
+pub fn beneath_effects(n: &Node, bounds: impl FnOnce(&Node) -> Option<Rect>) -> Option<(Node, f64)> {
+    use effects::addons::halftone::{HALFTONE, Halftone};
+    if effects::has_vector_bevel(n) {
         return None;
     }
-    let other_art = effects::exports_three_d(n) || effects::has_vector_bevel(n) || effects::addons::halftone::has_halftone(n);
-    if other_art || n.projection().is_some() || effects::shows_placed_document(symbols, n) {
+    let mut object = n.clone();
+    if let Some(halftone) = Halftone::of(n) {
+        object.appearance.effects.retain(|e| e.id != HALFTONE);
+        return Some((object, halftone.unclipped_dot_reach()));
+    }
+    let in_place = |e: &Effect| e.id == effects::CROP_MARKS || effects::is_adjustment(&e.id) || effects::is_raster(&e.id);
+    let mut shown = n.appearance.effects.iter().filter(|e| e.visible).peekable();
+    if shown.peek().is_none() || !shown.all(in_place) {
+        return None;
+    }
+    if effects::raster_effects_of(&n.appearance.effects, n.id.0).iter().any(|fx| matches!(fx, effects::RasterFx::Pixel(_))) {
+        return None;
+    }
+    object.appearance.effects.clear();
+    let reach = effects::outset(&n.appearance.effects, bounds(&object).unwrap_or_default(), n.id.0);
+    Some((object, reach))
+}
+
+/// The art that the Vector Bevel of `n` of `doc` draws, or without one the art that its 3D effect builds,
+/// with the brushes that the effect keeps on strokes. `None` without such an effect, and when it draws
+/// nothing of its own. The objects made come off `left`, and art that needs more is `None` too.
+pub fn kept_brush_art(doc: &Document, n: &Node, left: &mut usize) -> Option<Node> {
+    if *left == 0 || !(effects::has_vector_bevel(n) || effects::exports_three_d(n)) {
+        return None;
+    }
+    charged_art(left, || kept_art(doc, n))
+}
+
+/// The art that `make` gives, whose objects come off `left`.
+fn charged_art(left: &mut usize, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    let made = || {
+        let art = effects::measuring_effects(|| effects::measuring_three_d_members(make));
+        let count = art.as_ref().map_or(0, Node::count_with_masks);
+        (art, count)
+    };
+    vectorcraft_doc::live::with_inner_placement_work(left, made)?.0
+}
+
+/// [`kept_brush_art`] without a limit on the objects made.
+fn kept_art(doc: &Document, n: &Node) -> Option<Node> {
+    if effects::has_vector_bevel(n) {
+        return effects::vector_bevel_art(doc, n);
+    }
+    let solids = effects::exports_three_d(n).then(|| effects::three_d_bounds_art_in(Some(doc), n)).flatten()?;
+    Some(effects::finish_solids(Some(doc), solids).0)
+}
+
+/// The art that blend, envelope, repeat, Intertwine or symbol instance `n` draws, where it draws it, with
+/// the brushes on its strokes, for [`each_brushed_stroke_in_art`]. Also that of a placed document which
+/// effects reshape. It leaves out the Crop Marks around `n`. The objects made come off `left`. `symbols`:
+/// those of the document that holds `n`. `None` for another kind of object, without a brushed stroke in
+/// what `n` shows, and when the art needs more than `left`. Also `None` for `n` with a Vector Halftone,
+/// and for a live object whose effects are only raster effects or color adjustments
+/// ([`beneath_effects`]).
+pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Option<Node> {
+    let kept = effects::exports_three_d(n) || effects::has_vector_bevel(n);
+    let shows_art = match n.kind {
+        NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            true
+        }
+        NodeKind::PlacedDocument(_) => kept || effects::has_geometry(&n.appearance.effects),
+        _ => false,
+    };
+    if !shows_art || *left == 0 || effects::addons::halftone::has_halftone(n) || !shows_brushed_stroke(symbols, n) {
         return None;
     }
     let doc = Some(symbols.document());
     let unmarked = effects::has_outer_crop_marks(n).then(|| effects::without_outer_crop_marks(n));
     let n = unmarked.as_ref().unwrap_or(n);
     let has_effects = has_object_fx(n);
-    if live && !has_effects {
+    if !has_effects && !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return effects::measuring_effects(|| effects::expanded_live_group_charged(doc, n, left)).map(|(art, _)| art);
     }
     // The copy of a symbol's art is counted before it is made. Art that does not fit uses up what is
@@ -259,25 +319,23 @@ pub fn live_brush_art(symbols: &SymbolBoxes, n: &Node, left: &mut usize) -> Opti
         *left = 0;
         return None;
     }
-    let make = || {
+    charged_art(left, || {
+        if kept {
+            return kept_art(symbols.document(), n);
+        }
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return effects::reshape(doc, n, None) };
         let art_of = if has_effects { effects::instance_as_drawn } else { effects::instance_as_art };
         symbols.measure_art(symbol, |source| art_of(doc, n, Some(&dynamic_art(source, n))))?
-    };
-    let made = || {
-        let art = effects::measuring_effects(|| effects::measuring_three_d_members(make));
-        let count = art.as_ref().map_or(0, Node::count_with_masks);
-        (art, count)
-    };
-    vectorcraft_doc::live::with_inner_placement_work(left, made)?.0
+    })
 }
 
 /// Whether `n`, an object in it or the art of a symbol that they show has a stroke with a brush, on its
-/// own shape or on the type path of type.
+/// own shape or on the type path of type, or is a placed document that can have one.
 fn shows_brushed_stroke(symbols: &SymbolBoxes, n: &Node) -> bool {
     let brushed = |c: &Node| {
         let on_type_path = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
         vectorcraft_brush::has_brush(c)
+            || file_can_hold_brush(symbols.document(), c)
             || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(on_type_path)))
     };
     let mut found = false;
@@ -316,17 +374,31 @@ fn beveled_in_solid(doc: &Document, n: &Node) -> Option<Node> {
 }
 
 /// Whether `n` or an object in it has a brushed stroke, or shows a symbol, whose art can have one: a
-/// symbol instance, or type with an inline graphic. `symbols`: those of the document that holds `n`.
+/// symbol instance, or type with an inline graphic. A placed document counts when the art of its file
+/// can have one. `symbols`: those of the document that holds `n`.
 pub fn can_hold_brush(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut found = false;
-    n.walk(&mut |c| {
-        found = found
-            || match &c.kind {
-                NodeKind::SymbolInstance { .. } => true,
-                NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
-                _ => vectorcraft_brush::reach(symbols, c) > 0.0,
-            };
-    });
+    n.walk(&mut |c| found = found || object_can_hold_brush(symbols, c) || file_can_hold_brush(symbols.document(), c));
+    found
+}
+
+/// [`can_hold_brush`] of `n` itself, without the objects in it and the file of a placed document.
+fn object_can_hold_brush(symbols: &SymbolBoxes, n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => true,
+        _ => vectorcraft_brush::reach(symbols, n) > 0.0,
+    }
+}
+
+/// Whether `n` is a placed document of `doc` whose file can have a brushed stroke. A document placed in
+/// that file counts as having one.
+fn file_can_hold_brush(doc: &Document, n: &Node) -> bool {
+    let NodeKind::PlacedDocument(p) = &n.kind else { return false };
+    let Some(read) = p.art_read(Some(doc)).0 else { return false };
+    let symbols = read.doc.symbol_boxes();
+    let mut found = false;
+    read.art.walk(&mut |c| found = found || matches!(c.kind, NodeKind::PlacedDocument(_)) || object_can_hold_brush(&symbols, c));
     found
 }
 

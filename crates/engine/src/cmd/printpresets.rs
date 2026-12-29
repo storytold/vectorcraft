@@ -136,7 +136,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "print.presets.save";
-    let name = match super::text_param(p, "name", C)?.map(str::trim) {
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_print_preset_name(),
@@ -147,13 +147,13 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.print_saved_index(&name);
     let saved = at.and_then(|i| s.prefs.print_presets.get(i)).cloned();
     // A saved preset changes from its own settings unless `preset` says where to start.
-    let base = match super::text_param(p, "preset", C)? {
+    let base = match super::recorded_text(p, "preset", C)? {
         Some(b) => s.print_preset_settings(b).ok_or_else(|| bad(C, format!("no print preset named `{b}` (see print.presets.list)")))?,
         None => saved.as_ref().map(|old| old.settings.clone()).unwrap_or_default(),
     };
     let base = serde_json::to_value(base).map_err(|e| EngineError::Other(e.to_string()))?;
     let settings = settings_over(C, base, p)?;
-    let name = match super::text_param(p, "newName", C)?.map(str::trim) {
+    let name = match super::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.print_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
