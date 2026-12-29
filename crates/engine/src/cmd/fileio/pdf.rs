@@ -615,7 +615,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = |notes: &mut Vec<Note>| {
-        let doc = super::access::with_readable_settings_folder(doc);
+        let doc = super::access::for_native_file(doc, false);
         let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
         let saved = vectorcraft_format::save_with(&doc, &options);
         Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))

@@ -6905,6 +6905,115 @@ fn linked_pages_open_in_the_same_colors_whatever_document_is_in_front() {
     assert!(open(&mut s, &path) == alone, "opened after the file was placed");
 }
 
+/// The previews of pages opened with `linkPages` have the colors of the settings the document opens
+/// with: those that Color Settings changed to after the file was read, and the profile that the answer
+/// about a missing profile assigns.
+#[test]
+fn linked_pages_open_with_previews_in_the_color_settings_in_force() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("linked-pages-settings");
+    for (model, first, changed, art) in [
+        ("cmyk", cms::GENERIC_CMYK, cms::DEVICE_CMYK, ["0 1 0 0 k 0 0 100 50 re f", "1 0 0 0 k 0 0 100 50 re f"]),
+        ("rgb", cms::SRGB, cms::DISPLAY_P3, ["0.3 0.6 0.4 rg 0 0 100 50 re f", "0.6 0.4 0.3 rg 0 0 100 50 re f"]),
+    ] {
+        let working = |profile: &str| drop(exec(&mut session(), "edit.colorSettings", json!({model: profile, "bpc": true})));
+        let file = pdf(&art.map(|art| PdfPage::new(100.0, 50.0, art)), None);
+        // Each case has a copy of the file of its own, since a file read before can be taken as it was read.
+        let copy = |name: &str| {
+            let path = dir.join(format!("{model}-{name}"));
+            std::fs::write(&path, &file).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let opened = |path: &str, choice: serde_json::Value| {
+            let mut params = json!({"path": path, "linkPages": true});
+            params.as_object_mut().unwrap().extend(choice.as_object().unwrap().clone());
+            let mut s = Session::new();
+            exec(&mut s, "document.open", params);
+            placed_previews(&s)
+        };
+        working(changed);
+        let want = opened(&copy("want.pdf"), json!({}));
+        assert_eq!(want.len(), 2, "{model}");
+        working(first);
+        let old = opened(&copy("old.pdf"), json!({}));
+        assert!(old[0] != want[0] && old[1] != want[1], "{model}: the two settings show the pages in different colors");
+
+        let assigned = opened(&copy("assigned.pdf"), json!({"profileChoice": "assign", "assignProfile": changed}));
+        assert!(assigned == want, "{model}: previews in the assigned profile");
+
+        let path = copy("changed.pdf");
+        let mut read = read_for_open_asking(&path, &file, Some(path.clone()), &json!({"linkPages": true}), false, false, false).unwrap();
+        assert!(!read.read_left(), "{model}: read through");
+        working(changed);
+        assert!(read.read_left(), "{model}: to read again");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "{model}: done");
+        let mut s = Session::new();
+        open_read(&mut s, read).unwrap();
+        assert!(placed_previews(&s) == want, "{model}: previews in the changed settings");
+    }
+}
+
+/// A linked CMYK file shown by one object through the document's profile and by another through its
+/// own is saved with a preview for each, so that both show their colors once the file is gone.
+#[test]
+fn a_file_linked_through_two_profiles_is_saved_with_a_preview_for_each() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("linked-two-profiles");
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+    let mut s = session();
+    let working = cms::working();
+    let (own, plain) = (rgb8(working.with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false)), rgb8(working.cmyk_to_srgb(magenta, false)));
+    assert!(!near_rgb(own, plain), "the profiles differ: {own:?}, {plain:?}");
+    let path = dir.join("magenta.tif");
+    std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+    for policy in ["preserveNumbers", "preserveEmbedded"] {
+        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
+    }
+    assert_eq!(s.doc().unwrap().doc.images.len(), 1, "both objects show one stored file");
+    // Whether each object shows the inks through the file's profile, with the middle of its preview.
+    let previews = |s: &Session| {
+        let images = &s.doc().unwrap().doc.images;
+        let mut shown: Vec<(bool, [i32; 3])> = image_nodes(s)
+            .iter()
+            .map(|n| {
+                let vectorcraft_doc::NodeKind::Image(im) = &n.kind else { panic!("an image") };
+                let preview = image::load_from_memory(images[&im.key].proxy.as_ref().expect("a preview")).unwrap().to_rgb8();
+                (n.extras().embedded_profile, preview.get_pixel(preview.width() / 2, preview.height() / 2).0.map(i32::from))
+            })
+            .collect();
+        shown.sort_unstable();
+        shown
+    };
+    let document = dir.join("two.vectorcraft");
+    let document = document.to_str().unwrap();
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    assert_eq!(s.doc().unwrap().doc.images.len(), 1, "saving leaves the open document as it is");
+    let away = dir.join("away.tif");
+    for gone in [true, false] {
+        if gone {
+            std::fs::rename(&path, &away).unwrap();
+        } else {
+            std::fs::rename(&away, &path).unwrap();
+        }
+        let mut opened = session();
+        exec(&mut opened, "document.open", json!({"path": document}));
+        let shown = previews(&opened);
+        assert_eq!(shown.len(), 2, "gone: {gone}");
+        for ((through_own, color), (want_own, want)) in shown.into_iter().zip([(false, plain), (true, own)]) {
+            assert_eq!(through_own, want_own, "gone: {gone}");
+            assert!(near_rgb(color, want), "gone: {gone}, own profile: {want_own}: {color:?}, not {want:?}");
+        }
+    }
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.
