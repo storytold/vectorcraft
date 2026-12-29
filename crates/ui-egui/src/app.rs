@@ -315,6 +315,9 @@ impl VectorcraftApp {
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
             fonts_changed: Default::default(),
+            session_fonts_seen: crate::session_fonts::changes(),
+            kept_fonts: Default::default(),
+            missing_fonts_notice: None,
             #[cfg(not(target_arch = "wasm32"))]
             scan_retry: Default::default(),
             font_preview_owner: None,

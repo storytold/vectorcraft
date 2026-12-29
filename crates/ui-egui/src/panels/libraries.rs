@@ -575,6 +575,8 @@ struct Allows {
     apply: bool,
     /// Whether the Type tool is editing type for text to be placed in.
     inline: bool,
+    /// Whether a graphic can be placed linked.
+    linked: bool,
     /// The type object a drag of it alone adds as text.
     text_object: Option<NodeId>,
 }
@@ -1097,7 +1099,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item` alone, hanging from its collection: Edit and Place for a graphic; Edit,
+    /// The context menu of `item` alone, hanging from its collection: Edit, Place and Place Linked (with a
+    /// document open and a library folder to keep the linked file in) for a graphic; Edit,
     /// Place Copy, Place Without Styles and Place Inline (while the Type tool edits type) for a text
     /// item; Apply Character Style (with type selected) and Add to Character Styles (the document's,
     /// not applied) for a character style; Add to Swatches for a color theme; Copy To and Move To;
@@ -1114,6 +1117,9 @@ impl<'a> View<'a> {
                 }
                 if MenuItem::new(tl!("Place")).show(ui).ran {
                     act = Some(Act::Run("library.use", this.clone()));
+                }
+                if MenuItem::new(tl!("Place Linked")).enabled(self.allows.linked).show(ui).ran {
+                    act = Some(Act::Run("library.use", json!({ "kind": "graphic", "item": key, "place": "linked" })));
                 }
             }
             if kind == ItemKind::Text {
@@ -1245,7 +1251,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Whether a character style's Apply Character Style is enabled (looked up only when the library has one).
         let apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
-        let allows = Allows { document: active_document, apply, inline, text_object };
+        let allows = Allows { document: active_document, apply, inline, linked: has_doc && session.libraries.can_link(), text_object };
         let (picked_in, selection) = std::mem::take(&mut state.library_picks);
         let selection = if picked_in == lib_id { selection } else { Selection::default() };
         let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)
