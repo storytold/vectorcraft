@@ -953,6 +953,70 @@ fn a_stroke_over_a_stroke_of_a_knockout_group_goes_in_it() {
     }
 }
 
+/// Type with a stroke of its own among the lines of a knockout group counts as what the group draws: a later
+/// stroke of the text object that is over that type alone goes in the group too.
+#[test]
+fn a_stroke_over_type_with_an_object_stroke_in_a_knockout_group_goes_in_it() {
+    // The type with the object's stroke goes from 40 to 95, past the other lines, which end at 56.
+    for (x, want) in [(80.0, vec![4]), (120.0, vec![3, 1])] {
+        let mut d = Document::new(300.0, 100.0);
+        let mut lines = vec![
+            typed_line(&mut d, "A", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "BC", 40.0, red_fill(), 0.5),
+            typed_line(&mut d, "D", 30.0, blue_stroke(), 0.25),
+            typed_line(&mut d, "E", x, blue_stroke(), 0.25),
+        ];
+        lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
+        let stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 1.0);
+        lines[1].0.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let nodes = rebuilt(&mut d, lines, |_| {});
+        assert_eq!(nodes.iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>(), want, "stroke at {x}");
+    }
+}
+
+/// Two lines of 24 point type on baselines that go up at 45 degrees, `step` points apart, in one text object
+/// with strokes 0.5 points wide. `later`: the lines are both filled before either is stroked.
+fn diagonal_lines(state: &str, step: u32, later: bool) -> Document {
+    let shows = |mode: u8| format!("{mode} Tr 0.7071 0.7071 -0.7071 0.7071 80 40 Tm (HHHH) Tj 0 -{step} Td (HHHH) Tj");
+    let shows = if later { format!("{} {}", shows(0), shows(1)) } else { shows(2) };
+    with_states(&format!("/G << {state} >>"), &format!("0.5 w /G gs BT /F1 24 Tf {shows} 0 Tr ET"))
+}
+
+/// Lines of diagonal type whose paint is apart are in no knockout group with each other, though the upright
+/// boxes round them overlap: they join into one type object, as upright lines do.
+#[test]
+fn diagonal_lines_whose_paint_is_apart_join_in_one_type_object() {
+    const HALF: f32 = 128.0 / 255.0;
+    let text = "HHHH\nHHHH";
+    for (state, want, groups) in [
+        ("/ca 0.5 /CA 0.5", vec![one_opacity(text, HALF)], vec![]),
+        ("/ca 0.5 /CA 0.5 /BM /Multiply", vec![one_opacity(text, HALF)], vec![]),
+        ("/ca 1 /CA 0.5", fill_and_stroke(text, 1.0, HALF).to_vec(), vec![vec!["type"; 2]]),
+    ] {
+        for later in [false, true] {
+            let d = diagonal_lines(state, 30, later);
+            assert_eq!(type_looks(&d), want, "{state}, all filled first: {later}");
+            assert_eq!(knocked_out(&d), groups, "{state}, all filled first: {later}");
+        }
+    }
+}
+
+/// Lines of diagonal type so close that their letters overlap are in one knockout group, as upright ones are.
+#[test]
+fn diagonal_lines_that_overlap_are_in_one_knockout_group() {
+    const HALF: f32 = 128.0 / 255.0;
+    let apart = fill_and_stroke("HHHH", 1.0, HALF);
+    let one = vec![one_opacity("HHHH", HALF); 2];
+    for (state, want) in
+        [("/ca 0.5 /CA 0.5", one.clone()), ("/ca 0.5 /CA 0.5 /BM /Multiply", one), ("/ca 1 /CA 0.5", [apart.clone(), apart].concat())]
+    {
+        // The letters are about 17 points high.
+        let d = diagonal_lines(state, 14, false);
+        assert_eq!(type_looks(&d), want, "{state}");
+        assert_eq!(knocked_out(&d), [vec!["type"; want.len()]], "{state}");
+    }
+}
+
 /// Lines close together, each filled and stroked by an operator of one text object, draw as their glyphs'
 /// outlines do.
 #[test]

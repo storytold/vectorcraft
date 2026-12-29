@@ -27,8 +27,8 @@ use craft_geom::shapes;
 use kurbo::{Affine, BezPath, Join, Point, Rect, Shape, Stroke, StrokeOpts};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, FileFont, FileFonts, FillLayer, Justify, Knockout, LineJoin, Node, NodeId, NodeKind, StrokeLayer,
-    TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, FileFont, FileFonts, FillLayer, Justify, Knockout, LineJoin, Node, NodeId, NodeKind, OrientedBox,
+    StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
@@ -469,22 +469,40 @@ fn same_knockout_object(a: &LineFacts, b: &LineFacts) -> bool {
     a.knockout_object.is_some() && a.knockout_object == b.knockout_object
 }
 
-/// The box round the ink of the glyphs of a line, strokes left out.
-fn ink_box(facts: &LineFacts) -> Option<Rect> {
-    facts.ink.iter().copied().reduce(|a, b| a.union(b))
+/// The box round `b` whose sides are at `angle`, in its own turned frame.
+fn box_at(b: OrientedBox, angle: f64) -> Rect {
+    if b.angle == angle {
+        return b.rect;
+    }
+    let frame = OrientedBox { angle, rect: Rect::ZERO };
+    (frame.to_doc().inverse() * b.to_doc()).transform_rect_bbox(b.rect)
+}
+
+/// The box round both `a` and `b`, at the angle of the one that makes it smaller.
+fn box_round(a: OrientedBox, b: OrientedBox) -> OrientedBox {
+    let at = |angle| OrientedBox { angle, rect: box_at(a, angle).union(box_at(b, angle)) };
+    let (first, second) = (at(a.angle), at(b.angle));
+    if second.rect.area() < first.rect.area() { second } else { first }
+}
+
+/// The box round the ink of the glyphs of a line, strokes left out: along its baseline where the line tells
+/// that ([`LineFacts::ink_turned`]), else upright.
+fn ink_box(facts: &LineFacts) -> Option<OrientedBox> {
+    let upright = || facts.ink.iter().copied().reduce(|a, b| a.union(b)).map(OrientedBox::aligned);
+    facts.ink_turned.iter().copied().reduce(box_round).or_else(upright)
 }
 
 /// The box round what type `t`, which tells `facts`, draws: its ink, with its characters' strokes to half
 /// their width.
-fn drawn_box(t: &TextObject, facts: &LineFacts) -> Option<Rect> {
+fn drawn_box(t: &TextObject, facts: &LineFacts) -> Option<OrientedBox> {
     let width = t.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_width).fold(0.0, f64::max);
     let reach = width / 2.0 * t.xf.determinant().abs().sqrt();
-    ink_box(facts).map(|r| r.inflate(reach, reach))
+    ink_box(facts).map(|b| OrientedBox { rect: b.rect.inflate(reach, reach), ..b })
 }
 
 /// Is the stroked type `t`, which tells `facts`, over the box `drawn` round what a line draws
 /// ([`drawn_box`])?
-fn strokes_over(drawn: Option<Rect>, t: &TextObject, facts: &LineFacts) -> bool {
+fn strokes_over(drawn: Option<OrientedBox>, t: &TextObject, facts: &LineFacts) -> bool {
     let strokes = drawn_box(t, facts);
     drawn.is_some() && strokes.is_some() && !clear(drawn, strokes)
 }
@@ -573,20 +591,31 @@ fn has_color_glyphs(t: &TextObject) -> bool {
 }
 
 /// The area type `n` paints, its strokes included (`None`: not known, or not a line).
-fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<Rect> {
+fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<OrientedBox> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let ink = &lines.get(&n.id)?.ink;
+    let facts = lines.get(&n.id)?;
     // Some glyph drew something its line doesn't tell (a Type 3 glyph's art).
-    if ink.len() < t.runs.iter().flat_map(|r| r.text.chars()).filter(|c| !c.is_whitespace()).count() {
+    if facts.ink.len() < t.runs.iter().flat_map(|r| r.text.chars()).filter(|c| !c.is_whitespace()).count() {
         return None;
     }
     let reach = t.char_paint_reach().max(n.appearance.outset());
-    Some(ink.iter().copied().reduce(|a, b| a.union(b))?.inflate(reach, reach))
+    ink_box(facts).map(|b| OrientedBox { rect: b.rect.inflate(reach, reach), ..b })
 }
 
-/// Are the painted areas `a` and `b` ([`painted_area`]) both known and clear of each other?
-fn clear(a: Option<Rect>, b: Option<Rect>) -> bool {
-    a.zip(b).is_some_and(|(a, b)| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
+/// The box round the painted areas `a` and `b` ([`painted_area`]), when both are known.
+fn both_areas(a: Option<OrientedBox>, b: Option<OrientedBox>) -> Option<OrientedBox> {
+    a.zip(b).map(|(a, b)| box_round(a, b))
+}
+
+/// Are the painted areas `a` and `b` ([`painted_area`]) both known and clear of each other? Two boxes at
+/// different angles are when the whole of one is past a side of the other.
+fn clear(a: Option<OrientedBox>, b: Option<OrientedBox>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| {
+        [a.angle, b.angle].into_iter().any(|angle| {
+            let (a, b) = (box_at(a, angle), box_at(b, angle));
+            a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0
+        })
+    })
 }
 
 /// Does type `n` overprint in some of its paint?
@@ -600,7 +629,7 @@ struct TypeGroup {
     /// The lowest filled line in it. The others, if any, are of its text object.
     fill: NodeId,
     /// The box round what its lines draw ([`drawn_box`]).
-    drawn: Option<Rect>,
+    drawn: Option<OrientedBox>,
     /// What it holds, bottom first. Its node is empty until all lines are looked at.
     art: VecDeque<Arc<Node>>,
 }
@@ -625,12 +654,12 @@ struct Below {
 /// type of its text object with text knockout on, which is one such group in the file. `groups`: the
 /// groups made. `stroked`: the box round what each object made that has a stroke of its own draws.
 fn fill_below(
-    kept: &[(Arc<Node>, Option<Rect>)],
+    kept: &[(Arc<Node>, Option<OrientedBox>)],
     n: &Node,
-    area: Option<Rect>,
+    area: Option<OrientedBox>,
     lines: &HashMap<NodeId, LineFacts>,
     groups: &TypeGroups,
-    stroked: &HashMap<NodeId, Option<Rect>>,
+    stroked: &HashMap<NodeId, Option<OrientedBox>>,
 ) -> Option<Below> {
     let facts = lines.get(&n.id)?;
     let t = bare_type(n).filter(|t| strokes(t))?;
@@ -684,7 +713,7 @@ fn fill_below(
             }
         }
         along.push(i);
-        area = area.zip(*under).map(|(a, b)| a.union(b));
+        area = both_areas(area, *under);
     }
     along.truncate(grouped);
     Some(Below { own, group: along })
@@ -698,13 +727,13 @@ fn group_lines(
     id: NodeId,
     members: impl Iterator<Item = Arc<Node>>,
     lines: &HashMap<NodeId, LineFacts>,
-    stroked: &HashMap<NodeId, Option<Rect>>,
+    stroked: &HashMap<NodeId, Option<OrientedBox>>,
     groups: &mut TypeGroups,
     parts: &mut HashMap<NodeId, NodeId>,
     clips: &mut PageClips,
 ) {
     let mut art = VecDeque::new();
-    let (mut lowest, mut drawn) = (None, None);
+    let (mut lowest, mut drawn) = (None, None::<OrientedBox>);
     for member in members {
         clips.join(member.id, id);
         let (fill, box_of) = if let Some(mut made) = groups.remove(&member.id) {
@@ -733,7 +762,7 @@ fn group_lines(
             (fill, box_of)
         };
         lowest = lowest.or(fill);
-        drawn = craft_geom::union_opt(drawn, box_of);
+        drawn = drawn.into_iter().chain(box_of).reduce(box_round);
     }
     if let Some(fill) = lowest {
         groups.insert(id, TypeGroup { fill, drawn, art });
@@ -759,7 +788,7 @@ fn join_fills_and_strokes(
     if !nodes.iter().any(|n| !hides(n) && lines.contains_key(&n.id)) {
         return parts;
     }
-    let mut kept: Vec<(Arc<Node>, Option<Rect>)> = Vec::with_capacity(nodes.len());
+    let mut kept: Vec<(Arc<Node>, Option<OrientedBox>)> = Vec::with_capacity(nodes.len());
     let mut groups = TypeGroups::new();
     let mut stroked = HashMap::new();
     for n in nodes.drain(..) {
@@ -776,7 +805,7 @@ fn join_fills_and_strokes(
             if let Pair::One(both) | Pair::Parts(both) = pair {
                 *below = both;
             }
-            *under = under.zip(area).map(|(a, b)| a.union(b));
+            *under = both_areas(*under, area);
             clips.join(n.id, below.id);
             stroked.insert(below.id, bare_type(&n).zip(lines.get(&n.id)).and_then(|(t, line)| drawn_box(t, line)));
         } else {
@@ -792,10 +821,10 @@ fn join_fills_and_strokes(
         let Some(id) = made.or_else(&mut *ids) else { continue };
         let Some(lowest) = places.pop() else { continue };
         // Taken out from the last one on, so that the places of the others stay.
-        let mut above: Vec<(Arc<Node>, Option<Rect>)> = places.into_iter().map(|at| kept.remove(at)).collect();
+        let mut above: Vec<(Arc<Node>, Option<OrientedBox>)> = places.into_iter().map(|at| kept.remove(at)).collect();
         above.reverse();
         let Some((below, under)) = kept.get_mut(lowest) else { continue };
-        *under = above.iter().fold(*under, |all, (_, area)| all.zip(*area).map(|(a, b)| a.union(b)));
+        *under = above.iter().fold(*under, |all, (_, area)| both_areas(all, *area));
         let mut group = Node::group(id, vec![]);
         group.knockout = Knockout::On;
         let lowest = std::mem::replace(below, Arc::new(group));
@@ -981,7 +1010,7 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
         if !alike || touches || !(step > size * 0.5 && step < size * 4.0) {
             break;
         }
-        painted = painted.zip(area).map(|(a, b)| a.union(b));
+        painted = both_areas(painted, area);
         let span = (at.x, at.x + f.length);
         let shared: Vec<Edge> = edges.iter().copied().filter(|e| e.shared(first, span, tol)).collect();
         let slot = if wraps { &mut leading } else { &mut para };
