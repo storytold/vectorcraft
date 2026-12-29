@@ -171,6 +171,11 @@ impl<'a> SeriesMarks<'a> {
         !self.lines.is_empty()
     }
 
+    /// The stroke paint of those paths, when they all have one stroke.
+    pub(crate) fn line_paint(&self) -> Option<Paint> {
+        one_stroke(&self.lines, &[]).flatten().map(|(paint, ..)| paint)
+    }
+
     /// The paint of series `series`, drawn as these paths. `None` when a graph can't draw them all alike again: they need
     /// one fill, or bands of one fill beside marks in the series' default color ([`Self::fills`]), and either the
     /// strokes of a series that keeps none ([`default_strokes`]), one stroke, or one on the lines alone

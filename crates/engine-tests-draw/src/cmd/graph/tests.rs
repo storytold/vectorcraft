@@ -6594,6 +6594,80 @@ fn a_design_only_a_graph_in_a_symbol_or_a_mask_draws_with_is_not_unused() {
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
 }
 
+/// A new document with the design "Coin" and the pattern "Chart tile", whose tile is a column graph drawn with it, the
+/// graph in the layers deleted.
+fn chart_tile() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Chart tile", "edit": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    s
+}
+
+/// The graph in the tile of pattern "Chart tile".
+fn tile_graph(s: &Session) -> vectorcraft_doc::Node {
+    let tile = s.doc().unwrap().doc.pattern("Chart tile").unwrap().art[0].clone();
+    graphs_in(&tile).remove(0)
+}
+
+/// The names of the designs graph `g` keeps for its columns.
+fn column_designs(g: &vectorcraft_doc::Node) -> Vec<String> {
+    g.extras().graph.as_deref().unwrap().series_columns.iter().flatten().map(|c| c.design.clone()).collect()
+}
+
+/// A design that only a graph in a pattern tile draws with isn't listed as unused, and renaming it
+/// renames it in that graph, whose art stays as it is.
+#[test]
+fn a_design_is_used_and_renamed_in_the_graphs_of_pattern_tiles() {
+    let mut s = chart_tile();
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+    let before = tile_graph(&s);
+    s.execute("graph.design", &json!({"rename": "Coin", "to": "Medal"})).unwrap();
+    let after = tile_graph(&s);
+    assert_eq!(column_designs(&after), ["Medal", "Medal"]);
+    assert_eq!(after.children(), before.children());
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+}
+
+/// A graph in a pattern tile is drawn again when its design is deleted, and when a design of that name is
+/// added; undo brings the tile's art back.
+#[test]
+fn deleting_and_adding_a_design_redraws_the_graphs_of_pattern_tiles() {
+    // A copy of a design is a group, and a default column a path.
+    let drawn_with_design = |s: &Session| matches!(series(&tile_graph(s), 0).children().unwrap()[0].kind, NodeKind::Group { .. });
+    let mut s = chart_tile();
+    let coins = tile_graph(&s);
+    assert!(drawn_with_design(&s));
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    let plain = tile_graph(&s);
+    assert!(!drawn_with_design(&s));
+    // The graph keeps the name "Coin", and draws its columns with the new design of that name.
+    save_design(&mut s, "Coin");
+    assert!(drawn_with_design(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tile_graph(&s), plain, "undoing New Design");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tile_graph(&s), coins, "undoing Delete Design");
+}
+
+/// While a pattern is edited, a renamed design is renamed in the tile that canceling brings back.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_with_the_renamed_design() {
+    let mut s = chart_tile();
+    s.execute("object.pattern.edit", &json!({"name": "Chart tile"})).unwrap();
+    s.execute("graph.design", &json!({"rename": "Coin", "to": "Medal"})).unwrap();
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert_eq!(column_designs(&tile_graph(&s)), ["Medal", "Medal"]);
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+}
+
 #[test]
 fn a_library_copied_to_user_defined_keeps_its_graph_designs_under_the_loaded_id() {
     let dir = vectorcraft_testkit::TempDir::new("graph-design-library-user");

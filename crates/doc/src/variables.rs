@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::graph::{drop_blank_data, parse_csv, value_csv};
 use super::{Document, LockedArtboards, NodeId, NodeKind, TextKind};
 
 /// What a variable drives.
@@ -83,6 +84,21 @@ impl DataValue {
                 | (Self::Graph(_), VariableKind::Graph)
         )
     }
+
+    /// Whether `held`, what the art holds as [`Document::captured_values`] read it, is what applying this value gives. A
+    /// graph value is compared by its data: it can end without a line break, and have rows and series names that are
+    /// blank, which a graph doesn't keep.
+    fn is_held_as(&self, held: &Self) -> bool {
+        self == held
+            || match (self, held) {
+                (Self::Graph(csv), Self::Graph(held)) => {
+                    let (mut series, mut categories, mut rows) = parse_csv(csv);
+                    drop_blank_data(&mut series, &mut categories, &mut rows);
+                    value_csv(series, categories, rows).is_some_and(|csv| csv == *held)
+                }
+                _ => false,
+            }
+    }
 }
 
 /// One named row of values, applied with `dataset.select`.
@@ -99,7 +115,7 @@ impl DataSet {
     /// or group and the variable isn't a visibility variable) isn't drift: the row keeps it, and
     /// applying it again would skip it too.
     pub fn matches(&self, current: &BTreeMap<String, DataValue>) -> bool {
-        self.values.iter().all(|(k, v)| current.get(k).is_none_or(|c| c == v))
+        self.values.iter().all(|(k, v)| current.get(k).is_none_or(|c| v.is_held_as(c)))
     }
 }
 
@@ -333,5 +349,30 @@ mod tests {
         }
         assert_eq!(indexed["Title"], [NodeId(2), NodeId(8)]);
         assert_eq!(indexed["title"], [NodeId(5)]);
+    }
+
+    #[test]
+    fn a_graph_value_matches_the_graph_that_holds_its_data() {
+        let held = BTreeMap::from([("Chart".to_string(), DataValue::Graph(",North,South\nQ1,3,2\nQ2,5,4\n".into()))]);
+        let matches = |value: DataValue| DataSet { name: "A".into(), values: BTreeMap::from([("Chart".to_string(), value)]) }.matches(&held);
+        for csv in [
+            ",North,South\nQ1,3,2\nQ2,5,4\n",
+            ",North,South\nQ1,3,2\nQ2,5,4",
+            ",North,South,,\nQ1,3,2\n,,\nQ2,5,4\n\"\"",
+            "\tNorth\tSouth\nQ1\t3.0\t2\nQ2\t5\t4",
+        ] {
+            assert!(matches(DataValue::Graph(csv.into())), "{csv:?}");
+        }
+        for csv in [
+            "",
+            ",North,South",
+            ",North,South\nQ1,3,2\nQ2,5,1",
+            ",North,South\nQ1,3,2",
+            ",North,East\nQ1,3,2\nQ2,5,4",
+            ",North,South\nQ2,5,4\nQ1,3,2",
+        ] {
+            assert!(!matches(DataValue::Graph(csv.into())), "{csv:?}");
+        }
+        assert!(!matches(DataValue::Text(",North,South\nQ1,3,2\nQ2,5,4\n".into())), "a text value");
     }
 }

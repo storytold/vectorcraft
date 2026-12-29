@@ -1835,7 +1835,7 @@ pub(crate) struct Imported {
     /// had before.
     pub redrawn_symbols: BTreeMap<String, Arc<Node>>,
     /// The names of the patterns added to the document.
-    added_patterns: BTreeSet<String>,
+    pub added_patterns: BTreeSet<String>,
     /// The names of the graph designs added to the document.
     pub added_designs: BTreeSet<String>,
     /// The global and spot colors that took the document's color (merged).
@@ -2022,22 +2022,7 @@ impl Imported {
 
     /// Redraw graphs in added tiles with the designs whose wrap or retained art changed.
     fn redraw_added_patterns(&self, d: &mut Document) {
-        if self.kept_designs.is_empty() {
-            return;
-        }
-        for i in 0..d.patterns.len() {
-            if self.added_patterns.contains(&d.patterns[i].name) {
-                let mut art = d.patterns[i].art.clone();
-                for node in &mut art {
-                    if !crate::cmd::graph::drawn_designs(node).is_disjoint(&self.kept_designs) {
-                        crate::cmd::graph::redraw_detached(d, Arc::make_mut(node), &self.kept_designs);
-                    }
-                }
-                if art != d.patterns[i].art {
-                    d.patterns[i].art = art;
-                }
-            }
-        }
+        crate::cmd::graph::redraw_patterns_with_designs(d, &self.kept_designs, |p| self.added_patterns.contains(&p.name));
     }
 
     /// Give the reply `out` of a command that adds resources from a library the warnings of the import.

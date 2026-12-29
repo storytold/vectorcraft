@@ -761,18 +761,21 @@ fn push_escaped(out: &mut String, c: char, attribute: bool) {
 /// Add the graph value `csv` of the variable `var` to `xml` as the `data` element [`graph_value`]
 /// reads: the CSV read as Graph Data reads it, a `propertyRow` with a blank corner cell and the
 /// series names when it names series, and a `row` per category, its name in a first `value` with
-/// `key="name"` (blank without categories) and then a `value` per series, blank where the row has
-/// none. A label that isn't a number is marked `type="string"`, and so is a blank category. CSV
-/// that names series and has no rows is written as the `propertyRow` alone. Refused for CSV with
-/// neither rows nor series, which reads back as no value, for more than [`MAX_GRAPH_CATEGORIES`]
-/// rows or [`MAX_GRAPH_SERIES`] series (what a graph holds), when a label holds a character XML
-/// can't hold, and when `xml` grows past `room` bytes.
+/// `key="name"` (blank without categories) and then a `value` per column of numbers, blank where the
+/// row has none. With more series names than columns of numbers the rows are shorter than the
+/// `propertyRow`, so that loading the value adds no blank series to the graph. A label that isn't a
+/// number is marked `type="string"`, and so is a blank category. CSV that names series and has no
+/// rows is written as the `propertyRow` alone. Refused for CSV with neither rows nor series, which
+/// reads back as no value, for more than [`MAX_GRAPH_CATEGORIES`] rows or [`MAX_GRAPH_SERIES`] series
+/// (what a graph holds), when a label holds a character XML can't hold, and when `xml` grows past
+/// `room` bytes.
 fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::result::Result<(), GraphRefusal> {
     let (series, categories, rows) = super::super::graph::parse_csv(csv);
     if rows.is_empty() && series.is_empty() {
         return Err(GraphRefusal::Empty);
     }
-    let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(series.len());
+    let numbers = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width = numbers.max(series.len());
     if rows.len() > MAX_GRAPH_CATEGORIES || width > MAX_GRAPH_SERIES {
         return Err(GraphRefusal::TooMany);
     }
@@ -795,7 +798,7 @@ fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::resul
     xml.push_str("\t\t\t\t\t\t<values>\n");
     for (i, row) in rows.iter().enumerate() {
         let name = label(categories.get(i).map(String::as_str).unwrap_or_default(), true);
-        let values: String = (0..width)
+        let values: String = (0..numbers)
             .map(|s| match row.get(s).copied().flatten() {
                 Some(v) => format!("<value>{v}</value>"),
                 None => "<value></value>".to_string(),
