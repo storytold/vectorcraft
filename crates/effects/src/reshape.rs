@@ -3921,14 +3921,13 @@ fn live_members_on_plane(
 /// what `evaluate` gives for each. `clipping` when `n` is part of a clipping path. `None` when none is
 /// replaced.
 fn flat_members_replaced(n: &Node, clipping: bool, evaluate: &EvaluateMember<'_>) -> Option<Node> {
-    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return None };
-    let clip = n.clipping_path_index();
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return None;
+    }
     let _entered = enter_member(n);
     let mut out: Option<Node> = None;
-    for (i, c) in children.iter().enumerate() {
-        let own_clip = clip == Some(i);
-        let clipping = clipping || own_clip;
-        let art = if projects_whole(c) || !(c.visible || own_clip) {
+    for (i, c, clipping) in flat_members(n, clipping) {
+        let art = if projects_whole(c) {
             None
         } else if vectorcraft_doc::live::is_live(c) {
             evaluate(c, clipping)
@@ -3941,6 +3940,17 @@ fn flat_members_replaced(n: &Node, clipping: bool, evaluate: &EvaluateMember<'_>
         }
     }
     out
+}
+
+/// Iterate over the children the flat pass draws, marking those that shape a clipping region.
+fn flat_members(n: &Node, clipping: bool) -> impl Iterator<Item = (usize, &Arc<Node>, bool)> {
+    let clip = n.clipping_path_index();
+    let drawn = n.children().filter(|_| !clipping).into_iter().flatten().enumerate().filter_map(move |(i, c)| {
+        let own_clip = clip == Some(i);
+        (c.visible || own_clip).then_some((i, c, own_clip))
+    });
+    let region = clipping.then(|| crate::clip::clip_members(n)).into_iter().flatten().map(|(i, c)| (i, c, true));
+    drawn.chain(region)
 }
 
 /// Give the art of each distorted image in `n` ([`is_plain_distorted_image`]), at any depth of its
@@ -5593,23 +5603,22 @@ fn art_of(
 /// of the groups and layers in it, such as those the art of symbol instances carries
 /// ([`InstanceEffects::Carry`]), have made their copies ([`copied_art_nodes`]).
 fn copied_count(n: &Node) -> u64 {
-    copied_count_of(n, false, false)
+    copied_count_of(n, false)
 }
 
 /// [`copied_count`] where the 3D effects of the groups and layers in `n` run later, and the Transform
 /// effects of those groups with them ([`crate::group::keeping_three_d_members`]).
 fn copied_count_keeping_solids(n: &Node) -> u64 {
-    copied_count_of(n, true, false)
+    copied_count_of(n, true)
 }
 
-/// Count art with its group effects' copies, optionally including compound path members.
-fn copied_count_of(n: &Node, keeps_solids: bool, path_members: bool) -> u64 {
-    let measure = |art: &Node| if path_members { crate::group::objects_with_copies(art) } else { art.count_with_masks() } as u64;
-    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return measure(n) };
-    let mask = n.extras().mask.as_deref().map_or(0, |m| measure(&m.art));
-    let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(copied_count_of(c, keeps_solids, path_members)));
+/// Count art with its group effects' copies, optionally leaving 3D groups' effects for later.
+fn copied_count_of(n: &Node, keeps_solids: bool) -> u64 {
+    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return n.count_with_masks() as u64 };
+    let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
+    let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(copied_count_of(c, keeps_solids)));
     let copies = own_transform_copies(n) > 1 && !(keeps_solids && crate::live::makes_solid(n));
-    if copies { copied_art_nodes_counting(n, n, count, path_members) } else { count }
+    if copies { copied_art_nodes(n, n, count) } else { count }
 }
 
 /// `art`, the art of symbol instance `n`, in the place of `n`: with its name, visibility and
@@ -8691,12 +8700,12 @@ fn effects_from_solid(n: &Node, index: usize) -> Option<Vec<Effect>> {
     Some(left)
 }
 
-/// Run the geometry effects of `n`, type or a symbol instance that print outlines, on `art`, the group of
-/// its flat art, and return the effects of `n` that are left for the group. As on the canvas, they
-/// run before a plane takes the art, and those after a 3D effect of `n` are left with it. The live
-/// objects in the art are evaluated first. `reserve` is charged for what they make while it is generated,
-/// for the copies that the effects ask for before they are made, and then for the other objects that the
-/// effects add. `None` once it refuses.
+/// Run the geometry effects of `n` on its flat `art` and return the effects left for the group. `n` is
+/// type, a symbol instance, or the group print makes of a blend. Effects run before projection, and
+/// those after a 3D effect of `n` stay with it. When no geometry effect runs, nothing is evaluated.
+/// Otherwise, live objects are evaluated first. `reserve` is charged for their generated art, the
+/// requested copies before they are made, and any other objects the effects add. If reshaping is
+/// incomplete, keep the original effects. Return `None` if `reserve` refuses, possibly after changing `art`.
 pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve: &dyn Fn(usize) -> bool) -> Option<Vec<Effect>> {
     let effects = &n.appearance.effects;
     let solid = three_d_at(n);
@@ -8729,7 +8738,7 @@ pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve
     }
     let mut flat = Node::clone(art);
     flat.appearance.effects.clear();
-    let mut copied = copied_count_of(&flat, true, true);
+    let mut copied = (before as u64).saturating_add(flat_copy_growth(&flat, false));
     if own_transform_copies(&source) > 1 {
         copied = copied_art_nodes_counting(&source, &flat, copied, true);
     }
@@ -8737,7 +8746,7 @@ pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve
     if !charge(copies) {
         return None;
     }
-    let Some(mut made) = flat_art_reshaped(doc, &source, flat) else { return Some(effects.clone()) };
+    let Ok(Some(mut made)) = crate::try_whole_effects(|| flat_art_reshaped(doc, &source, flat)) else { return Some(effects.clone()) };
     if !charge(crate::group::objects_with_copies(&made).saturating_sub(before).saturating_sub(copies)) {
         return None;
     }
@@ -8749,26 +8758,56 @@ pub fn run_effects_on_flat_art(doc: &Document, n: &Node, art: &mut Node, reserve
     }
 }
 
+/// Count the copies the flat pass adds when it draws the effects of paths and groups.
+fn flat_copy_growth(n: &Node, clipping: bool) -> u64 {
+    if crate::live::makes_solid(n) {
+        return 0;
+    }
+    let growth = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        flat_members(n, clipping).fold(0u64, |sum, (_, c, clipping)| sum.saturating_add(flat_copy_growth(c, clipping)))
+    } else if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+        0
+    } else {
+        return 0;
+    };
+    if own_transform_copies(n) <= 1 {
+        return growth;
+    }
+    let before = crate::group::objects_with_copies(n) as u64;
+    copied_art_nodes_counting(n, n, before.saturating_add(growth), true).saturating_sub(before)
+}
+
 /// `flat`, the group of the flat art of `n` without effects, reshaped by the geometry effects of `n` and
 /// with the effects that are left. The copies of a Transform effect have the raster effects before it only
 /// where those of `n` have ([`copied_raster_at`]). The effects of type measure its letters without the
 /// inline graphics between them. `None` when nothing reshapes it.
 fn flat_art_reshaped(doc: &Document, n: &Node, mut flat: Node) -> Option<Node> {
-    let copied_raster = copied_raster_at(n);
+    if let Some(t) = copied_raster_at(n) {
+        let source = unprojected(n);
+        let outlined = |s: &Node| match s.kind {
+            NodeKind::Text(_) => Some(flat_type_reshaped(doc, s, flat.clone())),
+            _ => flat_instance_reshaped(doc, s, flat.clone()),
+        };
+        return copied_raster_art(Some(doc), source.as_ref().unwrap_or(n), t, (false, false), &outlined, None).map(|(art, _)| art);
+    }
     if matches!(n.kind, NodeKind::Text(_)) {
-        if let Some(t) = copied_raster {
-            let source = unprojected(n);
-            let outlined = |s: &Node| Some(flat_type_reshaped(doc, s, flat.clone()));
-            return copied_raster_art(Some(doc), source.as_ref().unwrap_or(n), t, (false, false), &outlined, None).map(|(art, _)| art);
-        }
         return Some(flat_type_reshaped(doc, n, flat).0);
     }
-    // The 3D effects in the art run after these effects, as on the page.
-    if !matches!(n.kind, NodeKind::SymbolInstance { .. }) || copied_raster.is_some() {
-        flat.appearance.effects = n.appearance.effects.clone();
-        return crate::group::keeping_three_d_members(|| crate::group::evaluate_container(Some(doc), &flat));
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return flat_instance_reshaped(doc, n, flat).map(|(art, _)| art);
     }
+    // The 3D effects in the art run after these effects, as on the page.
+    flat.appearance.effects = n.appearance.effects.clone();
+    crate::group::keeping_three_d_members(|| crate::group::evaluate_container(Some(doc), &flat))
+}
+
+/// Reshape flat symbol art with the instance's geometry effects and keep its remaining raster effects.
+fn flat_instance_reshaped(doc: &Document, n: &Node, mut flat: Node) -> Option<(Node, crate::Carry)> {
     let mut effects = n.appearance.effects.clone();
+    if geometry_effects(n).is_empty() {
+        flat.appearance.effects = crate::raster::on_art(&effects, n.id.0);
+        return Some((flat, crate::Carry::default()));
+    }
     // The hidden effects keep the places of the others, by which `Carry` names them.
     flat.appearance.effects = effects.iter().map(|e| Effect { visible: e.visible && is_geometry(&e.id), ..e.clone() }).collect();
     let evaluate = || crate::group::evaluate_container_carrying(Some(doc), &flat, None, crate::draws, false);
@@ -8776,7 +8815,7 @@ fn flat_art_reshaped(doc: &Document, n: &Node, mut flat: Node) -> Option<Node> {
     // The raster effects follow only the Transform effects that ran.
     carry.hide_skipped(&mut effects);
     flat.appearance.effects = crate::raster::on_art(&effects, n.id.0);
-    Some(flat)
+    Some((flat, carry))
 }
 
 /// Reshape flat type with its source's geometry effects and keep the remaining raster effects on the art.

@@ -1531,6 +1531,32 @@ mod tests {
         }
     }
 
+    /// Each copy of a projected symbol draws the repeat and carries its own shadow.
+    #[test]
+    fn a_plane_takes_repeats_in_symbol_copies_with_shadows() {
+        let mark = square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let art = Node::group(NodeId(40), vec![Arc::new(one_cell(mark))]);
+        let doc = doc_with_symbols(vec![("Art", art.clone())]);
+        let mut placed = instance(10, "Art");
+        placed.appearance.effects.extend([
+            vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true },
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 35, "copies": 1}), visible: true },
+        ]);
+        let draw = |n: &Node| crate::reshape(Some(&doc), n, Some(&art)).unwrap();
+        let flat = draw(&placed);
+        let drawn = draw(&on_plane(placed));
+        assert!(!live::subtree_has_live(&drawn), "every copy draws its repeat");
+        let copies = drawn.children().unwrap();
+        let flat_copies = flat.children().unwrap();
+        assert!(copies.len() > 1);
+        assert_eq!(copies.len(), flat_copies.len());
+        for (copy, sibling) in copies.iter().zip(flat_copies) {
+            assert!(copy.appearance.effects.iter().any(|e| e.visible && e.id == "stylize.dropShadow"));
+            assert!(far_side(copy) < far_side(sibling), "the plane moves each copy");
+        }
+        assert_drawn_alike(&drawn, &projected(flat), "copies on the plane");
+    }
+
     /// A live object that clips in the symbol of an instance in perspective clips on the plane. A hidden one,
     /// and one that the budget for live art refuses, stay live.
     #[test]
@@ -1563,6 +1589,55 @@ mod tests {
         let shown = Node::group(NodeId(40), vec![Arc::new(cell())]);
         assert!(!live::subtree_has_live(&draw(&shown)));
         assert!(live::subtree_has_live(&live::with_generation_budget(0, || draw(&shown))));
+    }
+
+    /// A nested clip group contributes only its clipping path when it shapes a clipping region.
+    #[test]
+    fn a_plane_skips_repeats_that_do_not_shape_a_nested_clip() {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let draw = |member| {
+            let art = Node::group(NodeId(40), vec![Arc::new(member)]);
+            crate::reshape(None, &on_plane(instance(10, "Art")), Some(&art)).unwrap()
+        };
+        let repeat = one_cell(square(31, look.clone()));
+        let make_clip = |repeat| {
+            let children = vec![Arc::new(square(32, look.clone())), Arc::new(repeat)];
+            Node::new(NodeId(41), NodeKind::Group { children, clip: true })
+        };
+        assert!(!live::subtree_has_live(&draw(make_clip(repeat.clone()))), "the visible repeat draws outside a clipping path");
+        for visible in [true, false] {
+            let mut repeat = repeat.clone();
+            repeat.visible = visible;
+            let art = clipping(make_clip(repeat));
+            assert!(live::subtree_has_live(&draw(art.clone())), "the clipped repeat stays live, visible: {visible}");
+            live::with_generation_budget(0, || {
+                let refusals = live::generation_refusals();
+                draw(art);
+                assert_eq!(live::generation_refusals(), refusals, "the clipped repeat takes no budget, visible: {visible}");
+            });
+        }
+    }
+
+    /// An incomplete flat effect stays for the flattener to handle.
+    #[test]
+    fn flat_art_keeps_effects_that_exceed_the_geometry_limit() {
+        let doc = Document::new(100.0, 100.0);
+        let mut placed = on_plane(instance(10, "Art"));
+        placed.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": 5}),
+            visible: true,
+        });
+        let mark = square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let original = Node::group(NodeId(40), vec![Arc::new(mark)]);
+        let mut full = original.clone();
+        let left = crate::reshape::run_effects_on_flat_art(&doc, &placed, &mut full, &|_| true).unwrap();
+        assert!(left.is_empty() && far_side(&full) > far_side(&original));
+
+        let mut limited = original.clone();
+        let left = vectorcraft_three_d::within_geometry_work(0, || crate::reshape::run_effects_on_flat_art(&doc, &placed, &mut limited, &|_| true));
+        assert_eq!(left.as_deref(), Some(placed.appearance.effects.as_slice()));
+        assert!(limited == original);
     }
 
     /// Type and a symbol instance in perspective with a 3D effect of their own draw the solid of their flat
