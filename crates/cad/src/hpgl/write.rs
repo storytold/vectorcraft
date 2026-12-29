@@ -118,6 +118,7 @@ const UNSORTED_INSIDE: &str = "the plot has too many paths to sort in full: the 
 const UNNESTED: &str = "the plot has too many paths to find in full which lie inside others: from the pen where that stopped, a path may be drawn before the paths inside it";
 const TOO_DEEP: &str = "symbols, blends, envelopes and repeats nested more than 8 deep were left out";
 const LIVE_LEFT_OUT: &str = "blends, envelopes and repeats make too many objects: the art past 4 million objects was left out";
+const FILES_LEFT_OUT: &str = "linked files with more than 4 million objects are not plotted";
 const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects: the instances past that were left out";
 
 /// The language written.
@@ -343,6 +344,12 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
             })
             .collect();
         plots.push((lines, warnings, off_page));
+    }
+    // A file with too many objects is not measured, so its art may lie on any plot.
+    if placed.shows_oversized(&doc.symbol_boxes().quick()) {
+        for (_, warnings, _) in &mut plots {
+            warn(warnings, FILES_LEFT_OUT);
+        }
     }
     let mut pen_warnings = vec![];
     let colors: Vec<[u8; 3]> = plots.iter().flat_map(|(lines, ..)| lines.iter().map(|(c, _)| *c)).collect();
@@ -630,6 +637,9 @@ struct Walk<'a> {
     off_page: bool,
     /// Art that would plot lies off all of `boards`.
     off_boards: bool,
+    /// Where the art lies that a symbol instance or live object without a measured box makes, while
+    /// that art is drawn ([`Walk::noted_art`]).
+    made: Option<Made>,
     /// Work spent comparing boxes and converting, flattening and testing outlines against `boards`.
     board_points: usize,
     /// The symbol art looked at, and what can still be copied, to see whether art that is left out would
@@ -691,6 +701,15 @@ struct Walk<'a> {
     effect_symbols: HashSet<String>,
 }
 
+/// Where art that would plot lies.
+#[derive(Clone, Copy, Default)]
+struct Made {
+    /// Some of it lies on one of [`Walk::boards`].
+    on: bool,
+    /// Some of it lies off all of them.
+    off: bool,
+}
+
 /// What a walk has spent of its limits, under the names [`Walk`] has for them.
 struct Spent {
     points: usize,
@@ -723,8 +742,9 @@ impl<'a> Walk<'a> {
             boards: vec![],
             off_page: false,
             off_boards: false,
+            made: None,
             board_points: 0,
-            seen_symbols: left_out::SeenSymbols::new(left_out::MAX_INSTANCE_COPIES),
+            seen_symbols: left_out::SeenSymbols::new(left_out::MAX_INSTANCE_COPIES).with_files(Rc::clone(&placed)),
             in_type: false,
             origin: None,
             tolerance,
@@ -868,7 +888,7 @@ impl<'a> Walk<'a> {
             self.note_raster_effects(n, true);
         }
         let before = self.runs.len();
-        self.art(n, cut);
+        self.noted_art(n, cut, skips);
         self.spreads.truncate(spreads);
         let plotted = self.runs.len() > before;
         if has_mask(n) && (!cut || plotted) {
@@ -879,7 +899,46 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard.
+    /// Draw the art of `n` ([`Walk::art`]). `measured`: its box measures all of that art
+    /// ([`Walk::unmeasured`]). A symbol instance or live object that is not measured is noted here, as one
+    /// object, when its art would plot and lies off every artboard.
+    fn noted_art(&mut self, n: &Node, unsure: bool, measured: bool) {
+        let makes_art = matches!(
+            n.kind,
+            NodeKind::SymbolInstance { .. }
+                | NodeKind::Blend { .. }
+                | NodeKind::Envelope { .. }
+                | NodeKind::Repeat(_)
+                | NodeKind::PlacedDocument(_)
+                | NodeKind::Intertwine { .. }
+        );
+        if measured || !makes_art || self.off_boards || !self.notes_off() || !self.looks_past_page() {
+            self.art(n, unsure);
+            return;
+        }
+        let before = self.runs.len();
+        self.made = Some(Made::default());
+        self.art(n, unsure);
+        let made = self.made.take().unwrap_or_default();
+        self.off_boards |= made.off && !made.on && self.runs.len() == before;
+    }
+
+    /// Note in [`Walk::made`] where `n`, whose box `b` is off the page, lies.
+    fn note_made(&mut self, n: &Node, b: Rect) {
+        let Some(mut made) = self.made else { return };
+        self.board_points = self.board_points.saturating_add(self.boards.len());
+        let on = self.board_points >= MAX_BOARD_POINTS || self.boards.iter().any(|board| self.lies_on(n, b, *board));
+        if on {
+            made.on = true;
+        } else if !made.off {
+            made.off = self.would_plot(n);
+        }
+        self.made = Some(made);
+    }
+
+    /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard. The
+    /// art of a placed file with too many objects to be drawn is not measured, so it does not count
+    /// ([`left_out::draws`]).
     fn note_off(&mut self, n: &Node, b: Rect) {
         if self.notes_off() {
             let copies = self.seen_symbols.left.get();
@@ -890,6 +949,7 @@ impl<'a> Walk<'a> {
                 self.off_boards = self.holds_art_off_boards(n, b);
                 self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
             }
+            self.note_made(n, b);
         }
     }
 
@@ -1119,6 +1179,16 @@ impl<'a> Walk<'a> {
         placed.art_in(n, Some(self.doc))
     }
 
+    /// The warning for live object or placed file `n` when it is left out before it is evaluated: once
+    /// the budget is spent, nothing more is evaluated, and a placed file that exceeds the entire budget
+    /// spends none of it, nor does an object that shows only such files.
+    fn over_budget(&self, n: &Node) -> Option<&'static str> {
+        if self.placed.only_oversized(&self.symbols, n) {
+            return Some(FILES_LEFT_OUT);
+        }
+        (self.generated >= max_generated()).then_some(LIVE_LEFT_OUT)
+    }
+
     /// Take the objects of `art`, which is about to be copied to measure it, off
     /// [`Walk::copies_left`]. `false` when it holds more than are left: neither it nor any later art
     /// is copied then.
@@ -1216,7 +1286,8 @@ impl<'a> Walk<'a> {
     /// a line that crosses. The plot draws none of this art, so the walk keeps no lines. When no line
     /// crosses, the plot takes the walk's warnings of what shows without one: images, inline graphics
     /// and the raster effects that draw where the art does not. The walk spends limits of its own. Art
-    /// that a limit keeps it from walking counts as crossing.
+    /// that a limit keeps it from walking counts as crossing, except for placed files with too many
+    /// objects to be drawn, which every plot leaves out.
     fn art_past_range(&mut self, n: &Node) -> bool {
         if self.range_walking {
             // Inside such a walk, the art gives its warnings to that walk.
@@ -1311,9 +1382,8 @@ impl<'a> Walk<'a> {
                     self.warn(TOO_DEEP);
                     return;
                 }
-                // Once the budget is spent, nothing more is evaluated.
-                if self.generated >= max_generated() {
-                    self.warn(LIVE_LEFT_OUT);
+                if let Some(why) = self.over_budget(n) {
+                    self.warn(why);
                     return;
                 }
                 let left = max_generated() - self.generated;
@@ -1593,6 +1663,10 @@ impl<'a> Walk<'a> {
         if !on_page && whole && !lines.is_empty() && self.range.is_none() && self.notes_off() {
             self.off_page = true;
             self.off_boards = self.off_boards || (self.looks_past_page() && !self.on_a_board(&lines));
+            if let Some(made) = self.made {
+                let on = self.on_a_board(&lines);
+                self.made = Some(Made { on: made.on || on, off: made.off || !on });
+            }
         }
     }
 
