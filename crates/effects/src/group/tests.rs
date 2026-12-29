@@ -4601,6 +4601,41 @@ fn shape_art_applies_the_effects_of_symbol_instances_first_within_its_symbol_art
     }
 }
 
+/// The calls that share a [`SymbolArtBudget`] count their symbol art together: art that fits alone is
+/// refused where the calls before it left too little room.
+#[test]
+fn shape_art_calls_share_a_symbol_art_budget() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let hook = |n: &Node| crate::outline_object(Some(&doc), n);
+    let group = |id: u64| with_effect(Node::group(NodeId(id), vec![Arc::new(instance_of(id + 1, "s"))]), offset_10());
+    let make = |id: u64, budget: &SymbolArtBudget| shape_art_with_raised_copies(Some(&doc), &group(id), Some(&hook), budget);
+    let budget = SymbolArtBudget::default();
+    make(30, &budget).unwrap();
+    let one = crate::SYMBOL_ART_MAX_NODES - budget.0.left();
+    assert!(one > 0, "the art of the instance is counted");
+    for (room, spent) in [(2 * one, false), (2 * one - 1, true)] {
+        let budget = SymbolArtBudget::default();
+        budget.0.restart_with(room);
+        let _ = make(30, &budget);
+        assert!(!budget.spent(), "room {room}: the first group fits");
+        let _ = make(40, &budget);
+        assert_eq!(budget.spent(), spent, "room {room}: the second group");
+    }
+}
+
+/// An empty group with the mark of an object's art gets no area from the effects of the group around it.
+#[test]
+fn shape_art_leaves_a_marked_empty_member_empty() {
+    let mut gone = Node::group(NodeId(31), vec![]);
+    gone.extras_mut().drawn_object = true;
+    let to_shape = effect("convertToShape.rectangle", serde_json::json!({"relative": true, "extraW": 0.0, "extraH": 0.0}));
+    let group = with_effect(Node::group(NodeId(30), vec![Arc::new(gone), Arc::new(square_at_100())]), to_shape);
+    let art = shape_art_with_raised_copies(None, &group, None, &SymbolArtBudget::default()).unwrap();
+    let [gone, square] = &art.children().unwrap()[..] else { panic!("two members") };
+    assert_eq!((gone.id, gone.extras().drawn_object, gone.children().map(Vec::len)), (NodeId(31), true, Some(0)));
+    assert!(square.geometric_bounds().is_some());
+}
+
 /// The boxes of the shapes that `n` takes part in a Pathfinder operation as in `doc`.
 fn leaf_boxes(doc: &Document, n: &Node) -> Vec<Rect> {
     let hook = |c: &Node| crate::outline_object(Some(doc), c);

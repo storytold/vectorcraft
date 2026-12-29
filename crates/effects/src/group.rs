@@ -1637,16 +1637,30 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// group's or symbol's art, a group of its pieces, whose swatches and patterns must be in `doc`
 /// (without one, pieces that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
-    let art = shape_art_with_raised_copies(doc, n, hook)?;
+    let art = shape_art_with_raised_copies(doc, n, hook, &SymbolArtBudget::default())?;
     Some(without_raised_copies(&art).into_owned())
 }
 
+/// A count of the symbol art that several [`shape_art_with_raised_copies`] calls make, toward one limit
+/// of [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects.
+#[derive(Debug, Default)]
+pub struct SymbolArtBudget(SymbolNodes);
+
+impl SymbolArtBudget {
+    /// Has some symbol art been left out for passing the limit?
+    pub fn spent(&self) -> bool {
+        self.0.spent()
+    }
+}
+
 /// [`shape_art`] with the marked copies of raised members ([`vectorcraft_doc::NodeExtras::raised_copy`]),
-/// which are no shapes and tell where a member is raised.
-pub fn shape_art_with_raised_copies(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
+/// which are no shapes and tell where a member is raised, and its symbol art counted in `budget`. An
+/// empty group in `n` with the mark of an object's art ([`vectorcraft_doc::NodeExtras::drawn_object`])
+/// stands for an object that its own effects leave nothing of, and stays empty.
+pub fn shape_art_with_raised_copies(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, budget: &SymbolArtBudget) -> Option<Node> {
     let _operand = OperandArt::enter();
     let _marks = MarkRaised::enter();
-    shape_art_in(doc, n, hook, &SymbolNodes::default())
+    shape_art_in(doc, n, hook, &budget.0)
 }
 
 /// [`shape_art`], with the symbol art given so far counted in `nodes`. The effects measure the marked

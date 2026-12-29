@@ -15180,7 +15180,15 @@ effects. Blends, envelopes and symbol instances inside it then take part as the 
 their opacity and blend mode to their shapes. A shape in it that its effects leave nothing of is an operand without area.
 The copies a Transform of a group or layer makes take part as the live effects make them: as separate shapes, or as one
 shape with the original, which can happen for a group whose only path has a single fill or stroke.
-Trap makes its traps from the shapes without those geometry effects.
+A shape that its own effects leave nothing of stays without area whatever effects the groups around it have, also a
+Convert to Shape effect. The symbol instances in a selected object with geometry effects can hold 262,144 objects
+together, as on the canvas; past that the operation reports an error that ends in "select fewer objects" and leaves the
+art unchanged. Trap also takes the paths, compound paths and type in the group as those effects show them, with the
+copies of a Transform, but no symbol instance, blend or envelope, as without the effects. For a member that is
+selected without its group, it takes the shapes that keep the style of that member; an area that a Pathfinder effect
+gives the style of another member is that member's. Its traps inside a
+group with a Transform effect are the exception: they are made from the shapes without the effect, which moves the traps
+with the members.
 Type takes part with its inline graphics. In a Shape Mode the letters and the graphics are one shape in the style of
 the type; the graphics of type whose own Pathfinder effect combines its letters are shapes of their own there. In
 Divide, Trim, Merge, Crop and Outline the art of each graphic is in front of the letters as shapes with their own fills
@@ -15193,9 +15201,12 @@ stacking order where cutting its pieces by those areas is too complex, and the r
 raised objects may not be in front.
 The panel turns on its Shape Modes, Trap and Repeat by the number of shapes that take part: hidden objects among several
 selected ones, objects that hold only hidden art, and a path, compound path or type that clips a group do not count. The
-clipping path of a clipping layer with a live Pathfinder effect counts, as the effect takes it. Except for Trap, a path
-that a group's Transform copies into separate shapes counts as two, and so does a live object that it copies; a symbol
-instance in a group with geometry effects counts as the shapes of its symbol.
+clipping path of a clipping layer with a live Pathfinder effect counts, as the effect takes it. A path that a group's
+Transform copies into separate shapes counts as two. For Trap, this applies when traps stay outside that group or a
+group around it, including when a member is selected on its own. Where traps go inside the transformed group, the
+count uses the members before the effect. In reshaped art, Trap counts paths, compound paths and the letters of type,
+leaving out symbol instances, blends and envelopes. For the other operations a live object that a group's Transform
+copies counts as two, and a symbol instance in a group with geometry effects counts as the shapes of its symbol.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to
 it. A selected object that is hidden, that is inside a hidden group or layer, or that shows nothing
@@ -15214,8 +15225,11 @@ opacity apply to them. The same goes for a clipping layer, and for a group or la
 opacity mask, isolated blending, raster effects or a Transform effect. The traps inside a clip group or clipping layer
 are made from the whole shapes in it, whatever else is selected, so they still fit after an edit of the clipping path.
 The command then makes one group of traps in each
-such place, and `ids` lists them back to front. A trap between art inside such a group and art outside it goes above
-both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
+such place, and `ids` lists them back to front. The copies that the Transform effect of a group with
+traps inside it makes get no traps between one another, only with art outside the group; those of a group whose traps go
+above it do. The geometry effects of a top-level layer move its traps with the
+layer, so traps between it and another layer follow its shapes without those effects.
+A trap between art inside such a group and art outside it goes above both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
 shape's own opacity does not change the trap.
 
 A trap of one solid color into another only adds ink to the art it is made from. Where the color it lies on is CMYK or
@@ -15234,7 +15248,8 @@ other edge, it fails with "no edges of different colours meet".
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
 have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping
-path. Their traps go above them, which ends isolation mode when such a group is isolated. When the topmost selected object is in a top-level layer that clips or has one of the
+path. Their traps go above them, which ends isolation mode when such a group is isolated, and follow the shapes as the
+geometry effects of the group show them. When the topmost selected object is in a top-level layer that clips or has one of the
 other settings above, a trap in the area of art in another layer goes in the layer of that art. Clipping paths and the
 source shapes of a Shaper Group make no traps, also when they are selected themselves; when such a shape is the topmost
 selected object, the traps that would go above it go above the group around it. Traps that go inside another group stay
