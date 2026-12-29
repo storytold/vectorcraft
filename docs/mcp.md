@@ -24213,7 +24213,23 @@ inside a blend (a mesh whose every point is at 0% opacity draws nothing). An env
 type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
 Clipping masks cut the art they clip, and the art is cut at the artboard's edges. Hidden and non-printing layers,
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a
-warning. Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
+warning. A stroked path in an envelope is its distorted center line too, also with `distortAppearance` on. The one
+exception is an envelope in a placed document that another envelope holds: its strokes are drawn as their outlines.
+A placed file is plotted with the effects in its art, and with all its art on the artboard, also the art past the box
+that the file was placed by.
+
+A plot without lines gives the warning `the plot is empty`, or `the plot of artboard 2 is empty` in a document with more
+than one artboard. The warning names what the plot leaves out: art off the artboard, hidden or non-printing art (art at
+0% opacity included), and paths and type with no visible fill or stroke. A plot with lines gives the warning
+`the plot leaves out …` with the same reasons, where art counts as off the artboard only when it lies off every artboard
+of the document. Guides, template layers, clipping paths, empty type and paths without a length are not counted. The art
+of a symbol instance, live object or placed file counts as one object, and so does the art under a clipping mask, which counts as off the
+artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, nor
+is a symbol instance or placed file off every artboard whose art has effects that change its shape when other art is
+plotted, and in a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
+symbol instances with a stain or other changes of their own stops after 100,000 objects of their symbols' art.
+
+Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
 center with `origin: "center"`, rounded to whole units, as the HP-GL/2 and HP RTL Reference Guide defines them
 ([book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146);
 the [vendor's support page](https://support.hp.com/sg-en/document/c01121263) names it as the language reference).
@@ -24239,7 +24255,9 @@ These defaults, the 255-pen limit and the rules for pen numbers, colors and the 
 VectorCraft's own.
 
 `hpglVersion: "hpgl"` (the default) writes `IN;`, then for each pen `PU;SP<n>;` and each path `PUx,y;PDx,y,…;`, and
-ends with `PU;SP0;`. `"hpgl2"` also writes the palette (`NP` and a `PC` color for each pen) and draws each pen's
+ends with `PU;SP0;`. A path with more moves than fit in 255 bytes takes several `PD` instructions in a row, each at most
+255 bytes long, and draws the same unbroken line. The language sets no limit on the length of a `PD` instruction, but some
+readers cut long ones short; the 255 bytes are VectorCraft's own. `"hpgl2"` also writes the palette (`NP` and a `PC` color for each pen) and draws each pen's
 paths as one encoded polyline (`PE`, base 64), which takes fewer bytes than the same moves as text. An `"hpgl"` plot
 with a coordinate outside −32,768 to 32,767 units (about 82 cm from the origin, the range of 16-bit numbers) is written
 as it is, with a warning that older devices may not read it; this check is VectorCraft's own. `warnings` names

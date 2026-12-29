@@ -362,6 +362,34 @@ fn export_writes_a_plot_of_one_artboard_or_each() {
     assert!(s.execute("document.export", &json!({"format": "hpgl", "artboards": [0, 1]})).is_err());
 }
 
+/// The export warns when a plot is empty or leaves art out, and says why. Art on another artboard is
+/// no reason to warn about a plot that draws lines.
+#[test]
+fn export_warns_about_an_empty_plot_and_about_art_it_leaves_out() {
+    let mut s = two_boards();
+    let export = |s: &mut Session, p: Value| -> Vec<String> {
+        let mut p = p;
+        p["format"] = json!("hpgl");
+        serde_json::from_value(s.execute("document.export", &p).unwrap()["warnings"].clone()).unwrap()
+    };
+    assert_eq!(export(&mut s, json!({})), Vec::<String>::new());
+    assert_eq!(export(&mut s, json!({"useArtboards": true})), Vec::<String>::new());
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    let on = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    s.execute("paint.setStroke", &json!({"ids": [on], "color": "#000000"})).unwrap();
+    assert_eq!(export(&mut s, json!({"useArtboards": true})), ["the plot of artboard 2 is empty: it leaves out art off the artboard"]);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 500, "width": 30, "height": 30})).unwrap();
+    assert_eq!(export(&mut s, json!({})), ["the plot leaves out art off the artboard"]);
+    let bare = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
+    s.execute("paint.setStroke", &json!({"ids": [bare], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [bare], "none": true})).unwrap();
+    s.execute("object.hide", &json!({"ids": [on]})).unwrap();
+    let all = "art off the artboard, hidden or non-printing art and art with no visible fill or stroke";
+    assert_eq!(export(&mut s, json!({"artboard": 0})), [format!("the plot of artboard 1 is empty: it leaves out {all}")]);
+}
+
 /// A plot read back opens with the same squares: as wide as the art drew them, a point at most
 /// apart from the 30 pt sides plus the 0.35 mm pen.
 #[test]
