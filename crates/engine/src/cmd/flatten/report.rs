@@ -8,7 +8,7 @@ use super::{
     Document, FlattenOptions, FlattenReport, Highlight, Node, NodeId, Overprints, Result, Session, Value, bad, named_ids, outermost, roots_of,
     switch_or, targets,
 };
-use crate::cmd::text_param;
+use crate::cmd::recorded_text;
 
 /// The top-level objects among `ids` (or the selection), in paint order: a layer with transparency
 /// of its own is one object ([`flattens_whole`]), other layers stand for their contents, those of
@@ -70,7 +70,7 @@ impl Session {
         const C: &str = "flattener.preview";
         let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
         let mut o = self.flatten_options(p).map_err(|m| bad(C, m))?;
-        if let Some(v) = text_param(p, "overprints", C)? {
+        if let Some(v) = recorded_text(p, "overprints", C)? {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
             o.discards_overprints = o.preserve_overprints && ov == Overprints::Discard;
             o.preserve_overprints = ov == Overprints::Preserve;
@@ -79,6 +79,7 @@ impl Session {
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
         // document flattens as an export flattens it, without its template layers.
         o.in_layers = named_ids(p)?.is_some();
+        o.prints_overprints = o.preserve_overprints && !o.in_layers;
         let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
             let (targets, groups, art) = match o.in_layers {
                 true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
@@ -97,7 +98,7 @@ impl Session {
 
 pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "flattener.preview";
-    let h = match text_param(p, "highlight", C)? {
+    let h = match recorded_text(p, "highlight", C)? {
         Some(v) => Highlight::parse(v).ok_or_else(|| bad(C, format!("unknown highlight `{v}`")))?,
         None => Highlight::None,
     };
