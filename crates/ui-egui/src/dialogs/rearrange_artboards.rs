@@ -590,6 +590,9 @@ mod tests {
     #[test]
     fn rearrange_spacing_stays_in_the_commands_range() {
         let mut app = app(3);
+        // The widest spacing moves artboards past the edge of a bounded canvas, which the command refuses.
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        let before = origins(&app);
         app.ui.rearrange_artboards_spacing = json!(250_000);
         open_from_menu(&mut app);
         assert_eq!(fields(&app)["spacing"], json!(MAX_SPACING));
@@ -599,6 +602,7 @@ mod tests {
         assert_eq!(fields(&app)["spacing"], json!(MAX_SPACING));
         set(&app, &[("spacing", json!(-MAX_SPACING))]).unwrap();
         ok(&mut app);
+        assert_ne!(origins(&app), before, "the command ran");
         assert_eq!(app.ui.rearrange_artboards_spacing, json!(-MAX_SPACING));
     }
 
