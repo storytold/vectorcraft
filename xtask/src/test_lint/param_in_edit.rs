@@ -7,8 +7,10 @@
 //!
 //! In the code of the engine that ships, the rule reads the closures, written in place or in a local, that
 //! are given to a method `edit` or `edit_…`, other than those in [`NO_EDIT`], or to a function in
-//! [`EDITS`]. The params are a `&Value` parameter of the function around the closure, a local that holds one
-//! or its clone, or a local that is called like one or `params` and made from one. The rule reports
+//! [`EDITS`]. The params are a `&Value` parameter of the function around the closure, a local that borrows or
+//! clones one, or a local called like one or `params` that a function makes from one. A function whose name
+//! ends in `_param`, `_params` or `_or`, or starts with `parse` or `checked`, gives a checked value. The rule
+//! reports
 //!
 //! - a call that gets the params themselves as an argument, and
 //! - a chain that starts at the params (`p.get("rows").and_then(Value::as_f64).ok_or(…)`),
@@ -22,12 +24,10 @@ use super::loops::shipped;
 use super::{File, Hit, Rule, angle_end, calls_at, closure_body_start, closure_params_end, contains, enclosing_open, is_ident, matching};
 use super::{name_at, norm, skip_turbofish, skip_ws, split_args, turbofish_head, words};
 
-/// The functions that run their closure after typing has ended. `edit_counted`, and the functions that call
-/// it, such as `appearance::edit_items` and `typepath::edit`, run theirs on a copy of the document before
-/// that, so a refusal there leaves the typing in progress. `edit` is the one of the freeform commands.
-const EDITS: [&str; 11] = [
-    "edit",
-    "edit_characters",
+/// The functions that run their closure after typing has ended. Functions that check their closure
+/// while typing, such as `edit_counted`, `edit_characters` and their callers, leave typing in progress
+/// when the closure refuses.
+const EDITS: [&str; 9] = [
     "edit_if_changed",
     "edit_if_nodes_changed",
     "edit_out",
@@ -47,12 +47,12 @@ const NO_EDIT: [&str; 2] = ["edit_attrs", "edit_effect"];
 const PREDICATES: [&str; 10] =
     [".all", ".any", ".filter", ".find", ".is_none_or", ".is_some_and", ".position", ".retain", ".skip_while", ".take_while"];
 
-/// Whether the call of `name` at `at` runs its closure after typing has ended.
-fn ends_typing(m: &[u8], at: usize, name: &str, method: bool) -> bool {
+/// Whether the call of `name` runs its closure after typing has ended.
+fn ends_typing(name: &str, method: bool) -> bool {
     if method {
         return name == "edit" || name.starts_with("edit_") && !NO_EDIT.contains(&name);
     }
-    EDITS.contains(&name) && !(name == "edit" && m[path_start(m, at)..at].ends_with(b"typepath::"))
+    EDITS.contains(&name)
 }
 
 /// Finds the params that a command reads, and can refuse, inside its edit.
@@ -66,7 +66,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let all = callables(m);
     let mut found = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
-        if !ends_typing(m, at, &name, method) {
+        if !ends_typing(&name, method) {
             continue;
         }
         let Some(params) = params_around(m, &all, at) else { continue };
@@ -118,8 +118,8 @@ struct Params {
     names: Vec<String>,
 }
 
-/// The params at `at`, with the names that can stand for them: the `&Value` parameters of the function, the
-/// locals that hold them or a copy, and `params`, which a local that a call makes from them is called.
+/// The params at `at`, with the names of the locals that can hold the JSON: those that borrow or clone it, and
+/// `params`. Another local that a call makes from the params (`let ids = targets(s, p)?`) has another value.
 fn params_around(m: &[u8], all: &[Callable], at: usize) -> Option<Params> {
     let (index, function) =
         all.iter().enumerate().filter(|(_, c)| c.scope.is_none() && c.body.0 < at && at < c.body.1).max_by_key(|(_, c)| c.body.0)?;
@@ -141,15 +141,33 @@ fn params_around(m: &[u8], all: &[Callable], at: usize) -> Option<Params> {
     let mut names = original.clone();
     names.push("params".to_owned());
     for (name, value) in words(m, b"let", function.body.0, at).into_iter().filter_map(|at| plain_let(m, at)) {
-        let (from, to) = unborrowed(m, value);
-        let value = norm(&m[from..to]);
-        if names.iter().any(|known| known == value.strip_suffix(".clone()").unwrap_or(&value)) {
+        if held_name(m, value).is_some_and(|(from, to)| names.iter().any(|known| known.as_bytes() == &m[from..to])) {
             names.push(name);
         }
     }
     names.sort_unstable();
     names.dedup();
     Some(Params { function: index, original, names })
+}
+
+/// The names whose JSON an initializer can carry through to its result.
+fn param_inputs(m: &[u8], value: Span) -> Vec<Span> {
+    let (from, to) = unborrowed(m, value);
+    let call = calls_at(m, from, to).into_iter().find(|(at, name, method)| !method && !name.ends_with('!') && path_start(m, *at) == from);
+    if let Some((at, name, _)) = call {
+        if ["_param", "_params", "_or"].iter().any(|&suffix| name.ends_with(suffix)) || name.starts_with("parse") || name.starts_with("checked") {
+            return vec![];
+        }
+        return arguments(m, at).into_iter().map(|arg| unborrowed(m, arg)).collect();
+    }
+    held_name(m, value).into_iter().collect()
+}
+
+/// The name that `value` borrows or clones.
+fn held_name(m: &[u8], value: Span) -> Option<Span> {
+    let (from, to) = unborrowed(m, value);
+    let (_, end) = name_at(m, from);
+    (from < end && end <= to && (end == to || norm(&m[end..to]) == ".clone()")).then_some((from, end))
 }
 
 /// Where the inline closure and its parameter list start.
@@ -169,8 +187,12 @@ fn closure(m: &[u8], all: &[Callable], argument: Span, call: usize) -> Option<(u
         return Some((from, (closure_body_start(m, close, to), to)));
     }
     let (from, to) = unborrowed(m, argument);
-    let held = |c: &&Callable| c.name.as_bytes() == &m[from..to] && c.scope.is_some_and(|(from, to)| from <= call && call < to);
-    let local = all.iter().filter(held).max_by_key(|c| c.span.0)?;
+    if from == to || name_at(m, from).1 != to {
+        return None;
+    }
+    let name = std::str::from_utf8(&m[from..to]).ok()?;
+    let (bound, Some(Source::Let(_))) = binding(m, all, name, call)? else { return None };
+    let local = all.iter().find(|c| c.span.0 == bound && c.scope.is_some())?;
     let end = local.body.1 + 1;
     Some((local.span.0, (closure_body_start(m, local.body.0, end), end)))
 }
@@ -197,12 +219,8 @@ fn refusals(m: &[u8], all: &[Callable], params: &Params, start: usize, body: Spa
 fn is_given(m: &[u8], all: &[Callable], params: &Params, name: &str, at: usize, start: usize) -> bool {
     match binding(m, all, name, at).filter(|&(from, _)| from < start) {
         Some((_, Some(Source::Param(own, _)))) => own == params.function && params.original.iter().any(|param| param == name),
-        Some((bound, Some(Source::Let((from, to))))) => params.names.iter().any(|name| {
-            words(m, name.as_bytes(), from, to).into_iter().any(|at| {
-                // A field such as `effect.params` has its own value.
-                let before = m[..at].trim_ascii_end();
-                !before.ends_with(b".") && !before.ends_with(b"::") && is_given(m, all, params, name, at, bound)
-            })
+        Some((bound, Some(Source::Let(value)))) => param_inputs(m, value).into_iter().any(|(from, to)| {
+            name_at(m, from).1 == to && std::str::from_utf8(&m[from..to]).is_ok_and(|name| is_given(m, all, params, name, from, bound))
         }),
         _ => false,
     }
@@ -256,8 +274,15 @@ fn refuses(m: &[u8], all: &[Callable], expression: Span, body: Span) -> Option<u
     let end = leaves(m, expression, (closure_body_start(m, *list, close + 1), close + 1))?;
     let (from, to) = (*scope)?;
     let is_run = |at: usize| {
+        let head = m[..at].trim_ascii_end();
+        if head.ends_with(b"::")
+            || head.ends_with(b".") && !head.ends_with(b"..")
+            || !matches!(binding(m, all, name, at), Some((bound, Some(Source::Let(_)))) if bound == span.0)
+        {
+            return false;
+        }
         let after = at + name.len();
-        let open = skip_ws(m, after);
+        let open = skip_turbofish(m, skip_ws(m, after));
         runs(if m.get(open) == Some(&b'(') { matching(m, open).map(|close| (at, close + 1)) } else { runner((at, after)) })
     };
     words(m, name.as_bytes(), from, to.min(body.1)).into_iter().any(is_run).then_some(end)
@@ -291,6 +316,8 @@ enum Failure {
     Error,
     /// A missing value, which refuses nothing before `ok_or`.
     Missing,
+    /// An optional result, whose error can leave through `transpose`.
+    OptionalError,
     /// The outcome of a fallback, which an `ok_or` after it shows to be an optional value.
     Fallback,
 }
@@ -317,10 +344,13 @@ fn method_failure(name: &[u8], failure: Failure) -> Option<Failure> {
     match name {
         b"get" | b"get_mut" | b"as_array" | b"as_array_mut" | b"as_bool" | b"as_f64" | b"as_i64" | b"as_null" | b"as_number" | b"as_object"
         | b"as_object_mut" | b"as_str" | b"as_u64" | b"pointer" | b"pointer_mut" => Some(Failure::Missing),
+        b"map" | b"and_then" if failure == Failure::Missing => Some(Failure::OptionalError),
+        b"transpose" if failure == Failure::OptionalError => Some(Failure::Error),
+        b"transpose" if failure == Failure::Error => Some(Failure::OptionalError),
         b"ok" => (failure != Failure::Fallback).then_some(Failure::Missing),
         b"ok_or" | b"ok_or_else" => Some(Failure::Error),
         // An Option fallback can still leave the value missing. A Result fallback replaces the error.
-        b"or" | b"or_else" if failure != Failure::Missing => Some(Failure::Fallback),
+        b"or" | b"or_else" if failure == Failure::Error => Some(Failure::Fallback),
         b"err" | b"expect" | b"expect_err" | b"into_err" | b"into_ok" | b"is_err" | b"is_err_and" | b"is_none" | b"is_none_or" | b"is_ok"
         | b"is_ok_and" | b"is_some" | b"is_some_and" | b"map_or" | b"map_or_else" | b"map_or_default" | b"unwrap" | b"unwrap_err" | b"unwrap_or"
         | b"unwrap_or_default" | b"unwrap_or_else" | b"unwrap_unchecked" => None,
@@ -354,7 +384,31 @@ fn is_last(m: &[u8], mut end: usize, mut failure: Failure, body: Span) -> Option
         if end != outer {
             last = end - 1;
         }
+        if m.get(skip_ws(m, end)) == Some(&b';') && returned_block(m, body.0, outer - 1) {
+            return (failure == Failure::Error).then_some(last);
+        }
     }
+}
+
+/// Whether the brace at `close` ends a returned block, `if` or `match`.
+fn returned_block(m: &[u8], from: usize, close: usize) -> bool {
+    words(m, b"return", from, close).into_iter().any(|at| {
+        let start = skip_ws(m, at + "return".len());
+        if m[start] != b'{' && ![b"if".as_slice(), b"match".as_slice()].iter().any(|kw| starts_word(m, start, kw)) {
+            return false;
+        }
+        let Some(first) = block_after(m, start, close) else { return false };
+        let mut end = first;
+        while end < close && starts_word(m, skip_ws(m, end + 1), b"else") {
+            let Some(next) = block_after(m, end + 1, close) else { return false };
+            end = next;
+        }
+        end == close
+    })
+}
+
+fn starts_word(m: &[u8], at: usize, word: &[u8]) -> bool {
+    m[at..].strip_prefix(word).is_some_and(|rest| !rest.first().is_some_and(|&c| is_ident(c)))
 }
 
 /// Whether a block that is the body of an arm of a `match` ends right before `end`.
@@ -397,6 +451,8 @@ mod tests {
             "s.edit(\"Grid\", |d, _| {\ngrid_count(p, \"rows\", C).map_err(|e| bad(C, e))?;\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nsuper::point_fields(d, &p, C)?;\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").and_then(Value::as_u64).ok_or_else(|| bad(C, \"rows\"))?;\nOk(rows)\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").map(parse_rows).transpose()?;\nOk(rows)\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").and_then(optional_rows).transpose()?;\nOk(rows)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nreturn set_rows(d, p);\n})?;",
             "s.edit(\"Grid\", |d, _| {\nset_rows(d, p)\n})?;",
             "s.edit(\"Grid\", |d, _| -> std::result::Result<(), EngineError> {\nset_rows(d, p)\n})?;",
@@ -406,8 +462,6 @@ mod tests {
             "s.edit(\"Grid\",\n|d, _| grid::set_rows::<Vec<u8>>(d, p))?;",
             "s.edit(\"Grid\",\nmove |d, _| set_rows(d, p))?;",
             "s.edit_with_mesh_transforms(\"Grid\", |d, _, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
-            "edit(s, p, C, |f, sp| {\npoint_fields(p, f, sp)?;\nOk(())\n})?;",
-            "super::gradient::edit_characters(s, stroke, |paint, b| {\nset_rows(paint, p)?;\nOk(true)\n})?;",
             "join_step(s, \"Join\", &ids, |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
             // A closure in a local, and params that a local holds.
             "let rows = |d: &mut Document, _: &mut Selection| {\nset_rows(d, p)?;\nOk(())\n};\ns.edit(\"Grid\", rows)?;",
@@ -415,6 +469,7 @@ mod tests {
             "let given = p.clone(); s.edit(\"Grid\", |d, _| {\nset_rows(d, &given)?;\nOk(())\n})?;",
             "let p = &with_frame(p)?; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
             "let q = p.clone(); let p = &q; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
+            "let linked = link_stops(&s.doc()?.doc, p).map_err(|e| bad(C, e))?; let linked = link_stop_edit(d, linked)?; let p = &linked; s.edit(\"Grid\", |d, _| {\nset_rows(d, p)?;\nOk(())\n})?;",
             // A missing value becomes an error again.
             "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").and_then(Value::as_u64).or(p.get(\"count\").and_then(Value::as_u64)).ok_or_else(|| bad(C, \"rows\"))?;\nd.set(rows)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet rows = p.get(\"rows\").or_else(|| p.get(\"count\")).ok_or(MISSING)?;\nd.set(rows)\n})?;",
@@ -428,11 +483,16 @@ mod tests {
             "s.edit(\"Grid\", |d, _| { let result = match kind {\nKind::Rows => set_rows(d, p),\nKind::Other => Ok(()),\n}.map_err(|e| bad(C, e))?; Ok(result) })?;",
             "s.edit(\"Grid\", |d, _| { let result = if all {\nset_rows(d, p)\n} else { Ok(()) }.map_err(|e| bad(C, e))?; Ok(result) })?;",
             "s.edit(\"Grid\", |d, _| { let result = {\nset_rows(d, p)\n}.map_err(|e| bad(C, e))?; Ok(result) })?;",
+            "s.edit(\"Grid\", |d, _| { return if all {\nset_rows(d, p)\n} else { Ok(()) }; })?;",
+            "s.edit(\"Grid\", |d, _| { return if one { Ok(()) } else {\nset_rows(d, p)\n}; })?;",
+            "s.edit(\"Grid\", |d, _| { return match kind {\nKind::Rows => set_rows(d, p),\nKind::Other => Ok(()),\n}; })?;",
+            "s.edit(\"Grid\", |d, _| { return {\nset_rows(d, p)\n}; })?;",
             // In a closure inside the one of the edit.
             "s.edit(\"Grid\", |d, _| {\nids.iter().try_for_each(|id| { set_rows(d, id, p)?; Ok(()) })\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet rows = ids.iter().map(|id| rows_of(id, p)).collect::<Result<Vec<_>>>()?;\nOk(rows)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet row = |id| rows_of(id, p);\nrow(first)?;\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet row = |id| rows_of(id, p);\nids.iter().try_for_each(row)\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet check = || validate(p);\n{ let check = || Ok(()); check()?; }\ncheck()?; Ok(())\n})?;",
         ] {
             assert_eq!(in_command(body), [2], "{body}");
         }
@@ -444,6 +504,7 @@ mod tests {
             "let rows = number_or(p, \"rows\", 1.0, C)?;\ns.edit(\"Grid\", |d, _| set_rows(d, rows))?;",
             "s.edit(label(p)?, |d, _| Ok(()))?;",
             "s.edit(label(p)?, |d, _| -> std::result::Result<(), EngineError> { set_rows(d, rows) })?;",
+            "s.edit(\"Grid\", |d, _| {\nreturn p.get(\"rows\").map(Value::as_u64);\n})?;",
             "s.edit(\"Grid\", |d, _| {\nif let Some(v) = p.get(\"on\").and_then(Value::as_bool) {\nd.on = v;\n}\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\napply_options(d, p);\nlet on = str_param(p, \"on\").is_some();\nlast(d, on)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nd.params = json!(p);\nOk(Some(p))\n})?;",
@@ -452,14 +513,24 @@ mod tests {
             "s.edit(\"Grid\", |d, _| {\nfor (p, rule) in parts {\nclipped(p, rule)?;\n}\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet p = d.parent(id);\nd.remove(p)?;\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nids.iter().try_for_each(|p| d.remove(p))?;\nd.p.remove(self.p)?;\nOk(())\n})?;",
+            "let ids = super::targets(s, p)?;\ns.edit(\"Grid\", |d, _| {\nd.wrap(&ids)?;\nOk(())\n})?;",
             "let params = effect.params.clone();\ns.edit(\"Grid\", |d, _| {\nd.add(&params)?;\nOk(())\n})?;",
             "let params = &effect.params;\ns.edit(\"Grid\", |d, _| {\nd.add(params)?;\nOk(())\n})?;",
             "let p = &effect.params; let params = &p;\ns.edit(\"Grid\", |d, _| {\nd.add(params)?;\nOk(())\n})?;",
+            "let params = checked_ids_param(s, p, \"ids\", C)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
+            "let params = row_param(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
+            "let params = row_params(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
+            "let params = number_or(p, \"rows\", 1, C)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
+            "let params = parse_rows(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
+            "let params = checked_rows(p)?;\ns.edit(\"Grid\", |d, _| set_rows(d, &params))?;",
             // An error that stays inside the edit, and a branch whose value is not the one of the closure.
             "s.edit(\"Grid\", |d, _| {\nlet row = || -> Result<u64> { Ok(count(p)?) };\nd.rows = row().unwrap_or(1);\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nd.rows = Some(1).map(|n| count(p, n)).and_then(Result::ok).unwrap_or(1);\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nids.iter().filter(|id| names(p, id)).try_for_each(|id| d.remove(id))\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet keep = |id| names(p, id);\nids.iter().filter(keep).try_for_each(|id| d.remove(id))\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet check = || validate(p);\nlet check = || Ok(());\ncheck()?; Ok(())\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet check = |id| validate(p, id);\nlet check = |id| Ok(());\nids.iter().try_for_each(check)\n})?;",
+            "let change = |d, _| set_rows(d, p);\nlet change = other;\ns.edit(\"Grid\", change)?;",
             "s.edit(\"Grid\", |d, _| {\nlet on = if all { is_on(p) } else { true };\nd.set(on)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nd.set(match kind { Kind::Rows => is_on(p), Kind::Other => false })\n})?;",
             "s.edit(\"Grid\", |d, _| {\nset_rows(d, p).or(Ok(()))\n})?;",
@@ -477,9 +548,12 @@ mod tests {
             "s.edit(\"Grid\", |d, _| { let result = match kind {\nKind::Rows => set_rows(d, p),\nKind::Other => Ok(()),\n}.or(Ok(()))?; Ok(result) })?;",
             "s.edit(\"Grid\", |d, _| { let result = if all {\nset_rows(d, p)\n} else { Ok(()) }.or(Ok(()))?; Ok(result) })?;",
             "s.edit(\"Grid\", |d, _| { let result = {\nset_rows(d, p)\n}.or(Ok(()))?; Ok(result) })?;",
+            "s.edit(\"Grid\", |d, _| { return {\nset_rows(d, p)\n}.or(Ok(())); })?;",
             // Closures that run before the typing ends, or that run commands.
             "super::appearance::edit_items(s, &ids, C, |n, _| {\nset_rows(n, p)?;\nOk(())\n})?;",
             "super::typepath::edit(s, &ids, \"Grid\", |ap, _, _| {\nset_rows(ap, p)?;\nOk(())\n})?;",
+            "edit(s, p, C, |f, sp| {\npoint_fields(p, f, sp)?;\nOk(())\n})?;",
+            "super::gradient::edit_characters(s, stroke, weigh, |paint, b, xf, record| {\nset_rows(paint, p)?;\nOk(true)\n})?;",
             "s.keeping_new_art_paints(\"Grid\", |d| {\nset_rows(d, p)?;\nOk(1)\n})?;",
             "s.edit_effect(id, |s| add_effect(s, p))?;",
             "edit_counted(s, \"Grid\", |d| {\nset_rows(d, p)?;\nOk(1)\n})?;",
