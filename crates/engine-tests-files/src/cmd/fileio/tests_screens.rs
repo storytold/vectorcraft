@@ -739,6 +739,63 @@ fn a_second_file_with_a_taken_name_is_numbered() {
     assert_eq!(size(&files(&r)[1].1), (80, 60));
 }
 
+/// Distinct raster scales that display the same rounded suffix still need distinct files.
+#[test]
+fn distinct_exact_scales_with_the_same_label_export_two_files() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 4000, "height": 20})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+    let p = json!({"formats": [
+        {"format": "png", "scale": "1.2341x"},
+        {"format": "png", "scale": "1.2344x"},
+        {"format": "png", "scale": "1.2341x"}
+    ]});
+    let expected = ["Artboard-1@1.234x.png", "Artboard-1@1.234x-2.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    let f = files(&r);
+    assert_eq!(size(&f[0].1), (4936, 25));
+    assert_eq!(size(&f[1].1), (4938, 25));
+}
+
+/// Fractional pixel-size requests can straddle a whole-pixel rounding boundary.
+#[test]
+fn distinct_exact_widths_and_heights_with_the_same_label_export_separate_files() {
+    let mut s = session(1);
+    let p = json!({"formats": [
+        {"format": "png", "scale": "100.4999w"},
+        {"format": "png", "scale": "100.5001w"},
+        {"format": "png", "scale": "50.4999h"},
+        {"format": "png", "scale": "50.5001h"},
+        {"format": "png", "scale": "100.4999w"},
+        {"format": "png", "scale": "50.4999h"}
+    ]});
+    let expected = ["Artboard-1@100.5w.png", "Artboard-1@100.5w-2.png", "Artboard-1@50.5h.png", "Artboard-1@50.5h-2.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    let f = files(&r);
+    assert_eq!((size(&f[0].1).0, size(&f[1].1).0), (100, 101));
+    assert_eq!((size(&f[2].1).1, size(&f[3].1).1), (50, 51));
+}
+
+/// Scale and ppi aliases with the same effective resolution still denote one file.
+#[test]
+fn equivalent_scale_and_ppi_rows_still_export_one_file() {
+    let mut s = session(1);
+    let p = json!({"formats": [
+        {"format": "png", "scale": "2x"},
+        {"format": "png", "scale": "144ppi"},
+        {"format": "png", "scale": "2x"}
+    ]});
+    let expected = ["Artboard-1@2x.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    assert_eq!(size(&files(&r)[0].1), (80, 60));
+}
+
 /// Names and folders that differ only in case match when a letter's lower case depends on where
 /// it stands: Greek `ΟΣ` lower-cases to `ος`, which a case-insensitive file system treats as `οσ`.
 #[test]
@@ -1513,6 +1570,31 @@ fn a_resolution_is_used_in_a_row_and_noted_in_a_formats_settings() {
     assert_eq!(size(png), (167, 125), "the 40 × 30 pt artboard at 300 ppi");
     let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
     assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{x} × {y}");
+}
+
+/// The displayed scale and the pixel dimensions can agree while raster resolution metadata differs.
+#[test]
+fn distinct_exact_ppi_rows_keep_metadata_even_with_equal_pixel_dimensions() {
+    let mut s = session(1);
+    let p = json!({"formats": [
+        {"format": "png", "ppi": 74.0},
+        {"format": "png", "scale": "74.02ppi"},
+        {"format": "png", "scale": "74ppi"}
+    ]});
+    let expected = ["Artboard-1@1.028x.png", "Artboard-1@1.028x-2.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    let f = files(&r);
+    for (_, png) in &f {
+        assert_eq!(size(png), (41, 31));
+    }
+    let ppm = |png: &[u8]| {
+        let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
+        (vectorcraft_doc::ppi::pixels_per_metre(x), vectorcraft_doc::ppi::pixels_per_metre(y))
+    };
+    assert_eq!(ppm(&f[0].1), (2913, 2913));
+    assert_eq!(ppm(&f[1].1), (2914, 2914));
 }
 
 /// Open Location set on its own keeps the last export's folder per format, and an asset export then writes into it. One
