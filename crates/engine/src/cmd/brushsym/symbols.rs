@@ -1516,9 +1516,9 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = points(p, C)?;
     let st = s.doc()?;
     let name = resolve_symbol(&st.doc, p, C)?;
-    let radius = number_or(p, "radius", 40.0, C)?.clamp(1.0, 2000.0);
-    let density = number_or(p, "density", DEFAULT_SPRAY_DENSITY, C)?.clamp(1.0, 10.0);
-    let scale = number_or(p, "scale", 1.0, C)?.clamp(0.01, 100.0);
+    let radius = crate::cmd::number_in(p, "radius", 40.0, (1.0, 2000.0), C)?;
+    let density = crate::cmd::number_in(p, "density", DEFAULT_SPRAY_DENSITY, (1.0, 10.0), C)?;
+    let scale = crate::cmd::number_in(p, "scale", 1.0, (0.01, 100.0), C)?;
     let alt = switch_or(p, "alt", false, C)?;
     let modes = spray_modes(p, C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
@@ -1680,8 +1680,8 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::cmd::paint::check_keep_model(p, C)?;
     let pts = samples(p, C)?;
-    let radius = number_or(p, "radius", 40.0, C)?.clamp(1.0, 2000.0);
-    let intensity = number_or(p, "intensity", 5.0, C)?.clamp(1.0, 10.0) / 10.0;
+    let radius = crate::cmd::number_in(p, "radius", 40.0, (1.0, 2000.0), C)?;
+    let intensity = crate::cmd::number_in(p, "intensity", 5.0, (1.0, 10.0), C)? / 10.0;
     let alt = switch_or(p, "alt", false, C)?;
     let use_pressure = switch_or(p, "usePressure", false, C)?;
     let proportional = switch_or(p, "proportional", true, C)?;

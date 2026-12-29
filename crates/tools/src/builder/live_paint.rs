@@ -41,14 +41,14 @@ struct LpParts<'a> {
 /// The face and edge of a Live Paint group at `p`, among the groups accepted by `takes`
 /// ([`lp_paintable`] for the Live Paint Bucket and [`lp_selectable`] for Live Paint Selection), in
 /// one walk of the document. Inside a visible face, the front-most containing group supplies the
-/// face and, with `edge`, its visible edge nearest `p` within 4 screen pixels. Outside every visible
+/// face and, with `edge`, its visible edge nearest `p` within `tol` points. Outside every visible
 /// face, with `edge`, the nearest visible edge within reach wins across groups, with ties going to
 /// the front-most group. Only edges inside the isolated art participate. A face counts where the
 /// clipping masks around its group show `p`, and an edge by its parts that they show. Returns None
 /// when neither part is found.
-fn lp_face_and_edge<'a>(cx: &ToolContext<'a>, p: Point, edge: bool, takes: &dyn Fn(NodeId) -> bool) -> Option<LpParts<'a>> {
+fn lp_face_and_edge<'a>(cx: &ToolContext<'a>, p: Point, tol: f64, edge: bool, takes: &dyn Fn(NodeId) -> bool) -> Option<LpParts<'a>> {
     let doc = cx.doc;
-    let near_shown = |n: &'a Node, masks: &AncestorClips| shown_edge_near(n, masks, p, cx.tol(4.0), |id| crate::in_isolation(doc, cx.isolation, id));
+    let near_shown = |n: &'a Node, masks: &AncestorClips| shown_edge_near(n, masks, p, tol, |id| crate::in_isolation(doc, cx.isolation, id));
     let mut in_face = None;
     let mut best: Option<(f64, LpParts<'a>)> = None;
     doc.walk(|n| {
@@ -81,7 +81,7 @@ fn lp_face_and_edge<'a>(cx: &ToolContext<'a>, p: Point, edge: bool, takes: &dyn 
 /// The Live Paint group and edge that a stroke of the Live Paint Bucket paints at `p`
 /// ([`lp_face_and_edge`]). None where the edge is outside the isolated art.
 fn bucket_edge_at<'a>(cx: &ToolContext<'a>, p: Point) -> Option<(NodeId, &'a Arc<Node>)> {
-    let parts = lp_face_and_edge(cx, p, true, &lp_paintable(cx))?;
+    let parts = lp_face_and_edge(cx, p, super::line_tolerance(cx), true, &lp_paintable(cx))?;
     parts.edge.filter(|e| crate::direct::in_scope(cx.doc, cx.isolation, e.id)).map(|e| (parts.group, e))
 }
 
@@ -574,7 +574,7 @@ impl LivePaintBucketTool {
         if matches!(paint, LpPaint::Strokes | LpPaint::Both)
             && let Some((g, e)) = bucket_edge_at(cx, p)
         {
-            let mut v = in_view(cx, json!({ "group": g.0, "point": point, "tolerance": cx.tol(4.0), "scope": scope }));
+            let mut v = in_view(cx, json!({ "group": g.0, "point": point, "tolerance": super::line_tolerance(cx), "scope": scope }));
             let like = self.before(cx, e.id, clicks, lp_stroke_paint(e));
             if clicks == 2
                 && let Some(group) = cx.doc.node(g)
@@ -645,7 +645,7 @@ impl LivePaintBucketTool {
             LpPaint::Strokes => (false, true),
             LpPaint::Both => (true, true),
         };
-        let parts = lp_face_and_edge(cx, p, wants_edge, &lp_paintable(cx));
+        let parts = lp_face_and_edge(cx, p, super::line_tolerance(cx), wants_edge, &lp_paintable(cx));
         let (face, edge) = parts.map_or((None, None), |parts| (parts.face, parts.edge));
         let in_scope = |n: &&Arc<Node>| crate::direct::in_scope(cx.doc, cx.isolation, n.id);
         (wants_face, face.filter(in_scope), edge.filter(in_scope))
@@ -751,7 +751,7 @@ impl Tool for LivePaintBucketTool {
                     self.note_part(e, true, p);
                     let masks = AncestorClips::new(cx.doc, g, cx.hit_options());
                     self.drag_from = cx.doc.node(g).map_or(LpDragFrom::None, |n| LpDragFrom::Edges(Arc::new(n.clone()), masks));
-                    let params = in_view(cx, json!({ "group": g.0, "point": point, "tolerance": cx.tol(4.0) }));
+                    let params = in_view(cx, json!({ "group": g.0, "point": point, "tolerance": super::line_tolerance(cx) }));
                     return self.begin_fill("livePaint.strokeEdge", params, p);
                 }
                 if !matches!(paint, LpPaint::Fills | LpPaint::Both) {
@@ -1055,7 +1055,7 @@ impl LivePaintSelectionTool {
         if !self.fills && !self.strokes {
             return None;
         }
-        let parts = lp_face_and_edge(cx, p, self.strokes, &lp_selectable(cx))?;
+        let parts = lp_face_and_edge(cx, p, cx.tol(4.0), self.strokes, &lp_selectable(cx))?;
         if let Some(edge) = parts.edge {
             return Some((parts.group, edge, true));
         }

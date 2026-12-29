@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Saturate…",
             ["Edit", "Edit Colors"],
             None,
-            "{intensity: -100..100 (%; a number outside the range counts as its nearest end), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
+            "{intensity: -100..100 (%; a number outside the range is an error), fill?, stroke?, includeImages?, includePatterns?, ids?} scale saturation by (1 + intensity/100) (a CMYK color takes its new inks through the document's CMYK profile, and black ink alone stays as it is), reaching what edit.colors.invert does → {changed, notChanged, warning?} (as edit.colors.invert)",
             has_selection,
             saturate
         ),
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Adjust Color Balance…",
             ["Edit", "Edit Colors"],
             None,
-            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b? | c?, m?, y?, k? | gray? | tint?: -100..100 (% added per channel, default 0; `tint` is global mode: it shifts the tints of colours and gradient stops linked to global and spot swatches, which stay linked, and leaves other colours and images alone), convert?: false (true: the results stay in the adjusted model; false: each colour keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} reaching what edit.colors.invert does; with mode \"cmyk\" the inks a color starts from are those edit.colors.toCMYK gives it, and without convert a color of another model goes the same share of the way to black or white as those inks' look, so it stays as it is when none of them move → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
+            "{mode?: \"rgb\"|\"cmyk\"|\"gray\"|\"global\" (default: from the channels given), r?, g?, b?, c?, m?, y?, k?, gray?, tint? (global mode: shifts the tints of colors and gradient stops linked to global and spot swatches, which stay linked, and leaves other colors and images alone), convert?: false (true: the results stay in the adjusted model; false: each color keeps its own), fill?, stroke?, includeImages?, includePatterns?, ids?} each channel, including tint, takes -100 to 100 (% added, default 0). Reaches what edit.colors.invert does; with mode \"cmyk\" the inks a color starts from are those edit.colors.toCMYK gives it, and without convert a color of another model goes the same share of the way to black or white as those inks' look, so it stays as it is when none of them move → {changed, notChanged, warning?} (as edit.colors.invert; with mode \"cmyk\", convert true and no ink moved, images are converted and the reply is as for edit.colors.toCMYK)",
             has_selection,
             adjust_balance
         ),
@@ -1192,8 +1192,9 @@ fn shows_same(ix: &Indexed, rgba: &[u8]) -> bool {
 }
 
 fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = (f64_req(p, "intensity", "edit.colors.saturate")?.clamp(-100.0, 100.0) / 100.0) as f32;
-    recolor(s, p, "edit.colors.saturate", "Saturate", &move |c| {
+    const C: &str = "edit.colors.saturate";
+    let i = (super::in_range(f64_req(p, "intensity", C)?, "intensity", (-100.0, 100.0), C)? / 100.0) as f32;
+    recolor(s, p, C, "Saturate", &move |c| {
         let [h, sat, v] = c.to_hsb();
         let to = (sat * (1.0 + i)).clamp(0.0, 1.0);
         // A color whose saturation stays the same is returned as it is, so it keeps its swatch link.
@@ -1207,7 +1208,9 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.colors.adjustBalance";
-    check_numbers(p, &["r", "g", "b", "c", "m", "y", "k", "gray", "tint"], C)?;
+    for key in ["r", "g", "b", "c", "m", "y", "k", "gray", "tint"] {
+        super::number_in(p, key, 0.0, (-100.0, 100.0), C)?;
+    }
     let convert = switch_or(p, "convert", false, C)?;
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some());
     let mode = match text_param(p, "mode", C)? {
@@ -1218,6 +1221,7 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         None if given(&["tint"]) => "global".into(),
         None => return Err(bad(C, "give a mode or r/g/b, c/m/y/k, gray or tint adjustments")),
     };
+    // A saved step can hold a number outside the range, which counts as its nearest end.
     let g = |k: &str| (f64_or(p, k, 0.0).clamp(-100.0, 100.0) / 100.0) as f32;
     let cl = |v: f32| v.clamp(0.0, 1.0);
     let adjust: Box<dyn Fn(Color) -> Color> = match mode.as_str() {

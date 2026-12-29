@@ -800,6 +800,12 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
 
+### Command params outside their range
+
+`number_or(p, "sides", 6.0, C)?.clamp(3.0, 1000.0)` draws a triangle for `{"sides": 2}` and returns no error. Read the param with `number_in(p, "sides", 6.0, (3.0, 1000.0), C)?`, or check a number that another reader gives with `in_range(n, "sides", (3.0, 1000.0), C)?`. For a param with only a least value, use `number_at_least(p, "radius", 0.0, 0.0, C)?` or `at_least(n, "radius", 0.0, C)?`. All four give an error that names the param and its range, and use the nearest end only while a saved step plays. Write the range in the command's params text.
+
+- `clamped-param` reads the code of the engine's commands that ships (`crates/engine/src/cmd`), in the lines a change has. It reports a `clamp`, `max` or `min` on a number that a reader such as `number_or` or `f64_req`, or `p.get("key")`, gives in the same expression for a literal key, also after arithmetic in parentheses, in the closure of a `map` and as the fallback of `unwrap_or` or `map_or`. It does not report a value that goes into a local first or comes from a branch of an `if`, a closure's parameter that got another number or went through `in_range` or `at_least` before the limit, a number that a closure gives in place of the param (`.map(|_| 0.5)`), another value that a function or closure makes from the param, such as the length of a list, or a limited number that is only compared. When the params text says that the nearest end counts, write `// test-lint: allow clamped-param <reason>` on the line above.
+
 ### Paths written with `/`
 
 `path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.

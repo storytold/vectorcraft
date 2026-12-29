@@ -199,7 +199,12 @@ fn edit_params(ids: &Value, start: &Map<String, Value>, fields: &Map<String, Val
     let mut params = json!({ "ids": ids });
     for (key, v) in shown(fields) {
         if start.get(&key) != Some(&v) {
-            params[key.as_str()] = if matches!(key.as_str(), "rays" | "rings") { json!(v.as_f64().unwrap_or(0.0) as u64) } else { v };
+            params[key.as_str()] = match key.as_str() {
+                "rays" | "rings" => json!(v.as_f64().unwrap_or(0.0) as u64),
+                // A flare is at least 1 pt across; the field goes down to 0.
+                "diameter" => json!(v.as_f64().unwrap_or(0.0).max(1.0)),
+                _ => v,
+            };
         }
     }
     params

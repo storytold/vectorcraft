@@ -44,7 +44,7 @@ const AXES: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 /// Simplify's tolerance when the dialog opens from the menu, in points.
 const DEFAULT_TOLERANCE: f64 = 1.0;
 
-/// Offset Path's Miter Limit range: the command clamps a limit to it.
+/// The Miter Limit range that Offset Path accepts.
 const MITER_LIMITS: (f64, f64) = (1.0, 500.0);
 
 // PLAN: the save-key prefix is assumed.
@@ -492,6 +492,15 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
     let opening = op.opening();
     let key = op.key();
     let canvas = preview_canvas(app);
+    // Normalize the remembered value before the host captures the opening fields for Reset.
+    if op == PathOp::OffsetPath
+        && let Some(mut saved) = saved_value::<Option<DialogFields>>(&ctx, &OFFSET_KEY)
+        && let Some(limit) = saved.number("miterLimit")
+        && !(MITER_LIMITS.0..=MITER_LIMITS.1).contains(&limit)
+    {
+        saved.set("miterLimit", limit.clamp(MITER_LIMITS.0, MITER_LIMITS.1));
+        set_saved_value(&ctx, &OFFSET_KEY, Some(saved));
+    }
     let dialog = HostedParamDialog::new(&ctx, key, fields, move |f| {
         let mut d = ParamDialog::new(key, op.title(), rows(op, &opening, lengths)).values(Bind::bound(f));
         if let Some(k) = remember.clone() {
@@ -1209,6 +1218,27 @@ mod step_arrow_tests {
 
         panel.key(Key::Escape, Modifiers::NONE);
         assert_eq!(fields.borrow().number("totalHeight"), Some(total));
+    }
+
+    #[test]
+    fn offset_path_opens_and_resets_to_a_valid_remembered_miter_limit() {
+        use crate::dialogs::tests::{confirm, set};
+
+        let mut panel = panel();
+        let before = panel.app().session.doc().unwrap().doc.clone();
+        let ctx = panel.app().ui_ctx.clone().unwrap();
+        set_saved_value(&ctx, &OFFSET_KEY, Some(DialogFields::from_pairs([("miterLimit", 900.0)])));
+        crate::menus::invoke(&mut panel.app(), "object.path.offsetPath", json!({}));
+        panel.frame();
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(500.0));
+
+        set(&mut panel.app(), "miterLimit", json!(12.0));
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(12.0));
+        panel.app().run("ui.dialogReset", json!({})).unwrap();
+        assert_eq!(path_fields(&panel, PathOp::OffsetPath).number("miterLimit"), Some(500.0));
+
+        assert!(confirm(&mut panel.app()));
+        assert!(panel.app().session.doc().unwrap().doc != before);
     }
 
     #[test]

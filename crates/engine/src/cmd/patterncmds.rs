@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: whole number 1..500 (3), cols?: whole number 1..500 (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Options…",
             ["Object", "Repeat"],
             None,
-            "{instances?, radius?, reverseOverlap?, startAngle?, endAngle?: deg clockwise (0: where the source art sits), center?: [x,y] | hSpacing?, vSpacing?, rows?, cols?, gridType?, brickOffset?, flipRows?, flipCols? | angle?: deg clockwise from level (the mirror axis; 90 = vertical)} set the options of the selected repeats",
+            "{instances?, radius?, reverseOverlap?, startAngle?, endAngle?: deg clockwise (0: where the source art sits), center?: [x,y] | hSpacing?, vSpacing?, rows?: whole number 1..500, cols?: whole number 1..500, gridType?, brickOffset?, flipRows?, flipCols? | angle?: deg clockwise from level (the mirror axis; 90 = vertical)} set the options of the selected repeats",
             has_repeat,
             repeat_options
         ),
@@ -1331,12 +1331,25 @@ fn repeat_radial(s: &mut Session, p: &Value) -> Result<Value> {
     make_repeat(s, p, C, "Radial Repeat", |src| RepeatSpec::radial(src, n as u32, radius))
 }
 
+/// The rows or columns `p` gives a grid repeat for `key`, a whole number from 1 to 500; `None` when it
+/// is left out. A saved step's number is cut to a whole one and moved into the range.
+fn grid_count(p: &Value, key: &str, cmd: &str) -> Result<Option<u32>> {
+    if super::given(p, key).is_none() {
+        return Ok(None);
+    }
+    let n = super::number_or(p, key, 1.0, cmd)?;
+    if n.fract() != 0.0 && !super::is_reading_saved_step() {
+        return Err(bad(cmd, format!("`{key}` must be a whole number from 1 to 500, not {n}")));
+    }
+    Ok(Some(super::in_range(n.trunc(), key, (1.0, 500.0), cmd)? as u32))
+}
+
 fn repeat_grid(s: &mut Session, p: &Value) -> Result<Value> {
-    check_numbers(p, &["hSpacing", "vSpacing", "rows", "cols"], "object.repeat.grid")?;
+    const C: &str = "object.repeat.grid";
+    check_numbers(p, &["hSpacing", "vSpacing", "rows", "cols"], C)?;
     let (hs, vs) = (p.get("hSpacing").and_then(Value::as_f64), p.get("vSpacing").and_then(Value::as_f64));
-    let rows = p.get("rows").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));
-    let cols = p.get("cols").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));
-    make_repeat(s, p, "object.repeat.grid", "Grid Repeat", |src| {
+    let (rows, cols) = (grid_count(p, "rows", C)?, grid_count(p, "cols", C)?);
+    make_repeat(s, p, C, "Grid Repeat", |src| {
         let b = vectorcraft_doc::live::nodes_bounds(&src).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mut r = RepeatSpec::grid(src, hs.unwrap_or(b.width() / 4.0), vs.unwrap_or(b.height() / 4.0));
         if let RepeatKind::Grid { rows: rr, cols: cc, .. } = &mut r.kind {
@@ -1517,6 +1530,12 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
             Some(Point::new(x, y))
         }
     };
+    // Read before the edit, which ends typing in progress. Without a grid they are not read.
+    let is_grid = |id: &NodeId| {
+        let node = s.active().and_then(|st| st.doc.node(*id));
+        node.is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { .. })))
+    };
+    let (new_rows, new_cols) = if reps.iter().any(is_grid) { (grid_count(p, "rows", C)?, grid_count(p, "cols", C)?) } else { (None, None) };
     s.edit("Repeat Options", |d, _| {
         for r in &reps {
             let Some(NodeKind::Repeat(spec)) = d.node_mut(*r).map(|n| &mut n.kind) else { continue };
@@ -1548,11 +1567,11 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(v) = num("vSpacing") {
                         *v_spacing = v;
                     }
-                    if let Some(v) = num("rows") {
-                        *rows = (v as u32).clamp(1, 500);
+                    if let Some(v) = new_rows {
+                        *rows = v;
                     }
-                    if let Some(v) = num("cols") {
-                        *cols = (v as u32).clamp(1, 500);
+                    if let Some(v) = new_cols {
+                        *cols = v;
                     }
                     if let Some(mut t) = grid_type {
                         // Without a `brickOffset` each brick grid keeps its own.

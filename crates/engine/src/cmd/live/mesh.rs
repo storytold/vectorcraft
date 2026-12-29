@@ -31,9 +31,8 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => MeshAppearance::parse(a).ok_or_else(|| bad(C, "appearance must be flat|center|edge"))?,
         None => MeshAppearance::Flat,
     };
-    check_numbers(p, &["highlight", "tolerance"], C)?;
-    let highlight = f64_or(p, "highlight", 100.0).clamp(0.0, 100.0);
-    let tol = f64_or(p, "tolerance", 0.0).max(0.0);
+    let highlight = crate::cmd::number_in(p, "highlight", 100.0, (0.0, 100.0), C)?;
+    let tol = crate::cmd::number_at_least(p, "tolerance", 0.0, 0.0, C)?;
     let at = match super::super::given(p, "at") {
         None => None,
         Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?),
@@ -1608,8 +1607,7 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.addLine";
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     crate::cmd::paint::check_keep_model(p, C)?;
-    check_numbers(p, &["tolerance"], C)?;
-    let tol = f64_or(p, "tolerance", 0.0).max(0.0);
+    let tol = crate::cmd::number_at_least(p, "tolerance", 0.0, 0.0, C)?;
     let paint = point_paint(s, p, C)?;
     let add = move |m: &mut GradientMesh| {
         let i = m.add_lines_at(q, tol).ok_or_else(|| bad(C, "point is outside the mesh"))?;

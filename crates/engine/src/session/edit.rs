@@ -2721,7 +2721,7 @@ impl Session {
             cmd::repeat_neighbors(&st.doc, &st.selection, &preview.1, &mut options);
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1)))
+            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1, st.doc.coord_limit())))
         } else {
             None
         };

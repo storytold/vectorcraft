@@ -269,6 +269,9 @@
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
 //!
+//! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
+//! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//!
 //! One more rule reads code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
@@ -360,6 +363,7 @@ use std::process::{Command, Stdio};
 mod bare_refusal;
 mod cache_key;
 pub mod catalog_rows;
+mod clamped_param;
 mod clock_step;
 mod color_presence;
 mod command_params;
@@ -552,6 +556,7 @@ pub enum Rule {
     TimedGate,
     FixedBytes,
     DroppedParse,
+    ClampedParam,
     MessageBorrow,
     DoubleBorrow,
     DroppedFrame,
@@ -654,6 +659,7 @@ impl Rule {
         Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
+        Rule::ClampedParam,
         Rule::MessageBorrow,
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
@@ -756,6 +762,7 @@ impl Rule {
             Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
+            Rule::ClampedParam => "clamped-param",
             Rule::MessageBorrow => "message-borrow",
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
@@ -918,6 +925,9 @@ impl Rule {
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
             Rule::DroppedParse => {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::ClampedParam => {
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
@@ -3869,6 +3879,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
+    hits.extend(clamped_param::hits(&file, inherited_cfgs));
     hits.extend(message_borrow::hits(&file));
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));

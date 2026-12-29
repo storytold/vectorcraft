@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, ImageMap, Node, NodeId, NodeKind};
 use super::appearance::{ItemTarget, item_target};
 use super::edit::selected_roots;
 use super::graph::RowWrites;
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, ids_param, number_or, switch_or, targets};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, ids_param, number_in, switch_or, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -376,7 +376,7 @@ pub(crate) fn overprint_black(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.colors.overprintBlack";
     let op = OverprintBlack {
         remove: switch_or(p, "remove", false, C)?,
-        min_k: (number_or(p, "percentage", 100.0, C)? / 100.0).clamp(0.0, 1.0) as f32,
+        min_k: (number_in(p, "percentage", 100.0, (0.0, 100.0), C)? / 100.0) as f32,
         fill: switch_or(p, "fill", true, C)?,
         stroke: switch_or(p, "stroke", true, C)?,
         rich: switch_or(p, "includeCmyBlacks", false, C)?,
