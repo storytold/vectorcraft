@@ -1642,7 +1642,8 @@ fn a_repeated_clip_group_keeps_its_rasterized_clipping_path() {
     }
 }
 
-/// Five grid cells that each place one image 1,001 times exceed the placement budget and stay live.
+/// Five grid cells that each place one image 1,001 times exceed the placement budget and stay live. Each
+/// export and print job that writes them warns once.
 #[test]
 fn a_repeat_past_the_staged_placement_budget_stays_live_in_pdf() {
     use std::sync::Arc;
@@ -1666,12 +1667,19 @@ fn a_repeat_past_the_staged_placement_budget_stays_live_in_pdf() {
 
     let mut s = session();
     s.doc_mut().unwrap().doc = Arc::new(d);
-    for (command, params) in [("document.exportPdf", json!({})), ("document.export", json!({"format": "svg"}))] {
+    for (command, params) in [
+        ("document.exportPdf", json!({})),
+        ("document.export", json!({"format": "svg"})),
+        ("document.export", json!({"format": "emf"})),
+        ("document.export", json!({"format": "wmf"})),
+        ("file.print", json!({"format": "pdf"})),
+        ("file.print", json!({"format": "postscript"})),
+    ] {
         let exported = s.execute(command, &params).unwrap();
         let warnings: Vec<&str> =
             exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("turned images")).collect();
-        let [warning] = warnings.as_slice() else { panic!("{command}: {warnings:?}") };
-        assert!(warning.starts_with("One object holds"), "{command}: {warning}");
+        let [warning] = warnings.as_slice() else { panic!("{command} {params}: {warnings:?}") };
+        assert!(warning.starts_with("One object holds"), "{command} {params}: {warning}");
     }
 }
 
