@@ -11,21 +11,21 @@
 //! `#[serde(default = "name")]` is a use.
 //!
 //! These are not reported: a function that a `cfg` with `test` keeps out of some builds, as
-//! `#[cfg(any(test, feature = "testing"))]` does, one with `#[allow(dead_code)]` on it or around it, and a
-//! private one, which can be a method of a trait.
+//! `#[cfg(any(test, feature = "testing"))]` does, one with `#[allow(dead_code)]` on it or around it, also in a
+//! file above its own, and a private one, which can be a method of a trait. The rule reads the `allow`s of
+//! files above only from the work tree, so it misses a function that loses that allowance when the change
+//! removes the `allow` or its file.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::loaded::LintsOff;
 use super::loops::{shipped, test_only, without_tests};
-use super::types::turned_off;
+use super::types::{DEAD_CODE, WARNINGS, turned_off};
 use super::{
     File, Hit, Rule, allows, cached_read, cfgs_at, changed_files, crate_of, discover_path_overrides, is_allowed, is_ident, is_test_file, module_cfgs,
     parallel, read_all, read_small, texts_at, with_root_routes, words,
 };
-
-/// The lints that `dead_code` answers to.
-const LINTS: [&str; 2] = ["dead_code", "unused"];
 
 /// The names in a file.
 struct Names<'a> {
@@ -41,8 +41,8 @@ struct Names<'a> {
 }
 
 /// The functions that the change since `base` leaves to the tests. `files` are the scanned files of the work
-/// tree.
-pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit>, String> {
+/// tree, and `lints_off` the lints that the files above each one turn off.
+pub(super) fn since(root: &Path, base: &str, files: &[String], lints_off: &LintsOff) -> Result<Vec<Hit>, String> {
     let changed = changed_files(root, base)?;
     let crates: BTreeSet<String> = changed.iter().map(|path| crate_of(path)).collect();
     let own: Vec<String> = files.iter().filter(|path| crates.contains(&crate_of(path))).cloned().collect();
@@ -61,12 +61,12 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
         unchanged().filter(|path| cfgs.get(*path) != old_cfgs.get(*path)).filter_map(|path| Some((path.clone(), read(path)?))).collect();
     drop(read_old);
     before.extend(regated);
-    Ok(newly_left(&read_all(root, &own)?, &before, &changed, (&cfgs, &old_cfgs)))
+    Ok(newly_left(&read_all(root, &own)?, &before, &changed, (&cfgs, &old_cfgs), lints_off))
 }
 
 /// Every function of `sources` that only tests use.
-pub(super) fn all(sources: &[(String, String)], cfgs: &HashMap<String, Vec<String>>) -> Vec<Hit> {
-    let names = names(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), cfgs);
+pub(super) fn all(sources: &[(String, String)], cfgs: &HashMap<String, Vec<String>>, lints_off: &LintsOff) -> Vec<Hit> {
+    let names = names(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), cfgs, lints_off);
     left_to_tests(&names).into_iter().filter_map(|(file, name, at)| hit(file, name, at)).collect()
 }
 
@@ -81,9 +81,10 @@ fn newly_left(
     before: &HashMap<String, String>,
     changed: &BTreeSet<String>,
     (cfgs, old_cfgs): (&Cfgs, &Cfgs),
+    lints_off: &LintsOff,
 ) -> Vec<Hit> {
-    let now = names(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), cfgs);
-    let old = names(before.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), old_cfgs);
+    let now = names(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), cfgs, lints_off);
+    let old = names(before.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect(), old_cfgs, lints_off);
     let is_new = |&(file, name, _): &(&Names, &str, usize)| {
         let of_crate = || old.iter().filter(|old| old.of_crate == file.of_crate);
         // A function that becomes restricted or starts shipping counts as added.
@@ -94,8 +95,8 @@ fn newly_left(
     left_to_tests(&now).into_iter().filter(is_new).filter_map(|(file, name, at)| hit(file, name, at)).collect()
 }
 
-fn names<'a>(files: Vec<(&'a str, &'a str)>, cfgs: &HashMap<String, Vec<String>>) -> Vec<Names<'a>> {
-    parallel::map(&files, |&(path, src)| Names::of(path, src, cfgs.get(path).map(Vec::as_slice).unwrap_or_default()))
+fn names<'a>(files: Vec<(&'a str, &'a str)>, cfgs: &HashMap<String, Vec<String>>, lints_off: &LintsOff) -> Vec<Names<'a>> {
+    parallel::map(&files, |&(path, src)| Names::of(path, src, cfgs.get(path).map(Vec::as_slice).unwrap_or_default(), lints_off))
 }
 
 /// The functions whose names the test code of their crate has and the rest of the crate does not.
@@ -128,14 +129,14 @@ fn hit(names: &Names, name: &str, at: usize) -> Option<Hit> {
 }
 
 impl<'a> Names<'a> {
-    fn of(path: &'a str, src: &'a str, cfgs: &[String]) -> Names<'a> {
+    fn of(path: &'a str, src: &'a str, cfgs: &[String], lints_off: &LintsOff) -> Names<'a> {
         let file = File::new(path, src);
         let m = file.m.as_slice();
         let is_test = is_test_file(path) || cfgs.iter().any(|pred| test_only(pred));
         let ships = if path.starts_with("xtask/src/") && !is_test { Some(without_tests(&file)) } else { shipped(&file, cfgs) };
         // A build script and an example use what they name.
         let code = ships.as_deref().unwrap_or(if is_test { &[] } else { m });
-        let lints: Vec<&str> = LINTS.into_iter().filter(|lint| !words(m, lint.as_bytes(), 0, m.len()).is_empty()).collect();
+        let has_lint = DEAD_CODE.iter().chain(WARNINGS).any(|lint| src.contains(*lint));
         let in_some_tests = |pred: &str| !words(pred.as_bytes(), b"test", 0, pred.len()).is_empty();
         let is_partly_test = cfgs.iter().any(|pred| in_some_tests(pred));
         let mut names = Names { path, src, of_crate: crate_of(path), used: HashSet::new(), tested: HashSet::new(), restricted: vec![] };
@@ -159,7 +160,8 @@ impl<'a> Names<'a> {
                     let is_left_out = || {
                         is_partly_test
                             || cfgs_at(&file.cfgs, at).iter().any(|(pred, ..)| in_some_tests(pred))
-                            || lints.iter().any(|lint| turned_off(m, lint, at))
+                            || (has_lint && turned_off(m, DEAD_CODE, at))
+                            || lints_off.covers(path, m, DEAD_CODE, at)
                     };
                     if is_code && ships.is_some() && is_restricted(head) && !is_left_out() {
                         names.restricted.push((name, at));
@@ -203,6 +205,7 @@ fn is_restricted(mut head: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::loaded::Modules;
     use super::super::{finish, git, is_scanned, mask};
     use super::*;
 
@@ -224,7 +227,7 @@ mod tests {
         let changed = now.iter().chain(before).filter(|file| !(before.contains(file) && now.contains(file)));
         let changed: BTreeSet<String> = changed.map(|(path, _)| (*path).to_owned()).collect();
         let old = owned(before).into_iter().filter(|(path, _)| changed.contains(path)).collect();
-        newly_left(&owned(now), &old, &changed, (&HashMap::new(), &HashMap::new()))
+        newly_left(&owned(now), &old, &changed, (&HashMap::new(), &HashMap::new()), &LintsOff::default())
     }
 
     fn places(hits: &[Hit]) -> Vec<(&str, usize)> {
@@ -261,6 +264,8 @@ mod tests {
             let run = RUN.replace("pub(crate) fn", head);
             assert_eq!(places(&found(&old, &[(LIB, "mod menu;\n"), (MENU, &run), (TESTS, TESTED)])), [(MENU, 1)], "{head}");
         }
+        let run = format!("#![allow(unused)]\n#[deny(dead_code)]\n{RUN}");
+        assert_eq!(places(&found(&old, &[(LIB, "mod menu;\n"), (MENU, &run), (TESTS, TESTED)])), [(MENU, 3)]);
         for (case, run, tested) in [
             ("the function is public", RUN.replace("pub(crate)", "pub"), TESTED),
             ("it is private", RUN.replace("pub(crate) ", ""), TESTED),
@@ -307,7 +312,7 @@ mod tests {
         let now = owned(&[(LIB, "mod menu;\n"), (MENU, RUN), (TESTS, TESTED)]);
         let changed = BTreeSet::from([LIB.to_owned()]);
         let old_cfgs = HashMap::from([(MENU.to_owned(), vec!["test".to_owned()])]);
-        let hits = newly_left(&now, &before, &changed, (&HashMap::new(), &old_cfgs));
+        let hits = newly_left(&now, &before, &changed, (&HashMap::new(), &old_cfgs), &LintsOff::default());
         assert_eq!(places(&hits), [(MENU, 1)]);
     }
 
@@ -325,12 +330,20 @@ mod tests {
         git(root, &["add", "-A"]).unwrap();
         let tree = git(root, &["write-tree"]).unwrap();
         let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|path| is_scanned(path)).collect();
-        assert_eq!(places(&since(root, &tree, &files).unwrap()), []);
-        std::fs::write(root.join(LIB), lib.replace("menu::run_raw(1)", "1")).unwrap();
-        let hits = since(root, &tree, &files).unwrap();
+        let found = |tree: &str, files: &[String]| since(root, tree, files, &LintsOff::default()).unwrap();
+        assert_eq!(places(&found(&tree, &files)), []);
+        let unused = lib.replace("menu::run_raw(1)", "1");
+        std::fs::write(root.join(LIB), &unused).unwrap();
+        let hits = found(&tree, &files);
         assert_eq!(places(&hits), [(MENU, 1)]);
         let failed = finish(&hits, 0, 1, "main").unwrap_err();
         assert!(failed.contains("test-only-fn: remove the function"), "{failed}");
+        // The file above turns the lint off for the module.
+        let manifest = "crates/x/Cargo.toml";
+        std::fs::write(root.join(manifest), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(root.join(LIB), format!("#[allow(dead_code)]\n{unused}")).unwrap();
+        let lints_off = Modules::read(root, &[manifest.to_owned()], &files).unwrap().lints_off();
+        assert_eq!(places(&since(root, &tree, &files, &lints_off).unwrap()), []);
         // The module that uses the function becomes test code, without a change of its file.
         let uses = "crates/x/src/uses.rs";
         let gate = |cfg: &str| format!("mod menu;\n#[cfg(test)]\nmod checks;\n{cfg}mod uses;\n");
@@ -339,8 +352,8 @@ mod tests {
         git(root, &["add", "-A"]).unwrap();
         let tree = git(root, &["write-tree"]).unwrap();
         let files = [files, vec![uses.to_owned()]].concat();
-        assert_eq!(places(&since(root, &tree, &files).unwrap()), []);
+        assert_eq!(places(&found(&tree, &files)), []);
         std::fs::write(root.join(LIB), gate("#[cfg(test)]\n")).unwrap();
-        assert_eq!(places(&since(root, &tree, &files).unwrap()), [(MENU, 1)]);
+        assert_eq!(places(&found(&tree, &files)), [(MENU, 1)]);
     }
 }
