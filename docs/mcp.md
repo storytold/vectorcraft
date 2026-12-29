@@ -21415,7 +21415,8 @@ that art can change what the look draws; when the bounds of that layer do not re
 left out. The objects of such a layer, or of another group at the top of the clipped art, that lie beside the artboard
 and would lie outside the canvas are left out with a warning when another object of it lies on the artboard. The same
 holds for the groups and sublayers in it that reach the artboard, do not clip, and have no visible effect, fill or
-stroke of their own. The effects, fills and strokes of the layer are then worked out from the objects that stay, so an
+stroke of their own. A live group, such as a graph or a Live Paint group, keeps all its objects; when they reach
+outside the canvas, the file is not placed. The effects, fills and strokes of the layer are then worked out from the objects that stay, so an
 effect that scales about the center of the layer's art can draw elsewhere than in the file. From any other layer that
 does not clip, such as one with only an opacity or a hidden effect, only the objects directly in it that reach the
 artboard come in; a group that reaches it comes in whole, without the objects that the rule above leaves out.
@@ -24227,11 +24228,11 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   its art links to itself, those in template sublayers of groups too, are not included, and a warning says how many
   placed documents link to such files. The save looks through every placed document and the first 256 documents placed
   inside them, less than 8 files deep. A second warning says how many placed documents it could not look through
-  completely. EPS files with `includeLinkedFiles` do the same.
+  completely, those whose stored file cannot be opened included. EPS files with `includeLinkedFiles` do the same.
 - With a `version` below 4, and in exports, placed documents inside placed documents show their saved previews, or
   nothing without one, when they are 8 files deep or, in output that is not drawn in pixels, past the first 256. A
   warning says how many do. Output drawn in pixels counts them among the first 4,096 documents placed inside others, and
-  another warning says when there are more.
+  another warning says when it draws one past those.
 - A `version` below 4 saves every placed document, those in the art of the stored brushes included, as a group of the
   art it shows. The designs that the art's graphs name for their columns, bars and markers are saved with it. A design
   that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops

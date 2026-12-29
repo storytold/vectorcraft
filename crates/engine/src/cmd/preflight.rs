@@ -118,7 +118,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     vectorcraft_pdf::keep_layers(&mut layers, context.layers);
     let typed = super::fonts::preflight_type(&doc, &layers, &areas, output == "print");
     let mut output_warnings = super::print::fallback_warnings(&typed.fallbacks);
-    output_warnings.extend(incomplete.map(str::to_owned));
+    output_warnings.extend(incomplete.filter(|_| typed.fallbacks.uninspected).map(str::to_owned));
     output_warnings.extend(context.warnings);
     let mut findings = vec![];
     let db = FontDb::global();

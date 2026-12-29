@@ -1093,13 +1093,13 @@ fn groups_in_a_layer_with_a_look_are_placed_without_their_objects_past_the_canva
 }
 
 /// The place is refused, and nothing is left out, for a layer whose objects all lie beside the artboard, on
-/// both sides of it, and for a group in the layer whose own effect can draw an object past the canvas on
-/// the artboard.
+/// both sides of it, for a group in the layer whose own effect can draw an object past the canvas on the
+/// artboard, and for a Live Paint group in the layer, whose objects are the parts of one object.
 #[test]
 fn objects_past_the_canvas_that_the_artboard_can_show_are_not_left_out() {
     const FAR: f64 = vectorcraft_doc::MAX_COORD - 100.0;
     let dir = Folder::new("placed-far-kept");
-    for case in ["all beside", "group with an effect"] {
+    for case in ["all beside", "group with an effect", "Live Paint group"] {
         let src = dir.file(&format!("{case}.vectorcraft"));
         shadow_layer_source(&src, |d| {
             if case == "all beside" {
@@ -1107,6 +1107,12 @@ fn objects_past_the_canvas_that_the_artboard_can_show_are_not_left_out() {
             }
             let members = squares_at(d, &[10.0, FAR]).into_iter().map(std::sync::Arc::new).collect();
             let mut group = Node::group(d.alloc_id(), members);
+            if case == "Live Paint group" {
+                group.name = Some(vectorcraft_doc::live_paint::SOURCES_NAME.into());
+                let mut live = Node::group(d.alloc_id(), vec![std::sync::Arc::new(group)]);
+                live.name = Some(vectorcraft_doc::live_paint::LIVE_PAINT_NAME.into());
+                return vec![live];
+            }
             let params = json!({"moveH": -FAR, "copies": 1});
             group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
             vec![group]
@@ -1595,8 +1601,8 @@ fn output_warns_of_a_document_nested_too_deep_inside_a_placed_file() {
     assert!(warnings.contains("1 placed document may link to files"), "{warnings}");
 }
 
-/// An SVG with linked images counts a document nested too deep once when an effect draws the placed file
-/// as an image.
+/// An SVG with linked images counts a document nested too deep once when the file that holds it is placed
+/// twice, drawn as an image by an effect and as vectors.
 #[test]
 fn an_svg_counts_a_document_nested_too_deep_in_an_effect_image_once() {
     let dir = Folder::new("placed-too-deep-effect");
@@ -1605,6 +1611,7 @@ fn an_svg_counts_a_document_nested_too_deep_in_an_effect_image_once() {
     let mut s = session();
     let id = place(&mut s, &deep);
     radial_blur(&mut s, id);
+    place(&mut s, &deep);
     assert_eq!(warned(&mut s, &json!({"format": "svg", "images": "link"}), PAST_LIMIT), 1);
 }
 
@@ -1632,6 +1639,18 @@ fn a_save_with_linked_files_counts_every_placed_file_that_links_to_an_image() {
     let told: Vec<&str> = warnings.as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("does not include")).collect();
     assert_eq!(told.len(), 1, "{warnings}");
     assert!(told[0].starts_with(&format!("{count} placed documents link to files")), "{warnings}");
+}
+
+/// A save with Include Linked Files says that it could not look for links in a placed document whose
+/// stored file cannot be opened.
+#[test]
+fn a_save_with_linked_files_warns_of_a_placed_file_that_cannot_be_opened() {
+    let mut s = page_session();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    hold_placed(doc, "links-unreadable".into(), b"not a document");
+    let p = json!({"format": "vectorcraft", "includeLinked": true, "preview": false, "pdfCompatible": false});
+    let warnings = s.execute("document.serialize", &p).unwrap()["warnings"].to_string();
+    assert!(warnings.contains("1 placed document may link to files"), "{warnings}");
 }
 
 /// A placed file that holds one more placed document than drawing reads: a save for an older version

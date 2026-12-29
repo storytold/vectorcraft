@@ -6813,6 +6813,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// The prefixes of the files around a resource all come first in its name, however deep it is.
+    #[test]
+    fn the_name_of_a_resource_within_a_file_keeps_all_prefixes_in_front() {
+        let cases = [
+            ("placed:a/", "x", "placed:a/x"),
+            ("placed:a/", "placed:b/x", "placed:placed:a/b/x"),
+            ("placed:placed:a~2/b/", "placed:placed:c/d~3/x", "placed:placed:placed:placed:a~2/b/c/d~3/x"),
+        ];
+        for (namespace, name, within) in cases {
+            assert_eq!(name_within(namespace, name), within, "{name} in {namespace}");
+        }
+    }
+
     /// The copy of the document that effects draw with holds the symbols of a file read under the
     /// names they have already, with their 9-slice guides and one copy of each without them.
     #[test]

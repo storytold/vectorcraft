@@ -714,7 +714,7 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     };
     let printed = super::fonts::printed_art(&doc, &layers, areas, omits.then_some(&omitted), plates);
     let mut fallbacks = fallback_warnings(&printed.fallbacks);
-    fallbacks.extend(incomplete.map(str::to_owned));
+    fallbacks.extend(incomplete.filter(|_| printed.fallbacks.uninspected).map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
     let typed = super::fonts::substitution_warning_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
     ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image, objects: printed.objects }
@@ -727,9 +727,6 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
     let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
     super::place::document::warn_placed_preview_limit(limited, &mut warnings);
-    if fallbacks.incomplete {
-        warnings.push("The preview warnings count only part of the placed artwork because the inspection reached its limit.".into());
-    }
     warnings
 }
 

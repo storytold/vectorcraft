@@ -640,15 +640,9 @@ pub(super) struct PrintedFallbacks {
     /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows,
     /// by the key that the image of a preview would have.
     pub placed_left_out: BTreeSet<String>,
-    /// Whether the count left out documents placed inside others, past the limit of
-    /// [`Document::with_bitmap_placed_art`].
-    pub incomplete: bool,
-}
-
-/// The key that the image of the saved preview of the placed documents of `key` has in `d`, whose files
-/// are mounted for output.
-fn preview_key(d: &Document, key: &str) -> String {
-    format!("{}preview", d.placed_prefix(key))
+    /// Whether the art draws a placed document whose file is not mounted in the document: one past the
+    /// limit of [`Document::with_bitmap_placed_art`], when that mounted only part of them.
+    pub uninspected: bool,
 }
 
 /// Preview pixels used by the source art of an SVG effect image.
@@ -683,7 +677,11 @@ fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) 
     if all.is_empty() {
         return vec![];
     }
-    let mut warnings = super::print::fallback_warnings(&count());
+    let drawn = count();
+    let mut warnings = super::print::fallback_warnings(&drawn);
+    if drawn.uninspected {
+        warnings.push("The preview warnings count only part of the placed artwork because the inspection reached its limit.".into());
+    }
     warnings.extend(all.iter().filter(|w| !super::fileio::tells_of_previews(w)).cloned());
     warnings
 }
@@ -726,13 +724,15 @@ fn drawn_fallbacks(
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
     let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let mut walk = Printed::new(&mounted);
-    walk.fallbacks = Some(PrintedFallbacks { incomplete, ..Default::default() });
+    walk.fallbacks = Some(PrintedFallbacks::default());
     walk.hidden = hidden;
     walk.trace_options = trace_options;
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
     walk.children(extra, areas.as_ref());
-    walk.fallbacks.unwrap_or_default()
+    let mut fallbacks = walk.fallbacks.unwrap_or_default();
+    fallbacks.uninspected &= incomplete;
+    fallbacks
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
@@ -977,6 +977,9 @@ struct Printed<'a> {
     region_only: bool,
     /// The current placement depth when checking artwork rendered as pixels for SVG.
     raster_depth: Option<usize>,
+    /// While `d` is a placed file that a raster effect draws: the document mounted for output, and what
+    /// the names of the resources of `d` start with there.
+    placed_file: Option<(&'a Document, String)>,
     raster_inputs: Option<BTreeSet<String>>,
     owner: Option<NodeId>,
     /// The hidden objects the output writes, walked as if they were visible.
@@ -1216,6 +1219,7 @@ impl<'a> Printed<'a> {
             mask_only: false,
             region_only: false,
             raster_depth: None,
+            placed_file: None,
             raster_inputs: None,
             owner: None,
             hidden: HiddenArtwork::Omitted,
@@ -1889,39 +1893,67 @@ impl<'a> Printed<'a> {
         inner.mask_only = true;
         inner.knockout = self.knockout;
         inner.raster_depth = Some(depth + 1);
+        inner.placed_file = Some((self.output(), self.output_namespace(&p.key)));
         inner.node(&read.art, None);
         if let (Some(out), Some(inside)) = (&mut self.fallbacks, inner.fallbacks) {
-            let namespace = self.d.placed_prefix(&p.key);
-            let qualified = |key: String| vectorcraft_doc::placed_document::name_within(&namespace, &key);
-            out.images.extend(inside.images.into_iter().map(qualified));
-            out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
-            out.placed.extend(inside.placed.into_iter().map(qualified));
-            out.placed_read_limit.extend(inside.placed_read_limit.into_iter().map(qualified));
+            out.images.extend(inside.images);
+            out.image_read_limit.extend(inside.image_read_limit);
+            out.placed.extend(inside.placed);
+            out.placed_read_limit.extend(inside.placed_read_limit);
         }
     }
 
     /// The art that placed document `p`, object `n`, shows. One that shows nothing, because it is past the
-    /// limits of drawing and has no preview, is recorded.
+    /// limits of drawing and has no preview, is recorded, and so is that a file is not mounted.
     fn placed_art(&mut self, n: &Node, p: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
         let art = p.art_in(n, Some(self.d));
-        if art.is_empty()
-            && self.painting
-            && self.d.placed_left_out(&p.key)
+        let left_out = art.is_empty() && self.d.placed_left_out(&p.key);
+        let uninspected = !self.d.prepared_placement(&p.key) && self.d.images.contains_key(&p.key);
+        let preview = self.preview_key(&p.key);
+        if self.painting
             && let Some(out) = &mut self.fallbacks
         {
-            out.placed_left_out.insert(preview_key(self.d, &p.key));
+            out.uninspected |= uninspected;
+            if left_out {
+                out.placed_left_out.insert(preview);
+            }
         }
         art
     }
 
     fn record_rasterized_placed_preview(&mut self, key: &str, depth: usize) {
+        let preview = self.preview_key(key);
         if let Some(out) = &mut self.fallbacks {
             if depth >= vectorcraft_doc::placed_document::MAX_DEPTH || self.d.placed_preview_hit_read_limit(key) {
-                out.placed_read_limit.insert(preview_key(self.d, key));
+                out.placed_read_limit.insert(preview);
             } else {
-                out.placed.insert(preview_key(self.d, key));
+                out.placed.insert(preview);
             }
         }
+    }
+
+    /// The document whose placed files are mounted for output: that around the placed file being walked, or
+    /// the one walked.
+    fn output(&self) -> &'a Document {
+        self.placed_file.as_ref().map_or(self.d, |(output, _)| *output)
+    }
+
+    /// The name in [`Self::output`] of resource `name` of the document walked.
+    fn output_name(&self, name: &str) -> String {
+        match &self.placed_file {
+            Some((_, namespace)) => vectorcraft_doc::placed_document::name_within(namespace, name),
+            None => name.to_owned(),
+        }
+    }
+
+    /// What the names of the resources of the placed documents of `key` start with in [`Self::output`].
+    fn output_namespace(&self, key: &str) -> String {
+        self.output().placed_prefix(&self.output_name(key))
+    }
+
+    /// The key that the image of the saved preview of the placed documents of `key` has in [`Self::output`].
+    fn preview_key(&self, key: &str) -> String {
+        format!("{}preview", self.output_namespace(key))
     }
 
     /// Records for the preflight the images and placed documents that `step` of a blend shows, under
@@ -1980,18 +2012,19 @@ impl<'a> Printed<'a> {
                 self.missing_in_effect |= self.in_effect;
             }
         }
+        let key = self.output_name(&im.key);
         if self.painting
             && let Some(fallbacks) = &mut self.fallbacks
         {
             if self.d.placed_preview_hit_read_limit(&im.key) {
-                fallbacks.placed_read_limit.insert(im.key.clone());
+                fallbacks.placed_read_limit.insert(key);
             } else if self.d.is_placed_preview(&im.key) {
-                fallbacks.placed.insert(im.key.clone());
+                fallbacks.placed.insert(key);
             } else if im.link.is_some() && self.d.image_blob(im).is_some_and(ImageBlob::is_proxy) {
                 if self.d.image_preview_hit_read_limit(&im.key) {
-                    fallbacks.image_read_limit.insert(im.key.clone());
+                    fallbacks.image_read_limit.insert(key);
                 } else {
-                    fallbacks.images.insert(im.key.clone());
+                    fallbacks.images.insert(key);
                 }
             }
         }
@@ -3978,6 +4011,66 @@ mod tests {
                 *template = true;
             }
             assert_eq!(reported(vec![Arc::new(layer), square.clone()]), (0, 0, 0), "{case} on a template layer in a shown one");
+        }
+    }
+
+    /// A preview two files deep has the same key in vectors and in a raster effect, also when a symbol of
+    /// the document has the name that the file inside would take, so that its names get a number.
+    #[test]
+    fn a_preview_in_a_nested_file_has_one_key_in_vectors_and_in_effects() {
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let placed = |key: &str, id: u64| {
+            let p = vectorcraft_doc::PlacedDocument {
+                link: "/missing/nested-preview-key.vectorcraft".into(),
+                key: key.into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 20.0,
+                height: 20.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            (p.clone(), Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p))))
+        };
+        let data = ImageBlob::new("application/json", b"nested-preview-key".to_vec());
+
+        let mut badge = Document::new(20.0, 20.0);
+        let mut photo = ImageBlob::new("image/png", vec![1]);
+        photo.proxy = Some(photo.bytes.clone());
+        badge.images.insert("photo".into(), photo);
+        let xf = craft_geom::Affine::IDENTITY;
+        let link = Some("photo.png".into());
+        let image = ImageObject { key: "photo".into(), width: 20, height: 20, xf, link, placement: Default::default(), pixels: None };
+        let badge_art = Node::group(NodeId(900), vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(image))))]);
+
+        let mut card = Document::new(20.0, 20.0);
+        let (p, node) = placed("key-badge", 902);
+        card.images.insert(p.key.clone(), data.clone());
+        card.keep_placed_read(&p, data.bytes.clone(), (badge, badge_art, frame));
+        let card_art = Node::group(NodeId(903), vec![Arc::new(node)]);
+
+        let mut doc = Document::new(100.0, 80.0);
+        let (p, node) = placed("key-card", 904);
+        doc.images.insert(p.key.clone(), data.clone());
+        doc.keep_placed_read(&p, data.bytes.clone(), (card, card_art, frame));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, node.clone()).unwrap();
+
+        for (name, key) in [
+            ("Mark", "placed:placed:key-card/key-badge/photo"),
+            ("placed:placed:key-card/key-badge/Mark", "placed:placed:key-card/key-badge~2/photo"),
+        ] {
+            let mut doc = doc.clone();
+            let art = Arc::new(Node::group(NodeId(905), vec![]));
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art, dynamic: false });
+            let _reads = doc.nest_placed_reads();
+            let mounted = doc.with_placed_art();
+            let mut walk = Printed::new(&mounted);
+            walk.fallbacks = Some(PrintedFallbacks::default());
+            walk.children(&mounted.layers, None);
+            let expected = BTreeSet::from([key.to_owned()]);
+            assert_eq!(walk.fallbacks.unwrap().images, expected, "in vectors, with the symbol {name}");
+            assert_eq!(rasterized_fallbacks(&mounted, &node).0.images, expected, "in an effect, with the symbol {name}");
         }
     }
 

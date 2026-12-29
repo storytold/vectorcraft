@@ -1419,12 +1419,10 @@ pub(in crate::cmd) fn warn_links_not_included(saved: &Document, warnings: &mut V
     }
     match unknown {
         0 => {}
-        1 => warnings.push(
-            "1 placed document may link to files that the saved file does not include: some of the documents placed in it were not looked through"
-                .into(),
-        ),
+        1 => warnings
+            .push("1 placed document may link to files that the saved file does not include: it could not be looked through completely".into()),
         n => warnings.push(format!(
-            "{n} placed documents may link to files that the saved file does not include: some of the documents placed in them were not looked through"
+            "{n} placed documents may link to files that the saved file does not include: they could not be looked through completely"
         )),
     }
 }
@@ -1432,7 +1430,7 @@ pub(in crate::cmd) fn warn_links_not_included(saved: &Document, warnings: &mut V
 /// Whether the art of `p`, whose file is stored as `blob`, or of a file placed in it links to a file of
 /// which only the preview is stored. `Some(false)` when only the preview of `p` is stored. `None` when
 /// none of the files looked through does, and others were not looked through: those past the number `left`,
-/// and those [`MAX_NESTED_READS`] files deep.
+/// those [`MAX_NESTED_READS`] files deep and those that cannot be opened.
 fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) -> Option<bool> {
     if blob.is_proxy() {
         return Some(false);
@@ -1440,7 +1438,7 @@ fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) ->
     let _drawing = Drawing::enter()?;
     // The stored bytes alone, with no linked file read.
     let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw");
-    let Ok(mut opened) = opened else { return Some(false) };
+    let mut opened = opened.ok()?;
     let art = group(std::mem::take(&mut opened.nodes), opened.clip);
     let used = used_images(&opened.doc, &art);
     let images = &opened.doc.images;

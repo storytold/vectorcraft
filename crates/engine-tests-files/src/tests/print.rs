@@ -226,12 +226,21 @@ fn session_placing(count: usize) -> Session {
 }
 
 /// The warnings of previews in output drawn in pixels say that they count only part of the art when a
-/// placed file holds more placed files than are inspected.
+/// placed file that the output shows holds more placed files than are inspected. So does the check of a
+/// document that prints as a bitmap.
 #[test]
 fn pixel_output_warns_when_it_inspects_only_part_of_the_placed_files() {
-    for (count, partial) in [(4096, false), (4097, true)] {
-        let png = session_placing(count).execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
-        assert_eq!(png["warnings"].to_string().contains("count only part of the placed artwork"), partial, "{count}: {}", png["warnings"]);
+    for (count, shown, partial) in [(4096, true, false), (4097, true, true), (4097, false, false)] {
+        let mut s = session_placing(count);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]).visible = shown;
+        let png = s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
+        let told = png["warnings"].to_string();
+        assert_eq!(told.contains("count only part of the placed artwork"), partial, "{count}, shown: {shown}: {told}");
+        s.execute("print.setup", &json!({"settings": {"advanced": {"printAsBitmap": true}}})).unwrap();
+        let told = s.execute("document.preflight", &json!({"output": "print"})).unwrap()["outputWarnings"].to_string();
+        assert_eq!(told.contains("checked only part of the placed artwork"), partial, "print, {count}, shown: {shown}: {told}");
     }
 }
 
