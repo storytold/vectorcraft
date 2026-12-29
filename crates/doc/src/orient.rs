@@ -366,7 +366,7 @@ impl Node {
                 children.iter().fold(None, |acc, c| union_opt(acc, c.bounds_after_transform(symbols, a, visual, frame)))
             }
             NodeKind::Blend { children, spec } if frame => {
-                let keys = children.iter().fold(None, |acc, key| union_opt(acc, key.bounds_after_transform(symbols, a, visual, frame)));
+                let keys: Vec<Option<Rect>> = children.iter().map(|key| key.bounds_after_transform(symbols, a, visual, frame)).collect();
                 let spine = spec.spine.as_ref().and_then(|path| {
                     let mut path = path.clone();
                     path.transform(a);
@@ -375,11 +375,11 @@ impl Node {
                 if visual {
                     let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
                     let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
-                    crate::blend::visual_bounds(children, spine, keys, outset, Some(symbols), |key| {
-                        key.bounds_after_transform(symbols, a, false, frame)
+                    crate::blend::visual_bounds((children, spec), spine, &keys, outset, Some(symbols), |key, visual| {
+                        key.bounds_after_transform(symbols, a, visual, frame)
                     })
                 } else {
-                    union_opt(keys, spine)
+                    keys.into_iter().fold(spine, union_opt)
                 }
             }
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),

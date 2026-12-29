@@ -157,6 +157,7 @@ const ROWS: &[Row] = &[
                 why: "the copy is searched for the names of symbols and patterns",
             },
             Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "art_over_regions",

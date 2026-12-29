@@ -256,6 +256,105 @@ fn crossed_clipping_type_that_an_effect_moves_clips_by_its_contours() {
     assert_crossed(d, filled, open, "outlined");
 }
 
+/// Make the selected type of `s` clip a rectangle that covers the page, with `wrap` around the type,
+/// and select the clip group.
+fn clip_page(s: &mut Session, wrap: impl FnOnce(&mut Document, Node) -> Node) {
+    let open = s.doc_mut().unwrap();
+    let d = Arc::make_mut(&mut open.doc);
+    let (group, art) = (d.alloc_id(), d.alloc_id());
+    let art = Node::path(art, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(fill(), Paint::None, 0.0));
+    let text = open.selection.objects[0];
+    let clip = d.node(text).unwrap().clone();
+    let clip = wrap(d, clip);
+    *d.node_mut(text).unwrap() = Node::new(group, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    open.selection.objects = vec![group];
+}
+
+/// Clipping type whose letters run against each other keeps the spots open that it leaves open live.
+#[test]
+fn outlined_clipping_type_stays_open_where_opposite_letters_cross() {
+    let _adding = adding_fonts();
+    let bare = || CharStyle { fill: Paint::None, stroke: Paint::None, ..style(StrokeOf::Characters) };
+    let stroked = CharStyle { fill: Paint::None, ..style(StrokeOf::Characters) };
+    for (what, two_fonts, style) in [("one font", false, bare()), ("two fonts", true, bare()), ("stroked", false, stroked)] {
+        let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, two_fonts, style).unwrap();
+        let mut s = placed(text, StrokeOf::Characters, 1.0);
+        clip_page(&mut s, |_, text| text);
+        assert_crossed(&s.doc().unwrap().doc, 63, 73, &format!("{what}, the canvas"));
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(types(d), 0, "{what}");
+        assert_crossed(d, 63, 73, &format!("{what}, outlined"));
+    }
+
+    // In a group that clips by the overlap of its members and moves it.
+    let text = vectorcraft_text::test_fonts::crossed_type(ORIGIN, false, bare()).unwrap();
+    let mut s = placed(text, StrokeOf::Characters, 1.0);
+    clip_page(&mut s, |d, text| {
+        let page = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
+        let mut overlap = Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(page)]);
+        overlap.extras_mut().clip_intersect = true;
+        overlap.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 20.0}), visible: true });
+        overlap
+    });
+    assert_crossed(&s.doc().unwrap().doc, 83, 93, "an overlap group, the canvas");
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(types(d), 0);
+    assert_crossed(d, 83, 93, "an overlap group, outlined");
+}
+
+/// Letters of one font that overlap run one way, so clipping type keeps a path for each.
+#[test]
+fn overlapping_letters_of_clipping_type_stay_a_path_each() {
+    let _adding = adding_fonts();
+    let tight = CharStyle { tracking: -600.0, fill: Paint::None, stroke: Paint::None, ..style(StrokeOf::Characters) };
+    let text = vectorcraft_text::test_fonts::overlap_type(ORIGIN, "HH", tight).unwrap();
+    let mut s = placed(text, StrokeOf::Characters, 1.0);
+    clip_page(&mut s, |_, text| text);
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let mut letters = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if n.clips() {
+            letters.extend(n.clipping_path().and_then(|clip| clip.children()).map(Vec::len));
+        }
+    });
+    assert_eq!(letters, [2]);
+}
+
+/// A stroke at 0% opacity shows nothing, so the outlined fill keeps the contours of the font, unless an
+/// Outline Stroke effect around the type takes the stroke's settings.
+#[test]
+fn outlined_type_with_a_clear_stroke_follows_it_only_for_outline_stroke() {
+    let _adding = adding_fonts();
+    for (id, want) in [("path.offsetPath", 3), ("path.outlineStroke", 1)] {
+        let mut s = letter(StrokeOf::Object, 1.0);
+        let open = s.doc_mut().unwrap();
+        let d = Arc::make_mut(&mut open.doc);
+        let group = d.alloc_id();
+        let text = d.node_mut(open.selection.objects[0]).unwrap();
+        for item in &mut text.appearance.items {
+            if let AppearanceItem::Stroke(stroke) = item {
+                stroke.opacity = 0.0;
+            }
+        }
+        let mut around = Node::group(group, vec![Arc::new(text.clone())]);
+        around.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
+        *text = around;
+        open.selection.objects = vec![group];
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(types(d), 0, "{id}");
+        let mut contours = vec![];
+        d.walk(|n| {
+            if n.appearance.fill().is_some_and(|row| row.paint == fill()) {
+                contours.extend(n.stroke_path().map(|path| path.elements().iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).count()));
+            }
+        });
+        assert_eq!(contours, [want], "{id}");
+    }
+}
+
 /// Outline Stroke on the group that forms the clipping path follows the moved letters' outer
 /// edges at the type's stroke width, live and after Create Outlines.
 #[test]
