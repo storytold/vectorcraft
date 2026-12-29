@@ -117,6 +117,24 @@ fn passes_the_limit(doc: fn(usize) -> Document, writer: &str, most_bytes: usize)
     (over, format!("{writer}: {} for {} copies, {} for {}", took(&small), PAST[0], took(&large), PAST[1]))
 }
 
+/// Draws on the calling thread alone until dropped: each drawing thread keeps memory of its own, so
+/// their number would change what is measured.
+struct OneThread(Option<u16>);
+
+impl OneThread {
+    fn start() -> Self {
+        let before = vectorcraft_render::default_threads_override();
+        vectorcraft_render::set_default_threads(Some(0));
+        Self(before)
+    }
+}
+
+impl Drop for OneThread {
+    fn drop(&mut self) {
+        vectorcraft_render::set_default_threads(self.0);
+    }
+}
+
 /// Writes the documents that `doc` gives with every writer: those named in `over` pass the limit on
 /// generated objects, and the others stay within it.
 fn check(doc: fn(usize) -> Document, over: &[&str]) {
@@ -127,6 +145,7 @@ fn check(doc: fn(usize) -> Document, over: &[&str]) {
 fn check_with_memory(doc: fn(usize) -> Document, over: &[&str], most_bytes: usize) {
     let _one = measuring();
     set_up();
+    let _drawing = OneThread::start();
     let known: Vec<&str> = writers().filter(|w| over.contains(w)).collect();
     assert_eq!(known.len(), over.len(), "{over:?} names something that writes no art");
     let mut wrong = vec![];
@@ -147,25 +166,22 @@ fn a_distorted_repeater_is_written_within_the_limit() {
     check(distorted_repeater, &["eps"]);
 }
 
-/// EPS export holds the paths of the copies in the cells, which are not counted.
 #[test]
 fn a_grid_repeat_is_written_within_the_limit() {
-    check(grid_repeat, &["eps"]);
+    check(grid_repeat, &[]);
 }
 
-/// Flattening holds the paths of the instances, which are not counted.
 #[test]
 fn nested_symbols_are_written_within_the_limit() {
-    check(nested_symbols, &["eps", "object.flattenTransparency"]);
+    check(nested_symbols, &[]);
 }
 
-/// EPS export holds the paths of the copies in the steps, which are not counted.
 #[test]
 fn a_blend_of_blends_is_written_within_the_limit() {
-    check(nested_blends, &["eps"]);
+    check(nested_blends, &[]);
 }
 
-/// EPS export holds the paths of the copies of the group's members, which are not counted.
+/// EPS export draws all the copies of the group's members as one path, which no limit counts.
 #[test]
 fn copies_of_copies_are_written_within_the_limit() {
     check(copies_of_copies, &["eps"]);
@@ -185,10 +201,9 @@ fn copied_clipping_paths_of_a_linked_file_are_written_within_the_limit() {
     check(linked_copied_clips, &["eps", "object.flattenTransparency"]);
 }
 
-/// EPS export draws the copies when it flattens them, which takes memory that no limit counts.
 #[test]
 fn copied_images_are_written_within_the_limit() {
-    check_with_memory(copied_images, &["eps"], DRAWN_BYTES);
+    check_with_memory(copied_images, &[], DRAWN_BYTES);
 }
 
 #[test]
@@ -641,16 +656,14 @@ fn a_pattern_fill_is_written_within_the_limit() {
     }
 }
 
-/// Flattening holds the paths of all the lines' art, which are not counted.
 #[test]
 fn an_art_brush_is_written_within_the_limit() {
-    check(art_brush, &["eps", "object.flattenTransparency"]);
+    check(art_brush, &[]);
 }
 
-/// Flattening holds the paths of all the lines' art, which are not counted.
 #[test]
 fn a_scatter_brush_is_written_within_the_limit() {
-    check(scatter_brush, &["eps", "object.flattenTransparency"]);
+    check(scatter_brush, &[]);
 }
 
 fn node(d: &mut Document, kind: NodeKind) -> Node {

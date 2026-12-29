@@ -281,7 +281,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
         other => other,
     };
     // Without an Export for Screens folder outside the read roots.
-    let native = super::access::with_readable_settings_folder(&native);
+    let native = super::access::for_native_file(&native, so.include_linked);
     so.pretty = so.pretty_fits(&native);
     let limited = vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
     warnings.extend(limited_warnings(limited).into_iter().map(str::to_owned));
@@ -383,7 +383,7 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkB
         (Cow::Borrowed(doc), Vec::new())
     };
     // Without an Export for Screens folder outside the read roots.
-    let native = super::access::with_readable_settings_folder(&native);
+    let native = super::access::for_native_file(&native, so.include_linked);
     let bytes = vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
     Ok((bytes, warnings))
 }

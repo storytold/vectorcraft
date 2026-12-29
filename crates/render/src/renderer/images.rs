@@ -324,11 +324,13 @@ impl Renderer {
                     ctx.set_paint_transform(im.xf * drawn);
                     ctx.set_fill_rule(fill_rule(*rule));
                     ctx.fill_path(bp);
+                    self.count_image(ctx, f.view, bp);
                 }
                 None => {
                     ctx.set_transform(f.view * im.xf);
                     ctx.set_paint_transform(drawn);
                     ctx.fill_rect(&part);
+                    self.count_image(ctx, f.view * im.xf, &part);
                 }
             }
             ctx.reset_paint_transform();

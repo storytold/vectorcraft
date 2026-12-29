@@ -85,6 +85,12 @@ pub fn expect_new(path: &str) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !std::path::Path::new(path).exists() {
         return settle_new(path);
     }
+    only_create(path);
+}
+
+/// [`expect_new`] without a look at what is at `path`: a write there refuses a link that leads
+/// nowhere too, as a name that is taken. For a caller that tries another name then.
+pub(super) fn only_create(path: &str) {
     with_names(|names| {
         if !names.iter().any(|n| n == path) {
             names.push(path.to_string());

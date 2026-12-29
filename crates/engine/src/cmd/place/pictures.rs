@@ -90,7 +90,7 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
     for picture in &pictures.pictures {
         let Some((node, natural, extent)) = art.get(picture.art) else { continue };
         // A name the document keeps a natural size for would draw this symbol at that size.
-        let name = unique_name_from(NAME, &mut next, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
+        let name = unique_name_from(NAME, &mut next, str::to_string, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
         let (drawn, reduced) = drawn(picture, d, node, *natural, *extent);
         d.symbols.push(Symbol { name: name.clone(), art: Arc::new(drawn), dynamic: false });
         taken.insert(name.clone());

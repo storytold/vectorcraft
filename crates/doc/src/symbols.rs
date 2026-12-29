@@ -219,7 +219,10 @@ fn reach_round_type(n: &Node, outer: f64, symbols: &SymbolBoxes) -> Option<f64> 
         }
         NodeKind::Repeat(r) => farthest(r.repeated(), 0.0),
         // The strokes of the steps can reach past those of the keys, round what the keys hold.
-        NodeKind::Blend { children, .. } => farthest(children, 0.0).map(|reach| reach.max(crate::blend::steps_outset(children, reach))),
+        NodeKind::Blend { children, .. } => farthest(children, 0.0).map(|reach| {
+            let paint = |n: &Arc<Node>| reach_round_type(n, 0.0, symbols).unwrap_or(0.0);
+            reach.max(crate::blend::steps_outset(children, reach, &paint))
+        }),
         _ => n.children().and_then(|children| farthest(children, 0.0)),
     };
     inner.map(|reach| outer + reach)
@@ -7138,6 +7141,40 @@ mod tests {
                 let outset = crate::live::max_outset(&[Arc::new(n)], Some(&d.symbol_boxes()));
                 assert!(holds(geometry.inflate(outset, outset), expected), "{outset} pt holds {expected:?}");
             }
+        }
+    }
+
+    /// The box of an instance has room for the steps of a blend in the art that draw a group stroke round
+    /// a live object of the other key, whether the art is measured whole or by how far its paint reaches.
+    #[test]
+    fn an_instance_holds_blend_steps_with_a_group_stroke_round_live_objects() {
+        let mut d = Document::new(400.0, 400.0);
+        let round = |width: f64| {
+            let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            stroke.join = crate::LineJoin::Round;
+            Appearance { items: vec![crate::AppearanceItem::Stroke(stroke)], ..Default::default() }
+        };
+        let mut key = |x: f64, group_stroke: f64, stroke: f64| {
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), round(stroke));
+            let live = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(square)] });
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(live)]);
+            group.appearance = round(group_stroke).into();
+            Arc::new(group)
+        };
+        let keys = vec![key(0.0, 40.0, 0.0), key(100.0, 2.0, 40.0)];
+        let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(20), ..Default::default() };
+        let steps = crate::blend::blend_expand(&keys, &spec);
+        let expected = steps.iter().filter_map(Node::visual_bounds).reduce(|a, b| a.union(b)).unwrap();
+        let held = keys.iter().filter_map(|k| k.visual_bounds()).reduce(|a, b| a.union(b)).unwrap();
+        assert!(expected.y0 < held.y0 - 5.0, "the steps {expected:?} paint past the keys {held:?}");
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        symbol(&mut d, "Blend", vec![blend]);
+        let n = instance(&mut d, "Blend", Affine::IDENTITY);
+        let spent = d.symbol_boxes();
+        spent.geometric_work.set(None);
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().quick(), spent] {
+            let b = n.visual_bounds_with(&boxes).unwrap();
+            assert!(holds(b, expected), "{b:?} holds {expected:?}");
         }
     }
 

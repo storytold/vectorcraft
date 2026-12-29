@@ -330,9 +330,9 @@ pub struct Renderer {
     left_out_before: u64,
     /// Whether this frame left out made art that could affect cached pixels.
     made_art_omitted: bool,
-    /// About how many tiles the edges drawn into the current context cross since it was last
-    /// rendered, and the most it holds ([`Self::render_queued`]).
-    queued: u64,
+    /// What was drawn into the current context since it was last rendered, and the most tiles it
+    /// holds ([`Self::render_queued`]).
+    queued: made_art::Queued,
     queue_limit: u64,
     /// How the art in the current context can be rendered in parts.
     held: made_art::Held,
