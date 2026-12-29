@@ -165,6 +165,8 @@ struct Drag {
     /// Alt+Shift press on a stroke spot with no existing width point: clicking commits a marker at
     /// `spot.t` with its sampled widths instead of opening a dialog.
     add_on_click: bool,
+    /// Even the unsnapped position is occupied, so an unindexed preview would replace the point.
+    blocks_new_point: bool,
     moved: bool,
     /// The seam point of a closed stroke: it keeps its place, so a drag of its center does not
     /// slide it.
@@ -918,6 +920,11 @@ pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
 /// The status message for a press on a stroke the tool leaves alone ([`WidthTool::keeps_size`]).
 pub const KEEPS_SIZE: &str = "The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.";
 
+/// An unindexed add at this fraction would replace the entries already there.
+fn occupied_width_position(st: &StrokeLayer, t: f64) -> bool {
+    st.profile.as_ref().is_some_and(|pr| pr.points.iter().any(|q| (q.0 - t).abs() <= SAME_T))
+}
+
 /// Side widths (points) of a stroke at fraction `t`.
 pub fn sides_at(st: &StrokeLayer, t: f64) -> (f64, f64) {
     let (l, r) = st.profile.as_ref().map(|p| p.at(t)).unwrap_or((1.0, 1.0));
@@ -1005,12 +1012,19 @@ impl WidthTool {
         // without changing which segment (or branch of a self-crossing) gets edited.
         let st = stroke_of(cx.doc, owner)?;
         let sp = cx.doc.node(id)?.path_data()?.subpaths.get(sub)?;
-        let (raw_t, q, n) = self.snap.on_stroke(cx, owner, sp, (seg, u, q));
-        let mut at = (st.profile_t(raw_t, sp.closed), q, n);
-        if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
-            at = Self::off_seam(st, st.profile.as_ref(), sp, at);
-        }
-        let (t, p, n) = at;
+        let round = runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner));
+        let profile_at = |(raw_t, p, n)| {
+            let at = (st.profile_t(raw_t, sp.closed), p, n);
+            if round { Self::off_seam(st, st.profile.as_ref(), sp, at) } else { at }
+        };
+        let snapped = profile_at(self.snap.on_stroke(cx, owner, sp, (seg, u, q)));
+        // Only an explicit hit may edit an existing point. A new point near a taken crossing
+        // keeps its unsnapped position instead of replacing both entries of a discontinuity.
+        let (t, p, n) = if snapped.1 != q && occupied_width_position(st, snapped.0) {
+            profile_at((fraction_at(sp, seg, u), q, left_normal(tangent(&sp.segment(seg), u))))
+        } else {
+            snapped
+        };
         let (left, right) = sides_at(st, t);
         Some(Spot { owner, id, sub, t, p, n, left, right })
     }
@@ -1572,6 +1586,9 @@ impl Tool for WidthTool {
                     return vec![];
                 }
                 let Some((w, _)) = Self::hit(cx, &spot, p) else {
+                    if stroke_of(cx.doc, spot.owner).is_some_and(|st| occupied_width_position(st, spot.t)) {
+                        return vec![];
+                    }
                     self.selected = Some((spot.owner, vec![spot.t]));
                     return vec![Action::Dialog("widthPoint".into(), json!({"id": spot.owner.0, "t": spot.t}))];
                 };
@@ -1667,6 +1684,7 @@ impl Tool for WidthTool {
                             others,
                             press: p,
                             add_on_click: false,
+                            blocks_new_point: false,
                             moved: false,
                             fixed,
                             live_alt,
@@ -1675,9 +1693,7 @@ impl Tool for WidthTool {
                     }
                     None => {
                         let side = (p - spot.p).dot(spot.n) >= 0.0;
-                        let at_existing = stroke_of(cx.doc, spot.owner)
-                            .and_then(|st| st.profile.as_ref())
-                            .is_some_and(|pr| pr.points.iter().any(|&(t, _, _)| (t - spot.t).abs() <= SAME_T));
+                        let at_existing = stroke_of(cx.doc, spot.owner).is_some_and(|st| occupied_width_position(st, spot.t));
                         self.selected = Some((spot.owner, vec![spot.t]));
                         let mode = Mode::Width(ev.mods.alt.then_some(side));
                         Drag {
@@ -1694,6 +1710,7 @@ impl Tool for WidthTool {
                             others: vec![],
                             press: p,
                             add_on_click: ev.mods.alt && ev.mods.shift && !at_existing,
+                            blocks_new_point: at_existing,
                             moved: false,
                             fixed: false,
                             live_alt: false,
@@ -1738,7 +1755,7 @@ impl Tool for WidthTool {
                     )];
                 }
                 let Some(d) = &mut self.drag else { return vec![] };
-                if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
+                if d.blocks_new_point || (d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0)) {
                     return vec![];
                 }
                 d.follow_alt(cx, ev.mods.alt);
@@ -2519,6 +2536,103 @@ mod tests {
     }
 
     #[test]
+    fn width_handle_excludes_the_reconstructed_center_of_a_circle() {
+        let circle = craft_geom::shapes::ellipse(Rect::new(140.0, 140.0, 260.0, 260.0));
+        let sp = &circle.subpaths[0];
+        let curve = sp.segment(0);
+        let diagonal = Vec2::new(1.0, -1.0);
+        let normal_cross = |center: Point, normal: Vec2, crossing: Point| (crossing - center).cross(diagonal) / normal.cross(diagonal);
+        // This crossing on the first cubic acquires center drift in the arc-length round trip.
+        let crossing = curve.eval(0.1);
+        let place_at = curve.eval(0.115);
+        let (mut d, id) = doc_line();
+        let node = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, .. } = &mut node.kind else { panic!("width stroke path") };
+        *path = circle;
+        let (a, b) = (crossing - diagonal * 12.0, crossing + diagonal * 12.0);
+        let guide = add_line(&mut d, (a.x, a.y), (b.x, b.y));
+        let guide = d.node_mut(guide).unwrap();
+        guide.locked = true;
+        let NodeKind::Path { guide, .. } = &mut guide.kind else { panic!("diagonal guide path") };
+        *guide = true;
+
+        let (s, paint) = (Selection::default(), paint());
+        let c = ToolContext { width_start_arrow: false, guides_visible: true, ..cx(&d, &s, &paint) };
+        let mut tool = WidthTool::default();
+        let press = PointerEvent::new(PointerKind::Down, place_at.x, place_at.y);
+        assert_eq!(tool.pointer(&c, &press), vec![Action::Begin("Width Point".into())]);
+        let placed = tool.drag.as_ref().unwrap().spot;
+        assert!(placed.p.distance(crossing) < 1e-5, "{placed:?}");
+        let handle = placed.p + placed.n * 6.0;
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, handle.x, handle.y));
+        let (command, widths) = preview(&acts);
+        assert_eq!(command, "stroke.widthPoint.set");
+        assert!(widths.get("index").is_none());
+        let t = widths["t"].as_f64().unwrap();
+        let left = widths["left"].as_f64().unwrap() / 5.0;
+        let right = widths["right"].as_f64().unwrap() / 5.0;
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, handle.x, handle.y)), vec![Action::Commit]);
+        let points = vec![(0.0, 1.0, 1.0), (t, left, right), (t + 0.5, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+
+        let c = ToolContext { width_start_arrow: false, guides_visible: true, ..cx(&d, &s, &paint) };
+        let point = WidthTool::points_of(&c, id, id, 0, [None, None])[1];
+        let old_target = normal_cross(point.p, point.n, crossing).abs();
+        assert!((1e-6..1e-3).contains(&old_target), "{old_target}");
+        for (from, to) in [(point.left, 3.0), (-point.right, -3.0)] {
+            let mut tool = WidthTool::default();
+            let (press, drag) = (point.p + point.n * from, point.p + point.n * to);
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Width Point".into())]);
+            let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, drag.x, drag.y));
+            let (command, widths) = preview(&acts);
+            assert_eq!((command, &widths["id"], &widths["index"]), ("stroke.widthPoint.set", &json!(id.0), &json!(1)));
+            for side in ["left", "right"] {
+                assert!((widths[side].as_f64().unwrap() - 3.0).abs() < 1e-6, "{widths}");
+            }
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, drag.x, drag.y)), vec![Action::Commit]);
+        }
+    }
+
+    #[test]
+    fn a_new_width_point_keeps_both_sides_of_a_discontinuity_at_the_crossing() {
+        let (mut d, id) = doc_line();
+        let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.width = 40.0;
+        let old = [(0.25, 1.0, 1.5), (0.25, 2.0, 0.75)];
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), old[0], old[1], (1.0, 1.0, 1.0)] });
+        for x in [150.0, 190.0] {
+            let guide = add_line(&mut d, (x, 100.0), (x, 300.0));
+            d.node_mut(guide).unwrap().locked = true;
+        }
+        let (s, paint) = (Selection::default(), paint());
+        let c = cx(&d, &s, &paint);
+        for (x, expected) in [(153.0, 0.265), (193.0, 0.45)] {
+            let mut tool = WidthTool::default();
+            let press = PointerEvent::new(PointerKind::Down, x, 193.0);
+            assert_eq!(tool.pointer(&c, &press), vec![Action::Begin("Width Point".into())]);
+            let drag = PointerEvent::new(PointerKind::Drag, x, 187.0);
+            let acts = tool.pointer(&c, &drag);
+            let (command, widths) = preview(&acts);
+            assert_eq!((command, &widths["id"]), ("stroke.widthPoint.set", &json!(id.0)));
+            assert!(widths.get("index").is_none(), "the press missed the existing handles");
+            let t = widths["t"].as_f64().unwrap();
+            assert!((t - expected).abs() < 1e-6, "{widths}");
+            // The engine removes entries within SAME_T of a new point, before inserting it.
+            let existing = &stroke_of(&d, id).unwrap().profile.as_ref().unwrap().points;
+            let survivors: Vec<_> = existing.iter().copied().filter(|q| q.0 == 0.25 && (q.0 - t).abs() > SAME_T).collect();
+            assert_eq!(survivors, old, "both incoming and outgoing sides survive");
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, x, 187.0)), vec![Action::Commit]);
+        }
+
+        // A press missing the handles can also project directly onto the occupied fraction.
+        let mut tool = WidthTool::default();
+        let press = PointerEvent::new(PointerKind::Down, 150.0, 193.0);
+        assert_eq!(tool.pointer(&c, &press), vec![Action::Begin("Width Point".into())]);
+        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 187.0)).is_empty());
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 187.0)), vec![Action::Commit]);
+    }
+
+    #[test]
     fn width_crossings_respect_grid_priority() {
         let (mut d, id) = doc_line();
         let guide = add_line(&mut d, (150.0, 100.0), (150.0, 300.0));
@@ -2550,7 +2664,7 @@ mod tests {
         let along = PathSeg::Line(Line::new((140.0, 200.0), (160.0, 200.0)));
         let snap = WidthSnap::default();
         let crossing = |context: &ToolContext| snap.crossing(context, owner, along, Point::new(152.0, 200.0), None);
-        let assert_x = |context: &ToolContext, expected| {
+        let assert_x = |context: &ToolContext, expected: f64| {
             let hit = crossing(context).unwrap();
             assert!((hit.x - expected).abs() < 1e-6, "{hit:?} != {expected}");
         };

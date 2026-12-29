@@ -2308,12 +2308,14 @@ impl Targets {
     /// Test only that segment against nearby paths, with the same limit as [`Self::crossing`].
     /// For a handle, `except` is its own width point at the center of the stroke.
     pub(crate) fn crossing_on(&self, along: PathSeg, p: Point, tol: f64, except: Option<Point>) -> Option<Point> {
+        // A center reconstructed from an arc-length fraction can miss its original crossing.
+        const CENTER_EPS: f64 = 1e-3;
         self.segments
             .iter()
             .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
             .take(32)
             .flat_map(|(_, c)| crossings(&along, c, p))
-            .filter(|q| q.distance(p) <= tol && except.is_none_or(|center| q.distance(center) > 1e-6))
+            .filter(|q| q.distance(p) <= tol && except.is_none_or(|center| q.distance(center) > CENTER_EPS))
             .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
     }
 
