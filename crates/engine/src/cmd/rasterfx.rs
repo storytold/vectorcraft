@@ -2075,7 +2075,9 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// Intertwine group that holds such objects is the group of the objects it draws
 /// ([`live_images_group`]). Inside groups, layers and opacity masks, the members are looked at the same
 /// way, after the effects, fills and strokes of the group or layer itself ([`drawn_before_images`]), which
-/// stay live in a symbol and in what draws nothing ([`FlattenReport::groups_live`]). The color adjustments
+/// stay live in a symbol and in what draws nothing ([`FlattenReport::groups_live`]). A symbol instance or live
+/// object whose own effects reshape its art shows the live art of the symbols in it to them
+/// ([`StagedSymbols::reshapes_own_art`]). The color adjustments
 /// of a group, layer or symbol instance recolor what is in it before the images are made
 /// ([`placed_instance`] for an instance), so that the white behind an image stays white, as on the
 /// canvas. In the art of a symbol whose instances change its parts, adjusted and live objects stay as they
@@ -2168,7 +2170,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
         }
         return staged_image(out, n, v, report);
     }
-    if outlined {
+    if outlined || report.symbols.reshapes_own_art(n) {
         // The symbols of instances in `n` show their live art to its effects.
         let mut m = n.clone();
         let named = report.symbols.show_live_art(&mut m);
@@ -2177,7 +2179,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
     if let Some((group, stage_group_own)) = live_images_group(out, n, report) {
         return Some(staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group));
     }
-    let drawn = if report.groups_live { None } else { drawn_before_images(out, n) };
+    let drawn = drawn_before_images(out, n, report);
     let evaluated = drawn.is_some();
     let mut m = drawn.unwrap_or_else(|| n.clone());
     let mask = staged_mask(out, &mut m, report);
@@ -2197,14 +2199,17 @@ fn staged_before_own_image(out: &mut Document, n: &Node, report: &mut FlattenRep
     if !own_image && let Some(marked) = marks_apart(out, n, report) {
         return Some(staged(out, &marked, report).unwrap_or(marked));
     }
-    if is_container(n)
-        && effects::has_adjustment(n)
-        && !report.keeps_parts
-        && holds_stage(n)
-        && let Some(recolored) = effects::adjust_in_document(out, n, None)
-    {
-        let stage_own = stage_own && !has_own_adjustment(n);
-        return Some(staged_with_own_effects(out, &recolored, report, stage_own).unwrap_or(recolored));
+    if is_container(n) && effects::has_adjustment(n) && !report.keeps_parts {
+        // The adjustments recolor the art that the effects of `n` make of the symbols its members show.
+        let nested = !own_image && report.symbols.reshapes_nested(n);
+        let drawn = if nested { drawn_before_images(out, n, report) } else { None };
+        report.refused_group = (nested && drawn.is_none()).then_some(n.id);
+        if (drawn.is_some() || holds_stage(n))
+            && let Some(recolored) = effects::adjust_in_document(out, drawn.as_ref().unwrap_or(n), None).or(drawn)
+        {
+            let stage_own = stage_own && !has_own_adjustment(n);
+            return Some(staged_with_own_effects(out, &recolored, report, stage_own).unwrap_or(recolored));
+        }
     }
     placed_instance(out, n, report)
 }
@@ -2250,15 +2255,17 @@ fn marks_apart(d: &Document, n: &Node, report: &FlattenReport) -> Option<Node> {
 /// [`staged_mask`] for `n` and, in a group or layer, for the visible members at any depth, which stay as
 /// they are otherwise; `true` when one changed.
 fn staged_masks(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
-    fn holds_mask(n: &Node) -> bool {
+    fn holds_mask(symbols: &StagedSymbols, n: &Node) -> bool {
         n.visible
-            && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
-                || is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| holds_mask(c))))
+            && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && symbols.holds(&m.art))
+                || is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| holds_mask(symbols, c))))
     }
     let mut changed = staged_mask(out, n, report);
     if is_container(n) {
-        for c in n.children_mut().into_iter().flatten().filter(|c| holds_mask(c)) {
-            changed |= staged_masks(out, Arc::make_mut(c), report);
+        for c in n.children_mut().into_iter().flatten() {
+            if holds_mask(&report.symbols, c) {
+                changed |= staged_masks(out, Arc::make_mut(c), report);
+            }
         }
     }
     changed
@@ -2292,10 +2299,54 @@ fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) 
 /// Group or layer `n` with its own geometry and Pathfinder effects, fills and strokes evaluated as the
 /// canvas draws them ([`effects::drawn_container_before_raster`]), when it holds a Rasterize image that
 /// Transform effects move ([`holds_shown_stage`]): those effects reshape the path that the image is made of, and
-/// those fills and strokes paint its shape, which the image alone would lose. `None` for any other object.
-fn drawn_before_images(d: &Document, n: &Node) -> Option<Node> {
-    let holds = effects::draws_members(n) && n.children()?.iter().any(|c| holds_shown_stage(c));
-    if holds { effects::drawn_container_before_raster(d, n) } else { None }
+/// those fills and strokes paint its shape, which the image alone would lose. Also when a symbol that its members
+/// show holds the image and those effects reshape it ([`StagedSymbols::reshapes_nested`]). That art takes the
+/// place of the instance, so its images count here ([`reserve_added_images`]). When they do not fit, record
+/// the fallback. A group with a Pathfinder effect stays live so the bake applies its effects to the
+/// finished images. Otherwise, evaluate only if a member holds a shown stage of its own, keeping the
+/// moving symbol instances in place. `None` where the effects of groups stay live or there is no art to evaluate.
+fn drawn_before_images(d: &Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+    if report.refused_group.take() == Some(n.id) || report.groups_live || !effects::draws_members(n) {
+        return None;
+    }
+    let nested = report.symbols.reshapes_nested(n);
+    let direct = || n.children().is_some_and(|ch| ch.iter().any(|c| holds_shown_stage(c)));
+    if !nested && !direct() {
+        return None;
+    }
+    let drawn = effects::drawn_container_before_raster(d, n)?;
+    if nested && reserve_added_images(d, n, &drawn, report).is_none() {
+        report.record_staging_fallback(n);
+        if effects::has_pathfinder(n) || !direct() {
+            return None;
+        }
+        drop(drawn);
+        return report.symbols.drawn_with_instances(d, n);
+    }
+    Some(drawn)
+}
+
+/// Take the images that `drawn` makes besides those of `n`, the group it is made of, from the staging budget.
+/// Those of `n` itself count where they already do: in the art of a symbol, blend, repeat or Intertwine group.
+fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut FlattenReport) -> Option<()> {
+    let before = report.live_raster;
+    let all = LiveRasterBudget { images: usize::MAX, pixels: u64::MAX, placements: usize::MAX, inks: before.inks };
+    let mut left = all;
+    reserve_stage_images(d, n, 1, Some(&report.spot_plates), &mut left)?;
+    let mut budget = LiveRasterBudget {
+        images: before.images.saturating_add(all.images - left.images),
+        pixels: before.pixels.saturating_add(all.pixels - left.pixels),
+        placements: before.placements.saturating_add(all.placements - left.placements),
+        inks: before.inks,
+    };
+    reserve_stage_images(d, drawn, 1, Some(&report.spot_plates), &mut budget)?;
+    report.live_raster = LiveRasterBudget {
+        images: budget.images.min(before.images),
+        pixels: budget.pixels.min(before.pixels),
+        placements: budget.placements.min(before.placements),
+        inks: before.inks,
+    };
+    Some(())
 }
 
 /// Symbol instance `n` as the group of the art that the canvas draws for it, when that art holds an image
@@ -3756,6 +3807,310 @@ mod tests {
         }
     }
 
+    /// The width that `n` covers.
+    fn drawn_width(n: &vectorcraft_doc::Node) -> f64 {
+        n.visual_bounds().unwrap().width()
+    }
+
+    /// Offset Path on a group reshapes the path of an image that moves in a symbol its member shows, itself or
+    /// through another symbol, as it does for a member that is no instance: for a group on a layer and for one in
+    /// a symbol. The image in the symbol keeps its size. The effects of a group with a Pathfinder effect are
+    /// evaluated too. Transform moves the instance as a whole, and a hidden member needs no image.
+    #[test]
+    fn a_group_reshapes_the_images_in_the_symbols_it_shows() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        let staged = |id: &str, member: &str, in_symbol: bool| {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(turned.clone()) });
+            let inner = instance_of(&mut doc, "Inner");
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(inner) });
+            let mut shown = match member {
+                "path" => turned,
+                "two symbols" => instance_of(&mut doc, "Outer"),
+                _ => instance_of(&mut doc, "Inner"),
+            };
+            shown.visible = member != "hidden";
+            let params = if id == "distort.transform" { json!({"moveH": 5}) } else { json!({"offset": 5}) };
+            let mut object = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+            object.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+            if in_symbol {
+                doc.symbols.push(Symbol { dynamic: false, name: "Group".into(), art: Arc::new(object) });
+                object = instance_of(&mut doc, "Group");
+            }
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let out = super::effects::evaluating_before_raster(|| super::staged_document(&doc, &mut report)).unwrap();
+            assert_eq!(report.checkpoint(), (0, 0, 0), "{id}, {member}");
+            assert!(report.placed_symbols.is_empty(), "{id}, {member}");
+            out
+        };
+        for in_symbol in [false, true] {
+            let direct = drawn_width(&staged("path.offsetPath", "path", in_symbol).layers[0]);
+            for member in ["symbol", "two symbols"] {
+                let out = staged("path.offsetPath", member, in_symbol);
+                let object = &out.layers[0].children().unwrap()[0];
+                assert_eq!(images_and_effects(object), (1, vec![]), "{member}, in a symbol: {in_symbol}");
+                let (width, alone) = (drawn_width(object), drawn_width(&out.symbols[0].art));
+                assert!((width - direct).abs() < 1.0, "{member}, in a symbol: {in_symbol}, {width} wide and not {direct}");
+                assert!(width > alone + 10.0, "{member}, in a symbol: {in_symbol}, {width} wide beside {alone}");
+            }
+        }
+        let (_, left) = images_and_effects(&staged("pathfinder.add", "symbol", false).layers[0]);
+        assert!(!left.iter().any(|id| id == "pathfinder.add"), "{left:?}");
+        for (id, member) in [("distort.transform", "symbol"), ("path.offsetPath", "hidden")] {
+            let out = staged(id, member, false);
+            assert_eq!(images_and_effects(&out.layers[0]), (0, vec![id.to_string()]), "{id}, {member}");
+        }
+    }
+
+    /// Without room for the images in the symbol that its member shows, a group with Offset Path, also one with a
+    /// color adjustment, stays as it is, and is recorded once for the warning.
+    #[test]
+    fn a_group_past_the_image_limit_keeps_the_symbols_it_shows() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+        let mut group = Node::group(doc.alloc_id(), vec![]);
+        group.children_mut().unwrap().push(Arc::new(instance_of(&mut doc, "S")));
+        group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        group.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: false });
+        for (room, left, adjusted) in [(0, 0, false), (1, 0, false), (3, 2, false), (0, 0, true), (3, 2, true)] {
+            group.appearance.effects[1].visible = adjusted;
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.images = room;
+            let staged = super::staged(&mut doc.clone(), &group, &mut report);
+            assert_eq!(staged.is_some(), room > 0, "room for {room} images");
+            assert_eq!(report.checkpoint(), (0, 0, usize::from(room == 0)), "room for {room} images");
+            assert_eq!(report.live_raster.images, left, "room for {room} images");
+        }
+    }
+
+    /// Past the image limit, Offset Path still reshapes the image of a direct member, with or without
+    /// Invert Colors. The symbol instance keeps its original mark and uses the symbol's image.
+    #[test]
+    fn a_group_past_the_image_limit_still_reshapes_its_direct_image() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
+        let member = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::translate((50.0, 0.0)) });
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(turned.clone()), Arc::new(member)]);
+        group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+
+        let alone = super::staged(&mut doc.clone(), &turned, &mut super::FlattenReport::new(super::Which::All, &doc)).unwrap();
+        for inverted in [false, true] {
+            let around: Option<Arc<[String]>> = inverted.then(|| Arc::from(["Around".to_string()]));
+            Arc::make_mut(&mut group.children_mut().unwrap()[1]).extras_mut().inside_symbols.clone_from(&around);
+            if inverted {
+                group.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
+            }
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.images = 0;
+            let mut out = doc.clone();
+            let staged = super::staged(&mut out, &group, &mut report).unwrap();
+            assert_eq!(report.checkpoint(), (0, 0, 1));
+            let [direct, instance] = staged.children().unwrap().as_slice() else { panic!("expected two members") };
+            assert_eq!(images_and_effects(&staged), (1, vec![]));
+            assert!(drawn_width(direct) > drawn_width(&alone) + 10.0);
+            assert!(matches!(&instance.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"));
+            assert_eq!(instance.extras().inside_symbols, around);
+
+            out.insert(Some(out.layers[0].id), 0, staged).unwrap();
+            let area = craft_geom::Rect::new(20.0, 20.0, 21.0, 21.0);
+            let drawn = vectorcraft_render::Renderer::new().render_region(&out, area, 1.0, false);
+            assert_eq!((drawn.pixels[0] < 128, drawn.pixels[3]), (inverted, 255));
+        }
+    }
+
+    /// Past the image limit, Trap and Offset Path stay live for the bake, and the fallback is recorded once.
+    #[test]
+    fn a_group_past_the_image_limit_keeps_its_pathfinder_effects_live() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
+        let member = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::translate((10.0, 0.0)) });
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(member)]);
+        group.appearance.effects.extend([
+            Effect { id: "pathfinder.trap".into(), params: json!({"thickness": 1}), visible: true },
+            Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true },
+        ]);
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+        report.live_raster.images = 0;
+        let staged = super::staged(&mut doc, &group, &mut report).unwrap();
+        assert_eq!(images_and_effects(&staged).0, 1);
+        assert_eq!(staged.appearance.effects, group.appearance.effects);
+        assert_eq!(report.checkpoint(), (0, 0, 1));
+    }
+
+    /// A group with Offset Path in a symbol, which holds an image that moves and shows a symbol with another,
+    /// needs room for those two images and no more.
+    #[test]
+    fn a_group_in_a_symbol_counts_each_image_in_it_once() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
+        let member = instance_of(&mut doc, "S");
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(member)]);
+        group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        doc.symbols.push(Symbol { dynamic: false, name: "Around".into(), art: Arc::new(group) });
+        let instance = instance_of(&mut doc, "Around");
+        for (room, fallbacks) in [(1, 1), (2, 0)] {
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.images = room;
+            let staged = super::staged(&mut doc.clone(), &instance, &mut report).unwrap();
+            assert_eq!(report.checkpoint(), (0, 0, fallbacks), "room for {room} images");
+            assert_eq!(report.live_raster.images, 0, "room for {room} images");
+            assert_eq!(images_and_effects(&staged), (room, vec![]), "room for {room} images");
+        }
+    }
+
+    /// Invert Colors on a group with Offset Path recolors the art that the effect makes of the symbol its member
+    /// shows, on the canvas and in the export: the white square is black.
+    #[test]
+    fn a_group_recolors_the_art_it_reshapes_of_the_symbols_it_shows() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Document, Effect, Node, Symbol};
+
+        // Whether the pixel in the middle of the square is dark, and its opacity.
+        let middle = |d: &Document| {
+            let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+            let drawn = vectorcraft_render::Renderer::new().render_region(d, area, 1.0, false);
+            let at = (20 * 100 + 20) * 4;
+            (drawn.pixels[at] < 128, drawn.pixels[at + 3])
+        };
+        for inverted in [false, true] {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+            let member = instance_of(&mut doc, "S");
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+            group.appearance.effects = vec![
+                Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true },
+                Effect { id: "addon.color.invert".into(), params: json!({}), visible: inverted },
+            ];
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+            let flat = super::flatten_raster_effects(&doc).unwrap();
+            let object = &flat.layers[0].children().unwrap()[0];
+            assert_eq!((images_and_effects(object).0, adjusted_containers(object)), (1, 0), "inverted: {inverted}");
+            for (shown, d) in [("the canvas", &doc), ("the export", &flat)] {
+                assert_eq!(middle(d), (inverted, 255), "inverted: {inverted}, {shown}");
+            }
+        }
+    }
+
+    /// Offset Path on a symbol instance reshapes the path of the image that moves in its symbol, on a layer and
+    /// in the art of another symbol, and the finished document has no live art.
+    #[test]
+    fn an_instance_reshapes_the_images_in_its_symbol() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        for nested in [false, true] {
+            let widths = [false, true].map(|visible| {
+                let (mut doc, turned) = turned_square();
+                doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+                let mut object = instance_of(&mut doc, "S");
+                object.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible });
+                if nested {
+                    doc.symbols.push(Symbol { dynamic: false, name: "Around".into(), art: Arc::new(object) });
+                    object = instance_of(&mut doc, "Around");
+                }
+                doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+
+                let flat = super::flatten_raster_effects(&doc).unwrap();
+                assert_eq!(flat.symbols.len(), doc.symbols.len(), "nested: {nested}, visible: {visible}");
+                let object = &flat.layers[0].children().unwrap()[0];
+                assert_eq!(images_and_effects(object).0, usize::from(visible), "nested: {nested}, visible: {visible}");
+                drawn_width(if visible { object } else { &flat.symbols[0].art })
+            });
+            assert!(widths[1] > widths[0] + 10.0, "nested: {nested}, {widths:?}");
+        }
+    }
+
+    /// A symbol instance, or a repeat of one, with Offset Path shows the live art of the symbol to the effect, also
+    /// with an opacity mask that holds an image that moves. With Transform it shows the symbol.
+    #[test]
+    fn an_object_shows_the_live_art_of_its_symbols_to_its_effects() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, OpacityMask, RepeatSpec, Symbol};
+
+        for (repeated, masked, id) in [
+            (true, false, "path.offsetPath"),
+            (true, false, "distort.transform"),
+            (false, false, "distort.transform"),
+            (false, false, "path.offsetPath"),
+            (false, true, "path.offsetPath"),
+        ] {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
+            let mut object = instance_of(&mut doc, "S");
+            if repeated {
+                let grid = RepeatSpec::grid(vec![Arc::new(object)], 40.0, 40.0);
+                object = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+            }
+            if masked {
+                object.extras_mut().mask = Some(Box::new(OpacityMask::new(turned, true)));
+            }
+            object.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            let staged = super::staged(&mut doc, &object, &mut report).unwrap_or(object);
+            let instance = if repeated { &staged.children().unwrap()[0] } else { &staged };
+            let NodeKind::SymbolInstance { symbol, .. } = &instance.kind else { panic!("the instance stays") };
+            let case = format!("repeated: {repeated}, masked: {masked}, {id}");
+            assert_eq!(report.symbols.is_live_art(symbol), id == "path.offsetPath", "{case}");
+            let mask = staged.extras().mask.as_ref().map(|m| images_and_effects(&m.art).0);
+            assert_eq!(mask, masked.then_some(1), "{case}");
+        }
+    }
+
+    /// Staging ends for a group with Offset Path whose member is an instance of a symbol that shows itself, and
+    /// for one in that symbol. The member stays an instance, and the group in the symbol makes one image.
+    #[test]
+    fn a_group_that_reshapes_a_symbol_that_shows_itself_ends_staging() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        for in_symbol in [false, true] {
+            let (mut doc, turned) = turned_square();
+            let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true };
+            let again = instance_of(&mut doc, "S");
+            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(again)]);
+            art.appearance.effects.extend(in_symbol.then(|| offset.clone()));
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+            let mut object = instance_of(&mut doc, "S");
+            if !in_symbol {
+                object = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+                object.appearance.effects.push(offset);
+            }
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let out = super::effects::evaluating_before_raster(|| super::staged_document(&doc, &mut report)).unwrap();
+            if !in_symbol {
+                let member = &out.layers[0].children().unwrap()[0].children().unwrap()[0].kind;
+                assert!(matches!(member, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"), "{member:?}");
+            }
+            assert_eq!(images_and_effects(&out.layers[0]).0, usize::from(in_symbol), "in the symbol: {in_symbol}");
+            assert!(report.placed_symbols.is_empty(), "in the symbol: {in_symbol}");
+        }
+    }
+
     /// The images in a symbol instance count at the size of the instance, and those in a repeat once for
     /// each object it draws.
     #[test]
@@ -4183,9 +4538,9 @@ mod tests {
 
             // Without a member that shows, no image is made and the group is not evaluated.
             let mut group = Node::clone(&d.layers[0].children().unwrap()[0]);
-            assert!(super::drawn_before_images(&d, &group).is_some());
+            assert!(super::drawn_before_images(&d, &group, &mut report).is_some());
             std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]).visible = false;
-            assert!(super::drawn_before_images(&d, &group).is_none());
+            assert!(super::drawn_before_images(&d, &group, &mut report).is_none());
         }
     }
 

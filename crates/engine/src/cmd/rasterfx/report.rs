@@ -57,6 +57,9 @@ pub(super) struct FlattenReport {
     /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
     /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
     pub groups_live: bool,
+    /// The adjusted group whose art [`super::drawn_before_images`] did not make, until the next group is looked
+    /// at: its effects are not evaluated again.
+    pub refused_group: Option<NodeId>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
@@ -203,6 +206,7 @@ impl FlattenReport {
             placed_rasters: Default::default(),
             placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
+            refused_group: None,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),

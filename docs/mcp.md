@@ -22068,17 +22068,21 @@ the symbols whose instances it holds included, and not of placed images. Crop Ma
 images stay where the canvas draws them. When a group in the art of a symbol has placed images and crop marks, a 3D
 effect, Vector Bevel or Vector Halftone, or other effects, fills or strokes of its own that do more than move them,
 PDF and SVG export write each instance of the symbol as a group in which those effects reshape the art before the
-images are made. Type in that group is written as outlines. When only an instance of another symbol in the group has
-the placed images, those other effects, fills and strokes apply to the finished images instead, as they do for such a
-group on a layer. Crop marks, 3D effects, Vector Bevel and Vector Halftone do not have this limit. An instance past
-the limits and an inline graphic show the images made for the art of the symbol. A color adjustment on a group, layer,
-symbol instance, blend, repeat or Intertwine group recolors the art before these images are made, so the white
-background of Rasterize stays white. The images in a symbol instance past the limits of images, places and pixels are
-made of its moved and recolored art. When the art of the instance exceeds the object limit, the images are made of the
-art of the symbol before it is recolored. An instance of a symbol whose instances change parts of it is also written
-as a group when its art has a color adjustment, a blend, a repeat or an Intertwine group that holds placed images.
-Past the limits, the adjustment in the symbol recolors the images instead, and the blend, repeat or Intertwine group
-in it is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the object.
+images are made. Type in that group is written as outlines. A geometry effect other than Transform, or a Pathfinder
+effect, on a group or layer also reshapes the art of the symbols whose instances it holds before the images are made,
+and so does such a geometry effect on a symbol instance, blend, repeat or Intertwine group. An instance of a symbol
+that shows itself or holds a 3D effect stays an instance in such a group, and its images keep their shape.
+The instances in a group past the limits also show the images of their symbols. If the group has a Pathfinder effect
+or is a compound shape, the group's effects apply to the finished images. Otherwise, the effects still reshape the art
+of the other members before their images are made. An instance past the limits and an inline graphic show the images
+made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine
+group recolors the art before these images are made, so the white background of Rasterize stays white. The images in a
+symbol instance past the limits of images, places and pixels are made of its moved and recolored art. When the art of
+the instance exceeds the object limit, the images are made of the art of the symbol before it is recolored. An
+instance of a symbol whose instances change parts of it is also written as a group when its art has a color
+adjustment, a blend, a repeat or an Intertwine group that holds placed images. Past the limits, the adjustment in the
+symbol recolors the images instead, and the blend, repeat or Intertwine group in it is written as one past
+the limits is. Expand Appearance and `object.rasterize` make one image of the object.
 When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.
 With a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
