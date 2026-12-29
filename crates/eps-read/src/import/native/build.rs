@@ -938,7 +938,7 @@ pub(super) fn build_weighing(
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
     let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
-    note_unwrapped(resolve_text_wrap(&mut doc)?, &mut notes);
+    note_unwrapped(resolve_wrap_around_blends(&typed_blends, &filled, &mut doc, &bindings, &xml_ids, &text_looks)?, &mut notes);
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
@@ -1064,6 +1064,7 @@ pub(super) fn build_weighing(
         }
         None => unmark(&mut doc.layers, true, true, false, &mut vec![]),
     }
+    let wrapped_as_live = typed_blends.wraps_as_live(&doc);
     let typed_blends = blends_left_waiting(typed_blends, &mut doc, &filled, &mut notes);
     doc.limit_depth_noting(&mut notes);
     // Before a graph variable binds a graph, which may be plain art after all, and before the document is
@@ -1071,6 +1072,7 @@ pub(super) fn build_weighing(
     ai::settle_label_styles(&mut doc, graph_labels, &mut notes);
     let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
     settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
+    wrap_around_settled(wrapped_as_live, &mut doc, &mut notes)?;
     // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
     let gone = bound.iter().filter(|b| !is_bound(&doc, b)).count();
     notes.extend(ai::bindings_note(skipped + gone));
@@ -1319,18 +1321,52 @@ pub(crate) fn waiting_art<'a>(warped: &'a mut ai::WarpedType, envelopes_drawn: &
     warped.waiting_art().chain(envelopes_drawn.iter_mut().map(|(_, art)| art))
 }
 
+/// The one object that the part `part` of a blend became: the text object of a text slot, unless it
+/// became several or that text object with others, or the part itself.
+fn object_of(part: NodeId, filled: &std::collections::HashMap<NodeId, Filled>) -> Option<NodeId> {
+    match filled.get(&part) {
+        Some(f) if f.text != f.objects => None,
+        Some(f) => <[NodeId; 1]>::try_from(f.text.as_slice()).ok().map(|[one]| one),
+        None => Some(part),
+    }
+}
+
 /// Make the blends of type of `doc` live where they come out as their drawn steps
 /// ([`ai::TypedBlends::settle`]), which are what was compared with the page, with a note when
 /// one keeps its steps. A key object that is a text slot is the one text object the slot became.
 fn settle_typed_blends(blends: ai::TypedBlends, doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>, notes: &mut Vec<String>) {
-    let part_of = |slot: NodeId| match filled.get(&slot) {
-        Some(f) if f.text != f.objects => None,
-        Some(f) => <[NodeId; 1]>::try_from(f.text.as_slice()).ok().map(|[one]| one),
-        None => Some(slot),
-    };
-    if blends.settle(doc, part_of) > 0 && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+    if blends.settle(doc, |part| object_of(part, filled)) > 0 && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
         notes.push(ai::BLEND_DRAWN.to_string());
     }
+}
+
+/// Once the blends have settled, lay out the area type that wrapped around their drawn steps as around
+/// live blends (`wrapped_as_live`, [`ai::TypedBlends::wraps_as_live`]) around what they became. Fails as
+/// [`resolve_text_wrap`] does, for the outlines of the drawn steps that stay.
+fn wrap_around_settled(wrapped_as_live: bool, doc: &mut Document, notes: &mut Vec<String>) -> Result<(), String> {
+    if wrapped_as_live {
+        note_unwrapped(resolve_text_wrap(doc)?, notes);
+    }
+    Ok(())
+}
+
+/// [`resolve_text_wrap`] with the drawn steps of the blends that wait as the live blends they are to
+/// become ([`ai::TypedBlends::wrap_as_live`]), so that type is laid out the same around blends of paths,
+/// which are live by then, and blends of type. Blends in layers that are too deep keep their drawn
+/// steps.
+fn resolve_wrap_around_blends(
+    blends: &ai::TypedBlends,
+    filled: &std::collections::HashMap<NodeId, Filled>,
+    doc: &mut Document,
+    bindings: &[ai::BindingRef],
+    ids: &HashMap<String, Option<NodeId>>,
+    text_looks: &HashMap<NodeId, NodeId>,
+) -> Result<bool, String> {
+    if has_wraps(doc) && !blends.is_empty() && !doc.layers_too_deep() {
+        let (_, bound) = variable_binding_targets(doc, bindings, ids, filled, [text_looks, &HashMap::new()]);
+        blends.wrap_as_live(doc, bound.into_iter().flat_map(|(targets, _)| targets), |part| object_of(part, filled));
+    }
+    resolve_text_wrap(doc)
 }
 
 /// The stories that flow from a frame that only a blend's key object holds into a later frame outside
@@ -1627,8 +1663,25 @@ fn bind_variables<'a>(
     filled: &std::collections::HashMap<NodeId, Filled>,
     redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
 ) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
-    let [text_looks, retyped] = redirected;
-    let mut skipped = skipped;
+    let (unmatched, mut bound) = variable_binding_targets(doc, bindings, ids, filled, redirected);
+    for (targets, variable) in &bound {
+        for id in targets {
+            doc.variables.bind(*id, variable);
+        }
+    }
+    bound.retain(|b| is_bound(doc, b));
+    (skipped + unmatched, bound)
+}
+
+/// Select the objects that each variable binds in the document as it stands.
+fn variable_binding_targets<'a>(
+    doc: &Document,
+    bindings: &'a [ai::BindingRef],
+    ids: &HashMap<String, Option<NodeId>>,
+    filled: &HashMap<NodeId, Filled>,
+    [text_looks, retyped]: [&HashMap<NodeId, NodeId>; 2],
+) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
+    let mut skipped = 0;
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
@@ -1665,12 +1718,6 @@ fn bind_variables<'a>(
             skipped += 1;
         }
     }
-    for (targets, variable) in &bound {
-        for id in targets {
-            doc.variables.bind(*id, variable);
-        }
-    }
-    bound.retain(|b| is_bound(doc, b));
     (skipped, bound)
 }
 

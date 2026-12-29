@@ -48,7 +48,7 @@ pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
     EVEN_ALONG_CURVES_KEY, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads,
-    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
 pub(crate) use brush::art_weight;
 pub use brush::{

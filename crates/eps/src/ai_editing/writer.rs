@@ -1020,8 +1020,6 @@ pub(super) struct Writer<'a> {
     key_blend_lost: bool,
     /// Has an object of the document text wrap options? Looked for with the first blend of area type.
     has_text_wrap: Option<bool>,
-    /// The blends that area type wraps around. Looked for with the first blend of type.
-    wrapped_blends: Option<HashSet<NodeId>>,
     /// The place in the document's text threads of the thread each threaded frame is in
     /// ([`Self::thread_of`]). Collected with the first text object looked for.
     threaded_frames: Option<HashMap<NodeId, usize>>,
@@ -1292,7 +1290,6 @@ impl<'a> Writer<'a> {
             planned_blends: HashMap::new(),
             key_blend_lost: false,
             has_text_wrap: None,
-            wrapped_blends: None,
             threaded_frames: None,
             blend_role: None,
             lent_bound: None,

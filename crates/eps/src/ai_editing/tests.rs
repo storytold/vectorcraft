@@ -43649,17 +43649,35 @@ fn a_blend_of_area_type_beside_a_wrap_object_is_written_as_its_steps() {
     }
 }
 
-/// A blend of point type with text wrap options, or in a group that has them, is written as its steps
-/// above area type in its layer, which the reader wraps around each step. Without area type, or with it
-/// above the blend or in another layer, it is written live, and reads back live with its options.
+/// The bounds of the wrap shapes of the area type of `doc`, in document coordinates, a list for each
+/// text object.
+fn wrap_boxes(doc: &Document) -> Vec<Vec<Rect>> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind
+            && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+        {
+            out.push(t.wrap.iter().filter_map(|w| Some(t.xf.transform_rect_bbox(w.path.bounds()?))).collect());
+        }
+    });
+    out
+}
+
+/// A blend of paths or of point type with text wrap options, or in a group that has them, is written
+/// live and reads back live with its options wherever area type is. Area type below it in its layer
+/// wraps around the bounds of the blend.
 #[test]
-fn a_blend_of_type_that_area_type_wraps_around_is_written_as_its_steps() {
+fn a_blend_with_text_wrap_is_live_above_area_type() {
     let places = ["below", "above", "another layer", "none"];
-    for (area, in_group) in places.into_iter().flat_map(|area| [(area, false), (area, true)]) {
+    let cases =
+        places.into_iter().flat_map(|area| [(area, false), (area, true)]).flat_map(|(area, in_group)| [true, false].map(|t| (area, in_group, t)));
+    for (area, in_group, typed) in cases {
         let mut doc = Document::new(400.0, 200.0);
         let layer = doc.layers[0].id;
-        let mut key =
-            |x: f64, y: f64, c: Color| type_key(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(12.0, c)));
+        let mut key = |x: f64, y: f64, c: Color| match typed {
+            true => type_key(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(12.0, c))),
+            false => key_square(&mut doc, x, y, 10.0, c),
+        };
         let keys = vec![key(20.0, 60.0, Color::rgb(1.0, 0.0, 0.0)), key(180.0, 140.0, Color::rgb(0.0, 0.0, 1.0))];
         let framed = type_key(&mut doc, framed_type(false, (0.0, 0.0), Color::BLACK));
         let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
@@ -43673,14 +43691,22 @@ fn a_blend_of_type_that_area_type_wraps_around_is_written_as_its_steps() {
             doc.insert(Some(layer), usize::MAX, n).unwrap();
         }
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        let (what, live) = (format!("area type {area}, in a group {in_group}"), area != "below");
-        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), !live, "{what}: {:?}", out.warnings);
-        assert_eq!(program(&doc).contains("ShapeBlendPathType"), live, "{what}");
+        let what = format!("area type {area}, in a group {in_group}, a blend of type {typed}");
+        assert!(!out.warnings.iter().any(|w| w == writer::BLENDS), "{what}: {:?}", out.warnings);
+        assert!(program(&doc).contains("ShapeBlendPathType"), "{what}");
         let back = read_back(&doc);
         let blends = blends_in(&back);
-        assert_eq!(blends.len(), usize::from(live), "{what}");
-        let own = (live && !in_group).then_some(vectorcraft_doc::TextWrap { offset: 4.0, invert: false });
-        assert_eq!(blends.first().and_then(|b| b.extras().wrap), own, "{what}");
+        let [blend] = blends.as_slice() else { panic!("{what}: {} blends", blends.len()) };
+        let own = (!in_group).then_some(vectorcraft_doc::TextWrap { offset: 4.0, invert: false });
+        assert_eq!(blend.extras().wrap, own, "{what}");
+        let boxes = wrap_boxes(&back);
+        let around: Vec<Rect> = boxes.iter().flatten().copied().collect();
+        assert_eq!((boxes.len(), around.len()), (usize::from(area != "none"), usize::from(area == "below")), "{what}: {boxes:?}");
+        let bounds = blend.geometric_bounds().expect("the bounds of its keys");
+        for r in around {
+            let off = [r.x0 - bounds.x0, r.y0 - bounds.y0, r.x1 - bounds.x1, r.y1 - bounds.y1];
+            assert_eq!(off.map(|d| (d * 1e3).round() + 0.0), [0.0; 4], "{what}: {r:?} around {bounds:?}");
+        }
     }
 }
 

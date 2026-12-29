@@ -22053,6 +22053,26 @@ fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
     }
 }
 
+/// Text wrap options that come after a blend's record, its own or those of a group around it, leave the
+/// blend live above type, without waiting for the kind of that type.
+#[test]
+fn a_blend_with_text_wrap_options_of_its_own_is_live_above_type() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let options = wrap_dictionary(&["9 /Real (AI11TextWrapOffset) ,"]);
+    for (what, art, own) in [("the blend", format!("{blend}{options}"), Some(9.0)), ("a group", format!("u\n{blend}U\n{options}"), None)] {
+        let r = read_ok(&layer(&(slot_object(0) + &art)));
+        assert!(r.typed_blends.is_empty(), "options of {what}");
+        let mut found = vec![];
+        r.doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Blend { .. }) || wrap_of(n).is_some() {
+                found.push((matches!(n.kind, NodeKind::Blend { .. }), wrap_of(n).map(|w| w.offset)));
+            }
+        });
+        let expected = if own.is_some() { vec![(true, own)] } else { vec![(false, Some(9.0)), (true, None)] };
+        assert_eq!(found, expected, "options of {what}");
+    }
+}
+
 /// A blend that is a key object of another keeps its drawn steps where they have text wrap options and
 /// type is below, since only the outer blend can wait for the type. It is live, with its options, where
 /// no type is below, and without options. The outer blend is live either way.

@@ -4070,8 +4070,10 @@ impl<'a> Reader<'a> {
             return false;
         }
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
-        let wraps = self.type_in_layer && crate::import::ai::blend::has_wrap_options(steps);
-        if !wraps && !self.blend_art.holds_type(edit) {
+        // The blend's own dictionary, and that of a group around it, come after the record: their options
+        // aren't the steps'.
+        let wrapped_steps = crate::import::ai::blend::has_wrap_options(steps);
+        if !(self.type_in_layer && wrapped_steps) && !self.blend_art.holds_type(edit) {
             return false;
         }
         let mut look_type = false;
@@ -4096,7 +4098,7 @@ impl<'a> Reader<'a> {
             own.visible = false;
             f.wraps.forget(at);
             self.blend_art.waits.insert(drawn, edit);
-            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
+            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots, wrapped_steps });
             return true;
         }
         false

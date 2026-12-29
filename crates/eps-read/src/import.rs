@@ -145,7 +145,7 @@ pub use ai::{
     parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision,
     pathfinder_removes_unpainted, puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable,
     reshapes_whole, same_steps_scaled, short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
-    type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
+    type_as_read, type_paint_limit, warp_number, warps,
 };
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{ImageLook, outlines_countable, save_work};

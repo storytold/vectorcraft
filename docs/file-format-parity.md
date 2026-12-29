@@ -344,7 +344,7 @@ private editing data. VectorCraft:
   is painted with a pattern, has attributes the editing copy leaves out, or has a step that can't be written as type (as
   type blended with a filled or stroked path does, whose steps have the path's fill or stroke over their characters, and
   area type blended with any path, whose steps are stretched), of area type in a document whose objects have text
-  wrap options, blends of type with text wrap options, or in a group with them, in a document with area type, blends of
+  wrap options, blends of
   type past 256 or past 1,000 text objects in their key objects, blends of type in a graph, blends of clipping groups whose clipping object is
   hidden or isn't a path or compound path, of more than 62 key
   objects, with a hidden key object, with a key object that holds a blend of type or a blend that is itself written as
