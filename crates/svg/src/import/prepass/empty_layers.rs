@@ -140,6 +140,8 @@ impl<'a, 'i> ClipReader<'a, 'i> {
                 _ => Look::LeftOut,
             },
             name if !matches!(name, "line" | "image") && is_shape(n) => Look::Shows,
+            // A path that only closes is one without a size.
+            "path" if n.attribute("d").is_some_and(|d| d.contains(['z', 'Z'])) => Look::Nothing,
             _ if clip.is_some() || self.has_group_look(n) => Look::Nothing,
             _ => Look::LeftOut,
         };

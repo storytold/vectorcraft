@@ -469,18 +469,25 @@ fn a_layer_that_shows_nothing_stays_beside_art_that_is_not_drawn() {
     }
 }
 
-/// An undisplayed `<switch>` clipped to nothing is loose art, as text is: a layer with opacity that is
-/// clipped to nothing is left out beside it, and the others stay layers.
+/// An undisplayed `<switch>` clipped to nothing is loose art, and so is text clipped by a path without a
+/// size: a layer with opacity that is clipped to nothing is left out beside them, and the others stay
+/// layers.
 #[test]
-fn a_faded_layer_clipped_to_nothing_is_left_out_beside_a_hidden_switch() {
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>
-        <g id="First"><rect width="10" height="10"/></g>
-        <g id="Faded" data-vc-layer="layer" opacity="0.5" clip-path="url(#Open)"><rect width="10" height="10"/></g>
-        <g id="Last"><rect width="10" height="10"/></g>
-        <switch style="display:none" clip-path="url(#Open)"><rect width="9" height="9"/></switch></svg>"##;
-    let doc = import(svg).unwrap();
-    let named: Vec<Option<&str>> = doc.layers.iter().map(|l| l.name.as_deref()).collect();
-    assert_eq!(named, [Some("First"), Some("Last")]);
+fn a_faded_layer_clipped_to_nothing_is_left_out_beside_loose_art_that_shows_nothing() {
+    for loose in [
+        r##"<switch style="display:none" clip-path="url(#Open)"><rect width="9" height="9"/></switch>"##,
+        r##"<text x="10" y="50" clip-path="url(#Dot)">Label</text>"##,
+    ] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/>
+                <clipPath id="Dot"><path d="M0 0Z"/></clipPath></defs><g id="First"><rect width="10" height="10"/></g>
+                <g id="Faded" data-vc-layer="layer" opacity="0.5" clip-path="url(#Open)"><rect width="10" height="10"/></g>
+                <g id="Last"><rect width="10" height="10"/></g>{loose}</svg>"##
+        );
+        let doc = import(&svg).unwrap();
+        let named: Vec<Option<&str>> = doc.layers.iter().map(|l| l.name.as_deref()).collect();
+        assert_eq!(named, [Some("First"), Some("Last")], "{loose}");
+    }
 }
 
 /// A layer in a filter stays, empty, when none of the art in it is drawn.
