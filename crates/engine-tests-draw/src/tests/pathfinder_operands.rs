@@ -187,18 +187,20 @@ fn divide_takes_inline_art_with_the_type_and_group_transforms() {
 }
 
 /// Crop removes the letter, which still takes part in Intersect as an operand without area.
-/// Type consisting only of the inline square contributes just the square.
+/// Type with only the inline square, or with a space beside it, contributes just the square.
 #[test]
 fn intersect_keeps_an_empty_letter_operand_beside_inline_art() {
     for reshape in [false, true] {
-        for has_letter in [false, true] {
+        for letters in ["", " ", "H"] {
             let mut s = session();
             let back = rect(&mut s, Rect::new(0.0, 0.0, 400.0, 200.0), blue());
             let text = type_with_square(&mut s, true);
             edit(&mut s, text, |n| {
-                if !has_letter {
-                    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                if letters.is_empty() {
                     t.runs.retain(|r| r.inline.is_some());
+                } else {
+                    t.runs[0].text = letters.into();
                 }
                 n.appearance.effects.push(Effect { id: "pathfinder.crop".into(), params: json!({}), visible: true });
             });
@@ -207,7 +209,7 @@ fn intersect_keeps_an_empty_letter_operand_beside_inline_art() {
                 transform(&mut s, g, json!({"scaleH": 200.0, "reference": 0}));
             }
             select(&mut s, &[g]);
-            if has_letter {
+            if letters == "H" {
                 let error = s.execute("object.pathfinder.intersect", &json!({})).unwrap_err().to_string();
                 assert!(error.contains("empty result"), "reshaped: {reshape}, {error}");
             } else {
@@ -450,8 +452,8 @@ fn a_raised_area_past_a_limit_stops_the_operation() {
     }
 }
 
-/// Type with inline graphics nested deeper than the canvas draws them stops the operation, alone and in a
-/// group that a Transform effect reshapes.
+/// Type with inline graphics nested deeper than the canvas draws them stops the operation, alone, in a group
+/// that a Transform effect reshapes, in a compound shape and in a group with a Pathfinder effect.
 #[test]
 fn inline_graphics_past_the_depth_limit_stop_the_operation() {
     let mut s = session();
@@ -471,17 +473,24 @@ fn inline_graphics_past_the_depth_limit_stop_the_operation() {
     })
     .unwrap();
     s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": deepest})).unwrap();
-    for reshaped in [false, true] {
-        let mut selected = text;
-        if reshaped {
-            selected = group(&mut s, &[text]);
-            transform(&mut s, selected, json!({"scaleH": 200.0, "reference": 0}));
-        }
-        select(&mut s, &[selected]);
+    let refused = |s: &mut Session, selected| {
+        select(s, &[selected]);
         for op in ["unite", "divide"] {
-            assert_past_a_limit(&mut s, op);
+            assert_past_a_limit(s, op);
         }
-    }
+    };
+    refused(&mut s, text);
+    let around = group(&mut s, &[text]);
+    edit(&mut s, around, |n| n.extras_mut().compound_shape = true);
+    refused(&mut s, around);
+    edit(&mut s, around, |n| {
+        n.extras_mut().compound_shape = false;
+        n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true });
+    });
+    refused(&mut s, around);
+    edit(&mut s, around, |n| n.appearance.effects.clear());
+    transform(&mut s, around, json!({"scaleH": 200.0, "reference": 0}));
+    refused(&mut s, around);
 }
 
 /// Symbols that hold more art than the effects of a group take stop the operation, in the group itself and in

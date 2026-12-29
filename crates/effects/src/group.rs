@@ -1978,20 +1978,26 @@ pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room:
         let placed = member_art_within(doc, m, Some(&fits))?;
         if crate::solids::spend_sliced_anchors(doc, m, &placed) { Some(placed) } else { refuse() }
     };
-    // The inline graphics of type are placed without the hook.
-    let mut fitting = true;
-    n.walk(&mut |c| {
-        if let NodeKind::Text(t) = &c.kind {
-            fitting = fitting && t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|g| crate::solids::spend_art_anchors(doc, &g.symbol));
-        }
-    });
-    if !fitting {
+    if !spend_inline_anchors(doc, n) {
         return None;
     }
     let charges = RepeaterCharges::now();
     let (area, shapes) = combined_members(doc, n, Some(&hook), &nodes, true).inspect_err(|_| charges.take_back()).ok()?;
     let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
     Some((area, placed.saturating_add(shapes)))
+}
+
+/// Count the anchors of the inline graphics that [`type_art`] places for the type in `n` among the steps left
+/// for 3D geometry. `false` when they do not fit. Those of hidden type and of type in a clipping path are not
+/// placed, so they count nothing.
+fn spend_inline_anchors(doc: Option<&Document>, n: &Node) -> bool {
+    if makes_region() || adds_no_shape(n) {
+        return true;
+    }
+    match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|g| crate::solids::spend_art_anchors(doc, &g.symbol)),
+        _ => art_members(n).all(|c| spend_inline_anchors(doc, c)),
+    }
 }
 
 /// The area of [`compound_shape_area_in`] and how many shapes its members gave, or what that gives

@@ -123,11 +123,13 @@ impl<'a> Operands<'a> {
             }
             return Ok(());
         }
+        let operated = operated_leaves(self.d, n);
         if self.graphics.includes_inline() && (n.is_compound_shape() || last_operation(n).is_some()) {
-            check_graphics(self.d, n, self.graphics)?;
+            // The shapes that a Pathfinder effect of `n` leaves are not joined here.
+            check_graphics(self.d, n, if operated.is_some() { Graphics::Apart } else { self.graphics })?;
         }
         let graphics = if self.graphics.includes_inline() { inline_graphics(self.d, n, false)? } else { vec![] };
-        if let Some(mut lv) = operated_leaves(self.d, n) {
+        if let Some(mut lv) = operated {
             if lv.is_empty() && shows_before_operation(self.d, n) {
                 lv.push(empty_operand(n));
             }
@@ -355,8 +357,8 @@ fn check_graphics(d: &Document, n: &Node, graphics: Graphics) -> Result<()> {
     }
     let NodeKind::Text(t) = &n.kind else {
         // A Pathfinder effect gives shapes of its own, except past its limits, and a compound shape its area:
-        // the graphics in them are not joined here.
-        let combined = n.is_compound_shape() || operated_leaves(d, n).is_some();
+        // the graphics in them are not joined here. The effects are worked out only where that is not known yet.
+        let combined = graphics == Graphics::Apart || n.is_compound_shape() || last_operation(n).is_some() && operated_leaves(d, n).is_some();
         let graphics = if combined { Graphics::Apart } else { graphics };
         return unclipping_shapes(n).try_for_each(|c| check_graphics(d, c, graphics));
     };
