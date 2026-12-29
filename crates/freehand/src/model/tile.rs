@@ -994,7 +994,8 @@ mod tests {
         let clipped = Item::ClipGroup { clip: square([1.0, 1.0, 3.0, 4.0]), children: vec![Item::Path(square([0.0, 0.0, 90.0, 90.0]))] };
         assert_eq!(items_box(&[clipped]), Some(Rect::new(1.0, 1.0, 3.0, 4.0)));
         let file = ImageFile::Stored(Arc::new(vec![]));
-        let image = Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], color: None, transparent: false, file });
+        let image =
+            Item::Image(Image { origin: [5.0, 5.0], right: [0.0, 4.0], down: [-2.0, 0.0], size: [4.0, 2.0], color: None, transparent: false, file });
         assert_eq!(items_box(std::slice::from_ref(&image)), Some(Rect::new(3.0, 5.0, 5.0, 9.0)));
         let text = Text { x: 10.0, y: 0.0, width: 6.0, height: 2.0, axes: [2.0, 0.0, 0.0, 1.0], runs: vec![], path: None, baseline: None };
         assert_eq!(text_box(&text), Some(Rect::new(10.0, 0.0, 22.0, 2.0)));
