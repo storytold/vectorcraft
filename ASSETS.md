@@ -1401,6 +1401,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-tile-edge-color.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Pattern › Tile Edge Color…, on a custom toolbar |
 | `assets/icons/dc-tile-windows.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Tile, on a custom toolbar |
 | `assets/icons/dc-toggle-fill-stroke.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Toggle Fill/Stroke Focus (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-tool-settings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Tool Settings… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-toolbar-advanced.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Advanced, on a custom toolbar |
 | `assets/icons/dc-toolbar-compact.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Compact Tools, on a custom toolbar |
 | `assets/icons/dc-toolbar-double-column.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Double Column, on a custom toolbar |

@@ -610,6 +610,21 @@ pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
     }
 }
 
+/// Sets the preferences in `values` together, which a tool's settings dialog changed, has the host write the preferences
+/// file now and shows them in the open window. A refused value sets none of them.
+pub(crate) fn save(app: &mut VectorcraftApp, values: Map<String, Value>) -> Result<(), String> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    app.run("prefs.set", json!({ "values": values }))?;
+    snapshot(app);
+    for (key, value) in &values {
+        show_saved(app, key, value);
+    }
+    app.prefs_changed = true;
+    Ok(())
+}
+
 /// Whether the window is open.
 pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
     app.prefs.is_some()

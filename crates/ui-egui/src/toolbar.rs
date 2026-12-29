@@ -312,6 +312,13 @@ pub(crate) fn rail_tool(id: &str) -> RailTool<String> {
     RailTool::new(id.to_string(), crate::keymap::command_of(&format!("tool:{id}")))
 }
 
+/// [`rail_tool`] on a rail that shows menus: a right click on its button offers the tool's settings, when it has any
+/// ([`has_settings`]).
+fn menu_tool(id: &str) -> RailTool<String> {
+    let tool = rail_tool(id);
+    if has_settings(id) { tool.settings(crate::dialogs::tool_options::settings_entry(id)) } else { tool }
+}
+
 /// The rail's slots for `slots`: a category's first slot carries its caption, and its last ends the
 /// group.
 pub(crate) fn rail_slots(slots: &[(Option<&'static str>, Vec<&'static str>)]) -> Vec<ToolSlot<String>> {
@@ -322,7 +329,7 @@ pub(crate) fn rail_slots(slots: &[(Option<&'static str>, Vec<&'static str>)]) ->
         .enumerate()
         .map(|(i, (cat, tools))| {
             let id = slot_id(tools.first().copied().unwrap_or_default());
-            let tools = tools.iter().map(|tool| rail_tool(tool)).collect();
+            let tools = tools.iter().map(|tool| menu_tool(tool)).collect();
             let ends = slots.get(i + 1).is_none_or(|next| next.0.is_some());
             let slot = if ends { ToolSlot::ending_group(id, tools) } else { ToolSlot::new(id, tools) };
             match cat {
@@ -664,18 +671,19 @@ impl RailInputs {
     /// What the rail of `owner` shows now; `None` for a toolbar that is gone.
     fn of(app: &VectorcraftApp, owner: &Owner) -> Option<RailInputs> {
         let lang = crate::i18n::current();
+        let plugins = crate::menus::plugin_revision();
         let (source, last_used) = match owner {
-            Owner::Tools => (SlotSource { strip: false, lang, groups: slots(app) }, app.ui.tools_last_used.clone()),
+            Owner::Tools => (SlotSource { strip: false, lang, plugins, groups: slots(app) }, app.ui.tools_last_used.clone()),
             Owner::Toolbar(id) => {
                 let bar = bar_of(&app.ui, *id)?;
                 let groups = groups_of(app, owner).into_iter().map(|g| (None, g)).collect();
-                (SlotSource { strip: false, lang, groups }, bar.last_used.clone())
+                (SlotSource { strip: false, lang, plugins, groups }, bar.last_used.clone())
             }
             // One slot per tool, so a strip has no flyouts. A group no longer in the toolbar draws
             // nothing; `keep_strips` closes its panel.
             Owner::Strip(parent, first) => {
                 let groups = vec![(None, strip_tools(app, parent, first))];
-                (SlotSource { strip: true, lang, groups }, Default::default())
+                (SlotSource { strip: true, lang, plugins, groups }, Default::default())
             }
         };
         let located = locate::wanted(&app.ui, &Home::Rail(owner));
@@ -703,6 +711,8 @@ struct SlotSource {
     strip: bool,
     /// The UI language.
     lang: crate::i18n::Lang,
+    /// The revision of the installed plug-ins, whose tools have settings when their manifests declare parameters.
+    plugins: u64,
     /// Each slot's caption and tools.
     groups: Vec<(Option<&'static str>, Vec<&'static str>)>,
 }
@@ -715,7 +725,7 @@ impl SlotSource {
         }
         #[cfg(test)]
         SLOT_BUILDS.with(|n| n.set(n.get() + self.groups.len()));
-        self.groups.iter().flat_map(|(_, tools)| tools).map(|tool| ToolSlot::new(slot_id(tool), vec![rail_tool(tool)])).collect()
+        self.groups.iter().flat_map(|(_, tools)| tools).map(|tool| ToolSlot::new(slot_id(tool), vec![menu_tool(tool)])).collect()
     }
 }
 
@@ -858,6 +868,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if let Some(tool) = &out.double_clicked {
         double_click_options(app, tool);
     }
+    if let Some(tool) = &out.settings
+        && let Err(e) = app.run("tool.settings", json!({ "tool": tool }))
+    {
+        app.status(e);
+    }
     if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) {
         let params = match &owner {
             Owner::Toolbar(id) => json!({ "toolbar": bar_of(&app.ui, *id).map(|bar| bar.name.clone()) }),
@@ -935,8 +950,18 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             let dialog = if vectorcraft_tools::catalog::is_selection_tool(tool) { "move" } else { tool };
             let id = format!("object.{dialog}");
             not_under_home(app, &id)?;
-            if let Some(c) = vectorcraft_engine::find_command(&id) {
-                (c.enabled)(&app.session)?;
+            if let Some(c) = vectorcraft_engine::find_command(&id)
+                && let Err(why) = (c.enabled)(&app.session)
+            {
+                if tool != "rotate" {
+                    return Err(why);
+                }
+                if app.ui_ctx.is_none() {
+                    return Err("no window".into());
+                }
+                // With nothing to rotate, the dialog still sets the preferences it holds.
+                crate::dialogs::transform::open(app, crate::dialogs::transform::Kind::Rotate, &json!({}));
+                return Ok(json!({ "dialog": dialog }));
             }
             crate::menus::invoke(app, &id, json!({}));
             Ok(json!({ "dialog": dialog }))
@@ -1121,6 +1146,54 @@ pub fn has_options_dialog(tool: &str) -> bool {
             "objectsOnPath",
         ]
         .contains(&tool)
+}
+
+/// Whether a right click on `tool`'s button offers its settings ([`open_settings`]): the tools with a dialog of their own
+/// options ([`has_options_dialog`]), the Selection and Rotate tools, and the tools whose options are in a panel of their
+/// own. A tool whose double-click runs a view command or a one-time command has none, and neither has one whose
+/// double-click only opens the options of what is selected.
+pub(crate) fn has_settings(tool: &str) -> bool {
+    use vectorcraft_tools::addons::{corner_tool, parallel_offset, parametric_shape, shared_edge, smart_pen};
+    has_options_dialog(tool)
+        || ["selection", "rotate", "magicWand", corner_tool::ID, shared_edge::ID, parametric_shape::ID, parallel_offset::ID, smart_pen::ID]
+            .contains(&tool)
+}
+
+/// `tool.settings {tool?}`: opens the settings of the tool that `params` names, or of the active tool when they name none
+/// ([`open_settings`]). Any other parameter is refused.
+pub(crate) fn run_settings(app: &mut VectorcraftApp, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let named = match params {
+        Value::Null => None,
+        Value::Object(given) => {
+            if let Some(key) = given.keys().find(|key| *key != "tool") {
+                return Err(format!("unknown parameter `{key}`; the command takes: tool"));
+            }
+            given.get("tool")
+        }
+        got => return Err(format!("the params must be an object, not {got}")),
+    };
+    let tool = match named {
+        None => app.session.tool_id().to_owned(),
+        Some(Value::String(tool)) => tool.clone(),
+        Some(_) => return Err("`tool` must be a string".into()),
+    };
+    open_settings(app, &tool)
+}
+
+/// Opens `tool`'s settings (`tool.settings`, the row of the menu that a right click on its button opens): the Selection
+/// tool's are a dialog of its preferences ([`crate::dialogs::selection_tool_settings`]), while its double-click opens
+/// Move, and another tool's are what its double-click opens ([`open_options`]).
+pub fn open_settings(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
+    if has_settings(tool) && app.ui_ctx.is_none() {
+        return Err("no window".into());
+    }
+    match tool {
+        "selection" => crate::dialogs::selection_tool_settings::open(app),
+        _ if has_settings(tool) => open_options(app, tool),
+        _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
+        _ => Err(format!("the {tool} tool has no settings")),
+    }
 }
 
 /// The active tool's options in the Control bar: the Selection tool's Selection Options menu

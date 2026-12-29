@@ -123,6 +123,7 @@ pub mod repeater_style;
 pub mod revolve;
 pub mod revolve_gizmo;
 pub mod revolve_lights;
+pub mod rotation_guides;
 pub mod saturate;
 pub mod save_brush_library;
 pub mod save_for_web;

@@ -1220,6 +1220,7 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(Value::String(t)) => crate::toolbar::open_options(app, t),
             Some(_) => Err("`tool` must be a string".into()),
         },
+        "tool.settings" => crate::toolbar::run_settings(app, p),
         _ => return None,
     };
     Some(r)
