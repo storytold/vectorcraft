@@ -36,7 +36,8 @@ pub(super) struct FlattenReport {
     /// The raster work left in this export for the members of live objects, in staging and in the walk.
     pub live_raster: LiveRasterBudget,
     /// The live objects and symbol instances whose images staging had no room for. The live objects stay
-    /// live in the walk.
+    /// live in the walk. One with the id 0, which many can share, is told by the images it still holds
+    /// ([`super::live_object_group`]).
     pub unstaged: BTreeSet<NodeId>,
     /// The groups that staging made of live objects. The walk takes the other images of their members from
     /// `live_raster`.

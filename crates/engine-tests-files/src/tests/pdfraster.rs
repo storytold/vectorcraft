@@ -613,25 +613,72 @@ fn a_repeat_with_its_own_geometry_effect_gives_the_blurs_of_its_copies() {
     assert_eq!(image_sizes(&flat).len(), drawn);
 }
 
-/// Translucent overlapping steps of a blend knock each other out in the PDF as on the canvas, above
-/// the image of the blend's own shadow.
-#[test]
-fn a_blends_own_shadow_lies_under_its_steps_that_knock_out() {
-    let mut d = Document::new(200.0, 200.0);
-    let mut children = vec![teal(&mut d, (60.0, 60.0), &[blur()]), teal(&mut d, (84.0, 84.0), &[blur()])];
-    for key in &mut children {
-        Arc::make_mut(key).opacity = 0.5;
+/// Two overlapping translucent squares with blurs.
+fn translucent_pair(d: &mut Document) -> Vec<Arc<Node>> {
+    let mut pair = vec![teal(d, (60.0, 60.0), &[blur()]), teal(d, (72.0, 72.0), &[blur()])];
+    for square in &mut pair {
+        Arc::make_mut(square).opacity = 0.5;
     }
-    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
-    let mut blend = with(Node::new(d.alloc_id(), NodeKind::Blend { children, spec }), shadow());
-    blend.knockout = Knockout::On;
-    add(&mut d, blend);
+    pair
+}
+
+/// Translucent overlapping steps of a blend, or members of a group, knock each other out in the PDF as on
+/// the canvas, above the image of the object's own shadow. A neutral object takes the setting of the group
+/// around it.
+#[test]
+fn an_objects_own_shadow_lies_under_its_members_that_knock_out() {
+    for (kind, drawn) in [("blend", 3), ("group", 2)] {
+        for neutral in [false, true] {
+            let what = format!("{kind}, neutral in a knockout group: {neutral}");
+            let mut d = Document::new(200.0, 200.0);
+            let children = translucent_pair(&mut d);
+            let object = if kind == "blend" {
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                Node::new(d.alloc_id(), NodeKind::Blend { children, spec })
+            } else {
+                Node::group(d.alloc_id(), children)
+            };
+            let mut object = with(object, shadow());
+            if neutral {
+                object = Node::group(d.alloc_id(), vec![Arc::new(object)]);
+            }
+            object.knockout = Knockout::On;
+            add(&mut d, object);
+            let flat = crate::flatten_raster_effects(&d).unwrap();
+            let mut made = &flat.layers[0].children().unwrap()[0];
+            if neutral {
+                assert_eq!(made.knockout, Knockout::On, "{what}");
+                made = &made.children().unwrap()[0];
+            }
+            assert_eq!(made.knockout, Knockout::Off, "{what}");
+            let parts = made.children().unwrap();
+            assert!(parts.len() == 2 && matches!(parts[0].kind, NodeKind::Image(_)), "{what}: the shadow, then the members: {}", parts.len());
+            assert_eq!((parts[1].knockout, parts[1].children().map(Vec::len)), (Knockout::On, Some(drawn)), "{what}");
+        }
+    }
+}
+
+/// A clipping layer whose members knock each other out keeps its clipping path, under the image of the
+/// layer's own shadow and the group of the members.
+#[test]
+fn a_knockout_layers_own_shadow_lies_over_its_clipping_path_and_under_its_members() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut clip = rect(&mut d, Rect::new(40.0, 40.0, 120.0, 120.0), Color::BLACK);
+    clip.appearance = Appearance::default().into();
+    clip.set_clipping_path(true);
+    add(&mut d, clip);
+    for square in translucent_pair(&mut d) {
+        add(&mut d, Arc::unwrap_or_clone(square));
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.set_clips(true);
+    layer.knockout = Knockout::On;
+    layer.appearance.effects.push(shadow());
     let flat = crate::flatten_raster_effects(&d).unwrap();
-    let made = &flat.layers[0].children().unwrap()[0];
-    assert_eq!(made.knockout, Knockout::Off);
-    let parts = made.children().unwrap();
-    assert!(parts.len() == 2 && matches!(parts[0].kind, NodeKind::Image(_)), "the shadow, then the steps: {}", parts.len());
-    assert_eq!((parts[1].knockout, parts[1].children().map(Vec::len)), (Knockout::On, Some(3)));
+    let layer = &flat.layers[0];
+    let [clip, below, members] = layer.children().unwrap().as_slice() else { panic!("the clipping path, the shadow and the members") };
+    assert!(clip.is_clipping_path() && matches!(below.kind, NodeKind::Image(_)));
+    assert_eq!((layer.knockout, members.knockout, members.children().map(Vec::len)), (Knockout::Off, Knockout::On, Some(2)));
 }
 
 /// The clipping path of a repeated clip group stays a path, and the art it clips gets the image of its

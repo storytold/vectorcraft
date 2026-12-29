@@ -2023,6 +2023,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
             report.record(out, n, image);
         }
         let mut m = walk(out, &v, report).unwrap_or(v);
+        nest_knockout_members(out, &mut m, report.knocked_out);
         let wraps = !matches!(m.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
         // Each goes in first: the last one put is the lowest.
         for image in images.into_iter().rev() {
@@ -2122,7 +2123,10 @@ fn stays_live(d: &Document, n: &Node, report: &FlattenReport) -> bool {
 /// one that [`stays_live`].
 fn live_object_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let which = report.which;
-    if !draws_members(n) || report.unstaged.contains(&n.id) || !needs(&n.clone().with_mask(None), which) {
+    // Live objects among the steps and copies of others can share the id 0. One that still holds a turned
+    // image had no room in staging.
+    let unstaged = if n.id == NodeId(0) { moves_live_images(n) } else { report.unstaged.contains(&n.id) };
+    if !draws_members(n) || unstaged || !needs(&n.clone().with_mask(None), which) {
         return None;
     }
     if report.reshaping || reshapes_members(n) || stays_live(out, n, report) {
@@ -2174,17 +2178,39 @@ fn in_place_of(out: &mut Document, n: &Node, report: &FlattenReport, mut group: 
     if n.knockout == Knockout::Neutral && (!report.defining || report.knocked_out) {
         group.knockout = if steps_knock_out { Knockout::On } else { Knockout::Off };
     }
-    if steps_knock_out
-        && group.appearance.effects.iter().any(|e| e.visible)
-        && let Some(children) = group.children_mut()
-    {
-        // The outer effects draw around the composite of the knockout steps.
-        let mut steps = Node::group(out.alloc_id(), std::mem::take(children));
-        steps.knockout = Knockout::On;
-        children.push(Arc::new(steps));
-        group.knockout = Knockout::Off;
+    if steps_knock_out && group.appearance.effects.iter().any(|e| e.visible) {
+        nest_knockout_members(out, &mut group, report.knocked_out);
     }
     group
+}
+
+/// Move the members of plain group or layer `m` into a group of their own when they knock each other out,
+/// inside a group or page where that is `enclosing`: the effects of `m` draw around the composite of its
+/// members, and the images of those effects are no elements of that knockout group. A layer keeps its
+/// ruler guides and its clipping path. One whose clipping path paints is left as it is, since that paint
+/// is an element of the same knockout group.
+fn nest_knockout_members(d: &mut Document, m: &mut Node, enclosing: bool) {
+    if !m.knocks_out(enclosing) || matches!(m.kind, NodeKind::Group { clip: true, .. }) {
+        return;
+    }
+    let paints_clip = m.clipping_path().is_some_and(|clip| {
+        let paint = clip.clip_paint();
+        paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
+    });
+    if paints_clip {
+        return;
+    }
+    let clip_at = m.clipping_path_index();
+    let Some(children) = m.children_mut() else { return };
+    let clip = clip_at.map(|at| children.remove(at));
+    let guides = children.split_off(Node::guide_run_start(children));
+    let mut members = Node::group(d.alloc_id(), std::mem::take(children));
+    members.knockout = Knockout::On;
+    children.extend(clip);
+    children.push(Arc::new(members));
+    children.extend(guides);
+    m.knockout = Knockout::Off;
+    m.drop_marks_of_other_kinds();
 }
 
 /// Take the images that [`walk`] makes in `members` from [`FlattenReport::live_raster`]
@@ -4363,6 +4389,51 @@ mod tests {
             assert_eq!((images, report.live_raster.images), (made, 0), "a limit of {limit}");
             assert_eq!(report.members_left.contains(&id), limit == copies, "a limit of {limit}");
         }
+    }
+
+    /// The group that keeps the Rasterize effects of its members for want of room is in the prepared
+    /// document under the listed id, where the SVG warning finds it. With room for all, there is no warning.
+    #[test]
+    fn the_svg_warning_finds_the_group_without_room_for_its_other_images() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, RepeatSpec};
+
+        let (mut doc, turned) = turned_square();
+        doc.raster_effects_ppi = 72.0;
+        let mut still = turned.clone();
+        still.id = doc.alloc_id();
+        still.appearance.effects.truncate(1);
+        let spec = RepeatSpec::grid(vec![Arc::new(turned), Arc::new(still)], 10.0, 10.0);
+        let copies = spec.instances(Some(&doc));
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        doc.insert(Some(doc.layers[0].id), 0, repeat).unwrap();
+
+        let warned = [copies, 2 * copies].map(|limit| {
+            let mut report = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters: true }, &doc);
+            report.live_raster.images = limit;
+            let flat = super::flatten(&doc, &mut report).unwrap();
+            super::holds_member_effects(&flat, true, &report.members_left)
+        });
+        assert_eq!(warned, [true, false]);
+    }
+
+    /// Live objects made as copies share the id 0. One whose turned image had no room in staging stays
+    /// live, and another with a shadow still becomes a group.
+    #[test]
+    fn a_live_copy_without_room_does_not_keep_the_other_copies_live() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, NodeId, RepeatSpec};
+
+        let (mut doc, turned) = turned_square();
+        doc.raster_effects_ppi = 72.0;
+        let mut shaded = turned.clone();
+        shaded.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true }];
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let [no_room, other] =
+            [turned, shaded].map(|source| Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 10.0, 10.0))));
+        report.record_staging_fallback(&no_room);
+        let made = [&no_room, &other].map(|n| super::live_object_group(&mut doc, n, &mut report).map(|group| group.kind_label()));
+        assert_eq!(made, [None, Some("Group")]);
     }
 
     /// An effect image and its opacity mask count as two of the images Expand Appearance makes in a CMYK
