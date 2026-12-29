@@ -4674,7 +4674,8 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // marks that the copies of an earlier Transform effect carry are left out as well.
     let measure = |piece: &Node| {
         let piece = &*crate::without_carried_marks(piece);
-        if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) }
+        let bounds = if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) };
+        bounds.or_else(|| crate::reshape::apart_overlap_bounds(piece))
     };
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
