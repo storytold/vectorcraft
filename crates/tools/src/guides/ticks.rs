@@ -37,6 +37,11 @@ impl TickSnap {
         if rotation_ticks_on(cx) { Self { tol: cx.snap_tol(), min_radius: cx.tol(MIN_RADIUS_PX), step: cx.rotation_tick_step } } else { Self::NONE }
     }
 
+    /// Returns the angle between ticks in degrees.
+    pub(crate) fn step(self) -> f64 {
+        self.step
+    }
+
     /// The turn `deg` (degrees) of a rotation drag snapped to the tick nearest it, when the
     /// pointer at `radius` lies within the tolerance of that tick's point at
     /// `radius.max(self.min_radius)`. The distance includes any radial gap. Returns `None` when the
@@ -51,15 +56,14 @@ impl TickSnap {
     }
 }
 
-/// While [`rotation_ticks_on`], the ticks of a rotation drag about `center` that began at `from`
-/// and is at `to`: around the circle about `center` through `to` (at least [`MIN_RADIUS_PX`] on
-/// screen), a tick at each step ([`rotation_step::all`]) from the direction of `from`. Empty when the ticks are off or
-/// any of the three points has a non-finite coordinate, or the circle's radius is not finite.
-pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: Point) -> Vec<Overlay> {
+/// Draws a ring of ticks spaced `step` degrees apart in both directions from `from`.
+/// The ring is centered at `center` and passes through `to` with a minimum radius of [`MIN_RADIUS_PX`] on screen.
+/// Returns no ticks when they are off or a point or radius is not finite.
+pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: Point, step: f64) -> Vec<Overlay> {
     if !rotation_ticks_on(cx) || ![center.x, center.y, from.x, from.y, to.x, to.y].into_iter().all(f64::is_finite) {
         return vec![];
     }
-    let radius = (to - center).hypot().max(TickSnap::rotation(cx).min_radius);
+    let radius = (to - center).hypot().max(cx.tol(MIN_RADIUS_PX));
     if !radius.is_finite() {
         return vec![];
     }
@@ -68,7 +72,7 @@ pub(crate) fn rotation_ticks(cx: &ToolContext, center: Point, from: Point, to: P
     // Document y runs down, so a turn the canvas shows as clockwise adds to the angle: the circle's
     // angle `deg` lies at `base + deg` from the page's right.
     let circle = Oval { center, axes: Affine::rotate(base) * Affine::scale(radius) };
-    circle.ticks_at(cx, rotation_step::all(cx.rotation_tick_step), |deg| circle.point_at(deg))
+    circle.ticks_at(cx, rotation_step::all(step), |deg| circle.point_at(deg))
 }
 
 #[cfg(test)]

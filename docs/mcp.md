@@ -20165,14 +20165,16 @@ params opens the dialog that asks for the step, and while `rotationAngleTicks` i
   still turns in the steps of `rotationShiftStep`. Off, a rotation drag shows no ticks and does not snap to them. A
   value other than `true` or `false` (a boolean or that string) is refused. With the Selection tool, Cmd/Ctrl pressed
   during the drag turns the snapping off as it does for a scale.
-- `rotationTickStep` (Angle Tick Step, 1–180°, 5 by default): the angle between two ticks of `rotationAngleTicks`. The
-  ticks of a pie widget and of type on a path stay 5° apart.
-- `rotationShiftStep` (Shift Step While Rotating, 1–180°, 45 by default): the steps a rotation drag with Shift held turns
-  in, with Smart Guides on or off: the drags of `rotationAngleTicks` and the Parametric Shape tool's rotation handle,
-  whose steps count from upright.
-  Both steps count both ways from where the drag began, up to half a turn. A step that does not divide 360 leaves an
-  uneven gap opposite the start: steps of 50° are at 0°, ±50°, ±100° and ±150°, and a turn between the last two takes
-  the nearer one. A number outside the range is refused; one in a hand-edited preferences file stands for the default.
+- `rotationTickStep` (Angle Tick Step, 1–180°, 5 by default). This angle spaces the ticks of `rotationAngleTicks`
+  in both directions from where the drag began, up to half a turn. The gap opposite the start can be uneven.
+  For example, a 50° step places ticks at 0°, ±50°, ±100°, and ±150°. A turn between the last two ticks takes the
+  nearer one if it is within snapping tolerance. The ticks of a pie widget and of type on a path stay 5° apart.
+- `rotationShiftStep` (Shift Step While Rotating, 1–180°, 45 by default). With Shift held, the drags described under
+  `rotationAngleTicks` count steps in both directions from where the drag began, up to half a turn.
+  The Parametric Shape tool's rotation handle counts its Shift steps from upright. This preference applies with Smart
+  Guides on or off.
+  Both preferences refuse numbers outside their range. A number outside the range in a hand-edited preferences
+  file uses the default.
 - `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
   bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
   turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on

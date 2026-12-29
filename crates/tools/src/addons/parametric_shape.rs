@@ -1,9 +1,11 @@
 //! Parametric Shape Tool (Path Precision Tools): shapes that stay editable as numbers. A drag from
-//! the centre draws one (`addon.pathtools.shape.create`): the drag's length is its size and its
-//! direction its rotation (Shift: 45° steps); ↑/↓ change the kind's count or first value while
-//! dragging, ←/→ its second value or corner radius. A click selects a parametric shape and shows
-//! its handles (centre, size, rotation, corner radius and one of the kind's own), whose drags run
+//! the center draws one (`addon.pathtools.shape.create`). The drag's length sets its size and its
+//! direction sets its rotation. Shift constrains a new shape's rotation to 45° steps. During the
+//! drag, ↑/↓ change the kind's count or first value and ←/→ change its second value or corner radius.
+//! A click selects a parametric shape and shows its handles (center, size, rotation, corner radius
+//! and one of the kind's own), whose drags run
 //! `addon.pathtools.shape.set`; a double-click on the canvas places one with the last settings.
+//! With Shift held, the rotation handle counts the steps set by `rotationShiftStep` from upright.
 //! Each gesture is one undo step. A new shape's center (from a press or a double-click) and the
 //! point dragged out from it snap as a drawing tool's points do ([`DrawSnap`]), hovering before
 //! the press too.
@@ -463,8 +465,10 @@ impl Tool for ParametricShapeTool {
                 }
                 // The point a new shape is dragged out to snaps; a handle's drag does not.
                 let pos = if matches!(self.drag, Some(Drag::Create { .. })) { self.snap.drag(cx, ev.pos, None) } else { ev.pos };
+                if ev.kind == PointerKind::Drag || pos != self.last.0 {
+                    self.shift_step = cx.rotation_shift_step;
+                }
                 self.last = (pos, ev.mods);
-                self.shift_step = cx.rotation_shift_step;
                 let Some(preview) = self.preview() else { return vec![] };
                 if ev.kind == PointerKind::Drag {
                     return vec![preview];
@@ -803,6 +807,26 @@ mod tests {
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), vec![Action::Cancel]);
         // A double-click on a shape places none.
         assert!(t.pointer(&cx, &ev(PointerKind::DoubleClick, 250.0, 250.0)).is_empty());
+    }
+
+    #[test]
+    fn the_rotation_handle_keeps_the_last_shift_step_on_release() {
+        let (d, id) = doc_with_star();
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let p = paint();
+        let mut cx = cx(&d, &sel, &p);
+        let mut tool = ParametricShapeTool::default();
+        let shift = Mods { shift: true, ..Mods::default() };
+        tool.pointer(&cx, &ev(PointerKind::Down, 250.0, 200.0 - STEM_PX));
+        cx.rotation_shift_step = 15.0;
+        let drag = tool.pointer(&cx, &ev(PointerKind::Drag, 350.0, 200.0).with_mods(shift));
+        assert_eq!(preview_of(&drag).1["rotation"], json!(60.0));
+
+        cx.rotation_shift_step = 45.0;
+        let up = tool.pointer(&cx, &ev(PointerKind::Up, 350.0, 200.0).with_mods(shift));
+        assert_eq!(preview_of(&up).1["rotation"], json!(60.0));
+        assert_eq!(up.last(), Some(&Action::Commit));
     }
 
     #[test]

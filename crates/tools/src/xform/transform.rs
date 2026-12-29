@@ -959,7 +959,7 @@ impl Tool for TransformTool {
             && d.transforming()
             && d.ticks != TickSnap::NONE
         {
-            o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer));
+            o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer, d.ticks.step()));
         }
         if let (Some(d), Some(to)) = (self.drag, self.guide) {
             o.extend(self.guide_overlays(cx, &d, to));
@@ -1180,7 +1180,7 @@ mod tests {
     /// #12272: with Smart Guides › Angle Ticks While Rotating on, the Rotate tool turning a ruler
     /// guide shows a tick every 5° around the pivot and a turn near a tick takes its angle, at the
     /// release too; one between two ticks, beyond Snapping Tolerance of both, stays. Off, or with
-    /// Smart Guides off, the turn follows the pointer and no tick shows. Shift keeps its 45° steps.
+    /// Smart Guides off, the turn follows the pointer and no tick shows. Shift turns in 45° steps by default.
     #[test]
     fn the_rotate_tool_snaps_a_ruler_guide_turn_to_angle_ticks() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -1196,7 +1196,7 @@ mod tests {
         assert_eq!(up.last(), Some(&Action::Commit));
         // 2.5° from either tick is 4.36 pt away at 100 pt, beyond the 4 px tolerance at 100%.
         assert!((turn_guide(&on, 32.5, false).0 - 32.5).abs() < 1e-9);
-        assert!((turn_guide(&on, 31.0, true).0 - 45.0).abs() < 1e-9, "Shift steps by 45°");
+        assert!((turn_guide(&on, 31.0, true).0 - 45.0).abs() < 1e-9, "Shift steps by 45° by default");
         for off in [ToolContext { rotation_angle_ticks: false, ..cx(&d, &s, &p) }, ToolContext { smart_guides: false, ..on }] {
             let (turn, ticks, _) = turn_guide(&off, 31.0, false);
             assert!((turn - 31.0).abs() < 1e-9, "{turn}");
@@ -1221,6 +1221,33 @@ mod tests {
             assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{deg}: {up:?}");
             assert_eq!(ticks, 12, "{deg}");
         }
+    }
+
+    #[test]
+    fn a_rotate_drag_updates_its_ticks_on_the_next_pointer_move() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
+        let mut s = Selection::default();
+        s.guides.push(g);
+        let p = paint();
+        let mut c = ToolContext { rotation_angle_ticks: true, rotation_tick_step: 30.0, ..cx(&d, &s, &p) };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let pivot = t.reference_point(&c).unwrap();
+        let from = pivot + Vec2::new(100.0, 0.0);
+        let drag = |deg: f64| {
+            let to = pivot + Vec2::from_angle(deg.to_radians()) * 100.0;
+            ev(PointerKind::Drag, to.x, to.y)
+        };
+        t.pointer(&c, &ev(PointerKind::Down, from.x, from.y));
+        let first = t.pointer(&c, &drag(31.0));
+        assert!((turn_of(first.last().unwrap()) - 30.0).abs() < 1e-9);
+        assert_eq!(tick_count(&t.overlays(&c), &c), 12);
+
+        c.rotation_tick_step = 20.0;
+        assert_eq!(tick_count(&t.overlays(&c), &c), 12);
+        let next = t.pointer(&c, &drag(21.0));
+        assert!((turn_of(next.last().unwrap()) - 20.0).abs() < 1e-9);
+        assert_eq!(tick_count(&t.overlays(&c), &c), 18);
     }
 
     /// Anchors selected with Direct Selection turn on release by Shift's step, as in the drag.

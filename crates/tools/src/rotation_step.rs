@@ -37,6 +37,7 @@ fn in_half_turn(step: f64) -> f64 {
 
 /// The step nearest the turn `deg` (degrees). A turn past half a turn counts from its nearest whole turn, so a drag
 /// lands on the same steps whichever way round it is measured. Half a turn counts as a positive one both ways.
+/// The value of `step` is a number in [`RANGE`].
 pub fn nearest(deg: f64, step: f64) -> f64 {
     let whole = (((deg + 180.0) / 360.0).ceil() - 1.0) * 360.0;
     let most = in_half_turn(step);
@@ -46,6 +47,7 @@ pub fn nearest(deg: f64, step: f64) -> f64 {
 
 /// Every step around the full turn once, in degrees: from 0 up to half a turn, then the negative ones up toward 0. That
 /// is the order of their places around the circle.
+/// The value of `step` is a number in [`RANGE`].
 pub fn all(step: f64) -> impl Iterator<Item = f64> {
     let most = in_half_turn(step);
     // Half a turn is the same place both ways.

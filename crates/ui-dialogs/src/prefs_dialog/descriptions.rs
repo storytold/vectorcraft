@@ -399,8 +399,8 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "rotationAngleTicks",
         "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
-    ("rotationTickStep", "The angle between two ticks of Angle Ticks While Rotating, counted both ways from where the drag begins."),
-    ("rotationShiftStep", "The angle that a rotation by dragging turns in with Shift held, counted both ways from where the drag begins."),
+    ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
+    ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",

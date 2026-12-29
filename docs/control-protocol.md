@@ -803,9 +803,10 @@ While the Free Transform tool (E) is active, a small widget appears near the can
 excludes the scroll bar strips in modes that show them. The widget holds Constrain above the tool's three modes,
 Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
 options, as `tool.setOption {key: "mode", value: "free"|"perspective"|"distort"}` and `{key: "constrain", value}` do:
-Constrain acts as Shift held (proportional scaling, moves and rotations by 45°) and does nothing in the distort modes,
-where it is greyed. The modifier keys still work while dragging (Cmd on a corner distorts it freely, Cmd+Alt+Shift in
-perspective, Cmd on a side shears). With something selected, the Contextual Task Bar shows the same buttons.
+Constrain acts as Shift held for proportional scaling, constrained moves, and rotations in steps set by
+`rotationShiftStep`. It is disabled in the distort modes. The modifier keys still work while dragging (Cmd on a
+corner distorts it freely, Cmd+Alt+Shift in perspective, Cmd on a side shears). With something selected, the Contextual
+Task Bar shows the same buttons.
 
 Ruler guides are layer objects: `guide.add` puts a guide on the current layer (or `layer`), where it shows, hides,
 locks and is deleted with its layer and is listed in the Layers panel (a click on its row selects it, a drag onto

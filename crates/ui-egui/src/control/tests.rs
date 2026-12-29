@@ -1263,6 +1263,28 @@ fn invoking_a_rotation_step_row_opens_its_dialog() {
 }
 
 #[test]
+fn invoking_the_angle_tick_step_with_a_value_requires_angle_ticks() {
+    use crate::menus::smart_guides::TICK_STEP;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.session.prefs.rotation_angle_ticks = false;
+    app.session.prefs.rotation_tick_step = 15.0;
+    let params = json!({"command": TICK_STEP, "params": {"angle": 30}});
+
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params.clone());
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+    assert_eq!(app.session.prefs.rotation_tick_step, 15.0);
+    assert!(!dialog_open(&app));
+
+    app.session.prefs.rotation_angle_ticks = true;
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.rotation_tick_step, 30.0);
+    assert!(!dialog_open(&app));
+}
+
+#[test]
 fn invoking_a_snapping_options_row_applies_a_pending_tool_edit() {
     for (id, kind) in [
         ("view.snapToPixel.options", crate::dialogs::pixel_snap_options::KIND),

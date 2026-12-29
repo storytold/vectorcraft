@@ -310,7 +310,7 @@ impl FreeTransformTool {
                 let step = cx.shift_turn(shift);
                 let (a, deg) = rotate_for_drag_ticked(bx.center(), from, to, step, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, bx.center(), from, to);
+                self.guides = rotation_ticks(cx, bx.center(), from, to, cx.rotation_tick_step);
                 self.guides.extend(level.map(|l| l.overlays(cx, bx.center(), deg)).unwrap_or_default());
                 a
             }

@@ -1517,6 +1517,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_view_menu_follows_rotation_step_and_angle_ticks_preferences() {
+        use super::super::smart_guides::{SHIFT_STEP, TICK_STEP};
+
+        if !crate::testing::in_own_process("menus::model::tests::the_view_menu_follows_rotation_step_and_angle_ticks_preferences") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        app.session.prefs.rotation_angle_ticks = true;
+        refresh(&mut app, &ctx);
+        let checked = |app: &VectorcraftApp, id, angle| {
+            let command = CommandRef::with_params(id, json!({"angle": angle}));
+            app.menus.states.get(&command).and_then(CommandState::is_checked)
+        };
+        let opens = |app: &VectorcraftApp| {
+            let view = app.menus.laid.menus.iter().find(|menu| menu.role == MenuRole::View).expect("View menu");
+            submenu_opens(&view.children, TICK_STEP)
+        };
+        assert_eq!(opens(&app), Some(true));
+        let trees = app.menus.tree_builds;
+        for (id, before) in [(TICK_STEP, 5), (SHIFT_STEP, 45)] {
+            assert_eq!(checked(&app, id, before), Some(true));
+            assert_eq!(checked(&app, id, 30), Some(false));
+            match id {
+                TICK_STEP => app.session.prefs.rotation_tick_step = 30.0,
+                _ => app.session.prefs.rotation_shift_step = 30.0,
+            }
+            refresh(&mut app, &ctx);
+            assert_eq!(checked(&app, id, before), Some(false));
+            assert_eq!(checked(&app, id, 30), Some(true));
+        }
+        assert_eq!(app.menus.tree_builds, trees);
+
+        app.session.prefs.rotation_angle_ticks = false;
+        refresh(&mut app, &ctx);
+        assert_eq!(opens(&app), Some(false));
+        assert_eq!(app.menus.tree_builds, trees + 1);
+    }
+
     /// A selection change and an ordinary command read the rows' states again and leave the tree and its layout as
     /// they are. Object › Group goes on in the menu with the selection, and its shortcut runs it in the next frame.
     #[test]

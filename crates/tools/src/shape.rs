@@ -441,7 +441,7 @@ impl ShapeTool {
                 let step = cx.shift_turn(ev.mods.shift);
                 let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, step, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, *center, *start, ev.pos);
+                self.guides = rotation_ticks(cx, *center, *start, ev.pos, cx.rotation_tick_step);
                 self.guides.extend(level.map(|l| l.overlays(cx, *center, deg)).unwrap_or_default());
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
                 let mut params = json!({"matrix": matrix_json(a), "copy": copy});

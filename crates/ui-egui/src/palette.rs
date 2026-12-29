@@ -1441,13 +1441,15 @@ mod tests {
         assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
     }
 
-    /// A pick of a rotation step opens a dialog on the step in use, whose field takes 1° to 180° and keeps a fraction, and
-    /// OK sets the step typed.
+    /// A rotation step dialog keeps fractions and shows the closest allowed value before saving it.
     #[test]
     fn a_pick_of_a_rotation_step_asks_for_the_step() {
+        use craft::ui::contract::Role;
+
         let mut app = app_on(Session::new());
         app.session.prefs.rotation_angle_ticks = true;
-        for command in [menus::smart_guides::TICK_STEP, menus::smart_guides::SHIFT_STEP] {
+        let commands = [menus::smart_guides::TICK_STEP, menus::smart_guides::SHIFT_STEP];
+        for command in commands {
             app.run(command, json!({"angle": 22.5})).unwrap();
             pick(&mut app, command);
             close_dialogs(&mut app, true);
@@ -1461,6 +1463,21 @@ mod tests {
         }
         let prefs = &app.session.prefs;
         assert_eq!([prefs.rotation_tick_step, prefs.rotation_shift_step], [11.25, 11.25]);
+
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        for command in commands {
+            pick(&mut panel.app(), command);
+            // Enter commits the typed field and leaves the corrected number in the open dialog.
+            panel.type_into("Angle", "181");
+            assert!(panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.value_role("Angle", Role::SPIN_BUTTON).unwrap().parse::<f64>(), Ok(180.0));
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+
+            panel.click("OK");
+            panel.frame();
+            assert!(!panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 180.0}), "{command}");
+        }
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
