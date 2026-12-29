@@ -1694,8 +1694,11 @@ mod tests {
         let mut inner_path = Node::path(NodeId(17), PathData::new(vec![triangle(0.0, true)]), filled());
         inner_path.appearance.effects.push(transform);
         let inner = Arc::new(Node::new(NodeId(16), NodeKind::Group { children: vec![Arc::new(inner_path), plain.clone()], clip: true }));
+        let empty_path = Arc::new(Node::path(NodeId(19), PathData::default(), filled()));
+        let in_empty = Arc::new(Node::new(NodeId(18), NodeKind::Group { children: vec![empty_path, plain.clone()], clip: true }));
         let effects = [effect("threeD.extrude"), effect("pathfinder.add")];
         for (what, member, joined) in [
+            ("an image in an empty clipping path", in_empty, true),
             ("an image", plain.clone(), false),
             ("an image in a group", in_group(None, plain.clone()), false),
             ("an image in its clipping path", in_group(Some(0.0), plain.clone()), false),

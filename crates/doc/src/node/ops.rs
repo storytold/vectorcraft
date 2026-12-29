@@ -234,7 +234,8 @@ impl Node {
             if matches!(path.kind, NodeKind::Text(_)) || path.try_walk(&mut |n| if has_effects(n) { Break(()) } else { Continue(()) }).is_break() {
                 return None;
             }
-            path.geometric_bounds()
+            // An empty clipping path shows nothing.
+            Some(path.geometric_bounds().unwrap_or(Rect::ZERO))
         });
         let shown = inner.map(|bounds| shown.map_or(bounds, |outer| bounds.intersect(outer))).or(shown);
         self.editing_children()

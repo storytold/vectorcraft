@@ -1201,37 +1201,52 @@ fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
 }
 
 /// A save for a version without placed documents says that the Pathfinder effect of one no longer
-/// combines the faces of its 3D effect, including in stored brush art. Without a 3D effect, or
-/// for a version that holds the placed document, nothing is lost and no warning is given.
+/// combines the faces of its 3D effect, including in stored brush art. Without a 3D effect, for a
+/// version that holds the placed document, and where the 3D effect builds no faces (in a clipping path
+/// or from art with an image), nothing is lost and no warning is given.
 #[test]
 fn a_native_save_warns_of_placed_documents_whose_3d_faces_it_leaves_apart() {
     let dir = Folder::new("placed-save-faces");
-    let src = dir.file("src.vectorcraft");
-    source(&src, 100.0, 50.0, RED, 1);
+    let shapes_only = dir.file("src.vectorcraft");
+    source(&shapes_only, 100.0, 50.0, RED, 1);
+    let with_image = dir.file("image.vectorcraft");
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, &with_image);
     let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
     let older = vectorcraft_format::PLACED_SINCE - 1;
-    for (effects, version, in_brush, warned) in [
-        (vec!["threeD.extrude", "pathfinder.add"], older, false, true),
-        (vec!["threeD.extrude", "pathfinder.add"], older, true, true),
-        (vec!["threeD.extrude", "pathfinder.add"], vectorcraft_format::LIVE_STAR_SINCE, false, false),
-        (vec!["threeD.extrude"], older, false, false),
-        (vec!["pathfinder.add"], older, false, false),
+    let both = || vec!["threeD.extrude", "pathfinder.add"];
+    for (src, effects, version, stored, warned) in [
+        (&shapes_only, both(), older, "layer", true),
+        (&shapes_only, both(), older, "brush", true),
+        (&shapes_only, both(), older, "clipping path", false),
+        (&with_image, both(), older, "layer", false),
+        (&shapes_only, both(), vectorcraft_format::LIVE_STAR_SINCE, "layer", false),
+        (&shapes_only, vec!["threeD.extrude"], older, "layer", false),
+        (&shapes_only, vec!["pathfinder.add"], older, "layer", false),
     ] {
         let mut s = session();
-        let id = place(&mut s, &src);
+        let id = place(&mut s, src);
         s.edit("test", |d, _| {
             d.node_mut(id).unwrap().appearance.effects = effects.iter().map(|id| effect(id)).collect();
-            if in_brush {
+            if stored == "brush" {
                 let art = d.remove(id).unwrap();
                 let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art: Node::clone(&art), ..Default::default() });
                 vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Placed Art".into(), kind }]);
+            } else if stored == "clipping path" {
+                let clip = d.remove(id).unwrap();
+                let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default());
+                let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, std::sync::Arc::new(art)], clip: true });
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
             }
             Ok(())
         })
         .unwrap();
         let out = s.execute("document.serialize", &json!({"format": "vectorcraft", "version": version})).unwrap();
         let said = out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("3D effect"));
-        assert_eq!(said, warned, "{effects:?} in version {version}, stored brush: {in_brush}: {}", out["warnings"]);
+        assert_eq!(said, warned, "{src} with {effects:?} in version {version}, in a {stored}: {}", out["warnings"]);
     }
 }
 

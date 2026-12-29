@@ -2826,10 +2826,9 @@ pub fn take_group_effects(doc: &Document, art: &mut Node, from: &Node, clipping:
     }
 }
 
-/// Give `art`, the art that live object `from` (a blend, an envelope or a repeat) expands to, the
-/// effects of `from` as [`take_group_effects`] does. The effects `art` already has, those of a
-/// distorted Repeater's boundary, run before them, and the 3D effect builds its faces from what
-/// those leave.
+/// Give `art`, the art that live object `from` expands to, the effects of `from` as
+/// [`take_group_effects`] does. The effects `art` already has, those of a distorted Repeater's
+/// boundary, run before them, and the 3D effect builds its faces from what those leave.
 pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: bool) {
     let first = std::mem::take(&mut art.appearance.effects);
     art.take_effects_as_group(from);

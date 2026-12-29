@@ -502,22 +502,22 @@ fn an_effect_on_a_group_keeps_pattern_origins_in_mounted_art() {
 }
 
 /// A live object in an envelope draws with its geometry, 3D and raster effects. A Pathfinder effect
-/// stays when the 3D effect of a blend, an envelope or a repeat builds faces for it to combine.
+/// stays when the 3D effect of the live object builds faces for it to combine.
 #[test]
 fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
     let children = || vec![Arc::new(stroked()), Arc::new(stroked())];
-    let faces = &[crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"];
+    let effects = [crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"];
     let file = placed("envelope-live-effects", Document::new(400.0, 400.0), stroked());
-    let kinds: [(&str, NodeKind, &[&str]); 5] = [
-        ("blend", NodeKind::Blend { children: children(), spec: Default::default() }, faces),
-        ("envelope", squeezed(stroked(), EnvelopeOptions::default()).kind, faces),
-        ("repeat", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 2.0, 2.0)), faces),
-        ("intertwine", NodeKind::Intertwine { children: children() }, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
-        ("placed document", file.kind, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
+    let kinds = [
+        ("blend", NodeKind::Blend { children: children(), spec: Default::default() }),
+        ("envelope", squeezed(stroked(), EnvelopeOptions::default()).kind),
+        ("repeat", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 2.0, 2.0))),
+        ("intertwine", NodeKind::Intertwine { children: children() }),
+        ("placed document", file.kind),
     ];
-    for (name, kind, drawn) in kinds {
+    for (name, kind) in kinds {
         let mut live = Node::new(NodeId(110), kind);
-        for id in [crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"] {
+        for id in effects {
             live.appearance.effects.push(fx(id, json!({})));
         }
         // Without Distort Appearance the effects stay on the bent art.
@@ -526,7 +526,7 @@ fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
         for n in &art {
             n.walk(&mut |c| ids.extend(c.appearance.effects.iter().map(|e| e.id.clone())));
         }
-        assert_eq!(ids, drawn, "{name}");
+        assert_eq!(ids, effects, "{name}");
     }
 }
 
