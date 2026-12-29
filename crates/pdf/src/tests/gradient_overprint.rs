@@ -1122,6 +1122,140 @@ fn gradients_over_other_brush_art_or_inline_tiles_knock_out() {
     }
 }
 
+/// Overprinting brush art of `top` over a cyan square, with the spot ink `name` in the document.
+fn spot_over_cyan(name: &str, top: Node) -> Document {
+    let art = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(top)];
+    let mut d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+    d.swatches.clear();
+    d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(MAGENTA), global: true, spot: true });
+    d
+}
+
+/// The tint `tint` of the spot ink `name` as a gradient stop at `offset`.
+fn spot_stop(name: &str, offset: f32, tint: f32) -> GradientStop {
+    GradientStop { swatch: Some(name.into()), tint, ..GradientStop::new(offset, MAGENTA) }
+}
+
+/// A gradient or mesh with a spot ink that covers other art of the same overprinting brush stroke sets every
+/// process plate beside its own ink, so the cyan below it does not show through.
+#[test]
+fn spot_gradients_and_meshes_over_other_brush_art_set_every_process_plate() {
+    let tints = |name: &str| Gradient { stops: vec![spot_stop(name, 0.0, 1.0), spot_stop(name, 1.0, 0.25)], ..ramp(NONE, NONE) };
+    let ink = Paint::Solid { color: MAGENTA, swatch: Some("Ink".into()), tint: 1.0 };
+    let mut faded = square(0.0, 10.0, paint(Gradient { kind: GradientKind::Diamond, ..tints("Ink") }));
+    faded.appearance.fill_mut().unwrap().opacity = 0.5;
+    let mixed = Gradient { stops: vec![spot_stop("Ink", 0.0, 1.0), GradientStop::new(1.0, YELLOW)], ..ramp(NONE, NONE) };
+    let (with_ink, process) = ("/Cyan/Magenta/Yellow/Black/Ink", "/Cyan/Magenta/Yellow/Black");
+    for (case, name, top, inks) in [
+        ("tints of the ink", "Ink", square(0.0, 10.0, paint(tints("Ink"))), with_ink),
+        ("the ink and yellow", "Ink", square(0.0, 10.0, paint(mixed)), with_ink),
+        ("an ink named for a plate", "Black", square(0.0, 10.0, paint(tints("Black"))), process),
+        ("an image", "Ink", square(0.0, 10.0, paint(Gradient { dither: true, ..tints("Ink") })), with_ink),
+        ("a diamond in a see-through fill", "Ink", faded, with_ink),
+        ("a mesh", "Ink", two_patches(&Paint::solid(NONE), &ink, 1.0), with_ink),
+        ("a see-through mesh", "Ink", two_patches(&Paint::solid(NONE), &ink, 0.5), with_ink),
+    ] {
+        let r = export_with_report(&spot_over_cyan(name, top), &options()).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from([inks]), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A spot gradient beside the other art of the brush, or one that overprints on its own, is written in its ink
+/// alone.
+#[test]
+fn spot_gradients_that_cover_no_brush_art_or_overprint_keep_the_inks_below() {
+    for (case, at, overprint) in [("beside the other art", 10.0, false), ("overprints on its own", 0.0, true)] {
+        let gradient = Gradient { stops: vec![spot_stop("Ink", 0.0, 1.0), spot_stop("Ink", 1.0, 0.25)], ..ramp(NONE, NONE) };
+        let mut top = square(at, 10.0, paint(gradient));
+        top.appearance.fill_mut().unwrap().overprint = overprint;
+        let r = export_with_report(&spot_over_cyan("Ink", top), &options()).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Separation/Ink"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A PDF/A file holds no DeviceN space, so there such a gradient or mesh is written in process colors, with a
+/// warning. One that covers no other art keeps its Separation space.
+#[test]
+fn spot_gradients_and_meshes_over_other_brush_art_are_in_process_colors_in_pdf_a() {
+    let gradient = |at| {
+        let stops = vec![spot_stop("Ink", 0.0, 1.0), spot_stop("Ink", 1.0, 0.25)];
+        square(at, 10.0, paint(Gradient { stops, ..ramp(NONE, NONE) }))
+    };
+    let ink = Paint::Solid { color: MAGENTA, swatch: Some("Ink".into()), tint: 1.0 };
+    for (case, top, covers) in [
+        ("a gradient", gradient(0.0), true),
+        ("a see-through mesh", two_patches(&Paint::solid(NONE), &ink, 0.5), true),
+        ("a gradient beside the other art", gradient(10.0), false),
+    ] {
+        let r = export_with_report(&spot_over_cyan("Ink", top), &pdf_a()).unwrap();
+        let pdf = text(&r);
+        assert_eq!(pdf.contains("/Separation"), !covers, "{case}: {pdf}");
+        let warned = r.warnings.iter().any(|w| w.contains("without the spot ink in PDF/A files"));
+        assert_eq!(warned, covers, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A flat color in place of a gradient or mesh piece that covers other brush art sets every process plate. As
+/// DeviceCMYK it would leave the cyan below it, since the art overprints with `/OPM 1`.
+#[test]
+fn flat_colors_of_covering_gradients_and_meshes_set_every_process_plate() {
+    let half = Color::Cmyk { c: 0.0, m: 0.5, y: 0.0, k: 0.0 };
+    let named = Paint::Solid { color: half, swatch: Some("Magenta".into()), tint: 0.5 };
+    // A composite print job shows the color of a spot ink named for a process ink.
+    let d = spot_over_cyan("Magenta", two_patches(&named, &named, 0.5));
+    let settings = serde_json::from_value(serde_json::json!({"output": {"mode": "composite"}})).unwrap();
+    let printed = crate::print(&d, &crate::PrintOptions { settings, uncompressed: true, ..Default::default() }).unwrap().bytes;
+
+    let one_stop = Gradient { stops: vec![GradientStop::new(0.0, YELLOW)], ..ramp(NONE, NONE) };
+    let exported = export_with_report(&spot_over_cyan("Ink", square(0.0, 10.0, paint(one_stop))), &options()).unwrap().bytes;
+    for (case, bytes, flat) in [("a mesh in a composite print job", printed, "0 0.5 0 0 k"), ("a gradient of one stop", exported, "0 0 1 0 k")] {
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{case}: {pdf}");
+        assert!(!pdf.contains(flat), "{case}: {pdf}");
+    }
+}
+
+/// Where the spot inks of a mesh fit in no DeviceN space with its process inks, every piece of it is in
+/// process colors, also one whose own spot ink would fit.
+#[test]
+fn the_pieces_of_a_mesh_with_too_many_spot_inks_are_all_in_process_colors() {
+    let colors = [CYAN, MAGENTA, YELLOW, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 }, Color::Cmyk { c: 1.0, m: 1.0, y: 0.0, k: 0.0 }];
+    let inks: Vec<Swatch> =
+        colors.into_iter().enumerate().map(|(i, c)| Swatch { name: format!("Ink {i}"), paint: Paint::solid(c), global: true, spot: true }).collect();
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 10.0));
+    let mut mesh = GradientMesh::for_path_painted(&path, 1, 9, &Paint::solid(CYAN), MeshAppearance::Flat, 0.0).unwrap();
+    for r in 0..2 {
+        for c in 0..10 {
+            // Every second patch has one ink in all its corners, and the ones between them mix two.
+            let ink = c / 2;
+            let at = mesh.idx(r, c);
+            mesh.points[at].opacity = 0.5;
+            mesh.points[at].set_paint(&Paint::Solid { color: colors[ink], swatch: Some(inks[ink].name.clone()), tint: 1.0 });
+        }
+    }
+    let mut pdf14 = options();
+    pdf14.settings.compatibility = crate::Compatibility::Pdf14;
+    for covers in [true, false] {
+        let mut art = vec![Arc::new(Node::new(NodeId(0), NodeKind::Mesh(mesh.clone())))];
+        if covers {
+            art.insert(0, Arc::new(square(0.0, 10.0, Paint::solid(CYAN))));
+        }
+        let mut d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+        d.swatches.extend(inks.iter().cloned());
+        let r = export_with_report(&d, &pdf14).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "covers: {covers}: {pdf}");
+        assert!(!pdf.contains("/Separation"), "covers: {covers}: {pdf}");
+        let warned = r.warnings.iter().filter(|w| w.contains("can't share a DeviceN color space")).count();
+        assert_eq!(warned, 1, "covers: {covers}: {:?}", r.warnings);
+    }
+}
+
 /// Where one gradient covers other art, another that overprints on its own still leaves the inks below it.
 #[test]
 fn a_gradient_that_overprints_on_its_own_beside_a_covering_one_keeps_the_inks_below() {

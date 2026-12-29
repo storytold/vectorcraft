@@ -2876,8 +2876,10 @@ impl Exporter<'_> {
             Some(_) => self.tile_instances(s, def, at, area, shown),
             None => {
                 let outer = (std::mem::take(&mut self.tiles_overprint), std::mem::replace(&mut self.tiles_knock_out, true));
+                let outer_cover = std::mem::take(&mut self.gradients_cover);
                 crate::forms::form(s, Mark::KnockOut, |s| self.tile_instances(s, def, at, area, shown));
                 (self.tiles_overprint, self.tiles_knock_out) = outer;
+                self.gradients_cover = outer_cover;
             }
         }
     }
@@ -3061,7 +3063,11 @@ impl Exporter<'_> {
         };
         let outer_overprint = std::mem::replace(&mut self.tiles_overprint, inks.is_some());
         let outer_knock_out = std::mem::replace(&mut self.tiles_knock_out, matches!(overprint, CellOverprint::KnockOut));
+        // In a cell that knocks out no gradient has inks of earlier art to cover.
+        let outer_cover = self.gradients_cover;
+        self.gradients_cover &= inks.is_some();
         let paint = self.tiling(s, name, at, overprint, shown);
+        self.gradients_cover = outer_cover;
         self.tiles_overprint = outer_overprint;
         self.tiles_knock_out = outer_knock_out;
         let Some(paint) = paint else { return false };
