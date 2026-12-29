@@ -9,6 +9,7 @@ use super::{Affine, Arc, BezPath, Node, Rect, Shape, TextObject, kurbo, lru};
 use crate::effects::stroke_boundary;
 
 type GlyphOutline = (Range<usize>, BezPath);
+pub(crate) type GlyphPlacement = (Arc<vectorcraft_text::GlyphImage>, Affine);
 
 #[cfg(test)]
 std::thread_local! {
@@ -96,7 +97,7 @@ pub(crate) struct TextGeom {
     /// Inline graphics placed by the layout.
     pub(crate) inlines: Vec<vectorcraft_text::InlineGlyph>,
     /// Colour bitmap glyphs: (image, its pixels → text space).
-    pub(crate) images: RunItems<(Arc<vectorcraft_text::GlyphImage>, Affine)>,
+    pub(crate) images: RunItems<GlyphPlacement>,
     /// COLR colour glyphs: their layers placed in text space.
     pub(crate) colours: RunItems<Arc<Node>>,
 }
@@ -269,6 +270,18 @@ pub(crate) fn text_geom(t: &TextObject) -> TextGeom {
     text_geom_snapped(t, None)
 }
 
+/// The glyph outlines of `t` in document space with the glyphs on whole pixels, as
+/// [`text_geom_snapped`] puts them for `snap`. `None` when no glyph moves.
+pub(crate) fn snapped_outline(t: &TextObject, snap: Affine) -> Option<BezPath> {
+    let mut layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)));
+    if !Arc::make_mut(&mut layout).snap_to_pixels(snap) {
+        return None;
+    }
+    let mut outline = layout.to_bezpath();
+    outline.apply_affine(t.xf);
+    Some(outline)
+}
+
 /// Glyph geometry of `t`; `snap` (text space → device pixels) puts the glyphs on whole pixels.
 pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeom {
     let db = vectorcraft_text::FontDb::global();
@@ -278,6 +291,12 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         // A shared layout is copied first: the Type tool reads it unsnapped.
         Arc::make_mut(&mut layout).snap_to_pixels(xf);
     }
+    laid_out_geom(t, &layout)
+}
+
+/// Glyph geometry of `t` as `layout`, made of `t` with the global font database, places its glyphs.
+pub(crate) fn laid_out_geom(t: &TextObject, layout: &vectorcraft_text::TextLayout) -> TextGeom {
+    let db = vectorcraft_text::FontDb::global();
     let mut all = BezPath::new();
     let mut spans: Vec<(usize, Range<usize>)> = vec![];
     let mut stroke_candidates = Vec::new();
@@ -360,7 +379,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         push(&mut all, g.run, &g.outline);
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(&layout, db, t) {
+    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
         push(&mut all, run, &bar);
     }
     TextGeom {

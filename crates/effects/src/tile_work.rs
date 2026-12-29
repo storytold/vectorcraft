@@ -284,9 +284,10 @@ fn laid_out(paint: &Paint, bounds: Rect, xf: Affine) -> Paint {
 
 /// Type `n` (`t`) as the outlines that a writer with `strokes` writes. The strokes of characters that the
 /// type's transform stretches or slants are [`TypePieces::in_type`] for one that writes them at the size
-/// they are drawn at.
+/// they are drawn at. Those of type whose letters a Pathfinder effect combines ([`Node::combines_letters`])
+/// are filled paths.
 pub fn type_as_outlines(n: &Node, t: &TextObject, strokes: TypeStrokes) -> Option<TypePieces> {
-    if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) {
+    if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) || n.combines_letters() {
         return crate::outline_text_to_paint(n).map(TypePieces::from);
     }
     let layout = vectorcraft_text::layout(FontDb::global(), t);
@@ -323,9 +324,16 @@ enum Size {
     Over(usize),
 }
 
+/// The lesser of [`MAX_TILE_WORK`] and four times the limit on generated objects
+/// ([`live::max_generated`]). It is [`MAX_TILE_WORK`] unless a test lowers that limit.
+fn max_tile_work() -> usize {
+    MAX_TILE_WORK.min(live::max_generated().saturating_mul(4))
+}
+
 impl Default for TileWork {
+    /// Room for the tiles of one page ([`max_tile_work`]).
     fn default() -> Self {
-        Self::with_limit(MAX_TILE_WORK)
+        Self::with_limit(max_tile_work())
     }
 }
 
@@ -390,7 +398,7 @@ impl TileWork {
                     brush_art,
                     type_art,
                     left: up_to,
-                    copies: live::MAX_GENERATED,
+                    copies: live::max_generated(),
                     nest: 0,
                     inlines: 0,
                     brush_overprints: false,
@@ -537,7 +545,7 @@ impl Measure<'_> {
             return true;
         }
         let shapes = crate::group::member_shapes(Some(self.doc), n);
-        let bounds = crate::reshape::clip_bounds(n);
+        let bounds = crate::reshape::clip_bounds(Some(self.doc), n);
         rows.into_iter().all(|row| crate::group::item_art(n.id, row, &shapes, bounds).is_none_or(|art| self.node(&art, true)))
     }
 

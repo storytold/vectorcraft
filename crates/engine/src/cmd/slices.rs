@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clip to Artboard",
             ["Object", "Slice"],
             None,
-            "{on?: bool} toggle (or set) Clip to Artboard: on, slices are clipped to the artboards and auto slices fill them; off, auto slices cover the art and the slices → {on}",
+            "{on?: bool} toggle (or set) Clip to Artboard: on, slices are clipped to the artboards and auto slices fill them; off, auto slices cover the slices and what the art draws, brush art and effects included (template layers do not count) → {on}",
             has_doc,
             clip_to_artboard
         ),
@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Slices",
             [],
             None,
-            "{} the slices as laid out, numbered left to right and top to bottom → {slices: [{number, id (null for auto slices), source: \"user\"|\"object\"|\"auto\", name, x, y, width, height, options, selected (selected with the Slice Selection tool or a slice command, or an object slice whose object is selected)}], clipToArtboard, hidden, locked}",
+            "{} the Save for Web slice layout, excluding temporary opacity-mask and symbol editing layers, numbered left to right and top to bottom → {slices: [{number, id (null for auto slices), source: \"user\"|\"object\"|\"auto\", name, x, y, width, height, options, selected (selected with the Slice Selection tool or a slice command, or an object slice whose object is selected)}], clipToArtboard, hidden, locked}",
             has_doc,
             list
         ),
@@ -718,7 +718,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &st.doc;
     // What the Object → Slice commands act on: the selected objects that are object slices too.
     let selected = selected_slices(d, &st.selection);
-    let slices: Vec<Value> = vectorcraft_render::encode::slice_layout(d)
+    let slices: Vec<Value> = vectorcraft_render::encode::output_slice_layout(d)
         .iter()
         .map(|a| {
             let o = a.id.and_then(|id| d.slice_options(id)).cloned().unwrap_or_default();

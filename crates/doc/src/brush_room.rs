@@ -1,6 +1,7 @@
-//! The room left for brush art past a path's visual box: culling, redraws, masked objects and the
-//! exports all use it. It is measured from the object alone, not from its brush: measured boxes
-//! are kept for as long as the object is the same, and a brush edit doesn't change the object.
+//! The least room left for brush art past a path's visual box: culling, redraws, masked objects and
+//! the exports all use it. It is measured from the object alone, not from its brush: measured boxes
+//! are kept for as long as the object is the same, and a brush edit doesn't change the object. The
+//! room a brush's definition asks for is `vectorcraft_brush::reach`, which is never less.
 
 use craft_geom::{Affine, PathData, PathEl, Point, Vec2};
 

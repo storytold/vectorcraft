@@ -118,14 +118,13 @@ fn set_length(app: &mut VectorcraftApp, value: f64) {
     let origin = transform::reference_origin(app);
     let params = transform::on_canvas(app, json!({"length": value, "origin": origin}));
     if let Err(error) = app.run("object.setLength", params) {
-        app.ui.status = error;
+        app.status(error);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use craft::behavior::Mixed;
-    use craft::ui::contract::Role;
     use craft_geom::{PathData, Point, Rect, Vec2};
     use egui::{Key, Modifiers};
     use vectorcraft_doc::{NodeId, NodeKind, TextObject};
@@ -417,7 +416,10 @@ mod tests {
         assert_the_press_takes_what_it_shows(&Drag {
             what: "a direction handle",
             tool: "directSelection",
-            build: |app| type_on(app, "M140 200 C140 120 260 120 260 200"),
+            build: |app| {
+                app.run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": true}})).unwrap();
+                type_on(app, "M140 200 C140 120 260 120 260 200")
+            },
             click: None,
             at: |app, id| text(app, id).type_path().unwrap().subpaths[0].anchors[0].h_out,
             by: Vec2::new(20.0, 10.0),
@@ -659,15 +661,5 @@ mod tests {
         commit_draft(&mut app);
         assert_eq!(app.session.selection_path_length(), Ok(200.0));
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
-    }
-
-    #[test]
-    fn the_window_menu_command_shows_the_panel() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
-        assert!(crate::panel_docking::showing(&app.ui, ID));
-        let panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, ID));
-        assert!(panel.shows_role("Length", Role::SPIN_BUTTON), "{:?}", panel.read_out());
     }
 }

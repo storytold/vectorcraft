@@ -321,11 +321,7 @@ fn only_places(e: &Effect) -> bool {
 /// that path, and an effect of one can read the others there ([`reads_sibling_rows`]). They do under a
 /// [`TypeOnOnePath`] too.
 pub fn outlines_as_one_path(n: &Node) -> bool {
-    ON_ONE_PATH.get()
-        || effects_take_paths(n)
-        || crate::has_solid(n)
-        || crate::has_revolve(n)
-        || reads_sibling_rows(&n.appearance.items)
+    ON_ONE_PATH.get() || effects_take_paths(n) || crate::has_solid(n) || crate::has_revolve(n) || reads_sibling_rows(&n.appearance.items)
 }
 
 /// Does a visible effect of a visible fill or stroke among `items` read the others? Outline Stroke

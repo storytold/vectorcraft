@@ -1,5 +1,32 @@
 const LIT: Option<Mixed<bool>> = Some(Mixed::Same(true));
 
+/// An app with a window, so its dialogs open, and a 200 pt document.
+fn windowed() -> VectorcraftApp {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app
+}
+
+fn host(app: &VectorcraftApp) -> craft::ui::shell::WindowDialogs {
+    app.dialogs().expect("a window")
+}
+
+/// The id of the dialog on top of the host's stack.
+fn open_dialog(app: &mut VectorcraftApp) -> egui::Id {
+    host(app).with(|h| h.stack().top()).expect("an open dialog")
+}
+
+/// The values of the open parameter dialog `id`.
+fn dialog_fields(app: &VectorcraftApp, id: egui::Id) -> DialogFields {
+    host(app).with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| d.fields().clone())).expect("an open parameter dialog")
+}
+
+/// Sets `fields` of the open dialog `id`, presses its OK and lets the app apply the answer; the dialog holds its OK
+/// until the app takes the answer.
+fn confirm_dialog(app: &mut VectorcraftApp, id: egui::Id, fields: &[(&str, Value)]) {
+    crate::tests::picks::answer_dialog(app, id, fields, true);
+}
+
 /// A document with two overlapping 50 pt squares, both selected.
 fn two_squares() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

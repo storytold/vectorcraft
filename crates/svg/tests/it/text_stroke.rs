@@ -52,11 +52,12 @@ fn filter_attribute(svg: &str, name: &str) -> f64 {
 
 /// A filter region cuts off what is outside it, so the region of a shadow, and that of an SVG
 /// filter that measures its region against the object, hold the miter spikes of character strokes:
-/// of type, of type in a group, a symbol and a nested symbol, and of type that clips a group.
+/// of type, of type in a group, a symbol, a nested symbol and an inline graphic of other type, and
+/// of type that clips a group.
 #[test]
 fn filter_regions_hold_the_miter_spikes_of_type() {
     use std::sync::Arc;
-    use vectorcraft_doc::{Effect, Symbol};
+    use vectorcraft_doc::{Effect, InlineArt, Symbol};
 
     let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 1, "y": 1, "blur": 0}), visible: true };
     let measured = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feOffset dx="0"/></filter>"#;
@@ -64,7 +65,7 @@ fn filter_regions_hold_the_miter_spikes_of_type() {
     let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
     // The wedge's tip is at x = 110 and the spike's point at about x = 138.
     let t = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
-    for what in ["type", "group", "symbol", "nested symbol", "clip group"] {
+    for what in ["type", "group", "symbol", "nested symbol", "inline graphic", "clip group"] {
         for effect in [&shadow, &measured] {
             let mut d = text_doc(t.clone(), vec![]);
             let id = d.layers[0].children().unwrap()[0].id;
@@ -86,6 +87,16 @@ fn filter_regions_hold_the_miter_spikes_of_type() {
                         d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
                         Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY })
                     }
+                }
+                "inline graphic" => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                    // At its natural size the art's box, stroke weight included, starts at the type's origin.
+                    let art = d.inline_art_bounds("Wedge").unwrap();
+                    let mut host = TextObject::point(Point::new(art.x0, 100.0), "", CharStyle::default());
+                    host.runs = vec![TextRun::inline(InlineArt::new("Wedge"), CharStyle { size: art.height(), ..Default::default() })];
+                    assert!(d.resolve_text_inline(&mut host));
+                    host.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &host).bounds);
+                    Node::new(d.alloc_id(), NodeKind::Text(Box::new(host)))
                 }
                 _ => text,
             };

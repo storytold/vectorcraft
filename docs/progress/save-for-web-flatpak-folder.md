@@ -1,0 +1,1 @@
+Save for Web: in a Flatpak sandbox, an export that writes other files than the one named in the save panel (slices, a page with images) asks for a folder and writes all its files there. Before, it ended in an error. Scores and estimates are unchanged.

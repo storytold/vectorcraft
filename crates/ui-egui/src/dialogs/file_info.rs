@@ -17,7 +17,7 @@ use craft::host::{Host, PickId, PickKind, PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Rating};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Trigger, clicked};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
@@ -280,7 +280,8 @@ impl FileInfoDialog {
     }
 
     /// The rows of the form. The rows above the boxes, and the rows in each box, share one label column, so their
-    /// controls start at one x.
+    /// controls start at one x. The text fields, Keywords and Copyright Status fill their rows; Rating and the dates
+    /// keep their own width.
     fn rows(ui: &mut egui::Ui, fields: &mut Info) {
         FieldGroup::new(tl!("File Info")).show(ui, |ui, _| {
             for (key, label) in [("title", tl!("Document Title:")), ("author", tl!("Author:")), ("authorTitle", tl!("Author Title:"))] {
@@ -310,7 +311,7 @@ impl FileInfoDialog {
                 let mut status = text_of(fields, "copyrightStatus");
                 let shown = status.clone();
                 Field::new(tl!("Copyright Status:")).show(ui, |ui, _| {
-                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).show(ui);
+                    Select::new(tl!("Copyright Status:"), Bind::bound(&mut status), &entries).sizing(Sizing::FillWidth).show(ui);
                 });
                 if status != shown {
                     fields.insert("copyrightStatus".into(), json!(status));
@@ -356,12 +357,12 @@ fn ask_import(templates: &mut Templates, import: &Option<Info>, mode: &'static s
     }
 }
 
-/// A text row `label` over the string under `key`, `lines` lines tall.
+/// A text row `label` over the string under `key`, `lines` lines tall. The field ends at the end edge of the form.
 fn text_row(ui: &mut egui::Ui, fields: &mut Info, key: &str, label: &'static str, lines: usize) {
     let mut text = text_of(fields, key);
     let shown = text.clone();
     Field::new(label).show(ui, |ui, _| {
-        let field = TextField::new(label, Bind::bound(&mut text));
+        let field = TextField::new(label, Bind::bound(&mut text)).sizing(Sizing::FillWidth);
         if lines > 1 {
             field.lines(lines).show(ui)
         } else {
@@ -545,7 +546,7 @@ fn has_templates_folder(app: &VectorcraftApp) -> bool {
 fn show_folder(app: &mut VectorcraftApp) -> Result<(), String> {
     let r = app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let folder = r["folder"].as_str().ok_or("no metadata templates folder here")?.to_string();
-    crate::io::open_in_app(app, &folder)
+    crate::io::open_in_app(app, "Templates Folder", &folder)
 }
 
 /// The templates `file.info.templates` lists as `(label, file)`, and the folder they are in.
@@ -587,7 +588,15 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
     let there = std::path::Path::new(&path).exists();
     crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
-        app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+        let asked_in = app.session.active().map(|st| (st.uid, st.reverts));
+        let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
+        let write = move |app: &mut VectorcraftApp, path: &str| {
+            if let Some(drawing) = asked_in {
+                file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+            }
+            app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+        };
+        crate::io::save::write_asking_for_source(app, path, source, write, |_, _, saved| Ok(saved))
     })
     .map(|_| ())
 }

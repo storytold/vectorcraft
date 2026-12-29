@@ -3,7 +3,7 @@
 //! (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>),
 //! and Symbol Options › Align to Pixel Grid, which keeps a symbol's instances on the pixel grid.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::pattern::place_art;
 use vectorcraft_doc::{AppearanceItem, LiveShape, RepeaterExtent, StrokeAlign, changed_nodes};
@@ -49,6 +49,7 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let d = &s.doc()?.doc;
     let mut changed: Vec<NodeId> = vec![];
+    let mut seen = HashSet::new();
     for id in &ids {
         let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
         // A path inside a compound path snaps with the compound path, whose property it takes.
@@ -56,7 +57,7 @@ pub(super) fn set_pixel_aligned(s: &mut Session, p: &Value) -> Result<Value> {
         if !can_align(n) || in_compound {
             return Err(bad(C, "only paths and compound paths can be aligned to the pixel grid"));
         }
-        if n.extras().pixel_aligned != on && !changed.contains(id) {
+        if n.extras().pixel_aligned != on && seen.insert(*id) {
             changed.push(*id);
         }
     }

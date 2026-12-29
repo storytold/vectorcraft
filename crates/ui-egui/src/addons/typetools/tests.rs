@@ -2,20 +2,9 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 
 use crate::VectorcraftApp;
-use crate::addons::dialogs::tests::{dialog_id, frame, open_item, read, set};
+use crate::addons::dialogs::tests::{dialog_id, open_item, read};
 
-/// A window's app with one type object, selected.
-fn app() -> VectorcraftApp {
-    app_with_text("abc")
-}
-
-fn app_with_text(text: &str) -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("text.create", json!({"x": 40, "y": 100, "text": text, "size": 20})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app
-}
+include!("../../tests/support/addons/typetools/tests.rs");
 
 /// The real form controls the same text changes as the command, including attribute-dependent
 /// defaults, random seed and whether a space is included. Cancel restores the original text.
@@ -89,14 +78,4 @@ fn keyboard_and_choice_edits_reach_text_tweaker_preview_and_approval() {
             assert_eq!(panel.app().session.active().unwrap().doc, original);
         }
     }
-}
-
-#[test]
-fn another_attribute_starts_from_its_own_values() {
-    let mut app = app();
-    open_item(&mut app, "Type Tools", "Text Tweaker…");
-    let dialog = dialog_id(&app);
-    set(&app, dialog, "attribute", json!("rotation"));
-    frame(&mut app);
-    assert_eq!(read(&app, dialog, |fields| (fields.number("from"), fields.number("to"))), (Some(0.0), Some(30.0)));
 }

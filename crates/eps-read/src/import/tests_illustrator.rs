@@ -9,6 +9,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::clipnest::MAX_NEST;
 use vectorcraft_doc::{LayerColor, LineCap, Node, NodeKind};
 
+use crate::import::native::{HOLD_EPS_ART, LAYERS_UNREAD};
 use crate::import::{import, import_ai};
 
 /// A minimal file in Illustrator's format: its header comments, a prolog of our own defining the
@@ -59,7 +60,7 @@ fn tree(nodes: &[Arc<Node>]) -> String {
 /// Placed EPS files drawn as the app draws them: the art of the file read as it opens, in its
 /// bounding box (the engine registers the app's own loader).
 fn draw_placed_eps() {
-    fn load(_: &vectorcraft_doc::PlacedDocument, bytes: &[u8]) -> Option<(vectorcraft_doc::Document, Node, Rect)> {
+    fn load(_: &vectorcraft_doc::PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(vectorcraft_doc::Document, Node, Rect)> {
         let mut doc = import(bytes).ok()?.document;
         let frame = doc.artboards.first()?.rect;
         let layers = std::mem::take(&mut doc.layers);
@@ -399,6 +400,27 @@ fn a_legacy_ai_keeps_its_artboard_and_the_art_outside_it() {
     assert_eq!(boards, [kurbo::Size::new(310.0, 20.0)], "{:?}", eps.warnings);
 }
 
+/// Such a file whose page lacks most of the objects of its layers comes in as its page, opened as a
+/// `.ai` or as an EPS, with the page's art on those layers where the page has it: the layers' own
+/// artboard is another one than the page. With only one missing, the layers are kept with a note.
+#[test]
+fn a_legacy_file_that_comes_in_as_its_page_has_its_art_on_its_layers() {
+    // The prolog's `F` paints nothing.
+    let extra = "%AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Extra) Ln\n0 A\n0 0 0 1 k\n\
+        100 10 m\n120 10 L\n120 30 L\n100 30 L\nF\n150 10 m\n170 10 L\n170 30 L\n150 30 L\nF\n\
+        200 10 m\n220 10 L\n220 30 L\n200 30 L\nF\nLB\n%AI5_EndLayer--\n%%PageTrailer";
+    let file = LEGACY_AI_ART_OFF_ITS_ARTBOARD.replace("/Lb {", "/F {newpath} def /Lb {").replace("%%PageTrailer", extra);
+    // Opened as a `.ai` it keeps its header's artboard; an EPS's page is its art's box.
+    for (r, corner) in [(open_ai(file.as_bytes()), (10.0, 170.0)), (import(file.as_bytes()).unwrap(), (0.0, 0.0))] {
+        assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+        let [art, empty] = r.document.layers.as_slice() else { panic!("two layers: {:?}", r.warnings) };
+        assert_eq!((art.name.as_deref(), empty.name.as_deref()), (Some("Art"), Some("Extra")));
+        let boxes: Vec<_> = art.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap()).collect();
+        assert_eq!(boxes, [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(290.0, 0.0, 310.0, 20.0)].map(|b| b + kurbo::Vec2::from(corner)));
+        assert!(empty.children().unwrap().is_empty());
+    }
+}
+
 /// A version 3 `.ai` doesn't give its artboard's size (`%AI5_ArtSize` came with version 5): its
 /// artboard is VectorCraft's own default, a US Letter page, around the template box's center, the
 /// artboard's center (version 7 specification §2.2). Without a template box it is the art's box,
@@ -426,16 +448,18 @@ fn a_version_3_ai_has_a_letter_artboard_around_its_template_boxs_center() {
     assert_eq!(r.document.artboards[0].rect, Rect::new(0.0, 0.0, 200.0, 100.0), "{:?}", r.warnings);
 }
 
-/// A version 3 `.ai` whose prolog is included and whose program has no layers: its page draws, and
-/// its art comes in on one layer around a US Letter artboard, the square far to the right outside
-/// it.
+/// A version 3 `.ai` whose prolog is included and whose program has no layers: a square near its
+/// template box's center and one far to its right.
+const VERSION_3_AI_THAT_DRAWS: &str = "%!PS-Adobe-2.0 EPSF-1.2\n%%Creator: a script\n%%BoundingBox: 10 10 720 30\n\
+    %AI3_TemplateBox: 100 100 100 100\n%%EndComments\n%%BeginProlog\n/m {moveto} def /L {lineto} def /f {closepath fill} def\n\
+    /k {setcmykcolor} def\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n0 0 0 1 k\n10 10 m\n30 10 L\n30 30 L\n10 30 L\nf\n\
+    700 10 m\n720 10 L\n720 30 L\n700 30 L\nf\n%%PageTrailer\nshowpage\n%%Trailer\n%%EOF\n";
+
+/// Its page draws, and its art comes in on one layer around a US Letter artboard, the square far to
+/// the right outside it.
 #[test]
 fn a_version_3_ai_that_draws_keeps_its_letter_artboard_and_the_art_outside_it() {
-    let v3 = "%!PS-Adobe-2.0 EPSF-1.2\n%%Creator: a script\n%%BoundingBox: 10 10 720 30\n%AI3_TemplateBox: 100 100 100 100\n\
-        %%EndComments\n%%BeginProlog\n/m {moveto} def /L {lineto} def /f {closepath fill} def /k {setcmykcolor} def\n\
-        %%EndProlog\n%%BeginSetup\n%%EndSetup\n0 0 0 1 k\n10 10 m\n30 10 L\n30 30 L\n10 30 L\nf\n\
-        700 10 m\n720 10 L\n720 30 L\n700 30 L\nf\n%%PageTrailer\nshowpage\n%%Trailer\n%%EOF\n";
-    let r = open_ai(v3.as_bytes());
+    let r = open_ai(VERSION_3_AI_THAT_DRAWS.as_bytes());
     assert!(r.warnings.is_empty() && !r.preview, "{:?}", r.warnings);
     let boards: Vec<_> = r.document.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(boards, [Rect::new(0.0, 0.0, 612.0, 792.0)]);
@@ -443,8 +467,100 @@ fn a_version_3_ai_that_draws_keeps_its_letter_artboard_and_the_art_outside_it() 
     let art: Vec<_> = r.document.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap()).collect();
     // The artboard runs from -206 to 406 across and from -296 to 496 up in art space.
     assert_eq!(art, [Rect::new(216.0, 466.0, 236.0, 486.0), Rect::new(906.0, 466.0, 926.0, 486.0)]);
-    let eps = import(v3.as_bytes()).unwrap();
+    let eps = import(VERSION_3_AI_THAT_DRAWS.as_bytes()).unwrap();
     assert_eq!(eps.document.artboards[0].rect, Rect::new(0.0, 0.0, 710.0, 20.0), "{:?}", eps.warnings);
+}
+
+/// The artboards of `r`, and the boxes of the objects on its last layer.
+fn boards_and_boxes(r: &crate::Imported) -> (Vec<Rect>, Vec<Rect>) {
+    let boards = r.document.artboards.iter().map(|a| a.rect).collect();
+    let layer = r.document.layers.last().unwrap();
+    (boards, layer.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap()).collect())
+}
+
+fn assert_near(got: &[Rect], want: &[Rect]) {
+    let off = |a: &Rect, b: &Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().any(|d| d.abs() > 1e-6);
+    assert!(got.len() == want.len() && !got.iter().zip(want).any(|(a, b)| off(a, b)), "{got:?}, not {want:?}");
+}
+
+/// A legacy `.ai` whose layers can't be read, here for an operator that isn't in the format, comes in
+/// as its page on the artboard its header gives, with its art where the layers have it. Opened as an
+/// EPS it is on its art's box.
+#[test]
+fn a_legacy_ai_on_its_page_keeps_the_artboard_of_its_header() {
+    let art = [Rect::new(10.0, 170.0, 30.0, 190.0), Rect::new(300.0, 170.0, 320.0, 190.0)];
+    let unread = LEGACY_AI_ART_OFF_ITS_ARTBOARD.replace("/m {moveto} def", "/m {moveto} def /Zq {} def").replace("0 0 0 1 k\n", "0 0 0 1 k\nZq\n");
+    let r = open_ai(unread.as_bytes());
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("`Zq`")), "{:?}", r.warnings);
+    let (boards, boxes) = boards_and_boxes(&r);
+    assert_near(&boards, &[Rect::new(0.0, 0.0, 200.0, 200.0)]);
+    assert_near(&boxes, &art);
+    let (boards, boxes) = boards_and_boxes(&import(unread.as_bytes()).unwrap());
+    assert_near(&boards, &[Rect::new(0.0, 0.0, 310.0, 20.0)]);
+    assert_near(&boxes, &[Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(290.0, 0.0, 310.0, 20.0)]);
+    // What the program draws before an error in it is on that artboard too.
+    let stopped = unread.replace("300 10 m\n", "nosuchoperator\n300 10 m\n");
+    let r = open_ai(stopped.as_bytes());
+    assert!(!r.preview && r.warnings.iter().any(|w| w.contains("read up to an error")), "{:?}", r.warnings);
+    let (boards, boxes) = boards_and_boxes(&r);
+    assert_near(&boards, &[Rect::new(0.0, 0.0, 200.0, 200.0)]);
+    assert_near(&boxes, &art[..1]);
+    // A version 3 file, which has no layers and doesn't give its artboard's size.
+    let unread = VERSION_3_AI_THAT_DRAWS.replace("/m {moveto} def", "/m {moveto} def /Zq {} def").replace("0 0 0 1 k\n", "0 0 0 1 k\nZq\n");
+    let (boards, boxes) = boards_and_boxes(&open_ai(unread.as_bytes()));
+    assert_near(&boards, &[Rect::new(0.0, 0.0, 612.0, 792.0)]);
+    assert_near(&boxes, &[Rect::new(216.0, 466.0, 236.0, 486.0), Rect::new(906.0, 466.0, 926.0, 486.0)]);
+}
+
+/// A legacy file that names linked files (`%%IncludeFile:`) without their bytes or previews comes in
+/// through its layers: each is a linked image showing a placeholder over its box, which the page
+/// doesn't draw. A raster file's box is taken into art space with y down, as version 8 files have
+/// it, and an EPS file's with y up (version 7 specification §16).
+#[test]
+fn a_legacy_file_that_only_names_its_linked_files_comes_in_through_its_layers() {
+    let placed = "%AI5_BeginPlace\n%%FileType: 1\n[0.5 0 0 -0.5 -4060 4155] 8200 8250 8240 8290\n(/pictures/photo.png)`\n\
+                  %%IncludeFile:/pictures/photo.png\n\n~\n%AI5_EndPlace\n\
+                  [1 0 0 1 60 -10] 10 20 40 35 (/pictures/art.eps) `\n%%IncludeFile: /pictures/art.eps\n~\n\
+                  [1 0 0 1 100 -10] 10 20 40 35 (/pictures/pages.pdf) `\n%%IncludeFile: /pictures/pages.pdf\n~\n\
+                  %_/ArtDictionary :\n%_2 /Int (AI11 PlacedPDFPageIndex) ,\n%_4 /Int (AI11 PlacedPDFCropTo) ,\n%_;\n%_\n";
+    let file = LEGACY_AI_ART_OFF_ITS_ARTBOARD
+        .replace("/m {moveto} def", "/m {moveto} def /` {6 {pop} repeat} def /~ {} def")
+        .replace("\nLB\n", &format!("\n{placed}LB\n"));
+    let images = |r: &crate::Imported| {
+        assert!(!r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w == crate::LINKED_PLACEHOLDERS), "{:?}", r.warnings);
+        assert_eq!(r.document.layers.len(), 1);
+        let art = r.document.layers[0].children().unwrap();
+        assert_eq!(art.len(), 5, "{art:?}");
+        let NodeKind::Image(photo) = &art[2].kind else { panic!("{:?}", art[2].kind) };
+        let NodeKind::PlacedDocument(eps) = &art[3].kind else { panic!("{:?}", art[3].kind) };
+        // A page and its box that the dictionary after the record names.
+        let NodeKind::PlacedDocument(pdf) = &art[4].kind else { panic!("{:?}", art[4].kind) };
+        assert_eq!((pdf.link.page, pdf.bounding, pdf.page_box), (Some(2), false, vectorcraft_doc::PageBox::Media));
+        assert!([&photo.key, &eps.key, &pdf.key].iter().all(|key| r.document.images[*key].is_proxy()));
+        let preview = &r.document.images[&pdf.key];
+        let base = crate::import::ai::linked_content_key(&preview.content_key(), &pdf.link.path);
+        assert_eq!(pdf.key, vectorcraft_doc::placed_document::key_for(&base, 2, false, vectorcraft_doc::PageBox::Media));
+        ((**photo).clone(), (**eps).clone())
+    };
+    let r = open_ai(file.as_bytes());
+    let (photo, eps) = images(&r);
+    assert_near(&[r.document.artboards[0].rect], &[Rect::new(0.0, 0.0, 200.0, 200.0)]);
+    assert_eq!((photo.width, photo.height, eps.width, eps.height), (40, 40, 30.0, 15.0));
+    for (path, xf, size, top_left, bottom_right) in [
+        // 40 × 40 pixels at half size from (40, 30) down to (60, 10) in art space.
+        (&photo.link.as_ref().unwrap().path, photo.xf, Point::new(40.0, 40.0), Point::new(40.0, 170.0), Point::new(60.0, 190.0)),
+        // From (70, 25) down to (100, 10).
+        (&eps.link.path, eps.xf, Point::new(30.0, 15.0), Point::new(70.0, 175.0), Point::new(100.0, 190.0)),
+    ] {
+        assert!((xf * Point::ZERO - top_left).hypot() < 1e-6 && (xf * size - bottom_right).hypot() < 1e-6, "{path}: {xf:?}");
+    }
+    // The same program opened as an EPS.
+    let (photo, eps) = images(&import(file.as_bytes()).unwrap());
+    assert_eq!([photo.link.unwrap().path, eps.link.path], ["/pictures/photo.png", "/pictures/art.eps"]);
+    // A record that its `~` doesn't end isn't read.
+    let r = open_ai(file.replace("\n~\n%AI5_EndPlace\n", "\n%AI5_EndPlace\n").as_bytes());
+    assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
 }
 
 /// A `.ai` another app wrote (#1027) that gives a template box but no art size opens on a US Letter

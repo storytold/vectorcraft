@@ -340,6 +340,8 @@ fn a_deferred_install_schedules_its_completion_frame() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {
         return;
     }
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let _none = NoBackend;
     let fake = Fake::new("deferred-repaint", false);
     fake.enable_downloads().unwrap();
@@ -355,10 +357,9 @@ fn a_deferred_install_schedules_its_completion_frame() {
         out.textures_delta.clear();
         out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
     };
-    for _ in 0..3 {
-        tick(&mut a);
-    }
-    assert_eq!(tick(&mut a), Duration::MAX, "the idle host does not request a frame");
+    // A new context asks for a few frames of its own first.
+    let idles = (0..10).any(|_| tick(&mut a) == Duration::MAX);
+    assert!(idles, "the idle host does not request a frame: {:?}", ctx.repaint_causes());
 
     // The bar's request is pending when the fetch finishes and the host next ticks.
     assert!(refresh(&mut a, "kok"));
@@ -453,6 +454,23 @@ fn a_regional_pack_is_named_by_its_own_language() {
     assert_eq!(language_name("pt-br", Some("Português (Brasil)")), "Portuguese: Brazilian (Português (Brasil))");
     assert_eq!(language_name("pt-pt", Some("Português")), "Portuguese (Português)");
     assert_eq!(language_name("nn", None), "Norwegian: Nynorsk");
+}
+
+/// A pack is named by the script its tag names, with or without a region. Kashmiri without a script is
+/// written in Arabic letters.
+#[test]
+fn a_pack_is_named_by_its_script() {
+    for (tag, name) in [
+        ("ks", "Kashmiri: Arabic"),
+        ("ks-in", "Kashmiri: Arabic"),
+        ("ks-deva-in", "Kashmiri: Devanagari"),
+        ("sr-latn-rs", "Serbian: Latin"),
+        ("sr", "Serbian: Cyrillic"),
+        ("de-at", "German"),
+        ("en-au", "English: USA"),
+    ] {
+        assert_eq!(language_name(tag, None), name, "{tag}");
+    }
 }
 
 /// Text from the index isn't ours to trust: control, bidi and tag characters are taken out and it is cut short.

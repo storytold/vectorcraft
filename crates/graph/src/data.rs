@@ -1,4 +1,4 @@
-use super::{GraphSpec, Value, json};
+use super::{GraphSpec, Value, json, semicolon_separated_sheet, separator_line};
 
 // ---------- graph data files ----------
 
@@ -40,20 +40,47 @@ pub fn graph_cell_text(s: &str) -> String {
 }
 
 /// Text from a file or the clipboard as graph data sheet cells, at most a graph's rows and columns:
-/// tab-separated when a tab is outside quoted cells in both delimiter readings ([`has_unquoted_tab`]),
-/// else comma-separated (decided once, so a label with a comma in a tab-separated file stays whole). A
-/// cell that starts with a straight quote runs to the quote that closes it, separators and line
-/// breaks included, and `""` in it is one quote; the sheet shows the text inside the quotes, and a
+/// separated as a first line such as `sep=;` says ([`separator_line`]), which is left out; else
+/// semicolon-separated by [`semicolon_separated_sheet`], tab-separated when a tab is outside quoted
+/// cells in both the tab and comma readings ([`has_unquoted_tab`]), else comma-separated (decided
+/// once, so a label with a comma in a tab-separated file stays whole). A value with a decimal comma
+/// in a semicolon-separated text gets a decimal point ([`decimal_point`]). A cell that starts with a
+/// straight quote runs to the quote that closes it, separators and line breaks included, and `""` in
+/// it is one quote; the sheet shows the text inside the quotes, and a
 /// number in quotes, or text that is itself in quotes, keeps a pair of quotes, so it stays that
 /// label. Other cells are trimmed, and quotes inside them are kept.
 pub fn graph_grid_from_text(text: &str) -> Vec<Vec<String>> {
-    let sep = if has_unquoted_tab(text) { '\t' } else { ',' };
+    graph_block_from_text(text, (0, 0))
+}
+
+/// The cells [`graph_grid_from_text`] reads in `text`, for a block whose first cell goes into the
+/// sheet's row and column `at`: the sheet's first row and first column hold labels. The first line of
+/// a block that goes below the first row holds values, whose decimal commas are not separators when
+/// the line has semicolons.
+pub fn graph_block_from_text(text: &str, at: (usize, usize)) -> Vec<Vec<String>> {
+    let (sep, text) = match separator_line(text) {
+        Some(named) => named,
+        None if semicolon_separated_sheet(text, at.0 > 0) => (';', text),
+        None if has_unquoted_tab(text) => ('\t', text),
+        None => (',', text),
+    };
     sheet_records(text, sep)
         .into_iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(row, r)| {
             r.into_iter()
                 .take(SHEET_COLS)
-                .map(|(t, quoted)| {
+                .enumerate()
+                .map(|(col, (t, quoted))| {
+                    // The sheet's first row and first column hold labels, which stay as they are.
+                    if sep == ';'
+                        && !quoted
+                        && (at.0 > 0 || row > 0)
+                        && (at.1 > 0 || col > 0)
+                        && let Some(number) = decimal_point(t.trim())
+                    {
+                        return graph_cell_text(&number);
+                    }
                     let text = graph_cell_text(if quoted { &t } else { t.trim() });
                     let trimmed = text.trim();
                     // Test the final cell text: truncation can make it numeric or leave a pair of
@@ -68,6 +95,17 @@ pub fn graph_grid_from_text(text: &str) -> Vec<Vec<String>> {
                 .collect()
         })
         .collect()
+}
+
+/// `cell` with a decimal point when it is a number with a decimal comma (`-1,5` gives `-1.5`): digits
+/// on both sides of one comma, with or without a sign and an exponent.
+fn decimal_point(cell: &str) -> Option<String> {
+    let (whole, part) = cell.split_once(',')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let signed_digits = |s: &str| digits(s.strip_prefix(['-', '+']).unwrap_or(s));
+    let mut parts = part.splitn(2, ['e', 'E']);
+    let fraction = parts.next()?;
+    (signed_digits(whole) && digits(fraction) && parts.next().is_none_or(signed_digits)).then(|| format!("{whole}.{part}"))
 }
 
 /// Checks whether `text` contains a tab outside quoted cells ([`sheet_records`]) in both the

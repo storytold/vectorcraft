@@ -75,6 +75,13 @@ pub fn drawn_transforms(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -
     paths.into_iter().filter_map(moved).filter(|(_, m)| *m != Affine::IDENTITY).collect()
 }
 
+/// Whether the canvas draws object `id` of `doc` where it is stored, but for rounding: no blend moves or
+/// turns it. A single point of a turned object can still be drawn where it is stored.
+pub fn drawn_as_stored(doc: &Document, id: NodeId) -> bool {
+    let m = super::drawn_transform(doc, id).as_coeffs();
+    m.into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(c, i)| (c - i).abs() < 1e-9)
+}
+
 /// `doc` with the objects `ids` where the blends that hold them draw them ([`super::drawn_transform`]),
 /// for what measures a selection as the canvas shows it. `doc` itself when no blend moves one. An
 /// object inside another of `ids` goes with that one, and the keys of a blend in `ids` stay as

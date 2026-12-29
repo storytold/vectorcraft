@@ -83,6 +83,50 @@ fn a_click_on_a_circle_draws_the_circle_that_matches_it() {
     assert!(at.distance(Point::new(300.0, 200.0)) < 1e-6, "{v}");
 }
 
+/// The part of a circle that a clipping mask hides pulls no pointer and takes no click, except in
+/// Outline view, which shows it, in the isolated clip group and while the circle is selected; the
+/// part that shows takes them.
+#[test]
+fn the_part_of_a_path_a_mask_hides_is_passed_over() {
+    // The mask, (400, 400)–(500, 500), shows the upper left quarter of the circle.
+    let (mut d, group, _, art) = doc_with_masked_square();
+    *d.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::ellipse(Rect::new(420.0, 420.0, 580.0, 580.0));
+    let (s, p) = (Selection::default(), paint());
+    let masked = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let outline = ToolContext { outline: true, ..masked };
+    let isolated = ToolContext { isolation: Some(group), ..masked };
+    let mut picked = Selection::default();
+    picked.add(art);
+    let selected = ToolContext { selection: &picked, ..masked };
+    let (hidden, shown) = ((580.0, 500.0), (443.5, 443.5));
+    let mut t = CurvatureCircleTool::default();
+    t.pointer(&masked, &ev(PointerKind::Move, hidden, Mods::default()));
+    assert!(t.overlays(&masked).is_empty(), "{:?}", t.overlays(&masked));
+    assert_eq!(click(&mut t, &masked, hidden, Mods::default()), vec![]);
+    for (c, at) in [(&masked, shown), (&outline, hidden), (&isolated, hidden), (&selected, hidden)] {
+        let v = params(&click(&mut t, c, at, Mods::default()));
+        assert_eq!((&v["id"], v.get("drawn")), (&json!(art.0), None), "{at:?}");
+    }
+}
+
+/// A path that a blend turns is picked, shown and drawn on where the blend draws it.
+#[test]
+fn a_turned_blend_key_is_picked_where_it_is_drawn() {
+    // The oval (60, 90)–(140, 110) is drawn as (90, 60)–(110, 140).
+    let mut d = Document::new(500.0, 500.0);
+    let key = d.alloc_id();
+    add_turned_blend_key(&mut d, Node::path(key, shapes::ellipse(Rect::new(60.0, 90.0, 140.0, 110.0)), Appearance::default_art()));
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = CurvatureCircleTool::default();
+    assert_eq!(click(&mut t, &cx, (140.0, 100.0), Mods::default()), vec![], "only the stored oval passes there");
+    let top = Point::new(100.0, 60.0);
+    let v = params(&click(&mut t, &cx, (top.x, top.y), Mods::default()));
+    assert_eq!((&v["id"], &v["drawn"]), (&json!(key.0), &json!(true)));
+    let touches = |o: &Overlay| matches!(o, Overlay::Line { a, b, .. } if b.distance(top) < 1e-6 && a.distance(Point::new(100.0, 100.0)) < 40.0);
+    assert!(t.overlays(&cx).iter().any(touches), "{:?}", t.overlays(&cx));
+}
+
 /// Shift held at the press puts the circle on the other side of the path, and the preview follows
 /// Shift too.
 #[test]

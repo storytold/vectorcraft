@@ -42,6 +42,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use vectorcraft_ui_dialogs::plugin::{CMD, command, label, lang};
+pub use vectorcraft_ui_dialogs::plugin::{ContextCommand, context_commands, context_holds};
+pub(crate) use vectorcraft_ui_dialogs::plugin::{effect_name, shown_name};
 
 use craft::menu::Node;
 use craft::ui::contract::{Bind, Show as _};
@@ -55,29 +58,19 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_engine::cmd::plugin::InstallApproval;
-use vectorcraft_plugins::{Budget, ContextMenu, ContextWhen, Kind, Manifest, ParamSpec, Plugin, permissions, registry};
+use vectorcraft_plugins::{Budget, ContextMenu, Kind, Manifest, ParamSpec, Plugin, permissions, registry};
 
 use super::form;
 use super::plugin_files::FileRows;
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
-use crate::i18n::LangExt as _;
 use crate::menus::{Sep, c, cp, placeholder, sub};
 
 /// The key of the hosted dialog of plug-in filters.
 pub const KIND: &str = "plugin";
 
-const CMD: &str = "plugin.run";
-
 /// Object › Plug-ins' disabled row while no filter plug-in is installed.
 pub const NO_FILTERS: &str = "No filter plug-ins installed";
-
-/// The UI language's code, which a plug-in's translations are looked up under
-/// ([`vectorcraft_plugins::translations`]): plug-in text comes from the plug-in, never from the
-/// app's catalogs.
-fn lang() -> &'static str {
-    crate::i18n::current().code()
-}
 
 /// Menu path `path` (English, `›`-separated) with each segment put through `tr`, except the
 /// segments after Object › Plug-ins or Effect › Plug-ins: those are a plug-in's name and its items,
@@ -86,18 +79,6 @@ pub(crate) fn translate_path<'a>(path: &'a str, tr: impl Fn(&'a str) -> &'a str)
     let parts: Vec<&str> = path.split(" › ").collect();
     let plugin = matches!(parts.as_slice(), ["Object" | "Effect", "Plug-ins", _, ..]);
     parts.iter().enumerate().map(|(i, s)| if plugin && i >= 2 { s } else { tr(s) }).collect::<Vec<_>>().join(" › ")
-}
-
-/// Plug-in `id`'s name in the UI language as menus show it, without a trailing ellipsis (`None`
-/// while no such plug-in is installed).
-pub(crate) fn shown_name(id: &str) -> Option<String> {
-    registry::get(id).map(|p| p.manifest().shown_name(lang()).trim_end_matches('…').to_string())
-}
-
-/// The name of live effect `effect` (an effect id) in the UI language when a plug-in gives it
-/// ([`shown_name`]); `None` for a built-in effect.
-pub(crate) fn effect_name(effect: &str) -> Option<String> {
-    vectorcraft_plugins::effect::plugin_id(effect).and_then(shown_name)
 }
 
 /// Effect › Plug-ins' label for live effect `e`: its plug-in's name in the UI language, with an
@@ -139,12 +120,6 @@ fn item_plugin(key: &str) -> Option<Arc<Plugin>> {
         _ => return None,
     };
     registry::get(id)
-}
-
-/// A menu label for plug-in `name`: with an ellipsis when it opens a dialog.
-fn label(name: &str, has_params: bool) -> &'static str {
-    let dots = if has_params && !name.ends_with('…') { "…" } else { "" };
-    registry::intern(&format!("{name}{dots}"))
 }
 
 /// A filter or live effect `plugin`'s item `own`, as the menu lists it: alone, or for a plug-in
@@ -273,54 +248,6 @@ fn leave_out(items: &mut [Node], placed: &std::collections::HashSet<String>) {
             *it = own;
         }
     }
-}
-
-/// Does condition `when` of a context menu item hold for objects `ids` of `doc` (the selection on
-/// the canvas, the clicked rows in the Layers panel)? `selection`: one or more; `oneObject`: one,
-/// which is not a layer; `typeObject`: one of them is a type object; `layerRow`: each is a layer or
-/// sublayer. Without a condition the item can always be chosen.
-pub fn context_holds(doc: &vectorcraft_doc::Document, ids: &[u64], when: Option<ContextWhen>) -> bool {
-    let nodes = || ids.iter().filter_map(|id| doc.node(vectorcraft_doc::NodeId(*id)));
-    match when {
-        None => true,
-        Some(ContextWhen::Selection) => !ids.is_empty(),
-        Some(ContextWhen::OneObject) => ids.len() == 1 && nodes().count() == 1 && nodes().all(|n| !n.is_layer()),
-        Some(ContextWhen::TypeObject) => nodes().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))),
-        Some(ContextWhen::LayerRow) => !ids.is_empty() && nodes().count() == ids.len() && nodes().all(|n| n.is_layer()),
-    }
-}
-
-/// One plug-in command of a context menu: its label (with an ellipsis when it has parameters), its
-/// command id and whether its condition holds.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContextCommand {
-    pub label: &'static str,
-    pub command: &'static str,
-    pub enabled: bool,
-}
-
-/// The plug-in commands context menu `menu` lists for objects `ids` of `doc`
-/// ([`vectorcraft_plugins::Command::context`]): for each filter or live effect, in plug-in id
-/// order, its name as it is and its commands in manifest order, each enabled only while its `when`
-/// holds ([`context_holds`]).
-pub fn context_commands(menu: ContextMenu, doc: &vectorcraft_doc::Document, ids: &[u64]) -> Vec<(&'static str, Vec<ContextCommand>)> {
-    registry::list()
-        .iter()
-        .filter(|p| matches!(p.manifest().kind, Kind::Filter | Kind::Effect))
-        .filter_map(|p| {
-            let m = p.manifest();
-            let commands: Vec<ContextCommand> = m
-                .context_commands(menu)
-                .map(|(c, when)| ContextCommand {
-                    label: label(&c.shown_label(), !c.params.is_empty()),
-                    command: registry::intern(&vectorcraft_engine::cmd::plugin::command_id(&m.id, &c.id)),
-                    enabled: context_holds(doc, ids, when),
-                })
-                .collect();
-            let name = registry::intern(&permissions::display_text(m.name.trim(), permissions::MAX_SHOWN_NAME));
-            (!commands.is_empty()).then_some((name, commands))
-        })
-        .collect()
 }
 
 /// The canvas context menu's Plug-ins submenu for the selection `ids`: a submenu per plug-in that
@@ -1118,18 +1045,6 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
     let defaults = m.defaults();
     let run = FilterTarget { command: Some(id.to_string()), ids, doc };
     Some(open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults))
-}
-
-/// The command a filter dialog runs and its params: `plugin.run` for the filter's own dialog, else
-/// its plug-in command, given objects `ids` when a context menu opened it.
-fn command(plugin: &str, command: Option<&str>, ids: Option<&Value>, values: Map<String, Value>, use_selection: bool) -> (String, Value) {
-    match (command, ids) {
-        (None, _) if use_selection => (CMD.to_string(), json!({"id": plugin, "params": values, "useSelection": true})),
-        (None, None) => (CMD.to_string(), json!({"id": plugin, "params": values})),
-        (None, Some(ids)) => (CMD.to_string(), json!({"id": plugin, "ids": ids, "params": values})),
-        (Some(c), Some(ids)) => (c.to_string(), json!({"ids": ids, "params": values})),
-        (Some(c), None) => (c.to_string(), json!({"params": values})),
-    }
 }
 
 /// Does filter `m` run in the background ([`crate::plugin_runs`]) rather than on the UI thread? A

@@ -227,7 +227,7 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
             // committed; Escape leaves the option as it was.
             if let Some(v) = offer.fidelity {
                 Text::new(*label).show(ui);
-                let events = crate::dialogs::freehand::fidelity_field(ui, "task-bar-fidelity", v, "smooth");
+                let events = crate::dialogs::freehand::fidelity_field(ui, "task-bar-fidelity", v, "smooth").edit.events;
                 if let Some(x) = events.committed().and_then(|typed| typed.to_owned()).filter(|x| *x != v) {
                     p.picked.send(Picked::Run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}}), false));
                 }

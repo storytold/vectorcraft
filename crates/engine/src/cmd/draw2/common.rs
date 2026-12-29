@@ -690,10 +690,11 @@ pub(super) fn brush_region(pts: &[Point], size: f64) -> PathData {
 pub(super) fn target_paths(st: &DocState, sel: &Selection, area: Rect) -> Vec<NodeId> {
     let doc = &st.doc;
     let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut push = |n: &Node| {
         if let NodeKind::Path { guide: false, path, .. } = &n.kind
             && path.control_bounds().is_some_and(|b| b.inflate(0.5, 0.5).intersect(area).area() > 0.0 || b.width() == 0.0 || b.height() == 0.0)
-            && !out.contains(&n.id)
+            && seen.insert(n.id)
         {
             out.push(n.id);
         }
@@ -738,6 +739,45 @@ pub(super) fn has_painted_ancestor_stroke(doc: &Document, id: NodeId) -> bool {
         .any(|node| matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && has_painted_stroke(node))
 }
 
+/// Keep the contours of `pd` whose bounds meet those of `region`. Contours outside those bounds
+/// cannot affect the fill inside them. Return `None` when all contours meet the region.
+pub(super) fn contours_near(pd: &PathData, region: &PathData) -> Option<PathData> {
+    let within = region.bounds();
+    let meets = |sp: &&SubPath| PathData::single((*sp).clone()).bounds().zip(within).is_some_and(|(b, within)| b.overlaps(within));
+    let near: Vec<SubPath> = pd.subpaths.iter().filter(meets).cloned().collect();
+    (near.len() < pd.subpaths.len()).then(|| PathData::new(near))
+}
+
+/// Tests whether the fill of `pd` overlaps the nonzero `region` and retries with nearby contours if needed.
+/// After a final refusal, pads the tried contours' bounds to account for thin overlaps and returns false only if the
+/// intersection with the padded bounds succeeds and has an area of at most `1e-6`.
+pub(super) fn fills_part_of(pd: &PathData, rule: FillRule, region: &PathData) -> Result<bool> {
+    let covered = |pd: &PathData, rule| {
+        let hit = po::try_boolean(pd, rule, region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+        po::try_area(&hit, FillRule::NonZero)
+    };
+    let e = match covered(pd, rule) {
+        Ok(area) => return Ok(area > 1e-6),
+        Err(e) => e,
+    };
+    let near = contours_near(pd, region);
+    let e = match near.as_ref().map_or(Err(e), |near| covered(near, rule)) {
+        Ok(area) => return Ok(area > 1e-6),
+        Err(e) => e,
+    };
+    let pad = 10.0 * po::DEFAULT_PRECISION;
+    let bounds = near.as_ref().unwrap_or(pd).bounds().map(|bounds| craft_geom::shapes::rectangle(bounds.inflate(pad, pad)));
+    if bounds.is_some_and(|bounds| covered(&bounds, FillRule::NonZero).is_ok_and(|area| area <= 1e-6)) {
+        return Ok(false);
+    }
+    Err(refused(e))
+}
+
+/// The error for shapes that a boolean operation refuses.
+pub(super) fn refused(e: po::PathOpsError) -> EngineError {
+    EngineError::Other(e.to_string())
+}
+
 /// [`target_paths`] of the selection for the tools that cut fills, with each target's geometry and
 /// fill rule: the members of a compound path whose members are all closed paths give the compound
 /// path itself, once, so its fill (holes included) is cut as one shape under its own fill rule.
@@ -752,10 +792,11 @@ pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Resul
     };
     let editable = st.editable_in_isolation();
     let mut out: Vec<(NodeId, PathData, FillRule)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in target_paths(st, &st.selection, area) {
         let compound = doc.parent_of(id).and_then(|p| doc.node(p)).filter(|p| area_compound(p) && editable(p.id));
         let target = compound.map_or(id, |c| c.id);
-        if out.iter().any(|t| t.0 == target) {
+        if !seen.insert(target) {
             continue;
         }
         let (pd, rule) = match compound.map(|c| &c.kind) {
@@ -864,21 +905,29 @@ pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, 
     Ok(ids)
 }
 
-/// Whether object `id` is the clipping path of a clip group (its first child).
-fn clips_its_group(d: &Document, id: NodeId) -> bool {
-    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()))
-}
-
-/// Whether [`replace_cut_pieces`] keeps the pieces of object `id` in one path.
+/// Whether [`replace_cut_pieces`] keeps the pieces of object `id` in one path: it is the clipping path
+/// of its group or layer, or a blend's key object.
 pub(in super::super) fn keeps_pieces_in_one_path(d: &Document, id: NodeId) -> bool {
-    clips_its_group(d, id) || is_blend_key(d, id)
+    d.parent_of(id).and_then(|parent| d.node(parent)).and_then(Node::clipping_path).is_some_and(|clip| clip.id == id) || is_blend_key(d, id)
 }
 
-/// [`replace_with_pieces`] for the tools that also cut a clip group's clipping path (its first
-/// child): the clipping path keeps the contours of every piece in its own slot, and an empty mask
-/// stays there too, so the clipped art never becomes the mask. Other targets become the pieces.
-pub(in super::super) fn replace_cut_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
-    if !clips_its_group(d, id) {
+/// The masks among `ids`, resolved once per parent before any replacements change the tree.
+pub(in super::super) fn clipping_targets(d: &Document, ids: impl IntoIterator<Item = NodeId>) -> std::collections::HashSet<NodeId> {
+    let mut masks = vectorcraft_doc::ClippingPathCache::default();
+    ids.into_iter().filter(|id| d.parent_of(*id).and_then(|parent| masks.get(d, parent)) == Some(*id)).collect()
+}
+
+/// [`replace_with_pieces`] with the mask role resolved before the edit: a clipping path keeps
+/// every contour in its own slot, including an empty mask, so clipped art never becomes the mask.
+/// Other targets become the pieces.
+pub(in super::super) fn replace_cut_pieces(
+    d: &mut Document,
+    cut: &mut Beside,
+    id: NodeId,
+    pieces: Vec<PathData>,
+    clipping: bool,
+) -> Result<Vec<NodeId>> {
+    if !clipping {
         return replace_with_pieces(d, cut, id, pieces);
     }
     set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;

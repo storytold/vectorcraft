@@ -16,6 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+pub(crate) use vectorcraft_ui_dialogs::save_pdf::SavePdfJob;
 
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
@@ -33,35 +34,15 @@ use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_preset_name};
 
 use super::host::{HeldOptions, open_held_with};
+use crate::background::JobReply;
+use crate::menus::opt_text;
 use crate::{VectorcraftApp, file_asks, io};
 
 /// The `pending` reply of a save that waits for the Save PDF dialog.
-const PENDING: &str = "savePdf";
+pub(crate) const PENDING: &str = "savePdf";
 /// Why a Summary cannot be written without the dialog.
 const NOT_OPEN: &str = "the Save PDF dialog is not open";
 const WRONG_DOCUMENT: &str = "Return to the original drawing to save the PDF or its summary";
-
-/// What the Save PDF dialog was opened for; the preset editor has none.
-pub(crate) struct SavePdfJob {
-    /// The drawing this job reads and writes.
-    pub(crate) document: u64,
-    /// The file the PDF goes to; none: the write asks.
-    pub(crate) path: Option<String>,
-    /// The save command (`file.saveAs`, `file.saveCopy`) this PDF finishes; none: a plain PDF copy.
-    pub(crate) save_mode: Option<String>,
-    /// The name Save counted up from, when this dialog continues a suggested web save.
-    pub(crate) suggested_from: Option<String>,
-    /// The Custom… flattener options over the settings' flattener preset.
-    pub(crate) flattener: Option<FlattenOptions>,
-    /// Write a tagged PDF (`tagged`, which the dialog has no control for). The Summary's check and OK refuse settings
-    /// that can't have tags.
-    pub(crate) tagged: bool,
-    /// Opened from Export Selection: the page is the selection's crop.
-    pub(crate) selection: bool,
-    /// The Export As run that opened it.
-    pub(crate) export_as_scope: Option<super::export_as::Scope>,
-    // PLAN: the passwords live in the dialog's settings (a preset change clears them there), so the job holds no copy.
-}
 
 /// The open Save PDF dialog (Save PDF or the preset editor) and what the app remembers of it.
 pub(crate) struct SavePdfOpen {
@@ -171,9 +152,9 @@ pub(crate) fn open_for_save(app: &mut VectorcraftApp, params: &Value, mode: Save
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
 /// (default: the app default).
 pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    let s = |k: &str| params.get(k).and_then(Value::as_str);
+    let preset = opt_text(params, "preset")?;
     let mut draft = PresetDraft::default();
-    let (base, editing) = match s("name") {
+    let (base, editing) = match opt_text(params, "name")? {
         Some(name) => {
             let p = app.session.prefs.pdf_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()));
             let p = p.ok_or_else(|| format!("no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)"))?;
@@ -181,7 +162,7 @@ pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, St
             (p.name.clone(), p.name.clone())
         }
         None => {
-            let base = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
+            let base = preset.map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
             draft.name = app.session.new_pdf_preset_name();
             (base, String::new())
         }
@@ -256,6 +237,7 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
     // The flattener preset it opens with is the one a later choice is compared with, before any frame too.
     let flattener_preset = Some(dialog.settings().flattener_preset.clone());
     let id = dialogs.with(|host| host.open(dialog));
+    io::save::drop_asked(app, io::save::SaveQuestion::Options(id));
     app.save_pdf = Some(SavePdfOpen {
         id,
         job,
@@ -340,6 +322,7 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         dialogs.with(|host| {
             host.take_by_id::<HostedPdfExport>(id);
         });
+        io::save::drop_asked(app, io::save::SaveQuestion::Options(id));
         return true;
     };
     for event in filed.events {
@@ -433,7 +416,10 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
     }
     if let Some(answer) = filed.ok {
         let reply = match &open.job {
-            Some(job) => check_source(app, open).and_then(|()| write(app, job, &answer)),
+            Some(job) => {
+                let question = io::save::SaveQuestion::Options(id);
+                io::save::run_answered(app, question, true, |app| check_source(app, open).and_then(|()| write(app, job, &answer)))
+            }
             None => save_preset(app, &open.editing, &answer),
         };
         // A write that asks first (the save panel, or whether to replace the file the document was opened from) closes
@@ -807,7 +793,7 @@ fn save_preset(app: &mut VectorcraftApp, editing: &str, answer: &PdfExportAnswer
         p.insert("newName".into(), json!(draft.name));
     }
     let r = app.run("pdf.preset.save", Value::Object(p))?;
-    super::pdf_presets::open(app, r["name"].as_str());
+    super::pdf_presets::open(app, r["name"].as_str())?;
     Ok(r)
 }
 
@@ -1023,7 +1009,7 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
     let (tx, result) = mpsc::channel();
     let stop = CancelToken::new();
     let token = stop.clone();
-    let reply = CheckReply { sender: Some(tx), ctx: app.ui_ctx.clone() };
+    let reply = JobReply::new(tx, app.ui_ctx.clone());
     // The automation roots in force here are in force there, as for a background export.
     let scope = ScopeHandle::capture();
     let worker_scope = scope.clone();
@@ -1048,30 +1034,6 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
     };
     app.jobs().spawn("pdf-summary", Box::new(job));
     Ok(Checking { key, scope, result, cancel: stop, retired: false, claimed, settling: app.pdf_checks_settling.clone() })
-}
-
-/// Wakes the dialog after the host runs or discards the queued job.
-struct CheckReply {
-    sender: Option<mpsc::Sender<Result<Vec<String>, String>>>,
-    ctx: Option<egui::Context>,
-}
-
-impl CheckReply {
-    fn send(self, warnings: Result<Vec<String>, String>) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.send(warnings);
-        }
-    }
-}
-
-impl Drop for CheckReply {
-    fn drop(&mut self) {
-        // Close the channel before waking the UI so it can observe a missing result.
-        drop(self.sender.take());
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
-        }
-    }
 }
 
 /// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the

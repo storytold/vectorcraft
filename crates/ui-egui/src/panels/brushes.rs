@@ -101,7 +101,7 @@ fn by_name(shown: &[Shown]) -> HashMap<&str, &Shown> {
 }
 
 /// The cache key of the stroke preview of brush definition `def` in `doc` (`art`: its art): the
-/// color settings, definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
+/// color settings, Don't Fill Open Paths, the definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
 /// options, symbols, swatches and colour groups, gradients, images, styles…), so the preview
 /// renders again when one of those changes and stays cached when anything else does. With what
 /// keeps the key's addresses from being reused.
@@ -115,6 +115,8 @@ fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, ArtResourc
     deps.key.hash(&mut h);
     with_preview_colors(doc, || vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())).hash(&mut h);
     std::mem::discriminant(&doc.color_mode).hash(&mut h);
+    // It takes fills of a brush's art.
+    doc.setup.dont_fill_open_paths.hash(&mut h);
     (h.finish(), deps)
 }
 
@@ -202,7 +204,9 @@ fn paint_picture(cx: &ContentPainterCx, rect: Rect, doc: &Document, def: &Value,
     let ctx = cx.painter.ctx();
     let thumbs = Thumbnails::<BrushThumb>::in_context(ctx, THUMBS, ThumbnailOptions::new());
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
-    let state = thumbs.state(ctx, &BrushPictures { doc, def }, &BrushThumb::of(key, rect, nib), &request, Priority::VISIBLE);
+    let pictures = BrushPictures { doc, def };
+    let pictures = crate::ink_retry::InkRetry::new(ctx, THUMBS, &pictures);
+    let state = thumbs.state(ctx, &pictures, &BrushThumb::of(key, rect, nib), &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(egui::Color32::WHITE)));
 }
 

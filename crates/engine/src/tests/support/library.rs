@@ -28,3 +28,24 @@ fn brand() -> (Session, String, String, String) {
 fn graphic(s: &Session, lib: &str) -> cmd::library::LibraryGraphic {
     s.libraries.get(lib).unwrap().graphics[0].clone()
 }
+
+/// A library `name` with the items `lists` gives by kind, made current → its id.
+fn import(s: &mut Session, name: &str, mut lists: Value) -> String {
+    lists["name"] = json!(name);
+    run(s, "library.import", json!({"data": lists.to_string()}))["id"].as_str().unwrap().to_string()
+}
+
+/// Text styles of the library file format, named and sized by `names`.
+fn styles(names: &[(&str, f64)]) -> Value {
+    names.iter().map(|(name, size)| json!({"name": name, "attrs": {"size": size}})).collect()
+}
+
+/// Library `lib` as `library.get` reports it.
+fn get(s: &mut Session, lib: &str) -> Value {
+    run(s, "library.get", json!({"library": lib}))
+}
+
+/// The names of `lib`'s `list`, in its order.
+fn names_in(s: &mut Session, lib: &str, list: &str) -> Vec<String> {
+    get(s, lib)[list].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap().to_string()).collect()
+}

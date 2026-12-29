@@ -34,6 +34,7 @@ pub mod dwg;
 mod expansion_test;
 pub mod hpgl;
 pub mod import;
+mod rendition;
 mod scene;
 
 use craft_geom::Rect;
@@ -43,7 +44,8 @@ use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallback
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;
 pub use import::{
-    DxfInfo, ImportOptions, Imported, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs, import, import_or_fitted, import_with, info, is_dxf,
+    DxfInfo, ImportOptions, Imported, MAX_XREF_BYTES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, import, import_from,
+    import_or_fitted, import_with, info, info_of, is_dxf, xref_lookups,
 };
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
@@ -472,8 +474,9 @@ pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, boo
 /// `doc` with its live geometry effects applied and its symbols' art placed, or `None` when
 /// nothing changes.
 fn bake_for_drawings(doc: &Document) -> Option<Document> {
-    // Symbols' art is placed without clipping, as the scene places it.
-    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
+    // Symbols' art is placed without clipping, as the scene places it. The file holds no opacity
+    // masks, and a pattern as one color.
+    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, ..Default::default() };
     vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), false, layers)
 }
 

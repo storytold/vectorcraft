@@ -83,8 +83,9 @@ fn objects_that_geometry_effects_make_in_masks_come_from_the_budget() {
     draw_masks(&d, &mut n, &mut left);
     let shows = mask_count(&n);
     assert_eq!(shows, 3, "a group of the fill and the stroke, each an object of its own");
-    let made = shows + 2 * 3;
-    assert_eq!(left, 1000 - made, "the objects the effects make in the mask, and the three copies in each");
+    // Each becomes a compound path of the original and its three copies. The object of the mask was there before.
+    let made = shows - 1 + 2 * 4;
+    assert_eq!(left, 1000 - made, "the objects the effects make in the mask, and the members of each compound path");
 
     let mut shown = masked(1, Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Copied".into(), xf: Affine::IDENTITY }));
     let mut left = 1000;
@@ -245,13 +246,12 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
     }
 }
 
-/// The art of a mask that shows a repeat with a 3D effect keeps the effect on a group whose solids do
-/// not knock each other out, whatever the Knockout Group of the repeat. Without one it keeps the
-/// repeat's setting.
+/// The art of a mask that shows a repeat keeps its 3D effect on a group whose members do not knock
+/// each other out, whatever the Knockout Group of the repeat, with the effect visible or hidden.
 #[test]
-fn the_solids_of_a_repeat_in_a_mask_never_knock_each_other_out() {
+fn the_copies_of_a_repeat_in_a_mask_never_knock_each_other_out() {
     let d = Document::new(100.0, 100.0);
-    for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+    for visible in [true, false] {
         let mut repeat = Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(copied(2))], 5.0, 5.0)));
         repeat.appearance.effects.push(Effect { visible, ..fx(crate::EXTRUDE, json!({})) });
         repeat.knockout = Knockout::On;
@@ -261,7 +261,7 @@ fn the_solids_of_a_repeat_in_a_mask_never_knock_each_other_out() {
         let art = &n.extras().mask.as_ref().unwrap().art;
         assert!(matches!(art.kind, NodeKind::Group { .. }), "{:?}", art.kind);
         assert_eq!(art.appearance.effects[0].id, crate::EXTRUDE);
-        assert_eq!(art.knockout, want, "3D effect visible: {visible}");
+        assert_eq!(art.knockout, Knockout::Off, "3D effect visible: {visible}");
     }
 }
 

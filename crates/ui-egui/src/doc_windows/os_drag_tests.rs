@@ -3,8 +3,9 @@
 // Clippy's test exemption doesn't cover a `cfg(all(test, …))` module's helpers.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use craft::platform::drag_out::{DRAG_FAILED, DragEnd, DragError, DragSource as _, MemoryDragSource};
 use craft_geom::Point;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, ViewportCommand, ViewportId, pos2, vec2};
 use vectorcraft_doc::Document;
@@ -21,6 +22,9 @@ const RIGHT: Place = (Rect::from_min_max(pos2(1800.0, 100.0), pos2(2300.0, 500.0
 const BELOW: Place = (Rect::from_min_max(pos2(1800.0, 600.0), pos2(2300.0, 1000.0)), 1.0);
 /// A place right of the main window on a display with 2 pixels per point: it starts 1800 pixels from the left.
 const DENSE: Place = (Rect::from_min_max(pos2(900.0, 50.0), pos2(1400.0, 450.0)), 2.0);
+
+/// A desktop pixel no window of the app is at.
+const DESKTOP: Pos2 = pos2(1750.0, 550.0);
 
 /// The centers of the squares of [`windows_at`]: the main window's document's, and every other document's.
 const MAIN_SQUARE: Point = Point::new(325.0, 255.0);
@@ -361,7 +365,7 @@ fn art_released_where_no_document_shows_changes_nothing() {
         let target = windows[1];
         let mut to = h.pixel_at(target, shown_at(&h, (1, 1), Point::new(200.0, 150.0)));
         match ends {
-            Ends::OnNoWindow => to = pos2(1750.0, 550.0),
+            Ends::OnNoWindow => to = DESKTOP,
             Ends::UnderAnotherWindow => {
                 // The third document's window had the keyboard after the target's, so it is in front of it.
                 bring_forward(&mut h, &windows, 1);
@@ -395,5 +399,208 @@ fn art_released_where_no_document_shows_changes_nothing() {
         assert_eq!(h.app.session.active_index(), Some(0), "{ends:?}: the source stays the current document");
         assert!(!h.app.session.in_interaction(), "{ends:?}: the move ended");
         assert!(!carries(&h), "{ends:?}: the drag ended");
+    }
+}
+
+/// The stand-in window the drags of [`drag_source`] start from.
+struct NoWindow;
+
+impl raw_window_handle::HasWindowHandle for NoWindow {
+    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        Err(raw_window_handle::HandleError::NotSupported)
+    }
+}
+
+/// Gives the app a stand-in for the system's drags. → it, and the windows its drags were asked for from.
+fn drag_source(h: &mut Harness) -> (MemoryDragSource, Arc<Mutex<Vec<ViewportId>>>) {
+    let (source, windows) = (MemoryDragSource::default(), Arc::new(Mutex::new(vec![])));
+    let (mut starts, asked) = (source.clone(), Arc::clone(&windows));
+    h.app.services.drag_out = Some(Box::new(move |_, window, drag| {
+        asked.lock().unwrap().push(window);
+        starts.start(&NoWindow, drag)
+    }));
+    (source, windows)
+}
+
+/// Art held outside the app's windows, from the main window or a document's own, becomes one drag of the system that
+/// offers what a Copy of it writes. The move is given up, and the next one works.
+#[test]
+fn art_held_outside_the_windows_is_dragged_into_another_app() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    for (source, square) in [(0, MAIN_SQUARE), (1, OTHER_SQUARE)] {
+        let (mut h, windows) = windows_at(&[RIGHT]);
+        bring_forward(&mut h, &windows, source);
+        let (system, asked) = drag_source(&mut h);
+        let before = documents(&h);
+        let clipboard = h.app.session.clipboard.clone();
+        let at = carry(&mut h, windows[source], square, DESKTOP);
+        assert_eq!(system.started(), 0, "document {source}: the pointer has only just left the windows");
+        h.frames(12);
+        assert_eq!(system.started(), 1, "document {source}: one drag starts");
+        assert_eq!(*asked.lock().unwrap(), [windows[source]], "document {source}: it starts from the window of the press");
+        assert!(!carries(&h) && !h.app.session.tool_busy(), "document {source}: the move ended");
+        assert!(documents(&h) == before, "document {source}: no document changes");
+        assert!(h.app.session.clipboard == clipboard, "document {source}: the clipboard keeps what it held");
+
+        assert!(system.formats().iter().any(|mime| mime == "image/svg+xml"), "document {source}: {:?}", system.formats());
+        let st = &h.app.session.documents()[source];
+        let ids: Vec<_> = st.doc.layers[0].children().unwrap().iter().map(|node| node.id).collect();
+        let copy = h.app.session.drag_clip(st.uid, &ids).unwrap().to_private();
+        assert!(system.request(crate::sysclip::VECTORCRAFT_CLIP.mime) == Some(copy), "document {source}: the art where it was before the move");
+
+        assert!(system.finish(DragEnd::Dropped));
+        release(&mut h, windows[source], at, Modifiers::NONE);
+        assert!(documents(&h) == before, "document {source}: the drop leaves the documents alone");
+        carry(&mut h, windows[source], square, DESKTOP);
+        h.frames(12);
+        assert_eq!(system.started(), 2, "document {source}: the next move can leave the windows too");
+    }
+}
+
+/// The desktop between two windows does not take art on its way to the other, however often it crosses it.
+#[test]
+fn art_that_crosses_the_desktop_between_windows_stays_in_the_app() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let (mut h, windows) = windows_at(&[RIGHT]);
+    let (system, _) = drag_source(&mut h);
+    let target = h.pixel_at(windows[1], shown_at(&h, (1, 1), Point::new(200.0, 150.0)));
+    let target = h.point_in(ViewportId::ROOT, target);
+    let gap = carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+    for at in [target, gap, target] {
+        h.events_in(ViewportId::ROOT, vec![Event::PointerMoved(at)]);
+        // Longer over the window than the drag may stay outside, and shorter over the desktop.
+        h.frames(if at == gap { 2 } else { 8 });
+    }
+    assert!(carries(&h), "the app keeps the drag");
+    release(&mut h, ViewportId::ROOT, target, Modifiers::NONE);
+    assert_eq!(system.started(), 0);
+    assert_eq!(objects(&h, 1), 2, "the other document takes the art");
+}
+
+/// Escape ends the move before the system takes it, and input injected by automation starts no drag of the system.
+#[test]
+fn escape_and_injected_input_start_no_drag_into_another_app() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let (mut h, _) = windows_at(&[]);
+    let (system, _) = drag_source(&mut h);
+    let at = carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+    let key = Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.events_in(ViewportId::ROOT, vec![key]);
+    h.frames(12);
+    assert_eq!(system.started(), 0, "after Escape");
+    release(&mut h, ViewportId::ROOT, at, Modifiers::NONE);
+
+    let press = shown_at(&h, current(&h.app).unwrap(), MAIN_SQUARE);
+    let ctx = h.ctx();
+    let host = WindowHost::of(&ctx);
+    let none = craft::keymap::Mods::NONE;
+    host.inject_click(ViewportId::ROOT, press, craft::behavior::PointerButton::Primary, 1, none, true);
+    host.inject_move(ViewportId::ROOT, press + vec2(10.0, 5.0), none, 0.0);
+    host.inject_move(ViewportId::ROOT, h.point_in(ViewportId::ROOT, DESKTOP), none, 0.0);
+    h.frames(20);
+    assert!(carries(&h), "the injected drag carries the art off the canvas");
+    assert_eq!(system.started(), 0, "from injected input");
+}
+
+/// Backquote held outside the app's windows turns the move into one of the patterns alone, which no other app takes.
+/// Once it is let go, the system takes the art.
+#[test]
+fn a_move_of_patterns_alone_starts_no_drag_into_another_app() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let (mut h, _) = windows_at(&[]);
+    let (system, _) = drag_source(&mut h);
+    carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+    for (pressed, started) in [(true, 0), (false, 1)] {
+        let key = Event::Key { key: egui::Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        h.events_in(ViewportId::ROOT, vec![key]);
+        h.frames(12);
+        assert_eq!(system.started(), started, "Backquote held: {pressed}");
+    }
+}
+
+/// Backquote that goes down in the very frame the system would take the art keeps the move in the app.
+#[test]
+fn backquote_in_the_frame_the_system_takes_the_art_keeps_the_move() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let carried = || {
+        let (mut h, _) = windows_at(&[]);
+        let (system, _) = drag_source(&mut h);
+        carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+        (h, system)
+    };
+    let (mut h, system) = carried();
+    let taken = |_: &usize| {
+        h.frames(1);
+        system.started() == 1
+    };
+    let before = (0..12).find(taken).expect("the system takes the art");
+
+    let (mut h, system) = carried();
+    h.frames(before);
+    assert_eq!(system.started(), 0, "one frame early");
+    let key = Event::Key { key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.events_in(ViewportId::ROOT, vec![key]);
+    assert_eq!(system.started(), 0, "the system takes nothing");
+    assert!(h.app.session.in_interaction(), "the move goes on");
+}
+
+#[test]
+fn a_move_of_patterns_alone_drops_no_art_in_another_documents_window() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let (mut h, windows) = windows_at(&[RIGHT]);
+    let before = documents(&h);
+    let target = h.pixel_at(windows[1], shown_at(&h, (1, 1), Point::new(200.0, 150.0)));
+    let at = carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, target);
+    assert_eq!(main_cursor(&mut h), egui::CursorIcon::Copy, "the other window accepts the art before Backquote");
+    let key = Event::Key { key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.events_in(ViewportId::ROOT, vec![key]);
+    release(&mut h, ViewportId::ROOT, at, Modifiers::NONE);
+
+    assert_eq!(objects(&h, 0), 1, "the source keeps its square");
+    assert_eq!(objects(&h, 1), 1, "the other document keeps only its own square");
+    assert!(documents(&h)[1] == before[1], "the other document is unchanged");
+    assert_eq!(h.app.session.active_index(), Some(0), "the source stays current");
+    assert!(!carries(&h), "the drag ended");
+    assert!(!h.app.session.in_interaction(), "the interaction ended");
+}
+
+/// A drag the system refuses changes no document and says why; one it refuses because the button went up says nothing.
+#[test]
+fn a_refused_drag_into_another_app_leaves_the_art_and_tells_why() {
+    if !WindowHost::of(&Harness::new().ctx()).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    let message = |error: &DragError| DRAG_FAILED.english.replace("{error}", &error.to_string());
+    for (error, told) in [(DragError::Busy, true), (DragError::NoPress, false)] {
+        let (mut h, _) = windows_at(&[]);
+        let (system, asked) = drag_source(&mut h);
+        let before = documents(&h);
+        system.refuse_next(error.clone());
+        let at = carry(&mut h, ViewportId::ROOT, MAIN_SQUARE, DESKTOP);
+        h.frames(12);
+        assert_eq!(asked.lock().unwrap().len(), 1, "{error:?}: the drag is asked for once");
+        assert_eq!(h.app.ui.status == message(&error), told, "{error:?}: {:?}", h.app.ui.status);
+        assert!(!carries(&h) && !h.app.session.tool_busy(), "{error:?}: the move ended");
+        release(&mut h, ViewportId::ROOT, at, Modifiers::NONE);
+        assert!(documents(&h) == before, "{error:?}: no document changes");
     }
 }

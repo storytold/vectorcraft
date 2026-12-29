@@ -7,6 +7,7 @@
 //!   junk-parameter generators for fuzzing the command registry.
 //! - [`invariants`]: structural checks for documents and sessions, and round-trip checks
 //!   (`.vectorcraft`, SVG, `document.inspect`).
+//! - [`path_roots`]: a sweep of the commands that take a path, which must keep to the automation roots.
 //! - [`raster`]: rendering helpers and image comparison with a perceptual tolerance.
 //! - [`geom`]: geometry assertions (approximate equality, curve sampling, Hausdorff distance).
 //! - [`pdf`]: hand-written PDF files (page boxes, colour spaces, encryption) for import tests.
@@ -30,6 +31,7 @@ pub mod fixtures;
 pub mod fonts;
 pub mod geom;
 pub mod invariants;
+pub mod path_roots;
 pub mod pdf;
 pub mod raster;
 pub mod strategies;
