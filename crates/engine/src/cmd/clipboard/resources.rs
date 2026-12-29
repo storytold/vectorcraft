@@ -39,9 +39,10 @@ use vectorcraft_render::effects::addons::duotone::DUOTONE;
 
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
+use super::super::repeater::{refresh_inline_art_wrap, refresh_inline_tile_wrap};
 use super::super::swatchlib::taken_names;
 use super::super::textstyles::same_def;
-use super::super::textwrap::AddedWrap;
+use super::super::textwrap::{AddedWrap, WrapRefreshBudget};
 use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted, without_fit};
 
 use super::super::patterncmds::add_pattern;
@@ -1845,6 +1846,42 @@ pub(crate) struct Imported {
     pub reserved_named: bool,
 }
 
+/// Give the inline graphics in the art of the symbols, graph designs and patterns of `d` named in `added`
+/// the sizes of their symbols, and wrap the type in that art again within `wrap`. Each symbol, design or
+/// pattern that takes more than is left of it keeps its wrap shapes. The end of an edit sizes and wraps
+/// type too, but refuses the edit when the art takes too much work, so it must find these sizes in place.
+fn size_inline_in(d: &mut Document, added: [&BTreeSet<String>; 3], wrap: &mut WrapRefreshBudget) {
+    let [symbols, designs, patterns] = added;
+    // Type with new lines can give its symbol another size, which the inline graphics of it take.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let sized = symbols_sized(d);
+        let bounds = sized.inline_bounds();
+        let size = |art: &mut Arc<Node>| bounds.resolve_tree_with(art, &mut refresh_bounds);
+        let mut wrapped = false;
+        let symbols = d.symbols.iter_mut().filter(|s| symbols.contains(&s.name)).map(|s| &mut s.art);
+        let designs = d.graph_designs.iter_mut().filter(|g| designs.contains(&g.name)).map(|g| &mut g.art);
+        for art in symbols.chain(designs) {
+            let old = Arc::clone(art);
+            size(art);
+            if let Ok(now) = refresh_inline_art_wrap(&old, art, wrap) {
+                wrapped |= !Arc::ptr_eq(&now, art);
+                *art = now;
+            }
+        }
+        for tile in d.patterns.iter_mut().filter(|p| patterns.contains(&p.name)) {
+            let old = tile.art.clone();
+            tile.art.iter_mut().for_each(size);
+            if let Ok(now) = refresh_inline_tile_wrap(&old, &tile.art, wrap) {
+                wrapped |= now.iter().zip(&tile.art).any(|(now, art)| !Arc::ptr_eq(now, art));
+                tile.art = now;
+            }
+        }
+        if !wrapped {
+            return;
+        }
+    }
+}
+
 /// The symbols that the trees `roots` show, as instances or inline in type, opacity masks included,
 /// and those that the art of these symbols in `d` shows, at any depth.
 fn symbols_shown<'a>(d: &'a Document, roots: impl Iterator<Item = &'a Node>) -> HashSet<&'a str> {
@@ -1902,7 +1939,8 @@ impl Imported {
     /// and graphs in the added symbols and patterns that use those designs are drawn again here.
     /// Resolve wrap in added patterns after their graphs are drawn, and in the added symbols whose
     /// graphs draw with an added design, which is done twice only for a symbol that such a design
-    /// shows.
+    /// shows. When some of that is past the limit, the inline graphics in the added art are sized here
+    /// ([`size_inline_in`]).
     pub(crate) fn lay_out_added(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
@@ -1919,6 +1957,11 @@ impl Imported {
         wrap.resolve(d, |d, art| {
             d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name) && !later.contains(&s.name)).for_each(|s| art(&mut s.art));
         });
+        if wrap.warning.is_some() {
+            // The designs are measured around these symbols at their final sizes.
+            let now: BTreeSet<String> = self.added_symbols.difference(&later).cloned().collect();
+            size_inline_in(d, [&now, &BTreeSet::new(), &BTreeSet::new()], &mut wrap.inline);
+        }
         let unmeasured: Vec<Arc<Node>> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
         let sized = (!self.added_designs.is_empty() && !self.added_symbols.is_empty()).then(|| symbols_sized(d));
         for i in 0..d.graph_designs.len() {
@@ -1947,6 +1990,9 @@ impl Imported {
         wrap.resolve(d, |d, art| {
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(art);
         });
+        if wrap.warning.is_some() {
+            size_inline_in(d, [&self.added_symbols, &self.added_designs, &self.added_patterns], &mut wrap.inline);
+        }
         if let Some(warning) = wrap.note() {
             log::warn!("{warning}");
             self.warnings.push(warning.into());

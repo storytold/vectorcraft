@@ -709,13 +709,16 @@ pub(crate) fn track_rewrapped_designs<T>(
 /// A call that exceeds the limit restores all its art, and later calls keep their shapes.
 pub(crate) struct AddedWrap {
     budget: WrapRefreshBudget,
+    /// The work for wrapping the added art around inline graphics once [`Self::warning`] is set, which the
+    /// refreshes at the end of an edit have a [`MAX_WRAP_WORK`] of their own for.
+    pub(crate) inline: WrapRefreshBudget,
     /// Says that the call that exceeded the limit kept all its shapes.
     pub(crate) warning: Option<&'static str>,
 }
 
 impl AddedWrap {
     pub(crate) fn new() -> Self {
-        Self { budget: WrapRefreshBudget::after_measurement(), warning: None }
+        Self { budget: WrapRefreshBudget::after_measurement(), inline: WrapRefreshBudget::after_measurement(), warning: None }
     }
 
     /// What the reply of the command says of the calls so far: [`Self::warning`], or that type kept wrap
@@ -1094,7 +1097,7 @@ mod tests {
         // The symbols that one command adds share the work too.
         let mut added = measured.clone();
         let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
-        let mut wrap = super::AddedWrap { budget, warning: None };
+        let mut wrap = super::AddedWrap { budget, ..super::AddedWrap::new() };
         for (i, warning) in [None, Some(super::KEPT_SHAPES)].into_iter().enumerate() {
             wrap.resolve(&mut added, |doc, art| art(&mut doc.symbols[i].art));
             assert_eq!(wrap.warning, warning, "symbol {i}");
@@ -1104,7 +1107,7 @@ mod tests {
 
         let mut added = measured.clone();
         let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
-        let mut wrap = super::AddedWrap { budget, warning: None };
+        let mut wrap = super::AddedWrap { budget, ..super::AddedWrap::new() };
         wrap.resolve(&mut added, |doc, art| doc.symbols.iter_mut().for_each(|s| art(&mut s.art)));
         assert_eq!(wrap.warning, Some(super::KEPT_SHAPES));
         for (added, measured) in added.symbols.iter().zip(&measured.symbols) {

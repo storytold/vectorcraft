@@ -410,6 +410,71 @@ fn a_library_symbol_past_the_wrap_limit_is_added_with_a_warning() {
     assert_eq!(widths, [STORED; 100]);
 }
 
+/// [`art_past_the_wrap_limit`] with an inline graphic of symbol "Bar" in the type of its wrap object.
+fn art_past_the_wrap_limit_showing_a_bar() -> Vec<Arc<Node>> {
+    let mut art = art_past_the_wrap_limit();
+    let object = Arc::make_mut(art.last_mut().unwrap());
+    object.children_mut().unwrap()[1] = node(1301, showing(type_object(NARROW), "Bar"));
+    art
+}
+
+/// The type in `art`, [`art_past_the_wrap_limit_showing_a_bar`] added to `d`, has the wrap shapes it was
+/// stored with, and its inline graphic has the size of the symbol of `d`.
+fn assert_keeps_shapes_and_sizes_the_bar(d: &Document, art: &[Arc<Node>]) {
+    let widths: Vec<f64> = art[..100].iter().map(|n| text_of(n).wrap[0].path.bounds().unwrap().width()).collect();
+    assert_eq!(widths, [STORED; 100]);
+    let label = text_of(&art[100].children().unwrap()[1]);
+    let sizes: Vec<Option<Rect>> = label.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.bounds).collect();
+    assert_eq!(sizes, [Some(d.inline_art_bounds("Bar").unwrap())]);
+    assert_eq!(label.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), label).bounds));
+}
+
+/// Sizing the inline graphic in the wrap object does not wrap the type around it past the limit. A
+/// symbol added with it that fits is wrapped around its own inline graphic.
+#[test]
+fn a_library_symbol_past_the_wrap_limit_with_an_inline_graphic_is_added_with_a_warning() {
+    let mut s = session();
+    let art = Arc::new(Node::group(NodeId(1000), art_past_the_wrap_limit_showing_a_bar()));
+    let mut light = wrapped_art(3001);
+    if let NodeKind::Text(label) = &mut Arc::make_mut(&mut light[1]).kind {
+        **label = showing(type_object("a"), "Bar");
+    }
+    let light = Symbol { name: "Light".into(), art: Arc::new(Node::group(NodeId(3000), light)), dynamic: false };
+    let lib = load_symbols(&mut s, "Heavy", vec![bar(2000), Symbol { name: "Heavy".into(), art, dynamic: false }, light]);
+    let steps = undo_len(&s);
+    let r = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
+    assert_eq!(r["added"], json!(["Bar", "Heavy", "Light"]), "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step");
+    let d = doc(&s);
+    let heavy = d.symbols.iter().find(|x| x.name == "Heavy").unwrap();
+    assert_keeps_shapes_and_sizes_the_bar(d, heavy.art.children().unwrap());
+    let light = d.symbols.iter().find(|x| x.name == "Light").unwrap().art.children().unwrap();
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), light.to_vec()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    let wrap = &text_of(&light[0]).wrap;
+    assert!((wrap[0].path.bounds().unwrap().width() - STORED).abs() > 1.0, "the type follows the label");
+    assert_eq!(wrap, &text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+}
+
+#[test]
+fn a_library_pattern_past_the_wrap_limit_with_an_inline_graphic_is_added_with_its_swatch() {
+    let mut s = session();
+    let bytes = file(|d| {
+        d.symbols.push(bar(3000));
+        push_pattern(d, "Heavy");
+        d.patterns[0].art = art_past_the_wrap_limit_showing_a_bar();
+    });
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "Heavy.vectorcraft"});
+    let lib = run(&mut s, "swatch.library.load", p)["library"].clone();
+    let r = run(&mut s, "swatch.library.add", json!({"library": lib, "names": ["Heavy"]}));
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+    let d = doc(&s);
+    assert_eq!(d.patterns.len(), 1);
+    assert_keeps_shapes_and_sizes_the_bar(d, &d.patterns[0].art);
+}
+
 #[test]
 fn library_use_reports_a_pattern_past_the_wrap_limit() {
     let bytes = file(|d| {

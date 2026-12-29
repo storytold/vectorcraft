@@ -655,8 +655,7 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
         .chain(doc.mounted_art.iter_mut().map(|(art, _)| art));
     for (old, art) in definition_roots(before).zip(roots) {
         if !Arc::ptr_eq(old, art) {
-            let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
-            let resolved = refresh_changed_stored_wrap(old, masks, wrap)?;
+            let resolved = refresh_inline_art_wrap(old, art, wrap)?;
             layout_changed |= !Arc::ptr_eq(art, &resolved);
             *art = resolved;
             stored_changed = true;
@@ -665,17 +664,9 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
     for (old, tile) in stored_patterns(before).zip(patterns) {
         if old.art.iter().zip(&tile.art).any(|(a, b)| !Arc::ptr_eq(a, b)) {
-            for (old, art) in old.art.iter().zip(&mut tile.art) {
-                if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
-                    *art = updated;
-                    layout_changed = true;
-                }
-            }
-            if !vectorcraft_doc::text::same_wrap_inputs(&old.art, &tile.art) {
-                let resolved = resolve_tile_wrap(tile.art.clone(), wrap)?;
-                layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
-                tile.art = resolved;
-            }
+            let resolved = refresh_inline_tile_wrap(&old.art, &tile.art, wrap)?;
+            layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
+            tile.art = resolved;
             stored_changed = true;
         }
     }
@@ -687,6 +678,24 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
         }
     }
     Ok((stored_changed, layout_changed))
+}
+
+/// The art `art` of a symbol or graph design, `old` with the inline graphics in it sized again, with Text
+/// Wrap resolved in it and in its opacity masks where that changed a wrap object or area type.
+pub(crate) fn refresh_inline_art_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
+    refresh_changed_stored_wrap(old, masks, wrap)
+}
+
+/// [`refresh_inline_art_wrap`] for the art of a pattern tile, whose objects wrap one another.
+pub(crate) fn refresh_inline_tile_wrap(old: &[Arc<Node>], art: &[Arc<Node>], wrap: &mut WrapRefreshBudget) -> Result<Vec<Arc<Node>>> {
+    let mut now = art.to_vec();
+    for (old, art) in old.iter().zip(&mut now) {
+        if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
+            *art = updated;
+        }
+    }
+    if vectorcraft_doc::text::same_wrap_inputs(old, &now) { Ok(now) } else { resolve_tile_wrap(now, wrap) }
 }
 
 // The inline pass only updates and clones art. Positions and IDs of the stack members stay fixed.
