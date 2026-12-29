@@ -36,6 +36,7 @@ use vectorcraft_engine::cmd::conceptvector::{ConceptRun, PartRun, provider_error
 use vectorcraft_engine::concept_vector::{MAX_STYLES, ProviderError, Variation, offline};
 
 use crate::VectorcraftApp;
+use crate::field_grid::halves;
 
 pub const ID: &str = "conceptVector";
 
@@ -641,14 +642,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Text::new(format!("{count} / {MAX_STYLES}")).show(ui);
     });
     let mut toggled = None;
-    for s in &offline::STYLES {
-        let on = app.concept_runs.styles.iter().any(|id| id == s.id);
-        let allowed = on || count < MAX_STYLES;
-        let picked = Checkbox::new(Bind::given(on)).label(style_name(s.label)).id_salt(("concept-style", s.id)).enabled(allowed).show(ui);
-        if let Some(next) = picked.value().copied().filter(|next| *next != on) {
-            toggled = Some((s.id, next));
+    halves(ui, "concept-styles", |ui| {
+        for s in &offline::STYLES {
+            let on = app.concept_runs.styles.iter().any(|id| id == s.id);
+            let allowed = on || count < MAX_STYLES;
+            let picked = Checkbox::new(Bind::given(on)).label(style_name(s.label)).id_salt(("concept-style", s.id)).enabled(allowed).show(ui);
+            if let Some(next) = picked.value().copied().filter(|next| *next != on) {
+                toggled = Some((s.id, next));
+            }
         }
-    }
+    });
     if let Some((id, on)) = toggled {
         let styles = &mut app.concept_runs.styles;
         styles.retain(|s| s != id);

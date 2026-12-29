@@ -104,6 +104,31 @@ fn add_to_library_keeps_a_color_group_as_a_color_theme() {
     assert_eq!((doc(&app), undo_steps(&app)), (before, undo));
 }
 
+/// Open Swatch Color Groups as Folders in the panel menu turns the preference on and off, and its check mark follows
+/// the preference. The document is not edited.
+#[test]
+fn the_panel_menu_turns_color_group_folders_on_and_off() {
+    const ROW: &str = "ui.swatches.groupFolders";
+    let checked = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        actions::menu_states(app, &mut states);
+        states.get(&CommandRef::new(ROW)).and_then(CommandState::is_checked)
+    };
+    let mut app = app();
+    let rows = actions::menu_rows(&app);
+    let listed = |row: &craft::ui::menu::PanelRow| matches!(row, craft::ui::menu::PanelRow::Command(command) if command.id == ROW);
+    assert!(rows.iter().any(listed), "the panel menu has the row");
+    let undo = undo_steps(&app);
+    for on in [true, false] {
+        assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(!on), !on));
+        actions::run(&mut app, ROW, &json!({})).expect("the panel's row").unwrap();
+        assert_eq!((checked(&app), app.session.prefs.swatch_group_folders), (Some(on), on));
+        assert!(app.take_prefs_changed(), "{on}: the host saves the preference now");
+        assert_eq!(app.ui.engine_prefs["swatchGroupFolders"], json!(on));
+    }
+    assert_eq!(undo_steps(&app), undo);
+}
+
 /// The items are rebuilt each pass, so a group removed while its menu is open disables them, and a swatch's items
 /// do nothing on a group row.
 #[test]
@@ -116,6 +141,21 @@ fn a_group_removed_while_its_menu_is_open_disables_actions() {
     let items = group_enabled(&app, "Brights");
     assert_eq!(items.len(), GROUP_ITEMS.len());
     assert!(items.iter().all(|(_, on)| !*on), "{items:?}");
+}
+
+/// The options of a swatch or a group deleted while its menu is open do not open, and the status line shows why.
+#[test]
+fn options_of_a_removed_row_show_why_they_do_not_open() {
+    let mut app = app();
+    for (key, item, reason) in [
+        (SwatchKey::Swatch("Removed Ink".into()), "options", "no swatch `Removed Ink`"),
+        (SwatchKey::Group("Removed Inks".into()), "groupOptions", "no colour group `Removed Inks`"),
+    ] {
+        app.status("");
+        menu_command(&mut app, &key, item);
+        assert!(app.ui.status.contains(reason), "{item}: {}", app.ui.status);
+    }
+    assert!(open_dialogs(&app).is_empty(), "nothing opens");
 }
 
 /// Item `item` of swatch `name`'s row menu chosen.

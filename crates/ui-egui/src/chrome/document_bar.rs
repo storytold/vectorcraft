@@ -5,7 +5,7 @@ use super::status_bar::{Navigation, artboard_names_version, run_picks};
 use super::{Ui, VectorcraftApp, json, menus};
 use craft::behavior::IconId;
 use craft::theme::Size;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind};
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
@@ -44,10 +44,12 @@ pub fn document_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = nav.has_view();
     let mut picks = Vec::new();
     let mut pressed = None;
+    let mut hide = false;
     // The comfortable density gives the bar's controls and menus their larger targets at either interface density.
     Stack::new().fill_width().theme(ThemeScope::new().density(Size::Comfortable)).show(ui, |ui, _| {
+        let mut body_rect = None;
         // A tool bar's buttons leave the keyboard with the canvas or the type being edited.
-        Bar::new(tl!("Document Bar"), BarKind::Tool).gap(Gap::Item).show(ui, |ui, _| {
+        let bar = Bar::new(tl!("Document Bar"), BarKind::Tool).gap(Gap::Item).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
             let mut button = |ui: &mut Ui, icon: &'static str, label: &'static str, action: Action| {
                 if IconButton::new(IconId::new(icon)).label(label).enabled(on).show(ui).clicked() {
                     pressed = Some(action);
@@ -63,8 +65,14 @@ pub fn document_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             button(ui, "zoom_out", tl!("Zoom Out"), Action::View("view.zoomOut"));
             nav.show_zoom("document-bar-zoom", true, &mut picks, ui);
             button(ui, "zoom_in", tl!("Zoom In"), Action::View("view.zoomIn"));
+            body_rect = Some(ui.min_rect());
         });
+        let occupied: Vec<egui::Rect> = body_rect.into_iter().collect();
+        hide = super::bar_hide_menu(ui, &bar.output.response, tl!("Document Bar"), tl!("Hide Document Bar"), &occupied);
     });
+    if hide {
+        super::hide_bar(app, "window.documentBar", tl!("Document Bar hidden. You can show it again from the Window menu."));
+    }
     run_picks(app, picks);
     match pressed {
         Some(Action::NewArtboard) => crate::panels::artboards::add_new(app),
@@ -173,8 +181,8 @@ mod tests {
         }
     }
 
-    /// Whether the whole window shows the Document Bar in its next frames.
-    fn window_shows_it(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    /// Whether the whole window shows the bar labeled `label` in its next frames.
+    fn window_shows_bar(app: &mut VectorcraftApp, ctx: &egui::Context, label: &str) -> bool {
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0)));
         let mut nodes = Vec::new();
         for _ in 0..2 {
@@ -182,7 +190,12 @@ mod tests {
             nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
         }
         assert!(!nodes.is_empty(), "the frame reports its controls");
-        nodes.iter().any(|(_, node)| node.label() == Some("Document Bar"))
+        nodes.iter().any(|(_, node)| node.label() == Some(label))
+    }
+
+    /// Whether the whole window shows the Document Bar in its next frames.
+    fn window_shows_it(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+        window_shows_bar(app, ctx, "Document Bar")
     }
 
     #[test]
@@ -209,5 +222,82 @@ mod tests {
             assert!(!panel.enabled(name), "{name} has nothing to act on");
         }
         assert_eq!(panel.value_role("Artboard", Role::COMBO_BOX).as_deref(), Some("\u{2013}"), "the navigator reads as a dash");
+    }
+
+    #[test]
+    fn right_click_empty_space_hides_document_status_and_help_bars_with_toast() {
+        use vectorcraft_engine::cmd::toast::Level;
+
+        let right_click = |panel: &mut Panel, at: egui::Pos2| {
+            let btn =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+            panel.frame_with(vec![egui::Event::PointerMoved(at)]);
+            panel.frame_with(vec![btn(true)]);
+            panel.frame_with(vec![btn(false)]);
+            panel.frame();
+        };
+
+        // Document Bar: right-click on a button does not open the menu; empty space hides it + toasts.
+        let mut app = two_artboards();
+        crate::workspaces::switch(&mut app, crate::workspaces::TOUCH).unwrap();
+        let mut panel = shown(app, document_bar);
+        panel.secondary_click("Zoom In");
+        assert_eq!(panel.count_named("Hide Document Bar"), 0, "button right-click must not open bar menu");
+        let bar_rect = panel.rect("Document Bar");
+        right_click(&mut panel, egui::pos2(bar_rect.right() - 24.0, bar_rect.center().y));
+        assert_eq!(panel.count_named("Hide Document Bar"), 1, "empty space opens Hide Document Bar");
+        panel.click_menu_item("Hide Document Bar");
+        assert!(!crate::workspaces::document_bar_on(&panel.app().ui));
+        let toasts = panel.app().session.take_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].level, Level::Info);
+        assert_eq!(toasts[0].message, "Document Bar hidden. You can show it again from the Window menu.");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        assert!(!window_shows_bar(&mut panel.app(), &ctx, "Document Bar"), "full window hides Document Bar");
+
+        // Status Bar: right-click on a button or trailing readout does not open the menu; empty space hides it + toasts;
+        // `window.statusBar` toggles it back on.
+        let mut panel = shown(two_artboards(), status_bar);
+        panel.secondary_click("Next Artboard");
+        assert_eq!(panel.count_named("Hide Status Bar"), 0, "button right-click must not open bar menu");
+        panel.secondary_click("Snapping");
+        assert_eq!(panel.count_named("Hide Status Bar"), 0, "trailing readout right-click must not open bar menu");
+        let bar_rect = panel.rect("Status Bar");
+        let show_rect = panel.rect("Show");
+        let empty_x = show_rect.right() + 24.0;
+        right_click(&mut panel, egui::pos2(empty_x, bar_rect.center().y));
+        assert_eq!(
+            panel.count_named("Hide Status Bar"),
+            1,
+            "empty space opens Hide Status Bar (bar={bar_rect:?}, show={show_rect:?}, empty_x={empty_x})"
+        );
+        panel.click_menu_item("Hide Status Bar");
+        assert!(!panel.app().ui.status_bar);
+        let toasts = panel.app().session.take_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].level, Level::Info);
+        assert_eq!(toasts[0].message, "Status Bar hidden. You can show it again from the Window menu.");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        assert!(!window_shows_bar(&mut panel.app(), &ctx, "Status Bar"), "full window hides Status Bar");
+        let toggled = crate::menus::run_ui_command(&mut panel.app(), "window.statusBar", &serde_json::Value::Null).unwrap().unwrap();
+        assert_eq!(toggled, json!(true));
+        assert!(panel.app().ui.status_bar);
+
+        // Help Bar: right-click opens Hide Help Bar, hides it, and posts its toast.
+        let mut panel = shown(two_artboards(), super::super::hints::hint_bar);
+        let bar_rect = panel.rect("Help Bar");
+        right_click(&mut panel, egui::pos2(bar_rect.right() - 24.0, bar_rect.center().y));
+        assert_eq!(panel.count_named("Hide Help Bar"), 1, "empty space opens Hide Help Bar");
+        panel.click_menu_item("Hide Help Bar");
+        assert!(!panel.app().ui.help_bar);
+        let toasts = panel.app().session.take_toasts();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].level, Level::Info);
+        assert_eq!(toasts[0].message, "Help Bar hidden. You can show it again from the Window menu.");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        assert!(!window_shows_bar(&mut panel.app(), &ctx, "Help Bar"), "full window hides Help Bar");
     }
 }

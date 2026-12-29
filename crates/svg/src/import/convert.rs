@@ -2,9 +2,12 @@ use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, Hash
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
+use vectorcraft_color::MidpointCurve;
 
 use super::budget::svg_name;
+use super::linear_rgb::for_copies;
 use super::prepass::UNCLIPPED;
+use crate::export::{one_place, smooth_offset_decimals};
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -38,38 +41,221 @@ pub(super) fn unique_name(base: &str, next: &mut HashMap<String, usize>, taken: 
     }
 }
 
-/// The stops our export added for midpoints (`data-vc-midpoint`), by gradient id: for each stop,
-/// the midpoint it stands for. A stop whose mark is not a number (`NaN` parses as one) is an
-/// ordinary stop.
-pub(super) fn midpoint_stops(xml: &roxmltree::Document) -> HashMap<String, Vec<Option<f32>>> {
-    xml.descendants()
+/// A midpoint and the curve it is drawn with, as a stop's `data-vc-midpoint` gives them.
+pub(super) type MidpointMark = (f32, MidpointCurve);
+
+/// The mark `v`: a midpoint, then its curve unless that is Straight. `None` when the midpoint is not
+/// a number (`NaN` parses as one) or the curve is not one of ours.
+fn midpoint_mark(v: &str) -> Option<MidpointMark> {
+    let mut words = v.split_whitespace();
+    let midpoint = words.next()?.parse().ok().filter(|m: &f32| !m.is_nan())?;
+    let curve = words.next().map_or(Some(MidpointCurve::Straight), MidpointCurve::parse)?;
+    Some((midpoint, curve))
+}
+
+/// A stop of a gradient: its offset in the file and the mark of the midpoint it stands for
+/// ([`whole_marks`]). A stop without one is an ordinary stop.
+pub(super) type MarkedStop = (f32, Option<MidpointMark>);
+
+/// The stops of the gradients our export added stops for midpoints to (`data-vc-midpoint`), by
+/// gradient id: the ones usvg reads ([`stops_read`]). The copies usvg makes of a gradient have the
+/// marks of that gradient ([`for_copies`]).
+pub(super) fn midpoint_stops(xml: &roxmltree::Document, tree: &usvg::Tree) -> HashMap<String, Vec<MarkedStop>> {
+    let mut named = HashSet::new();
+    let mut marked: HashMap<String, Vec<MarkedStop>> = xml
+        .descendants()
         .filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient"))
         .filter_map(|g| {
             let id = g.attribute("id")?;
-            let marks: Vec<Option<f32>> = g
-                .children()
-                .filter(|c| c.tag_name().name() == "stop")
-                .map(|c| c.attribute("data-vc-midpoint").and_then(|v| v.parse().ok()).filter(|m: &f32| !m.is_nan()))
-                .collect();
-            marks.iter().any(Option::is_some).then(|| (id.to_string(), marks))
+            named.insert(id);
+            let stops = || g.children().filter(|c| c.tag_name().name() == "stop");
+            let written: Vec<Option<&str>> = stops().map(|c| c.attribute("data-vc-midpoint")).collect();
+            let marks = whole_marks(&written);
+            if marks.iter().all(Option::is_none) {
+                return None;
+            }
+            let offsets = stops().scan(0.0, |before, c| {
+                *before = stop_offset(c.attribute("offset"), *before);
+                Some((*before as f32).clamp(0.0, 1.0))
+            });
+            let read = stops_read(offsets.zip(marks));
+            read.iter().any(|s| s.1.is_some()).then(|| (id.to_string(), read))
         })
-        .collect()
+        .collect();
+    if !marked.is_empty() {
+        let copies = for_copies(tree, &named, |id| marked.get(id).cloned());
+        marked.extend(copies);
+    }
+    marked
+}
+
+/// The offset usvg reads from a stop's `offset` attribute: a number or a percentage, else that of
+/// the stop `before`.
+fn stop_offset(written: Option<&str>, before: f64) -> f64 {
+    let number = |v: &str| v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    let read = |v: &str| match v.trim().strip_suffix('%') {
+        Some(percent) => number(percent).map(|n| n / 100.0),
+        None => number(v),
+    };
+    written.and_then(read).unwrap_or(before)
+}
+
+/// Those of a gradient's `stops` that usvg reads: it leaves out the middle one of three stops at
+/// [`one_place`]. When that is a stop without a mark, a mark could no longer tell which stops it lies
+/// between, so there are none.
+fn stops_read(stops: impl Iterator<Item = MarkedStop>) -> Vec<MarkedStop> {
+    let mut read: Vec<MarkedStop> = Vec::new();
+    let mut stops = stops.peekable();
+    while let Some(stop) = stops.next() {
+        let left_out = read.last().zip(stops.peek()).is_some_and(|(a, b)| one_place(a.0, stop.0) && one_place(stop.0, b.0));
+        if !left_out {
+            read.push(stop);
+        } else if stop.1.is_none() {
+            return Vec::new();
+        }
+    }
+    read
+}
+
+/// The marks `written` on a gradient's stops, those that still stand for a midpoint as our export
+/// writes one: the stops between two stops without a mark all have the same mark, one that
+/// [`midpoint_mark`] reads, and a Straight midpoint has one stop. In an edited file the others are
+/// ordinary stops, which keep their colors. A gradient draws its midpoints on one curve, so beside
+/// a Smooth one the stops of the Straight ones stay ordinary too.
+fn whole_marks(written: &[Option<&str>]) -> Vec<Option<MidpointMark>> {
+    let mut marks = vec![None; written.len()];
+    let mut start = 0;
+    for run in written.chunk_by(|a, b| a.is_some() == b.is_some()) {
+        let (from, end) = (start, start + run.len());
+        start = end;
+        let Some(mark) = run.first().copied().flatten().and_then(midpoint_mark) else { continue };
+        let whole = from > 0
+            && end < written.len()
+            && (run.len() == 1 || !mark.1.is_straight())
+            && run.iter().all(|w| w.and_then(midpoint_mark) == Some(mark));
+        if whole {
+            marks[from..end].fill(Some(mark));
+        }
+    }
+    if marks.iter().flatten().any(|m: &MidpointMark| !m.1.is_straight()) {
+        for m in &mut marks {
+            *m = m.filter(|m| !m.1.is_straight());
+        }
+    }
+    marks
+}
+
+/// How far (0..1) a marked stop's color and opacity may lie from the mix its mark stands for
+/// ([`on_the_curve`]): past the rounding of written colors.
+const MARK_COLOR_ROOM: f32 = 0.02;
+
+/// The stop `s` of an SVG gradient, unlinked and with a centered midpoint.
+fn stop_of(s: &usvg::Stop) -> GradientStop {
+    let c = s.color();
+    GradientStop { opacity: s.opacity().get(), ..GradientStop::new(s.offset().get(), Color::rgb8(c.red, c.green, c.blue)) }
+}
+
+/// The red, green, blue and opacity (0..1) of the stop `s`, as the file has them.
+fn channels(s: &GradientStop) -> [f32; 4] {
+    let [r, g, b] = match s.color {
+        Color::Rgb { r, g, b } => [r, g, b],
+        other => other.to_rgb(),
+    };
+    [r, g, b, s.opacity]
+}
+
+/// How far an offset between the stops `ends`, the first with a Smooth midpoint, may lie from where
+/// its color is on the curve: the rounding of written offsets ([`smooth_offset_decimals`]), and four
+/// steps of single precision for the stops usvg leaves out ([`one_place`]).
+fn smooth_room(ends: &[GradientStop; 2]) -> f32 {
+    let end = ends[1].offset;
+    0.1f32.powi(i32::from(smooth_offset_decimals(ends))) + 4.0 * (end - end.next_down())
+}
+
+/// Are the `shown` red, green, blue and opacity those that the mark's midpoint on `a` gives at
+/// `offset`, between `a` and `b`? Our export rounds offsets to four decimals, so the mix, one for the
+/// color and the opacity, may be that of an offset as near as that ([`smooth_room`] on a Smooth
+/// curve). Between two stops with no more room than that, a Smooth curve can't be told from other
+/// colors, and nothing counts as on it.
+fn on_the_curve((midpoint, curve): MidpointMark, (a, b): (&GradientStop, &GradientStop), offset: f32, shown: [f32; 4]) -> bool {
+    let ends = [GradientStop { midpoint: midpoint.clamp(0.0, 1.0), ..a.clone() }, b.clone()];
+    let room = if curve.is_straight() { 1.5e-4 } else { smooth_room(&ends) };
+    let [from, to] = &ends;
+    if !curve.is_straight() && to.offset - from.offset <= 2.0 * room {
+        return false;
+    }
+    if from.offset >= to.offset {
+        return true;
+    }
+    let mix = |t: f32| curve.mix_at(from, to, t.clamp(from.offset, to.offset));
+    // The mixes that every channel so far allows.
+    let (mut least, mut most) = (mix(offset - room), mix(offset + room));
+    for ((x, y), shown) in channels(a).into_iter().zip(channels(b)).zip(shown) {
+        let (span, gone) = (y - x, shown - x);
+        if span == 0.0 {
+            if gone.abs() > MARK_COLOR_ROOM {
+                return false;
+            }
+            continue;
+        }
+        let (p, q) = ((gone - MARK_COLOR_ROOM) / span, (gone + MARK_COLOR_ROOM) / span);
+        (least, most) = (least.max(p.min(q)), most.min(p.max(q)));
+    }
+    least <= most
+}
+
+/// The `marks` of `stops` whose stops still draw the curve they stand for ([`on_the_curve`]), at
+/// each stop and halfway to the next: in a file where an editor added, removed, moved or recolored a
+/// stop, folding the others would change the gradient.
+fn marks_on_curves(stops: &[GradientStop], marks: &[MarkedStop]) -> Vec<Option<MidpointMark>> {
+    let mut kept = vec![None; marks.len()];
+    let mut start = 0;
+    for run in marks.chunk_by(|a, b| a.1.is_some() == b.1.is_some()) {
+        let (from, end) = (start, start + run.len());
+        start = end;
+        let ends = from.checked_sub(1).and_then(|i| stops.get(i)).zip(stops.get(end));
+        let (Some(&(_, Some(mark))), Some((a, b))) = (run.first(), ends) else { continue };
+        let halfway = |w: &[GradientStop]| {
+            let (p, q) = (channels(&w[0]), channels(&w[1]));
+            on_the_curve(mark, (a, b), (w[0].offset + w[1].offset) / 2.0, std::array::from_fn(|k| (p[k] + q[k]) / 2.0))
+        };
+        let at_stops = stops[from..end].iter().all(|s| on_the_curve(mark, (a, b), s.offset, channels(s)));
+        if at_stops && stops[from - 1..=end].windows(2).all(halfway) {
+            kept[from..end].fill(Some(mark));
+        }
+    }
+    kept
 }
 
 /// A gradient's stops, with the midpoint stops `marks` names folded back into the midpoints of
-/// the stops before them.
-pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<f32>]>) -> Vec<GradientStop> {
-    let marks = marks.filter(|m| m.len() == g.stops().len());
-    let mut out: Vec<GradientStop> = Vec::with_capacity(g.stops().len());
-    for (i, s) in g.stops().iter().enumerate() {
-        if let (Some(mid), Some(prev)) = (marks.and_then(|m| m.get(i).copied().flatten()), out.last_mut()) {
+/// the stops before them where they lie on those midpoints' curve ([`marks_on_curves`]), and the
+/// curve of those midpoints.
+pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[MarkedStop]>) -> (Vec<GradientStop>, MidpointCurve) {
+    let mut stops: Vec<GradientStop> = g.stops().iter().map(stop_of).collect();
+    let Some(marks) = marks.filter(|m| m.len() == stops.len()) else { return (stops, MidpointCurve::Straight) };
+    // usvg moves stops at one place apart, which between close stops is far along a Smooth curve:
+    // they keep the offsets of the file, none before that of the stop before it.
+    if marks.iter().filter_map(|m| m.1).any(|(_, curve)| !curve.is_straight()) {
+        let mut least = 0.0f32;
+        for (stop, (offset, _)) in stops.iter_mut().zip(marks) {
+            least = least.max(*offset);
+            stop.offset = least;
+        }
+    }
+    let marks = marks_on_curves(&stops, marks);
+    let mut out: Vec<GradientStop> = Vec::with_capacity(stops.len());
+    let mut midpoints = MidpointCurve::Straight;
+    for (s, mark) in stops.into_iter().zip(marks) {
+        if let (Some((mid, curve)), Some(prev)) = (mark, out.last_mut()) {
             prev.midpoint = mid.clamp(0.0, 1.0);
+            if !curve.is_straight() {
+                midpoints = curve;
+            }
             continue;
         }
-        let c = s.color();
-        out.push(GradientStop { opacity: s.opacity().get(), ..GradientStop::new(s.offset().get(), Color::rgb8(c.red, c.green, c.blue)) });
+        out.push(s);
     }
-    out
+    (out, midpoints)
 }
 
 /// What [`crate::export::MASK_FLAGS`] records on an exported `<mask>`.

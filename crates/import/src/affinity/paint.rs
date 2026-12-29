@@ -370,7 +370,12 @@ impl Builder {
         lut
     }
 
+    /// Maps `img` into a document image. Returns `None` if it cannot be decoded or if mapping stopped
+    /// ([`Self::stopped`]).
     pub(super) fn image(&mut self, img: &af::Image, to_doc: Affine) -> Option<NodeKind> {
+        if !self.has_memory_for(img) {
+            return None;
+        }
         let bytes = match &img.pixels {
             Pixels::Encoded(b) => b.clone(),
             Pixels::Rgba8(rgba) => png(img.width, img.height, rgba.clone())?,
@@ -383,6 +388,9 @@ impl Builder {
                 return None;
             }
         };
+        if let Some(note) = r.note.as_deref() {
+            self.warn(note);
+        }
         // The pixel grid maps onto the Affinity image's own size, whatever the stored file's.
         let sx = img.width as f64 / f64::from(r.width.max(1));
         let sy = img.height as f64 / f64::from(r.height.max(1));
@@ -397,5 +405,35 @@ impl Builder {
             placement: Default::default(),
             pixels: None,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_embedded_image_keeps_its_raster_read_warning() {
+        // Original 2 × 1 PSD fixture with two uncompressed Multichannel plates.
+        let bytes = [
+            b"8BPS".as_slice(),
+            &1u16.to_be_bytes(),
+            &[0; 6],
+            &2u16.to_be_bytes(),
+            &1u32.to_be_bytes(),
+            &2u32.to_be_bytes(),
+            &8u16.to_be_bytes(),
+            &7u16.to_be_bytes(),
+            &[0; 12], // No color mode data, image resources or layer data.
+            &0u16.to_be_bytes(),
+            &[0, 255, 255, 0],
+        ]
+        .concat();
+        let image = af::Image { width: 2, height: 1, pixels: Pixels::Encoded(bytes), transform: af::Affine::IDENTITY };
+        let mut builder = Builder::in_portion(1.0, super::super::portion::Portion::default());
+        for _ in 0..2 {
+            assert!(matches!(builder.image(&image, Affine::IDENTITY), Some(NodeKind::Image(im)) if im.width == 2 && im.height == 1));
+        }
+        assert_eq!(builder.warnings, [crate::psdread::MULTICHANNEL_NOTE]);
     }
 }

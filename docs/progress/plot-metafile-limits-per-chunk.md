@@ -1,0 +1,1 @@
+HP-GL, EMF, WMF, PICT and CGM import: the limits on objects, path points and pattern pixels hold for each 4 MB of the file, so a longer file may hold more art. A file that does not fit in memory says so. Place reads a plot or metafile of more than 64 MB from disk in parts. The web app keeps its limits for the whole file. Headline numbers unchanged.

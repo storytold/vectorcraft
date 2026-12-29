@@ -181,3 +181,25 @@ fn surface_order_puts_the_nearer_face_where_they_overlap_last() {
     let faces = [(&b[..], flat(2.5), 3.0), (&a[..], sloped, 5.0)];
     assert_eq!(surface_order(faces), vec![0, 1], "the same depth there");
 }
+
+/// Two faces are compared only when the steps of the comparison fit those left for 3D geometry.
+#[test]
+fn overlapping_faces_are_not_compared_past_the_steps_left() {
+    let face = |x: f64, z: f64| {
+        let outline = vec![Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)];
+        Placed {
+            depth: z,
+            side: true,
+            away: false,
+            bounds: polygon_bounds(&outline),
+            member: 0,
+            paints: Paints::Other,
+            outline,
+            plane: Some(DepthPlane { normal: [0.0, 0.0, 1.0], offset: z, center: Point::ZERO, eye: None }),
+        }
+    };
+    let (near, far) = (face(0.0, 3.0), face(5.0, 1.0));
+    let compared = |steps: usize| vectorcraft_three_d::within_geometry_work(steps as u64, || nearer_where_overlapping(&near, &far));
+    assert_eq!(compared(OVERLAP_WORK), Some(true));
+    assert_eq!(compared(OVERLAP_WORK - 1), None);
+}

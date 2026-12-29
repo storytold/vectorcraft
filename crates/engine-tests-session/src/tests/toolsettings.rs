@@ -602,6 +602,21 @@ fn a_parametric_shape_kind_and_its_values_set_together() {
     }
 }
 
+/// Open Slice is kept while another tool is chosen, and a call with a bad value of it sets nothing.
+#[test]
+fn a_parametric_shapes_open_slice_stays_set_across_a_tool_switch() {
+    let mut s = session();
+    select(&mut s, "parametricShape");
+    s.set_tool_option_cmd(&json!({"values": {"kind": "ellipse", "sliceOpen": true}})).unwrap();
+    select(&mut s, "selection");
+    select(&mut s, "parametricShape");
+    assert_eq!(s.tool_options()["sliceOpen"], json!(true));
+    let before = s.tool_options();
+    let e = s.set_tool_option_cmd(&json!({"values": {"width": 40, "sliceOpen": 1}})).unwrap_err();
+    assert!(e.contains("`sliceOpen`"), "{e}");
+    assert_eq!(s.tool_options(), before);
+}
+
 /// The Shape Builder picks colors from the color swatches by default: a fresh session, and saved
 /// preferences that hold other Shape Builder options but no `pickColorFrom`, give `swatches`.
 /// Preferences saved without `toolSettingsVersion` read a saved `artwork` as `swatches` once and
@@ -652,4 +667,76 @@ fn shape_builder_pick_color_from_defaults_to_swatches_and_migrates_a_saved_artwo
         select(&mut later, "shapeBuilder");
         assert_eq!(later.tool_options()["pickColorFrom"], json!("artwork"), "picked after the update: {saved_text}");
     }
+}
+
+/// Display Bitmaps as Anti-aliased Images is off by default (#10712). Preferences saved without
+/// `defaultsVersion` hold the old default, on, whether or not it was chosen, so they read as off
+/// once and are then saved with the version. Turned on after that, it stays on at the next launch
+/// and when another preference changes.
+#[test]
+fn smooth_bitmaps_is_off_by_default_and_a_saved_on_is_turned_off_once() {
+    let load = |saved: Value| {
+        let mut next = session();
+        next.apply_prefs(serde_json::from_value(saved).unwrap());
+        next
+    };
+    let mut fresh = session();
+    assert_eq!(fresh.prefs.to_json()["smoothBitmaps"], json!(false), "a fresh session");
+    fresh.execute("prefs.set", &json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(load(fresh.prefs.to_json()).prefs.smooth_bitmaps, "turned on in a fresh session");
+
+    for saved in [true, false] {
+        let mut prefs = Prefs::default().to_json();
+        prefs["smoothBitmaps"] = json!(saved);
+        prefs["cornerRadius"] = json!(7.0);
+        prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap();
+        let mut next = load(prefs);
+        assert_eq!((next.prefs.smooth_bitmaps, next.prefs.defaults_version), (false, 2), "saved {saved}");
+        assert_eq!(next.prefs.corner_radius, 7.0, "the other preferences are kept");
+
+        next.execute("prefs.set", &json!({"key": "smoothBitmaps", "value": true})).unwrap();
+        next.execute("prefs.set", &json!({"key": "cornerRadius", "value": 9.0})).unwrap();
+        assert!(load(next.prefs.to_json()).prefs.smooth_bitmaps, "turned on after the update, saved {saved}");
+    }
+}
+
+/// Both rows of Appearance of Black are rich black by default. Preferences saved before version 2
+/// of the defaults hold the old default, `accurate`, whether or not it was chosen, so they read as
+/// `rich` once. `accurate` chosen after that stays at the next launch, and the update from version 1
+/// leaves `smoothBitmaps`, which version 1 updated, as it was saved.
+#[test]
+fn appearance_of_black_is_rich_by_default_and_a_saved_accurate_becomes_rich_once() {
+    let load = |saved: Value| {
+        let mut next = session();
+        next.apply_prefs(serde_json::from_value(saved).unwrap());
+        next
+    };
+    let blacks = |s: &Session| (s.prefs.black_on_screen.clone(), s.prefs.black_output.clone());
+    let both = |v: &str| (v.to_string(), v.to_string());
+    assert_eq!(blacks(&session()), both("rich"), "a fresh session");
+
+    for version in [None, Some(1)] {
+        let mut prefs = Prefs::default().to_json();
+        prefs["blackOnScreen"] = json!("accurate");
+        prefs["blackOutput"] = json!("accurate");
+        prefs["smoothBitmaps"] = json!(true);
+        match version {
+            Some(v) => prefs["defaultsVersion"] = json!(v),
+            None => drop(prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap()),
+        }
+        let mut next = load(prefs);
+        assert_eq!((blacks(&next), next.prefs.defaults_version), (both("rich"), 2), "saved with version {version:?}");
+        assert_eq!(next.prefs.smooth_bitmaps, version == Some(1), "saved with version {version:?}");
+
+        for key in ["blackOnScreen", "blackOutput"] {
+            next.execute("prefs.set", &json!({"key": key, "value": "accurate"})).unwrap();
+        }
+        assert_eq!(blacks(&load(next.prefs.to_json())), both("accurate"), "chosen after the update from version {version:?}");
+    }
+
+    let mut newer = Prefs::default().to_json();
+    newer["blackOnScreen"] = json!("accurate");
+    newer["defaultsVersion"] = json!(3);
+    let next = load(newer);
+    assert_eq!((next.prefs.black_on_screen.as_str(), next.prefs.defaults_version), ("accurate", 3), "a newer version is kept");
 }

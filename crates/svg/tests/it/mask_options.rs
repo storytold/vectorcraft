@@ -813,7 +813,8 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
         ("invisible element", 1),
         ("nearly invisible element", 1),
         ("opacity mask", 2),
-        ("filled clipping path", 1),
+        // The mask of the lower element and that of the fill.
+        ("filled clipping path", 2),
         ("single translucent member", 1),
         ("too narrow member", 1),
         ("separate translucent members", 2),
@@ -970,6 +971,27 @@ fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
     pm.fill(resvg::tiny_skia::Color::WHITE);
     resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
     Image { width: w, height: h, rgba: pm.data().to_vec() }
+}
+
+/// The canvas draws the root of a mask's art even when it is hidden, so the file does too, whether it
+/// keeps hidden layers or not.
+#[test]
+fn the_hidden_root_of_a_mask_is_written() {
+    let mut d = masked(true, false);
+    let host = d.layers[0].children().unwrap()[0].id;
+    let mut extras = d.node_mut(host).unwrap().extras_mut();
+    let mask = extras.mask.as_mut().unwrap();
+    mask.art = Node { visible: false, ..Node::clone(&mask.art) }.into();
+    drop(extras);
+    let canvas = render_artboard(&d);
+    for hidden_layers in [false, true] {
+        let svg = export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        let file = resvg_render(&svg, 200, 200);
+        for (x, color) in [(30, [255, 0, 0]), (70, [255, 255, 255])] {
+            assert_eq!(canvas.over_white(x, 50), color, "canvas at {x}");
+            assert_eq!(file.over_white(x, 50), color, "file at {x}: {svg}");
+        }
+    }
 }
 
 /// A symbol with 9-slice guides is written as its placed art, so squeezing an instance one way makes

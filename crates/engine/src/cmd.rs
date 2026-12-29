@@ -9,6 +9,7 @@ mod artboardalign;
 mod assets;
 pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
 pub mod actionstudio;
+pub(crate) use vectorcraft_flatten::names::unique_name;
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -39,10 +40,14 @@ pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
+/// Expand Appearance's error when no object expands because a geometry effect could not be applied in full, for integration tests.
+#[doc(hidden)]
+pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
 pub mod findfiles;
+pub(crate) mod fitted_text;
 pub mod flare;
 pub mod flatten;
 pub mod fontfiles;
@@ -59,7 +64,7 @@ pub mod importmatches;
 mod info;
 pub(crate) mod inline;
 mod interactivity;
-mod intertwine;
+pub(crate) mod intertwine;
 #[cfg(test)]
 pub(crate) use intertwine::expand_intertwines;
 pub mod kinsokusets;
@@ -69,9 +74,11 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub mod paired_pdf;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
+pub mod mockup;
 pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
@@ -120,6 +127,7 @@ pub(crate) mod select;
 pub(crate) mod shaper;
 pub mod shortcutset;
 pub(crate) mod slices;
+pub(crate) mod smooth;
 pub mod spelling;
 mod stroke;
 mod style;
@@ -147,11 +155,12 @@ mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
-mod typemenu;
+pub(crate) mod typemenu;
 pub(crate) mod typepath;
 mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
+pub mod find_replace_art;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -162,8 +171,11 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
+pub(crate) use vectorcraft_color::value::hex_with_alpha;
+pub use vectorcraft_color::value::{color_is_finite, color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+pub(crate) use vectorcraft_engine_base::{bad, str_param};
 
 use crate::{EngineError, Result, Session};
 
@@ -403,6 +415,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(path::specs());
         v.extend(select::specs());
         v.extend(globaledit::specs());
+        v.extend(find_replace_art::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command
@@ -470,6 +483,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
+        v.extend(mockup::specs());
+        v.extend(fitted_text::specs());
         v.extend(prefscmds::specs());
         v.extend(distortcmds::specs());
         v.extend(paint::proxy_specs());
@@ -524,6 +539,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
+        v.extend(paired_pdf::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
         v.extend(shortcutset::specs());
@@ -589,26 +605,10 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 // ---------- param helpers ----------
 
-thread_local! {
-    /// Whether the command running on this thread plays a saved step ([`Session::replaying`]).
-    static SAVED_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with [`given`] reading an explicit null as an omitted value when `saved`, as the readers
-/// below did when steps saved by an older version were recorded, and put the earlier setting back.
-pub(crate) fn reading_saved_step<T>(saved: bool, f: impl FnOnce() -> T) -> T {
-    let outer = SAVED_STEP.replace(saved);
-    let r = f();
-    SAVED_STEP.set(outer);
-    r
-}
-
-/// The value `p` gives for `key`, for the readers below, which take a default or `None` only when
-/// the key is left out: an explicit null is a value of the wrong type, and an error. While a saved
-/// step plays ([`reading_saved_step`]), a null reads as an omitted value.
-fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
-    p.get(key).filter(|v| !(v.is_null() && SAVED_STEP.get()))
-}
+/// Reads the params of a recorded step as playing it does, with a null as an omitted value.
+pub use vectorcraft_engine_base::params::reading_saved_step;
+pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
+use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
 /// so the other command takes its default.
@@ -616,19 +616,8 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
-pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
-    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
-}
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
-}
-/// The number `p` gives for `key`. A missing key or null is "missing number `{key}`"; any other
-/// value, such as `"40"`, is "`{key}` must be a number, not {v}", as [`number_or`] words it.
-pub(crate) fn f64_req(p: &Value, key: &str, cmd: &str) -> Result<f64> {
-    match p.get(key) {
-        None | Some(Value::Null) => Err(bad(cmd, format!("missing number `{key}`"))),
-        Some(v) => v.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a number, not {v}"))),
-    }
 }
 /// The whole number of 0 or more that `p` gives for `key`. A missing key or null is "missing integer
 /// `{key}`"; any other value, such as `"3"`, `2.5`, `-1` or `true`, is "`{key}` must be a whole
@@ -637,14 +626,6 @@ pub(crate) fn u64_req(p: &Value, key: &str, cmd: &str) -> Result<u64> {
     match p.get(key) {
         None | Some(Value::Null) => Err(bad(cmd, format!("missing integer `{key}`"))),
         Some(v) => v.as_u64().ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
-    }
-}
-/// The number `p` gives for `key`, or `default` when `p` leaves it out. Any other value, null and
-/// `"40"` included, is an error: "`{key}` must be a number, not {v}".
-pub(crate) fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
-    match given(p, key) {
-        None => Ok(default),
-        Some(v) => v.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a number, not {v}"))),
     }
 }
 /// Error unless each of `keys` that `p` gives is a number, as [`number_or`] reads them: an
@@ -659,32 +640,12 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
-/// The true or false `p` gives for `key`, or `default` when `p` leaves it out. Any other value,
-/// null and `"false"` included, is an error: "`{key}` must be true or false".
-pub(crate) fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match given(p, key) {
-        None => Ok(default),
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
-    }
-}
 /// Error unless each of `keys` that `p` gives is true or false, as [`switch_or`] reads them.
 pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     for key in keys {
         switch_or(p, key, false, cmd)?;
     }
     Ok(())
-}
-pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
-    p.get(key).and_then(Value::as_str)
-}
-/// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
-/// included, is an error: "`{key}` must be a string".
-pub(crate) fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
-    match given(p, key) {
-        None => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v)),
-        Some(_) => Err(bad(cmd, format!("`{key}` must be a string"))),
-    }
 }
 pub(crate) fn id_param(p: &Value, key: &str) -> Option<NodeId> {
     p.get(key).and_then(Value::as_u64).map(NodeId)
@@ -794,17 +755,6 @@ pub(crate) fn checked_node(s: &Session, value: &Value, command: &str, guides: bo
     }
 }
 
-/// `v` as exactly `N` finite numbers (`[x, y]`, `[x, y, width, height]`…): `None` when it isn't an
-/// array of that length or an entry isn't a number, so nothing malformed is left out or padded.
-pub(crate) fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
-    let a = v.as_array().filter(|a| a.len() == N)?;
-    let mut out = [0.0; N];
-    for (o, n) in out.iter_mut().zip(a) {
-        *o = n.as_f64().filter(|n| n.is_finite())?;
-    }
-    Some(out)
-}
-
 /// `v` as a list of point indices: `None` unless it is an array of non-negative integers, so no
 /// malformed index is dropped or wrapped round.
 pub(crate) fn point_indices(v: &Value) -> Option<Vec<usize>> {
@@ -826,60 +776,6 @@ pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
         c[i] = v.as_f64()?;
     }
     Some(Affine::new(c))
-}
-/// A colour from `"#rrggbb"`, a colour key (`"cmyk 0 100 100 0"`, `"lab 55 60 40"`), `[r,g,b]` (0..1),
-/// `{"c":..,"m":..,"y":..,"k":..}` (percent when any component is above 1, else 0..1), `{"gray":..}` or `{"l":..,"a":..,"b":..}` (CIE Lab: L 0..100, a and b about
-/// −128..127). `None` for a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without the `#`),
-/// and for a color with a component too large to store ([`color_is_finite`]).
-pub fn color_value(v: &Value) -> Option<Color> {
-    given_color(v).filter(color_is_finite)
-}
-
-/// Is every component of `c` finite? A number past `f32::MAX`, such as `{"c": 1e300}`, is stored
-/// as an infinity.
-pub fn color_is_finite(c: &Color) -> bool {
-    match *c {
-        Color::Rgb { r, g, b } | Color::Lab { l: r, a: g, b } => [r, g, b].iter().all(|x| x.is_finite()),
-        Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().all(|x| x.is_finite()),
-        Color::Gray { k } => k.is_finite(),
-    }
-}
-
-/// The color `v` gives, as [`color_value`] reads it, with its components unchecked.
-fn given_color(v: &Value) -> Option<Color> {
-    match v {
-        Value::String(s) if hex_with_alpha(s) => None,
-        // A hex, or a colour key ("cmyk 0 100 100 0", as Recolor Artwork lists colours).
-        Value::String(s) => Color::from_hex(s).or_else(|| vectorcraft_color::recolor::ColorKey::parse(s).map(|k| k.color())),
-        Value::Array(a) if a.len() >= 3 => Some(Color::rgb(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32)),
-        Value::Object(o) => {
-            if let (Some(c), Some(m), Some(y), Some(k)) = (o.get("c"), o.get("m"), o.get("y"), o.get("k")) {
-                // One scale for the whole colour: percent when any component is above 1, else 0..1.
-                // Deciding per component read {c: 18, k: 0.79} as K 79 %.
-                let v = [c.as_f64()?, m.as_f64()?, y.as_f64()?, k.as_f64()?];
-                let scale = if v.iter().any(|x| *x > 1.0) { 100.0 } else { 1.0 };
-                let f = |x: f64| (x / scale) as f32;
-                return Some(Color::cmyk(f(v[0]), f(v[1]), f(v[2]), f(v[3])));
-            }
-            if let Some(g) = o.get("gray") {
-                let g = g.as_f64()?;
-                return Some(Color::gray(if g > 1.0 { g / 100.0 } else { g } as f32));
-            }
-            if let (Some(l), Some(a), Some(b), None) = (o.get("l"), o.get("a"), o.get("b"), o.get("model")) {
-                return Some(Color::lab(l.as_f64()? as f32, a.as_f64()? as f32, b.as_f64()? as f32));
-            }
-            serde_json::from_value(v.clone()).ok()
-        }
-        _ => None,
-    }
-}
-
-/// Is `s` a hex color with an alpha part: eight or four hex digits, with or without the `#`?
-/// [`Color::from_hex`] reads `#rrggbbaa` as `#rrggbb`, without the alpha.
-pub(crate) fn hex_with_alpha(s: &str) -> bool {
-    let s = s.trim();
-    let h = s.strip_prefix('#').unwrap_or(s);
-    matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// The color `p` gives for `key`, read by [`color_value`]: `None` when `p` leaves it out. Any other
@@ -1018,22 +914,20 @@ pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
 }
 
-/// `base` if `taken` doesn't claim it, else the first free "base 2", "base 3", …
-pub(crate) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+/// [`unique_name`] for names given one after another (an import): `next` keeps, per base, the number
+/// after the last one tried, so a run of one name doesn't count up from 2 again for each copy. `fold`
+/// gives the same text for names that `taken` doesn't tell apart: those are counted together. Names
+/// only become taken meanwhile, so the result is the same.
+pub(crate) fn unique_name_from(
+    base: &str,
+    next: &mut std::collections::HashMap<String, usize>,
+    fold: impl Fn(&str) -> String,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
-}
-
-/// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in
-/// any case), the number after the last one tried, so a run of one name doesn't count up from 2
-/// again for each copy. Names only become taken meanwhile, so the result is the same.
-pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<String, usize>, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(base) {
-        return base.to_string();
-    }
-    let i = next.entry(base.to_lowercase()).or_insert(2);
+    let i = next.entry(fold(base)).or_insert(2);
     loop {
         let n = format!("{base} {i}");
         *i += 1;
@@ -1058,23 +952,27 @@ pub(crate) use addons::{
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
 pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
+#[cfg(test)]
+pub(crate) use docinfo::path_metrics_measured;
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
-/// write a resolution and a number of bytes.
-pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
+/// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
+pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+/// How far `object.nudge` moves with its params.
+pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
+pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
-pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
-pub(crate) use paint::{colorized_images, painting_tool_of};
+pub(crate) use paint::{colorized_images, paint_from, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;
@@ -1134,6 +1032,10 @@ pub use patterncmds::selected_repeats;
 /// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
 
+/// The reason Make Repeater gives when no object can be the boundary, and the Create Mode it takes from the
+/// preferences.
+pub use repeater::{REPEATER_BOUNDARY_KINDS, repeater_create_mode};
+
 /// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
 pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 
@@ -1141,7 +1043,11 @@ pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
-pub use effectcmd::{pathfinder_effect_options, validate_effect_params};
+pub use effectcmd::pathfinder_effect_options;
+
+/// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
+/// an effect's `params`.
+pub use effectcmd::{set_new_effect_step_defaults, validate_effect_params};
 
 /// The Attributes panel's state ([`Session::attributes_info`]) and how many recent URLs it keeps.
 pub use attributes::RECENT_URLS;
@@ -1166,10 +1072,8 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 /// An Image Trace made off the UI thread, and what it traced (#3098).
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
-/// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
-pub use buildcmds::{
-    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
-};
+/// The Image Trace setting that saved settings can hold and that has no effect.
+pub use buildcmds::REMOVED_TRACE_SETTING;
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
@@ -1227,8 +1131,9 @@ pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
 pub use variablecmds::utf16_order_without_mark;
 
 /// How the Graph Data window's Import Data and Import Data Sets' `%` columns read a graph data
-/// file: its size limit, its text, its cells and the data `graph.setData` takes from them.
-pub use graph::{MAX_GRAPH_DATA_FILE, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
+/// file: its size limit, its text, its cells (those of a pasted block too) and the data
+/// `graph.setData` takes from them.
+pub use graph::{MAX_GRAPH_DATA_FILE, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
 
 /// The kind of variable that drives an object's content (`variable.setBinding`).
 pub(crate) use variablecmds::content_kind;

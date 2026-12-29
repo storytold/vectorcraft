@@ -1015,7 +1015,9 @@ fn proportional_keeps_an_unselected_object_within_the_canvas() {
     let far = json!({"id": text.0, "anchor": 1, "which": "out", "x": far.x, "y": far.y, "proportional": true});
     refused(&mut s, "text.setPathHandle", far, "would reach past the canvas");
 
-    // 20 pt inside the left edge, the longer incoming handle takes the curve past it.
+    // 20 pt inside the left edge of an infinite canvas, which has no drawing area, the longer incoming handle takes the
+    // curve past it.
+    run(&mut s, "document.setup", json!({"canvas": "infinite"}));
     let limit = s.doc().unwrap().doc.coord_limit();
     let typed = |s: &Session| {
         let vectorcraft_doc::NodeKind::Text(t) = node(s, text).kind else { panic!("text on a path") };

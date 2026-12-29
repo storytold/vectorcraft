@@ -166,6 +166,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
                 bend: None,
                 unturned: Affine::IDENTITY,
                 pivot: Point::new(x, baseline),
+                turn_center: Point::new(x, baseline),
                 carets: Vec::new(),
                 width: advance,
                 width_start: 0.0,
@@ -931,4 +932,167 @@ fn rtl_type_on_a_curve_whose_letters_take_the_line_back_is_arranged_a_bounded_nu
             assert!(end <= each.lines.first().map_or(0, |line| line.end), "{case}: no start longer than the longest that fits");
         }
     }
+}
+
+/// `s` set on `path` from its start.
+fn on_path(s: &str, path: &BezPath) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 20.0, ..Default::default() });
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
+    t
+}
+
+/// Whether the caret `(top, bottom)` crosses the baseline at `at`, square to the direction `angle`.
+fn stands_at((top, bottom): (Point, Point), at: Point, angle: f64) -> bool {
+    let (along, down) = (kurbo::Vec2::new(angle.cos(), angle.sin()), kurbo::Vec2::new(-angle.sin(), angle.cos()));
+    [top - at, bottom - at].iter().all(|v| v.dot(along).abs() < 1e-6) && (top - at).dot(down) < 0.0 && (bottom - at).dot(down) > 0.0
+}
+
+#[test]
+fn a_split_caret_on_a_curve_turns_each_mark_with_its_own_letter() {
+    let s = "abc שלום xyz";
+    let circle = kurbo::Circle::new((0.0, 0.0), 60.0).to_path(0.1);
+    let l = layout(FontDb::global(), &on_path(s, &circle));
+    assert!(!l.overflow);
+    let hebrew = s.find('ש').unwrap()..s.find('ם').unwrap() + 'ם'.len_utf8();
+    let glyph = |byte: usize| l.glyphs.iter().find(|g| g.byte == byte).unwrap();
+    let start = |g: &PositionedGlyph| g.origin;
+    let end = |g: &PositionedGlyph| g.origin + kurbo::Vec2::from_angle(g.angle) * g.advance;
+
+    // Into the Hebrew: after the space before it, and at the right of its first letter.
+    let (space, shin) = (glyph(hebrew.start - 1), glyph(hebrew.start));
+    let (top, bottom, rtl) = alternate_caret_position(&l, hebrew.start).expect("two places");
+    assert!(rtl);
+    assert!(stands_at((top, bottom), end(space), space.angle));
+    assert!(stands_at(caret_position(&l, hebrew.start), end(shin), shin.angle));
+    assert!((space.angle - shin.angle).abs() > 0.1, "setup: the curve turns between the marks");
+
+    // Out of it: at the left of its last letter, and before the space after it.
+    let (mem, space) = (glyph(hebrew.end - 'ם'.len_utf8()), glyph(hebrew.end));
+    let (top, bottom, rtl) = alternate_caret_position(&l, hebrew.end).expect("two places");
+    assert!(!rtl);
+    assert!(stands_at((top, bottom), start(mem), mem.angle));
+    assert!(stands_at(caret_position(&l, hebrew.end), start(space), space.angle));
+
+    for byte in [0, 1, hebrew.start + 'ש'.len_utf8(), s.len()] {
+        assert!(alternate_caret_position(&l, byte).is_none(), "one place at {byte}");
+    }
+}
+
+#[test]
+fn a_split_caret_mark_can_stand_past_the_end_of_the_path() {
+    // Set right to left, the Latin word comes last along the path.
+    let s = "abcשלום";
+    let arc = |sweep: f64| kurbo::Arc::new((0.0, 0.0), (60.0, 60.0), 0.0, sweep, 0.0).to_path(0.01);
+    let set = |sweep: f64| {
+        let mut t = on_path(s, &arc(sweep));
+        t.para.direction = Some(ParaDirection::RightToLeft);
+        // Letters closed up round the outside of the curve: the last one reaches past its step.
+        t.path_spacing = 15.0;
+        layout(FontDb::global(), &t)
+    };
+    let (taken, _) = set(4.0).path_fill.unwrap();
+    let sweep = (taken + 0.5) / 60.0;
+    let l = set(sweep);
+    assert!(!l.overflow, "setup: the whole text fits");
+    let c = l.glyphs.iter().find(|g| g.byte == 2).unwrap();
+    let edge = c.origin + kurbo::Vec2::from_angle(c.angle) * c.advance;
+    let (finish, onward) = (Point::new(60.0 * sweep.cos(), 60.0 * sweep.sin()), kurbo::Vec2::new(-sweep.sin(), sweep.cos()));
+    assert!((edge - finish).dot(onward) > 0.0, "setup: the last letter ends past the path");
+
+    let (top, bottom, rtl) = alternate_caret_position(&l, 3).expect("two places");
+    assert!(rtl);
+    assert!(stands_at((top, bottom), edge, c.angle));
+}
+
+#[test]
+fn a_split_caret_needs_both_letters_on_the_path() {
+    let s = "abc שלום";
+    let boundary = s.find('ש').unwrap();
+    let line = |len: f64| kurbo::Line::new((0.0, 0.0), (len, 0.0)).to_path(0.1);
+    let l = layout(FontDb::global(), &on_path(s, &line(400.0)));
+    assert!(alternate_caret_position(&l, boundary).is_some());
+    let shin = l.glyphs.iter().find(|g| g.byte == boundary).unwrap();
+    let latin: f64 = l.glyphs.iter().filter(|g| g.byte < boundary).map(|g| g.advance).sum();
+    let l = layout(FontDb::global(), &on_path(s, &line(latin + shin.advance * 0.5)));
+    assert!(l.overflow && !l.glyphs.is_empty(), "setup: some of the text fits");
+    assert!(l.glyphs.iter().all(|g| g.byte < boundary), "setup: only the Latin fits");
+    assert!(alternate_caret_position(&l, boundary).is_none());
+}
+
+/// Two marks that meet at their tops but lean apart, as at a sharp corner of the path, are two places.
+#[test]
+fn split_caret_marks_that_share_only_their_tops_both_show() {
+    let s = "abc שלום";
+    let boundary = s.find('ש').unwrap();
+    let mut l = layout(FontDb::global(), &on_path(s, &kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1)));
+    let (top, bottom) = caret_position(&l, boundary);
+    let ascent = l.lines[0].ascent;
+    // Turn the space before the Hebrew to run down the page, its end where its mark's top meets the caret's.
+    let space = l.glyphs.iter_mut().find(|g| g.byte == boundary - 1).unwrap();
+    space.angle = std::f64::consts::FRAC_PI_2;
+    let edge = top - kurbo::Vec2::new(ascent, 0.0);
+    space.origin = edge - kurbo::Vec2::new(0.0, space.advance);
+
+    let (other_top, other_bottom, rtl) = alternate_caret_position(&l, boundary).expect("two places");
+    assert!(rtl);
+    assert!((other_top - top).hypot() < 1e-9, "setup: the tops meet");
+    assert!((other_bottom - bottom).hypot() > 1.0);
+    assert!(stands_at((other_top, other_bottom), edge, std::f64::consts::FRAC_PI_2));
+}
+
+/// Type that starts before its open path hides the letters there: a hidden letter on either side of
+/// the boundary leaves the caret one place, and a letter with one glyph of several hidden still counts.
+#[test]
+fn a_split_caret_has_no_mark_at_a_letter_hidden_before_the_path() {
+    use vectorcraft_doc::Justify;
+    let s = "abc שלום";
+    // Set left to right the Latin and its space come first along the path, right to left the Hebrew and the space.
+    for (direction, boundary) in [(ParaDirection::LeftToRight, s.find('ש').unwrap()), (ParaDirection::RightToLeft, 3)] {
+        let set = |start: f64| {
+            let mut t = on_path(s, &kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1));
+            t.para.direction = Some(direction);
+            t.para.justify = Justify::Left;
+            let TextKind::OnPath { start: from, .. } = &mut t.kind else { panic!("type on a path") };
+            *from = start;
+            layout(FontDb::global(), &t)
+        };
+        let shown = |l: &TextLayout, byte: usize| l.glyphs.iter().any(|g| g.byte <= byte && byte < g.byte + g.len && !g.off_path);
+        let mut l = set(0.0);
+        assert!(alternate_caret_position(&l, boundary).is_some(), "{direction:?}: setup, both letters show");
+
+        let i = l.glyphs.iter().position(|g| g.byte + g.len == boundary).unwrap();
+        let mut hidden = l.glyphs[i].clone();
+        (hidden.advance, hidden.width, hidden.off_path) = (0.0, 0.0, true);
+        let whole = alternate_caret_position(&l, boundary);
+        l.glyphs.insert(i, hidden);
+        l.lines[0].glyph_end += 1;
+        assert_eq!(alternate_caret_position(&l, boundary), whole, "{direction:?}: a letter partly hidden");
+
+        let l = set(0.0);
+        let edge = l.glyphs.iter().filter(|g| if boundary == 3 { g.byte >= 3 } else { g.byte < boundary }).map(|g| g.origin.x + g.advance);
+        let l = set(-edge.fold(0.0, f64::max) / 400.0);
+        assert_ne!(shown(&l, boundary - 1), shown(&l, boundary), "{direction:?}: setup, one side is hidden");
+        assert_eq!(alternate_caret_position(&l, boundary), None, "{direction:?}");
+    }
+}
+
+/// A mark in a cluster of its own letter (a Hebrew point, which comes before the letter in visual
+/// order and takes no room) moves neither mark of the caret off the letter's edges.
+#[test]
+fn a_caret_on_a_path_measures_a_letter_with_its_marks() {
+    let s = "abc ש xyz";
+    let circle = kurbo::Circle::new((0.0, 0.0), 60.0).to_path(0.1);
+    let mut l = layout(FontDb::global(), &on_path(s, &circle));
+    let shin = s.find('ש').unwrap();
+    let after = shin + 'ש'.len_utf8();
+    let carets =
+        |l: &TextLayout| (caret_position(l, shin), alternate_caret_position(l, shin), caret_position(l, after), alternate_caret_position(l, after));
+    let plain = carets(&l);
+    assert!(plain.1.is_some() && plain.3.is_some(), "setup: a split caret on both sides");
+    let i = l.glyphs.iter().position(|g| g.byte == shin).unwrap();
+    let mut point = l.glyphs[i].clone();
+    (point.advance, point.width) = (0.0, 0.0);
+    l.glyphs.insert(i, point);
+    l.lines[0].glyph_end += 1;
+    assert_eq!(carets(&l), plain);
 }

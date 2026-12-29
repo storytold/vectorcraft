@@ -28,8 +28,9 @@ fn joined_at(n: &Node, depth: usize) -> Option<Node> {
         return None;
     }
     let mut out: Option<Node> = None;
-    for (index, c) in n.children()?.iter().enumerate().skip(usize::from(n.clips())) {
-        if !c.visible {
+    let clip = n.clipping_path_index();
+    for (index, c) in n.children()?.iter().enumerate() {
+        if !c.visible || Some(index) == clip {
             continue;
         }
         let Some(one) = joined_at(c, depth + 1) else { continue };
@@ -114,8 +115,8 @@ fn outline_of(c: &Node) -> Vec<SubPath> {
             }
             return;
         }
-        let children = c.children().map(Vec::as_slice).unwrap_or_default();
-        let shown = if c.clips() { children.get(..1).unwrap_or_default() } else { children };
+        let clip = c.clipping_path().map(std::slice::from_ref);
+        let shown = clip.or_else(|| c.children().map(Vec::as_slice)).unwrap_or_default();
         shown.iter().for_each(|c| add(c, out));
     }
     let mut out = vec![];

@@ -15,7 +15,8 @@ use craft::ui::runtime::env::UnitKind;
 use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::CENTER;
 
-use super::{form, host, tool_options};
+use super::tool_options::{self, ToolRows};
+use super::{form, host};
 use crate::VectorcraftApp;
 
 /// The dialog kind of Objects on Path Tool Options.
@@ -40,11 +41,14 @@ fn params() -> Vec<Param> {
     ]
 }
 
+/// The tool's option rows with their current values.
+pub fn rows(app: &VectorcraftApp) -> ToolRows {
+    ToolRows::of(app, TOOL, params())
+}
+
 /// Open the tool's options with their current values.
 pub fn open(app: &mut VectorcraftApp) -> Value {
-    let params = params();
-    let options = app.session().tool_options_of(TOOL);
-    let fields = options.as_object().map(|m| form::fields_of(&params, m)).unwrap_or_default();
+    let ToolRows { params, fields, .. } = rows(app);
     let (title, shown) = (tool_options::title(TOOL), params.clone());
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| tool_options::set_options(app, TOOL, form::json_of(&params, &result.fields));
     let opened = app.ui_ctx().and_then(|ctx| {
