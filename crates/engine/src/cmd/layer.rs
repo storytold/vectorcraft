@@ -962,6 +962,7 @@ fn draws_without(n: &Node, moved: &HashSet<NodeId>) -> bool {
         }
         match &n.kind {
             // A lone anchor draws nothing, so each subpath with a segment is measured alone.
+            // test-lint: allow uncut-outline only paths that are in no clip group are measured
             NodeKind::Path { .. } | NodeKind::Compound { .. } => node_outline(n).is_some_and(|(path, _)| {
                 let mut lines = path.subpaths.into_iter().filter(|sp| sp.segment_count() > 0);
                 lines.any(|sp| PathData::new(vec![sp]).bounds().is_some_and(|b| b.width().max(b.height()) >= 1.0))

@@ -1601,6 +1601,25 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
     assert!(error.contains("none move"), "{error}");
 }
 
+#[test]
+fn nudge_refuses_invalid_distances_without_moving_art() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    for (key, params) in [
+        ("gridDelta", json!({"gridDelta": [1, 2, 3]})),
+        ("gridDelta", json!({"gridDelta": [1, "2"]})),
+        ("dx", json!({"dx": "1", "dy": 2})),
+        ("big", json!({"gridDelta": [1, 2], "big": "true"})),
+        ("fine", json!({"gridDelta": [1, 2], "fine": "true"})),
+        ("interpolate", json!({"gridDelta": [1, 2], "interpolate": "true"})),
+    ] {
+        let error = s.execute("object.nudge", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{params}: {error}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{params}");
+    }
+}
+
 /// An arrow key with the tool's own companions, as the canvas sends it.
 fn nudge(s: &mut Session, dx: f64) {
     let mut p = json!({"dx": dx, "dy": 0});

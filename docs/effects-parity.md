@@ -44,9 +44,11 @@ The catalogue counts above describe named menu entries. By depth, in the scored 
 | SVG Filters | Apply SVG Filter… and the filter list | 1/1 | The submenu lists 14 default filters and then the document's own; the public page names no default set, so the set, names and values are VectorCraft's own, and a default is copied into the document when it is applied or edited. A filter that is the object's last effect is written to SVG as a `<filter>` element; otherwise SVG export draws the object as an image. A filter on a turned, skewed or unevenly scaled object in an imported SVG is kept and runs in that object's user space, and SVG export writes it back under the same transform. A blur or drop shadow that blurs more in one direction than another in the document (two different standard deviations, or one in a skewed or unevenly scaled user space) is kept as this effect rather than opened as an even Gaussian Blur or Drop Shadow |
 | Warp | Arc, Arc Lower, Arc Upper, Arch, Bulge, Shell Lower, Shell Upper, Flag, Wave, Fish, Rise, Fisheye, Inflate, Squeeze, Twist | 15/15 | each style bends the bounds as one Bézier patch (`version` 1), so Arc's edges are cubic curves close to concentric arcs; warps saved without a version keep the earlier map, where Arc is a circular arc in the object's own proportions (#1578); `strokeBounds` measures a path with its strokes, for Twist too, and `.ai` import sets it where the stored look was made that way |
 
-Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image lowers
-its resolution, PDF export warns once per object with the requested and the lowest achieved ppi
-(`crates/engine/src/tests/pdfraster.rs`).
+Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image, or the
+32,768 pixel limit on each of its sides, lowers its resolution, PDF export warns once per object with
+that limit and the requested and the achieved ppi of the image reduced the most. The requested ppi is
+the document's, or that of a finer Rasterize effect
+(`crates/engine-tests-files/src/tests/pdfraster.rs`).
 
 ## Photoshop effects
 
