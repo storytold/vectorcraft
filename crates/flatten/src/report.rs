@@ -874,6 +874,35 @@ fn a_cropped_group_is_measured_with_only_the_shadow_it_draws() {
     assert_eq!(edges(&outer), [-10.0, -30.0, 70.0, 70.0]);
 }
 
+/// A group whose Transform effect makes 9 copies of its square, each 10 pt further right, beside a path made
+/// into a guide. With no room for the copies the box is that of the square alone.
+#[cfg(test)]
+#[test]
+fn a_group_past_the_copy_limit_is_measured_without_its_effects_and_guides() {
+    let doc = Document::new(200.0, 200.0);
+    let shape = |id, width| {
+        let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, width, 10.0));
+        Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let mut guide_path = shape(2, 150.0);
+    let NodeKind::Path { guide, .. } = &mut guide_path.kind else { panic!("a path") };
+    *guide = true;
+    let mut group = Node::group(NodeId(3), vec![Arc::new(shape(1, 10.0)), Arc::new(guide_path)]);
+    let params = json!({"moveH": 10, "copies": 9});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let symbols = doc.symbol_boxes();
+    let width = |mut room: usize| {
+        let mut measured = None;
+        // The box is there also when the copies do not fit, which gives `None` here.
+        let _ = vectorcraft_doc::live::with_placement_work(&mut room, || {
+            measured = drawn_box(&symbols, &group);
+            ((), 0)
+        });
+        (measured.unwrap().width() * 1000.0).round() / 1000.0
+    };
+    assert_eq!([width(1000), width(5)], [100.0, 10.0]);
+}
+
 /// Trap keeps the inner group, whose Transform moves the bounds and highlight of its stroked member.
 #[cfg(test)]
 #[test]

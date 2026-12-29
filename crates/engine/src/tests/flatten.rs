@@ -848,7 +848,8 @@ fn a_preview_measures_art_without_the_guides_in_it() {
 }
 
 /// Flattening for a file without transparency leaves out the art of a top layer at 0% opacity, with a fill
-/// of the layer or without, and keeps the type below it as type.
+/// of the layer or without, and keeps the type below it as type. The hidden object and the ruler guide of the
+/// layer stay.
 #[test]
 fn a_layer_at_no_opacity_leaves_the_type_below_it_in_a_file_without_transparency() {
     let _settings = settings_lock();
@@ -856,9 +857,15 @@ fn a_layer_at_no_opacity_leaves_the_type_below_it_in_a_file_without_transparency
         let mut s = session();
         let text = run(&mut s, "text.create", json!({"x": 20, "y": 80, "text": "Hi", "size": 48}))["id"].as_u64().unwrap();
         let red = rect(&mut s, 10.0, 30.0, 100.0, 80.0, "#ff0000");
-        let layer = move_to_layer_above(&mut s, &[red]);
+        let hidden = rect(&mut s, 10.0, 30.0, 50.0, 80.0, "#20a040");
+        let layer = move_to_layer_above(&mut s, &[red, hidden]);
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let guide = NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None };
+        let guide = Node::new(doc.alloc_id(), guide);
+        doc.node_mut(NodeId(hidden)).unwrap().visible = false;
+        let kept = [NodeId(hidden), guide.id];
         let above = doc.node_mut(layer).unwrap();
+        above.children_mut().unwrap().push(std::sync::Arc::new(guide));
         above.opacity = 0.0;
         if filled {
             above.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0).into();
@@ -867,9 +874,42 @@ fn a_layer_at_no_opacity_leaves_the_type_below_it_in_a_file_without_transparency
         let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
         let transparent: Vec<_> = flat.layers.iter().map(|l| l.shows_transparency()).collect();
         assert_eq!(transparent, [false, false], "filled {filled}: the file has no transparency");
-        assert!(flat.node(NodeId(red)).is_none(), "filled {filled}: the art of the layer is left out");
+        let left: Vec<_> = flat.layers[1].children().unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(left, kept, "filled {filled}: the layer keeps only its hidden object and its ruler guide");
         let below = flat.node(NodeId(text)).map(|n| matches!(n.kind, NodeKind::Text(_)));
         assert_eq!(below, Some(true), "filled {filled}: the type stays type");
+    }
+}
+
+/// When Knockout Group is on for the page, the art of a top layer at 0% opacity removes the art below it. A
+/// flattening for a file without transparency draws that hole as the canvas does. When it is off, the art
+/// below stays whole.
+#[test]
+fn a_layer_at_no_opacity_leaves_a_hole_in_the_art_below_it_on_a_knockout_page() {
+    let _settings = settings_lock();
+    for knockout in [false, true] {
+        let mut s = session();
+        let blue = rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0000ff");
+        let red = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ff0000");
+        let layer = move_to_layer_above(&mut s, &[red]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(layer).unwrap().opacity = 0.0;
+        doc.page_knockout = knockout;
+        let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
+        assert_eq!(flat.node(NodeId(blue)).is_some(), !knockout, "knockout {knockout}: whether the art below stays as it is");
+        let flat = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        let inside = if knockout { [255, 255, 255] } else { [0, 0, 255] };
+        for (what, shown) in [("canvas", picture(&s)), ("file", flat)] {
+            // A channel within 2/255 of either end counts as that end.
+            let snapped = |v: u8| match v {
+                0..=2 => 0,
+                253.. => 255,
+                v => v,
+            };
+            let colors = [Point::new(80.5, 80.5), Point::new(20.5, 20.5)].map(|p| pixel(&shown, p).map(snapped));
+            assert_eq!(colors, [inside, [0, 0, 255]], "knockout {knockout}, {what}: under the layer, beside it");
+        }
     }
 }
 
