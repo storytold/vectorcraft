@@ -12472,7 +12472,9 @@ ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke
 images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of
 an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
 opacity. When one of them covers other art of the same stroke or tiles, every one there that is not set to overprint
-itself knocks out.
+itself knocks out. Gradients and meshes with a spot color that is not set to overprint itself knock out there too: they set
+every process plate beside their spot inks, with a warning, or are written in process colors where one DeviceN color space
+can't hold those inks and in a PDF/A file.
 A gradient with a spot color along a stroke is written in process colors where the stroke has no
 spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
 warning. Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK

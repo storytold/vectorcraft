@@ -256,7 +256,8 @@ pub(crate) struct Exporter<'a> {
     gradients_in_group: bool,
     /// Whether a gradient or mesh of the brush art or pattern tiles being drawn covers earlier art of
     /// them ([`Self::gradient_covers_pieces`], [`Self::gradient_covers_tiles`]): those that do not
-    /// overprint on their own warn and are not written in their inks alone.
+    /// overprint on their own warn and set every process plate, beside their spot inks
+    /// ([`Self::covers_art`]).
     gradients_cover: bool,
     /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices, or the mesh
     /// being drawn in flat pieces, uses: a slice or piece that lacks one of them knocks it out, as the
