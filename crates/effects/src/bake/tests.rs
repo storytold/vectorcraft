@@ -8662,13 +8662,34 @@ fn brush_art_of_all_strokes_shares_one_limit() {
     // The same square with other effects is another stroke.
     let other = baker.bake(&d, vec![copied_square(0, 60)]).iter().map(Node::count).sum::<usize>();
     let untouched = baker.bake(&d, plain());
+    let lost_here = art_left_out();
+    let mut e = d.clone();
+    e.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(copied_square(910, 1)) });
+    let elsewhere = baker.bake(&e, square(60.0)).iter().map(Node::count).sum::<usize>();
+    assert_eq!(art_left_out() - lost_here, 1);
     made::LIMIT.set(before);
     assert!(counts[0] > 50, "{counts:?}");
     assert_eq!(counts, [counts[0], counts[0], 1, counts[0]], "only the copies of the second stroke don't fit");
     assert_eq!(measured, [counts[0]; 2], "measuring takes nothing");
     assert_eq!(other, 1, "the copies of the other effect don't fit");
-    assert_eq!(art_left_out() - lost, 2, "the two strokes that didn't fit");
+    assert_eq!(art_left_out() - lost, 3, "the strokes that didn't fit");
+    assert_eq!(elsewhere, 1, "another document shares the limit");
     assert_eq!(untouched, plain());
+}
+
+/// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it
+/// adds to it.
+#[test]
+fn measuring_brush_art_counts_no_lost_blend_steps() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let shape = |id: u64, x: f64| ring(id, x, vectorcraft_doc::ShapeMode::Subtract, blue);
+    let pieces = || vec![three_steps(&shape(820, 0.0), &shape(830, 200.0))];
+    let (d, baker) = (doc_with(copied_square(900, 1)), BrushArtBaker::default());
+    let before = blend_steps_left_out();
+    with_repeater_allowance(0, || baker.measure(&d, pieces()));
+    assert_eq!(blend_steps_left_out(), before);
+    with_repeater_allowance(0, || baker.bake(&d, pieces()));
+    assert_eq!(blend_steps_left_out(), before + 1);
 }
 
 /// Strokes whose art lies elsewhere count apart toward the limits, whatever the art is made of.

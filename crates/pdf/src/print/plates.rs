@@ -4568,31 +4568,37 @@ mod mask_tests {
 
     /// The effects in a brush's art apply in its own colors, before the pieces take the ink of a plate: a red
     /// stamp that Hue/Saturation turns green prints the inks that the same pieces print as objects, also when
-    /// the stamp is a symbol, with the effect in its art or on the instance that the brush holds.
+    /// the stamp is a symbol, with the effect in its art, on the instance that the brush holds or on a group
+    /// around it. So does a stamp that Transform makes larger.
     #[test]
     fn effects_in_brush_art_apply_before_the_plate() {
         use craft_geom::{Affine, Rect, shapes};
         use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
         use vectorcraft_doc::NodeId;
 
-        let hue =
-            |degrees: f64| vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": degrees}), visible: true };
-        let stamp = |degrees: f64| {
+        let green = ("adjust.hueSaturation", serde_json::json!({"hue": 120.0}));
+        let larger = ("distort.transform", serde_json::json!({"scaleH": 150.0, "scaleV": 150.0}));
+        let stamp = |effect: Option<&(&str, serde_json::Value)>| {
             let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0);
             let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red);
-            n.appearance.effects = vec![hue(degrees)];
+            n.appearance.effects =
+                effect.map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).into_iter().collect();
             n
         };
-        let cases = [("a path", false), ("a symbol", false), ("an instance", false), ("a symbol", true), ("an instance", true)];
-        for (effect_on, discard_white) in cases {
-            let made = |degrees: f64| {
+        let places = ["a path", "a symbol", "an instance", "a group"];
+        let cases = [&green, &larger].into_iter().flat_map(|fx| places.into_iter().flat_map(move |on| [false, true].map(|white| (fx, on, white))));
+        for (effect, effect_on, discard_white) in cases {
+            let made = |effect: Option<&(&str, serde_json::Value)>| {
                 let mut brushed = Document::new(100.0, 60.0);
                 brushed.setup.discard_white_overprint = discard_white;
-                let mut art = stamp(degrees);
+                let mut art = stamp(effect);
                 if effect_on != "a path" {
-                    let effects = if effect_on == "an instance" { std::mem::take(&mut art.appearance.effects) } else { vec![] };
+                    let effects = if effect_on == "a symbol" { vec![] } else { std::mem::take(&mut art.appearance.effects) };
                     brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
                     art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+                    if effect_on == "a group" {
+                        art = Node::group(NodeId(0), vec![Arc::new(art)]);
+                    }
                     art.appearance.effects = effects;
                 }
                 let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
@@ -4609,15 +4615,17 @@ mod mask_tests {
                 vectorcraft_brush::store(&mut brushed, &[brush]);
                 (brushed, objects)
             };
-            // The gray that each plate prints in the middle of a stamp.
+            // The gray that each plate prints in the middle of a stamp and where only a larger one reaches.
             let inks = |d: &Document| {
-                ["Cyan", "Magenta", "Yellow"]
-                    .map(|ink| vectorcraft_testkit::raster::render_artboard(&printed_plate(d, process_plate(ink))).over_white(50, 30))
+                ["Cyan", "Magenta", "Yellow"].map(|ink| {
+                    let plate = vectorcraft_testkit::raster::render_artboard(&printed_plate(d, process_plate(ink)));
+                    [30, 43].map(|y| plate.over_white(50, y))
+                })
             };
-            let (brushed, objects) = made(120.0);
-            let what = format!("{effect_on}, Discard White Overprint {discard_white}");
+            let (brushed, objects) = made(Some(effect));
+            let what = format!("{} on {effect_on}, Discard White Overprint {discard_white}", effect.0);
             assert_eq!(inks(&brushed), inks(&objects), "{what}");
-            assert_ne!(inks(&brushed), inks(&made(0.0).0), "the green stamp prints other inks than the red one: {what}");
+            assert_ne!(inks(&brushed), inks(&made(None).0), "the stamp prints other inks without the effect: {what}");
         }
     }
 

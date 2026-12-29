@@ -125,6 +125,8 @@ pub(crate) struct BrushCache {
     /// validated for before them: one frame draws the document and its copy with the resources of
     /// the placed files read ([`Renderer::with_placed_resources`]) by turns.
     definitions: [Arc<Definitions>; 2],
+    /// Applies the effects in the art drawn on a print plate, with one limit for the frame of this stamp.
+    plate_effects: (u64, crate::effects::BrushArtBaker),
     /// Brush art per stroke and path.
     pub(crate) entries: FrameCache<BrushKey, Entry>,
     /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
@@ -153,6 +155,7 @@ impl Default for BrushCache {
             plugins: false,
             placed: false,
             definitions: Default::default(),
+            plate_effects: Default::default(),
             entries: FrameCache::new(lru::made_budget(lru::BRUSH_BUDGET), 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
@@ -285,6 +288,7 @@ impl BrushCache {
     /// one checked last.
     pub(crate) fn forget_document(&mut self) {
         self.checked = (u64::MAX, 0);
+        self.plate_effects = Default::default();
     }
 }
 
@@ -617,7 +621,10 @@ impl Renderer {
         let (pieces, kept, blend) = if let Some(plate) = f.brush_plate {
             let Some((brush, st)) = self.stroke_brush(f, st) else { return false };
             // The effects in the art apply in its own colors, before it takes the plate's ink.
-            let baker = crate::effects::BrushArtBaker::default();
+            if self.brushes.plate_effects.0 != self.stamp {
+                self.brushes.plate_effects = (self.stamp, Default::default());
+            }
+            let baker = &self.brushes.plate_effects.1;
             let effects = |pieces| baker.bake(f.doc, pieces);
             let mut used = 0;
             let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);

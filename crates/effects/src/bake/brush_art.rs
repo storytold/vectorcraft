@@ -29,6 +29,9 @@ pub struct BrushArtBaker {
 struct State {
     /// The document without its layers and brushes, to bake the pieces in, with the images made so far.
     doc: Document,
+    /// What tells the document that `doc` was made of ([`Self::is_of`]): its symbols' art, how many images
+    /// it had and its print plate.
+    of: (Vec<Arc<Node>>, usize, Option<vectorcraft_doc::BrushPlate>),
     /// The symbols whose art needs baking, or shows one that does.
     symbols: HashSet<String>,
     left: Left,
@@ -62,9 +65,10 @@ impl BrushArtBaker {
 
     /// `pieces`, the art a brush draws along a stroke of `doc`, with their live effects applied where they
     /// lie, as the canvas draws them. Raster effects stay for the writer. `doc` is the baked document that
-    /// the writer writes, the same one in each call. On its print plate ([`Document::brush_plate`]) the pieces
-    /// still have the colors of their art, and so has what this makes of them. Pieces past the limits stay as
-    /// they are and count for the export's warning ([`super::art_left_out`]).
+    /// the writer writes, the same one in each call: another one is copied, and has what is left of the
+    /// limits. On its print plate ([`Document::brush_plate`]) the pieces still have the colors of their art,
+    /// and so has what this makes of them. Pieces past the limits stay as they are and count for the export's
+    /// warning ([`super::art_left_out`]).
     pub fn bake(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
         self.baked(doc, pieces, true)
     }
@@ -85,6 +89,9 @@ impl BrushArtBaker {
             return pieces;
         }
         let mut state = self.state.borrow_mut();
+        if let Some(old) = state.take_if(|state| !state.is_of(doc)) {
+            *state = Some(State { left: old.left, before: old.before, ..State::of(doc) });
+        }
         let state = state.get_or_insert_with(|| State::of(doc));
         let rest = state.left;
         let stroke = key(&pieces);
@@ -126,10 +133,18 @@ impl State {
         }
         Self {
             symbols: drawn_symbols(&scratch, WRITTEN),
+            of: (doc.symbols.iter().map(|s| s.art.clone()).collect(), doc.images.len(), doc.brush_plate.clone()),
             doc: scratch,
             left: Left { art: ArtAllowance::new(vectorcraft_doc::live::max_generated()), symbol_nodes: vectorcraft_doc::MAX_SYMBOL_NODES },
             before: HashMap::new(),
         }
+    }
+
+    /// Was this made of `doc`, or of a copy of it that draws the same symbols and images?
+    fn is_of(&self, doc: &Document) -> bool {
+        let (arts, images, plate) = &self.of;
+        let same = |(art, s): (&Arc<Node>, &vectorcraft_doc::Symbol)| Arc::ptr_eq(art, &s.art);
+        arts.len() == doc.symbols.len() && arts.iter().zip(&doc.symbols).all(same) && *images == doc.images.len() && *plate == doc.brush_plate
     }
 
     /// Does `piece` show a symbol whose art needs baking, or have an opacity mask with such art? Only

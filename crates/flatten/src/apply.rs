@@ -425,6 +425,7 @@ fn plan_noting(
     note_regions: Option<&[Rect]>,
     preserve_source_order: bool,
 ) -> Result<Plan> {
+    let _brushes = crate::outline::OneBrushLimit::hold();
     // Colorized images Preserve Overprints keeps, found among the objects themselves: art drawn
     // from elsewhere (symbols, placed documents) stays transparency.
     let white = vectorcraft_doc::overprint::DiscardWhite::of(src);
@@ -4009,6 +4010,7 @@ pub(super) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
 
 /// [`expand_transparent_tile_images`], with the groups that hold the tiles.
 pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<ExpandedTiles>> {
+    let _brushes = crate::outline::OneBrushLimit::hold();
     if !has_transparent_tile_images(doc, o) {
         return Ok(None);
     }
@@ -4043,6 +4045,7 @@ pub fn flatten_document_noting_undecoded(
     pages: Option<&[Rect]>,
     art: Option<&mut FlattenedArt>,
 ) -> Result<(Option<Document>, OutputNotes)> {
+    let _brushes = crate::outline::OneBrushLimit::hold();
     let expanded = expand_tiles_noting(doc, o)?;
     let mut notes = OutputNotes::default();
     let none = HashSet::new();
@@ -4663,6 +4666,7 @@ pub fn mask_drops_on<'a>(
 /// Whole-document flattening with outline failures and the gradient and page-specific undecoded-image notes
 /// restricted to output pages.
 pub fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
+    let _brushes = crate::outline::OneBrushLimit::hold();
     let expanded = expand_tiles_noting(doc, o)?;
     let (flat, notes) = flatten_source_noting_in(doc, expanded.as_ref(), o, regions)?;
     Ok((flat.or(expanded.map(|e| e.doc)), notes))
@@ -5250,6 +5254,7 @@ fn flatten_expanded_with(
     note_regions: Option<&[Rect]>,
     art: Option<&mut FlattenedArt>,
 ) -> Result<Option<Document>> {
+    let _brushes = crate::outline::OneBrushLimit::hold();
     // Template layers are not written, but regions made from one and the objects around it would be.
     // The symbol boxes that place other art stay, since the flattened document is written.
     let doc = &*doc.without_template_layers_for_output();
