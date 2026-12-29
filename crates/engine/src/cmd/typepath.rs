@@ -252,7 +252,9 @@ pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnM
         && s.active().and_then(|st| st.doc.node(id)).is_some_and(|n| stored_items(n).iter().any(|it| it.is_fill()))
     {
         rows_changed(s);
+        let before = s.active_appearance_item.clone();
         s.reactivate_appearance_item(index + 1);
+        s.remember_preview_appearance_remap(before);
     }
     Ok(changed)
 }
