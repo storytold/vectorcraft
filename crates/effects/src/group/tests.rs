@@ -11014,6 +11014,76 @@ fn a_distorted_image_in_a_group_with_an_effect_adds_no_shape() {
     assert!(!want.is_empty() && same(&got, &want), "compound shape: {got:?}, without the image {want:?}");
 }
 
+/// An image that a Warp effect of its group bends adds no shape either, distorted or not, also with the
+/// hook that the app gives: the pieces it is cut into are not shapes. The square covers the image, so
+/// the effect bends it alike with and without the image.
+#[test]
+fn a_warped_image_in_a_group_adds_no_shape() {
+    let doc = Document::new(100.0, 100.0);
+    let app_hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(-10.0, -10.0, 60.0, 50.0)), look));
+    let arc = |members| with_effect(Node::group(NodeId(40), members), effect("warp.arc", serde_json::json!({"bend": 50})));
+    let plain = crate::tests::warp_test_image(3);
+    let without = arc(vec![square.clone()]);
+    for image in [plain.clone(), crate::tests::distorted_warp_test_image(3)] {
+        let with = arc(vec![square.clone(), image.clone()]);
+        for hook in [None, Some(&app_hook as OutlineHook)] {
+            let boxes = |n: &Node| member_leaves(Some(&doc), n, hook).iter().map(|l| l.geometric_bounds().unwrap()).collect::<Vec<_>>();
+            let what = format!("distorted: {}, hook: {}", image.is_distorted_image(), hook.is_some());
+            assert_eq!(boxes(&with), boxes(&without), "{what}");
+            assert_eq!(boxes(&with).len(), 1, "{what}");
+        }
+    }
+
+    // The pieces that the group draws show no shape, and are still part of the region in a clipping path.
+    let drawn = evaluate_container(Some(&doc), &arc(vec![plain])).unwrap();
+    let mut pieces = 0;
+    drawn.walk(&mut |c| pieces += usize::from(c.warp_piece_image().is_some()));
+    assert!(pieces > 0);
+    let shows = |region| in_region(region, || has_visible_geometry(Some(&doc), &drawn, None, &SymbolNodes::default(), false));
+    assert_eq!([false, true].map(shows), [false, true]);
+
+    // A square put into one of the pieces takes part, and so does a piece with a fill.
+    let mut edited = None;
+    drawn.walk(&mut |c| edited = edited.take().or_else(|| c.warp_piece_image().map(|_| c.clone())));
+    let mut edited = edited.unwrap();
+    assert!(member_leaves(Some(&doc), &edited, None).is_empty());
+
+    let mut hidden = edited.clone();
+    let mut extra = sq(4, 0.0, Color::BLACK);
+    Arc::make_mut(&mut extra).visible = false;
+    hidden.children_mut().unwrap().insert(1, extra);
+    assert!(member_leaves(Some(&doc), &hidden, None).is_empty());
+
+    let mut unpainted = edited.clone();
+    let none_fill = AppearanceItem::Fill(FillLayer::new(Paint::None));
+    unpainted.appearance.items.push(none_fill.clone());
+    let clip = unpainted.clipping_path_index().unwrap();
+    Arc::make_mut(&mut unpainted.children_mut().unwrap()[clip]).appearance.items.push(none_fill);
+    assert!(member_leaves(Some(&doc), &unpainted, None).is_empty());
+
+    let mut filled = edited.clone();
+    filled.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    assert_eq!(member_leaves(Some(&doc), &filled, None).len(), 1);
+    edited.children_mut().unwrap().push(sq(4, 0.0, Color::BLACK));
+    assert!(member_leaves(Some(&doc), &edited, None).iter().any(|l| l.id == NodeId(4)));
+}
+
+/// Expanded pieces of a warped image that a clipping path unites with a Pathfinder effect are still the
+/// region it clips to.
+#[test]
+fn a_clipping_path_that_unites_the_pieces_of_a_warped_image_keeps_its_region() {
+    let doc = Document::new(100.0, 100.0);
+    let warped = with_effect(Node::group(NodeId(40), vec![crate::tests::warp_test_image(3)]), effect("warp.arc", serde_json::json!({"bend": 50})));
+    let drawn = evaluate_container(Some(&doc), &warped).unwrap();
+    let clip = with_effect(Node::group(NodeId(41), vec![Arc::new(drawn)]), effect("pathfinder.add", serde_json::json!({})));
+    let (region, _) = crate::clip::clip_outline(&clip).unwrap();
+    // The image is 40 pt wide and high.
+    let shown = craft_geom::Shape::area(&region).abs();
+    assert!(shown > 800.0, "{shown}");
+}
+
 /// The one shape has the area that the shape modes of the members make. The compound shape's own Offset
 /// Path runs before the scale of the group: a shape `width` by 10 pt, offset by 10 pt and then halved,
 /// is `width / 2 + 10` by 15 pt (`width / 2 + 20` by 25 pt the other way round).

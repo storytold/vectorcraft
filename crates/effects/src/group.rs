@@ -409,11 +409,41 @@ fn stack_own_paint(doc: Option<&Document>, n: &Node, first: usize, nodes: &Symbo
     paint.order.set(order);
 }
 
+/// Does `n` add no shape to an operation whatever it holds? It is hidden, or the copy of a raised
+/// member, whose member is beside it, or it draws an image: one with its own effects, or a piece of one
+/// that a Warp effect or an envelope bends ([`is_bare_warp_piece`]). In a clipping path the pieces are
+/// part of the region.
+fn adds_no_shape(n: &Node) -> bool {
+    !n.visible || n.extras().raised_copy || crate::reshape::is_drawn_image(n) || (is_bare_warp_piece(n) && !makes_region())
+}
+
+/// Is `n` a mesh-warped image piece whose only visible children are its image and clipping path,
+/// and whose own fills and strokes and those of its clipping path draw nothing?
+fn is_bare_warp_piece(n: &Node) -> bool {
+    let has_paint = |node: &Node| node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke();
+    if !n.extras().warp_piece || has_paint(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, clip: true } => vectorcraft_doc::split_clipping_path(children).is_some_and(|(clip, members)| {
+            let mut members = members.filter(|c| c.visible || matches!(c.kind, NodeKind::Image(_)));
+            !has_paint(clip) && members.next().is_some_and(|c| matches!(c.kind, NodeKind::Image(_))) && !members.any(|c| c.visible)
+        }),
+        _ => false,
+    }
+}
+
+/// Is the art being made for the region of a clipping path: part of one, here or in an export
+/// ([`instances_stay`]), or the shapes that an operation in one leaves ([`OnShapesOnly`])?
+fn makes_region() -> bool {
+    instances_stay() || ON_SHAPES_ONLY.get()
+}
+
 fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
-    // An image drawn with its own effects adds nothing, as one without effects does.
-    if !n.visible || n.extras().raised_copy || crate::reshape::is_drawn_image(n) {
+    if adds_no_shape(n) {
         return;
     }
     let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
@@ -1322,9 +1352,7 @@ fn source_symbol_art(n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -
 fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, outlined: bool) -> bool {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
-    // An image drawn with its own effects supplies none, as one without effects does. Nor does the
-    // copy of a raised member, whose member is beside it.
-    if !n.visible || n.extras().raised_copy || nodes.spent() || crate::reshape::is_drawn_image(n) {
+    if nodes.spent() || adds_no_shape(n) {
         return false;
     }
     match &n.kind {
@@ -1358,7 +1386,10 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let outlined = outlined || (!operates(n) && crate::has_geometry(&n.appearance.effects));
             let region = |m: &Node| region_art(hook, m);
-            let supplies = |c: &Arc<Node>| has_visible_geometry(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes, outlined);
+            let supplies = |c: &Arc<Node>| {
+                let hook = hook.is_some().then_some(&region as OutlineHook);
+                in_region(true, || has_visible_geometry(doc, c, hook, nodes, outlined))
+            };
             // The original shapes of a Shaper group are not drawn.
             n.clipping_path().is_some_and(supplies) || art_members(n).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
         }
@@ -1392,7 +1423,10 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
         | NodeKind::Envelope { .. }
         | NodeKind::Repeat(_) => {
             let region = |m: &Node| region_art(hook, m);
-            let holds = |c: &Arc<Node>| holds_operation(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes);
+            let holds = |c: &Arc<Node>| {
+                let hook = hook.is_some().then_some(&region as OutlineHook);
+                in_region(true, || holds_operation(doc, c, hook, nodes))
+            };
             // The original shapes of a Shaper group are not drawn.
             n.clipping_path().is_some_and(holds) || art_members(n).any(|c| holds_operation(doc, c, hook, nodes))
         }
@@ -2232,10 +2266,11 @@ impl Drop for OperandArt {
     }
 }
 
-/// Is the art being made what an object takes part in a Pathfinder operation or a compound shape as?
-/// A distorted image adds nothing there, as any image does, so it is not drawn as paths.
-pub(crate) fn makes_operand_art() -> bool {
-    OPERAND_ART.get()
+/// Do the distorted images in the art being made stay images? They do in what an object takes part in a
+/// Pathfinder operation or a compound shape as, where an image adds nothing. In a clipping path they
+/// are drawn as paths, which are part of the region ([`makes_region`]).
+pub(crate) fn keeps_distorted_images() -> bool {
+    OPERAND_ART.get() && !makes_region()
 }
 
 /// The effects in compound shape `n`'s own list for the path of its area to take part with, each at
