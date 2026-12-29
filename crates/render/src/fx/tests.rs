@@ -11550,15 +11550,191 @@ fn effects_on_a_group_follow_the_symbol_instances_in_it() {
         ("a moved instance", moved, square(7.0)),
         ("a repeated instance", repeat(stamp_page(14.0, |_, square| Node::clone(&square))), repeat(square(0.0))),
     ];
-    let draw = |d: &Document| Renderer::new().render(d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
     for (name, instance, path) in cases {
-        let plain = draw(&path);
-        for effect in outline_effects() {
-            let expected = draw(&in_group(path.clone(), effect.clone()));
-            assert!(most_off(&plain, &expected) > 100, "{} on {name}: the effect shows", effect.0);
-            let off = most_off(&draw(&in_group(instance.clone(), effect.clone())), &expected);
-            assert!(off <= 2, "{} on {name}: a pixel is {off} levels off that of the square", effect.0);
-        }
+        assert_group_effects_match(name, &instance, &path);
+    }
+}
+
+/// Inner Glow and Feather on a group around the one object of `instance` give the pixels of the same
+/// effects around the one object of `path`.
+#[track_caller]
+fn assert_group_effects_match(name: &str, instance: &Document, path: &Document) {
+    let draw = |d: &Document| Renderer::new().render(d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
+    let plain = draw(path);
+    for effect in outline_effects() {
+        let expected = draw(&in_group(path.clone(), effect.clone()));
+        assert!(most_off(&plain, &expected) > 100, "{} on {name}: the effect shows", effect.0);
+        let off = most_off(&draw(&in_group(instance.clone(), effect.clone())), &expected);
+        assert!(off <= 2, "{} on {name}: a pixel is {off} levels off that of the square", effect.0);
+    }
+}
+
+/// Inner Glow and Feather on a group follow the symbol instances in a blend and in an envelope: they give
+/// the pixels of squares in the same places.
+#[test]
+fn effects_on_a_group_follow_the_instances_in_a_blend_and_in_an_envelope() {
+    use vectorcraft_doc::{EnvelopeKind, NodeKind};
+
+    // An envelope maps an instance from the 20 pt square about its origin, which this art fills.
+    let art = |d: &mut Document| {
+        let square = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
+        Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let instance = stamp_page(20.0, |d, _| art(d));
+    let mut path = instance.clone();
+    let square = art(&mut path);
+    Arc::make_mut(&mut path.layers[0]).children_mut().unwrap()[0] = moved_by(&square, 20.0, 20.0);
+    let blend = |mut d: Document| {
+        let first = Arc::clone(&d.layers[0].children().unwrap()[0]);
+        let last = moved_by(&first, 24.0, 16.0);
+        let steps = blended(&mut d, first, last);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = steps;
+        d
+    };
+    let envelope = |mut d: Document| {
+        let points = vectorcraft_doc::live::grid_points(Rect::new(15.0, 12.0, 45.0, 48.0), 1, 1);
+        let bent = NodeKind::Envelope {
+            content: vec![Arc::clone(&d.layers[0].children().unwrap()[0])],
+            kind: Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let bent = Node::new(d.alloc_id(), bent);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(bent);
+        d
+    };
+    assert_group_effects_match("instances in a blend", &blend(instance.clone()), &blend(path.clone()));
+    assert_group_effects_match("an instance in an envelope", &envelope(instance), &envelope(path));
+}
+
+/// A 60 × 60 pt page with a black triangle that has the corners (20, 20), (34, 20) and (34, 34) and the
+/// Rasterize effect with the params `raster`, followed by `more`.
+fn rasterized_triangle(raster: serde_json::Value, more: &[(&str, serde_json::Value)]) -> Document {
+    let mut d = Document::new(60.0, 60.0);
+    let mut path = craft_geom::BezPath::new();
+    path.move_to((20.0, 20.0));
+    path.line_to((34.0, 20.0));
+    path.line_to((34.0, 34.0));
+    path.close_path();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut triangle = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&path), look);
+    let effects = std::iter::once(("rasterize", raster)).chain(more.iter().cloned());
+    triangle.appearance.effects = effects.map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    d.insert(Some(d.layers[0].id), 0, triangle).unwrap();
+    d
+}
+
+/// Inner Glow on a group reaches the corner of the image on white that a Rasterize effect draws a member
+/// as, outside the member's own shape, for a path, a group, a symbol instance and the copies of a
+/// Repeater, and where a Transform effect puts the image. An image without a background keeps the
+/// outline of the shape.
+#[test]
+fn inner_glow_on_a_group_reaches_the_edges_of_images_on_white() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let [glow, _] = outline_effects();
+    let raster = |background: &str| json!({"useDocumentResolution": false, "resolution": 72, "background": background});
+    let page = |background: &str| rasterized_triangle(raster(background), &[]);
+    // The page with its object replaced by what `make` returns for it.
+    let with = |mut d: Document, make: &dyn Fn(&mut Document, Arc<Node>) -> Arc<Node>| {
+        let member = Arc::clone(&d.layers[0].children().unwrap()[0]);
+        let made = make(&mut d, member);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = made;
+        d
+    };
+    let holder = |d: &mut Document, member: Arc<Node>| {
+        let mut member = Node::clone(&member);
+        let effects = std::mem::take(&mut member.appearance.effects);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        group.appearance.effects = effects;
+        Arc::new(group)
+    };
+    let instance = |d: &mut Document, member: Arc<Node>| {
+        d.symbols.push(Symbol { dynamic: false, name: "Triangle".into(), art: member });
+        Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: Affine::IDENTITY }))
+    };
+    let copies = |d: &mut Document, member: Arc<Node>| repeated(d, member, 20.0);
+    let moved = rasterized_triangle(raster("white"), &[("distort.transform", json!({"moveH": 7}))]);
+    let cases = [
+        ("a path", page("white"), 20, true),
+        ("a moved path", moved, 27, true),
+        ("a group", with(page("white"), &holder), 20, true),
+        ("a symbol instance", with(page("white"), &instance), 20, true),
+        ("a repeat", with(page("white"), &copies), 20, true),
+        ("a path without a background", page("transparent"), 20, false),
+    ];
+    for (name, d, x, paints) in cases {
+        let image = Renderer::new().render(&in_group(d, glow.clone()), 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art));
+        let corner = image.pixel(x, 33);
+        assert_eq!(corner[3] > 128, paints, "{name}: whether the image has a background in its corner: {corner:?}");
+        assert_eq!(corner[0] > corner[1].saturating_add(32), paints, "{name}: whether the corner glows: {corner:?}");
+    }
+}
+
+/// Inner Glow on a group ends where the image on white in it does, in a frame that shows the guide in the
+/// image and in the next one, which hides it.
+#[test]
+fn inner_glow_on_a_group_ends_at_an_image_without_its_hidden_guide() {
+    use vectorcraft_doc::NodeKind;
+
+    let [glow, _] = outline_effects();
+    let mut d = rasterized_triangle(json!({"background": "white"}), &[]);
+    let mut triangle = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let effects = std::mem::take(&mut triangle.appearance.effects);
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 20.0, 55.0, 34.0)), Appearance::default());
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let mut image = Node::group(d.alloc_id(), vec![Arc::new(triangle), Arc::new(guide)]);
+    image.appearance.effects = effects;
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(image);
+    let d = in_group(d, glow);
+    let mut kept = Renderer::new();
+    let mut beside = |hide_guides| {
+        let opts = RenderOptions { hide_guides, ..page_options(crate::AntiAlias::Art) };
+        kept.render(&d, 60, 60, Affine::IDENTITY, &opts).pixel(45, 30)[3]
+    };
+    assert_eq!([beside(false), beside(true)], [255, 0], "the image holds the guide, and nothing is drawn past the smaller image");
+}
+
+/// A member of a compound shape adds its own shape to the outline of the group around it, without the
+/// image of its Rasterize effect.
+#[test]
+fn the_outline_of_a_group_leaves_images_out_of_a_compound_shape() {
+    use craft_geom::Shape;
+
+    let [glow, _] = outline_effects();
+    let mut d = rasterized_triangle(json!({"background": "white"}), &[]);
+    let area = |d: Document| crate::drawn_outline(&d, &d.layers[0].children().unwrap()[0]).unwrap().0;
+    let (corner, inside) = (Point::new(20.5, 33.5), Point::new(33.0, 21.0));
+    let boxed = area(in_group(d.clone(), glow.clone()));
+    assert!(boxed.contains(corner) && boxed.contains(inside), "the image alone is a box: {boxed:?}");
+    let member = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let mut shape = Node::group(d.alloc_id(), vec![member]);
+    shape.extras_mut().compound_shape = true;
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(shape);
+    let shape = area(in_group(d, glow));
+    assert!(shape.contains(inside) && !shape.contains(corner), "the compound shape is a triangle: {shape:?}");
+}
+
+/// A renderer that drew Inner Glow or Feather on a group with an image on white follows a change of the
+/// document's raster effects resolution, which the size of the image depends on.
+#[test]
+fn effects_on_a_group_follow_the_raster_effects_resolution() {
+    for effect in outline_effects() {
+        let name = effect.0;
+        let mut d = in_group(rasterized_triangle(json!({"background": "white"}), &[]), effect);
+        d.raster_effects_ppi = 72.0;
+        let draw = |r: &mut Renderer, d: &Document| r.render(d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
+        let mut kept = Renderer::new();
+        let before = draw(&mut kept, &d);
+        // Pixels of 4 pt make the image 16 pt wide, not 14.
+        d.raster_effects_ppi = 18.0;
+        let after = draw(&mut kept, &d);
+        let fresh = draw(&mut Renderer::new(), &d);
+        assert!(most_off(&before, &fresh) > 100, "{name}: the image is larger");
+        assert!(after == fresh, "{name}: the kept renderer draws the page of a new one");
     }
 }
 
@@ -11729,7 +11905,8 @@ fn the_outline_of_a_group_has_the_painted_parts_of_its_type() {
 
 /// Inner Glow on a group ends at the letters in it where a Transform effect puts the Rasterize image that
 /// draws them, whether the type is a member of the group, clips a square in it or is the art of a symbol,
-/// and at the edge of an image on white. A second frame draws the same glow.
+/// and at the edge of an image on white, also of one that no effect moves. A second frame draws the same
+/// glow.
 #[test]
 fn inner_glow_on_a_group_follows_letters_whose_image_a_transform_moves() {
     use vectorcraft_doc::text::{CharStyle, TextObject};
@@ -11746,10 +11923,15 @@ fn inner_glow_on_a_group_follows_letters_whose_image_a_transform_moves() {
         ("member", "white", "type"),
         ("member", "white", "art"),
         ("member", "white", "none"),
+        ("member in place", "white", "type"),
+        ("member in place", "white", "art"),
     ];
     for (resolution, (used, background, image_aa)) in [72, 54, 48, 40].into_iter().flat_map(|ppi| uses.map(|used| (ppi, used))) {
         let image = json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": image_aa, "background": background});
-        let effects = [("rasterize", image), ("distort.transform", json!({"moveV": 7}))];
+        let mut effects = vec![("rasterize", image)];
+        if used != "member in place" {
+            effects.push(("distort.transform", json!({"moveV": 7})));
+        }
         let alone = type_page(at, "H", false, &effects);
         let mut d = alone.clone();
         let letter = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];

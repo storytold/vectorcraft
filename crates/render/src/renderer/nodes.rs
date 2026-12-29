@@ -15,7 +15,9 @@ use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, wide
 use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, PlacedType, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
 use crate::live::painted_straight;
-use crate::node_checks::{holds_measured_three_d, holds_named_art, holds_type_path_three_d, measures_symbol_art, measures_three_d};
+use crate::node_checks::{
+    holds_measured_three_d, holds_named_art, holds_type_path_three_d, holds_white_image, measures_symbol_art, measures_three_d,
+};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 use crate::text_geom::snapped_outline;
 use crate::{AppearanceItem, FlatLayerBounds, MemberBox, WideLayerBoxes};
@@ -65,6 +67,9 @@ pub(super) struct Snapping<'a, 'd> {
     /// Whether all that the art paints counts ([`Renderer::painted_object`]). In a clipping path, only
     /// what it clips by does.
     pub(super) painted: bool,
+    /// Whether a compound shape or a Pathfinder effect takes the art as shapes, without the images of its
+    /// Rasterize effects.
+    pub(super) cut: bool,
     /// How many more objects its blends, repeats and intertwines can draw together. `None` once they
     /// draw more: the type then stays where it is.
     pub(super) left: Option<usize>,
@@ -73,7 +78,7 @@ pub(super) struct Snapping<'a, 'd> {
 impl<'a, 'd> Snapping<'a, 'd> {
     pub(super) fn new(symbols: &'a SymbolBoxes<'d>, grids: Option<&'a MemberGrids>) -> Self {
         let left = Some(vectorcraft_doc::live::MAX_GENERATED);
-        Self { symbols, grids, frame: None, placed: None, slice_boxes: None, slice_cells: None, painted: false, left }
+        Self { symbols, grids, frame: None, placed: None, slice_boxes: None, slice_cells: None, painted: false, cut: false, left }
     }
 }
 
@@ -618,7 +623,8 @@ impl Renderer {
             // placed images holds the inline graphics of the type in them.
             self.clips.retain(|(node, ..)| !measures_symbol_art(node));
             self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_instance(&n)));
-            self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
+            // An image on white is as large as the brush art in it.
+            self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_named_art(&n)));
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
         // Brushed strokes are measured by their brush definitions, 3D art with the art its brushed
@@ -629,6 +635,7 @@ impl Renderer {
         {
             let brushed = |n: &Node| holds_measured_three_d(n) || holds_type_path_three_d(n) || holds_named_art(n);
             self.geom.retain(|_, e| !brushed(&e.node));
+            self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !brushed(&n)));
             self.forget_wide_layers(brushed);
             self.brush_library = None;
         }
@@ -965,11 +972,13 @@ impl Renderer {
         }
         let mut snapped: Option<Node> = None;
         let clip = art.clipping_path_index();
+        let cuts = effects::cuts_members(art);
         for ((i, c), (_, drawn)) in shaping_members(art).zip(shaping_members(source)) {
-            let painted = snap.painted;
+            let (painted, cut) = (snap.painted, snap.cut);
             snap.painted = painted && clip != Some(i);
+            snap.cut = cut || cuts;
             let member = self.snapped_part(snap, (c, drawn), grid, clip == Some(i));
-            snap.painted = painted;
+            (snap.painted, snap.cut) = (painted, cut);
             if let Some(mut member) = member
                 && let Some(slot) = snapped.get_or_insert_with(|| art.clone()).children_mut().and_then(|members| members.get_mut(i))
             {
@@ -982,7 +991,8 @@ impl Renderer {
 
     /// [`Self::snapped_type`] of member `art` on its own grid when it has one. For output, text whose
     /// Rasterize image is moved or copied uses the outline in each place the image is drawn. A text
-    /// clipping path takes its grid from the paint that draws its letters.
+    /// clipping path takes its grid from the paint that draws its letters. With [`Snapping::painted`], a
+    /// member that its effects draw as an image on white is the box of that image.
     pub(super) fn snapped_part(
         &mut self,
         snap: &mut Snapping,
@@ -990,6 +1000,9 @@ impl Renderer {
         grid: (Affine, AntiAlias),
         clip: bool,
     ) -> Option<Node> {
+        if let Some(image) = self.white_image(snap, art) {
+            return Some(image);
+        }
         let placed = self.placed_letters(snap, (art, source), clip);
         if let Some(letters) = placed.or_else(|| self.placed_in_symbol(snap, (art, source), grid, clip)) {
             return Some(letters);
@@ -1034,7 +1047,7 @@ impl Renderer {
     /// ([`Self::live_expanded`]). `None` too when it draws none, as past the limits of an evaluation, or
     /// more than [`Snapping::left`].
     fn snapped_copies(&mut self, snap: &mut Snapping, a: &Arc<Node>, grid: (Affine, AntiAlias)) -> Option<Node> {
-        if snap.left.is_none() || !(crate::holds_type(a) || snap.painted && holds_instance(a)) {
+        if snap.left.is_none() || !(crate::holds_type(a) || snap.painted && (holds_instance(a) || holds_white_image(a))) {
             return None;
         }
         let doc = snap.symbols.document();

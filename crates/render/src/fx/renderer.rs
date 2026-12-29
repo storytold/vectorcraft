@@ -2163,17 +2163,13 @@ impl Renderer {
         grids.all(|(view, anti_alias)| anti_alias == grid.1 && type_grid(view) == shared).then_some(grid)
     }
 
-    /// The silhouette of `content` with its painted type and the boxes of its placed white images.
+    /// The silhouette of `content` with its painted type and the boxes of its images on white.
     /// Uses the recorded grid, the expected Rasterize grid, or the supplied view and edge smoothing
     /// ([`Self::painted_region`]). `None` leaves [`Content::outline`].
     pub(super) fn letters_outline(&mut self, f: &Frame, content: &Content, drawn: LettersGrid) -> Option<Arc<(BezPath, FillRule)>> {
         let letters = content.letters?;
         let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
-        if grid.1 != crate::AntiAlias::Type
-            && self.letters_grids.is_empty()
-            && !crate::node_checks::holds_outlined_type(letters.art)
-            && !crate::node_checks::holds_painted_parts(letters.art)
-        {
+        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() && !crate::node_checks::paints_past_clip(letters.art) {
             return None;
         }
         if draws_type_rows(letters.art) {

@@ -11,7 +11,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
     effects,
 };
-use crate::node_checks::{holds_outlined_type, holds_painted_parts};
+use crate::node_checks::{paints_past_clip, rasterizes_on_white};
 use crate::view_items::ViewItems;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::ArtChange;
@@ -277,13 +277,36 @@ fn white_image_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
 
 /// The box of the image on white that a Rasterize effect of `n` makes, in each place that Transform
 /// effects after it put the image. `None` when none places it, and for an image that is not on white.
-pub(crate) fn placed_white_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+fn placed_white_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     if let Some(group) = effects::placed_image_group(n) {
         return white_image_box(symbols, &group).or_else(|| placed_white_box(symbols, one_image(&group)?));
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
     let image = placed_white_box(symbols, &stage).or_else(|| white_image_box(symbols, &stage))?;
     Some(effects::placed_outline(&image, &maps))
+}
+
+/// The box of the image on white that the effects of `n` draw it as, in each place that Transform
+/// effects put the image ([`placed_white_box`]). With Crop Marks it is that of the object inside the
+/// marks. The image leaves out the view `items`, as its frame does. `None` for an object that is not
+/// drawn as such an image, and with Vector Halftone.
+pub(crate) fn white_box_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Outline> {
+    measured_without(symbols, n, items, white_box)
+}
+
+/// [`white_box_without`], with the view items in `n` that this thread measures.
+fn white_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
+        return white_box(symbols, art.children()?.first()?);
+    }
+    if effects::addons::halftone::has_halftone(n) {
+        return None;
+    }
+    if let Some(placed) = placed_white_box(symbols, n) {
+        return Some(placed);
+    }
+    let moved = effects::placed_image_group(n).is_some() || rasterize_stage(symbols.document(), n).is_some();
+    if moved || !rasterizes_on_white(n) { None } else { drawn_image_outline(symbols, n) }
 }
 
 /// The outline [`image_outline`] places and its places, those of the images around it included.
@@ -1484,9 +1507,9 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
 /// ([`rasterize_stage`]), the box or the outline of the art in the places of the image
 /// ([`image_outline`]). For a path whose raster effects are those of its one stroke
 /// ([`effects::cuts_to_stroke`]) it is the outline of what the stroke paints ([`stroke_outline`]). For
-/// other objects it is [`effects::clip_outline`], with the art of the symbol instances in it and the
-/// bars, frame and inline graphics of its type ([`painted_outline`]). The symbols of instances are found
-/// in `symbols`.
+/// other objects it is [`effects::clip_outline`], with the art of the symbol instances in it, the bars,
+/// frame and inline graphics of its type and the boxes of the images on white in it
+/// ([`painted_outline`]). The symbols of instances are found in `symbols`.
 pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
         return drawn_outline(symbols, art.children()?.first()?);
@@ -1610,10 +1633,10 @@ fn art_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
 
 /// What `outline`, [`effects::clip_outline`] or [`effects::clip_outline_for_output`], gives for all that
 /// art `n` paints: with the symbol instances in it as their symbols' art, and with the bars, frame and
-/// inline graphics of its type, or the box of the image on white that Transform effects place
+/// inline graphics of its type, and the box of the image for a member that is drawn on white
 /// ([`Renderer::painted_shape`]).
 fn painted_outline(symbols: &SymbolBoxes, n: &Node, outline: fn(&Node) -> Option<Outline>) -> Option<Outline> {
-    if !holds_painted_parts(n) && !holds_outlined_type(n) {
+    if !paints_past_clip(n) {
         return outline(n);
     }
     // A Pathfinder effect takes the art of the instances as shapes.

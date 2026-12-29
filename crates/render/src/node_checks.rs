@@ -183,6 +183,26 @@ pub(crate) fn holds_outlined_type(n: &Node) -> bool {
     holds
 }
 
+/// Has `n` a visible Rasterize effect of its own on white?
+pub(crate) fn rasterizes_on_white(n: &Node) -> bool {
+    let on_white = |e: &vectorcraft_doc::Effect| e.params.get("background").and_then(|b| b.as_str()).is_some_and(|b| b.eq_ignore_ascii_case("white"));
+    n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE && on_white(e))
+}
+
+/// Is an object in `n`, at any depth, drawn as an image on white ([`rasterizes_on_white`])?
+pub(crate) fn holds_white_image(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || (!std::ptr::eq(c, n) && rasterizes_on_white(c)));
+    holds
+}
+
+/// Can the raster effects around `n` have another outline than a clipping path's: with parts beside its
+/// letters and paths ([`holds_painted_parts`]), or with images on white or in other places
+/// ([`holds_white_image`], [`holds_outlined_type`])?
+pub(crate) fn paints_past_clip(n: &Node) -> bool {
+    holds_painted_parts(n) || holds_outlined_type(n) || holds_white_image(n)
+}
+
 /// Does `n` hold type, also in the art of the symbols that its instances show?
 pub(crate) fn shows_type(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bool {
     fn look(n: &Node, names: &mut Vec<String>) -> bool {
