@@ -8,7 +8,8 @@
 //! Fields: `object`, `fill`, `stroke`, `gradient` (`objects` | `mesh`), `steps` (1..1000), and the
 //! dialog-only `__canObject`, `__canFill`, `__canStroke` (that option has something to expand:
 //! `object.expand.info`), `__canGradient` (Expand Gradient To applies) and `__canSteps` (it
-//! applies and makes objects). What only the art of symbol instances holds needs Object on.
+//! applies and makes objects). What only the art of symbol instances holds needs Object on, and a fill
+//! that only a compound shape with a stroke has needs Stroke on.
 
 use craft::ui::contract::{Bind, SaveKey};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -47,6 +48,10 @@ struct ExpandInfo {
     fill_symbol: bool,
     stroke_symbol: bool,
     gradient_symbol: bool,
+    /// The fills and gradients that only compound shapes with a stroke have, which Fill reaches when
+    /// Stroke makes the shapes paths.
+    fill_stroked: bool,
+    gradient_stroked: bool,
 }
 
 impl ExpandInfo {
@@ -76,6 +81,8 @@ impl ExpandInfo {
             fill_symbol: flag(&art["fill"]),
             stroke_symbol: flag(&art["stroke"]),
             gradient_symbol: flag(&art["gradient"]),
+            fill_stroked: flag(&info["strokeArt"]["fill"]),
+            gradient_stroked: flag(&info["strokeArt"]["gradient"]),
         })
     }
 
@@ -117,9 +124,11 @@ fn on(fields: &DialogFields, key: &str) -> bool {
     fields.bool(key).unwrap_or(true)
 }
 
-/// Has option `key` something to expand? What only the art of symbol instances holds needs Object on.
+/// Has option `key` something to expand? What only the art of symbol instances holds needs Object on,
+/// and what only compound shapes with a stroke hold needs Stroke on.
 fn option_enabled(info: ExpandInfo, fields: &DialogFields, key: &str) -> bool {
-    info.has(key) && (key == "object" || on(fields, "object") || !info.symbol_art_only(key))
+    let needs_stroke = (key == "fill" && info.fill_stroked) || (key == "gradient" && info.gradient_stroked);
+    info.has(key) && (key == "object" || on(fields, "object") || !info.symbol_art_only(key)) && (!needs_stroke || on(fields, "stroke"))
 }
 
 /// Does Expand Gradient To apply? Only gradient fills that Fill expands care.
@@ -299,6 +308,18 @@ mod tests {
         assert!(option_enabled(info, &shown, "object") && option_enabled(info, &shown, "stroke"));
         set(&app, "object", json!(false)).unwrap();
         assert!(!option_enabled(info, &fields(&app), "stroke"), "Stroke can't reach the art with Object off");
+    }
+
+    /// Fill for a gradient fill that only a compound shape with a stroke has is enabled only while Stroke
+    /// is on, since Stroke makes the shape a path.
+    #[test]
+    fn fill_for_a_stroked_compound_shape_needs_stroke() {
+        let info = ExpandInfo { fill: true, stroke: true, gradient: true, fill_stroked: true, gradient_stroked: true, ..Default::default() };
+        let mut fields = DialogFields::new();
+        assert!(option_enabled(info, &fields, "fill") && gradient_to_enabled(info, &fields));
+        fields.set("stroke", false);
+        assert!(!option_enabled(info, &fields, "fill") && !gradient_to_enabled(info, &fields));
+        assert!(option_enabled(info, &fields, "stroke"));
     }
 
     /// A line with a stroke and a Zig Zag effect is selected (#3089).
