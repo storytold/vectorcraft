@@ -559,7 +559,7 @@ fn converted_curve_preserves_short_segment_opacity() {
         let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::gray(0.0)), GradientStop::new(width, Color::gray(1.0))]);
         g.stops[0].midpoint = 0.13;
         g.stops[1].opacity = 0.0;
-        let curve = g.with_black_midpoints().unwrap();
+        let curve = g.with_ink_midpoints().unwrap();
         let positions = [0.0, width * 0.065, width * 0.13, width * 0.565, width];
         let batch = curve.sample_increasing_with(positions, Color::lerp_keep_model);
         assert_eq!(batch.len(), positions.len(), "ordered sampling returns every requested position");
@@ -631,20 +631,22 @@ fn short_spans_keep_interior_stops() {
     }
 }
 
-/// Midpoints between two amounts of black ink alone are half of each one's black, in the model the
-/// two stops share, and the stops keep their links; the other midpoints stay display colors.
+/// Midpoints between two colors in inks are half of each one's inks, in the model the two stops
+/// share, and the stops keep their links; the other midpoints stay display colors.
 #[test]
-fn black_midpoints_are_black_ink_alone() {
+fn midpoints_between_inks_mix_the_inks() {
     let (white, black) = (Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
     for (a, b, half) in [
         (Color::gray(0.0), Color::gray(1.0), Color::gray(0.5)),
         (white, black, Color::cmyk(0.0, 0.0, 0.0, 0.5)),
         (Color::gray(0.2), Color::cmyk(0.0, 0.0, 0.0, 0.6), Color::cmyk(0.0, 0.0, 0.0, 0.4)),
+        (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), Color::cmyk(0.5, 0.0, 0.5, 0.0)),
+        (Color::gray(0.4), Color::cmyk(0.8, 0.2, 0.0, 0.0), Color::cmyk(0.4, 0.1, 0.0, 0.2)),
     ] {
         let mut g = two_stops(a, b, GradientMethod::Classic);
         (g.stops[0].midpoint, g.stops[1].opacity) = (0.25, 0.0);
         g.stops[0].swatch = Some("Ink".into());
-        let inked = g.with_black_midpoints().unwrap_or_else(|| panic!("{a:?} to {b:?}: a moved midpoint"));
+        let inked = g.with_ink_midpoints().unwrap_or_else(|| panic!("{a:?} to {b:?}: a moved midpoint"));
         let [first, middle, last] = &inked.stops[..] else { panic!("one stop added: {:?}", inked.stops) };
         assert_eq!((first.color, first.midpoint, first.swatch.as_deref()), (a, 0.5, Some("Ink")));
         assert_eq!((middle.offset, middle.opacity, middle.swatch.as_deref()), (0.25, 0.5, None));
@@ -652,11 +654,11 @@ fn black_midpoints_are_black_ink_alone() {
         assert!(apart(ink_amounts(&middle.color), ink_amounts(&half)) < 1e-5, "{a:?} to {b:?}: {:?}", middle.color);
         assert_eq!(last.color, b);
     }
-    // Beside a color with other inks, that pair's midpoint is the display mix.
-    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    // Beside a color in another model, that pair's midpoint is the display mix.
+    let cyan = Color::rgb(0.0, 1.0, 1.0);
     let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, white), GradientStop::new(0.5, black), GradientStop::new(1.0, cyan)]);
     (g.stops[0].midpoint, g.stops[1].midpoint) = (0.3, 0.3);
-    let inked = g.with_black_midpoints().expect("a moved black midpoint");
+    let inked = g.with_ink_midpoints().expect("a moved black midpoint");
     assert_eq!(inked.stops.len(), 5);
     let mid = &inked.stops[3];
     assert_eq!((mid.color, mid.opacity), g.sample(mid.offset), "the midpoint is the gradient's own color at its offset");
@@ -669,22 +671,22 @@ fn black_midpoints_are_black_ink_alone() {
     assert!(apart(ink_amounts(&separated.stops[1].color), [0.0, 0.0, 0.0, 0.5]) < 1e-5, "{:?}", separated.stops[1].color);
 }
 
-/// Gradients that move no midpoint between two amounts of black ink stay as they are.
+/// Gradients that move no midpoint between two colors in inks stay as they are.
 #[test]
-fn other_gradients_have_no_black_midpoints() {
+fn other_gradients_have_no_ink_midpoints() {
     let moved = |a: Color, b: Color, method| {
         let mut g = two_stops(a, b, method);
         g.stops[0].midpoint = 0.25;
         g
     };
     let (white, black) = (Color::gray(0.0), Color::gray(1.0));
-    assert_eq!(moved(Color::rgb(1.0, 1.0, 1.0), Color::rgb(0.0, 0.0, 0.0), GradientMethod::Classic).with_black_midpoints(), None, "RGB");
-    assert_eq!(moved(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0), GradientMethod::Classic).with_black_midpoints(), None, "cyan");
-    assert_eq!(moved(white, black, GradientMethod::Perceptual).with_black_midpoints(), None, "Perceptual");
-    assert_eq!(moved(black, black, GradientMethod::Classic).with_black_midpoints(), None, "one color");
-    assert_eq!(two_stops(white, black, GradientMethod::Classic).with_black_midpoints(), None, "a centered midpoint");
+    assert_eq!(moved(Color::rgb(1.0, 1.0, 1.0), Color::rgb(0.0, 0.0, 0.0), GradientMethod::Classic).with_ink_midpoints(), None, "RGB");
+    assert_eq!(moved(Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::BLACK, GradientMethod::Classic).with_ink_midpoints(), None, "CMYK and RGB");
+    assert_eq!(moved(white, black, GradientMethod::Perceptual).with_ink_midpoints(), None, "Perceptual");
+    assert_eq!(moved(black, black, GradientMethod::Classic).with_ink_midpoints(), None, "one color");
+    assert_eq!(two_stops(white, black, GradientMethod::Classic).with_ink_midpoints(), None, "a centered midpoint");
     let freeform = Gradient { kind: GradientKind::Freeform, ..moved(white, black, GradientMethod::Classic) };
-    assert_eq!(freeform.with_black_midpoints(), None, "freeform");
+    assert_eq!(freeform.with_ink_midpoints(), None, "freeform");
 }
 
 /// The CMYK amounts of `c`, a gray as black ink.
@@ -721,40 +723,52 @@ fn an_ink_ramp_follows_the_mixed_inks_in_display_colors() {
     assert!(apart(middle(&plain), middle(&plain.with_ink_curves(ink_amounts))) > 5.0 / 255.0);
 }
 
-/// A Classic midpoint between two amounts of black mixes as inks already.
+/// A Classic midpoint between two grays, or two CMYK colors, mixes as inks already, wherever it is.
 #[test]
-fn a_moved_midpoint_between_grays_mixes_as_inks() {
-    let mut g = two_stops(Color::gray(0.0), Color::gray(1.0), GradientMethod::Classic);
-    g.stops[0].midpoint = 0.3;
-    assert!(g.mixes_as_inks() && g.in_inks(Color::to_cmyk).is_none());
+fn a_moved_midpoint_between_inks_mixes_as_inks() {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    for (a, b) in [(Color::gray(0.0), Color::gray(1.0)), (cyan, Color::cmyk(0.0, 0.0, 0.0, 1.0)), (cyan, Color::cmyk(0.0, 0.0, 1.0, 0.0))] {
+        for midpoint in [0.3, 0.5] {
+            let mut g = two_stops(a, b, GradientMethod::Classic);
+            g.stops[0].midpoint = midpoint;
+            assert!(g.mixes_as_inks() && g.in_inks(Color::to_cmyk).is_none(), "{a:?} to {b:?}, {midpoint}");
+        }
+    }
 }
 
-/// A Classic midpoint can introduce display RGB even between native ink colors.
+/// A stop that stands for a midpoint between a gray and a CMYK color mixes their inks where the canvas does, in a
+/// CMYK document, and is the display mix in an RGB one.
+#[test]
+fn a_stop_for_a_midpoint_between_a_gray_and_a_cmyk_color_mixes_as_the_canvas() {
+    let (black, cyan) = (Color::gray(1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let mut g = two_stops(black, cyan, GradientMethod::Classic);
+    g.stops[0].midpoint = 0.25;
+    let middle = |gray_ink| g.with_midpoint_stops(gray_ink, |_, _| false).stops[1].color;
+    assert_eq!(middle(true), g.with_ink_midpoints().unwrap().stops[1].color);
+    assert!(apart(ink_amounts(&middle(true)), [0.5, 0.0, 0.0, 0.5]) < 1e-5, "{:?}", middle(true));
+    assert_eq!(middle(false), Color::lerp(&black, &cyan, 0.5));
+}
+
+/// A Classic midpoint between a CMYK and an RGB color is a display color, which is separated.
 #[test]
 fn in_inks_accounts_for_generated_midpoint_colors() {
-    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
-    for (a, b) in [(cyan, Color::cmyk(0.0, 0.0, 0.0, 1.0)), (cyan, Color::cmyk(0.0, 0.0, 1.0, 0.0))] {
-        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
-        g.stops[0].midpoint = 0.3;
-        g.stops[1].opacity = 0.4;
-        let inked = g.in_inks(Color::to_cmyk).unwrap_or_else(|| panic!("a generated RGB midpoint needs separation"));
-        assert!(!g.mixes_as_inks());
-        assert!(inked.stops.len() > g.stops.len(), "the midpoint is represented");
-        let (mid, opacity) = inked.sample_keep_model(g.stops[0].midpoint);
-        assert_eq!(mid.model(), crate::cms::Model::Cmyk);
-        let want = Color::lerp(&a, &b, 0.5).to_cmyk();
-        for (actual, want) in mid.to_cmyk().into_iter().zip(want) {
-            assert!((actual - want).abs() < 1e-5, "the midpoint is separated after its display mix: {mid:?}");
-        }
-        assert!((opacity - (g.stops[0].opacity + g.stops[1].opacity) / 2.0).abs() < 1e-5);
-        // A centered midpoint adds no color; equal endpoint colors stay native even with an
-        // off-center opacity midpoint.
-        g.stops[0].midpoint = 0.5;
-        assert!(g.in_inks(Color::to_cmyk).is_none());
-        g.stops[0].midpoint = 0.3;
-        g.stops[1].color = a;
-        assert!(g.in_inks(Color::to_cmyk).is_none());
+    let (cyan, green) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(0.0, 0.6, 0.2));
+    let mut g = two_stops(cyan, green, GradientMethod::Classic);
+    g.stops[0].midpoint = 0.3;
+    g.stops[1].opacity = 0.4;
+    let inked = g.in_inks(Color::to_cmyk).expect("a generated RGB midpoint needs separation");
+    assert!(!g.mixes_as_inks());
+    assert!(inked.stops.len() > g.stops.len(), "the midpoint is represented");
+    let (mid, opacity) = inked.sample_keep_model(g.stops[0].midpoint);
+    assert_eq!(mid.model(), crate::cms::Model::Cmyk);
+    let want = Color::lerp(&cyan, &green, 0.5).to_cmyk();
+    for (actual, want) in mid.to_cmyk().into_iter().zip(want) {
+        assert!((actual - want).abs() < 1e-5, "the midpoint is separated after its display mix: {mid:?}");
     }
+    assert!((opacity - (g.stops[0].opacity + g.stops[1].opacity) / 2.0).abs() < 1e-5);
+    // Equal endpoint colors stay native even with an off-center opacity midpoint.
+    g.stops[1].color = cyan;
+    assert!(g.in_inks(Color::to_cmyk).is_none());
 }
 
 /// Sampling increasing positions in one pass gives what sampling each alone does, out-of-order

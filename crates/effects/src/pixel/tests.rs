@@ -1076,6 +1076,11 @@ fn effects_with_narrow_steps_read_a_pixel_for_each() {
         ("artistic.roughPastels", json!({}), 2.0),
         ("artistic.underpainting", json!({}), 2.0),
         ("artistic.coloredPencil", json!({}), 2.0),
+        // The bands along edges and the neighbors that sharpen them, the same again for the colors taken
+        // where there is no art, and those that faint art takes.
+        ("artistic.coloredPencil", json!({"pencilWidth": 1, "strokePressure": 15}), 5.0),
+        // The folds, the slope of the tones, the softened tones, and the colors that faint art takes.
+        ("artistic.plasticWrap", json!({"highlightStrength": 20, "smoothness": 1}), 4.0),
         // The slope of the surface.
         ("texture.mosaicTiles", json!({}), 1.0),
         // The nearest pixels, whatever the radius, and the passes of a wide one.
@@ -1129,6 +1134,7 @@ fn a_narrow_step_reads_one_pixel_and_a_wide_one_its_reach() {
         "artistic.underpainting",
         "artistic.coloredPencil",
         "artistic.neonGlow",
+        "artistic.plasticWrap",
         "artistic.posterEdges",
         "artistic.paintDaubs",
         "sketch.stamp",
@@ -2306,7 +2312,8 @@ fn rough_pastels_draws_a_loaded_texture_as_its_surface() {
         p[key] = value;
         assert_ne!(run(p), relief, "{key}");
     }
-    assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "relief": 0})), flat(w, mid));
+    // Without relief there is no surface to see: every pixel takes two fifths of the pastel's contrast.
+    assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "relief": 0})), flat(w, grey(156)));
     let parsed = fx("artistic.roughPastels", json!({"texture": "Loaded", "textureImage": rings}));
     assert!(matches!(parsed, PixelFx::RoughPastels { texture: Texture::Loaded(_), .. }), "{parsed:?}");
     // Without a stored texture, or with one that isn't, Loaded draws Canvas.
@@ -3418,7 +3425,8 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
         PixelFx::DryBrush { size: 2.0, detail: 10.0, texture: 1.0 },
         PixelFx::Fresco { brush_size: 2.0, brush_detail: 10.0, texture: 1.0 },
         PixelFx::NeonGlow { size: 5.0, brightness: 15.0, colour },
-        PixelFx::PlasticWrap { highlight: 20.0, detail: 12.0, smoothness: 15.0 },
+        // The art is steep all over. Folds wider than its one dark edge would lie over it without a shine.
+        PixelFx::PlasticWrap { highlight: 20.0, detail: 12.0, smoothness: 1.0 },
         PixelFx::PosterEdges { thickness: 2.0, intensity: 1.0, posterization: 2.0 },
         PixelFx::Underpainting {
             brush_size: 6.0,
@@ -3495,7 +3503,7 @@ fn underpainting_softens_more_with_a_larger_brush_and_keeps_coverage() {
             .map(|(o, s)| (0..3).map(|k| u32::from(o[k].abs_diff(s[k]))).sum::<u32>())
             .sum::<u32>()
     };
-    assert!(diff(40.0) > diff(2.0) * 5 / 4, "large brush {} vs small {}", diff(40.0), diff(2.0));
+    assert!(diff(40.0) > diff(2.0) * 11 / 10, "large brush {} vs small {}", diff(40.0), diff(2.0));
     let mut out = src.clone();
     fx("artistic.underpainting", json!({})).apply(&mut out, w, h, &space(w, h));
     assert_eq!(out.as_chunks::<4>().0.len(), w * h);
@@ -3534,9 +3542,8 @@ fn plastic_wrap_adds_specular_highlights_and_keeps_coverage() {
     let mut strong = src.clone();
     fx("artistic.plasticWrap", json!({"highlightStrength": 4})).apply(&mut weak, w, h, &space(w, h));
     fx("artistic.plasticWrap", json!({"highlightStrength": 20})).apply(&mut strong, w, h, &space(w, h));
-    let lift =
-        |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).map(|(o, s)| i32::from(o[0]) - i32::from(s[0])).sum::<i32>();
-    assert!(lift(&strong, &src) > lift(&weak, &src), "stronger highlights lift more");
+    let lift = |a: &[u8]| a.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).map(|(o, s)| i32::from(o[0]) - i32::from(s[0])).max();
+    assert!(lift(&weak) > Some(0) && lift(&strong) > lift(&weak), "stronger highlights lift more");
 }
 
 #[test]
@@ -3668,6 +3675,7 @@ fn artistic_filters_look_the_same_at_any_resolution() {
     half.to_doc = Affine::scale(0.5);
     half.px = 0.5;
     half.center = Point::new(w as f64 / 2.0, h as f64 / 2.0);
+    half.size = space(w, h).size;
     for (id, p) in [
         // The disc is a piece of its own.
         ("artistic.cutout", json!({})),

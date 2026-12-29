@@ -615,7 +615,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = |notes: &mut Vec<Note>| {
-        let doc = super::access::with_readable_settings_folder(doc);
+        let doc = super::access::for_native_file(doc, false);
         let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
         let saved = vectorcraft_format::save_with(&doc, &options);
         Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
@@ -994,6 +994,7 @@ fn flatten_for(
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
+    o.prints_overprints = o.preserve_overprints;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);

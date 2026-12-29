@@ -2629,6 +2629,71 @@ fn a_shadowed_group_whose_image_lacks_room_for_its_effects_warns_of_the_object_l
     }
 }
 
+/// The stop for a moved midpoint between a gray and a CMYK color has half of each one's inks in a CMYK document,
+/// as the canvas mixes them. In the art of an opacity mask, which the canvas draws in screen colors, it is their
+/// mix on screen.
+#[test]
+fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
+    let (black, cyan) = (Color::gray(1.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let layer = doc.layers[0].id;
+    let filled = |doc: &mut Document, x: f64| {
+        let mut n = square(doc, Rect::new(x, 10.0, x + 40.0, 50.0), Color::BLACK);
+        let mut g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, black), GradientStop::new(1.0, cyan)]);
+        g.stops[0].midpoint = 0.25;
+        n.appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        n
+    };
+    let plain = filled(&mut doc, 100.0);
+    let art = filled(&mut doc, 10.0);
+    let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0), cyan);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    doc.insert(Some(layer), usize::MAX, masked).unwrap();
+    doc.insert(Some(layer), usize::MAX, plain).unwrap();
+    let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| w == writer::MASK_SWATCH), "no swatch: {warnings:?}");
+    let middle = |n: &Node| {
+        let Some(Paint::Gradient(g)) = n.appearance.fill().map(|f| &f.paint) else { panic!("a gradient: {n:?}") };
+        let stop = g.gradient.stops.iter().find(|s| (s.offset - 0.25).abs() < 0.01).unwrap_or_else(|| panic!("a stop: {:?}", g.gradient.stops));
+        stop.color
+    };
+    let [masked, plain] = back.layers[0].children().unwrap().as_slice() else { panic!("two objects") };
+    let inks = middle(plain).to_cmyk();
+    assert_eq!(inks.map(|ink| (ink * 100.0).round()), [50.0, 0.0, 0.0, 50.0]);
+    let shown = middle(&masked.extras().mask.as_ref().unwrap().art).to_rgb();
+    let mix = Color::lerp(&black, &cyan, 0.5).to_rgb();
+    assert_eq!([0, 1, 2].map(|i| (shown[i] - mix[i]).abs() < 0.03), [true; 3], "{shown:?}, on screen {mix:?}");
+    // A swatch with the gradient holds the inks. The fill on the page keeps its link to it, and the one in the
+    // mask is written without it, with a warning.
+    let gradient = |n: &Node| n.appearance.fill().unwrap().paint.clone();
+    let paint = gradient(doc.layers[0].children().unwrap().last().unwrap());
+    let linked = |in_mask: bool| {
+        let mut doc = doc.clone();
+        doc.swatches.push(Swatch { name: "Ramp".into(), paint: paint.clone(), global: false, spot: false });
+        let link = |n: &mut Node| {
+            let Paint::Gradient(g) = &mut n.appearance.fill_mut().unwrap().paint else { panic!("a gradient") };
+            g.swatch = Some("Ramp".into());
+        };
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let objects = layer.children_mut().unwrap();
+        if in_mask {
+            let mut extras = Arc::make_mut(&mut objects[0]).extras_mut();
+            link(Arc::make_mut(&mut extras.mask.as_mut().unwrap().art));
+        } else {
+            link(Arc::make_mut(&mut objects[1]));
+        }
+        let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+        let objects = back.layers[0].children().unwrap();
+        let read = if in_mask { gradient(&objects[0].extras().mask.as_ref().unwrap().art) } else { gradient(&objects[1]) };
+        let Paint::Gradient(g) = read else { panic!("a gradient") };
+        // The reader names a gradient without a swatch after its own definition.
+        (g.swatch.as_deref() == Some("Ramp"), warnings.iter().filter(|w| *w == writer::MASK_SWATCH).count())
+    };
+    assert_eq!(linked(false), (true, 0), "on the page");
+    assert_eq!(linked(true), (false, 1), "in the mask");
+}
+
 /// An opacity mask whose art doesn't all fit within the object limit is left out with its art,
 /// and the object it masks is written without it; the art left out leaves room for the objects
 /// after it.
@@ -43003,6 +43068,33 @@ fn a_cut_clipping_object_keeps_its_name_mask_and_variables() {
         assert_eq!(masked, 1 + parts, "{case}");
         assert_eq!(back.variables.objects_of("show"), vec![carrier], "{case}");
     }
+}
+
+/// The frames of clipping type that paints as a group keep their names once each: a frame with
+/// fills and strokes on its fills, and a frame with strokes alone on its strokes.
+#[test]
+fn the_frames_of_painted_clipping_type_are_named_once() {
+    use vectorcraft_doc::TextObject;
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let frame = |doc: &mut Document, y: f64, fill: Paint, name: &str| {
+        let look = vectorcraft_doc::CharStyle { fill, stroke: solid(Color::BLACK), stroke_width: 1.0, ..style(24.0, Color::BLACK) };
+        named(text_node(doc, TextObject::point(craft_geom::Point::new(30.0, y), "Clip", look)), name)
+    };
+    let both = frame(&mut doc, 40.0, solid(Color::rgb(1.0, 0.0, 0.0)), "Both");
+    let stroked = frame(&mut doc, 80.0, Paint::None, "Stroked");
+    let mut story = group(&mut doc, vec![both, stroked], false);
+    story.extras_mut().clip_pieces = true;
+    let member = square(&mut doc, Rect::new(30.0, 10.0, 150.0, 90.0), LEAF);
+    let top = group(&mut doc, vec![story, member], true);
+    doc.insert(Some(layer), usize::MAX, top).unwrap();
+    let text = program(&doc);
+    for name in ["Both", "Stroked"] {
+        assert_eq!(text.matches(&format!("%_/XMLUID : ({name}) ; (AI10_ArtUID) ,")).count(), 1, "{name}\n{text}");
+    }
+    let mut names = vec![];
+    read_back(&doc).layers[0].walk(&mut |n| names.extend(n.name.clone().filter(|name| name.starts_with("Both") || name.starts_with("Stroked"))));
+    assert_eq!(names, ["Both", "Stroked"], "{text}");
 }
 
 /// With too little room for the unpainted object that carries a cut clipping object's dictionary,

@@ -186,9 +186,9 @@ fn midpoint_stops_keep_a_shared_swatch() {
     for (s, tint) in g.stops.iter_mut().zip([1.0, 0.0]) {
         (s.swatch, s.tint) = (Some("Ink".into()), tint);
     }
-    let kept = g.with_midpoint_stops(|_, _| true);
+    let kept = g.with_midpoint_stops(false, |_, _| true);
     assert_eq!(*kept, g);
-    let written = g.with_midpoint_stops(|_, _| false);
+    let written = g.with_midpoint_stops(false, |_, _| false);
     let stops: Vec<_> = written.stops.iter().map(|s| (s.offset, s.midpoint, s.swatch.as_deref(), s.tint)).collect();
     assert_eq!(stops, [(0.0, 0.5, Some("Ink"), 1.0), (0.8, 0.5, Some("Ink"), 0.5), (1.0, 0.5, Some("Ink"), 0.0)]);
 }
@@ -200,7 +200,7 @@ fn inks_follow_the_curve() {
     (g.stops[0].color, g.stops[1].color) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
     let ink = g.ink_ramp().unwrap().at(0.5)[3];
     assert!((ink - 0.884).abs() < 0.003, "{ink}");
-    let black = g.with_black_midpoints().unwrap();
+    let black = g.with_ink_midpoints().unwrap();
     let ink = black.sample_keep_model(0.5).0.black_ink().unwrap();
     assert!((ink - 0.884).abs() < 0.003, "{ink}");
     assert!(black.stops.len() > 4 && black.stops.iter().all(|s| s.midpoint == 0.5), "{:?}", black.stops);
@@ -264,7 +264,7 @@ fn a_midpoint_stop_of_an_rgb_ink_is_mixed_from_its_rgb_color() {
     let mut from = GradientStop { midpoint: 0.25, swatch: Some("Quay Ink".into()), ..GradientStop::new(0.0, ink) };
     from.tints = Some(TintSource { shown: ink, ink: rgb });
     let g = Gradient::new(GradientKind::Linear, vec![from.clone(), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
-    let written = g.with_midpoint_stops(|_, _| false);
+    let written = g.with_midpoint_stops(false, |_, _| false);
     let middle = &written.stops[1];
     assert_eq!((written.stops.len(), middle.offset, middle.tint), (3, 0.25, 0.5));
     assert_eq!((middle.color, middle.tint_source()), (rgb.tinted(0.5), Some(rgb)));
