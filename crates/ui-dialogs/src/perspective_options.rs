@@ -12,6 +12,7 @@ use vectorcraft_tools::distort::perspective::widget::WidgetCorner;
 
 use super::form;
 use super::host::{HeldOk, open_held};
+use super::tool_options::ToolRows;
 use crate::VectorcraftApp;
 
 /// The dialog kind of Perspective Grid Options.
@@ -22,7 +23,7 @@ const CMD: &str = "perspective.widget.options";
 
 /// The dialog's rows; the position row is off while the widget is hidden.
 fn params() -> Vec<Param> {
-    let corners = WidgetCorner::ALL.iter().map(|c| (c.id().to_string(), c.label().into())).collect();
+    let corners = WidgetCorner::ALL.iter().map(|c| (c.id().to_string(), tl!(c.label()).into())).collect();
     vec![
         Param::new("show", tl!("Show Active Plane Widget"), ParamKind::bool(true)),
         Param::new("position", tl!("Widget Position:"), ParamKind::choice(corners, None)).enabled_when("show", true),
@@ -30,6 +31,15 @@ fn params() -> Vec<Param> {
         Param::new("anchorPoint", tl!("Anchor Point of Perspective Artwork"), ParamKind::bool(true)),
         Param::new("gridlineIntersection", tl!("Intersection of Gridlines"), ParamKind::bool(true)),
     ]
+}
+
+/// The option rows of the Perspective Grid tool with their current values. The headings stay in a panel section, because
+/// the last two rows take their meaning from the one above them.
+pub fn rows(app: &VectorcraftApp) -> ToolRows {
+    let saved = json!(app.session().prefs.perspective_widget);
+    let params = params();
+    let fields = saved.as_object().map(|saved| form::fields_of(&params, saved)).unwrap_or_default();
+    ToolRows::new(params, fields, |app, _, values| app.run(CMD, Value::Object(values)).map(|_| ())).with_headings()
 }
 
 fn build(fields: &mut DialogFields) -> ParamDialog<'_> {

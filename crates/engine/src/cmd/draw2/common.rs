@@ -690,10 +690,11 @@ pub(super) fn brush_region(pts: &[Point], size: f64) -> PathData {
 pub(super) fn target_paths(st: &DocState, sel: &Selection, area: Rect) -> Vec<NodeId> {
     let doc = &st.doc;
     let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut push = |n: &Node| {
         if let NodeKind::Path { guide: false, path, .. } = &n.kind
             && path.control_bounds().is_some_and(|b| b.inflate(0.5, 0.5).intersect(area).area() > 0.0 || b.width() == 0.0 || b.height() == 0.0)
-            && !out.contains(&n.id)
+            && seen.insert(n.id)
         {
             out.push(n.id);
         }
@@ -791,10 +792,11 @@ pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Resul
     };
     let editable = st.editable_in_isolation();
     let mut out: Vec<(NodeId, PathData, FillRule)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in target_paths(st, &st.selection, area) {
         let compound = doc.parent_of(id).and_then(|p| doc.node(p)).filter(|p| area_compound(p) && editable(p.id));
         let target = compound.map_or(id, |c| c.id);
-        if out.iter().any(|t| t.0 == target) {
+        if !seen.insert(target) {
             continue;
         }
         let (pd, rule) = match compound.map(|c| &c.kind) {

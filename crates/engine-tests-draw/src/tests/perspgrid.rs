@@ -25,6 +25,211 @@ fn not_booleans() -> [Value; 4] {
     [json!("true"), json!(1), json!("false"), json!([true])]
 }
 
+// ---------- a grid that can't be read ----------
+
+/// The perspective grid as the document of `s` stores it.
+fn stored_grid(s: &Session) -> Option<Value> {
+    s.doc().unwrap().doc.unknown.get(vectorcraft_tools::distort::perspective::DOC_KEY).cloned()
+}
+
+/// A file with a square attached to the left plane and an unreadable active plane.
+fn unreadable_grid_file() -> (u64, String) {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let square = run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 50, "height": 40}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "perspective.attach", json!({"ids": [square], "plane": "left"}));
+    let mut doc = vectorcraft_doc::Document::clone(&s.doc().unwrap().doc);
+    doc.unknown.get_mut(vectorcraft_tools::distort::perspective::DOC_KEY).unwrap()["plane"] = json!("ceiling");
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
+    (square, data)
+}
+
+fn open_unreadable_grid() -> (Session, u64, Value) {
+    let (square, data) = unreadable_grid_file();
+    let mut s = Session::new();
+    let opened = run(&mut s, "document.open", json!({"name": "street.vectorcraft", "dataBase64": data}));
+    assert_eq!(stored_grid(&s).unwrap()["plane"], "ceiling");
+    (s, square, opened)
+}
+
+#[test]
+fn opening_a_file_warns_of_a_grid_that_cannot_be_read() {
+    let (mut s, _, opened) = open_unreadable_grid();
+    let warnings = opened["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("ceiling")).count(), 1, "{warnings:?}");
+    let r = run(&mut s, "perspective.grid.get", json!({}));
+    assert_eq!((&r["defined"], &r["unreadable"]), (&json!(false), &warnings[0]));
+    run(&mut s, "perspective.grid.preset", json!({"kind": 1}));
+    let r = run(&mut s, "perspective.grid.get", json!({}));
+    assert_eq!((&r["defined"], &r["unreadable"]), (&json!(true), &Value::Null));
+}
+
+/// Commands that change a part of the grid, or edit objects on its planes, have no grid to start from.
+#[test]
+fn a_grid_that_cannot_be_read_stays_stored_when_a_command_needs_it() {
+    let (mut s, square, _) = open_unreadable_grid();
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, p) in [
+        ("perspective.grid.show", json!({"visible": true})),
+        ("perspective.grid.lock", json!({})),
+        ("perspective.grid.set", json!({"cell": 40})),
+        ("perspective.plane.set", json!({"plane": "right"})),
+        ("perspective.plane.move", json!({"plane": "left", "by": 10})),
+        ("perspective.plane.matchObject", json!({"id": square})),
+        ("perspective.plane.infer", json!({"at": [100, 100]})),
+        ("perspective.attach", json!({"ids": [square], "plane": "right"})),
+        ("perspective.release", json!({"ids": [square]})),
+        ("perspective.move", json!({"ids": [square], "from": [300, 200], "to": [320, 200]})),
+        ("perspective.transform", json!({"ids": [square], "matrix": [1, 0, 0, 1, 5, 0]})),
+        ("perspective.draw", json!({"command": "shape.ellipse", "params": {"x": 10, "y": 10, "width": 20, "height": 20}, "plane": "left"})),
+        ("perspective.presets.save", json!({"name": "Street"})),
+    ] {
+        let error = s.execute(cmd, &p).expect_err(cmd).to_string();
+        assert!(error.contains("ceiling"), "{cmd}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+    }
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    for (cmd, p) in [
+        ("perspective.nudge", json!({"dx": 1})),
+        ("perspective.move", json!({"from": [300, 200], "to": [320, 200]})),
+        ("perspective.transform", json!({"matrix": [1.5, 0, 0, 1.5, 0, 0]})),
+    ] {
+        let error = s.execute(cmd, &p).expect_err(cmd).to_string();
+        assert!(error.contains("ceiling"), "{cmd}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+    }
+    for tool in ["perspectiveGrid", "perspectiveSelection"] {
+        assert!(s.select_tool(tool, ViewInfo::default()).unwrap_err().to_string().contains("ceiling"), "{tool}");
+    }
+    // A preset with every field given takes nothing from the grid.
+    let fields = json!(GridDefinition { name: "Street".into(), kind: 1, ..Default::default() });
+    assert_eq!(run(&mut s, "perspective.presets.save", fields)["definition"]["kind"], 1);
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_len(&s), 0);
+}
+
+#[test]
+fn perspective_tools_are_inactive_after_opening_a_file_with_an_unreadable_grid() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+    use vectorcraft_tools::Cursor;
+
+    let (square, data) = unreadable_grid_file();
+    let view = ViewInfo::default();
+    for tool in ["perspectiveGrid", "perspectiveSelection"] {
+        let mut s = session();
+        s.select_tool(tool, view).unwrap();
+        run(&mut s, "document.open", json!({"name": "street.vectorcraft", "dataBase64": data}));
+        assert_eq!(s.tool_id(), tool);
+        assert_eq!(stored_grid(&s).unwrap()["plane"], "ceiling");
+        run(&mut s, "select.set", json!({"ids": [square]}));
+        let before = s.doc().unwrap().doc.clone();
+        let id = NodeId(square);
+        let from = before.bounds_of(&[id], false).unwrap().center();
+        assert_eq!(hit_test(&before, from, HitOptions::default()).unwrap().top_object(None), id);
+        let overlays = s.overlays(view);
+        assert!(overlays.is_empty(), "{tool}: {overlays:?}");
+
+        let g = PerspectiveGrid::current(&before);
+        let handle = if tool == "perspectiveGrid" {
+            Point::new(g.vp_left, g.horizon)
+        } else {
+            let (plane, depth, rect) = g.plane_bounds(&before, &[id]).unwrap();
+            g.homography_at(plane, depth).unwrap().apply(Point::new(rect.x0, rect.y0)).unwrap()
+        };
+        assert_eq!(s.cursor(handle, Mods::default(), view), Cursor::Arrow, "{tool}");
+        assert!(!s.tool_claims_key(ToolKey::Right, view), "{tool}");
+
+        for (kind, x) in [(PointerKind::Down, from.x), (PointerKind::Drag, from.x + 30.0), (PointerKind::Up, from.x + 30.0)] {
+            s.pointer(&PointerEvent::new(kind, x, from.y), view).unwrap();
+            assert!(!s.tool_busy() && !s.in_interaction(), "{tool}: {kind:?}");
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "{tool}");
+        assert_eq!(undo_len(&s), 0, "{tool}");
+        assert!(s.doc().unwrap().history.redo.is_empty(), "{tool}");
+    }
+}
+
+#[test]
+fn perspective_move_and_transform_refuse_an_unknown_plane_for_attached_objects() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let square = run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 50, "height": 40}))["id"].as_u64().unwrap();
+    run(&mut s, "perspective.attach", json!({"ids": [square], "plane": "left"}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_len(&s);
+    for (cmd, mut p) in [
+        ("perspective.move", json!({"ids": [square], "from": [300, 200], "to": [320, 200]})),
+        ("perspective.transform", json!({"ids": [square], "matrix": [1.5, 0, 0, 1.5, 0, 0]})),
+    ] {
+        for plane in [json!("ceiling"), json!(false), json!(3)] {
+            p["plane"] = plane;
+            let error = s.execute(cmd, &p).expect_err(cmd);
+            assert!(
+                matches!(&error, EngineError::BadParams { cmd: command, msg } if command == cmd && msg == "plane must be left|right|ground"),
+                "{cmd} {p}: {error}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+            assert_eq!(undo_len(&s), steps, "{cmd} {p}");
+            assert!(s.doc().unwrap().history.redo.is_empty(), "{cmd} {p}");
+        }
+    }
+}
+
+#[test]
+fn perspective_move_and_transform_with_no_fallback_plane_edit_only_attached_objects() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 3}));
+    let attached = run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 50, "height": 40}))["id"].as_u64().unwrap();
+    let loose = run(&mut s, "shape.rectangle", json!({"x": 360, "y": 200, "width": 50, "height": 40}))["id"].as_u64().unwrap();
+    run(&mut s, "perspective.attach", json!({"ids": [attached], "plane": "left"}));
+    run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
+    let id = NodeId(attached);
+    for (cmd, mut p) in [
+        ("perspective.move", json!({"from": [300, 200], "to": [320, 200], "plane": "none", "snap": false})),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 5, 0], "plane": "none"})),
+    ] {
+        let bounds = s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
+        p["ids"] = json!([attached]);
+        assert_eq!(run(&mut s, cmd, p.clone())["ids"], json!([attached]), "{cmd}");
+        assert_ne!(s.doc().unwrap().doc.bounds_of(&[id], false).unwrap(), bounds, "{cmd}");
+        run(&mut s, "edit.undo", json!({}));
+
+        let st = s.doc().unwrap();
+        let before = st.doc.clone();
+        let history = (st.history.step(), st.history.undo.len(), st.history.redo.len());
+        assert_eq!(grid(&s).plane, Plane::Right, "{cmd}");
+        p["ids"] = json!([loose]);
+        let error = s.execute(cmd, &p).expect_err(cmd);
+        assert!(matches!(&error, EngineError::Other(msg) if msg == "the object isn't on a perspective plane"), "{cmd}: {error}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc, before, "{cmd}");
+        assert_eq!((st.history.step(), st.history.undo.len(), st.history.redo.len()), history, "{cmd}");
+    }
+}
+
+/// A preset and Define Grid give a whole grid, which replaces the one that can't be read. Undo brings
+/// that one back, also after a view option of the new grid changed without an undo step.
+#[test]
+fn a_new_grid_replaces_one_that_cannot_be_read_and_undo_brings_it_back() {
+    for (cmd, p) in [("perspective.grid.preset", json!({"kind": 2})), ("perspective.grid.define", json!({}))] {
+        let (mut s, _, _) = open_unreadable_grid();
+        assert!(!s.doc().unwrap().is_dirty(), "{cmd}");
+        let stored = stored_grid(&s);
+        run(&mut s, cmd, p);
+        assert_eq!(undo_len(&s), 1, "{cmd}");
+        assert_eq!(PerspectiveGrid::from_doc(&s.doc().unwrap().doc).unwrap().kind, 2, "{cmd}");
+        run(&mut s, "perspective.grid.lock", json!({"on": true}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(stored_grid(&s), stored, "{cmd}");
+        assert!(!s.doc().unwrap().is_dirty(), "{cmd}");
+        run(&mut s, "edit.redo", json!({}));
+        let restored = PerspectiveGrid::from_doc(&s.doc().unwrap().doc).unwrap();
+        assert_eq!(restored.kind, 2, "{cmd}");
+        assert!(restored.locked, "{cmd}");
+    }
+}
+
 // ---------- M8.8: Define Grid ----------
 
 #[test]

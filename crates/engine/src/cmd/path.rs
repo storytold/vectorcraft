@@ -453,33 +453,52 @@ pub(super) fn listed_in<T>(
     cmd: &str,
     read: impl Fn(&Value, &PathData, usize) -> Result<T>,
 ) -> Result<Vec<(NodeId, T)>> {
-    let list = match p.get(key) {
-        None | Some(Value::Null) => return Ok(vec![]),
-        Some(v) => v.as_array().ok_or_else(|| bad(cmd, format!("`{key}` must be an array")))?,
-    };
-    let (mut out, mut kept) = (vec![], vec![]);
-    {
-        let st = s.doc()?;
-        let in_scope = st.editable_in_isolation();
-        for (i, w) in list.iter().enumerate() {
-            if !w.is_object() {
-                return Err(bad(cmd, format!("{key}[{i}] must be an object")));
-            }
-            let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("{key}[{i}]: missing id")))?;
-            let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("{key}[{i}]: object {id} is not a path")))?;
-            let item = read(w, path, i)?;
-            if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
-                out.push((id, item));
-                kept.push(w.clone());
-            } else if !s.previewing {
-                return Err(bad(cmd, format!("{key}[{i}]: object {id} is locked, hidden or outside the isolated object")));
-            }
-        }
-    }
-    if kept.len() < list.len() {
+    let Listed { items, left_out } = read_listed(s, p, (key, cmd), s.previewing, read)?;
+    if let Some(kept) = left_out {
         s.note_journal(key, json!(kept));
     }
-    Ok(out)
+    Ok(items)
+}
+
+/// What [`read_listed`] reads.
+struct Listed<T> {
+    /// Each path with what was read of its item.
+    items: Vec<(NodeId, T)>,
+    /// The items that stay in the list, when a path was left out of it.
+    left_out: Option<Vec<Value>>,
+}
+
+/// Reads the list `key` of the command `cmd` for [`listed_in`]. With `previewing`, a path that cannot be
+/// edited is left out instead of refused.
+fn read_listed<T>(
+    s: &Session,
+    p: &Value,
+    (key, cmd): (&str, &str),
+    previewing: bool,
+    read: impl Fn(&Value, &PathData, usize) -> Result<T>,
+) -> Result<Listed<T>> {
+    let list = match p.get(key) {
+        None | Some(Value::Null) => return Ok(Listed { items: vec![], left_out: None }),
+        Some(v) => v.as_array().ok_or_else(|| bad(cmd, format!("`{key}` must be an array")))?,
+    };
+    let (mut items, mut kept) = (vec![], vec![]);
+    let st = s.doc()?;
+    let in_scope = st.editable_in_isolation();
+    for (i, w) in list.iter().enumerate() {
+        if !w.is_object() {
+            return Err(bad(cmd, format!("{key}[{i}] must be an object")));
+        }
+        let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("{key}[{i}]: missing id")))?;
+        let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("{key}[{i}]: object {id} is not a path")))?;
+        let item = read(w, path, i)?;
+        if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
+            items.push((id, item));
+            kept.push(w.clone());
+        } else if !previewing {
+            return Err(bad(cmd, format!("{key}[{i}]: object {id} is locked, hidden or outside the isolated object")));
+        }
+    }
+    Ok(Listed { items, left_out: (kept.len() < list.len()).then_some(kept) })
 }
 
 /// What a path listed in a `with` of [`moved_with`] takes part with.
@@ -1641,46 +1660,8 @@ fn set_handle(s: &mut Session, p: &Value, both: bool) -> Result<Value> {
 /// listed moves both and becomes a corner. A move by nothing, with no anchor to make a corner,
 /// records no undo step.
 fn move_each_handle(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "path.moveHandles";
-    let list = match p.get("handles") {
-        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
-        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
-    };
-    if list.is_empty() {
-        return Err(bad(C, "`handles` is empty"));
-    }
-    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
-        return Err(bad(C, "dx and dy must be finite"));
-    }
-    let independent = switch_or(p, "independent", false, C)?;
-    let drawn = switch_or(p, "drawn", false, C)?;
-    if s.script_running() {
-        return Err(EngineError::Busy);
-    }
-    // Each anchor with the sides of it listed: (incoming, outgoing).
-    let mut anchors: BTreeMap<(NodeId, usize, usize), (bool, bool)> = BTreeMap::new();
+    let HandleMove { d, independent, drawn, mut anchors } = handle_move(s, p)?;
     let doc = &s.doc()?.doc;
-    for (i, h) in list.iter().enumerate() {
-        if !h.is_object() {
-            return Err(bad(C, format!("handles[{i}] must be an object")));
-        }
-        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
-        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
-        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
-        let out = match str_param(h, "which") {
-            Some("out") => true,
-            Some("in") => false,
-            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
-        };
-        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
-        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
-        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
-            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
-        }
-        let e = anchors.entry((id, si, ai)).or_default();
-        if out { e.1 = true } else { e.0 = true }
-    }
     // A move by nothing changes only the kind of anchors that become corners: those with both
     // handles listed, or every listed one with `independent`.
     // The other anchors are left out, so a live shape that only they lie on is not expanded.
@@ -1729,6 +1710,69 @@ fn move_each_handle(s: &mut Session, p: &Value) -> Result<Value> {
         edit(s)?
     }
     ok()
+}
+
+/// The params of `path.moveHandles`, read.
+struct HandleMove {
+    /// How far the handles move.
+    d: Vec2,
+    independent: bool,
+    drawn: bool,
+    /// Each anchor with the sides of it listed: (incoming, outgoing).
+    anchors: BTreeMap<AnchorAt, (bool, bool)>,
+}
+
+/// The errors `path.moveHandles` gives for the params `p`, without moving a handle: for a preview whose
+/// handles are all on locked or hidden paths.
+pub(crate) fn check_handle_move(s: &Session, p: &Value) -> Result<()> {
+    const C: &str = "path.moveHandles";
+    switch_or(p, "shared", false, C)?;
+    read_listed(s, p, ("follow", C), true, |w, path, i| listed_anchors(w, path, ("follow", i), C))?;
+    handle_move(s, p).map(|_| ())
+}
+
+/// Reads the params of `path.moveHandles`.
+fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
+    const C: &str = "path.moveHandles";
+    let list = match p.get("handles") {
+        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
+        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
+    };
+    if list.is_empty() {
+        return Err(bad(C, "`handles` is empty"));
+    }
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
+        return Err(bad(C, "dx and dy must be finite"));
+    }
+    let independent = switch_or(p, "independent", false, C)?;
+    let drawn = switch_or(p, "drawn", false, C)?;
+    if s.script_running() {
+        return Err(EngineError::Busy);
+    }
+    let mut anchors: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
+    let doc = &s.doc()?.doc;
+    for (i, h) in list.iter().enumerate() {
+        if !h.is_object() {
+            return Err(bad(C, format!("handles[{i}] must be an object")));
+        }
+        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
+        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
+        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
+        let out = match str_param(h, "which") {
+            Some("out") => true,
+            Some("in") => false,
+            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
+        };
+        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
+        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
+            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
+        }
+        let e = anchors.entry((id, si, ai)).or_default();
+        if out { e.1 = true } else { e.0 = true }
+    }
+    Ok(HandleMove { d, independent, drawn, anchors })
 }
 
 /// `path.setHandle` with `link` (the Anchor Point tool's Alt-drag on a handle): the handle goes to

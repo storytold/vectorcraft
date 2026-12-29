@@ -100,7 +100,7 @@ pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
-pub(crate) use path::{forget_lost_points, repeat_neighbors};
+pub(crate) use path::{check_handle_move, forget_lost_points, repeat_neighbors};
 pub(crate) mod pathops;
 pub(crate) mod patterncmds;
 pub mod patternlib;
@@ -605,7 +605,8 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 // ---------- param helpers ----------
 
-pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
+/// Reads the params of a recorded step as playing it does, with a null as an omitted value.
+pub use vectorcraft_engine_base::params::reading_saved_step;
 pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
@@ -913,14 +914,20 @@ pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
 }
 
-/// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in
-/// any case), the number after the last one tried, so a run of one name doesn't count up from 2
-/// again for each copy. Names only become taken meanwhile, so the result is the same.
-pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<String, usize>, taken: impl Fn(&str) -> bool) -> String {
+/// [`unique_name`] for names given one after another (an import): `next` keeps, per base, the number
+/// after the last one tried, so a run of one name doesn't count up from 2 again for each copy. `fold`
+/// gives the same text for names that `taken` doesn't tell apart: those are counted together. Names
+/// only become taken meanwhile, so the result is the same.
+pub(crate) fn unique_name_from(
+    base: &str,
+    next: &mut std::collections::HashMap<String, usize>,
+    fold: impl Fn(&str) -> String,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    let i = next.entry(base.to_lowercase()).or_insert(2);
+    let i = next.entry(fold(base)).or_insert(2);
     loop {
         let n = format!("{base} {i}");
         *i += 1;
@@ -956,12 +963,14 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, o
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+/// How far `object.nudge` moves with its params.
+pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
-pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::{colorized_images, paint_from, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};

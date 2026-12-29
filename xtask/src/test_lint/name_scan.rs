@@ -11,24 +11,49 @@
 //!
 //! - a list that each pass of the loop starts afresh;
 //! - a list whose length the loop compares with a number or a constant (`list.len() < MAX`);
+//! - a search bounded by a constant `take` after only `rev`, `copied`, `cloned`, `enumerate` or
+//!   `skip` steps (`list.iter().rev().take(8).any(…)`);
 //! - a loop over an array, a range or a constant that the code writes out;
 //! - a loop that ends when it has added an entry (`list.push(…); break;`).
 //!
-//! A search in a function that the loop calls, and a `contains` on a list of names, are not found.
+//! A search in a function that the loop calls is not found. The `repeat-scan-in-loop` rule
+//! ([`super::repeat_scan`]) finds a `contains` on a list of names.
 
 use super::flow::{Span, arguments, receiver};
 use super::loops::{constant, goes_on, loops, shipped};
-use super::{File, Hit, Rule, calls_at, contains, find_all, is_ident, norm, norm_words, statement_end, words};
+use super::{File, Hit, Rule, calls_at, contains, find_all, is_ident, matching, norm, norm_words, statement_end, words};
 
-const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
+pub(super) const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
 
-const GROWS: &[&str] = &["push", "push_back", "insert", "extend"];
+pub(super) const GROWS: &[&str] = &["push", "push_back", "insert", "extend"];
 
 /// The fields that name an entry.
 const NAMES: &[&str] = &["name", "key", "family"];
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !contains(&file.m, b".iter") || !GROWS.iter().any(|g| contains(&file.m, g.as_bytes())) {
+    if !contains(&file.m, b".iter") {
+        return vec![];
+    }
+    let by_name = |m: &[u8], at: usize, name: &str| {
+        let list = searched(m, at).filter(|_| SEARCHES.contains(&name) && compares_name(m, at))?;
+        Some(Scan { list, grows: GROWS })
+    };
+    scans(file, module_cfgs, Rule::NameScanInLoop, "by name ", &by_name)
+}
+
+/// A search that reads a list from its start.
+pub(super) struct Scan {
+    pub(super) list: String,
+    /// The methods that add to such a list.
+    pub(super) grows: &'static [&'static str],
+}
+
+/// Gives the list that a method searches, from the code, the offset of the method and its name.
+type FindScan<'a> = &'a dyn Fn(&[u8], usize, &str) -> Option<Scan>;
+
+/// The searches of a list in a loop that adds to it, as `scan` finds them. `how` goes into the note.
+pub(super) fn scans(file: &File, module_cfgs: &[String], rule: Rule, how: &str, scan: FindScan) -> Vec<Hit> {
+    if !GROWS.iter().any(|g| contains(&file.m, g.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
@@ -42,16 +67,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         }
         let calls = calls_at(m, from, to);
         for (at, name, method) in &calls {
-            if !method || !SEARCHES.contains(&name.as_str()) || !compares_name(m, *at) {
-                continue;
-            }
-            let Some(list) = searched(m, *at) else { continue };
+            let Some(Scan { list, grows }) = scan(m, *at, name).filter(|_| *method) else { continue };
             let root = list.split('.').next().unwrap_or_default();
             if around.starts_afresh(m, root, *at) {
                 continue;
             }
             let grows = calls.iter().find(|(at, name, method)| {
-                *method && GROWS.contains(&name.as_str()) && text(m, receiver(m, *at)) == list && goes_on(m, statement_end(m, *at), around, &all)
+                *method && grows.contains(&name.as_str()) && text(m, receiver(m, *at)) == list && goes_on(m, statement_end(m, *at), around, &all)
             });
             let Some(&(grows, ..)) = grows.filter(|_| !is_limited(m, &list, (from, to))) else { continue };
             // The outermost loop is first, and one hit is enough for a search.
@@ -59,7 +81,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             if hits.iter().any(|h: &Hit| h.line == line) {
                 continue;
             }
-            let mut hit = file.hit(*at, Rule::NameScanInLoop, "", format!("each pass searches `{list}` by name and the loop adds to it"));
+            let mut hit = file.hit(*at, rule, "", format!("each pass searches `{list}` {how}and the loop adds to it"));
             hit.gates.extend([file.lines.of(around.start), file.lines.of(grows)]);
             // A changed line can take the limit away: `list.len() < count`.
             hit.gates.extend(find_all(&m[from..to], format!("{list}.len()").as_bytes()).map(|at| file.lines.of(from + at)));
@@ -70,10 +92,27 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 }
 
 /// The list that the search at `at` goes through: `sheet.rows` in `sheet.rows.iter().rev().any(…)`.
-fn searched(m: &[u8], at: usize) -> Option<String> {
+/// `None` when a constant `take` bounds the search after only the steps listed above.
+pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
     let chain = text(m, receiver(m, at));
-    let list = &chain[..chain.find(".iter()").or_else(|| chain.find(".iter_mut()"))?];
-    (!list.is_empty() && list.bytes().all(|c| is_ident(c) || c == b'.')).then(|| list.to_owned())
+    let (head, rest) = chain.split_once('(')?;
+    let (list, iter) = head.rsplit_once('.')?;
+    let mut steps = rest.strip_prefix(')')?;
+    if !matches!(iter, "iter" | "iter_mut") || list.is_empty() || !list.bytes().all(|c| is_ident(c) || c == b'.') {
+        return None;
+    }
+    while let Some((step, _)) = steps.split_once('(') {
+        let open = step.len();
+        let Some(close) = matching(steps.as_bytes(), open) else { break };
+        let count = &steps[open + 1..close];
+        let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(");
+        match step {
+            ".take" if few => return None,
+            ".rev" | ".copied" | ".cloned" | ".enumerate" | ".skip" => steps = &steps[close + 1..],
+            _ => break,
+        }
+    }
+    Some(list.to_owned())
 }
 
 /// Whether the code in `span` compares the length of `list` with a limit: `list.len() < 64`,
@@ -96,14 +135,14 @@ fn is_limited(m: &[u8], list: &str, (from, to): Span) -> bool {
 }
 
 /// Whether the closure that the search at `at` gets compares the name of an entry.
-fn compares_name(m: &[u8], at: usize) -> bool {
+pub(super) fn compares_name(m: &[u8], at: usize) -> bool {
     let [(from, to)] = arguments(m, at)[..] else { return false };
     let field = |name: &&str| words(m, name.as_bytes(), from, to).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b"."));
     let test = norm(&m[from..to]);
     NAMES.iter().any(field) && ["==", "!=", ".eq(", ".eq_ignore_ascii_case("].iter().any(|op| test.contains(op))
 }
 
-fn text(m: &[u8], (from, to): Span) -> String {
+pub(super) fn text(m: &[u8], (from, to): Span) -> String {
     norm(&m[from..to])
 }
 
@@ -127,6 +166,9 @@ mod tests {
     fn a_loop_that_searches_the_list_it_adds_to_is_reported() {
         for body in [
             PLAIN,
+            "for i in items {\n    if !sheet.rows.iter().filter(|r| r.shown).take(8).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
+            "for i in items {\n    if !sheet.rows.iter().take(sheet.rows.len() + Row::EXTRA).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
+            "for i in items {\n    if !sheet.rows.iter().take(8).chain(more.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             // A name compared without its case, and a loop that empties another list.
             "let mut paper: Vec<(i64, Def)> = vec![];\nfor i in items.iter().filter(|i| i.shown) {\n    let Some(name) = i.label() else { continue };\n    if !paper.iter().any(|(_, l)| l.name.eq_ignore_ascii_case(name)) {\n        paper.push((i.at, Def { name: name.to_string() }));\n    }\n}",
             "for (name, size) in std::mem::take(&mut self.waiting) {\n    if !sheet.rows.iter().any(|r| r.name == name) {\n        sheet.rows.push(Row { name, size });\n    }\n}",
@@ -156,6 +198,7 @@ mod tests {
             // Each pass has a list of its own.
             "for i in items {\n    let mut parts = vec![];\n    parts.push(i.part());\n    if parts.iter().any(|p| p.name == i.name) {\n        done(parts);\n    }\n}",
             "for i in items {\n    let rows = &mut i.rows;\n    if !rows.iter().any(|r| r.name == name) {\n        rows.push(row());\n    }\n}",
+            "for i in items {\n    if !out.iter().rev().take(8).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The list has a limit.
             "for i in items {\n    if out.len() < MAX_ITEMS && !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if out.len() >= Item::MAX {\n        break;\n    }\n    if !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
