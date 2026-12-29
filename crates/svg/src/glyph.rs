@@ -32,7 +32,8 @@ const XLINK: &str = "http://www.w3.org/1999/xlink";
 /// ([`own_art`]). With the art, whether it uses the text's colours. `None` when the document doesn't read, is too large or has
 /// no such element.
 pub fn glyph_art(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Option<Color>) -> Option<(Node, bool)> {
-    glyph_art_with(document, gid, upem, fill, stroke, true)
+    // A glyph is one chunk, also in the text of a drawing of several that is being imported.
+    crate::chunks::reading("", || glyph_art_with(document, gid, upem, fill, stroke, true))
 }
 
 /// [`glyph_art`], the importer reading only what the glyph refers to when `reduce` ([`glyph`]).

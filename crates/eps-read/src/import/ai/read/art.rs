@@ -771,7 +771,7 @@ impl<'a> Reader<'a> {
         };
         // The patches join using CMYK colors before spot tints take on their RGB colors.
         settle_links(meshes.iter_mut(), &mut m.named, &m.linked);
-        show_tints(meshes.iter_mut(), &m.named, &self.names);
+        show_tints(meshes.iter_mut(), (&m.named, &m.in_rgb), &self.names);
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();

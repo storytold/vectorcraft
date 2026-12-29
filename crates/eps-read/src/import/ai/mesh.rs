@@ -54,6 +54,11 @@ const MIX_ROUNDING: f32 = 1e-5;
 /// Starts a link name that gives the kind of its color, `s` for a spot ink or `p`, before the name.
 const KIND_MARK: char = '\0';
 
+/// The name of the swatch that `link` is a link name of: `link` without the mark of its kind ([`KIND_MARK`]).
+fn swatch_name(link: &str) -> &str {
+    link.strip_prefix(KIND_MARK).map_or(link, |marked| marked.get(1..).unwrap_or_default())
+}
+
 /// A patch as read: its place in the grid (`/P`), its corners and the anchors on its edges.
 #[derive(Debug, Clone)]
 struct Cell {
@@ -99,6 +104,8 @@ struct Ink {
     name: String,
     /// It is a spot ink: neither a process plate nor a named process color.
     spot: bool,
+    /// It is given in its RGB form ([`ink`]).
+    in_rgb: bool,
     /// The swatch that a corner in this ink alone is linked to ([`linked_name`]).
     link: Option<Arc<str>>,
 }
@@ -133,7 +140,8 @@ impl Ink {
             Some("Process") => false,
             _ => !PROCESS_PLATES.contains(&name.as_str()),
         };
-        Some(Ink { color: ink(a, names)?, name, spot, link: linked_name(a, names).map(Arc::from) })
+        let in_rgb = a.iter().any(|v| matches!(v, V::Name(_)) && v.text().as_deref() == Some("DeviceRGB"));
+        Some(Ink { color: ink(a, names)?, name, spot, in_rgb, link: linked_name(a, names).map(Arc::from) })
     }
 }
 
@@ -317,6 +325,8 @@ pub(super) struct MeshReader {
     pub linked: HashMap<Arc<str>, usize>,
     /// Whether each name that a `/CS` links to is a spot ink's the first time.
     first_kinds: HashMap<Arc<str>, bool>,
+    /// The names, as in [`Self::named`], of the spot inks given in their RGB form that corners link to.
+    pub in_rgb: HashSet<Arc<str>>,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -363,6 +373,9 @@ impl MeshReader {
                             if !self.links_dropped && (self.named_inks | self.pending_named_inks) & bit == 0 {
                                 self.pending_named_inks |= bit;
                                 self.pending_named.push((name.clone(), ink.color, ink.spot));
+                                if ink.in_rgb && ink.spot {
+                                    self.in_rgb.insert(swatch_name(&name).into());
+                                }
                             }
                             Some((name, tint))
                         });
@@ -470,8 +483,7 @@ impl MeshReader {
             if self.linked.contains_key(&link) {
                 continue;
             }
-            let name = link.strip_prefix(KIND_MARK).map_or(&*link, |marked| marked.get(1..).unwrap_or_default());
-            self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
+            self.named.push(Named { name: swatch_name(&link).to_string(), color, rgb: None, tint: 1.0, spot });
             self.linked.insert(link, self.named.len() - 1);
         }
     }
@@ -675,17 +687,18 @@ pub(super) fn settle_links<'m>(meshes: impl IntoIterator<Item = &'m mut Gradient
 }
 
 /// Give the points of `meshes` that show a tint below 100% of a spot ink the tint of the RGB color that
-/// the file defines the ink in ([`Names::tint_source`]). Points with process-only names keep their
+/// the file defines the ink in ([`Names::tint_source`]), when the mesh gives the ink in its RGB form too
+/// (`in_rgb`): one that gives the ink in CMYK has CMYK tints. Points with process-only names keep their
 /// colors. For a shared name, points keep their colors if they exactly match the process tint.
-pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &[Named], names: &Names) {
-    if names.sources.is_empty() {
+pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, (named, in_rgb): (&[Named], &HashSet<Arc<str>>), names: &Names) {
+    if names.sources.is_empty() || in_rgb.is_empty() {
         return;
     }
     let process: HashMap<&str, Color> = named.iter().filter(|n| !n.spot).map(|n| (n.name.as_str(), n.color)).collect();
     let spots: HashSet<&str> = named.iter().filter(|n| n.spot).map(|n| n.name.as_str()).collect();
     for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points).filter(|p| p.tint < 1.0) {
         let is_process = |name: &str| process.get(name).is_some_and(|c| !spots.contains(name) || p.color == c.tinted(p.tint));
-        if let Some(source) = p.swatch.as_deref().filter(|name| !is_process(name)).and_then(|name| names.tint_source(name))
+        if let Some(source) = p.swatch.as_deref().filter(|name| in_rgb.contains(*name) && !is_process(name)).and_then(|name| names.tint_source(name))
             && same_color(&p.color, &source.shown.tinted(p.tint))
         {
             p.color = source.ink.tinted(p.tint);
