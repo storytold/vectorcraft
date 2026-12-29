@@ -3,8 +3,8 @@
 /// The View menu commands that the app runs itself, not the engine, and that can be steps of an
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, Keep Bounding Box Square to the Page, and the items that show
-/// or hide or turn snapping on or off. The saved-view slots are not among them.
-pub const UI_STEP_COMMANDS: [&str; 35] = [
+/// or hide, turn snapping on or off or set the guide angles and rotation steps. The saved-view slots are not among them.
+pub const UI_STEP_COMMANDS: [&str; 37] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -39,6 +39,8 @@ pub const UI_STEP_COMMANDS: [&str; 35] = [
     "view.snapToPoint",
     "view.snapToGlyph",
     super::smart_guides::ANGLES,
+    super::smart_guides::TICK_STEP,
+    super::smart_guides::SHIFT_STEP,
     super::snapping_presets::COMMAND,
 ];
 
