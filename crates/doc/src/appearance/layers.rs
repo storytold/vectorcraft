@@ -112,6 +112,9 @@ pub struct FillLayer {
     /// separation is prepared ([`super::with_mesh_inks`]). Never saved.
     #[serde(skip)]
     pub mesh_inks: Option<std::sync::Arc<super::MeshInks>>,
+    /// The gradient mesh this piece comes from, kept during [`super::with_mesh_sources`]. Never saved.
+    #[serde(skip)]
+    pub mesh_source: Option<std::sync::Arc<super::MeshSource>>,
     #[serde(default = "one", deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
@@ -151,6 +154,7 @@ impl FillLayer {
             plate_source: None,
             source_inks: None,
             mesh_inks: None,
+            mesh_source: None,
             opacity: 1.0,
             blend: BlendMode::Normal,
             visible: true,

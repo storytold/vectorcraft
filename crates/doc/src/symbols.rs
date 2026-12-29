@@ -17,7 +17,9 @@ pub use empty_instances::EmptyInstances;
 
 use crate::image_quad::max_stretch;
 use crate::pattern::{MIN_GRID_PITCH, MaskScope};
-use crate::symbol_nine_slice::{MAX_SLICE_DEPTH, draws_symbol_art_with, mask_draws, plain_paint, transformed, type_path_draws_symbols};
+use crate::symbol_nine_slice::{
+    MAX_SLICE_DEPTH, draws_mapped_symbols, draws_symbol_art_with, has_visible_effects, mask_draws, plain_paint, transformed, type_path_draws_symbols,
+};
 use crate::{
     AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES, Symbol,
     brush_room::{self, Reshaping},
@@ -113,7 +115,8 @@ pub(crate) struct ArtBox {
     /// it when nothing in it is drawn ([`SymbolBoxes::drawn_art`]).
     pub(crate) geometric: Rect,
     /// The geometric bounds of all of the art, hidden members included: the box that the symbol's
-    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]).
+    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]). In a document that keeps the boxes of another
+    /// ([`Document::keep_slice_boxes_of`]) it is the box there, which the art can reach past.
     pub(crate) frame: Rect,
     /// Nested placements or rotated or reflected Repeat copies need outline measurement even for a translation.
     has_transformed_placements: bool,
@@ -334,7 +337,7 @@ struct SlicedPaints {
     /// Whether it draws every visible paint in one color ([`crate::node::NodeExtras::repeater_color`]).
     one_color: bool,
     /// The objects it shows or hides by their opacity ([`crate::symbol_overrides::opacity_switches`])
-    /// whose type paths draw symbol art, since that paint counts only when the type draws
+    /// whose type paths or effects can draw symbol art, since the art counts only when the object draws
     /// ([`SymbolBoxes::opacity_places`]).
     switched: Vec<(Vec<u32>, bool)>,
 }
@@ -628,7 +631,8 @@ pub(crate) fn outside_inputs() -> OutsideInputs {
 }
 
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
-/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
+/// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), the
+/// boxes the guides cut that the document keeps ([`Document::keep_slice_boxes_of`]), what
 /// boxes depend on outside the document ([`OutsideInputs`]), the symbols' natural sizes (how far
 /// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), which symbols are variants
 /// of others (the area of a Template Repeater that draws an instance,
@@ -646,6 +650,7 @@ pub(crate) struct KeptKey {
     open_fills_hidden: bool,
     guides: Option<serde_json::Value>,
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
+    slice_boxes: crate::symbol_nine_slice::KeptSliceBoxes,
     sizes: Option<serde_json::Value>,
     placed_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     variants: Option<serde_json::Value>,
@@ -670,6 +675,7 @@ impl KeptKey {
             open_fills_hidden: doc.hides_open_fills() || doc.setup.dont_fill_open_paths,
             guides: doc.unknown.get(Self::GUIDES).cloned(),
             placed_guides: doc.placed_reads.symbol_guides.clone(),
+            slice_boxes: doc.kept_slice_boxes.clone(),
             sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
             placed_sizes: doc.placed_reads.symbol_sizes.clone(),
             variants: doc.unknown.get(crate::SYMBOL_VARIANTS).cloned(),
@@ -689,6 +695,7 @@ impl KeptKey {
             && self.open_fills_hidden == (doc.hides_open_fills() || doc.setup.dont_fill_open_paths)
             && self.guides.as_ref() == doc.unknown.get(Self::GUIDES)
             && self.placed_guides == doc.placed_reads.symbol_guides
+            && self.slice_boxes.same(&doc.kept_slice_boxes)
             && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
             && (Arc::ptr_eq(&self.placed_sizes, &doc.placed_reads.symbol_sizes) || self.placed_sizes == doc.placed_reads.symbol_sizes)
             && self.variants.as_ref() == doc.unknown.get(crate::SYMBOL_VARIANTS)
@@ -707,6 +714,7 @@ impl KeptKey {
             && self.open_fills_hidden == other.open_fills_hidden
             && self.guides == other.guides
             && self.placed_guides == other.placed_guides
+            && self.slice_boxes.same(&other.slice_boxes)
             && self.sizes == other.sizes
             && self.placed_sizes == other.placed_sizes
             && self.variants == other.variants
@@ -1434,7 +1442,8 @@ impl<'a> SymbolBoxes<'a> {
         #[cfg(any(test, feature = "symbol-read-count"))]
         ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
         let measure = |art: &Arc<Node>| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)));
-        self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()
+        let art = self.with_all_copy_work(|| self.measure_art(name, measure)).flatten()?;
+        Some(ArtBox { frame: self.doc.kept_slice_boxes.get(name).unwrap_or(art.frame), ..art })
     }
 
     /// How far the strokes in the inline graphics of type `t` can paint past the room the layout
@@ -3224,7 +3233,8 @@ impl<'a> SymbolBoxes<'a> {
     /// Whether 9-slice guides can place the object that `path` names in `art`, the art of the symbol
     /// named `name`, another way once its opacity shows or hides it: a type path that then draws in it
     /// or in its opacity masks draws symbol art. The members of a group or layer are placed one by one
-    /// whatever its own opacity. Each object is searched once.
+    /// whatever its own opacity. A visible effect can draw mapped symbol art once an override gives
+    /// it paint and the object shows. Each object is searched once.
     fn opacity_places(&self, name: &str, art: &Node, path: &[u32]) -> bool {
         let Some(n) = crate::symbol_overrides::part(art, path) else { return false };
         if path.len() < MAX_SLICE_DEPTH as usize && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
@@ -3233,12 +3243,12 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(&places) = self.opacity_placed.borrow().get(name).and_then(|paths| paths.get(path)) {
             return places;
         }
-        // As [`draws_symbol_art_with`] counts the paint of type paths.
+        // A paint override can make a visible effect draw mapped art.
         let mut places = false;
         let mut stack = vec![n];
         while !places && let Some(n) = stack.pop() {
-            places = type_path_draws_symbols(n, |pattern| self.tile_draws_symbols(pattern));
-            stack.extend(n.children().into_iter().flatten().map(|c| &**c).filter(|c| !c.draws_nothing()));
+            places = type_path_draws_symbols(n, |pattern| self.tile_draws_symbols(pattern)) || has_visible_effects(n);
+            stack.extend(n.children().into_iter().flatten().map(|c| &**c).filter(|c| c.visible));
             stack.extend(n.extras().mask.as_ref().filter(|m| mask_draws(m)).map(|m| &*m.art));
         }
         self.opacity_placed.borrow_mut().entry(name.to_string()).or_default().insert(path.to_vec(), places);
@@ -3353,7 +3363,7 @@ impl<'a> SymbolBoxes<'a> {
     /// the document whose tile, or a pattern in that tile, draws symbol art as the document is drawn
     /// ([`Document::with_open_fills_hidden`]).
     pub(crate) fn draws_symbol_art(&self, n: &Node) -> bool {
-        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern))
+        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern), |n| draws_mapped_symbols(self.doc, n))
     }
 
     /// Whether the tile of the document's pattern `name` draws symbol art. Each tile is searched once.
@@ -3367,12 +3377,13 @@ impl<'a> SymbolBoxes<'a> {
         while !draws && let Some(tile) = tiles.pop() {
             draws = self.doc.pattern(&tile).is_some_and(|def| {
                 def.art.iter().any(|n| {
-                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), |nested| {
+                    let pattern = |nested: &str| {
                         if seen.insert(nested.to_string()) {
                             tiles.push(nested.to_string());
                         }
                         false
-                    })
+                    };
+                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), pattern, |n| draws_mapped_symbols(self.doc, n))
                 })
             });
         }

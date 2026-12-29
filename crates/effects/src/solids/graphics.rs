@@ -155,7 +155,7 @@ impl MappedGraphic {
 
     /// Where the graphic's art goes in the face's plane, for symbol art whose bounds are `art` on an
     /// object whose bounds have center `center`.
-    fn placement(&self, art: Rect, center: Point) -> Affine {
+    pub(super) fn placement(&self, art: Rect, center: Point) -> Affine {
         let place = Affine::translate((center.x + self.x, center.y + self.y))
             * Affine::rotate(-self.rotation.to_radians())
             * Affine::scale(self.scale / 100.0)
@@ -1570,6 +1570,11 @@ fn triangle_map(from: &[Point], to: &[Point]) -> Option<Affine> {
 fn counterclockwise(t: &[Point]) -> Option<[Point; 3]> {
     let [a, b, c] = <[Point; 3]>::try_from(t).ok()?;
     Some(if (b - a).cross(c - a) < 0.0 { [a, c, b] } else { [a, b, c] })
+}
+
+/// Does symbol `name` of `doc` draw anything as a graphic?
+pub(super) fn draws_art(doc: &Document, name: &str) -> bool {
+    SymbolArt::new(Some(doc)).pieces(name).is_some_and(|read| read.is_ok_and(|pieces| pieces.iter().any(|p| p.draws)))
 }
 
 /// The bounds of the art symbol `name` of `doc` draws as a graphic, in the symbol's coordinates.
