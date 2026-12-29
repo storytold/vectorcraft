@@ -50,8 +50,25 @@ pub use import::{
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
-/// Cap height as a fraction of the type size: the height of CAD text is that of its capitals.
+/// Cap height as a fraction of the type size, for a font that gives none and for a family that is
+/// missing ([`cap_height`]).
 const CAP_HEIGHT: f64 = 0.7;
+
+/// The cap height of the font of type of style `st`, as a fraction of its em: the height of CAD
+/// text is that of its capitals. The font is the one a document carries for the run, when the
+/// style is bound to it ([`vectorcraft_text::in_file_fonts`]), else the installed face of its
+/// family and style, or the closest style of that family. [`CAP_HEIGHT`] when that font gives no
+/// cap height or one that a font size can't measure ([`vectorcraft_text::FontFace::font_height`]),
+/// and when the family is missing: the font that stands in for it is not measured, so a size
+/// does not depend on which font that is.
+fn cap_height(st: &vectorcraft_doc::CharStyle) -> f64 {
+    use vectorcraft_text::FontMatch;
+    let db = vectorcraft_text::FontDb::global();
+    let face = db.style_face(st).filter(|f| {
+        st.file_font_id == Some(f.id()) || db.resolve(&st.font_family, &st.font_style).is_some_and(|(_, found)| found != FontMatch::Missing)
+    });
+    face.and_then(|f| f.font_height(vectorcraft_doc::FontHeightReference::CapHeight, false)).unwrap_or(CAP_HEIGHT)
+}
 
 /// The `$INSUNITS` codes of the units documents use (feet and inches write feet).
 const INSUNITS: [(u8, Unit); 7] =
