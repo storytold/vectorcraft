@@ -131,7 +131,7 @@ fn an_isolated_group_still_blends_as_one_picture() {
     let mut one = blended(instance(), BlendMode::Screen);
     one.isolate = true;
     let mut other = blended(instance(), BlendMode::Multiply);
-    other.visible = false;
+    (other.id, other.visible) = (NodeId(904), false);
     let mut d = over_inks(Node::group(NodeId(901), vec![Arc::new(one), Arc::new(other)]));
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
     assert_eq!(inks(&d), [0.0, 0.0, 0.0]);

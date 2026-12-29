@@ -1500,12 +1500,18 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         Some(k) => k.inputs.three_d.clone(),
         None => ThreeDDefinitions::of(doc),
     };
+    let same_layers = |k: &Prepared| k.layers.0.iter().map(Arc::as_ptr).eq(doc.layers.iter().map(Arc::as_ptr));
+    let symbols_in_blends = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.holds_art_of(doc) && same_layers(k)) {
+        _ if seps.is_none() => BTreeSet::new(),
+        Some(k) => k.inputs.blended_symbols.clone(),
+        None => blended_symbols(doc),
+    };
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
         three_d: three_d.clone(),
-        blended_symbols: seps.map(|_| blended_symbols(doc)).unwrap_or_default(),
+        blended_symbols: symbols_in_blends,
     };
     let earlier = kept.take().filter(|k| k.inputs == inputs);
     let how = How {
