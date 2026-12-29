@@ -15,6 +15,7 @@ use craft::ui::primitives::{AppIcons, register_app_icons};
 /// menu of its family. An icon is listed only where it stands for what the command does and no
 /// other button here shows it.
 pub(crate) const ICONS: &[(&str, &str)] = &[
+    ("art.replace", "dc-find-replace-art"),
     // File
     ("file.newDialog", "file-plus"),
     ("file.newFromTemplate", "dc-new-from-template"),

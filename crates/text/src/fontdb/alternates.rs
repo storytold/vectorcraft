@@ -81,7 +81,7 @@ impl FontFace {
     /// The character a glyph's name says it belongs to: the one whose glyph carries the name up
     /// to its first `.` (`A` for `A.salt`, `s` for `s.ss1`; the lowest character when several map
     /// that glyph). `None` when the glyph has no name, or no character maps a glyph of that name.
-    fn name_owner(&self, gid: u32) -> Option<char> {
+    pub fn name_owner(&self, gid: u32) -> Option<char> {
         let base = self.glyph_name(gid)?;
         let base = base.split('.').next().unwrap_or_default();
         let names = self.named_chars.get_or_init(|| {

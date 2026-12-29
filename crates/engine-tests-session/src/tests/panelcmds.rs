@@ -1987,7 +1987,7 @@ fn delete_empty_artboards_measures_clipped_art_through_the_clip() {
     assert_eq!(artboard_names(&s), ["Artboard 1", "Artboard 3"]);
 }
 
-/// A brush on a path or on the frame of a text mask can reach a board beyond its source geometry.
+/// A brush on a path or on the frame of type, a mask or not, can reach a board beyond its source geometry.
 #[test]
 fn delete_empty_artboards_keeps_a_board_reached_only_by_a_paths_brush() {
     for (clipping, brushed, hidden, text) in [
@@ -1997,7 +1997,9 @@ fn delete_empty_artboards_keeps_a_board_reached_only_by_a_paths_brush() {
         (true, true, true, false),
         (true, true, false, true),
         (true, true, true, true),
+        (false, false, false, true),
         (false, true, false, true),
+        (false, true, true, true),
     ] {
         let mut s = row_of_artboards(1);
         s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 200, "height": 150})).unwrap();
@@ -2031,13 +2033,12 @@ fn delete_empty_artboards_keeps_a_board_reached_only_by_a_paths_brush() {
             Ok(())
         })
         .unwrap();
-        let keeps_both = brushed && (clipping || !text);
         assert_eq!(
             delete_empty_enabled_and_outcome(&mut s),
-            (!keeps_both, !keeps_both),
+            (!brushed, !brushed),
             "clipping={clipping}, brushed={brushed}, hidden={hidden}, text={text}"
         );
-        assert_eq!(s.doc().unwrap().doc.artboards.len(), if keeps_both { 2 } else { 1 });
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), if brushed { 2 } else { 1 });
     }
 }
 

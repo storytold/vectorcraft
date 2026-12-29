@@ -1095,6 +1095,16 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
     std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
+/// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
+/// folder that was there already or whose parent folder was missing too.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
+    may_write(path)?;
+    let made = std::fs::create_dir(path).is_ok();
+    create_dir(path)?;
+    Ok(made)
+}
+
 /// Write `bytes` to a new file at `path`. A file already at `path` is an error and is never
 /// replaced. When the write fails part way, the file it started is removed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1471,6 +1481,11 @@ pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) ->
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
     Err(no_fs(path))
 }
 

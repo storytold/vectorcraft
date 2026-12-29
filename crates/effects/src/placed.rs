@@ -356,8 +356,11 @@ impl<'a> LiveInstances<'a> {
         // The group around the art counts too.
         let fits = |most: u64| most < self.nodes.left() || refuse();
         let fits = self.tile.is_some().then_some(&fits as &dyn Fn(u64) -> bool);
+        let placement = vectorcraft_doc::live::PlacementCharges::now();
         let art = crate::live::outline_object_within(Some(self.doc), n, fits).filter(|art| self.nodes.charge_with_masks(art));
         let Some(art) = art else {
+            // Art that `nodes` refuses once it is placed is dropped, so it takes no placement work.
+            placement.take_back_unrefused();
             let mut refused = self.refused.borrow_mut();
             if let Some(n) = in_tile.filter(|_| self.nodes.spent() && refused.len() < MAX_REFUSED) {
                 refused.push((n, left));
@@ -1647,6 +1650,23 @@ mod mask_tests {
             assert_eq!((made, left), (Some(([true; 2], 0)), MAX_SYMBOL_NODES as usize), "{name}");
             let measured = slices.0.as_ref().unwrap().refused.borrow().len();
             assert_eq!(measured, 1, "the next tile does not measure {name} again");
+        }
+    }
+
+    /// Art that the object count refuses only once it is placed gives its placement work back.
+    #[test]
+    fn placed_symbol_art_that_the_count_refuses_takes_no_placement_work() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(square(1)), dynamic: false });
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        // The square and the group around it are two objects.
+        for (room, placed) in [(2, true), (1, false)] {
+            let live = LiveInstances::new(&doc, HashSet::from(["S".to_owned()]));
+            live.nodes.restart_with(room);
+            let mut left = 1_000;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || (live.art_of(&instance).is_some(), 0));
+            assert_eq!(made, Some((placed, 0)), "room for {room}");
+            assert_eq!(left == 1_000, !placed, "room for {room}: {left} left");
         }
     }
 

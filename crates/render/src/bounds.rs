@@ -70,7 +70,7 @@ enum PathBrushBounds {
     Drawn(Option<Rect>),
 }
 
-/// Check whether the brush art of paths would meet an area if shown. The callback takes a node,
+/// Check whether the brush art of paths and type would meet an area if shown. The callback takes a node,
 /// its clipping role, an area, and whether an exact result is required. For a clipping path, only
 /// its painted parts count. Each node and role shares its bounds across areas and passes.
 pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node, bool, Rect, bool) -> bool) -> R) -> R {
@@ -81,9 +81,10 @@ pub fn with_path_brush_hits<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&No
         let meets = |b: Rect| b.x0 <= area.x1 && area.x0 <= b.x1 && b.y0 <= area.y1 && area.y0 <= b.y1;
         let mut kept = cache.borrow_mut();
         let bounds = kept.entry((n.id, as_clip)).or_insert_with(|| {
-            let path = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
-            let mask = as_clip && (matches!(n.kind, NodeKind::Text(_)) || n.extras().clip_pieces);
-            if (path || mask) && brush_fx::holds_brushed(symbols, n) {
+            // The frame or path of type can have a brush, as a clipping path and as ordinary art.
+            let drawn = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+            let pieces = as_clip && n.extras().clip_pieces;
+            if (drawn || pieces) && brush_fx::holds_brushed(symbols, n) {
                 PathBrushBounds::Cull(fx::object_brush_cull_bounds(symbols, &brushes, &shown_for_brush(n, as_clip), as_clip))
             } else {
                 PathBrushBounds::Drawn(None)

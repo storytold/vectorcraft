@@ -2254,6 +2254,8 @@ impl DockPanels<String> for Panels<'_> {
         {
             self.app.dock_rt.drawing_layers.push(layer);
         }
+        // Before the body, which can take the press or the Escape.
+        crate::color_fields::follow_window(self.app, ui.ctx());
         crate::caught::dock_part(self.app, ui, panel, |app, ui| crate::dock::panel_body(app, ui, panel));
         // A floating panel's OS window runs a pass of its own, whose leftover keys the main window's pass never sees.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {

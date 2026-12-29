@@ -543,7 +543,7 @@ impl VectorcraftApp {
             }
             let dismiss = match id {
                 "edit.cut" if self.session.tool_wants_text() => false,
-                "document.find" => params.get("select").and_then(Value::as_bool) == Some(true),
+                "document.find" | "art.find" => vectorcraft_engine::find_selects(id, &params),
                 // The font menu can resize its own sample rows while a preview is active.
                 "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
                 _ => {
@@ -697,7 +697,9 @@ impl VectorcraftApp {
             return Err(e);
         }
         *ended = crate::shortcuts::switches::before_command(self, id, &params);
-        self.wait_for_tool_edit(id);
+        if !vectorcraft_engine::only_finds(id, &params) {
+            self.wait_for_tool_edit(id);
+        }
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
         if !self.addon_dialogs.using_opening_artboard {

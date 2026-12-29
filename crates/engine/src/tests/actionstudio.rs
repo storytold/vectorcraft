@@ -2,6 +2,7 @@
 //! renamed, locked, grouped, limited and played back.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::LiveNode;
 
 use crate::*;
 
@@ -152,6 +153,26 @@ fn an_entry_says_why_it_cannot_play_now() {
     s.execute("actionStudio.play", &json!({ "id": effect })).unwrap();
 }
 
+/// An entry recorded without `ids` for a command that is on in every document says that it needs a selection. A selected
+/// guide is enough for a transform.
+#[test]
+fn an_entry_recorded_without_ids_needs_a_selection() {
+    use crate::cmd::actionstudio::play_off_reason;
+
+    let mut s = session_with_doc();
+    let guide = s.execute("guide.add", &json!({ "vertical": true, "pos": 50 })).unwrap()["index"].clone();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    s.execute("object.transform", &json!({ "matrix": [2, 0, 0, 2, 0, 0] })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 50 })).unwrap();
+    let entries = ["object.transform", "object.setProps"].map(|command| entry_id(&mut s, command));
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [None, None], "the rectangle is selected");
+    s.execute("select.none", &json!({})).unwrap();
+    let why = crate::cmd::has_selection(&s).unwrap_err();
+    assert_eq!(entries.map(|id| play_off_reason(&s, id)), [Some(why.clone()), Some(why)]);
+    s.execute("guide.select", &json!({ "indexes": [guide] })).unwrap();
+    assert_eq!(play_off_reason(&s, entries[0]), None, "a transform moves a selected guide");
+}
+
 #[test]
 fn recording_pauses_stop_new_entries() {
     let mut s = session_with_doc();
@@ -172,6 +193,40 @@ fn recording_pauses_stop_new_entries() {
     s.execute("actionStudio.clearPauseTypes", &json!({})).unwrap();
     s.execute("shape.rectangle", &json!({ "x": 90, "y": 90, "width": 60, "height": 60 })).unwrap();
     assert_eq!(commands(&mut s).iter().filter(|c| *c == "shape.rectangle").count(), 2);
+}
+
+#[test]
+fn resuming_the_same_type_unticks_every_entry_of_it_and_no_other() {
+    let mut s = session_with_doc();
+    for x in [20, 90] {
+        s.execute("shape.rectangle", &json!({ "x": x, "y": 20, "width": 60, "height": 60 })).unwrap();
+    }
+    s.execute("paint.setFill", &json!({ "color": "#00ff00" })).unwrap();
+    let ticked = |s: &Session| -> Vec<(u64, bool)> {
+        let entry = |node: &LiveNode| match node {
+            LiveNode::Entry(e) => (e.id, e.pause_type),
+            LiveNode::Group(g) => panic!("no group was made: {g:?}"),
+        };
+        s.active().unwrap().action_studio.nodes.iter().map(entry).collect()
+    };
+    let ids: Vec<u64> = ticked(&s).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 3);
+    for id in &ids {
+        s.execute("actionStudio.setPauseType", &json!({ "id": id })).unwrap();
+    }
+    let all = [(ids[0], true), (ids[1], true), (ids[2], true)];
+    for refused in [
+        json!({ "id": ids[0], "sameType": true }),
+        json!({ "id": ids[0], "paused": true, "sameType": true }),
+        json!({ "id": ids[0], "paused": false, "sameType": "yes" }),
+        json!({ "id": 9999, "paused": false, "sameType": true }),
+    ] {
+        assert!(s.execute("actionStudio.setPauseType", &refused).is_err(), "{refused}");
+        assert_eq!(ticked(&s), all, "{refused}");
+    }
+    let reply = s.execute("actionStudio.setPauseType", &json!({ "id": ids[1], "paused": false, "sameType": true })).unwrap();
+    assert_eq!(reply, json!({ "id": ids[1], "paused": false }));
+    assert_eq!(ticked(&s), [(ids[0], false), (ids[1], false), (ids[2], true)]);
 }
 
 #[test]
