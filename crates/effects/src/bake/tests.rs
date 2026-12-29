@@ -1860,7 +1860,7 @@ fn an_instances_shape_art_and_bent_art_hold_no_pathfinder_effect() {
 
     let d = doc_with_united_instance(vec![]);
     let hook = |n: &Node| crate::outline_object(Some(&d), n);
-    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None, axes: None };
     let content = [Arc::new(d.node(NodeId(900)).unwrap().clone())];
     let bent = vectorcraft_doc::live::envelope_expand(&content, &kind, 50.0, Some(&hook));
     let mut paths = 0;
@@ -3001,6 +3001,62 @@ fn rasterized_type_beside_type_that_stays_type_keeps_the_place_of_its_image() {
     assert_eq!(kept, 1, "the plain type stays type");
     let [image] = images.as_slice() else { panic!("one image, not {images:?}") };
     assert_eq!(image[..2], [crate::RASTERIZE, "distort.transform"]);
+}
+
+/// A blend, a repeat and an envelope that the generation budget refuses stay as they are beside type
+/// that a Transform effect on the group, or on the group around it, moves. The copies that a Transform
+/// effect makes have no such object.
+#[test]
+fn live_objects_that_are_refused_beside_moved_type_stay_live() {
+    use vectorcraft_doc::live::{is_live, with_generation_budget};
+
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let square = |id: u64, x: f64| {
+        let path = shapes::rectangle(Rect::new(x, 100.0, x + 10.0, 110.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+    };
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = NodeKind::Blend { children: vec![square(901, 0.0), square(902, 100.0)], spec: Box::new(spec) };
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![square(903, 0.0)], 5.0, 5.0));
+    let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square(904, 0.0)],
+        kind: Box::new(warp),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    let d = Document::new(400.0, 400.0);
+    for (what, kind) in [("blend", blend), ("repeat", repeat), ("envelope", envelope)] {
+        let live = Arc::new(Node::new(NodeId(951), kind));
+        let inner = Node::group(NodeId(950), vec![Arc::new(type_node(60)), Arc::clone(&live)]);
+        let around = Node::group(NodeId(952), vec![Arc::new(inner.clone())]);
+        // The live objects left in the art, and how far each type object in it has moved.
+        let art = |group: &Node, copies: usize| {
+            let mut group = group.clone();
+            group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200, "copies": copies})));
+            let art = with_generation_budget(0, || container_keeping_type(&d, &group)).expect("the group keeps its type");
+            let (mut kept, mut moves) = (vec![], vec![]);
+            art.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    moves.push(t.xf.as_coeffs()[4].round() as i64 - 20);
+                } else if is_live(c) {
+                    kept.push(c.clone());
+                }
+            });
+            (kept, moves)
+        };
+        for group in [&inner, &around] {
+            let (kept, moves) = art(group, 0);
+            assert_eq!(kept, std::slice::from_ref(live.as_ref()), "{what}");
+            assert_eq!(moves, [200], "{what}");
+        }
+        let (kept, moves) = art(&inner, 1);
+        assert_eq!((kept.len(), moves.len()), (0, 2), "{what}: the type and its copy");
+    }
 }
 
 /// The art of an instance in the Repeat of a group whose type is outlined counts once toward an

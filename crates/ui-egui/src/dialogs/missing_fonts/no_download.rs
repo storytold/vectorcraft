@@ -12,7 +12,23 @@ pub(super) struct Part;
 #[derive(Clone, Copy)]
 pub(super) enum Ask {}
 
+/// The rows of the missing fonts show nothing about downloads.
+pub(super) struct Rows;
+
+/// No font has a Download button.
+pub(super) enum Wanted {}
+
 impl Part {
+    /// What [`row`] shows.
+    pub(super) fn rows(&self) -> Rows {
+        Rows
+    }
+
+    /// Asks for nothing.
+    pub(super) fn want(&mut self, _: &Ui, _: Option<Wanted>) -> Option<Ask> {
+        None
+    }
+
     pub(super) fn running(&self) -> bool {
         false
     }
@@ -36,7 +52,7 @@ pub(super) fn consent(_: &mut Ui, _: &Part) -> Option<Ask> {
     None
 }
 
-pub(super) fn row(_: &mut Ui, _: &mut Part, _: &Value) -> Option<Ask> {
+pub(super) fn row(_: &mut Ui, _: &Rows, _: &Value) -> Option<Wanted> {
     None
 }
 
