@@ -34,15 +34,15 @@
 //! good when the file can't be found). Placed documents inside a placed document are drawn the
 //! same way, up to [`MAX_DEPTH`] deep; deeper ones show their previews. Exact canvas drawing uses
 //! cached art or saved previews while a worker reads placed files ([`read_later`]). The bitmap
-//! worker and draft path handle outer files whose bytes are unavailable. Exports and their
-//! measurements read placed files as needed.
+//! worker and drafts ([`read_for_draft`]) have outer files read whose bytes are unavailable. Exports
+//! and their measurements read placed files as needed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope};
@@ -169,13 +169,6 @@ static FILE_READS: LazyLock<Mutex<HashMap<(String, String), FileReads>>> = LazyL
 const MOST_READS: u32 = 32;
 /// The most files [`FILE_READS`] tells of: more than a document shows at once.
 const FILE_READS_KEPT: usize = 65_536;
-/// The files that a background job is reading ([`ReadTurn`]), each with the bytes that job could not
-/// read.
-static READING: LazyLock<Mutex<HashMap<String, Arc<Unreadable>>>> = LazyLock::new(Default::default);
-/// The bytes of a file that a background job could not read, once it has tried.
-type Unreadable = OnceLock<Arc<Vec<u8>>>;
-/// Signaled, under [`READING`]'s lock, when a file is no longer being read.
-static READ_ENDED: Condvar = Condvar::new();
 /// Each background read of a file that has begun (true) or waits for another to end (tests).
 #[cfg(test)]
 static ARRIVED: Mutex<Vec<(String, bool)>> = Mutex::new(vec![]);
@@ -1212,7 +1205,15 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     if let Some(read) = bytes.as_ref().and_then(|bytes| read_cached_file(p, bytes)) {
         return Some(read);
     }
-    let found = match read_later(p, blob, false) {
+    read_meanwhile(p, blob, &read_later(p, blob, false), bytes)
+}
+
+/// What a canvas frame shows of `p`'s file (`blob`) after it asked for the file and `later` was the
+/// answer: the read made here where no worker started, or one made now of `bytes`, those at hand, when
+/// workers read the file too often. `None` shows its preview.
+fn read_meanwhile(p: &PlacedDocument, blob: &ImageBlob, later: &Later, bytes: Option<Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read, read_cached_file};
+    let found = match later {
         Later::Unreadable => return None,
         Later::Asked => full_bytes_cached(p, blob).and_then(|bytes| read_cached_file(p, &bytes)),
         Later::ReadTooOften => bytes.and_then(|bytes| read(p, &bytes)),
@@ -1223,55 +1224,44 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
     found
 }
 
-/// While alive, the only background read of the file of its key.
-struct ReadTurn {
-    key: String,
-    /// What this job tells those that wait for it.
-    unreadable: Arc<Unreadable>,
-    /// What the job this one waited for could not read.
-    told: Option<Arc<Vec<u8>>>,
-}
-
-impl ReadTurn {
-    /// The turn to read file `key`, once no other background job is reading it.
-    fn wait(key: &str) -> Self {
-        let mut reading = lock(&READING);
-        #[cfg(test)]
-        if reading.contains_key(key) {
-            arrived(key, false);
-        }
-        let mut told = None;
-        while let Some(other) = reading.get(key).cloned() {
-            reading = READ_ENDED.wait(reading).unwrap_or_else(PoisonError::into_inner);
-            told = other.get().cloned().or(told);
-        }
-        let unreadable = Arc::new(Unreadable::new());
-        reading.insert(key.to_string(), unreadable.clone());
-        Self { key: key.to_string(), unreadable, told }
+/// `p`'s file for a frame that draws it exactly in a draft, when it is not kept read and its bytes are
+/// not at hand. A canvas frame has a worker read it and shows its preview until then; another frame
+/// reads it now. A file that a frame found it could not read is not tried again in the draft
+/// ([`DRAFT_TRIES`]).
+fn read_for_draft(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
+    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read};
+    let tried = lock(&DRAFT_TRIES).get(&unread_key(p)).copied();
+    if tried == Some(true) {
+        return None;
     }
-}
-
-impl Drop for ReadTurn {
-    fn drop(&mut self) {
-        lock(&READING).remove(&self.key);
-        READ_ENDED.notify_all();
+    if !reads_later() {
+        let bytes = full_bytes(p, blob);
+        lock(&DRAFT_TRIES).insert(unread_key(p), bytes.is_none());
+        return bytes.and_then(|bytes| read(p, &bytes));
     }
+    // A worker was asked to parse bytes at hand ([`read_placed_at_depth`]).
+    if full_bytes_cached(p, blob).is_some() {
+        return None;
+    }
+    // A draft does not wait for the pause after the reads made before it.
+    if tried.is_none()
+        && let Some(file) = lock(&NESTED).files.get_mut(&nested_key(p, blob, false))
+    {
+        (file.failed, file.reads) = (false, 0);
+    }
+    let later = read_later(p, blob, false);
+    lock(&DRAFT_TRIES).insert(unread_key(p), matches!(later, Later::Unreadable));
+    read_meanwhile(p, blob, &later, None)
 }
 
-/// `p`'s file (`blob`) read for a background job, again when only its preview is stored: a bitmap
-/// and an effect that ask for one file at once have it read once, and the later job takes that read,
-/// or does not try the bytes again when the one it waited for could not read them.
-/// A job holds one turn at a time, and none while it draws.
+/// `p`'s file (`blob`) read for a background job, as [`vectorcraft_doc::placed_document::read_in_turn`]
+/// does: a bitmap, an effect and a scan for plates that ask for one file at once have it read once.
 fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
-    let turn = ReadTurn::wait(&p.key);
-    let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)?;
-    let read = if turn.told.as_ref() == Some(&bytes) { None } else { vectorcraft_doc::placed_document::read(p, &bytes) };
-    // A job that was canceled tells nothing of the file.
-    if read.is_none() && !vectorcraft_doc::cancel::is_cancelled() {
-        // Set once: each job has a turn of its own.
-        let _ = turn.unreadable.set(bytes);
-    }
-    read
+    let waits = || {
+        #[cfg(test)]
+        arrived(&p.key, false);
+    };
+    vectorcraft_doc::placed_document::read_in_turn(p, blob, waits)
 }
 
 /// Record that a background read of file `key` has begun to load it (`loads`), or waits for another.
@@ -1899,23 +1889,23 @@ fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument
     can
 }
 
-/// The files a draft could not read again, by key and linked path, shared by every renderer so
-/// that a draft drawn by several (a canvas worker, the UI thread, a sampler) tries each once. An
-/// entry is forgotten when a frame that is not a draft draws that placed file, or when the link
-/// changes; a frame that does not draw it leaves it in place. A draft adds at most one entry for
-/// each placed link it draws.
-static DRAFT_UNREAD: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
+/// The files a draft tried to read again, by key and linked path, each with whether it could not be
+/// read, shared by every renderer so that a draft drawn by several (a canvas worker, the UI thread, a
+/// sampler) tries each once. An entry is forgotten when a frame that is not a draft draws that placed
+/// file, or when the link changes; a frame that does not draw it leaves it in place. A draft adds at
+/// most one entry for each placed link it draws.
+static DRAFT_TRIES: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Default::default);
 
-/// The [`DRAFT_UNREAD`] entry of placed document `p`.
+/// The [`DRAFT_TRIES`] entry of placed document `p`.
 fn unread_key(p: &PlacedDocument) -> (String, String) {
     (p.key.clone(), p.link.path.clone())
 }
 
-/// Forget that a draft could not read `p`'s file, so that the next draft tries it again.
-fn forget_unread(p: &PlacedDocument) {
-    let mut unread = lock(&DRAFT_UNREAD);
-    if !unread.is_empty() {
-        unread.retain(|(key, _)| *key != p.key);
+/// Forget that a draft tried `p`'s file, so that the next draft tries it again.
+fn forget_draft_try(p: &PlacedDocument) {
+    let mut tries = lock(&DRAFT_TRIES);
+    if !tries.is_empty() {
+        tries.retain(|(key, _), _| *key != p.key);
     }
 }
 
@@ -2079,7 +2069,7 @@ impl Renderer {
             return self.draw_crossed_placed(ctx, f, p);
         }
         if !f.opts.three_d_draft && depth() == 0 {
-            forget_unread(p);
+            forget_draft_try(p);
         }
         let mounted = f.doc.mounted_placement(p);
         let bitmaps = mounted.is_none() && progressive_bitmaps(f) && depth() == 0 && !counts_images_in_file(f, n, p) && !draft_changes(f, p);
@@ -2087,23 +2077,9 @@ impl Renderer {
             return ask_for_let_go_file(f, n, p);
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
-        // A draft draws the file exactly, read again now when it is no longer kept read, rather
-        // than from its bitmap or its preview. A file that could not be read is tried once a draft.
-        // On the canvas, a worker parses a file whose bytes are at hand.
-        let read_again = || {
-            use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read};
-            if !f.opts.three_d_draft || depth() != 0 || lock(&DRAFT_UNREAD).contains(&unread_key(p)) {
-                return None;
-            }
-            if reads_later() && full_bytes_cached(p, blob).is_some() {
-                return None;
-            }
-            let bytes = full_bytes(p, blob);
-            if bytes.is_none() {
-                lock(&DRAFT_UNREAD).insert(unread_key(p));
-            }
-            bytes.and_then(|b| read(p, &b))
-        };
+        // A draft draws the file exactly, read again when it is no longer kept read, rather than from
+        // its bitmap.
+        let read_again = || if f.opts.three_d_draft && depth() == 0 { read_for_draft(p, blob) } else { None };
         let e = if let Some(read) = mounted {
             read.clone()
         } else {
