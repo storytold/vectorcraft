@@ -169,6 +169,39 @@ fn untranslated_report_checks_the_features_a_paste_drops() {
     assert!(reported.contains("Unknown feature: {name}"));
 }
 
+/// Each warning about what reading a file removed, reset or merged shows by the row of its own
+/// template, and the report lists that template.
+#[test]
+fn the_warnings_of_a_file_being_read_translate_by_their_templates() {
+    use vectorcraft_doc::{BeyondCanvas, depth, lost::Lost};
+    let templates = vectorcraft_doc::read_notes::templates();
+    let reported = reported_messages();
+    let unlisted: Vec<_> = templates.iter().filter(|t| !reported.contains(*t)).collect();
+    assert!(unlisted.is_empty(), "the report skips {unlisted:?}");
+    // Each row marks the English text, so a message shown with another template's row differs.
+    let rows: Vec<String> = templates
+        .iter()
+        .enumerate()
+        .map(|(i, template)| match template.split_once('|') {
+            Some((one, other)) => format!("@msgplural\t{template}\t[{i}] {one}|[{i}] {other}"),
+            None => format!("@msg\t{template}\t[{i}] {template}"),
+        })
+        .collect();
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.join("\n"))], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(catalog.check_all(), Vec::<String>::new());
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    for n in [1, 2] {
+        let mut notes = BeyondCanvas { objects: n, artboards: n, guides: n, ruler_origin: true, canvas_center: true, ..Default::default() }.notes();
+        notes.extend(Lost { mockups: n, distortions: n, blends: n }.notes());
+        notes.extend([depth::merged_note(), depth::symbols_note()]);
+        assert_eq!(notes.len(), templates.len(), "{notes:?}");
+        for (i, note) in notes.iter().enumerate() {
+            assert_eq!(message_in(&catalog, de, note), format!("[{i}] {note}"));
+        }
+    }
+}
+
 #[test]
 fn counted_import_warnings_translate_the_forms_the_importers_report() {
     let cases = [
@@ -2100,10 +2133,11 @@ fn untranslated_report() {
 
 /// The status and error messages [`untranslated_report`] checks: the message literals of
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
-/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
-/// that arrives in command replies, the templates for a paste that dropped features, the warnings
-/// for settings a text item does not keep, the warnings that files and commands report
-/// ([`warnings::warning_literals`]), and the font messages ([`font_sentences`]). The Create Font window looks up
+/// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the warnings about what reading a file
+/// changed ([`vectorcraft_doc::read_notes::templates`]), the compensation warning that arrives in command
+/// replies, the templates for a paste that dropped features, the warnings for settings a text item does not
+/// keep, the warnings that files and commands report ([`warnings::warning_literals`]), and the font messages
+/// ([`font_sentences`]). The Create Font window looks up
 /// the first line of a font error by itself, so the error stands here without the detail on its second line.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
@@ -2114,6 +2148,7 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     messages.insert(vectorcraft_engine::font_export::mixed_import_warning());
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages.extend(path_op_messages());
+    messages.extend(vectorcraft_doc::read_notes::templates());
     messages.insert(vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING.to_string());
     messages.insert(crate::sysclip::PASTED_WITH_LOSSES.join("|"));
     messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
