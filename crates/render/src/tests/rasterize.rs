@@ -2331,8 +2331,9 @@ fn a_transform_after_rasterize_moves_the_image_of_type_in_a_group_with_geometry_
 #[test]
 fn a_transform_after_rasterize_turns_the_image_of_art_in_a_group_that_offsets_paths() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
-    // The edges of the art lie between the pixels of its image.
-    let offset = [("path.offsetPath", json!({"offset": 1.7}))];
+    // The edges of the art lie between the pixels of its image, and the edges of those pixels between the
+    // centers of the pixels drawn, also when the image is turned by 90 degrees.
+    let offset = [("path.offsetPath", json!({"offset": 1.6}))];
     for art in [Art::Image, Art::Symbol] {
         // A Transform effect that moves nothing gives an image the paths of its frame.
         let still = ("distort.transform", json!({"moveH": 0}));
