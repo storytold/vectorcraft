@@ -31819,6 +31819,40 @@ fn filled_lines_take_the_paint_of_the_part_the_art_leaves_out() {
     }
 }
 
+/// A thin line of a series with filled lines shows the stroke the series keeps: the fill recorded for the bands stays
+/// their own, whether the art shows them, the marks, both or neither.
+#[test]
+fn a_thin_line_beside_filled_lines_keeps_its_own_color() {
+    use vectorcraft_doc::SeriesPaint;
+    let (red, cyan) = (Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    let customs = "%_0 1 1 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n%_0 0 0 1 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n";
+    let band = format!("0 1 1 0 k\n0 0 0 1 K\n0.25 w\n{}B\n", rect_path(110.0, 120.0, 150.0, 128.0));
+    let marker = format!("0 0 0 1 k\n{}f\n", rect_path(128.0, 122.0, 133.0, 127.0));
+    let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", "%_7 0 0 14 1 1 1");
+    // The recorded outline of the bands doesn't overprint.
+    let outlined = customs.replacen("%_1 0 1 0 0 Gf", "%_0 0 0 1 K\n%_0 R\n%_0.25 w\n%_1 1 1 0 0 Gf", 1);
+    for (customs, color, paint, stroke, overprint) in [
+        (customs, "0 0 0 1", "S", None, false),
+        (customs, "1 0 0 0", "S", Some(cyan.clone()), false),
+        (customs, "0 0 0 1", "N", Some(Paint::None), false),
+        (outlined.as_str(), "0 0 0 1", "S", None, true),
+        (outlined.as_str(), "1 0 0 0", "S", Some(cyan), true),
+    ] {
+        let line = format!("{color} K\n1 w\n{} R\n110 120 m\n150 150 L\n{paint}\n", u8::from(overprint));
+        let band_overprint = overprint.then_some(false);
+        let want = SeriesPaint { band_fill: Some(red.clone()), stroke, stroke_overprint: overprint, band_overprint, ..SeriesPaint::default() };
+        for (what, art) in [
+            ("alone", line.clone()),
+            ("beside a band", format!("{band}{line}")),
+            ("beside a mark", format!("{line}{marker}")),
+            ("beside both", format!("{band}{line}{marker}")),
+        ] {
+            let text = customized(customs, [format!("{art}%_5 1 0 0 Go\n"), format!("0 R\n{}", band_series(140.0))]).replace(LIVE_STYLE, &style);
+            assert_eq!(one_live_graph_with_header(&text, "").series_paints[0], want, "{color} {paint} {overprint} {what}");
+        }
+    }
+}
+
 #[test]
 fn a_line_series_keeps_stroke_settings_without_a_recorded_color() {
     let line = "0 0 0 1 K\n1 w\n110 120 m\n150 150 L\nS\n%_5 1 0 0 Go\n";

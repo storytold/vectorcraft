@@ -137,6 +137,11 @@ fn band_replaces_stroke(slot: &SeriesPaint, band: &Paint, default: impl Fn(&Pain
     }
 }
 
+/// Checks whether the kept stroke has paint and an explicit width that prevents it from drawing.
+fn painted_stroke_without_width(slot: &SeriesPaint) -> bool {
+    slot.stroke.as_ref().is_some_and(|p| !p.is_none()) && slot.stroke_width.is_some_and(|w| !(w > 0.0 && w.is_finite()))
+}
+
 /// What the records give for series `s` of `g`, its paint as a paint style can give it ([`written_slot`]). `left_out` is set
 /// when they leave out some of it. `None` for a series they give no paint. `thin_line` tells whether the series has a
 /// thin line beside its bands ([`BandForm::thin_line`]), whose stroke the art shows.
@@ -153,6 +158,11 @@ fn series_look(g: &GraphSpec, (s, thin_line): (usize, bool), mode: ColorMode, pa
         !lines && width <= 0.0
     };
     *left_out |= stroke_left_out && slot.stroke.as_ref().is_some_and(|p| !p.is_none());
+    // Bands and marks look alike with an empty stroke and with none, and only a thin line shows which the series keeps.
+    *left_out |= filled_lines && !thin_line && slot.stroke.as_ref().is_some_and(Paint::is_none);
+    let hidden_line = thin_line && filled_lines && painted_stroke_without_width(slot);
+    *left_out |= hidden_line;
+    let thin_line = thin_line && !hidden_line;
     let cmyk = (mode == ColorMode::Cmyk).then_some(0.0);
     *left_out |= !filled_lines && bands_left_out(slot, |p| default_series_fill(s, p, cmyk));
     let keeps_fill = slot.fill.is_some();
@@ -180,8 +190,10 @@ fn series_look(g: &GraphSpec, (s, thin_line): (usize, bool), mode: ColorMode, pa
         (!st.paint.is_none() && st.width > 0.0 && st.width.is_finite()).then_some(st)
     };
     let mark = stroke(Paint::solid(default_gray(1.0, 0.0, mode)), mark_width);
-    // Beside marks without a stroke the overprint of the bands' outline is read as the series' own.
-    *left_out |= !default_outline && mark.is_none();
+    // Beside marks without a stroke the overprint of the bands' outline is read as the series' own, unless a thin line
+    // with paint shows that one.
+    let painted_line = thin_line && slot.stroke.as_ref().is_none_or(|p| !p.is_none());
+    *left_out |= !default_outline && mark.is_none() && !painted_line;
     let replaced = |band: &Paint| band_replaces_stroke(slot, band, |p| default_series_fill(s, p, cmyk));
     *left_out |= mark.is_none() && !thin_line && band_fill.is_some_and(replaced);
     let series_line = (lines && !filled_lines && (slot.stroke.is_some() || slot.stroke_overprint))
@@ -545,6 +557,8 @@ mod tests {
             ("a red band beside a red line", &red, (Some(&red), None), Some(ops(&red, false)), false),
             ("a blue band alone", &blue, (None, None), Some(ops(&blue, false)), true),
             ("an unfilled band alone", &Paint::None, (None, None), None, false),
+            ("an unfilled band beside a line without paint", &Paint::None, (Some(&Paint::None), None), None, true),
+            ("a default band beside a line without paint", &gray, (Some(&Paint::None), None), None, true),
             ("a gradient band", &gradient, (Some(&red), Some(3.0)), None, true),
         ] {
             let paint = SeriesPaint { band_fill: Some(band_fill.clone()), stroke: stroke.cloned(), stroke_width, ..SeriesPaint::default() };
@@ -560,12 +574,36 @@ mod tests {
         let in_place = vec![Some(5.0), Some(5.0)];
         for (what, cells, noted) in [
             ("a thin line", vec![in_place.clone(), in_place.clone(), vec![None; 2], in_place.clone(), vec![Some(7.0), Some(8.0)]], false),
+            ("a thin line alone", vec![in_place.clone(); 2], false),
             ("bands alone", vec![in_place, vec![Some(7.0), Some(8.0)]], true),
         ] {
-            let paint = SeriesPaint { band_fill: Some(blue.clone()), stroke: Some(red.clone()), ..SeriesPaint::default() };
-            let mut g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Scatter) };
-            g.set_cells(cells);
-            assert_eq!(looks(&g, &[], 1, &Document::new(100.0, 100.0), &[]).1, noted, "{what}");
+            for (stroke, band_overprint) in
+                [(Some(&red), None), (Some(&Paint::None), None), (None, None), (Some(&red), Some(true)), (None, Some(true))]
+            {
+                let paint = SeriesPaint { band_fill: Some(blue.clone()), stroke: stroke.cloned(), band_overprint, ..SeriesPaint::default() };
+                let mut g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Scatter) };
+                g.set_cells(cells.clone());
+                let (looks, left_out) = looks(&g, &[], 1, &Document::new(100.0, 100.0), &[]);
+                let band = looks.first().and_then(|look| look.whole.as_ref()?.fill.as_ref()).map(|(paint, _)| paint);
+                assert_eq!((left_out, band), (noted, Some(&blue)), "{what}: {stroke:?}, {band_overprint:?}");
+            }
+            if !noted {
+                for band_fill in [&blue, &red] {
+                    for band_overprint in [None, Some(true)] {
+                        let paint = SeriesPaint {
+                            band_fill: Some(band_fill.clone()),
+                            stroke: Some(red.clone()),
+                            stroke_width: Some(0.0),
+                            band_overprint,
+                            ..SeriesPaint::default()
+                        };
+                        let mut g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Scatter) };
+                        g.set_cells(cells.clone());
+                        let (_, left_out) = looks(&g, &[], 1, &Document::new(100.0, 100.0), &[]);
+                        assert!(left_out, "{what}: zero-width red stroke, {band_fill:?}, {band_overprint:?}");
+                    }
+                }
+            }
         }
     }
 

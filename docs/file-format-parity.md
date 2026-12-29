@@ -791,7 +791,8 @@ private editing data. VectorCraft:
   its lines and marks, so a stroke given to its marks alone is not kept unless its lines are filled. With filled lines, the marks' fill
   and overprint must match the bands' to replace the drawn fill, except that bands beside marks in the default color keep a
   fill of their own. The bands' outline keeps an overprint of its own. Where the art shows only the bands or only the marks of
-  such a series, the records give the paint of the other part. An unfilled line series whose marks the art does not show takes their fill from the records.
+  such a series, the records give the paint of the other part. A thin line through points in one place shows the stroke of such a
+  series, and a fill the records give the bands stays theirs beside it. An unfilled line series whose marks the art does not show takes their fill from the records.
   A stroke given to an axis' line or tick marks leaves the graph the solid stroke its axis lines have, which must have no dashes, and
   whose miter limit must not cut off a corner that the graph draws pointed. A series drawn with copies of a design
   keeps a supported paint style for when the design comes off, provided the copies use the design's own solid paints

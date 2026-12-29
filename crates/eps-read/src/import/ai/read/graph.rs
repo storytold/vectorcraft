@@ -1019,13 +1019,15 @@ struct Drawn<'a> {
     under: Option<&'a Node>,
 }
 
-/// Which parts of a series the art shows in its paint: its bands, its marks (not the copies of a graph design), and the
-/// connecting line of one drawn without bands.
+/// Which parts of a series the art shows in its paint: its bands, its marks (not the copies of a graph design), the
+/// connecting line of one drawn without filled lines, and a thin line of one with filled lines, drawn through points that
+/// are all in one place.
 #[derive(Clone, Copy, Debug, Default)]
 struct Parts {
     band: bool,
     mark: bool,
     line: bool,
+    thin_line: bool,
 }
 
 /// Each series' paint and which of its parts show it, read from its group (`tags`), which holds paths only, one at
@@ -1033,7 +1035,7 @@ struct Parts {
 /// Gradients placed alike on each path are one ([`SeriesInks`]).
 /// `drawn` tells how each series is drawn. The outline of its bands gives no stroke. A series drawn as lines whose lines,
 /// if any, and marks have the strokes the graph draws by default, and a
-/// series with a band and no stroke on its other paths, keep no stroke at all: the graph draws their lines
+/// series with a band, no thin line and no stroke on its marks, keep no stroke at all: the graph draws their lines
 /// in its own color and 1 pt wide, and their marks without a stroke, unless [`keep_empty_lines`] keeps the
 /// line of a series of marks alone empty. Bands in a fill of their own keep it ([`keep_band_fill`]). In a CMYK
 /// document's file the marks of a series in the default strokes keep no fill
@@ -1078,7 +1080,7 @@ fn series_paints<'a>(
             let outline = shown(p, false).ok()?.map(|(paint, width, style)| (inks.stroke(paint), width, style));
             marks.add(p, filled, outline)?;
         }
-        *parts = Parts { band: marks.has_bands(), mark: marks.has_marks(), line: false };
+        *parts = Parts { band: marks.has_bands(), mark: marks.has_marks(), line: false, thin_line: bands.is_some() && marks.has_lines() };
         *slot = drawn_slot(series, &marks, &inks, cmyk)?;
     }
     Some(paints)
@@ -1105,7 +1107,8 @@ fn drawn_slot(series: usize, marks: &SeriesMarks, inks: &SeriesInks, cmyk: bool)
         }
         SeriesStroke::All((paint, width, style)) => (Some(paint), Some(width), style),
         SeriesStroke::LinesAlone((paint, _, style)) => (Some(paint), None, style),
-        SeriesStroke::Unstroked if marks.has_bands() => (None, None, None),
+        // Beside bands, only a thin line without paint shows that the series keeps an empty stroke.
+        SeriesStroke::Unstroked if marks.has_bands() && !marks.has_lines() => (None, None, None),
         SeriesStroke::Unstroked => (Some(Paint::None), None, None),
     };
     slot.stroke_unit_box = inks.stroke_unit_box() && matches!(slot.stroke, Some(Paint::Gradient(_)));

@@ -450,13 +450,6 @@ const SHADOW_OFFSET: f64 = 2.0;
 
 pub(super) const SHADOW_OPACITY: f32 = 0.35;
 
-const FILLED_LINE_BUDGET: usize = 20_000;
-
-/// Does graph `g`, with `series` series, draw Filled Lines (up to FILLED_LINE_BUDGET data points)?
-pub(super) fn filled_lines_on(g: &GraphSpec, series: usize) -> bool {
-    g.filled_lines && g.rows.len().saturating_mul(series) <= FILLED_LINE_BUDGET
-}
-
 /// Most marks a graph draws shadows for (each is a copy).
 pub(super) const SHADOW_BUDGET: usize = 200_000;
 

@@ -27,7 +27,9 @@ pub(crate) struct BandForm {
     pub width: f64,
     /// How many bands there are: one for each run of points between blank cells that aren't all in one place.
     pub count: usize,
-    /// Whether two or more points of a run are all in one place, which gives a thin line and no band.
+    /// Whether VectorCraft draws a run as a thin line without a band: two or more points that are all in one place, or
+    /// any run of a graph with too many points for bands ([`GraphSpec::draws_filled_lines`]), which `count` still counts
+    /// for the art of other files.
     pub thin_line: bool,
 }
 
@@ -49,12 +51,11 @@ impl BandForm {
                 Some([cell(0)?, if step == 2 { cell(1)? } else { 0.0 }])
             })
             .collect();
+        let thin = !g.draws_filled_lines();
         for run in points.split(Option::is_none).filter(|run| run.len() > 1) {
-            if step == 1 || run.windows(2).any(|pair| matches!(pair, [a, b] if a != b)) {
-                form.count += 1;
-            } else {
-                form.thin_line = true;
-            }
+            let band = step == 1 || run.windows(2).any(|pair| matches!(pair, [a, b] if a != b));
+            form.count += usize::from(band);
+            form.thin_line |= thin || !band;
         }
         Some(form)
     }
@@ -398,19 +399,24 @@ mod tests {
     }
 
     /// Each run of points between blank cells is a band, but one whose points are all in one place, which is a thin line.
-    /// A lone point and points that aren't connected have neither.
+    /// A lone point and points that aren't connected have neither. A run of a graph with too many points for bands is a
+    /// thin line.
     #[test]
     fn each_run_of_points_in_different_places_is_a_band() {
         let form = |kind: GraphKind, connect_points: bool, cells: &[[Option<f64>; 2]]| {
-            let g = GraphSpec { kind, connect_points, filled_lines: true, line_width: Some(8.0), ..GraphSpec::default() };
-            let cells: Vec<_> = cells.iter().map(|row| row.to_vec()).collect();
-            BandForm::of(&g, &cells, 0).map(|form| (form.width, form.count, form.thin_line))
+            let mut g = GraphSpec { kind, connect_points, filled_lines: true, line_width: Some(8.0), ..GraphSpec::default() };
+            g.set_cells(cells.iter().map(|row| row.to_vec()).collect());
+            BandForm::of(&g, &g.cells(), 0).map(|form| (form.width, form.count, form.thin_line))
         };
         let (five, six, blank) = ([Some(5.0); 2], [Some(6.0); 2], [None; 2]);
         assert_eq!(form(GraphKind::Line, true, &[five, five, blank, six, five, blank, five]), Some((8.0, 2, false)), "a line graph");
         assert_eq!(form(GraphKind::Scatter, true, &[five, five, blank, six, five, blank, five]), Some((8.0, 1, true)), "a scatter graph");
         assert_eq!(form(GraphKind::Line, false, &[five, six]), Some((8.0, 0, false)), "points not connected");
         assert_eq!(form(GraphKind::Column, true, &[five, six]), None, "columns");
+        let most: Vec<_> = [five, six].into_iter().cycle().take(10_000).collect();
+        let more: Vec<_> = [five, six].into_iter().cycle().take(10_001).collect();
+        assert_eq!(form(GraphKind::Line, true, &most), Some((8.0, 1, false)), "two series of 10,000 points");
+        assert_eq!(form(GraphKind::Line, true, &more), Some((8.0, 1, true)), "too many points for bands");
     }
 
     /// An open line through the corners of a square and back to the first is a line, not a hollow mark.

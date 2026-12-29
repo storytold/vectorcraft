@@ -10,7 +10,7 @@ pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
+use super::labels::{Line, Role, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, default_black,
     default_white, refresh_bounds,
@@ -507,8 +507,7 @@ fn may_be_band(n: &Node, width: f64) -> bool {
 /// between blank cells, and it is a band when two neighboring points of it are in different places. A radar series draws
 /// one line around two or more categories, a band when a value is plotted away from the center.
 fn lines_filled(g: &GraphSpec, i: usize) -> Vec<bool> {
-    let series = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    if !g.connect_points || !filled_lines_on(g, series) {
+    if !g.connect_points || !g.draws_filled_lines() {
         return Vec::new();
     }
     let cells = g.cells();
