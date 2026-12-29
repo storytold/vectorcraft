@@ -1102,7 +1102,7 @@ impl Texts {
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`).
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
-        let inherits_weight = self.styles_inherit_weights(own_data);
+        let inherits_weight = self.styles_inherit_weights(own_data) && (own_data || !self.paragraphs_turn_strokes_off());
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -1123,6 +1123,16 @@ impl Texts {
     /// ([`set_char_attrs`]): without one, the style gets the weight itself.
     fn styles_inherit_weights(&self, own_data: bool) -> bool {
         own_data || self.style(None).stroke.is_some()
+    }
+
+    /// Does a paragraph sheet turn the stroke of its type off without the weight 0? The style then sets that
+    /// weight ([`set_char_attrs`]), but stroked type over it has the one that the sheets give, so a character
+    /// style with a stroke has to set it.
+    fn paragraphs_turn_strokes_off(&self) -> bool {
+        self.para_sheets
+            .iter()
+            .filter_map(|sheet| sheet.get("5")?.get("32"))
+            .any(|characters| matches!(characters.get("57"), Some(Val::Bool(false))) && characters.get("63").and_then(Val::num) != Some(0.0))
     }
 
     /// The unique named paragraph styles with the attributes ([`PARA_STYLE_ATTRS`]) that each and
@@ -4743,6 +4753,20 @@ mod tests {
         ] {
             let read_defs = defs_in(own_data, normal, &[("Own", format!("/5 0 /6 << {keys} >>"))]);
             assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{own_data}, {normal}, {keys}");
+        }
+        // It sets Normal's weight where a paragraph style turns the stroke off and gives no weight 0.
+        for (off, attrs) in [
+            ("/57 false", json!({"stroke": red, "stroke_width": 6.0})),
+            ("/57 false /63 1", json!({"stroke": red, "stroke_width": 6.0})),
+            ("/57 false /63 0", json!({"stroke": red})),
+            ("/63 1", json!({"stroke": red})),
+        ] {
+            let plain = format!("/5 << /32 << {off} >> >> /6 0");
+            let mut texts = with_para_sheets(weighed, &[("Normal", ""), ("Plain", plain.as_str())], "/32 << /38 0 >>");
+            texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
+            texts.char_style_names.push(Some("Own".to_string()));
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{off}");
         }
 
         // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.

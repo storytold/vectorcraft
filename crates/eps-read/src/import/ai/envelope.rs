@@ -1836,6 +1836,12 @@ impl WarpedType {
         envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look))
     }
 
+    /// The art of [`Self::waiting_art`], and the drawn looks of the objects of opacity masks.
+    pub(crate) fn art_beside(&mut self) -> impl Iterator<Item = &mut Node> {
+        let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
+        envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look)).chain(self.masked.values_mut())
+    }
+
     /// Make each envelope of type live where it draws as its drawn art, its contents' text slots
     /// holding their type: `type_of` gives, for a slot's id, the hidden text object it became in
     /// `doc` and the type the contents take in its place (the slot's visibility and lock are the

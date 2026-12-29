@@ -650,13 +650,12 @@ fn fill_symbol_type(
 }
 
 /// Clears instance fill and stroke overrides for type named by `fills` ([`ai::Structure::type_fills`])
-/// when any run overprints its fill. Preserves other override fields, removes overrides that become
-/// empty, and records the omission in `notes`.
-pub(super) fn leave_out_overprinted_fills(doc: &mut Document, fills: &[(NodeId, Vec<u32>)], notes: &mut Vec<String>) {
+/// when any run overprints its fill, in the layers of `doc` and in the art `beside` them. Preserves other
+/// override fields, removes overrides that become empty, and records the omission in `notes`.
+pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut Node>, fills: &[(NodeId, Vec<u32>)], notes: &mut Vec<String>) {
     /// Clears fill and stroke on overrides that `dropped` identifies by instance ID and part path,
     /// removing those that become empty. Visits descendants and opacity masks in `n`.
-    fn drop_changes(n: &mut Arc<Node>, dropped: &HashMap<NodeId, HashSet<&[u32]>>) {
-        let n = Arc::make_mut(n);
+    fn drop_changes(n: &mut Node, dropped: &HashMap<NodeId, HashSet<&[u32]>>) {
         if let Some(parts) = dropped.get(&n.id) {
             n.extras_mut().symbol_overrides.retain_mut(|change| {
                 if parts.contains(change.path.as_slice()) {
@@ -670,10 +669,10 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, fills: &[(NodeId, 
         if n.extras().mask.is_some()
             && let Some(mask) = n.extras_mut().mask.as_deref_mut()
         {
-            drop_changes(&mut mask.art, dropped);
+            drop_changes(Arc::make_mut(&mut mask.art), dropped);
         }
         for child in n.children_mut().into_iter().flatten() {
-            drop_changes(child, dropped);
+            drop_changes(Arc::make_mut(child), dropped);
         }
     }
     if fills.is_empty() {
@@ -688,8 +687,8 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, fills: &[(NodeId, 
         symbols.entry(&s.name).or_insert(&s.art);
     }
     let mut dropped: HashMap<NodeId, HashSet<&[u32]>> = HashMap::new();
-    for layer in &doc.layers {
-        walk_with_masks(layer, &mut |n| {
+    for art in doc.layers.iter().map(|layer| &**layer).chain(beside.iter().map(|art| &**art)) {
+        walk_with_masks(art, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && let Some(filled) = parts.get(&n.id)
                 && let Some(art) = symbols.get(symbol.as_str())
@@ -705,7 +704,7 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, fills: &[(NodeId, 
     if dropped.is_empty() {
         return;
     }
-    doc.layers.iter_mut().for_each(|layer| drop_changes(layer, &dropped));
+    doc.layers.iter_mut().map(Arc::make_mut).chain(beside).for_each(|art| drop_changes(art, &dropped));
     if !notes.iter().any(|n| n == ai::INSTANCE_CHANGES_LEFT_OUT) {
         notes.push(ai::INSTANCE_CHANGES_LEFT_OUT.into());
     }
@@ -1468,11 +1467,14 @@ mod tests {
     }
 
     /// An instance loses fill and stroke changes to overprinting type and reports the omission,
-    /// including in an opacity mask. Opacity changes and overrides on other parts stay.
+    /// including in an opacity mask and in art beside the layers. Opacity changes and overrides on other
+    /// parts stay.
     #[test]
     fn a_fill_for_type_that_overprints_is_left_out() {
         use vectorcraft_doc::SymbolOverride;
-        for (overprints, masked) in [(false, false), (true, false), (true, true)] {
+        for (overprints, masked, aside) in
+            [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true)]
+        {
             let mut doc = Document::new(100.0, 100.0);
             let mut text = TextObject::point(craft_geom::Point::ORIGIN, "Sale", Default::default());
             text.runs[0].style.overprint_fill = overprints;
@@ -1496,20 +1498,25 @@ mod tests {
                 holder.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
                 group = holder;
             }
-            let layer = Arc::make_mut(&mut doc.layers[0]);
-            layer.children_mut().unwrap().push(Arc::new(group));
+            let mut beside = vec![];
+            if aside {
+                beside.push(group);
+            } else {
+                let layer = Arc::make_mut(&mut doc.layers[0]);
+                layer.children_mut().unwrap().push(Arc::new(group));
+            }
             let mut notes = vec![];
-            leave_out_overprinted_fills(&mut doc, &[(id, vec![0])], &mut notes);
+            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &[(id, vec![0])], &mut notes);
             let mut left = None;
-            walk_with_masks(&doc.layers[0], &mut |n| {
+            walk_with_masks(beside.first().unwrap_or(&doc.layers[0]), &mut |n| {
                 if n.id == id {
                     left = Some(n.extras().symbol_overrides.clone());
                 }
             });
             let (kept, noted) =
                 if overprints { (vec![changes[1].clone(), opacity], vec![ai::INSTANCE_CHANGES_LEFT_OUT]) } else { (changes.to_vec(), vec![]) };
-            assert_eq!(left, Some(kept), "{overprints} {masked}");
-            assert_eq!(notes, noted, "{overprints} {masked}");
+            assert_eq!(left, Some(kept), "{overprints} {masked} {aside}");
+            assert_eq!(notes, noted, "{overprints} {masked} {aside}");
         }
     }
 

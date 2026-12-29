@@ -14247,6 +14247,8 @@ fn a_changed_groups_knockout_setting_has_to_be_its_symbols() {
 fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
     use vectorcraft_doc::SymbolOverride;
     let id = |id: &str| art_dictionary(&format!("({id}) /String (AI19SymbolIDKey) ,"));
+    // Type in a symbol's art is placed by the template box.
+    let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
     let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
     let (before, after) = (rect_path(-6.0, -2.0, -2.0, 2.0), rect_path(2.0, -2.0, 6.0, 2.0));
     let label = dynamic_symbol("Label", &format!("{RED}{before}f\n{text}{}{RED}{after}f\n{}", id("T"), id("B")));
@@ -14272,7 +14274,7 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
         ("a path after the type", simple(&format!("{GREEN}0 1 Xd\n")), "B", Some(change(2, Some(green.clone()), None, None, None))),
     ] {
         let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[(part, 1)]);
-        let r = read_ok(&format!("{}{styles}{}", symbols(&label), layer(&placed)));
+        let r = read_ok(&format!("{template}{}{styles}{}", symbols(&label), layer(&placed)));
         let Some(kept) = kept else {
             assert_left_out(&r, 0, what);
             continue;
@@ -14284,10 +14286,11 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
         assert_eq!(art(&r.doc)[0].extras().symbol_overrides, kept, "{what}");
     }
 
-    let filled = hidden(std::slice::from_ref(&green_row));
-    let unfilled = hidden(&[]).replace("((Anon 1)) /Name", "((Anon 2)) /Name");
+    // Both styles are in one section: a later section replaces the styles of the one before it.
+    let filled = hidden(std::slice::from_ref(&green_row)).replace("%AI9_EndArtStyles\n", "");
+    let unfilled = hidden(&[]).replace("((Anon 1)) /Name", "((Anon 2)) /Name").replace("%AI9_BeginArtStyles\n", "");
     let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("T", 1)]) + &instance_changes(&[("T", 2)]);
-    let r = read_ok(&format!("{}{filled}{unfilled}{}", symbols(&label), layer(&placed)));
+    let r = read_ok(&format!("{template}{}{filled}{unfilled}{}", symbols(&label), layer(&placed)));
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert!(r.type_fills.is_empty());
     assert_eq!(art(&r.doc)[0].extras().symbol_overrides, change(1, none(), none(), None, None));
