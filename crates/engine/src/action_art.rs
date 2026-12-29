@@ -119,7 +119,7 @@ fn moves_history(command: &str) -> bool {
 }
 
 /// Whether another document can be the active one after `command`.
-fn changes_document(command: &str) -> bool {
+pub(crate) fn changes_document(command: &str) -> bool {
     can_switch_document(command) || command == "file.recovery.restore"
 }
 
