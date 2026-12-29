@@ -1060,6 +1060,33 @@ fn a_placed_file_pasted_after_its_relinked_object_is_deleted_keeps_its_preview()
     assert_eq!(again.key, p.key, "also when its preview was made again since");
 }
 
+/// A placed file copied whole keeps its content when the document has only the preview of that file, under
+/// another number, by the time it is pasted.
+#[test]
+fn a_placed_file_pasted_beside_its_preview_alone_keeps_its_content() {
+    let dir = Folder::new("placed-pasted-beside-preview");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted beside a preview", "photo.png"));
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let key = placed(&s, id).key;
+    copy(&mut s, id);
+    let numbered = format!("{key} 2");
+    let whole = {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let whole = d.images.remove(&key).unwrap();
+        let preview = whole.proxy.clone().unwrap();
+        let alone = vectorcraft_doc::ImageBlob { bytes: preview.clone(), proxy: Some(preview), ..whole.clone() };
+        assert!(alone.is_proxy() && !whole.is_proxy());
+        d.images.insert(numbered.clone(), alone);
+        let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("expected a placed document") };
+        p.key = numbered;
+        whole
+    };
+    let p = paste(&mut s).1;
+    assert_eq!(p.key, key);
+    assert!(s.doc().unwrap().doc.images[&key].bytes == whole.bytes, "the whole file is stored");
+}
+
 /// A placed file pasted after a profile was assigned, the file was placed again from the same folder and
 /// both objects were deleted keeps its key, with the preview in the document's colors.
 #[test]
