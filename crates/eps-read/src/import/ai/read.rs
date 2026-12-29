@@ -1465,6 +1465,9 @@ struct Reader<'a> {
     /// container's last part, from the innermost container out, each with the number of its parts
     /// ([`Self::parts_take_mask`]).
     masked_parts: HashMap<NodeId, Vec<(usize, vectorcraft_doc::OpacityMask)>>,
+    /// The opacity masks of groups of several clipping paths in a compound path, by the last path, which has the outermost
+    /// one until the compound path ends ([`Self::settle_paths_masks`]).
+    paths_masks: HashMap<NodeId, types::PathsMasks>,
     /// The groups (`u` … `U`) whose only object is a text object, or another such group.
     type_groups: HashSet<NodeId>,
     /// The groups whose type took their place, each with that type's slot id
@@ -1920,6 +1923,7 @@ impl<'a> Reader<'a> {
             paths_beside_type: HashMap::new(),
             paths_undo: None,
             masked_parts: HashMap::new(),
+            paths_masks: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
             ungrouped_hidden: HashMap::new(),

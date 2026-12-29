@@ -12649,6 +12649,104 @@ fn the_opacity_mask_of_the_only_part_of_a_compound_path_is_that_of_the_compound_
     }
 }
 
+/// The opacity masks after a group of several clipping paths that are all the paths of a compound path are the compound
+/// path's, on the fill read apart from it where the paths paint differently. One written again for the group replaces the one
+/// before, and a disabled one takes it away. Beside another path they are left out, with a warning.
+#[test]
+fn the_opacity_mask_of_a_group_of_all_clipping_paths_of_a_compound_path_is_that_of_the_compound_path() {
+    let square = rect_path(0.0, 0.0, 100.0, 100.0);
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 1 1 Xa\n{square}f\n")));
+    let disabled = on_hidden_lines(&disabled_mask(&mask_dictionary(&format!("1 1 1 Xa\n{square}f\n"))));
+    let (first, second, red) = (filled_clip("0 1 0", 5.0), filled_clip("0 1 0", 25.0), filled_clip("1 0 0", 25.0));
+    // How many enabled opacity masks are over each other on `n`.
+    let masks = |n: &Node| {
+        let art = |n: &Node| n.extras().mask.as_ref().filter(|m| !m.disabled).map(|m| m.art.clone());
+        std::iter::successors(art(n), |n| art(n)).count()
+    };
+    let group = format!("u\n{first}{second}U\n");
+    // The masks on the clipping path and on each object that it clips, and whether masks are left out.
+    type Case<'a> = (String, usize, &'a [usize], bool);
+    let cases: [Case<'_>; _] = [
+        (format!("{group}{mask}"), 1, &[0], false),
+        (format!("{group}{mask}{mask}"), 1, &[0], false),
+        (format!("{group}{mask}{disabled}"), 0, &[0], false),
+        (format!("u\n{group}{mask}U\n{mask}"), 2, &[0], false),
+        (format!("u\n{first}{red}U\n{mask}"), 0, &[1, 0], false),
+        (format!("{group}{mask}{}", filled_clip("0 1 0", 60.0)), 0, &[0], true),
+        // The last path's own mask is not that of the others.
+        (format!("u\n{first}{second}{mask}U\n{mask}"), 1, &[0], true),
+    ];
+    for (parts, on_clip, on_art, left_out) in cases {
+        let r = legacy_read(&format!("q\n*u\n{parts}*U\n1 1 0 Xa\n{square}f\nQ\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!(clips_at(clip, [10.0, 30.0, 50.0]), [true, true, false], "{parts}");
+        assert_eq!((masks(clip), clipped.iter().map(|n| masks(n)).collect::<Vec<_>>()), (on_clip, on_art.to_vec()), "{parts}");
+        assert_eq!(r.warnings, left_out.then_some(PATHS_MASK_LEFT_OUT).into_iter().collect::<Vec<_>>(), "{parts}");
+    }
+}
+
+/// The opacity mask after a clipping group of several clipping paths in a compound path goes on the fill of each.
+#[test]
+fn the_opacity_mask_of_joined_clipping_paths_goes_on_their_fills() {
+    let square = rect_path(0.0, 0.0, 100.0, 100.0);
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 1 1 Xa\n{square}f\n")));
+    let green = filled_clip("0 1 0", 25.0);
+    let r = legacy_read(&format!("q\n*u\nq\n{green}{green}Q\n{mask}*U\n1 1 0 Xa\n{square}f\nQ\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!(clips_at(clip, [10.0, 30.0]), [false, true]);
+    let found: Vec<_> = clipped.iter().map(|n| (text_or_fill(n), n.extras().mask.is_some())).collect();
+    assert_eq!(found, [("green".to_owned(), true), ("green".to_owned(), true), ("yellow".to_owned(), false)]);
+    assert_eq!(r.warnings, Vec::<String>::new());
+}
+
+/// A mask after a compound path that shows what is outside its art, or is inverted, goes over the one from a group in it. A
+/// clipping path has both where the group's hides what is outside its art. Otherwise it keeps the group's, with a warning.
+/// Art that doesn't clip goes in a group for the second one. So does a fill read apart from a clipping path, which clips the
+/// art around the group that they are in as before.
+#[test]
+fn a_mask_that_shows_what_is_outside_it_goes_over_that_of_a_group_in_a_compound_path() {
+    let square = rect_path(0.0, 0.0, 100.0, 100.0);
+    let hiding = on_hidden_lines(&mask_dictionary(&format!("1 1 1 Xa\n{square}f\n")));
+    let showing = hiding.replace("%_1 /Bool (Clipping) ,\n", "");
+    let inverted = hiding.replace("%_; (AI9_Mask) ,\n", "%_1 /Bool (Inverted) ,\n%_; (AI9_Mask) ,\n");
+    let green = filled_clip("0 1 0", 25.0);
+    // Whether each opacity mask on the clipping path hides what is outside its art, from the outermost in.
+    let cases = [
+        ([&hiding, &showing], vec![true, false], false),
+        ([&hiding, &inverted], vec![true, false], false),
+        ([&showing, &hiding], vec![true, false], false),
+        ([&showing, &inverted], vec![false], true),
+    ];
+    for ([of_group, after], hides, left_out) in cases {
+        let r = legacy_read(&format!("q\n*u\nu\n{green}U\n{of_group}*U\n{after}1 1 0 Xa\n{square}f\nQ\n"));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        let masks = std::iter::successors(clip.extras().mask.as_ref(), |m| m.art.extras().mask.as_ref());
+        assert_eq!(masks.map(|m| m.clip && !m.invert).collect::<Vec<_>>(), hides, "{of_group}{after}");
+        assert_eq!((clips_at(clip, [30.0, 50.0]), clipped.len()), ([true, false], 1), "{of_group}{after}");
+        assert_eq!(r.warnings, left_out.then_some(PATHS_MASK_LEFT_OUT).into_iter().collect::<Vec<_>>(), "{of_group}{after}");
+    }
+    let painted = green.replace("W\nf\n", "f\n");
+    let doc = legacy_read(&format!("*u\nu\n{painted}U\n{hiding}*U\n{showing}")).doc;
+    let outer = &art(&doc)[0];
+    let [inner] = outer.children().unwrap().as_slice() else { panic!("{:?}", outer.kind) };
+    assert!(matches!((&outer.kind, &inner.kind), (NodeKind::Group { .. }, NodeKind::Compound { .. })), "{:?}", outer.kind);
+    let clip_of = |n: &Node| n.extras().mask.as_ref().map(|m| m.clip);
+    assert_eq!((clip_of(outer), clip_of(inner)), (Some(false), Some(true)));
+
+    let paths = format!("q\n{}Q\nq\n{green}Q\n", filled_clip("1 0 0", 5.0));
+    let r = legacy_read(&format!("q\nu\n*u\nu\n{paths}U\n{showing}*U\n{showing}U\n1 1 0 Xa\n{square}f\nQ\n"));
+    let a = art(&r.doc);
+    let (clip, clipped) = clip_and_art(&a[0]);
+    assert_eq!(clips_at(clip, [10.0, 30.0, 50.0]), [true, true, false]);
+    let [fill, yellow] = clipped else { panic!("the fill and the square: {clipped:?}") };
+    let [masked] = fill.children().unwrap().as_slice() else { panic!("{:?}", fill.kind) };
+    assert_eq!([clip_of(fill), clip_of(masked), clip_of(yellow)], [Some(false), Some(false), None]);
+    assert_eq!((text_or_fill(yellow).as_str(), r.warnings.len()), ("yellow", 0), "{:?}", r.warnings);
+}
+
 /// The transparency after plain groups in a compound path is over that of their paths where nothing clips too.
 #[test]
 fn the_transparency_after_a_group_in_a_compound_path_is_over_that_of_its_paths() {
@@ -12809,7 +12907,8 @@ fn type_opacity(n: &Node) -> f32 {
 }
 
 /// Type in a group with a path in a compound path keeps the opacity mask of that group, and of each group around it, where
-/// it doesn't clip and goes beside the paths. Type outside the group has none of them.
+/// it doesn't clip and goes beside the paths. Type outside the group has none of them. The paths have them too where they are
+/// all in the group. Those beside a path outside it lose them, with a warning.
 #[test]
 fn type_beside_a_compound_paths_paths_keeps_the_opacity_masks_of_its_groups() {
     let bar = clip_rect([5.0, 45.0, 60.0, 55.0], false).replace("W\nn\n", "f\n");
@@ -12817,19 +12916,19 @@ fn type_beside_a_compound_paths_paths_keeps_the_opacity_masks_of_its_groups() {
     let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art_of_mask}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
     let text = point_type("4 Tr", "Hi");
     let masked = format!("u\n{text}{bar}U\n{mask}");
-    for (parts, masks) in [(masked.clone(), 1), (format!("u\n{masked}U\n{mask}"), 2)] {
+    // How many masks the type in the groups and the paths have.
+    for (parts, masks, on_paths) in [(masked.clone(), 1, 1), (format!("u\n{masked}U\n{mask}"), 2, 2), (format!("{masked}{bar}"), 1, 0)] {
         let r = legacy_read(&format!("*u\n{text}{parts}*U\n"));
-        for warning in [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT] {
-            assert!(r.warnings.iter().any(|w| w == warning), "{masks}: {:?}", r.warnings);
-        }
+        let warned = [MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT].map(|warning| r.warnings.iter().any(|w| w == warning));
+        assert_eq!(warned, [true, on_paths == 0], "{parts}: {:?}", r.warnings);
         let a = art(&r.doc);
-        let [outside, inside, _path] = a[0].children().unwrap().as_slice() else { panic!("{masks}: {:?}", a[0].kind) };
-        let found = [outside, inside].map(|n| {
+        let [outside, inside, path] = a[0].children().unwrap().as_slice() else { panic!("{parts}: {:?}", a[0].kind) };
+        let found = [outside, inside, path].map(|n| {
             let mut found = 0;
             n.walk(&mut |n| found += usize::from(n.extras().mask.is_some()));
             (texts_in(n).len(), found)
         });
-        assert_eq!(found, [(1, 0), (1, masks)]);
+        assert_eq!(found, [(1, 0), (1, masks), (0, on_paths)], "{parts}");
     }
     // So does type to be shown that a compound path in the group clips.
     let (shown, clipping) = (text.replace("4 Tr", "0 Tr"), clip_rect([5.0, 45.0, 60.0, 55.0], false));

@@ -6,8 +6,8 @@ use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
-    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PendingEnvelope, PluginEnded, SetFor,
-    UNSET_BLACK, WrapPlaces, default_black, settle_black,
+    AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,
+    SetFor, UNSET_BLACK, WrapPlaces, default_black, settle_black,
 };
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, ColorMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl,
@@ -1343,13 +1343,20 @@ impl<'a> Reader<'a> {
     /// disabled one, which hides nothing, is left out. Either replaces the one written before for the same container. False
     /// when the last object can take the mask itself, in place of one that it has from the container, with the other frames
     /// where the parts are those of one linked text object ([`Self::each_linked_frame`]), and where they are clipping paths
-    /// alone.
+    /// alone ([`Self::note_paths_mask`]).
     pub(super) fn parts_take_mask(&mut self, mask: &OpacityMask) -> bool {
         if !self.after_object {
             return false;
         }
+        let in_compound = self.in_compound();
         let Some((parts, added)) = self.last_parts() else { return false };
-        if added.only_paths || ((parts.len() < 2 || added.one_story) && !added.own_mask) {
+        if added.only_paths {
+            if in_compound {
+                self.note_paths_mask(mask);
+            }
+            return false;
+        }
+        if (parts.len() < 2 || added.one_story) && !added.own_mask {
             return false;
         }
         let (count, last, again) = (parts.len(), added.last, std::mem::replace(&mut added.masked, !mask.disabled));
@@ -1368,6 +1375,41 @@ impl<'a> Reader<'a> {
         true
     }
 
+    /// Note `mask`, the opacity mask of the container that ended last, whose parts ([`Self::last_parts`]) are clipping paths
+    /// alone, where they are several ([`Reader::paths_masks`]). The last path takes it, in place of the one that it has. A
+    /// disabled one, or one written again for the container, takes the place of the container's one before.
+    fn note_paths_mask(&mut self, mask: &OpacityMask) {
+        let Some((parts, added)) = self.last_parts() else { return };
+        let [_, .., last] = &*parts else { return };
+        let (count, id, own) = (parts.len(), last.id, last.extras().mask.clone());
+        let again = std::mem::replace(&mut added.masked, !mask.disabled);
+        let noted = self.paths_masks.entry(id).or_insert_with(|| PathsMasks { own, masks: vec![] });
+        if again {
+            noted.masks.pop();
+        }
+        if !mask.disabled {
+            noted.masks.push((count, mask.clone()));
+        }
+    }
+
+    /// Move the opacity masks of groups of several clipping paths, which the last path of each has ([`Reader::paths_masks`]),
+    /// to those kept for all paths of the group ([`Reader::masked_parts`]). `kids`: the members of a compound path that ends,
+    /// which type doesn't clip with. In a symbol a mask that holds type stays on the path.
+    fn settle_paths_masks(&mut self, kids: &mut [Node]) {
+        if self.paths_masks.is_empty() {
+            return;
+        }
+        for k in kids {
+            let Some(noted) = self.paths_masks.remove(&k.id) else { continue };
+            if self.symbol.is_some() && mask_has_look_slot(k) {
+                continue;
+            }
+            k.extras_mut().mask = noted.own;
+            // The groups of paths alone are the innermost ones.
+            self.masked_parts.entry(k.id).or_default().splice(0..0, noted.masks);
+        }
+    }
+
     /// Give the type among `kids`, the members of a compound path that ends, which it doesn't clip with, the opacity masks
     /// of the containers it was in ([`Reader::masked_parts`]), over its own. The members of a drawn look, whose clipping paths
     /// are those at `look_clips`, stay apart, so all but those get them. Returns the masks that are over all the paths among
@@ -1378,6 +1420,7 @@ impl<'a> Reader<'a> {
         let mut whole = vec![];
         if clips.is_none() {
             self.note_ungrouped(kids);
+            self.settle_paths_masks(kids);
             let mut holding = kids.iter_mut().filter(|k| self.holds_paths(k));
             if let (Some(only), None) = (holding.next(), holding.next()) {
                 self.take_masks_of_only(only, &mut whole);
@@ -1500,7 +1543,12 @@ impl<'a> Reader<'a> {
         let Some(mut n) = f.children.pop() else { return Ok(false) };
         let clipping = f.clips.last() == Some(&f.children.len());
         n.extras_mut().mask = Some(Box::new(own));
+        // A group made for a second mask is the fill read apart in its place.
+        let is_fill = self.clip_fills.contains(&n.id);
         let added = self.add_mask_to_whole(&mut n, mask, clipping)?;
+        if is_fill {
+            self.clip_fills.insert(n.id);
+        }
         if let Some(f) = self.frames.last_mut() {
             f.children.push(n);
         }
