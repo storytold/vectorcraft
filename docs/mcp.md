@@ -22231,10 +22231,11 @@ replaces the tint of that ink below it, and process colors the process colors be
 gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. A partial
 stain mixes the art into process colors, so no spot ink's image holds a part of it, unless the art and the stain are
 tints of one swatch: those stay in its ink. The steps of a live blend follow the same rule. The color in the symbol's own
-art decides instead for an instance in a Repeater that samples its colors, and once the symbols of such instances in
-the object, or the steps of blends with them, hold more than 200,000 objects together. A partial stain past that limit mixes the
-amounts of each ink, so a spot ink can print where the mixed color has none; PDF export and print warn about it when the
-image is on a page. Opacity masks inside the
+art decides instead for an instance in a Repeater that samples its colors, and for instances past one of two limits for the
+object: copies of their symbols can hold 200,000 objects, and the keys and steps of blends with them another 200,000. A
+blend whose steps and copies do not all fit is past the limits as a whole.
+A partial stain past the limits mixes the amounts of each ink, so a spot ink can print where the mixed color has none; PDF
+export and print warn about it when the image is on a page. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
 glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 
