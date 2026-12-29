@@ -279,7 +279,8 @@ fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>
     vectorcraft_brush::scope_placed_brushes(&mut kept);
     let bake = || vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers);
     let separations = set.output.mode == OutputMode::Separations;
-    let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
+    // Composite pages keep the source meshes of baked pieces, for the plates of those that overprint.
+    let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { vectorcraft_doc::with_mesh_sources(bake) };
     let mut d = baked.unwrap_or(kept);
     composite_overprints(&mut d, set);
     let mut losses = separation_overprint_black(&mut d, set);
@@ -741,9 +742,11 @@ impl Placing {
         // The group that replaces the live object is no longer drawn as live art, whose groups the PDF
         // writer paints, so the groups in it are painted here. The object stays live when that does
         // not fit.
-        let expanded = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-            let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
-            vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
+        let expanded = vectorcraft_doc::with_mesh_sources(|| {
+            vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+                let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
+                vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
+            })
         });
         self.generation_left -= limit - generation_left;
         let mut g = self.check_limit(expanded)?;

@@ -19,7 +19,7 @@ use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
 use crate::{ps, symbol_guides};
 
-pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes written as outlines that change its size or live effects that change its shape are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
@@ -603,8 +603,9 @@ impl Writer<'_> {
             return (1.0, true);
         }
         known.insert(symbol.to_string(), (1.0, true));
-        // Guides that the definition is without cut scaled instances all the same.
-        let (mut scale, mut fixed) = (1.0, matches!(self.symbol_grids.get(symbol), Some(Err(true))));
+        // Guides that the definition is without cut scaled instances all the same, and effects with a
+        // length of their own don't scale.
+        let (mut scale, mut fixed) = (1.0, matches!(self.symbol_grids.get(symbol), Some(Err(true))) || self.shaped_symbols.sized.contains(symbol));
         let art = symbol_guides::definition_art(self.symbol_doc, sym);
         vectorcraft_doc::swatches::walk_with_masks(&art, &mut |m| {
             fixed |= redrawn(m);
@@ -613,7 +614,7 @@ impl Writer<'_> {
                 let (inner, inner_fixed) = self.scale_held(symbol, depth + 1, known);
                 let within = self.placed_scale(symbol, xf, true) * inner;
                 // One written as its art doesn't scale with the art around it.
-                if inner_fixed || within > MAX_SCALE || !self.needs_definition(m, symbol, xf) {
+                if inner_fixed || within > MAX_SCALE || self.changes_effects(symbol, xf) || !self.needs_definition(m, symbol, xf) {
                     fixed = true;
                 } else {
                     scale = f64::max(scale, within);
@@ -747,7 +748,7 @@ impl Writer<'_> {
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
     /// instance. A definition holding art the canvas works out again after placing an instance
-    /// ([`redrawn`], strokes written as outlines or brush art, and instances written as their art),
+    /// ([`redrawn`], effects that change its shape, strokes written as outlines or brush art, and instances written as their art),
     /// or without the 9-slice guides the canvas cuts the instance by, takes only matrices that move
     /// it. So does one with such guides and a freeform gradient's mesh, which they would stretch
     /// under an even scale too. Any other takes a scale up to [`MAX_SCALE`], nested instances'
@@ -758,6 +759,7 @@ impl Writer<'_> {
         let fixed = self.moved_only(symbol);
         let inner = self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
         let keeps = self.scale_kept(symbol, xf, inner, fixed);
+        self.warn_kept_effects(symbol, xf * self.definition_xf(symbol));
         if keeps && self.in_symbol {
             self.wrote_fixed |= fixed;
             self.wrote_freeform |= self.freeform_symbols.contains(symbol);
@@ -783,10 +785,20 @@ impl Writer<'_> {
     /// [`Self::keeps_scale`] for a definition whose nested instances scale art by `inner` and that takes
     /// only matrices that move it (`fixed`) or others too, noting nothing.
     fn scale_kept(&self, symbol: &str, xf: Affine, inner: f64, fixed: bool) -> bool {
+        if self.changes_effects(symbol, xf) {
+            return false;
+        }
         if fixed {
             return only_moves(xf);
         }
         self.placed_scale(symbol, xf, self.in_symbol) * inner <= MAX_SCALE && (!self.freeform_symbols.contains(symbol) || even_scale(xf))
+    }
+
+    /// Does placing the definition of `symbol` by `xf` change what the effects in its art give
+    /// ([`super::expanded::ShapedSymbols::changed_by`])? They were applied in the symbol's own space, which
+    /// a definition at the symbol's natural size scales already ([`Self::definition_xf`]).
+    fn changes_effects(&self, symbol: &str, xf: Affine) -> bool {
+        self.shaped_symbols.changed_by(symbol, xf * self.definition_xf(symbol))
     }
 
     /// Is instance `n` of symbol `symbol`, placed by `xf` on the layers or in a symbol's definition
@@ -803,6 +815,7 @@ impl Writer<'_> {
         (self.symbols_live || in_symbol)
             && (self.symbol_doc.symbols.len() <= MAX_SYMBOLS || self.defined_symbols.contains(symbol))
             && only_moves(xf)
+            && !self.changes_effects(symbol, xf)
             && self.needs_definition(n, symbol, xf)
             && !self.symbol_paints_pattern(symbol)
             && !self.shows_itself(symbol)
@@ -1098,8 +1111,8 @@ impl Writer<'_> {
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
-        // Type that baking makes outlines of has its effects at their own size in each instance.
-        self.wrote_fixed |= self.unbaked_type.contains_key(name);
+        // Effects that change its shape have their own size in each instance.
+        self.wrote_fixed |= self.unbaked_type.contains_key(name) || self.shaped_symbols.sized.contains(name);
         let (pattern, fixed, gradient_art, freeform) = (self.wrote_pattern, self.wrote_fixed || uncut, self.wrote_gradient_art, self.wrote_freeform);
         let scale = self.inner_scale;
         let art;
