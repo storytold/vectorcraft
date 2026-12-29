@@ -14019,7 +14019,8 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
 they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
-their source swatches. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
+their source swatches. A gradient between two spot inks in a style or in brush art keeps the colors of the inks printed
+over each other. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
 (category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
 image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a
 swatch, another pattern, a symbol or image in a 3D effect, a brush the document doesn't have or a brush of a placed

@@ -423,13 +423,23 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have
     brushes.match_names(&mut candidate, have) && have.same_look(&candidate)
 }
 
+/// The styles `names` of `d` (empty: all of them) as a library named `name` with the brushes they use, made with the
+/// color settings of `d`, and the names of the brushes it can't hold ([`brushes::fill_in`]).
+fn library_of(d: &Document, names: &[String], name: String, cmd: &str) -> Result<(StyleLibrary, Vec<String>)> {
+    cms::with_active(super::colormgmt::doc_cms(d), || {
+        let mut lib = StyleLibrary::from_document(d, names, name).map_err(|e| bad(cmd, e))?;
+        let left_out = brushes::fill_in(&mut lib, d);
+        Ok((lib, left_out))
+    })
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.saveLibrary";
     let st = s.doc()?;
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let names = names_param(p, C)?;
-    let mut lib = StyleLibrary::from_document(&st.doc, &names, name).map_err(|e| bad(C, e))?;
-    if let Some(brush) = brushes::fill_in(&mut lib, &st.doc).first()
+    let (lib, left_out) = library_of(&st.doc, &names, name, C)?;
+    if let Some(brush) = left_out.first()
         && let Some(style) = brushes::style_using(&lib, brush)
     {
         return Err(bad(
@@ -560,10 +570,9 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if styles_unread(&loaded.warnings) {
                     return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
                 }
-                let mut library = StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))?;
                 // A style whose brush, or whose tile's brush, is left out still loads; adding it warns
                 // that the brush is missing.
-                brushes::fill_in(&mut library, &loaded.doc);
+                let (mut library, _) = library_of(&loaded.doc, &[], stem(file).to_string(), C)?;
                 if check_tiles {
                     check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
                 }

@@ -34,9 +34,9 @@ impl DefinitionsKey {
     }
 }
 
-/// The entries of [`Document::unknown`] with the brush and the symbol picked in their panels, which new art uses and the
-/// art of the document does not.
-const PICKED: [&str; 2] = [vectorcraft_brush::CURRENT_KEY, "currentSymbol"];
+/// The entries of [`Document::unknown`] that the art of the document does not draw with: the brush and the symbol picked
+/// in their panels, which new art uses, and what plug-ins keep with the document, which only filters and exporters get.
+const NOT_DRAWN: [&str; 3] = [vectorcraft_brush::CURRENT_KEY, "currentSymbol", vectorcraft_doc::plugin_data::PLUGIN_DATA];
 
 /// The hash of the entries of [`Document::unknown`] that art can draw with, the brush library among them. A changed copy
 /// of a document shares the map until it edits it, so the hash is worked out once for a version of the map.
@@ -54,7 +54,7 @@ fn stored_entries(doc: &Document) -> u64 {
             return *hash;
         }
         let mut h = DefaultHasher::new();
-        for entry in doc.unknown.iter().filter(|(key, _)| !PICKED.contains(&key.as_str())) {
+        for entry in doc.unknown.iter().filter(|(key, _)| !NOT_DRAWN.contains(&key.as_str())) {
             entry.hash(&mut h);
         }
         kept.retain(|(map, _)| map.strong_count() > 0);
@@ -124,7 +124,7 @@ mod tests {
     }
 
     /// Each definition or option a symbol, a pattern, a brush, an ink or an effect draws with changes the key. The
-    /// document's title and the brush or symbol picked in a panel do not.
+    /// document's title, the brush or symbol picked in a panel and the data of a plug-in do not.
     #[test]
     fn the_key_changes_with_each_definition_that_art_draws_by_name() {
         type Change = (&'static str, fn(&mut Document));
@@ -157,5 +157,9 @@ mod tests {
             edited.unknown.insert(picked.into(), vectorcraft_brush::serde_json::json!("Badge"));
             assert_eq!(DefinitionsKey::of(&edited).key(), first.key(), "{picked} is no definition");
         }
+        let mut kept = doc.clone();
+        kept.set_plugin_data("org.example.pens", Some(vectorcraft_brush::serde_json::json!({"pens": 2})));
+        assert!(kept.plugin_data("org.example.pens").is_some_and(|data| data["pens"] == 2));
+        assert_eq!(DefinitionsKey::of(&kept).key(), first.key(), "what a plug-in keeps with the document is no definition");
     }
 }

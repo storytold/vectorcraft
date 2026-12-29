@@ -6,6 +6,7 @@ use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect};
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -62,11 +63,19 @@ pub enum SymbolThumb {
 pub struct SymbolPictures<'a> {
     /// The document whose symbol is drawn.
     pub doc: &'a Document,
+    /// The keys of the document's symbols.
+    pub keys: &'a Thumbs,
     /// The symbol's name.
     pub name: &'a str,
 }
 
 impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
+    /// Keeps the addresses that the symbol's key counts from being reused while the picture is stored.
+    fn revision_guard(&self, _: &SymbolThumb, _: &ThumbRequest) -> Option<Arc<dyn Any + Send + Sync>> {
+        let (_, counted) = self.keys.keys.get(self.name)?;
+        Some(counted.clone())
+    }
+
     /// The key names the symbol's content. Stroke trimming can change how it is drawn.
     fn revision(&self, key: &SymbolThumb, _: &ThumbRequest) -> Revision {
         Revision::of(&(key, vectorcraft_render::effects::stroke::trim_generation()))
@@ -90,13 +99,13 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
     }
 }
 
-/// Paints the picture `key` of symbol `name` of `doc` into `rect`, on white paper, from the one
+/// Paints the picture `key` of symbol `name` of `doc`, whose keys are `keys`, into `rect`, on white paper, from the one
 /// store of symbol thumbnails (the panel, library panels and dialogs share it).
-fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &str, key: &SymbolThumb) {
+fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, key: &SymbolThumb) {
     let ctx = cx.painter.ctx();
     let thumbs = Thumbnails::<SymbolThumb>::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32));
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
-    let pictures = SymbolPictures { doc, name };
+    let pictures = SymbolPictures { doc, keys, name };
     let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, "symbols", &pictures), key, &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(Color32::WHITE)));
 }
@@ -107,19 +116,19 @@ fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &s
 // PLAN: ap.AS10 gives `doc: &Arc<Document>`, but a symbol library's document is a plain
 // `Document` (`SymbolLibrary::doc`); `&Document` takes both, as an `&Arc<Document>` coerces.
 pub fn paint_symbol(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str) {
-    let Some(&key) = keys.keys.get(name) else { return };
-    paint_picture(cx, rect, doc, name, &SymbolThumb::Symbol { key });
+    let Some(&(key, _)) = keys.keys.get(name) else { return };
+    paint_picture(cx, rect, doc, keys, name, &SymbolThumb::Symbol { key });
 }
 
 /// Symbol `name`'s art on white in `rect`, its bounds `art` (at its own size, as a mapped graphic
 /// measures them) stretched to fill `rect`, as a box the art is scaled into shows it. The art is
 /// rendered at most [`MAX_THUMB_PX`] pixels on a side, keyed by its key in `keys`.
 pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: craft_geom::Rect) {
-    let Some(&key) = keys.keys.get(name) else { return };
+    let Some(&(key, _)) = keys.keys.get(name) else { return };
     let ppp = cx.pixels_per_point();
     let (w, h) = (thumb_px(rect.width(), ppp), thumb_px(rect.height(), ppp));
     let art = [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits);
-    paint_picture(cx, rect, doc, name, &SymbolThumb::Art { key, w, h, art });
+    paint_picture(cx, rect, doc, keys, name, &SymbolThumb::Art { key, w, h, art });
 }
 
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
@@ -129,17 +138,19 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
 /// anything else does.
 pub struct Thumbs {
-    keys: HashMap<String, u64>,
-    /// Keeps the addresses the keys count from being reused.
-    _kept: Vec<(Weak<Node>, ArtResources)>,
+    /// Each symbol's key and what it counts by address.
+    keys: HashMap<String, (u64, Counted)>,
 }
+
+/// The art and the resources that a symbol's key counts by address. They are held weakly, so that no other value gets
+/// one of those addresses.
+type Counted = Arc<(Weak<Node>, ArtResources)>;
 
 impl Thumbs {
     /// The keys of the symbols of `doc`.
     pub fn of(doc: &Document) -> Self {
         use std::hash::{Hash, Hasher};
         let mut keys = HashMap::new();
-        let mut kept = vec![];
         // The variants too, which a 3D object's mapped graphic can draw.
         for s in &doc.symbols {
             #[cfg(any(test, feature = "testing"))]
@@ -148,16 +159,15 @@ impl Thumbs {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::picture_key()).hash(&mut h);
             (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths).hash(&mut h);
-            keys.entry(s.name.clone()).or_insert(h.finish());
-            kept.push((Arc::downgrade(&s.art), deps));
+            keys.entry(s.name.clone()).or_insert_with(|| (h.finish(), Arc::new((Arc::downgrade(&s.art), deps))));
         }
-        Self { keys, _kept: kept }
+        Self { keys }
     }
 
     /// The thumbnail key of symbol `name` (none when there is no such symbol).
     #[cfg(any(test, feature = "testing"))]
     pub fn key(&self, name: &str) -> Option<u64> {
-        self.keys.get(name).copied()
+        self.keys.get(name).map(|(key, _)| *key)
     }
 }
 

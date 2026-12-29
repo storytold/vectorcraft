@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::style_libs::{art_brushes, unlink_art};
+use vectorcraft_doc::style_libs::{art_brushes, unlink_art_with_inks};
 use vectorcraft_doc::swatches::{graph_paints, node_paints, walk_with_masks};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
@@ -20,8 +20,9 @@ use crate::cmd::unique_name;
 /// detached from their source swatches. The art keeps its ids, which seed the random settings of
 /// its effects. `None` when the brush art holds an object
 /// other than a path, compound path or group (an image, type or a gradient mesh, for example), or
-/// uses a symbol, an image, a pattern or another brush.
-fn standalone(b: &Brush) -> Option<Brush> {
+/// uses a symbol, an image, a pattern or another brush. For a brush of `doc`, a gradient that shows two of its spot
+/// inks printed over each other takes the in-between stops of that mix.
+fn standalone(b: &Brush, doc: Option<&Document>) -> Option<Brush> {
     if !b.art().into_iter().all(stands_alone) {
         return None;
     }
@@ -33,7 +34,7 @@ fn standalone(b: &Brush) -> Option<Brush> {
         pattern.start_swatch = None;
         pattern.end_swatch = None;
     }
-    b.art_mut().into_iter().for_each(unlink_art);
+    b.art_mut().into_iter().for_each(|art| unlink_art_with_inks(art, doc));
     Some(b)
 }
 
@@ -88,7 +89,7 @@ pub(super) fn fill_in(lib: &mut StyleLibrary, d: &Document) -> Vec<String> {
     if used(lib).is_empty() {
         return vec![];
     }
-    keep(lib, brush::library(d))
+    keep(lib, brush::library(d), Some(d))
 }
 
 /// Keep the brushes a library file holds that its styles use and that stand alone, in the form
@@ -96,17 +97,17 @@ pub(super) fn fill_in(lib: &mut StyleLibrary, d: &Document) -> Vec<String> {
 pub(super) fn tidy(lib: &mut StyleLibrary) {
     if !lib.brushes.is_empty() {
         let brushes = read(lib);
-        keep(lib, brushes);
+        keep(lib, brushes, None);
     }
 }
 
-/// Make those of `brushes` that `lib`'s styles use its brushes. Returns the names of those left out
-/// because they don't stand alone.
-fn keep(lib: &mut StyleLibrary, brushes: Vec<Brush>) -> Vec<String> {
+/// Make those of `brushes`, the brushes of `doc` when given, that `lib`'s styles use its brushes. Returns the names of
+/// those left out because they don't stand alone.
+fn keep(lib: &mut StyleLibrary, brushes: Vec<Brush>, doc: Option<&Document>) -> Vec<String> {
     let used = used(lib);
     let (mut kept, mut left_out) = (vec![], vec![]);
     for b in brushes.into_iter().filter(|b| used.contains(b.name.as_str())) {
-        match standalone(&b).and_then(|b| serde_json::to_value(b).ok()) {
+        match standalone(&b, doc).and_then(|b| serde_json::to_value(b).ok()) {
             Some(v) => kept.push(v),
             None => left_out.push(b.name),
         }
@@ -138,7 +139,7 @@ impl Brushes {
     pub(super) fn new(d: &Document, lib: &StyleLibrary) -> Self {
         let theirs = if lib.brushes.is_empty() { vec![] } else { read(lib) };
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
-        let plain = ours.iter().map(standalone).collect();
+        let plain = ours.iter().map(|b| standalone(b, Some(d))).collect();
         let had = ours.len();
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
