@@ -2939,8 +2939,10 @@ pub fn compared_in_mask(object: &Node) -> bool {
 /// Is group `object` in the art of an opacity mask compared as a whole whenever it is read with its style
 /// ([`compared_in_mask`]), so that what its members and their opacity masks hold takes no comparison of its
 /// own: has it a Transform that makes copies, or an effect that moves more than its outline
-/// ([`moves_more`])? A group with paint of its own may be compared too, but whether it is depends on how
-/// its members were read, so this is `false` for its paint alone.
+/// ([`moves_more`])? This is `false` for the other groups that [`compared_in_mask`] takes, because whether
+/// they are compared depends on how their members were read: one with paint of its own, one whose Transform
+/// scales strokes apart from their outlines ([`scales_strokes_apart`]), and one with an effect that is read
+/// only with the drawn looks of its members ([`moves_with`]).
 pub fn compared_whole_in_mask(object: &Node) -> bool {
     makes_copies(object, &object.appearance) || moves_more(object, &object.appearance)
 }

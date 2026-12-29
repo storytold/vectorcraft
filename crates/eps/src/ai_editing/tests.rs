@@ -25487,6 +25487,51 @@ fn images_with_a_warp_share_the_budget_for_effects() {
     assert_eq!(live(&short, EffectWork::new(4 * all, lines)), [1, 1, 0]);
 }
 
+/// An image with a Warp in a group that the object limit cuts is on no artboard while the group is written
+/// with its style, and on all of them once the group is written without it: it takes what the artboards
+/// add then. With room for that it stays live, also when opening has no more than four times the budget,
+/// and with room for one drawing less it is written as its drawn look, with a warning.
+#[test]
+fn a_warped_image_in_a_cut_group_takes_the_budget_for_its_artboards() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for i in 1..8 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    let photo = arched_photo(&mut doc);
+    let lines = 1_000_000;
+    let one = EffectWork::new(100_000, lines).work_out(&photo).unwrap().anchors();
+    assert!(one > 0);
+    let mut members = vec![photo];
+    for i in 0..3 {
+        let x = 110.0 + 20.0 * f64::from(i);
+        members.push(square(&mut doc, Rect::new(x, 10.0, x + 10.0, 20.0), SKY));
+    }
+    let mut g = group(&mut doc, members, false);
+    g.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, g);
+    // One object too few for the group with its style.
+    let max = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap() - 1;
+
+    // Opening draws the image once, and once more on each of the eight artboards and the box of the art.
+    let all = 1 + 8 / 4;
+    for (drawings, live) in [(all, vec!["warp.arc"]), (all - 1, vec![])] {
+        let before = SAVE_WORK_LIMIT.replace(EffectWork::new(drawings * one, lines));
+        let out = export_within(&doc, &opts(), max);
+        SAVE_WORK_LIMIT.set(before);
+        let out = out.unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), live.is_empty(), "{drawings}: {:?}", out.warnings);
+        let before = OPEN_WORK_LIMIT.replace(EffectWork::new(4 * drawings * one, lines));
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        let mut kept = vec![];
+        back.layers[0].walk(&mut |n| kept.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(kept, live, "{drawings}");
+    }
+}
+
 /// How many effects the fills and strokes of `n` and of the objects in it have.
 fn row_effects_in(n: &Node) -> usize {
     let own: usize = n.appearance.items.iter().map(|i| i.effects().len()).sum();
