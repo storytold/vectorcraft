@@ -293,7 +293,7 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
             let Some(m) = m else { continue };
             let ink = (0..names.len()).find(|&i| on(m, i));
             let s = stop(m, ink, l == 0 && m.prints_process());
-            let printed = |s: &GradientStop| (s.color, s.opacity, s.swatch.clone().filter(|_| s.tint > NO_INK));
+            let printed = |s: &GradientStop| (s.color, s.opacity, s.swatch.clone().filter(|_| s.tint > NO_INK).map(|name| (name, s.tint)));
             match at_end {
                 false if out.first().is_none_or(|first| printed(first) != printed(&s)) => out.insert(0, s),
                 true if out.last().is_none_or(|last| printed(last) != printed(&s)) => out.push(s),
