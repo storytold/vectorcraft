@@ -23,6 +23,7 @@ use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 use repainted::{Stain, copy_symbols};
 
 use crate::inks::{InkPixels, divided};
+use crate::options::FlattenOptions;
 
 mod repainted;
 
@@ -68,9 +69,9 @@ impl FlattenedSpots {
         Self::for_plates(d, art, converted, &SpotPlates::default()).0
     }
 
-    /// [`Self::of`] for a job that prints the plates `separated`, and whether `art` has Registration that
-    /// a plate goes without ([`SpotPlates::conflict`]). Art in Registration prints on all of them.
-    pub fn for_plates(d: &Document, art: &Node, converted: &BTreeSet<String>, separated: &SpotPlates) -> (FlattenedSpots, bool) {
+    /// [`Self::of`] for a job that prints the plates `separated`, and the Registration of `art` when a
+    /// plate goes without it ([`SpotPlates::conflict`]). Art in Registration prints on all of them.
+    pub fn for_plates(d: &Document, art: &Node, converted: &BTreeSet<String>, separated: &SpotPlates) -> (FlattenedSpots, FlattenedSpots) {
         let SpotPlates { inks: separated, conflict } = separated;
         let conflicting_plates = *conflict;
         let registration = conflicting_plates || !separated.is_empty();
@@ -80,9 +81,15 @@ impl FlattenedSpots {
             // The visit stopped before it saw all of the art.
             let mixed = paints_spots(d, art, Some(converted), !separated.is_empty());
             let missed = conflicting_plates && (found.registration || paints_spots(d, art, None, true));
-            return (if mixed { Self::Mixed } else { Self::None }, missed);
+            let mixed_if = |mixed: bool| if mixed { Self::Mixed } else { Self::None };
+            return (mixed_if(mixed), mixed_if(missed));
         }
-        let missed = conflicting_plates && found.registration;
+        let missed = if conflicting_plates && found.registration {
+            let (symbols, patterns) = (found.symbols.clone(), found.patterns.clone());
+            Self::Kept(Spots { inks: vec![REGISTRATION.to_owned()], symbols, patterns, image_plates: true, ..Default::default() })
+        } else {
+            Self::None
+        };
         let (mut inks, mut shared) = (Vec::<String>::new(), BTreeMap::new());
         for ink in found.inks.into_iter().filter(|ink| !converted.contains(ink)) {
             let plate = inks.iter().find(|other| same_placed_ink(d, other, &ink)).cloned();
@@ -97,7 +104,9 @@ impl FlattenedSpots {
         }
         if found.registration && !separated.is_empty() {
             let own: BTreeSet<&str> = inks.iter().map(|ink| output_name(d, d.private_placed_swatches(), ink)).collect();
-            let others: Vec<String> = separated.iter().filter(|ink| !own.contains(ink.plate.as_str())).map(|ink| ink.name.clone()).collect();
+            let others = separated.iter().filter(|ink| !own.contains(ink.plate.as_str())).map(|ink| ink.name.clone());
+            // This many are more than an image holds.
+            let others: Vec<String> = others.take(MAX_DEVICE_N).collect();
             inks.extend(others);
             if inks.len() + cms::PROCESS_PLATES.len() > MAX_DEVICE_N {
                 return (Self::Mixed, missed);
@@ -144,10 +153,13 @@ pub(crate) fn output_name<'a>(d: &Document, placed: &'a BTreeMap<String, Swatch>
 }
 
 /// The spot inks of `d` and those of `private`, the swatches of the files placed in it by private name,
-/// that a job prints on plates of their own: all but those of `converted` and `hidden`. Of the inks that
-/// have one name in the flattened document, those of a placed file are left out when `d` has such a
-/// swatch or two files define it differently.
-pub(crate) fn printed_spots(d: &Document, private: &BTreeMap<String, Swatch>, converted: &BTreeSet<String>, hidden: &BTreeSet<String>) -> SpotPlates {
+/// that the output of `o` prints on plates of their own: all but [`FlattenOptions::converted_spots`] and
+/// [`FlattenOptions::unprinted_plates`]. None in other output than separations that keep spot inks. Of the
+/// inks that have one name in the flattened document, those of a placed file are left out when `d` has
+/// such a swatch or two files define it differently.
+pub(crate) fn printed_spots(d: &Document, private: &BTreeMap<String, Swatch>, o: &FlattenOptions) -> SpotPlates {
+    let Some(hidden) = o.unprinted_plates.as_ref().filter(|_| o.keeps_spots()) else { return SpotPlates::default() };
+    let converted = &o.converted_spots;
     let prints = |w: &Swatch| w.name != REGISTRATION && !converted.contains(&w.name) && !hidden.contains(&w.name) && swatch_ink(w).is_some();
     let spot = |name: &str, w: &Swatch| {
         swatch_ink(w).map(|color| SpotPlate { name: name.to_owned(), plate: w.name.clone(), color: d.linked_color(color, true) })
@@ -321,7 +333,8 @@ impl Spots {
         let mut other_spots: Vec<String> = vec![];
         if found.registration {
             let unused = separate.into_iter().flatten().filter(|name| !found.inks.contains(*name) && spot_color(d, name).is_some());
-            other_spots.extend(unused.cloned());
+            // This many are more than an image holds.
+            other_spots.extend(unused.take(MAX_PLATES).cloned());
         }
         let separate = separate.filter(|s| found.inks.is_subset(s));
         if found.needs_plates && separate.is_none() {

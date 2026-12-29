@@ -142,11 +142,12 @@ impl SpotInks<'_> {
         crate::spots::output_name(self.doc, self.placed, &self.names[ink])
     }
 
-    /// The places of the output's own spot plates that none of `inks` prints on: an ink of a placed
-    /// file can print on the plate of one of the document's swatches.
+    /// The places of the first two of the output's own spot plates that none of `inks` prints on: an ink
+    /// of a placed file can print on the plate of one of the document's swatches. Registration has the
+    /// same amount on all of them, and only an image can hold more than one.
     fn unprinted(&self, inks: &BTreeSet<usize>) -> Vec<usize> {
         let own: HashSet<&str> = inks.iter().map(|ink| self.output_name(*ink)).collect();
-        (0..self.separated).filter(|ink| !own.contains(self.output_name(*ink))).collect()
+        (0..self.separated).filter(|ink| !own.contains(self.output_name(*ink))).take(2).collect()
     }
 
     /// The solid color of spot ink `name`, `None` when that is no spot ink.
@@ -300,7 +301,8 @@ pub(super) struct RegionSpots {
     pub(super) inks: Vec<usize>,
     /// Whether a fill there has Registration in it.
     pub(super) registration: bool,
-    /// The places of the output's other spot plates, which print that Registration alone.
+    /// The places of the output's other spot plates, which print that Registration alone: at most two
+    /// ([`SpotInks::unprinted`]).
     pub(super) others: Vec<usize>,
     /// Whether every blending mode ([`blends_inks`]) and gradient there works plate by plate.
     pub(super) by_plate: bool,
@@ -2383,15 +2385,17 @@ mod tests {
 
     /// Registration prints by itself on the plates of the output that no art in the region prints on.
     /// The ink of a placed file prints on the plate of the document's own swatch only when both are
-    /// the same.
+    /// the same. Two of those plates are listed however many there are.
     #[test]
     fn registration_beside_a_placed_ink_has_the_plates_that_ink_does_not_print_on() {
         let gold = Color::cmyk(0.1, 0.3, 0.8, 0.0);
         let mut doc = super::super::Document::new(10.0, 10.0);
-        doc.swatches.extend([spot_swatch("Gold", gold), spot_swatch("Leaf", Color::cmyk(0.8, 0.0, 1.0, 0.2))]);
+        let others = [("Leaf", Color::cmyk(0.8, 0.0, 1.0, 0.2)), ("Sky", Color::cmyk(0.6, 0.1, 0.0, 0.0)), ("Rose", Color::cmyk(0.0, 0.7, 0.3, 0.0))];
+        doc.swatches.push(spot_swatch("Gold", gold));
+        doc.swatches.extend(others.map(|(name, color)| spot_swatch(name, color)));
         let placed = [("a", gold), ("b", Color::cmyk(0.0, 0.5, 0.8, 0.1))].map(|(key, color)| (key.to_owned(), spot_swatch("Gold", color)));
         let (placed, converted) = (placed.into(), Default::default());
-        let names = vec!["Gold".to_owned(), "Leaf".to_owned()];
+        let names = ["Gold", "Leaf", "Sky", "Rose"].map(str::to_owned).to_vec();
         let mut inks = SpotInks {
             doc: &doc,
             placed: &placed,
@@ -2399,10 +2403,10 @@ mod tests {
             converts_all: false,
             images: true,
             names,
-            separated: 2,
+            separated: 4,
             conflicting_plates: false,
         };
-        for (key, others) in [("a", vec![1]), ("b", vec![0, 1])] {
+        for (key, others) in [("a", vec![1, 2]), ("b", vec![0, 1])] {
             let ink = inks.index(key).unwrap();
             assert_eq!(inks.unprinted(&BTreeSet::from([ink])), others, "{key}");
         }

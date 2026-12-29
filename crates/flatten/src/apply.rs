@@ -770,10 +770,8 @@ fn plan_keeping(
     sc.inspect_patterns();
     drop(reads);
     sc.refresh_image_alpha();
-    if let Some(unprinted) = o.unprinted_plates.as_ref().filter(|_| o.keeps_spots()) {
-        // The files of all placed documents have been read.
-        sc.o.spot_plates = spots::printed_spots(&baked, &sc.placed_swatches, &o.converted_spots, unprinted);
-    }
+    // The files of all placed documents have been read.
+    sc.o.spot_plates = spots::printed_spots(&baked, &sc.placed_swatches, o);
     let o = &sc.o;
     // Each object as its clip groups and clipping layers show it, and whether one of those has a
     // clipping path that makes too many objects to know its region.
@@ -3308,10 +3306,19 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
     let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
-    let (spots, missed_registration) =
-        if o.keeps_spots() { FlattenedSpots::for_plates(doc, &whole, &o.converted_spots, &o.spot_plates) } else { (FlattenedSpots::None, false) };
+    let (spots, missed_registration) = if o.keeps_spots() {
+        FlattenedSpots::for_plates(doc, &whole, &o.converted_spots, &o.spot_plates)
+    } else {
+        (FlattenedSpots::None, FlattenedSpots::None)
+    };
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
+    // Whether ink that belongs on a spot plate shows in an image without that plate. One with the
+    // plates of `kept` still goes without that of `missed_registration`.
+    let mixed_spots = |keeps_plates: bool| -> Result<bool> {
+        let prints = |spots: &FlattenedSpots| prints_spots(doc, &whole, spots, region, shown.as_ref(), scale);
+        Ok(prints(&missed_registration)? || (!keeps_plates && prints(&spots)?))
+    };
     let kept = match &spots {
         FlattenedSpots::Kept(s)
             if !o.process_images
@@ -3367,7 +3374,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         let plates = plates(&mut r, false, None)?;
         // Past the size of a CMYK image: drawn in screen colours, below.
         if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates)) {
-            let mixed_spots = missed_registration || (kept.is_none() && prints_spots(doc, &whole, &spots, region, shown.as_ref(), scale)?);
+            let mixed_spots = mixed_spots(kept.is_some())?;
             return Ok((Raster { blob, width, height, xf, clip, painted: None, mixed_spots }, false));
         }
     }
@@ -3433,7 +3440,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             let plates = plates(&mut r, coverage_bands, Some(&cover.pixels))?;
             // A CMYK image that can't be written is drawn in screen colors too.
             if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates)) {
-                let mixed_spots = missed_registration || (kept.is_none() && prints_spots(doc, &whole, &spots, region, shown.as_ref(), scale)?);
+                let mixed_spots = mixed_spots(kept.is_some())?;
                 return Ok((Raster { blob, width, height, xf, clip, painted: Some(painted), mixed_spots }, coverage_bands));
             }
         }
@@ -3484,7 +3491,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
         .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
-    let mixed_spots = missed_registration || prints_spots(doc, &whole, &spots, region, shown.as_ref(), scale)?;
+    let mixed_spots = mixed_spots(false)?;
     let raster = Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None, mixed_spots };
     Ok((raster, coverage_bands))
 }
@@ -10198,6 +10205,26 @@ mod tests {
         for (clip, prints) in clips {
             let path = clip.map(shapes::rectangle);
             assert_eq!(prints_spots(&d, &art, &spots, Rect::new(0.0, 0.0, 40.0, 20.0), path.as_ref(), 1.0).unwrap(), prints, "{clip:?}");
+        }
+    }
+
+    /// An image notes the Registration that a plate goes without, as placed files define its ink
+    /// differently, only where that Registration shows.
+    #[test]
+    fn an_image_misses_only_registration_that_shows() {
+        let look = |paint| Appearance::basic(paint, Paint::None, 0.0);
+        for (mode, right, missed) in
+            [(ColorMode::Cmyk, 35.0, false), (ColorMode::Cmyk, 20.0, true), (ColorMode::Rgb, 35.0, false), (ColorMode::Rgb, 20.0, true)]
+        {
+            let mut d = Document::new(40.0, 20.0);
+            d.color_mode = mode;
+            let marks = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 5.0, 30.0, 15.0)), look(Paint::registration()));
+            let cover = shapes::rectangle(Rect::new(5.0, 2.0, right, 18.0));
+            let cover = Node::path(d.alloc_id(), cover, look(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+            let spot_plates = spots::SpotPlates { inks: vec![], conflict: true };
+            let o = FlattenOptions { ink_images: true, unprinted_plates: Some(Default::default()), spot_plates, ..Default::default() };
+            let raster = render_raster(&d, &[marks, cover], Rect::new(0.0, 0.0, 40.0, 20.0), 72.0, None, &o).unwrap();
+            assert_eq!(raster.mixed_spots, missed, "{mode:?}, covered up to {right}");
         }
     }
 
