@@ -15,7 +15,7 @@ use super::{
     PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
-use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
 use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
@@ -1297,13 +1297,14 @@ impl<'a> Writer<'a> {
             return self.gradient(&p, bounds);
         }
         // Midpoints off center drawn with straight mixes: stops of their own.
-        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc) {
+        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc, false) {
             return self.gradient(&GradientPaint { gradient, ..g.clone() }, bounds);
         }
         // A gradient that repeats or reflects (the format's gradients pad past their ends): its
         // stops repeated as many times as `bounds` needs, in a definition of its own, no more
         // stops than the reader reads.
-        if let Some(padded) = g.gradient.padded_within(&g.resolve(bounds), bounds, crate::import::MAX_GRADIENT_STOPS) {
+        if let Some(padded) = g.gradient.padded_in(&g.resolve(bounds), bounds, crate::import::MAX_GRADIENT_STOPS, written_run_colors(self.doc, false))
+        {
             self.warn(if padded.capped { SPREAD_CAPPED } else { SPREAD });
             let geom = padded.geom;
             let p = GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), swatch: None, ..g.clone() };
@@ -1313,7 +1314,11 @@ impl<'a> Writer<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() {
             self.warn(SPREAD_CAPPED);
-            let p = GradientPaint { gradient: g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(), swatch: None, ..g.clone() };
+            let p = GradientPaint {
+                gradient: g.gradient.unrolled_in(crate::import::MAX_GRADIENT_STOPS, written_run_colors(self.doc, false)).into_owned(),
+                swatch: None,
+                ..g.clone()
+            };
             return self.gradient(&p, bounds);
         }
         // One with stops that mix a spot ink with process inks: those stops in process colors, which

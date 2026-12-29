@@ -66,12 +66,12 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "x and y must be finite numbers")),
     };
     let to = || at.ok_or_else(|| bad(C, "missing x, y"));
-    let start = match str_param(p, "end") {
+    let start = match crate::cmd::text_param(p, "end", C)? {
         None | Some("end") => false,
         Some("start") => true,
         Some(e) => return Err(bad(C, format!("unknown end {e:?}"))),
     };
-    let how = match str_param(p, "from") {
+    let how = match crate::cmd::text_param(p, "from", C)? {
         None => EndCurve::Keep,
         Some(f) => EndCurve::parse(f).ok_or_else(|| bad(C, format!("unknown from {f:?}")))?,
     };
@@ -434,7 +434,12 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = usize_req(p, "anchor", C)?;
-    let smooth = str_param(p, "to") == Some("smooth");
+    // A saved step whose `to` is not "smooth" retracts both handles, as when it was recorded.
+    let smooth = if crate::cmd::is_reading_saved_step() {
+        p.get("to").is_some_and(|to| to == "smooth")
+    } else {
+        crate::cmd::object::choice(p, C, "to", &["corner", "smooth"])?.ok_or_else(|| bad(C, "missing `to`"))? == "smooth"
+    };
     check_numbers(p, &["x", "y"], C)?;
     let target = match (p.get("x").and_then(Value::as_f64), p.get("y").and_then(Value::as_f64)) {
         (Some(x), Some(y)) => Some(Point::new(x, y)),
