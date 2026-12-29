@@ -11,8 +11,18 @@ use vectorcraft_render::DecodeFailures;
 use super::placed_rasters::PlacedRasters;
 use super::{BlendLosses, ShadowCache, Stored, Which};
 
+/// The warning for [`FlattenReport::unsized_symbols`].
+pub(crate) const UNSIZED_SYMBOLS: &str =
+    "the document has too many different sizes of symbols with raster effects: some of the effects are scaled with their instances";
+
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the writer clips art to the cells of 9-slice guides it crosses. One that can't places
+    /// it in the cell of its center.
+    pub clips: bool,
+    /// Whether images in the art of a symbol are made at the size of the symbol's art, for lack of
+    /// room for art at the size of every instance.
+    pub unsized_symbols: bool,
     /// Whether the objects being walked are elements of a knockout group.
     pub knocked_out: bool,
     pub stored: Stored,
@@ -21,6 +31,8 @@ pub(super) struct FlattenReport {
     pub spot_plates: BTreeSet<String>,
     /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
+    /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
+    pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
     pub staging: bool,
     /// The symbol or pattern whose art is being looked at.
@@ -56,6 +68,9 @@ pub(super) struct FlattenReport {
     pub alone: Option<NodeId>,
     prepared_masks: HashMap<MaskContext, PreparedMask>,
     mask_order: VecDeque<MaskContext>,
+    /// Whether the image of an object made from the fills and strokes of another one loses a blend mode,
+    /// by the id of the object made ([`super::note_split_losses`]).
+    pub split_losses: HashMap<NodeId, bool>,
 }
 
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
@@ -168,12 +183,15 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
+            clips: true,
+            unsized_symbols: false,
             knocked_out: false,
             // SVG has no CMYK images.
             stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
+            sized_from: Default::default(),
             staging: false,
             definition: None,
             instance: None,
@@ -192,17 +210,20 @@ impl FlattenReport {
             alone: None,
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
+            split_losses: HashMap::new(),
         }
     }
 
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`: as
     /// [`Self::in_mask`] when it is one of `mask_definitions`. Keep decode losses under the source IDs,
     /// since a copy can lose an image that the source does not. The source definition reports
-    /// resolution reductions.
+    /// resolution reductions. An image that staging makes for a symbol of `sized_from` counts for the
+    /// document's own symbol.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
-        let definition = Definition { staged: self.staging, key: (pattern, name.to_owned()) };
+        let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
+        let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         let around = self.definition.replace(definition);
         let made = if self.mask_definitions.contains(name) {
             let reductions = self.reductions.len();
@@ -424,6 +445,7 @@ impl FlattenReport {
                 lowest.push(reduction);
             }
         }
+        let unsized_symbols = self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned());
         lowest
             .into_iter()
             .map(|r| {
@@ -435,6 +457,7 @@ impl FlattenReport {
                 let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
             })
+            .chain(unsized_symbols)
             .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
             .collect()
     }

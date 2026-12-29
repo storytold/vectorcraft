@@ -434,6 +434,45 @@ fn shape_builder_merge_leaves_a_locked_group_member() {
     assert!((area(&s, merged) - 10000.0).abs() < 1.0, "A whole: {}", area(&s, merged));
 }
 
+/// A selected path of a compound path with a hidden or locked path in it is left out by the commands and
+/// the tool, which keep the compound path as it is while they merge the other objects.
+#[test]
+fn shape_builder_leaves_a_compound_path_with_a_protected_path() {
+    for hide in [true, false] {
+        let mut s = session();
+        let (a, b) = two(&mut s);
+        let (c, e) = (rect(&mut s, 300.0, 300.0, 50.0, 50.0), rect(&mut s, 80.0, 0.0, 100.0, 100.0));
+        s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let select = |s: &mut Session| s.doc_mut().unwrap().selection.set([a, b, e]);
+        let regions = |s: &mut Session| s.execute("shapeBuilder.regions", &json!({})).unwrap()["regions"].as_array().unwrap().len();
+        select(&mut s);
+        let whole = regions(&mut s);
+        s.edit("t", |d, _| {
+            let n = d.node_mut(c).unwrap();
+            if hide {
+                n.visible = false;
+            } else {
+                n.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s);
+        assert_eq!(regions(&mut s), 3, "hidden: {hide}: only the two squares, which overlap");
+        assert!(whole > 3, "the compound path counts while its paths are editable: {whole}");
+
+        let (before, steps) = (node(&s, compound), s.doc().unwrap().history.undo.len());
+        let v = ViewInfo::default();
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 50.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "hidden: {hide}: the squares merge");
+        assert!(node(&s, compound) == before, "hidden: {hide}: the compound path stays as it was");
+    }
+}
+
 /// Members of a clip group merge as the clipping path shows them, and the merged shape stays inside
 /// the group, whose clipping path stays.
 #[test]
