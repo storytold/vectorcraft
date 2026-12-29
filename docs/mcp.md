@@ -3568,7 +3568,7 @@ others). The links (`<a href>`) in art that a `<use>` shows come in with each co
 and a mask, holds a filter, nests too deeply, is in an XML entity or takes styles that can't be kept is left out, with one
 of the `warnings`. A `<use>` of a `<symbol>` or an `<svg>` shows nothing when its `width` or `height` is zero, and neither does
 a nested `<svg>` of zero size or one of them whose `viewBox` has no width or height; what is defined in it can still be used.
-A nested `<svg>` of zero size in an XML entity is shown, with one of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+A nested `<svg>` of zero size in an XML entity is shown, with one of the `warnings`. When the elements of one that a `<use>` shows at another size nest too deeply, the copy is left out, with one of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
 out and counted too.
 Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
 one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no

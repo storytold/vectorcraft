@@ -11,7 +11,7 @@ mod id_styles;
 mod shown_links;
 mod zero_size;
 pub(super) use id_styles::{MAX_STYLES, root_style};
-use zero_size::ZeroSize;
+use zero_size::{Room, ZeroSize};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -400,14 +400,12 @@ pub(super) fn prepass<'s>(
     }
     // After the objects shown: what is in an `<svg>` left out stays out.
     let hidden_depth = found.hidden_wraps.len();
-    found.moves_rules |= zero_size.leave_out(
-        svg,
-        xml,
-        room.saturating_sub(hidden_depth),
-        super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
-        &mut edits,
-        &mut found.warnings,
-    );
+    let room = Room {
+        depth: room.saturating_sub(hidden_depth),
+        limit: super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
+        styles: MAX_STYLES,
+    };
+    found.moves_rules |= zero_size.leave_out(svg, xml, room, &mut edits, &mut found.warnings);
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
@@ -570,8 +568,9 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
 
 /// [`mixing`] and [`ZeroSize`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep
 /// matching what they matched. The text that takes comes out of `room`, in bytes; `None`, with none left,
-/// when [`mixing`] needs more. There is room for `depth` more elements around those that nest the deepest,
-/// up to `limit` elements.
+/// when [`mixing`] needs more. When [`ZeroSize`] does, the sheets stay, with a warning about what that can
+/// change. There is room for `depth` more elements around those that nest the deepest, up to `limit`
+/// elements.
 pub(super) fn mixing_in_image(
     svg: &str,
     xml: &roxmltree::Document,
@@ -582,14 +581,9 @@ pub(super) fn mixing_in_image(
     warnings: &mut Vec<String>,
 ) -> Option<HashSet<String>> {
     let ids = if svg.contains(crate::export::MIXES) { mixing(svg, xml, edits) } else { HashSet::new() };
-    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, depth, limit, edits, warnings);
-    if rules_reach_marks(xml, &ids) {
+    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, Room { depth, limit, styles: *room }, edits, warnings);
+    if moves_rules || rules_reach_marks(xml, &ids) {
         id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
-    } else if moves_rules {
-        let before = edits.clone();
-        if id_styles::preserve_within(svg, xml, edits, &mut vec![], room).is_err() {
-            *edits = before;
-        }
     }
     Some(ids)
 }

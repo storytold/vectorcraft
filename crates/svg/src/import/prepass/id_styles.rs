@@ -168,12 +168,17 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
 /// and without writing into XML entity values or adding rules usvg doesn't read: it reads only the first
 /// child of a `<style>`, if that is text, and an XML comment splits the text.
 pub(super) fn can_preserve(svg: &str, xml: &roxmltree::Document) -> bool {
+    can_preserve_within(svg, xml, MAX_STYLES)
+}
+
+/// [`can_preserve`] for [`preserve_within`], with room for `remaining` bytes of declarations.
+pub(super) fn can_preserve_within(svg: &str, xml: &roxmltree::Document, mut remaining: usize) -> bool {
     let is_unread = |child: XNode| child.text().is_some_and(|text| child.is_text() && !text.trim().is_empty());
     if !outside_entities(xml) || style_elements(xml).any(|style| style.children().skip(1).any(is_unread)) {
         return false;
     }
     let mut warnings = vec![];
-    preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok() && warnings.is_empty()
+    preserve_within(svg, xml, &mut Edits::default(), &mut warnings, &mut remaining).is_ok() && warnings.is_empty()
 }
 
 /// [`preserve_within`] for the imported SVG itself: up to [`MAX_STYLES`].

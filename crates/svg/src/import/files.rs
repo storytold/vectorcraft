@@ -3264,6 +3264,49 @@ mod tests {
         }
     }
 
+    /// The style sheets of an SVG image stay where they are when moving them for art of zero size takes more
+    /// text than is left. The image is shown, with a warning about the rules that this affects.
+    #[test]
+    fn style_sheets_that_dont_fit_beside_art_of_zero_size_are_warned_about() {
+        let long = "a".repeat(1000);
+        let rects = r#"<rect width="1" height="1"/>"#.repeat(50);
+        let used = r##"<defs><svg id="n" width="1" height="1"/></defs><use href="#n" width="0"/>"##;
+        let nested = r#"<svg id="n" width="0" height="1"/>"#;
+        for (rule, art, warning) in [
+            (r##"use[href="#n"] + rect{fill:red}"##, used, "style rules may not apply beside art of zero size"),
+            ("#n{display:inline!important}", nested, "an SVG of zero size may be shown"),
+        ] {
+            let svg = doc(&format!("<style>{rule}rect{{font-family:{long}}}</style>{art}{rects}"));
+            // Room for the rules in all the rectangles, and for those in some.
+            for (room, warned) in [(1 << 20, false), (10 * long.len() as u64, true)] {
+                let files = Files::default();
+                files.svg_text.store(MAX_NESTED_SVG_TEXT - svg.len() as u64 - room, Ordering::Relaxed);
+                let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+                assert!(matches!(kind, Some(ImageKind::SVG(_))), "{rule} {room}");
+                let notes = files.left_out();
+                let found = notes.iter().filter(|note| note.starts_with(warning)).count();
+                assert_eq!((found, notes.len()), (usize::from(warned), usize::from(warned)), "{rule} {room}: {notes:?}");
+            }
+        }
+    }
+
+    /// An SVG of zero size in an SVG image goes in a group only where the group fits in the levels left for the
+    /// image: another branch may take them all. Otherwise it is left out with a warning.
+    #[test]
+    fn wrappers_of_zero_size_svgs_fit_in_the_levels_of_the_image() {
+        let nested = r#"<svg width="0" height="1" style="display:inline!important"><rect width="1" height="1"/></svg>"#;
+        let deeper = r#"<g><g><rect width="1" height="1"/></g></g>"#;
+        let flat = r#"<rect width="1" height="1"/>"#;
+        for (beside, levels, warned) in [(flat, 3, 1), (flat, 4, 0), (deeper, 4, 0)] {
+            let svg = doc(&format!("{nested}{beside}"));
+            let files = Files::default();
+            let bytes = Arc::new(svg.into_bytes());
+            let kind = (files.resolver(MAX_ELEMENT_DEPTH - levels).resolve_data)("image/svg+xml", bytes, &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{beside} {levels}");
+            assert_eq!(files.left_out().len(), warned, "{beside} {levels}: {:?}", files.left_out());
+        }
+    }
+
     /// An SVG image whose text grows past the text cap before usvg reads it is left out, and isn't read
     /// again where it is shown again. Style sheets stop being written in `style`s at the cap.
     #[test]

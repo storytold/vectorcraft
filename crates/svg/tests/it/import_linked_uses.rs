@@ -917,6 +917,32 @@ fn a_nested_svg_of_zero_size_shows_nothing() {
     for body in [format!("{sized}{uses}"), format!("<defs>{sized}</defs>{uses}")] {
         assert_eq!(widths(&open(&svg(&body), &[]).doc), [8, 8], "{body}");
     }
+    // The same in an SVG image: how many of the two kinds of rectangle it shows.
+    let plain = format!(r#"<svg width="0" height="20" overflow="visible">{art}</svg>"#);
+    let important = format!(r#"<svg width="0" height="20" overflow="visible" style="display:inline!important">{art}</svg>"#);
+    for (body, shown) in [(plain, 0), (important, 0), (format!("{sized}{uses}"), 2)] {
+        let image = vectorcraft_svg::base64_encode(svg(&format!(r#"{body}<rect width="4" height="4"/>"#)).as_bytes());
+        let opened = open(&svg(&format!(r#"<image href="data:image/svg+xml;base64,{image}" width="200" height="120"/>"#)), &[]);
+        let found = widths(&opened.doc);
+        assert_eq!([8, 4].map(|width| found.iter().filter(|w| **w == width).count()), [shown, 1], "{body}: {found:?}");
+        assert!(opened.warnings.is_empty(), "{body}: {:?}", opened.warnings);
+    }
+}
+
+/// Zero-size SVGs in one another, in a file whose deepest branch is another one, at the depth limit: each one
+/// that is wrapped leaves a level less for those in it.
+#[test]
+fn zero_size_svg_wrappers_count_toward_those_inside() {
+    let deepest = MAX_ELEMENT_DEPTH - 3;
+    let beside = format!("<defs>{}{}{}</defs>", "<g>".repeat(deepest), rect(16), "</g>".repeat(deepest));
+    let open_tag = r#"<svg width="0" height="0" overflow="visible" style="display:inline!important">"#;
+    // The root, the two SVGs and their rectangle are the other four levels.
+    for (groups, warned) in [(MAX_ELEMENT_DEPTH - 6, 0), (MAX_ELEMENT_DEPTH - 5, 1)] {
+        let nested = format!("{}{open_tag}{open_tag}{}</svg></svg>{}", "<g>".repeat(groups), rect(24), "</g>".repeat(groups));
+        let opened = open(&svg(&format!("{beside}{nested}{}", rect(8))), &[]);
+        assert_eq!(widths(&opened.doc), [8], "{groups}");
+        assert_eq!(left_out(&opened.warnings).len(), warned, "{groups}: {:?}", opened.warnings);
+    }
 }
 
 #[test]

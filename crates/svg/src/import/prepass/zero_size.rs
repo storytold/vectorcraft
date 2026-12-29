@@ -12,6 +12,17 @@ use std::str::FromStr;
 use super::super::budget::{XLINK_NS, link_target, svg_name, value};
 use super::{Edits, Wrap, XNode, css, has_attribute_selectors, id_styles, is_holder, roxmltree, rules_reach_styles, sets_display_important};
 
+/// The room for what [`ZeroSize::leave_out`] writes.
+#[derive(Clone, Copy)]
+pub(super) struct Room {
+    /// How many more elements fit around those that nest the deepest.
+    pub(super) depth: usize,
+    /// The most elements that nest in one another.
+    pub(super) limit: usize,
+    /// The most bytes of style rules written in `style` attributes.
+    pub(super) styles: usize,
+}
+
 /// The elements of an SVG that draw nothing for their size ([`ZeroSize::find`]).
 pub(super) struct ZeroSize<'a, 'i> {
     uses: Vec<XNode<'a, 'i>>,
@@ -69,18 +80,9 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
         self.uses.is_empty() && self.svgs.is_empty() && self.shown.is_empty() && !self.in_entity
     }
 
-    /// Has usvg draw nothing for them, in the text `svg` of `xml`. There is room for `depth` more elements
-    /// around those that nest the deepest, up to `limit` elements. Gives whether style rules have to go
-    /// in the elements' `style` attributes, as they could match differently, and can.
-    pub(super) fn leave_out(
-        &self,
-        svg: &str,
-        xml: &roxmltree::Document,
-        depth: usize,
-        limit: usize,
-        edits: &mut Edits,
-        warnings: &mut Vec<String>,
-    ) -> bool {
+    /// Has usvg draw nothing for them, in the text `svg` of `xml`, within `room`. Gives whether style rules have
+    /// to go in the elements' `style` attributes, as they could match differently, and can.
+    pub(super) fn leave_out(&self, svg: &str, xml: &roxmltree::Document, room: Room, edits: &mut Edits, warnings: &mut Vec<String>) -> bool {
         if self.is_empty() {
             return false;
         }
@@ -97,12 +99,14 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             edits.style(svg, *n, "display:none!important");
         }
         let mut wrapped = HashSet::new();
-        let mut references = None;
+        let mut branches = None;
         let mut wraps = Vec::new();
         let mut left_out = false;
+        // In document order: none of those in `n` is wrapped yet.
         for &n in &self.shown {
-            let fits = n.ancestors().filter(|a| wrapped.contains(&a.id())).count() < depth
-                || references.get_or_insert_with(|| direct_references(xml)).as_ref().is_some_and(|ids| branch_fits(n, ids, &wrapped, limit));
+            let around = n.ancestors().filter(|a| wrapped.contains(&a.id())).count();
+            let fits = around < room.depth
+                || branches.get_or_insert_with(|| Branches::of(xml)).as_ref().is_some_and(|branches| branches.fits(n, around, room.limit));
             if fits && let Some(wrap) = Wrap::of(svg, n, edits) {
                 wrapped.insert(n.id());
                 wraps.push(wrap);
@@ -122,7 +126,7 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
         }
         let wraps_with_sheet = !wraps.is_empty() && xml.descendants().any(|n| n.tag_name().name() == "style");
         let reaches = wraps_with_sheet || (!self.svgs.is_empty() || left_out || !self.uses.is_empty()) && rules_reach_styles(xml);
-        let preserves = reaches && id_styles::can_preserve(svg, xml);
+        let preserves = reaches && id_styles::can_preserve_within(svg, xml, room.styles);
         if reaches && !preserves && (wraps_with_sheet || has_attribute_selectors(xml)) {
             warnings.push("style rules may not apply beside art of zero size: the style sheet can't be moved into the elements".into());
         }
@@ -145,32 +149,62 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
     }
 }
 
-/// The fragment links of a document whose style sheets and properties cannot link to other elements.
-fn direct_references<'a>(xml: &'a roxmltree::Document<'_>) -> Option<HashSet<&'a str>> {
-    let mut ids = HashSet::new();
-    for n in xml.descendants() {
-        if n.tag_name().name() == "style" {
-            return None;
-        }
-        for a in n.attributes() {
-            if a.name() == "href" {
-                ids.extend(svgtypes::IRI::from_str(a.value()).ok().map(|iri| iri.0));
-            } else if a.value().contains("url") {
-                return None;
-            }
-        }
-    }
-    Some(ids)
+/// What the room on each branch of a document is measured with, for each node by the number of its
+/// [`roxmltree::NodeId`].
+struct Branches {
+    /// How many elements nest from the root down to the deepest one in it: `usize::MAX` with a link in it.
+    deepest: Vec<usize>,
+    /// Does a link lead to an element around it?
+    in_linked: Vec<bool>,
 }
 
-/// A link directly to this SVG or its contents skips its wrapper. Links into its ancestors or out of
-/// its subtree can make a deeper path through the wrapper than this branch alone accounts for.
-fn branch_fits(n: XNode, ids: &HashSet<&str>, wrapped: &HashSet<roxmltree::NodeId>, limit: usize) -> bool {
-    !n.ancestors().skip(1).any(|a| a.attributes().any(|attr| attr.name() == "id" && ids.contains(attr.value())))
-        && n.descendants().filter(XNode::is_element).all(|d| {
-            !d.attributes().any(|a| a.name() == "href")
-                && d.ancestors().filter(XNode::is_element).map(|a| 1 + usize::from(wrapped.contains(&a.id()))).sum::<usize>() < limit
-        })
+impl Branches {
+    /// Those of `xml`. `None` when its style sheets or properties can link to other elements.
+    fn of(xml: &roxmltree::Document) -> Option<Self> {
+        let mut linked = HashSet::new();
+        // Each node comes after its parent, and its number is its place in this order.
+        let mut deepest: Vec<usize> = vec![];
+        for n in xml.descendants() {
+            if n.tag_name().name() == "style" {
+                return None;
+            }
+            for a in n.attributes() {
+                if a.name() == "href" {
+                    linked.extend(svgtypes::IRI::from_str(a.value()).ok().map(|iri| iri.0));
+                } else if a.value().contains("url") {
+                    return None;
+                }
+            }
+            let around = n.parent().map_or(0, |p| deepest[p.id().get_usize()]);
+            deepest.push(around + usize::from(n.is_element()));
+        }
+        for n in xml.descendants().rev() {
+            let own = if n.attributes().any(|a| a.name() == "href") { usize::MAX } else { deepest[n.id().get_usize()] };
+            deepest[n.id().get_usize()] = own;
+            if let Some(p) = n.parent() {
+                let around = &mut deepest[p.id().get_usize()];
+                *around = own.max(*around);
+            }
+        }
+        // For each node first whether a link leads to it or to an element around it.
+        let mut in_linked: Vec<bool> = vec![];
+        for n in xml.descendants() {
+            let around = n.parent().is_some_and(|p| in_linked[p.id().get_usize()]);
+            in_linked.push(around || n.attributes().any(|a| a.name() == "id" && linked.contains(a.value())));
+        }
+        for n in xml.descendants().rev() {
+            in_linked[n.id().get_usize()] = n.parent().is_some_and(|p| in_linked[p.id().get_usize()]);
+        }
+        Some(Self { deepest, in_linked })
+    }
+
+    /// Is there room for a `<g>` around `n`, with `wraps` more around its ancestors, within `limit` elements? A
+    /// link directly to `n` or its contents skips the `<g>`. Links into its ancestors or out of its subtree
+    /// can make a deeper path through the `<g>` than this branch alone accounts for.
+    fn fits(&self, n: XNode, wraps: usize, limit: usize) -> bool {
+        let n = n.id().get_usize();
+        !self.in_linked[n] && self.deepest[n].saturating_add(wraps) < limit
+    }
 }
 
 /// Is `n` inside the root element, and not in the value of an entity? A place in one stands for every
