@@ -30614,8 +30614,11 @@ the keys', so their rounded corners stay circular arcs. The drawn radius is a ke
 lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths are matched by position
 even when their anchor counts are equal ("How blends interpolate" below). Equal-count polygons whose anchors are all corners keep their one-to-one corner correspondence. Other pairs get up to 20,000 added anchors per
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
-point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
-closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
+point. An open path paired with a closed one is closed with a straight segment between its ends and matched as a closed
+path, so every step is closed. Its width profile, pen recordings and a gradient along it run over its own segments, and go
+back to their first values along the closing segment; the steps place the gradient by length along the outline. In a key that also has other contours, the stroke stays as drawn
+unless all of them close alike. An open path that lies on a straight line is matched as a closed path
+that runs along it and back, and so is any open path in a blend whose stored match did that. A key that is a single point takes the other key's open or closed state. A start anchor given in
 `starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. So does a
 zero-size live rectangle paired with one that is not zero-size. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
@@ -30752,15 +30755,15 @@ up, and the places between two such pairs spread evenly from one to the next. A 
 its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
 from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
 other's nearest pair up with no split. Equal-count contours whose anchors are all corners retain their existing one-to-one corner rotation. A corner there is an anchor where the outline turns by more than 15 degrees, or any vertex between two straight sides, so two polygons with the same number of sides keep one anchor per vertex. A step of a position-matched pair can have as many anchors as both contours together. Freshly matched square/circle pairs can gain anchors and different intermediate geometry too. At an exact key, equal-count contours that gained splits recover their original anchors, except where a stroke needs a generated start point to keep its alignment. A stroke that depends on where its contours start, such as one with dashes or a gradient along it, turns with the contours when all of a key's contours turn alike and, with a dash pattern that is not fitted to corners, one dash offset suits them all. Otherwise the key's stroke stays as drawn, and each step's contours start where the own contours of the key its stroke comes from do (the nearer key in color, or the only one whose stroke draws and depends on the start) and run the same way, so the dashes of the steps next to a key lie where the key's do. A filled step whose fill rule is nonzero and comes from the other key keeps that key's contour directions, so no hole fills in. Where the two keys' contours start apart, the dashes move once, halfway through the color change. Intermediate steps retain the prepared anchors. When either contour
-has more than 20,000 anchors, or an open contour pairs with a closed one, the contour with fewer anchors (an open
-contour's counted after it is folded out and back) gains up to 20,000 along its longest segments, and any still
+has more than 20,000 anchors, or a straight open contour pairs with a closed one, the contour with fewer anchors (the open
+contour's counted after it is run out and back) gains up to 20,000 along its longest segments, and any still
 missing at its end.
 `object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
 places contours are split to gain anchors. The blend keeps them when it is resized, repeated or
 expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
-changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
+changes which end a straight open contour runs out and back from. Adding or removing a contour, changing a contour's anchor count,
 or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
-stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
+stores the new match so later resizes keep it. A contour pair whose direction changes, or that starts or stops running out and back,
 on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
 Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
@@ -30845,7 +30848,7 @@ copied art too, and past it the blend stays live between its keys, or is written
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
-nearer key. The count includes the anchors an open contour gains to run out and back against a closed one. The same happens
+nearer key. The count includes the anchors an open contour would gain to run out and back against a closed one, whether or not it does. The same happens
 when giving the paired contours equal anchor counts would take more than about 50 million segment comparisons besides those of the
 costliest pair. A clipping group pairs only with a clipping group of as many members; against any other key its steps are
 scaled copies of the nearer key. Compound paths stay compound paths unless one key is a single point (a step of

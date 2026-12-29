@@ -26,7 +26,8 @@
 //! the record's when it matches the drawing, or the closest one that matches. Steps on a curved
 //! spine follow even arc lengths or even curve parameters. The spine dictionary sets which layout
 //! is tried first. A blend with no spine part whose record names its keys in their order has no spine of
-//! its own: it runs straight between its keys' centers. A blend whose parts don't agree, whose
+//! its own: it runs straight between its keys' centers. So does one whose record names them in the
+//! opposite order, when it is aligned to the page. A blend whose parts don't agree, whose
 //! spacing isn't one of these, or that doesn't come out as drawn, keeps its drawn steps.
 //!
 //! A key object can hold a blend, or be one: that blend's own art, steps and record come before the
@@ -56,7 +57,8 @@ use std::sync::Arc;
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{
-    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color, depends_on_start, member_pairs_of,
+    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, counts_by_color, depends_on_start, lies_on_a_line,
+    member_pairs_of,
 };
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
@@ -458,6 +460,7 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         return None;
     }
     let in_order = named.iter().zip(ids).all(|(n, id)| *n == id.as_str());
+    let backwards = named.iter().zip(ids.iter().rev()).all(|(n, id)| *n == id.as_str());
     named.sort_unstable();
     let mut listed: Vec<&str> = ids.iter().map(String::as_str).collect();
     listed.sort_unstable();
@@ -484,15 +487,20 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     // Type is measured before the keys' centers are taken, and the steps' type with it.
     keys.iter_mut().chain(&mut drawn).for_each(measure_type);
     share_type_paths(&mut keys);
-    // A blend whose spine was never edited has none written: its spine is the straight lines
-    // between the keys' centers, in the record's order. With the keys in that order it is the
-    // spine of a blend that has none of its own.
+    // An unwritten spine joins the keys' centers in the record's order.
+    let own_line = in_order || (backwards && record.orientation == Some(BlendOrientation::AlignToPage));
+    // The reversed line can affect spacing and the direction of turned steps.
+    let mut backwards_line = if spine.is_none() && own_line && !in_order {
+        straight_spine(&keys, ids, roles).and_then(|line| on_spine(&keys, &line).map(|anchors| (line, anchors)))
+    } else {
+        None
+    };
     let (spine, key_anchors, even_along_curves) = match spine {
         Some((spine, even_along_curves)) => {
             let anchors = on_spine(&keys, &spine)?;
             (Some(spine), anchors, even_along_curves)
         }
-        None if in_order => (None, vec![], false),
+        None if own_line => (None, vec![], false),
         None => {
             let spine = straight_spine(&keys, ids, roles)?;
             let anchors = on_spine(&keys, &spine)?;
@@ -509,19 +517,7 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         Some(spacing) => spacing,
     };
     let mut spec = BlendSpec { spacing, spine, key_anchors, even_along_curves, ..BlendSpec::default() };
-    // As many objects as the spacing lays out between each pair of keys (the orientation doesn't
-    // change how many), counted before anything is laid out: as many as are drawn.
-    let mut steps = blend_steps(&keys, &spec);
-    let counted = steps.iter().copied().fold(keys.len(), usize::saturating_add);
-    let rounded = counted != drawn.len();
-    if rounded {
-        // The steps drawn are compared as drawn, one or two more or fewer than its own.
-        spec.spacing = rounded_steps(spacing, &keys, counted, &drawn)?;
-        steps = blend_steps(&keys, &spec);
-        if steps.iter().copied().fold(keys.len(), usize::saturating_add) != drawn.len() {
-            return None;
-        }
-    }
+    let (steps, rounded) = steps_as_drawn(&keys, &mut spec, &mut backwards_line, &drawn)?;
     // Prepare the drawn steps for comparison before sampling the key pairs.
     let Some(compared) = drawn.iter().map(|d| drawn_as(d)).collect::<Option<Vec<_>>>() else {
         *budget -= cost;
@@ -535,14 +531,14 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         paths_cost(&keys, &steps, &drawn, budget)?;
     }
     let taken = before - *budget;
-    let mut found = laid_as_drawn(&keys, &spec, &compared, record.orientation, budget);
+    let mut found = laid_as_drawn(&keys, &spec, backwards_line, &compared, record.orientation, budget);
     // The second spacing layout costs as much as the first.
     let curved = spec.spine.as_ref().and_then(|s| s.subpaths.first()).is_some_and(|s| (0..s.segment_count()).any(|i| !s.segment_is_line(i)));
     let matches_whole = |found: &Option<(BlendSpec, bool)>| found.as_ref().is_some_and(|(_, whole)| *whole);
     if !matches_whole(&found) && (curved || even_along_curves) && !spec.key_anchors.is_empty() && *budget >= taken {
         *budget -= taken;
         spec.even_along_curves = !even_along_curves;
-        let other = laid_as_drawn(&keys, &spec, &compared, record.orientation, budget);
+        let other = laid_as_drawn(&keys, &spec, None, &compared, record.orientation, budget);
         if found.is_none() || matches_whole(&other) {
             found = other;
         }
@@ -553,6 +549,31 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     }
     let spec = BlendSpec { spacing, ..spec };
     Some(NodeKind::Blend { children: keys, spec: Box::new(spec) })
+}
+
+/// Count steps that match the drawing and report whether Smooth Color spacing was rounded.
+/// If the count differs, use the available reversed line as the blend's own spine and count again.
+fn steps_as_drawn(
+    keys: &[Arc<Node>],
+    spec: &mut BlendSpec,
+    backwards_line: &mut Option<(PathData, Vec<u32>)>,
+    drawn: &[Arc<Node>],
+) -> Option<(Vec<usize>, bool)> {
+    let count = |steps: &[usize]| steps.iter().copied().fold(keys.len(), usize::saturating_add);
+    let mut steps = blend_steps(keys, spec);
+    if count(&steps) != drawn.len()
+        && let Some((spine, key_anchors)) = backwards_line.take()
+    {
+        (spec.spine, spec.key_anchors) = (Some(spine), key_anchors);
+        steps = blend_steps(keys, spec);
+    }
+    let counted = count(&steps);
+    if counted == drawn.len() {
+        return Some((steps, false));
+    }
+    spec.spacing = rounded_steps(spec.spacing, keys, counted, drawn)?;
+    steps = blend_steps(keys, spec);
+    (count(&steps) == drawn.len()).then_some((steps, true))
 }
 
 /// The fewest steps in a pair of keys whose Smooth Color count [`rounded_steps`] lets differ.
@@ -582,10 +603,12 @@ fn rounded_steps(spacing: BlendSpacing, keys: &[Arc<Node>], counted: usize, draw
 /// `spec`, the settings of a blend of `keys`, in the orientation (`recorded`: the record's) that lays
 /// it out as the steps `drawn`, and whether their sizes and turns are the drawn ones too, not just
 /// their centers; `None` when neither does. The steps of blends in the keys are taken from `budget`;
-/// the layouts themselves are charged before.
+/// the layouts themselves are charged before. `turned_along`: the spine, and the keys' anchors on
+/// it, that steps turned along the path follow in place of `spec`'s own.
 fn laid_as_drawn(
     keys: &[Arc<Node>],
     spec: &BlendSpec,
+    mut turned_along: Option<(PathData, Vec<u32>)>,
     drawn: &[Drawn],
     recorded: Option<BlendOrientation>,
     budget: &mut usize,
@@ -603,7 +626,12 @@ fn laid_as_drawn(
     // them. A blend without room for those of both takes nothing for them.
     let mut inner = 0;
     for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
-        let spec = BlendSpec { orientation, ..spec.clone() };
+        let mut spec = BlendSpec { orientation, ..spec.clone() };
+        if orientation == BlendOrientation::AlignToPath
+            && let Some((spine, key_anchors)) = turned_along.take()
+        {
+            (spec.spine, spec.key_anchors) = (Some(spine), key_anchors);
+        }
         let mut laid = blend_expand(keys, &spec);
         laid.iter_mut().for_each(measure_type_in);
         count_laid(laid.len());
@@ -1251,16 +1279,18 @@ fn contours_draw_one_point(contours: &[&SubPath]) -> bool {
     })
 }
 
-/// The minimum number of anchors in a pair of existing contours, including the open contour's return leg.
+/// The minimum number of anchors in a pair of existing contours, including the way back of an open
+/// contour that lies on a straight line.
 fn paired_anchors(a: &SubPath, b: &SubPath) -> usize {
     let (na, nb) = (a.anchors.len(), b.anchors.len());
     if na == 0 || nb == 0 {
         return 0;
     }
     let max = na.max(nb);
-    if a.closed != b.closed && na > 1 && nb > 1 && !contours_draw_one_point(&[a]) && !contours_draw_one_point(&[b]) {
-        let open = if a.closed { nb } else { na };
-        max.max(open.saturating_add(open - 2))
+    let open = if a.closed { b } else { a };
+    if a.closed != b.closed && na > 1 && nb > 1 && lies_on_a_line(open) && !contours_draw_one_point(&[a]) && !contours_draw_one_point(&[b]) {
+        let n = open.anchors.len();
+        max.max(n.saturating_add(n - 2))
     } else {
         max
     }
@@ -4662,16 +4692,13 @@ mod tests {
         assert_eq!((result, budget, STEP_PAIRS_PREPARED.get()), (None, 2, before), "the second contour puts the steps over budget");
     }
 
-    /// Open contours of six anchors paired with closed ones count as the ten they fold out to, so a blend
-    /// that they put over the budget is refused before its keys are prepared.
+    /// Straight lines of six anchors paired with closed contours count as the ten they fold out to, so a
+    /// blend that they put over the budget is refused before its keys are prepared.
     #[test]
     fn folded_contours_count_before_a_pair_is_prepared() {
-        let group = |id: u64, x: f64, closed: bool| {
-            let mut member = zigzag(id + 100, x, 6);
-            Arc::make_mut(&mut member).path_data_mut().expect("member path").subpaths[0].closed = closed;
-            Arc::new(Node::group(NodeId(id), vec![member; 25]))
-        };
-        let keys = [group(1, 0.0, false), group(2, 100.0, true)];
+        let line = SubPath::polyline(&[0.0, 4.0, 8.0, 12.0, 16.0, 20.0].map(|y| Point::new(0.0, 40.0 + y)), false);
+        let line = Arc::new(Node::path(NodeId(101), PathData::single(line), Default::default()));
+        let keys = [(1, line), (2, zigzag(102, 100.0, 6))].map(|(id, member)| Arc::new(Node::group(NodeId(id), vec![member; 25])));
         let drawn = vec![zigzag(3, 50.0, 4); 5];
         let (mut exact, mut short) = (35, 34);
         assert_eq!(paths_cost(&keys, &[3], &drawn, &mut exact), Some(()));
@@ -4731,11 +4758,11 @@ mod tests {
         assert_eq!(object_work(&blend), MEMBER_WORK + 60 * ANCHOR_WORK);
     }
 
-    /// The anchors a step gains count: an open path of 50 anchors blended with a closed one of 10 runs
+    /// The anchors a step gains count: a straight line of 50 anchors blended with a closed path of 10 runs
     /// along itself and back, through 98. What is counted for a step is what one that is laid out holds.
     #[test]
     fn the_anchors_that_the_steps_of_a_blend_gain_count() {
-        let points: Vec<Point> = (0..50u32).map(|i| Point::new(f64::from(i), f64::from(i % 3))).collect();
+        let points: Vec<Point> = (0..50u32).map(|i| Point::new(f64::from(i), 0.0)).collect();
         let open = Arc::new(Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, false)), Default::default()));
         let keys = [open, zigzag(2, 100.0, 10)];
         let (counted, _) = made_step_work(&keys[0], &keys[1]);
@@ -5157,6 +5184,60 @@ mod tests {
         let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), spine: Some(spine.clone()), key_anchors, orientation, ..BlendSpec::default() };
         let children = blend_expand(keys, &spec).into_iter().map(Arc::new).collect();
         Node::new(NodeId(11), NodeKind::Group { children, clip: false })
+    }
+
+    /// Rectangles at the corners of an L, with no spine written and a record that names them from the
+    /// last to the first. A record of Align to Page gives a blend with no spine of its own. Where the
+    /// steps are drawn turned along the lines, the blend is Align to Path on the lines as the record
+    /// runs them, though the record says Align to Page.
+    #[test]
+    fn keys_named_backwards_keep_their_line_only_for_turned_steps() {
+        let rect = |id: u64, x: f64, y: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 20.0, y + 10.0));
+            Arc::new(Node::path(NodeId(id), path, Default::default()))
+        };
+        let keys = [rect(1, 0.0, 0.0), rect(2, 100.0, 0.0), rect(3, 100.0, 100.0)];
+        let line = PathData::single(SubPath::polyline(&[Point::new(110.0, 105.0), Point::new(110.0, 5.0), Point::new(10.0, 5.0)], false));
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: keys.to_vec(), clip: false });
+        let named = |id: &str| ("K".to_string(), Some(id.to_string()));
+        let roles = Roles::from([(NodeId(1), named("A")), (NodeId(2), named("B")), (NodeId(3), named("C"))]);
+        for (drawn_as, spine, key_anchors) in
+            [(BlendOrientation::AlignToPage, None, vec![]), (BlendOrientation::AlignToPath, Some(line.clone()), vec![2, 1, 0])]
+        {
+            let drawn = laid_out(&keys, &line, 2, drawn_as);
+            let ids = ["C", "B", "A"].map(String::from).to_vec();
+            let record = Record { ids, spacing: None, orientation: Some(BlendOrientation::AlignToPage) };
+            let mut budget = MAX_BLEND_OBJECTS;
+            let Some(NodeKind::Blend { spec, .. }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
+            assert_eq!((spec.orientation, spec.spine, spec.key_anchors), (drawn_as, spine, key_anchors));
+        }
+    }
+
+    /// A backwards distance blend keeps its spine when the drawn count needs it.
+    #[test]
+    fn keys_named_backwards_keep_the_line_that_matches_the_drawn_count() {
+        let rect = |id, x, y, half_width| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x - half_width, y - 5.0, x + half_width, y + 5.0));
+            Arc::new(Node::path(NodeId(id), path, Default::default()))
+        };
+        let keys = [rect(1, 10.0, 5.0, 10.0), rect(2, 110.0, 5.0, 50.0), rect(3, 110.0, 105.0, 50.0)];
+        let line = PathData::single(SubPath::polyline(&[Point::new(110.0, 105.0), Point::new(110.0, 5.0), Point::new(10.0, 5.0)], false));
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: keys.to_vec(), clip: false });
+        let named = |id: &str| ("K".to_string(), Some(id.to_string()));
+        let roles = Roles::from([(NodeId(1), named("A")), (NodeId(2), named("B")), (NodeId(3), named("C"))]);
+        // Each span on the line gives 100 / 20 minus 1, or four steps.
+        // The first span without it gives 140 / 20 minus 1, or six steps.
+        let spacing = BlendSpacing::Distance(20.0);
+        let drawn = laid_out(&keys, &line, 4, BlendOrientation::AlignToPath);
+        assert_eq!(blend_steps(&keys, &BlendSpec { spacing, ..BlendSpec::default() }), [6, 4]);
+        let record =
+            Record { ids: ["C", "B", "A"].map(String::from).to_vec(), spacing: Some(spacing), orientation: Some(BlendOrientation::AlignToPage) };
+        let mut budget = MAX_BLEND_OBJECTS;
+        let Some(NodeKind::Blend { spec, .. }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
+        assert_eq!(
+            (spec.spacing, spec.orientation, spec.spine, spec.key_anchors),
+            (spacing, BlendOrientation::AlignToPath, Some(line), vec![2, 1, 0])
+        );
     }
 
     /// Triangles pointing right on a spine that runs right, down and back left, with their steps
