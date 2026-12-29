@@ -593,8 +593,9 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
         let on_box = |b: &Rect| from_unit_box(unit, *b);
         if all_at(&on_box, reuse, false) {
             let uncertain = reuse == Reuse::OnBoxes { uncertain: true } || near_misses.iter().any(|m| !follow_alike(kind, m, &unit));
+            // The move adds up to an allowance to the difference that the marks had.
             let inside =
-                with_focal_inside(unit, &drawn, file_unit, from_unit_box).filter(|moved| all_at(&|b| from_unit_box(*moved, *b), reuse, false));
+                with_focal_inside(unit, &drawn, file_unit, from_unit_box).filter(|moved| all_at(&|b| from_unit_box(*moved, *b), reuse, true));
             return shared(Some(inside.unwrap_or(unit)), g.angle, true, uncertain);
         }
         if all_at(&on_box, reuse, true) {
@@ -604,7 +605,7 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
     if !all_at(&|_| geom, Reuse::Same, false) {
         return None;
     }
-    let inside = with_focal_inside(geom, &drawn, file_unit, |place, _| place).filter(|moved| all_at(&|_| *moved, Reuse::Same, false));
+    let inside = with_focal_inside(geom, &drawn, file_unit, |place, _| place).filter(|moved| all_at(&|_| *moved, Reuse::Same, true));
     shared(Some(inside.unwrap_or(geom)), g.angle, false, false)
 }
 
@@ -1246,18 +1247,20 @@ mod tests {
     /// circle of each mark, so the graph draws the marks again with it and still saves live.
     #[test]
     fn the_shared_highlight_is_inside_the_circle_of_each_mark() {
-        let mut marks = [highlighted(1, 0.0, 50.0, 10.0, 8.005), highlighted(2, 120.0, 40.0, 8.0, 7.999)];
-        let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("no box-relative gradient") };
-        let slot = radial_slot(kept);
-        for mark in &mut marks {
-            place_as_kept(mark, &slot);
-            let on = mark.geometric_bounds().unwrap();
-            let Paint::Gradient(g) = mark.appearance.fill_paint() else { panic!("no gradient") };
-            assert_eq!(g.geom, Some(from_unit_box(kept, on)));
-            assert!(focal_inside(&g.resolve(on)), "{g:?}");
+        for (first, second) in [(8.005, 7.999), (8.0099, 8.0)] {
+            let mut marks = [highlighted(1, 0.0, 50.0, 10.0, first), highlighted(2, 120.0, 40.0, 8.0, second)];
+            let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("no box-relative gradient") };
+            let slot = radial_slot(kept);
+            for mark in &mut marks {
+                place_as_kept(mark, &slot);
+                let on = mark.geometric_bounds().unwrap();
+                let Paint::Gradient(g) = mark.appearance.fill_paint() else { panic!("no gradient") };
+                assert_eq!(g.geom, Some(from_unit_box(kept, on)));
+                assert!(focal_inside(&g.resolve(on)), "{g:?}");
+            }
+            let form = EditingForm::default();
+            assert!(SeriesInks::of(marks.iter(), 1.0).held(marks.iter(), slot.fill.as_ref(), None, Some(&form)));
         }
-        let form = EditingForm::default();
-        assert!(SeriesInks::of(marks.iter(), 1.0).held(marks.iter(), slot.fill.as_ref(), None, Some(&form)));
     }
 
     /// A highlight in one place on the page is also kept inside the circles it draws, and one that is outside on every mark
