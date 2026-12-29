@@ -1337,9 +1337,10 @@ fn a_query_runs_while_the_plugins_load() {
     s.attach_plugin_store(folder.0.clone());
     vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     run(&mut s, "document.info", json!({}));
+    run(&mut s, "art.find", json!({}));
     let waited = held.gave_up() || !s.plugins_loading();
     held.release();
-    assert!(!waited, "document.info waited for the plug-ins to load");
+    assert!(!waited, "document.info or art.find waited for the plug-ins to load");
     s.finish_plugin_loads();
     assert!(vectorcraft_plugins::registry::remove(id));
 }

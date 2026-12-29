@@ -912,18 +912,40 @@ fn user_defined_double_hatches_draw_level_and_vertical_lines() {
     }
 }
 
-#[test]
-fn pattern_hatches_share_the_drawings_budget() {
+/// A drawing of `count` pattern hatches of 10 pieces each.
+fn pattern_hatches(count: usize) -> Vec<u8> {
     // Keep the fixture's square alone so every fallback is one closed path.
     let mut hatch = pattern_hatch("CONTINUOUS", &[]);
     let hole = hatch.iter().position(|p| *p == (92, "0")).unwrap();
     let end = hatch.iter().position(|p| p.0 == 75).unwrap();
     hatch.drain(hole..end);
     *hatch.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "1");
+    entities(&hatch.repeat(count))
+}
+
+/// Pattern hatches past what one chunk of a drawing may draw need free memory. Without it the drawing opens
+/// as one of a single chunk does, the rest of the hatches as their boundaries.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn pattern_hatches_past_one_chunk_need_free_memory() {
+    let bytes = pattern_hatches(super::hatch::MAX_TOTAL_PIECES / 10 + 5);
+    let read = |chunk_bytes, free| {
+        let room = Room { chunk_bytes, ..Room::default() };
+        let read = || import_impl(Source::Borrowed(&bytes), &points(), &Xrefs::none(), false, room);
+        let read = vectorcraft_doc::source::with_free(Some(free), None, read).unwrap().0;
+        (serde_json::to_value(&read.document).unwrap(), read.warnings)
+    };
+    let one = read(64 << 20, 0);
+    assert_eq!(one.1.len(), 1, "{:?}", one.1);
+    assert_eq!(read(1 << 10, 0), one);
+    assert_eq!(read(1 << 10, 1 << 40).1, Vec::<String>::new());
+}
+
+#[test]
+fn pattern_hatches_share_the_drawings_budget() {
     let limit = super::hatch::MAX_TOTAL_PIECES;
     let count = limit / 10 + 5;
-    let e = hatch.repeat(count);
-    let r = open(&entities(&e), &points());
+    let r = open(&pattern_hatches(count), &points());
     assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
     assert!(r.warnings[0].contains("2,000,000 dashes in all"), "{:?}", r.warnings);
     let art = r.document.layers[0].children().unwrap();

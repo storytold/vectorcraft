@@ -5,10 +5,10 @@ use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
 use super::{
-    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM,
-    Ink, MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes,
-    TraceView, blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value,
-    painted_items, plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, Ink,
+    MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
+    blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
+    plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, InlineSizes, MemberGrids, art_in_type_grid, art_in_view, text_snap};
@@ -1130,6 +1130,10 @@ impl Renderer {
         // applies to colorized images, ordinary images and generated art inside the mask.
         let symbols = f.mask_source;
         let original = symbols.map(crate::SymbolBoxes::document);
+        // Linked art draws without Darken in masks, even when the preview flag stays on.
+        let (darkens_files, brush_plate) = f.symbols.darkened_overprints();
+        let mask_symbols = (symbols.is_none() && darkens_files)
+            .then(|| f.symbols.unmeasured().quick().with_brush_plate(brush_plate).with_brush_check(vectorcraft_brush::is_brush));
         let opts = RenderOptions {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
             overprint_preview: original.is_none() && f.opts.overprint_preview,
@@ -1143,7 +1147,7 @@ impl Renderer {
             ink: Ink::Display,
             plates: if preserving || separating || original.is_some() { None } else { f.plates },
             doc: original.unwrap_or(f.doc),
-            symbols: symbols.unwrap_or(f.symbols),
+            symbols: symbols.or(mask_symbols.as_ref()).unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
             bitmap_source: None,
@@ -1206,7 +1210,7 @@ impl Renderer {
             && (!blended || single_plain_fill(a))
             && !a.isolate
             && !fx::has_fx(a)
-            && (opacity >= 1.0 || painted_items(a) == 1)
+            && (opacity >= 1.0 || painted_items(a) == 1 && !self.draws_brush_shapes(f, a))
             && let Some(bp) = self.path_of(f.symbols, a)
         {
             self.alpha = opacity.clamp(0.0, 1.0);
@@ -1389,10 +1393,21 @@ impl Renderer {
         Some((isolated, path))
     }
 
-    /// `draw` at [`ISOLATION_DIM`], with nothing inside dimmed again.
+    /// `draw` at [`RenderOptions::isolation_dim`], with nothing inside dimmed again.
+    /// Applies in both Preview and Outline modes.
     fn dimmed(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut group::Content) {
         let settled = std::mem::replace(&mut self.isolation_settled, true);
-        let comp = Composite { opacity: ISOLATION_DIM, ..Default::default() };
+        let opacity = f.opts.isolation_dim.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            self.isolation_settled = settled;
+            return;
+        }
+        if opacity >= 1.0 {
+            draw(self, ctx, f);
+            self.isolation_settled = settled;
+            return;
+        }
+        let comp = Composite { opacity, ..Default::default() };
         self.group(ctx, f, comp, draw);
         self.isolation_settled = settled;
     }
@@ -2283,7 +2298,7 @@ impl Renderer {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }
             self.knockout_passes += u32::from(nests);
-            let made = self.made_drawn;
+            let made = self.made_art();
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
             self.knockout_passes -= u32::from(nests);
@@ -2297,12 +2312,23 @@ impl Renderer {
     /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
     /// the image show, then clips the layer. It keeps them out of the other images of the group and
     /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
-    /// the area that they knock out, which reaches past an image that covers less than its pieces.
+    /// the area that they knock out, which reaches past an image that covers less than its pieces. The
+    /// limit on made art admits or leaves out all of them, so it erases nothing under a piece that isn't
+    /// drawn.
     fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
         if pieces.is_empty() || f.patch_rejected() || self.layer_is_full() {
             return;
         }
-        pieces.retain(|c| !self.skipped(f, c));
+        pieces.retain(|c| {
+            if self.skipped(f, c) {
+                return false;
+            }
+            let left_out = self.leaves_out_made(f, c);
+            if left_out {
+                self.count_left_out();
+            }
+            !left_out
+        });
         if pieces.is_empty() {
             return;
         }
@@ -2330,7 +2356,7 @@ impl Renderer {
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
-            let made = self.made_drawn;
+            let made = self.made_art();
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
             self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }

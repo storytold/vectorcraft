@@ -63,12 +63,26 @@ pub(crate) static SPEC: OptionSpec = OptionSpec {
     cancelled: None,
 };
 
+/// The Fill Area tool's rows in the Properties panel: the options it takes from the Shape Builder.
+pub(crate) static FILL_AREA: OptionSpec = OptionSpec {
+    key: KIND,
+    title: || option_form::tool_title("fillArea"),
+    keys: &["gapDetection", "gapLength", "openFilledAsClosed"],
+    colors: &[],
+    preview: false,
+    body: gap_rows,
+    inactive: |values, key| key == "gapLength" && !is_on(values, "gapDetection"),
+    run: |app, values, _| option_form::set_tool_options(app, "fillArea", values),
+    cancelled: None,
+};
+
 /// Open the Shape Builder's options with their current values.
 pub fn open(app: &mut VectorcraftApp) -> Value {
     option_form::open_tool(app, &SPEC, TOOL).unwrap_or_else(|e| json!({ "error": e }))
 }
 
-fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
+/// The rows of the options the Shape Builder shares with the Fill Area tool.
+fn gap_rows(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
     rows.check(ui, "gapDetection", tl!("Gap Detection"), true);
     let detection = rows.flag("gapDetection");
     let length = rows.float("gapLength", GAP_LENGTHS[0]);
@@ -83,6 +97,10 @@ fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
         });
     });
     rows.check(ui, "openFilledAsClosed", tl!("Consider Open Filled Paths as Closed"), true);
+}
+
+fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
+    gap_rows(ui, rows);
     rows.check(ui, "clickStrokeSplitsPath", tl!("In Merge Mode, Clicking Stroke Splits the Path"), true);
     rows.field(ui, tl!("Pick Color From"), true, |ui, rows, label| {
         rows.select(ui, "pickColorFrom", label, &[("artwork", tl!("Artwork")), ("swatches", tl!("Color Swatches"))]);
@@ -93,7 +111,7 @@ fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
         rows.radios(ui, "selection", label, &[("freeform", tl!("Freeform")), ("straightLine", tl!("Straight Line"))]);
     });
     rows.field(ui, tl!("Highlight"), true, |ui, rows, _| {
-        Row::new().show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
             rows.check(ui, "highlightFill", tl!("Fill"), true);
             rows.check(ui, "highlightStroke", tl!("Stroke When Editable"), true);
         });

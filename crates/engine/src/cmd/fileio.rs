@@ -101,8 +101,8 @@ pub use action_batch::batch_overwrites_one_file;
 pub(crate) use action_batch::normalized_absolute_path;
 pub(crate) use batch::{
     DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
-    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection,
-    save_without_file, skipped_restoration,
+    REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, can_switch_document, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,
+    restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
@@ -170,18 +170,19 @@ pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;
 pub(crate) use reader::read_library_file;
 pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Reading, file_opens_in_parts, imports_in_parts, opens_in_parts};
-pub(crate) use save::job_for;
-pub(crate) use save::save as save_document;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use save::COPY_INCOMPLETE;
 pub use save::{
     SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
     file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
     save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
 };
+pub(crate) use save::{job_for, save_to_new_names};
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
-    UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
-    file_names_of as screen_file_names_of, fold, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
-    with_export_preset as with_screen_export_preset,
+    check_settings as check_screen_settings, export as export_screens, file_names_of as screen_file_names_of, fold, is_row_key as is_screen_row_key,
+    safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings, with_export_preset as with_screen_export_preset,
+    writes as writes_for_screens,
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
@@ -210,7 +211,8 @@ pub use vectorcraft_format::write_atomic;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
 
-/// Converts a layer comp cancellation message to the engine's cancellation error.
+/// Converts a cancellation message of the PSD reader's layer comps or slices to the engine's
+/// cancellation error.
 pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
     let cancelled = vectorcraft_doc::cancel::Cancelled;
     (error == cancelled.to_string()).then_some(cancelled.into())
@@ -247,8 +249,8 @@ pub(crate) use access::naming_refused;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_as,
-    naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
+    Left, UNNAMED, WriteFailed, absolute_path, create_dir, create_dir_noted, document_path, file_created, file_stamp, folder_flushed, hash_file,
+    naming_as, naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
     write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]

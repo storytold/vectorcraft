@@ -1708,7 +1708,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPicker",
         "Color Picker…",
         "",
-        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile uses the swatch's display RGB value before CMYK preview adjustments. Artboard preview and OK require the opening document to be active; an error with no document open",
+        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch; an RGB color becomes CMYK in a CMYK drawing.Artboard preview and OK require the opening document to be active; an error with no document open",
     ),
     (
         "ui.sampleScreenColor",
@@ -1917,6 +1917,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Panel Options…",
         "",
         "{color?: #rrggbb or a preset name (Light Red, the default, then the layer colors such as \"Light Blue\"), solidDashes?: bool (Draw Dashed Lines as Solid Lines, off by default: the Navigator's thumbnail draws dashed strokes without their dashes; the canvas, printing and exports keep them), viewArtboardContentsOnly?: bool (View Artboard Contents Only in the panel menu, on by default and for UI state saved without it: the thumbnail fits the artboards and draws only the art inside them, cut at each artboard's edges; off, it also shows the art on the pasteboard)} set the Navigator panel's options, the color its view box is drawn in, solid dashes and artboard contents only (kept with the UI state) → {color, solidDashes, viewArtboardContentsOnly}; with none, open its Panel Options (dialog `ui.navigatorPanelOptions`, fields color, solidDashes; OK sets them); an error for a value that is not a color or not true or false, which changes nothing",
+    ),
+    (
+        crate::panels::action_studio::REPLAY,
+        "Replay Recorded Operation",
+        "",
+        "{} play an entry or group of the active document's Action Studio list on the selection, as playing it in the panel does: the one selected in the panel while the panel shows, else the entry recorded last; one undo step with Accelerated playback, never recorded; off while the list is empty, while the first step needs a selection there is not and while a playback that runs the entries one by one goes on → the reply of actionStudio.play, or null when Playback Options runs the entries one by one",
+    ),
+    (
+        crate::panels::action_studio::TOGGLE_RECORDING,
+        "Resume Recording",
+        "",
+        "{} resume recording commands in the active document's Action Studio list, or pause it while it records → {recordingPaused}",
+    ),
+    (
+        crate::panels::action_studio::LIMIT,
+        "History Limit…",
+        "",
+        "{} open the dialog that sets how many entries the active document's Action Studio list keeps, which Edit › Recorded Operations lists too",
+    ),
+    (
+        crate::panels::action_studio::OPEN_PANEL,
+        "Open Action Studio",
+        "",
+        "{} show the Action Studio panel, expanded when its group is minimized; a panel that shows already stays as it is",
     ),
     (
         "ui.attributesPanelOptions",
@@ -2699,7 +2723,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "imageTrace.cancelRuns",
         "Cancel Image Trace",
         "",
-        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing, but one that downloads AI Enlarge's file stops the download only and traces the image at its own size → {cancelled: n}",
+        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing → {cancelled: n}",
     ),
     (
         "imageTrace.hideRuns",

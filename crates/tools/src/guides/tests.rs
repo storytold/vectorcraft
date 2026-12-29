@@ -1018,6 +1018,10 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     let from = Leave::segment(&c, Point::new(210.0, 210.0), false);
     let q = snap.press(&c, Point::new(312.0, 311.0), &[], Some(&from));
     assert!((q - Point::new(313.0, 313.0)).hypot() < 1e-9, "{q:?}");
+    // Lock Guides leaves them pulling, and hiding the guides does not.
+    let locked = ToolContext { guides: false, ..c };
+    assert_eq!(snap.press(&locked, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 313.0), "locked");
+    assert_eq!(snap.press(&guides_hidden(&c), Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0), "hidden");
     // Snap to Point off: Smart Guides alone don't use the ruler guides.
     let off = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
@@ -2223,8 +2227,7 @@ fn a_marked_size_goes_before_the_grid_when_snap_targets_do() {
     }
 }
 
-/// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
-/// objects; hiding them stops both.
+/// Ruler guides and guide objects locked during a drag keep pulling; hiding the guides stops both.
 #[test]
 fn a_drag_follows_guides_locked_then_hidden() {
     let (mut d, _) = doc_with_rect();
@@ -2235,7 +2238,7 @@ fn a_drag_follows_guides_locked_then_hidden() {
     let locked = ToolContext { guides: false, ..shown };
     let hidden = guides_hidden(&shown);
     let snap = PointSnap::new(&shown, || Targets::for_drawing(&d, &[], None, None));
-    for (c, ruler, object) in [(&shown, 455.0, 310.0), (&locked, 456.5, 310.0), (&hidden, 456.5, 311.5), (&shown, 455.0, 310.0)] {
+    for (c, ruler, object) in [(&shown, 455.0, 310.0), (&locked, 455.0, 310.0), (&hidden, 456.5, 311.5), (&shown, 455.0, 310.0)] {
         assert_eq!(snap.snap(c, Point::new(456.5, 60.0)).0.x, ruler);
         assert_eq!(snap.snap(c, Point::new(311.5, 321.0)).0.x, object);
     }

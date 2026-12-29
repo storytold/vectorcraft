@@ -119,15 +119,97 @@ fn same_curve(a: &SubPath, b: &SubPath) -> bool {
         && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
 }
 
-/// The points of `sp` with the corner flags of `pts`, as many points, and which of them is the
-/// current one: each anchor takes those of the point at its place, or, unless all the anchors are at
-/// places of `pts`, those of the point with its number.
-fn carried(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>) -> (Vec<(Point, bool)>, Option<usize>) {
+/// Whether `a` and `b` have the same corners, smooth points and handles, wherever those are: an uneven
+/// scale bends the curve away from the one the tool draws, and keeps these.
+fn same_kinds(a: &SubPath, b: &SubPath) -> bool {
+    let kinds = |a: &Anchor| (a.kind, a.has_in(), a.has_out());
+    a.closed == b.closed && a.anchors.len() == b.anchors.len() && a.anchors.iter().zip(&b.anchors).all(|(a, b)| kinds(a) == kinds(b))
+}
+
+/// Points with their corner flags, and which of them is the current one.
+type Flagged = (Vec<(Point, bool)>, Option<usize>);
+
+/// The point of `pts` at the place of each anchor of `sp`. `None` when an anchor is at none of them.
+fn placed(sp: &SubPath, pts: &[(Point, bool)]) -> Option<Vec<usize>> {
     let at = |p: Point, i: usize| pts.get(i).is_some_and(|(q, _)| q.distance(p) <= 1e-6);
     let place = |(i, a): (usize, &Anchor)| if at(a.p, i) { Some(i) } else { (0..pts.len()).find(|&j| at(a.p, j)) };
-    let from: Vec<usize> = sp.anchors.iter().enumerate().map(place).collect::<Option<_>>().unwrap_or_else(|| (0..pts.len()).collect());
-    let points = sp.anchors.iter().zip(&from).map(|(a, &i)| (a.p, pts.get(i).is_some_and(|p| p.1))).collect();
+    sp.anchors.iter().enumerate().map(place).collect()
+}
+
+/// The points of `sp`, each with the corner flag of the point of `pts` that `from` gives for it, and
+/// where that leaves the `current` one.
+fn flagged(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>, from: &[usize]) -> Flagged {
+    let points = sp.anchors.iter().zip(from).map(|(a, &i)| (a.p, pts.get(i).is_some_and(|p| p.1))).collect();
     (points, current.and_then(|c| from.iter().position(|&i| i == c)))
+}
+
+/// Whether the anchors of `sp` are as far from its first one as the points of `pts`, in the order `from`,
+/// are from theirs, all in one proportion: so a move, a turn, a mirror and an even scale leave them. With
+/// `rigid` that proportion is 1.
+fn alike(sp: &SubPath, pts: &[(Point, bool)], from: &[usize], rigid: bool) -> bool {
+    let was: Vec<Point> = from.iter().filter_map(|&i| pts.get(i).map(|(p, _)| *p)).collect();
+    let (Some(first), Some(start)) = (sp.anchors.first().map(|a| a.p), was.first().copied()) else { return false };
+    let arms: Vec<(f64, f64)> = sp.anchors.iter().zip(&was).map(|(a, q)| (a.p.distance(first), q.distance(start))).collect();
+    let (now, before) = arms.iter().fold((0.0, 0.0), |(now, before), (n, b)| (now + n, before + b));
+    let scale = if rigid || before == 0.0 { 1.0 } else { now / before };
+    arms.iter().all(|(n, b)| (n - b * scale).abs() <= 1e-6)
+}
+
+/// Whether the anchors of `sp` are the points of `pts`, in the order `from`, moved and scaled evenly, with no turn or
+/// mirror.
+fn resized(sp: &SubPath, pts: &[(Point, bool)], from: &[usize]) -> bool {
+    let was: Vec<Point> = from.iter().filter_map(|&i| pts.get(i).map(|(p, _)| *p)).collect();
+    let (Some(first), Some(start)) = (sp.anchors.first().map(|a| a.p), was.first().copied()) else { return false };
+    let arms: Vec<(Vec2, Vec2)> = sp.anchors.iter().zip(&was).map(|(a, q)| (a.p - first, *q - start)).collect();
+    let (now, before) = arms.iter().fold((0.0, 0.0), |(now, before), (n, b)| (now + n.hypot(), before + b.hypot()));
+    before > 0.0 && arms.iter().all(|(n, b)| (*n - *b * (now / before)).hypot() <= 1e-6)
+}
+
+/// Whether the anchors of `sp` are the points of `pts`, in their order, moved and scaled along each axis. With
+/// `turned` they are also turned by a quarter, so that each axis lies along the other one; a mirror that swaps
+/// the axes does not count.
+fn stretched(sp: &SubPath, pts: &[(Point, bool)], turned: bool) -> bool {
+    // The scale from one axis of the points to an axis of the anchors.
+    let fits = |was: fn(Point) -> f64, now: fn(Point) -> f64| {
+        let pairs = || pts.iter().zip(sp.anchors.iter()).map(|((p, _), a)| (was(*p), now(a.p)));
+        let low = pairs().min_by(|a, b| a.0.total_cmp(&b.0));
+        let high = pairs().max_by(|a, b| a.0.total_cmp(&b.0));
+        let ((from, to), (far, far_to)) = low.zip(high)?;
+        let scale = if far > from { (far_to - to) / (far - from) } else { 0.0 };
+        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6).then_some(scale)
+    };
+    if turned {
+        // A turn takes one axis to the other and that one to the opposite of the first.
+        fits(|p| p.x, |p| p.y).zip(fits(|p| p.y, |p| p.x)).is_some_and(|(across, down)| across * down <= 0.0)
+    } else {
+        fits(|p| p.x, |p| p.x).is_some() && fits(|p| p.y, |p| p.y).is_some()
+    }
+}
+
+/// The points of `sp` with the corner flags and the current point of `pts`, as many points. Anchors all at
+/// places of `pts` take those of the point there. Else the path was moved, scaled or reversed: they go by
+/// number, or by number from the other end, whichever draws the curve `sp` is or, after an uneven scale,
+/// one with its corners and smooth points. `None` when neither does.
+fn carried(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>) -> Option<Flagged> {
+    if let Some(from) = placed(sp, pts) {
+        return Some(flagged(sp, pts, current, &from));
+    }
+    let forward: Vec<usize> = (0..pts.len()).collect();
+    let back: Vec<usize> = (0..pts.len()).rev().collect();
+    // Flags that read the same from both ends do not tell the ends apart. The distances can, and a scale of
+    // the points in their own order comes first. A quarter turn with an uneven scale comes before a reversal with
+    // a turn or a mirror and a scale, and after one that keeps the size or only scales.
+    let in_order = stretched(sp, pts, false) || alike(sp, pts, &forward, false);
+    let from_the_end = alike(sp, pts, &back, true) || resized(sp, pts, &back);
+    let reversed = !in_order && (from_the_end || !stretched(sp, pts, true) && alike(sp, pts, &back, false));
+    let orders = if reversed { [back, forward] } else { [forward, back] };
+    let ways = orders.map(|from| {
+        let points = flagged(sp, pts, current, &from);
+        let drawn = curvature_spline(&points.0, sp.closed);
+        (points, drawn)
+    });
+    let way = ways.iter().find(|(_, drawn)| same_curve(drawn, sp)).or_else(|| ways.iter().find(|(_, drawn)| same_kinds(drawn, sp)));
+    way.map(|(points, _)| points.clone())
 }
 
 /// What a press grabbed for a drag.
@@ -692,7 +774,8 @@ impl CurvatureTool {
 
     /// The path being drawn, `id`, after an edit, Undo or Redo outside the tool. A known step with
     /// matching topology supplies the corner flags and current point, and the document supplies
-    /// the positions. Other steps are matched by geometry.
+    /// the positions. Other steps are matched by geometry: the points left of the path as it was come
+    /// before the shapes it had earlier, whose curve can be the same with other flags.
     fn drawing_after_edit(&self, cx: &ToolContext, id: NodeId) -> Option<Drawing<'_>> {
         if self.doc != Some(cx.revision.0) || self.creation_undone(cx) {
             return None;
@@ -700,7 +783,8 @@ impl CurvatureTool {
         let sp = drawn::subpath(cx.doc, id, 0)?;
         // A transform can change the curve's handles, and different flags can draw the same curve.
         if let Some(d) = self.drawn.iter().rev().find(|d| d.step == Some(cx.undo_step) && d.closed == sp.closed && d.pts.len() == sp.anchors.len()) {
-            let (pts, current) = carried(&sp, &d.pts, d.current);
+            let by_number = || flagged(&sp, &d.pts, d.current, &(0..d.pts.len()).collect::<Vec<_>>());
+            let (pts, current) = carried(&sp, &d.pts, d.current).unwrap_or_else(by_number);
             return Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current });
         }
         let is_path = |pts: &[(Point, bool)], closed: bool| {
@@ -710,20 +794,54 @@ impl CurvatureTool {
         if is_path(&self.pts, self.closed) {
             return Some(Drawing { id, pts: Cow::Borrowed(&self.pts), closed: self.closed, current: self.current });
         }
+        // Points were removed, or the path was reversed: those left keep their flags.
+        if let Some(from) = placed(&sp, &self.pts).filter(|from| !from.is_empty()) {
+            let (pts, current) = flagged(&sp, &self.pts, self.current, &from);
+            if is_path(&pts, sp.closed) {
+                return Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current });
+            }
+        }
         if let Some(d) = self.drawn.iter().rev().find(|d| is_path(&d.pts, d.closed)) {
             return Some(d.drawing(id));
         }
-        // The same points elsewhere or in another order: the path was moved, turned or reversed.
-        for d in self.drawn.iter().rev().filter(|d| d.pts.len() == sp.anchors.len()) {
-            let (pts, current) = carried(&sp, &d.pts, d.current);
-            if is_path(&pts, d.closed) {
+        // The same points elsewhere: the path was moved, turned, evenly scaled or reversed. Any two points
+        // draw a line whatever their flags are, so an earlier line counts only at its own length, or when Undo
+        // went back to it.
+        let count = sp.anchors.len();
+        let undone = |d: &Drawn| cx.step_undone.zip(d.step).is_some_and(|(undone, step)| undone(step));
+        let left = self.drawn.iter().rev().find(|d| !undone(d));
+        let is_line = |d: &Drawn| {
+            count == self.pts.len()
+                || count > 2
+                || left.is_some_and(|left| std::ptr::eq(left, d))
+                || alike(&sp, &d.pts, &[0, 1][..count.min(2)], true)
+        };
+        for d in self.drawn.iter().rev().filter(|d| d.pts.len() == count && is_line(d)) {
+            if let Some((pts, current)) = carried(&sp, &d.pts, d.current).filter(|(pts, _)| is_path(pts, d.closed)) {
                 return Some(Drawing { id, pts: Cow::Owned(pts), closed: d.closed, current });
             }
         }
-        (sp.anchors.len() == self.pts.len()).then(|| {
-            let (pts, current) = carried(&sp, &self.pts, self.current);
-            Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current }
-        })
+        if count != self.pts.len() {
+            return None;
+        }
+        let (pts, current) = carried(&sp, &self.pts, self.current).or_else(|| self.converted(&sp))?;
+        Some(Drawing { id, pts: Cow::Owned(pts), closed: sp.closed, current })
+    }
+
+    /// The points of `sp`, as many as the path being drawn has, when most of them are in their places: the
+    /// others were moved and turned into corners or smooth points, which their anchors tell. An end keeps
+    /// its flag, as its anchor does not always tell it.
+    fn converted(&self, sp: &SubPath) -> Option<Flagged> {
+        let last = sp.anchors.len().saturating_sub(1);
+        let stays = |(a, (q, _)): &(&Anchor, &(Point, bool))| a.p.distance(*q) <= 1e-6;
+        if sp.anchors.iter().zip(&self.pts).filter(stays).count() * 2 <= sp.anchors.len() {
+            return None;
+        }
+        let flag = |(i, (a, (q, corner))): (usize, (&Anchor, &(Point, bool)))| {
+            let told = a.p.distance(*q) > 1e-6 && (sp.closed || (i != 0 && i != last));
+            (a.p, if told { a.kind != AnchorKind::Smooth } else { *corner })
+        };
+        Some((sp.anchors.iter().zip(&self.pts).enumerate().map(flag).collect(), self.current))
     }
 
     /// Whether Undo took back the click that started the path being drawn.

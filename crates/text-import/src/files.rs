@@ -12,6 +12,7 @@ use craft_cfb::CompoundFile;
 use vectorcraft_doc::source::{Chunks, DetachedReader, Source, SourceError, need_memory};
 use vectorcraft_zip::{Archive, ReadError};
 
+use super::doc::MAX_STREAM;
 use super::text::MAX_TEXT;
 use super::{Result, bad};
 
@@ -42,7 +43,7 @@ pub(super) fn whole<'a>(file: Source<'a>, what: &str, cmd: &str) -> Result<&'a [
     if file.len() > chunks(file).most(MAX_TEXT as u64) {
         return Err(bad(cmd, format!("the {what} file is too large to place as type (at most {} MB)", MAX_TEXT >> 20)));
     }
-    Ok(held(file)?.head())
+    Ok(held(file, MAX_TEXT)?.head())
 }
 
 /// The chunks of [`MAX_TEXT`] bytes of `file`.
@@ -50,10 +51,10 @@ pub(super) fn chunks(file: Source<'_>) -> Chunks {
     Chunks::of(file.len(), MAX_TEXT as u64)
 }
 
-/// `file` in memory. One on disk of more than [`MAX_TEXT`] bytes needs free memory for them.
-fn held(file: Source<'_>) -> std::result::Result<Source<'_>, SourceError> {
+/// `file` in memory. One on disk of more than `most` bytes needs free memory for them.
+fn held(file: Source<'_>, most: usize) -> std::result::Result<Source<'_>, SourceError> {
     if let Source::File(open) = file
-        && open.len() > MAX_TEXT as u64
+        && open.len() > most as u64
         && !open.is_held_whole()
     {
         need_memory(open.len())?;
@@ -80,7 +81,8 @@ pub(super) fn archive<'a>(file: Source<'a>, counts: RangeInclusive<usize>, faile
 
 /// The compound file `file`. A file on disk is read in parts, whose first error goes to `failed`; one
 /// whose header gives a size of its own for short streams is read whole, because the reader of parts
-/// takes only the usual size.
+/// takes only the usual size. That needs free memory when it is longer than one chunk's stream may be
+/// ([`MAX_STREAM`]).
 ///
 /// The library's limits on a stream's bytes and on the number of directory entries hold for each chunk
 /// of the file that is as long as the bytes one of them allows. More directory entries than one chunk
@@ -97,11 +99,8 @@ pub(super) fn compound_file<'a>(file: Source<'a>, failed: &Failed) -> craft_cfb:
     };
     let usual = file.head().get(56..60) == Some(&craft_cfb::MINI_STREAM_CUTOFF.to_le_bytes());
     match file {
-        Source::File(open) if usual => {
-            let reader = failed.keep(|| open.detached()).ok_or(craft_cfb::Error::NotCfb)?;
-            CompoundFile::open_reader(Watched { reader, failed: failed.clone() }, limits)
-        }
-        _ => CompoundFile::open_with(failed.keep(|| held(file)).ok_or(craft_cfb::Error::NotCfb)?.head(), limits),
+        Source::File(open) if usual => CompoundFile::open_reader(Watched { reader: open.detached(), failed: failed.clone() }, limits),
+        _ => CompoundFile::open_with(failed.keep(|| held(file, MAX_STREAM)).ok_or(craft_cfb::Error::NotCfb)?.head(), limits),
     }
 }
 
@@ -158,12 +157,15 @@ mod tests {
     #[test]
     fn a_word_document_on_disk_is_read_in_parts() {
         let bytes = document("Minutes");
-        let (_dir, file) = on_disk(&bytes);
-        let source = Source::File(&file);
-        assert!(docx::is_docx("minutes.bin", source).unwrap(), "its list of files tells");
-        let (story, _) = docx::import(source, READERS, "test").unwrap();
-        assert_eq!(story.plain_text().trim(), "Minutes");
-        assert!(!file.is_held_whole());
+        let zip64 = vectorcraft_zip::with_zip64_records(&bytes, 0).unwrap();
+        for bytes in [bytes, zip64] {
+            let (_dir, file) = on_disk(&bytes);
+            let source = Source::File(&file);
+            assert!(docx::is_docx("minutes.bin", source).unwrap(), "its list of files tells");
+            let (story, _) = docx::import(source, READERS, "test").unwrap();
+            assert_eq!(story.plain_text().trim(), "Minutes");
+            assert!(!file.is_held_whole());
+        }
     }
 
     #[test]
@@ -195,6 +197,22 @@ mod tests {
         let (_dir, file) = on_disk(&other);
         assert_eq!(compound_file(Source::File(&file), &failed).unwrap().read_path("WordDocument").unwrap(), long);
         assert!(file.is_held_whole());
+        // It asks for no memory, also when it is longer than one chunk of text.
+        let mut other = compound(&[("WordDocument", &long), ("Data", &vec![7; MAX_TEXT + 1])]);
+        other[56..60].copy_from_slice(&2048u32.to_le_bytes());
+        let (_dir, file) = on_disk(&other);
+        with_free(Some(0), None, || assert!(doc::is_doc("memo.bin", Source::File(&file)).unwrap()));
+        // Longer than a stream of one chunk may be, it isn't read without the memory for it.
+        let (dir, _) = on_disk(&other);
+        let path = dir.path().join("file.bin");
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_STREAM as u64 + 1).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        with_free(Some(SPARE_MEMORY + 1), None, || {
+            assert!(matches!(doc::is_doc("memo.bin", Source::File(&file)), Err(SourceError::Memory)));
+            let error = doc::import(Source::File(&file), READERS, "test").err().map(|e| e.to_string());
+            assert_eq!(error, Some(SourceError::Memory.to_string()));
+        });
+        assert!(!file.is_held_whole());
 
         // A damaged file is not read again: the first of its sectors of the allocation table is past its end.
         let mut damaged = bytes;
@@ -282,8 +300,15 @@ mod tests {
         let set =
             |text: String| with_free(Some(SPARE_MEMORY + (1 << 20)), None, || text::Story::plain(text).check_memory()).map_err(|e| e.to_string());
         assert_eq!(set("a".repeat(MAX_TEXT)), Ok(()), "one chunk asks for no memory");
+        assert_eq!(set("€".repeat(MAX_TEXT)), Ok(()), "nor does one whose text takes three bytes a character");
         assert_eq!(set("a".repeat(MAX_TEXT + 1)), Err(SourceError::Memory.to_string()));
         assert_eq!(set("words\n".repeat(MAX_TEXT / 5)), Ok(()));
+        // The markers of a short RTF file can make its text longer than that of one chunk.
+        let one_chunk = |rtf: &[u8]| rtf::import(rtf, "test").unwrap().0.one_chunk;
+        assert!(one_chunk(br"{\rtf1 words}"));
+        with_free(Some(1 << 40), None, || assert!(!one_chunk(&[br"{\rtf1 ", &words[..], b"}"].concat())));
+        let marked = text::Story { one_chunk: true, ..text::Story::plain("a".repeat(MAX_TEXT + 1)) };
+        with_free(Some(0), None, || assert_eq!(marked.check_memory().map_err(|e| e.to_string()), Ok(())));
         // An RTF file of one paragraph in one formatting.
         let rtf = [br"{\rtf1 ", &words[..], b"}"].concat();
         let placed = |free: u64| with_free(Some(free), None, || rtf::import(&rtf, "test")).map(|(story, _)| story.plain_text().len());

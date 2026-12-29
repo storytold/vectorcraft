@@ -1,0 +1,1 @@
+Exports also count the copies that effects make of objects outside symbols, blends and repeats, such as a group whose copies hold objects with copies of their own, and stop at 4,000,000 objects for all of them together. An object that does not fit is written without the effects and copies in it, and the reply has a warning.

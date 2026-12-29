@@ -680,7 +680,8 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
         let bounds = if hidden && !container {
             node.geometric_bounds_with(&symbols)
         } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::drawn_bounds_with(&symbols, node).or_else(|| node.geometric_bounds_with(&symbols))
+            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
+                .or_else(|| node.geometric_bounds_with(&symbols))
         } else {
             None
         };
@@ -997,6 +998,10 @@ fn flatten_for(
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
     o.process_mixes = o.process_images;
+    (o.keeps_images, o.separates_images) = (true, vectorcraft_pdf::separates_images_as_shown(doc, set));
+    o.converts_profiled_images = vectorcraft_pdf::converts_profiled_images(doc, set);
+    let color = &set.compression.color;
+    o.downsamples_images = (color.downsample != vectorcraft_pdf::Downsample::None).then_some((color.ppi, color.above_ppi));
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;

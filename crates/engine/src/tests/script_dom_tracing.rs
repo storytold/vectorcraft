@@ -448,18 +448,24 @@ fn trace_presets_load_and_locked_store() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// AI Enlarge belongs to no built-in preset: loading the same one again traces nothing, and another one keeps it.
+/// A saved tracing that holds the removed `enlarge` setting has its preset's settings, so that `loadFromPreset` of
+/// that preset traces nothing again, and an option change traces without it.
 #[test]
-fn trace_load_preset_keeps_ai_enlarge() {
-    let base = folder("presets-enlarge");
+fn trace_options_leave_out_the_removed_enlarge_setting() {
+    let base = folder("removed-setting");
     let (mut s, image) = session(&base, false);
-    s.execute("imageTrace.make", &json!({"id": image.0, "preset": "Default", "params": {"enlarge": true}})).unwrap();
+    let made = s.execute("imageTrace.make", &json!({"id": image.0, "preset": "Silhouettes"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let object = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(id).unwrap();
+    object.extras_mut().trace.as_mut().unwrap()["params"]["enlarge"] = json!(true);
+    let mut s = reopened(&s);
     let before = (undo_steps(&s), traces(&s));
-    log(&mut s, &base, "app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('Default');");
+    let load = "vc.log(app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('Silhouettes'));";
+    assert_eq!(log(&mut s, &base, load), [json!(true)]);
     assert_eq!((undo_steps(&s), traces(&s)), before);
-    log(&mut s, &base, "app.activeDocument.pageItems[0].tracing.tracingOptions.loadFromPreset('Silhouettes');");
-    let t = trace_of(&s, traces(&s)[0]);
-    assert_eq!((&t["preset"], &t["params"]["enlarge"]), (&json!("Silhouettes"), &json!(true)));
+    log(&mut s, &base, "app.activeDocument.pageItems[0].tracing.tracingOptions.threshold = 90;");
+    let params = &trace_of(&s, traces(&s)[0])["params"];
+    assert_eq!((&params["threshold"], params.get("enlarge")), (&json!(90), None));
     let _ = std::fs::remove_dir_all(base);
 }
 

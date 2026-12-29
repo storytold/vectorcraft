@@ -6,9 +6,9 @@ use std::borrow::Cow;
 
 use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform};
+use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::live::{envelope_grid, warp_grid};
-use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Selection};
 
 use super::{finite_numbers, object_param, switch_or};
 use crate::{DocState, Result, Session};
@@ -57,6 +57,26 @@ pub(crate) fn is_drawn(p: &Value) -> bool {
     super::bool_or(p, "drawn", false)
 }
 
+/// Sets `drawn` in `p`, the params of a tool's preview `cmd` in the canvas's coordinates, when `cmd`
+/// takes it and a blend of `doc` draws one of the objects it edits away from where it is stored: those
+/// `p` names (`id` or `ids`), else those of `selection`, and the `id` of each item of a list of `p`.
+pub(crate) fn mark_drawn(cmd: &str, p: &mut Value, doc: &Document, selection: &Selection) {
+    if !super::find_command(cmd).is_some_and(|spec| super::plugin_call::takes_param(spec, "drawn")) {
+        return;
+    }
+    let Some(params) = p.as_object_mut().filter(|params| !params.contains_key("drawn")) else { return };
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
+    let mut edited: Vec<NodeId> = params.get("id").into_iter().chain(ids).filter_map(Value::as_u64).map(NodeId).collect();
+    if edited.is_empty() {
+        edited.extend(selection.objects.iter().chain(selection.anchors.keys()).copied());
+    }
+    let items = params.values().filter_map(Value::as_array).flatten().filter_map(|item| item.get("id"));
+    edited.extend(items.filter_map(Value::as_u64).map(NodeId));
+    if !drawn_transforms(doc, edited).is_empty() {
+        params.insert("drawn".into(), Value::Bool(true));
+    }
+}
+
 /// The active document for measuring the objects `ids` of a command with the params `p`: with
 /// [`is_drawn`], with those objects where the canvas shows them ([`drawn_document`]), and the
 /// selection too unless `p` names its objects.
@@ -91,6 +111,11 @@ fn settled(n: &Node, q: Point) -> Point {
         _ => None,
     };
     on_path().or_else(on_mesh).unwrap_or(q)
+}
+
+/// Convert a drawn point to stored coordinates and preserve exact existing points.
+pub(super) fn stored_point(n: &Node, transform: Affine, point: Point) -> Point {
+    if transform == Affine::IDENTITY { point } else { settled(n, transform.inverse() * point) }
 }
 
 /// The points of `n` that the pieces of `path.quickPen`'s params `p` can end on, each where `m` draws
@@ -142,7 +167,7 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     let mut q = p.clone();
     let number = |key: &str| p.get(key).and_then(Value::as_f64);
     if let (Some(x), Some(y)) = (number("x"), number("y")) {
-        let at = settled(n, back * Point::new(x, y));
+        let at = stored_point(n, m, Point::new(x, y));
         (q["x"], q["y"]) = (json!(at.x), json!(at.y));
     }
     for key in ["in", "out", "at"] {

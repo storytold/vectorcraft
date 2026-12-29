@@ -74,23 +74,16 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
     let mut links = linked_rows(&check, &st.doc);
     // Embedded images have no link: each gets a row of its own, named as the Links panel lists it.
-    let linked: Vec<&Value> = links.iter().flat_map(|l| &l.ids).collect();
-    let mut embedded: Vec<Value> = vec![];
-    for id in ids.iter().filter(|id| !linked.contains(id)) {
-        if !embedded.contains(id) {
-            embedded.push(id.clone());
-        }
-    }
+    let mut listed: HashSet<&Value> = links.iter().flat_map(|l| &l.ids).collect();
+    let embedded: Vec<Value> = ids.iter().filter(|id| listed.insert(*id)).cloned().collect();
     if !embedded.is_empty() {
         let list = app.session.execute("links.list", &json!({})).map_err(|e| e.to_string())?;
-        let rows = list["links"].as_array().cloned().unwrap_or_default();
+        let mut rows = HashMap::new();
+        for row in list["links"].as_array().into_iter().flatten() {
+            rows.entry(&row["id"]).or_insert(row);
+        }
         for id in embedded {
-            let name = rows
-                .iter()
-                .find(|r| r["id"] == id)
-                .and_then(|r| r["name"].as_str())
-                .ok_or_else(|| format!("no image or placed document with id {id}"))?
-                .to_owned();
+            let name = rows.get(&id).and_then(|r| r["name"].as_str()).ok_or_else(|| format!("no image or placed document with id {id}"))?.to_owned();
             links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
         }
     }
@@ -231,31 +224,31 @@ impl Place {
     }
 }
 
-/// Each of `places` with its row and the shortest end of its path that no other of them has. A file whose path names no
-/// folder is left out.
+/// Each of `places` with its row and an end of its path that no other path among them is shown by. An end grows by one
+/// part while another path is shown by the same one. A file whose path names no folder is left out.
 fn places_apart(places: &[Place]) -> Vec<(usize, RowFolder)> {
-    let mut left: Vec<&Place> = places.iter().filter(|place| !place.whole.is_empty()).collect();
-    let mut apart = vec![];
-    let mut parts = 1;
-    // With enough parts every end is the whole path, which differs from every other one, so the loop stops.
-    while !left.is_empty() {
-        // Each end, with a path that has it and whether every path with that end is that one.
+    let mut shown: Vec<(&Place, usize)> = places.iter().filter(|place| !place.whole.is_empty()).map(|place| (place, 1)).collect();
+    loop {
+        // Each end shown, with a path that has it and whether every path with that end is that one.
         let mut ends: HashMap<&str, (&str, bool)> = HashMap::new();
-        for place in places {
+        for &(place, parts) in &shown {
             let whole = place.whole.as_str();
             ends.entry(place.end(parts)).and_modify(|(first, only)| *only &= *first == whole).or_insert((whole, true));
         }
-        left.retain(|place| {
-            let end = place.end(parts);
-            let only = ends[end].1;
-            if only {
-                apart.push((place.at, RowFolder { shown: end.to_owned(), whole: place.whole.clone() }));
+        // An end that is the whole path stays, so the loop stops.
+        let mut grew = false;
+        for (place, parts) in &mut shown {
+            let end = place.end(*parts);
+            if !ends[end].1 && end != place.whole {
+                *parts += 1;
+                grew = true;
             }
-            !only
-        });
-        parts += 1;
+        }
+        if !grew {
+            break;
+        }
     }
-    apart
+    shown.into_iter().map(|(place, parts)| (place.at, RowFolder { shown: place.end(parts).to_owned(), whole: place.whole.clone() })).collect()
 }
 
 /// The relink rule: one `links.relink` call with the answer's parameters, and the status it earns. OK is refused in
@@ -558,6 +551,11 @@ mod tests {
         assert_eq!(
             shown_folders(&[("x.png", "/one/x.png", "/doc/first.png"), ("x.png", "/two/x.png", "/doc/second.png")]),
             shown(&["first.png", "second.png"])
+        );
+        // Paths written for different systems split at different separators, and the ends shown still differ.
+        assert_eq!(
+            shown_folders(&[("x.png", "/img/x.png", ""), ("x.png", "Disk:img:x.png", ""), ("x.png", "/Disk:img/x.png", "")]),
+            shown(&["/img", "Disk:img", "/Disk:img"])
         );
         // Embedded images and paths outside the read roots have no folder, and neither has a file at the root.
         assert_eq!(shown_folders(&[("x.png", "", ""), ("x.png", "/a/x.png", ""), ("x.png", "/x.png", "")]), shown(&["", "a", ""]));

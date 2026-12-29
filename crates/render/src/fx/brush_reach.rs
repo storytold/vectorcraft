@@ -7,7 +7,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{BezPath, FillRule, PathData, union_opt};
+use craft_geom::{BezPath, FillRule, PathData, PathEl, union_opt};
 use vectorcraft_brush::{ART_SCALE, ArtScale, Brush, BrushKind, Room};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
@@ -63,11 +63,53 @@ pub(crate) fn with_brush_art_bounds<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dy
     crate::brush_fx::without_points(|| measured(symbols, measure))
 }
 
+/// Brush bounds of one object with its own placement budget, reusing the document brush lookup.
+pub(crate) fn object_brush_bounds(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, as_clip: bool) -> Option<Rect> {
+    crate::brush_fx::without_points(|| {
+        measured_with_lookup(symbols, brushes, &Cell::new(PLACEMENTS), None, |m| {
+            if as_clip { clip_brush_art_bounds(n, |part| m.object(part)) } else { m.object(n) }
+        })
+    })
+}
+
+/// A conservative box for procedural brush paint. Effects and brushes with their own artwork can
+/// extend beyond the source stroke's reach and use the exact measure.
+pub(crate) fn object_brush_cull_bounds(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, as_clip: bool) -> Option<Rect> {
+    let cull = |part: &Node| {
+        if part.appearance.items.iter().any(|item| {
+            matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some() && paints(item)
+                && (s.brush_placement.is_some() || brushes.stroke(symbols.document(), s).is_none_or(|brush| brush.has_art())))
+        }) {
+            return None;
+        }
+        let base = super::bounds::path_cull_bounds(symbols, part, || {
+            let path = node_bezpath(part)?;
+            let b = path.control_box();
+            if path.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
+                // A brush track can interpolate a curved chord using cubic handles one third
+                // of the chord length. The control box's diagonal bounds every chord.
+                let room = b.width().hypot(b.height()) / 3.0;
+                return Some(b.inflate(room, room));
+            }
+            Some(b)
+        })??;
+        let pad = crate::brush_fx::pad(symbols, part);
+        // Once reach hits the canvas limit it may have been capped.
+        let bounds = base.inflate(pad, pad);
+        (pad < vectorcraft_doc::MAX_COORD && bounds.is_finite()).then_some(bounds)
+    };
+    if as_clip { clip_brush_parts(n).iter().flatten().try_fold(None, |acc, part| Some(union_opt(acc, Some(cull(part)?))))? } else { cull(n) }
+}
+
 /// The bounds of the brush art that `clip` paints as the clipping object of a clip group or clipping
 /// layer ([`Node::clip_paint`]), `of` giving those of an object. A group's members paint none there.
 pub(crate) fn clip_brush_art_bounds(clip: &Node, of: impl Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+    clip_brush_parts(clip).iter().flatten().fold(None, |acc, part| union_opt(acc, of(part)))
+}
+
+fn clip_brush_parts(clip: &Node) -> [Option<Node>; 2] {
     let paint = clip.clip_paint();
-    [&paint.background, &paint.stroke].into_iter().flatten().fold(None, |acc, part| union_opt(acc, of(part)))
+    [paint.background, paint.stroke]
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
@@ -400,9 +442,19 @@ fn measured<'d, R>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -
 /// [`measured`] with the budget `left`, and with `estimated` for a measure of made brush art only
 /// ([`Measure::estimated`]).
 fn measured_with<'d, R>(symbols: &SymbolBoxes<'d>, left: &Cell<usize>, estimated: Option<&Cell<bool>>, f: impl FnOnce(&Measure<'_, 'd>) -> R) -> R {
+    measured_with_lookup(symbols, &Default::default(), left, estimated, f)
+}
+
+fn measured_with_lookup<'d, R>(
+    symbols: &SymbolBoxes<'d>,
+    brushes: &vectorcraft_brush::BrushLookup,
+    left: &Cell<usize>,
+    estimated: Option<&Cell<bool>>,
+    f: impl FnOnce(&Measure<'_, 'd>) -> R,
+) -> R {
     f(&Measure {
         symbols,
-        brushes: Default::default(),
+        brushes,
         brush_effects: Default::default(),
         left,
         estimated,
@@ -495,7 +547,7 @@ type FileBrushes = RefCell<HashMap<FileBrushKey, (Arc<ReadDocument>, BrushMeasur
 struct Measure<'a, 'd> {
     symbols: &'a SymbolBoxes<'d>,
     /// The brushes of the document `symbols` measures.
-    brushes: vectorcraft_brush::BrushLookup,
+    brushes: &'a vectorcraft_brush::BrushLookup,
     /// [`Self::effects_past`] of the art of each brush in `brushes`, which keeps the brushes alive.
     brush_effects: RefCell<HashMap<*const Brush, f64>>,
     /// The remaining budget for evaluating placements and live art.
@@ -800,7 +852,7 @@ impl Measure<'_, '_> {
         let symbols = doc.symbol_boxes();
         let mounted = Measure {
             symbols: &symbols,
-            brushes: Default::default(),
+            brushes: &Default::default(),
             brush_effects: Default::default(),
             left: self.left,
             estimated: self.estimated,
@@ -957,7 +1009,7 @@ impl Measure<'_, '_> {
         let symbols = read.doc.symbol_boxes();
         let file = Measure {
             symbols: &symbols,
-            brushes: Default::default(),
+            brushes: &Default::default(),
             brush_effects: Default::default(),
             left: self.left,
             estimated: self.estimated,
@@ -2138,7 +2190,7 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let measure = Measure {
             symbols: &symbols,
-            brushes: Default::default(),
+            brushes: &Default::default(),
             brush_effects: Default::default(),
             left: &Cell::new(0),
             estimated: None,
@@ -2406,7 +2458,7 @@ mod tests {
         let symbols = d.symbol_boxes();
         let measure = Measure {
             symbols: &symbols,
-            brushes: Default::default(),
+            brushes: &Default::default(),
             brush_effects: Default::default(),
             left: &Cell::new(0),
             estimated: None,
@@ -2498,7 +2550,7 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let measure = Measure {
             symbols: &symbols,
-            brushes: Default::default(),
+            brushes: &Default::default(),
             brush_effects: Default::default(),
             left: &Cell::new(0),
             estimated: None,

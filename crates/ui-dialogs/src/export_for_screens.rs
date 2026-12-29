@@ -48,7 +48,7 @@ use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented};
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Gap, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
-    SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
+    Sizing, SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
@@ -76,8 +76,8 @@ use vectorcraft_engine::cmd::params::{drop_unread_format_settings, drop_unread_r
 use vectorcraft_pdf::PdfPreset;
 
 use super::screen_extended;
-use super::screen_formats::{self, PresetPick, SETTINGS};
-use super::{png_options, svg_options};
+use super::screen_formats::{self, PresetPick, settings_formats};
+use super::{drawing_options, png_options, svg_options};
 use crate::panels::asset_export;
 use crate::{VectorcraftApp, io};
 
@@ -228,7 +228,7 @@ pub fn open(app: &mut VectorcraftApp) {
     let (rows, preset) = saved_rows(&saved);
     // Every format's settings: its defaults, then the saved ones.
     let mut settings = Map::new();
-    for (id, _) in SETTINGS {
+    for (id, _) in settings_formats() {
         settings.insert(id.into(), Value::Object(saved_options(app, &saved, id)));
     }
     // After an export to the document's folder the document remembers that one, and the window the one its row had. A
@@ -333,11 +333,13 @@ pub fn open(app: &mut VectorcraftApp) {
 /// The options format `id` starts with in Format Settings: the raster options dialogs' defaults
 /// (without image maps, a map being another file, and without quality but WebP's: JPEG rows choose
 /// their quality), the SVG Options' first-use ones (without artboards and images: a linked image is
-/// another file), or the default PDF preset.
+/// another file), the default PDF preset, or the defaults of DXF Options, DWG Options and HP-GL Options.
 fn defaults(app: &VectorcraftApp, id: &str) -> Map<String, Value> {
     let mut o = match (id, fileio::format(id)) {
         ("svg", _) => svg_options::first_use(),
         ("pdf", _) => Map::from_iter([("preset".to_string(), json!(vectorcraft_pdf::default_preset_name(vectorcraft_pdf::APP)))]),
+        ("dxf" | "dwg", _) => drawing_options::dxf_defaults(id == "dwg"),
+        ("hpgl", _) => drawing_options::hpgl_defaults(),
         (_, Some(f)) => png_options::defaults(app, f),
         _ => Map::new(),
     };
@@ -361,8 +363,8 @@ pub fn saved_options(app: &VectorcraftApp, saved: &Map<String, Value>, id: &str)
     }
     if let Some(o) = saved.get("settings").and_then(|v| v.get(id)).and_then(Value::as_object) {
         let mut o = o.clone();
-        drop_unread_format_settings(&mut o);
-        options.extend(o);
+        drop_unread_format_settings(id, &mut o);
+        fileio::dxf::merge_format_settings(id, &mut options, &o);
     }
     options
 }
@@ -377,7 +379,11 @@ pub fn drop_unread_screen_settings(settings: &mut Map<String, Value>) {
     if let Some(all) = settings.get_mut("settings").and_then(Value::as_object_mut) {
         let formats = vectorcraft_engine::cmd::params::screen_formats();
         all.retain(|id, _| formats.contains(&id.as_str()));
-        all.values_mut().filter_map(Value::as_object_mut).for_each(drop_unread_format_settings);
+        for (id, options) in all.iter_mut() {
+            if let Some(options) = options.as_object_mut() {
+                drop_unread_format_settings(id, options);
+            }
+        }
     }
 }
 
@@ -483,7 +489,7 @@ fn accepts_field_value(field: &str, value: &Value) -> bool {
         "subfolderBy" => matches!(value.as_str(), Some("scale" | "format")),
         "pdfs" => matches!(value.as_str(), Some("single" | "multiple")),
         "preset" => value.as_str().is_some_and(|id| id.is_empty() || fileio::screen_preset_rows(id).is_some()),
-        "__settings" => value.as_str().is_some_and(|id| id.is_empty() || SETTINGS.iter().any(|(format, _)| *format == id)),
+        "__settings" => value.as_str().is_some_and(|id| id.is_empty() || settings_formats().any(|(format, _)| format == id)),
         "range" | "folder" | "prefix" | "name" | "exportPreset" | "__savePreset" => value.is_string(),
         "openLocation" | "documentFolder" | "subfolders" | "includeBleed" | "includeArtboardFill" => value.is_boolean(),
         "boards" => value.as_array().is_some_and(|boards| boards.iter().all(Value::is_boolean)),
@@ -653,7 +659,7 @@ pub(crate) fn folders(fields: &Map<String, Value>) -> &'static str {
 /// Whether the Format Settings of a format show in place of the export options.
 fn settings_shown(fields: &Map<String, Value>) -> bool {
     let wanted = text(fields, "__settings");
-    SETTINGS.iter().any(|(id, _)| *id == wanted)
+    settings_formats().any(|(id, _)| id == wanted)
 }
 
 /// Whether the export settings contain a PDF row.
@@ -1175,19 +1181,17 @@ impl ExportForScreensDialog {
             if Button::new(tl!("Clear Selection")).show(ui).clicked() {
                 clear_selection(self.doc.as_ref().map_or(0, |s| s.doc.artboards.len()), fields);
             }
-            // The caption goes to the next line with its field.
-            Row::new().show(ui, |ui, _| {
-                Text::new(tl!("Prefix:")).shade(Shade::Muted).show(ui);
+            let label = tl!("Prefix:");
+            Field::new(label).sizing(Sizing::Content).enabled(names_off.is_none()).show(ui, |ui, _| {
                 let prefix = text(fields, "prefix").to_string();
-                let field = TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix");
+                let field = TextField::new(label, Bind::given(prefix.clone())).id_salt("efs-prefix");
                 if let Some(p) = screen_formats::off_for(field, names_off).show(ui).value().filter(|p| **p != prefix) {
                     fields.insert("prefix".into(), json!(p));
                 }
             });
         });
-        Row::new().show(ui, |ui, _| {
-            let label = tl!("Filename Pattern");
-            Text::new(label).shade(Shade::Muted).show(ui);
+        let label = tl!("Filename Pattern");
+        Field::new(label).sizing(Sizing::Content).enabled(names_off.is_none()).show(ui, |ui, _| {
             let pattern = text(fields, "name").to_owned();
             let field = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####");
             let edited = screen_formats::off_for(field, names_off).show(ui);
