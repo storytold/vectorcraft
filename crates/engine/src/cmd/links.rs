@@ -6156,6 +6156,11 @@ impl EmbedLinks {
         self.0.len()
     }
 
+    /// The objects.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = u64> {
+        self.0.iter().map(|(id, _)| id.0)
+    }
+
     /// The objects that a document, whose art is `doc` ([`with_brush_art`]), links as it did when
     /// the job was made ([`Session::still_linked`]).
     fn left(&self, doc: &Document) -> Vec<NodeId> {

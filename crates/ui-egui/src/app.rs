@@ -878,7 +878,7 @@ impl VectorcraftApp {
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
-            || !self.placing.pending.is_empty()
+            || !self.placing.idle()
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
             || self.concept_runs.busy()

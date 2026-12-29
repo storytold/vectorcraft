@@ -84,6 +84,8 @@ pub struct Seen {
     /// for that link's objects. These differ from `stamp` when the change is tried again for only some
     /// of the objects ([`Change::try_again`]).
     away: BTreeMap<StoredLink, Stamp>,
+    /// Whether the last update for its change could not read it, so that the change is still to be acted on.
+    unread: bool,
 }
 
 impl Seen {
@@ -183,6 +185,8 @@ pub struct ChangedLinks {
     roots: Option<Arc<crate::file_access::AutomationRoots>>,
     /// Whether they are read again whatever Update Links says.
     asked: bool,
+    /// Whether the last update could not read any of these files either.
+    unread: bool,
 }
 
 /// What finds where the links of [`ChangedLinks`] lead now, on any thread ([`Session::follow_changed_links`]).
@@ -238,6 +242,19 @@ impl ChangedLinks {
     /// The params of the `links.update` that reads the files.
     pub fn params(&self) -> Value {
         json!({ "ids": self.ids() })
+    }
+
+    /// Whether `read`, which another `links.update` uses, is for one of these objects too.
+    pub fn shares_objects(&self, read: &crate::cmd::links::UpdateRead) -> bool {
+        let Some(links) = read.links() else { return true };
+        let ids: HashSet<u64> = links.ids().collect();
+        self.changed.iter().flat_map(|change| &change.ids).any(|id| ids.contains(id))
+    }
+
+    /// Whether this only tries files again that the last update could not read, without anyone asking for it.
+    /// The watch does so in every look until the files can be read.
+    pub fn tries_unread_again(&self) -> bool {
+        self.unread && !self.asked
     }
 
     /// Runs `f`, which reads the files, with the access that the document's caller has.
@@ -628,6 +645,9 @@ impl Session {
         let unread: BTreeSet<u64> = r["missing"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         for change in changed.changed.iter().filter(|change| change.ids.iter().any(|i| unread.contains(i))) {
             change.try_again(&mut self.link_stamps, changed.uid, &changed.before);
+            if let Some(seen) = self.link_stamps.get_mut(&(changed.uid, change.place.clone())) {
+                seen.unread = true;
+            }
         }
         let mut out = json!({"updated": r["updated"], "ask": [], "modified": []});
         if let Some(warnings) = r.get("warnings") {
@@ -646,6 +666,9 @@ impl Session {
             let is_new = seen.is_some() && seen == before.get(&change.place).and_then(|seen| change.stamp_in(seen));
             if is_new {
                 change.try_again(&mut self.link_stamps, uid, after);
+                if let Some(seen) = self.link_stamps.get_mut(&(uid, change.place.clone())) {
+                    seen.unread = false;
+                }
             }
             is_new
         });
@@ -722,17 +745,21 @@ impl Session {
                     self.link_stamps.insert((uid, file.place), old.clone());
                 }
                 (old, Some(new)) => {
-                    changed.extend(old.map(|o| o.changes(&file, new)).unwrap_or_default());
+                    let changes = old.map(|o| o.changes(&file, new)).unwrap_or_default();
+                    // A file that is what it was before the change has nothing left to read.
+                    let unread = !changes.is_empty() && old.is_some_and(|o| o.unread);
+                    changed.extend(changes);
                     let away = file.away.into_keys().map(|link| (link, new)).collect();
-                    self.link_stamps.insert((uid, file.place), Seen { stamp: new, away });
+                    self.link_stamps.insert((uid, file.place), Seen { stamp: new, away, unread });
                 }
                 (None, None) => {}
             }
         }
         let roots = crate::file_access::current().or_else(|| self.active().and_then(|d| d.opened_by.clone()));
+        let unread = changed.iter().all(|change| self.link_stamps.get(&(uid, change.place.clone())).is_some_and(|seen| seen.unread));
         let after =
             changed.iter().filter_map(|change| Some((change.place.clone(), self.link_stamps.get(&(uid, change.place.clone()))?.clone()))).collect();
-        let changed = ChangedLinks { uid, changed, before, after, roots, asked: update };
+        let changed = ChangedLinks { uid, changed, before, after, roots, asked: update, unread };
         if changed.changed.is_empty() {
             return LinkLook::Done(no_changes());
         }

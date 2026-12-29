@@ -732,7 +732,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .chain(app.background.queued_labels())
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
         .chain(app.opening.converting.iter().map(|c| c.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
+        .chain(app.placing.busy().map(|p| p.busy_label()))
         .collect()
 }
 

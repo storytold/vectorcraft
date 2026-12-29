@@ -394,6 +394,27 @@ fn a_look_leaves_the_changed_files_to_be_read_ahead() {
     assert_eq!(colour(&s), BLUE);
 }
 
+/// A look tells a file that the last update could not read from one that changed since it was read. One that was
+/// asked for counts as new.
+#[test]
+fn a_look_says_whether_it_only_tries_an_unreadable_file_again() {
+    let dir = Folder::new("watch-unread");
+    let (mut s, _, path) = changed_link(&dir, "automatically");
+    let full = png(40, 40, BLUE);
+    let red = png(40, 40, RED);
+    let mut tries = vec![];
+    for bytes in [&full[..16], &full[..20], &full[..], &red[..], &full[..16]] {
+        save(&path, bytes);
+        let changed = files_to_read(&mut s);
+        tries.push(changed.tries_unread_again());
+        s.update_changed_links_now(changed).unwrap();
+    }
+    assert_eq!(tries, [false, true, true, false, false]);
+    assert!(files_to_read(&mut s).tries_unread_again());
+    s.ask_link_update();
+    assert!(!files_to_read(&mut s).tries_unread_again());
+}
+
 /// A changed file that goes away before its objects are updated leaves them as they are, and a later look tries
 /// again. Objects whose links were lost meanwhile are left out.
 #[test]
