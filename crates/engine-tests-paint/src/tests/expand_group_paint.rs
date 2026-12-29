@@ -1124,7 +1124,7 @@ fn type_with_more_than_letters(id: u64) -> [(&'static str, Node); 2] {
     framed.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 70.0)) };
     framed.type_path_paint = Some(Box::new(Appearance::basic(green.clone(), Paint::None, 0.0)));
     let mut stretched = TextObject::point(Point::new(90.0, 100.0), "HE", CharStyle { stroke: green, stroke_width: 8.0, ..style });
-    stretched.xf = stretched.xf * Affine::scale_non_uniform(1.0, 1.6);
+    stretched.xf *= Affine::scale_non_uniform(1.0, 1.6);
     [("frame", framed), ("stretched stroke", stretched)].map(|(what, t)| (what, Node::new(NodeId(id), NodeKind::Text(Box::new(t)))))
 }
 
