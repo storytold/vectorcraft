@@ -101,6 +101,25 @@ fn a_kept_move_past_the_limit_opens_at_the_limit() {
 }
 
 #[test]
+fn absolute_move_preserves_sides_past_the_scale_limit() {
+    let (mut app, node) = square_app();
+    app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+    app.run("object.setBounds", json!({"width": 12_000_000, "height": 13_000_000})).unwrap();
+    let bounds = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node).unwrap().geometric_bounds().unwrap();
+    let before = bounds(&app);
+    assert!(before.width() > 1e7 && before.height() > 1e7);
+    let mut h = start(app);
+    open(h.state_mut());
+    h.run_steps(2);
+    set(&mut h, "relative", json!(false));
+    set(&mut h, "moveH", json!(40));
+    confirm(&mut h);
+    assert!(h.state().object_dialogs.each.is_none());
+    let after = bounds(h.state());
+    assert_eq!(after, before + craft_geom::Vec2::new(40.0, 0.0));
+}
+
+#[test]
 fn transform_again_repeats_a_dialog_move_on_an_infinite_canvas() {
     let (mut app, node) = square_app();
     app.run("document.setup", json!({"canvas": "infinite"})).unwrap();

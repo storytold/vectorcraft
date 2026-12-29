@@ -5410,7 +5410,11 @@ fn value_axis_tick_marks_take_a_length_and_a_count_per_division() {
     let v = s.execute("graph.setType", &json!({})).unwrap();
     assert_eq!((v["tickLength"].clone(), v["tickMarks"].clone(), v["rightTickMarks"].clone()), (json!("short"), json!(2), json!(4)));
     assert!(s.execute("graph.setType", &json!({"tickLength": "long"})).is_err());
-    s.execute("graph.setType", &json!({"tickMarks": 1_000_000})).unwrap();
+    let past = json!({"tickMarks": 1_000_000});
+    let error = s.execute("graph.setType", &past).unwrap_err().to_string();
+    assert!(error.contains("`tickMarks` must be"), "{error}");
+    assert_eq!(spec(&s, id).tick_marks, 2);
+    s.replay("graph.setType", &past).unwrap();
     assert_eq!(spec(&s, id).tick_marks, 20);
 }
 

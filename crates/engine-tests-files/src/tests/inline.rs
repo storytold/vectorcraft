@@ -142,6 +142,38 @@ fn inline_offset_past_the_reflowed_frame_is_refused_after_typing() {
 }
 
 #[test]
+fn inline_offset_can_reach_text_that_reflows_into_the_next_frame() {
+    let (mut s, first, second) = threaded_inline_story();
+    let at = obj(&s, second).plain_text().len() + 1;
+    s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 1, "caret": 1}));
+    s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    assert!(at > obj(&s, second).plain_text().len());
+    let placed = s.execute("text.insertInline", &json!({"id": second.0, "at": at, "symbol": "Dot"})).unwrap();
+    assert_eq!(placed["caret"], json!(at + INLINE_CHAR.len_utf8()));
+    assert_eq!(obj(&s, first).plain_text(), "A\n");
+    assert_eq!(obj(&s, second).plain_text(), format!("aaa\nBbbb\nCc{INLINE_CHAR}cc"));
+}
+
+#[test]
+fn inline_offset_can_fall_past_the_next_frame_after_reflow() {
+    let (mut s, first, second) = threaded_inline_story();
+    let at = obj(&s, second).plain_text().len();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": 4, "caret": 5}));
+    s.tool_text("x", ViewInfo::default()).unwrap();
+    assert!(s.typing_in_progress());
+    assert_eq!(obj(&s, second).plain_text().len(), at);
+    let error = s.execute("text.insertInline", &json!({"id": second.0, "at": at, "symbol": "Dot"})).unwrap_err().to_string();
+    assert!(error.contains("`at` must be"), "{error}");
+    assert_eq!(obj(&s, first).plain_text(), "AaaaxBbbb\n");
+    assert_eq!(obj(&s, second).plain_text(), "Cccc");
+    let undo = &s.doc().unwrap().history.undo;
+    assert_eq!(undo.len(), steps + 1);
+    assert_eq!(undo[steps].label, "Typing");
+}
+
+#[test]
 fn type_tool_inserts_at_its_caret_and_deletes_the_graphic_whole() {
     let mut s = session();
     circle_symbol(&mut s, "Mana", 10.0);

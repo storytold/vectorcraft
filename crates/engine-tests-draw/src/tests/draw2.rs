@@ -5176,8 +5176,7 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let filled = grid(&mut s, CMD, with(&base, json!({"fill": true})));
     assert!(filled.iter().all(|n| is_filled(n)), "Fill Grid paints the current fill");
     assert_eq!(filled[0].appearance.fill().unwrap().paint, s.paint.fill);
-    // Skew: toward the top and the right when positive, the bottom and the left when negative;
-    // past ±500 % is ±500 %.
+    // Positive skew crowds dividers toward the top and right. Negative skew crowds them toward the bottom and left.
     let top_right = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 100, "columnSkew": 100}))));
     for (got, want) in top_right.iter().zip([6.25, 25.0, 56.25, 43.75, 75.0, 93.75]) {
         assert!((got - want).abs() < 1e-9, "{top_right:?}");
@@ -5185,8 +5184,12 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let bottom_left = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": -100, "columnSkew": -100}))));
     assert!(bottom_left[1] > 50.0 && bottom_left[4] < 50.0, "{bottom_left:?}");
     let most = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 500, "columnSkew": -500}))));
-    let beyond = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}))));
-    assert_eq!(most, beyond);
+    let past = with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}));
+    let error = s.execute(CMD, &past).unwrap_err().to_string();
+    assert!(error.contains("`rowSkew` must be"), "{error}");
+    let id = NodeId(s.replay(CMD, &past).unwrap()["id"].as_u64().unwrap());
+    let replayed = s.doc().unwrap().doc.node(id).unwrap().children().unwrap();
+    assert_eq!(most, dividers(replayed));
     assert_eq!(most.len(), 6, "{most:?}");
     assert!(most.iter().all(|v| *v > 0.0 && *v < 100.0), "{most:?}");
 }

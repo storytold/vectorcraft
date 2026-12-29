@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Insert Inline Symbol",
         ["Type"],
         None,
-        "{id?: text id (default: the text the Type tool edits), at?: byte offset (default: the Type tool's selection, which it replaces; past the end of the text: an error), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} place a document symbol inline in the text as one character (U+FFFC) that flows like a glyph: its art is scaled to `scale` × the font size tall, its vertical centre on the middle of the cap height raised by `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret}",
+        "{id?: text id (default: the text the Type tool edits), at?: byte offset (omit to replace the Type tool's selection in the text being edited or append to another target; a live call rejects an offset past the end of the frame; a saved step uses the end of the frame), symbol?: symbol name (default: the Symbols panel's current symbol), scale?: art height ÷ font size = 1 (0 < scale ≤ 100), shift?: pt raise = 0} Place a document symbol inline as one character (U+FFFC). When typing is in progress in a frame of the target's thread, the command commits the typing before checking an explicit offset. The art is `scale` × the font size tall. Its vertical center is at the middle of the cap height plus `shift`. Typing, Backspace and Delete over it remove it whole → {id, caret}",
         has_doc,
         insert_inline
     )]

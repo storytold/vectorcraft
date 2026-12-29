@@ -1542,12 +1542,9 @@ fn set_bounds_acts_on_direct_selected_anchors() {
     assert_eq!(points(&s), [(10.0, 0.0), (140.0, 20.0), (60.0, 100.0), (10.0, 100.0)]);
 }
 
-/// `object.setBounds` reads a `reference` past 8 as 8, the bottom-right point, as
-/// `object.transformEach` does, for a path selected whole and for direct-selected anchors. Before,
-/// 9 read as the bottom-left point, 2^32 as the bottom center, and a 32-bit build read 2^32 as the
-/// top-left point.
+/// A live bounds edit rejects a reference past 8. A saved step uses the bottom-right point.
 #[test]
-fn set_bounds_reads_a_reference_past_8_as_8() {
+fn set_bounds_rejects_a_live_reference_past_8_and_limits_a_saved_one() {
     for reference in [9, 1u64 << 32] {
         for anchors in [false, true] {
             let mut s = session();
@@ -1558,7 +1555,12 @@ fn set_bounds_reads_a_reference_past_8_as_8() {
             } else {
                 s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             }
-            s.execute("object.setBounds", &json!({"width": 50, "height": 50, "reference": reference})).unwrap();
+            let past = json!({"width": 50, "height": 50, "reference": reference});
+            let before = s.doc().unwrap().doc.clone();
+            let error = s.execute("object.setBounds", &past).unwrap_err().to_string();
+            assert!(error.contains("`reference` must be"), "{error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            s.replay("object.setBounds", &past).unwrap();
             let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
             let points: Vec<(f64, f64)> = path.subpaths[0].anchors.iter().map(|a| (a.p.x.round(), a.p.y.round())).collect();
             assert_eq!(points, [(50.0, 50.0), (100.0, 50.0), (100.0, 100.0), (50.0, 100.0)], "reference {reference}, anchors {anchors}");

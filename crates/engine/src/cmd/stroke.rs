@@ -151,8 +151,8 @@ pub(crate) const STROKE_WEIGHTS: (f64, f64) = (0.0, 1000.0);
 const ARROW_SCALES: (f64, f64) = (1.0, 1000.0);
 
 impl StrokeChange {
-    /// Reads `p`, the params of `cmd`. A value of the wrong type, or a weight or miter limit outside its range, is an
-    /// error, so `cmd` changes nothing.
+    /// Reads the stroke parameters. A wrong type is an error. A live call rejects an out-of-range
+    /// weight or miter limit. A saved step uses the nearest limit.
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Self> {
         check_numbers(p, &["weight", "miterLimit", "dashOffset"], cmd)?;
         check_switches(p, &["alignDashes"], cmd)?;

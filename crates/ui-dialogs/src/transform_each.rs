@@ -161,19 +161,22 @@ fn opening_fields(app: &VectorcraftApp, ctx: &egui::Context) -> DialogFields {
     f
 }
 
-/// The command's parameters without the scale options. The scales are the percentages with
-/// Relative and the Absolute targets with Absolute, where a side the objects don't share (Mixed) is
-/// left out, so each object keeps that side.
+/// The command's parameters without the scale options. Absolute omits mixed sides and shared
+/// sides left at a size past the limit.
 fn params(f: &DialogFields) -> Value {
+    let relative = relative(f);
     let mut p = json!({
-        "relative": relative(f),
+        "relative": relative,
         "moveH": num(f, "moveH", 0.0), "moveV": num(f, "moveV", 0.0),
         "rotate": num(f, "rotate", 0.0), "reflectX": flag(f, "reflectX"), "reflectY": flag(f, "reflectY"), "random": flag(f, "random"),
         "reference": num(f, "reference", 4.0).clamp(0.0, 8.0) as u64, "copy": false,
     });
     let (h, v) = scale_keys(f);
-    for (key, field) in [("scaleH", h), ("scaleV", v)] {
-        if let Some(n) = field_number(f, field) {
+    let (width, height) = shared_of(f);
+    for (key, field, shared) in [("scaleH", h, width), ("scaleV", v, height)] {
+        if let Some(n) = field_number(f, field)
+            && (relative || n.abs() <= MAX_ABSOLUTE || shared != Some(n))
+        {
             p[key] = json!(n);
         }
     }

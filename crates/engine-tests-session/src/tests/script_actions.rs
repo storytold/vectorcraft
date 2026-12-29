@@ -27,6 +27,27 @@ fn rect(x: i64) -> Value {
 }
 
 #[test]
+fn a_script_file_rejects_the_stroke_weight_that_a_saved_action_limits() {
+    let mut s = doc();
+    let id = s.execute("shape.rectangle", &rect(0)["params"]).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"ids": [id], "weight": 1001});
+    let dir = vectorcraft_testkit::TempDir::new("script-stroke-limit");
+    let path = dir.join("stroke.js");
+    std::fs::write(&path, format!("vc.run('stroke.set', {params});")).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_labels(&s);
+    let error = s.execute("script.run", &json!({"path": path})).unwrap_err().to_string();
+    assert!(error.contains("`weight` must be"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_labels(&s), undo);
+
+    let actions = set(&[("Stroke", vec![json!({"command": "stroke.set", "params": params})])]);
+    run_with(&mut s, "app.doScript('Stroke', 'Set');", &actions).unwrap();
+    let stroke = s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance.stroke_width();
+    assert_eq!(stroke, 1000.0);
+}
+
+#[test]
 fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
     let mut s = doc();
     let before = undo_labels(&s);

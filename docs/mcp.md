@@ -14111,9 +14111,12 @@ run's) in `stroke.set` terms. `stroke.set` on a group leaves the images and symb
 
 A document symbol can sit in a line of type like a character (beyond Illustrator; like InDesign's inline
 anchored objects), e.g. mana symbols in card rules text. `text.insertInline {id?, at?, symbol?, scale?: 1,
-shift?: 0}` inserts one at byte offset `at` (default: the Type tool's selection, which it replaces; past the end of the text: an
-error) of text `id` (default: the text being edited), showing `symbol` (default: the Symbols panel's current symbol) → `{id, caret}`;
-Type → Insert Inline Symbol does the same at the caret. The graphic is one character, U+FFFC, in a run of its own:
+shift?: 0}` inserts one at byte offset `at` in text `id` and returns `{id, caret}`. The default target is the text being edited.
+If `at` is omitted, it replaces the Type tool's selection in that text or appends to a target outside the current edit.
+It uses the Symbols panel's current symbol if `symbol` is omitted. A live call rejects an offset past the end of the frame.
+A saved step uses the end of the frame. When typing is in progress in a frame of the target's thread, the command commits
+the typing before checking an explicit offset.
+Type → Insert Inline Symbol inserts at the caret. The graphic is one character, U+FFFC, in a run of its own:
 `text.getRange` reports it as `{text: "\uFFFC", style, inline: {symbol, scale, baseline_shift}}`, plain text (and
 copied text) shows U+FFFC, and `text.editRange` with styled `runs` can insert one. Typing over it, Backspace and
 Delete remove it whole; neighbouring text never merges into it. Text typed after it, or over it, takes its run's style
