@@ -2092,6 +2092,61 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
     }
 }
 
+/// The shadow on the fill and stroke of an instance in perspective, beside that type: a type blend is outlined
+/// with it, and the art in a type clip takes it, but not the stroke of the clipping type. In a symbol that shows
+/// itself, only the first of the nested instances passes it on.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_on_a_plane_as_the_canvas_does() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let shadow = || vectorcraft_render::effects::new_effect("stylize.dropShadow", &json!({})).unwrap();
+    let mut doc = Document::new(300.0, 100.0);
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let clip = stroked_type_clip(&mut doc, &magenta);
+    let keys = [text(&mut doc, false, &[]), text(&mut doc, false, &[])].map(Arc::new).into();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec });
+    let ring = patch(&mut doc, "Ring", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    let inner = instance(&mut doc, "Inner", "Rings", Affine::IDENTITY);
+    let rings = Node::group(doc.alloc_id(), vec![Arc::new(ring), Arc::new(inner)]);
+    define(&mut doc, "Rings", rings);
+    let nested = instance(&mut doc, "Nested", "Rings", Affine::IDENTITY);
+    for (name, member) in [("Clip", clip), ("Blend", blend), ("Nested", nested)] {
+        let mut doc = doc.clone();
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(member)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+        placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        placed.appearance.fill_mut().unwrap().effects.push(shadow());
+        placed.appearance.stroke_mut().unwrap().effects.push(shadow());
+        attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array());
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+        let shadows = |n: &Node| n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.id == "stylize.dropShadow"));
+        let (mut live_type, mut outlines, mut strokes, mut ringed) = (0, 0, vec![], vec![]);
+        doc.layers[0].walk(&mut |n| {
+            live_type += usize::from(matches!(n.kind, NodeKind::Text(_)));
+            outlines += usize::from(n.path_data().is_some() && shadows(n));
+            if n.appearance.items.iter().any(|i| i.paint() == &magenta) {
+                strokes.push(shadows(n));
+            }
+            if n.name.as_deref() == Some("Ring") {
+                ringed.push(shadows(n));
+            }
+        });
+        match name {
+            "Clip" => {
+                assert!(!strokes.is_empty() && !strokes.contains(&true), "the stroke of the clipping type: {strokes:?}");
+                assert!(shadows(named(&doc.layers[0], "Clipped art").expect("the clipped art")));
+            }
+            "Blend" => assert!(live_type == 0 && outlines >= 4, "the type, the two keys and the step: {live_type} left, {outlines} outlines"),
+            _ => assert_eq!(ringed.iter().filter(|r| **r).count(), 1, "{ringed:?}"),
+        }
+    }
+}
+
 /// A blend of symbol instances beside that type is on the plane with its steps, and so is a gradient mesh
 /// beside the blend, which stays a mesh.
 #[test]

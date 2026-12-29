@@ -879,9 +879,19 @@ impl<'a> CharacterOutlines<'a> {
         let mut outline = |child: &mut Arc<Node>| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
-        if clip.is_some()
+        let clip_id = clip.map(|clip| clip.id);
+        // What the clipping type paints takes no effects of an instance around it, also as separate art.
+        let outline_part = |part: &mut Arc<Node>| -> Result<()> {
+            let painted = Some(part.id) == clip_id;
+            outline(part)?;
+            if painted {
+                effects::mark_clip_paint(Arc::make_mut(part));
+            }
+            Ok(())
+        };
+        if clip_id.is_some()
             && depth.remaining > 0
-            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), &mut outline)?
+            && let Some(separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), outline_part)?
         {
             *node = Arc::new(separated);
             return Ok(());
@@ -930,41 +940,37 @@ impl<'a> CharacterOutlines<'a> {
         };
         let mut placed = Arc::new(placed);
         let on_plane = drawn_projection(node).is_some() && !depth.leaves_flat();
-        let transfer = |placed: &mut Arc<Node>, groups: &HashSet<_>| {
-            self.with_row_transfer(depth, inline_depth, |reserve, outline| {
-                self.row_effects.transfer_instance(node, Arc::make_mut(placed), reserve, outline, groups)
-            })
-        };
         // Before a plane takes the art, the effects of its members run on it without the effects that the
-        // instance's fill and stroke pass on, as on the canvas. A symbol that shows itself takes those first,
-        // as the instances of it inside must be left out while they are instances.
+        // instance's fill and stroke pass on, as on the canvas. With a symbol that shows itself, those are
+        // passed on first, as they leave out the instances of a symbol inside itself while these are instances.
         let passes_on = effects::has_item_geometry(node) || effects::has_instance_row_raster(node);
-        if on_plane && !(passes_on && self.shows_itself(name)?) {
+        let members_first = on_plane && !(passes_on && self.shows_a_symbol_in_itself(name)?);
+        if members_first {
             let groups = clip_groups(&placed);
             self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &effects::InstanceRowEffects::default())?;
             self.draw_members(node, &mut placed, depth)?;
-            // The groups are only read for the depth of type, and all drawn type is outlined here.
-            transfer(&mut placed, &HashSet::new())?;
-        } else {
-            let groups = clip_groups(&placed);
-            let rows = transfer(&mut placed, &groups)?;
-            // Resolve identities after the placement's mutations. A clipping text split can shift
-            // child indices while keeping the original Arc of each child it visits.
-            let groups = clip_groups(&placed);
-            self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &rows)?;
-            if on_plane {
-                self.draw_members(node, &mut placed, depth)?;
-            }
+        }
+        let groups = clip_groups(&placed);
+        let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+            self.row_effects.transfer_instance(node, Arc::make_mut(&mut placed), reserve, outline, &groups)
+        })?;
+        // The transfer can leave type in the live art that it evaluates. Resolve identities after the
+        // placement's mutations. A clipping text split can shift child indices while keeping the original
+        // Arc of each child it visits.
+        let groups = clip_groups(&placed);
+        self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &rows)?;
+        if on_plane && !members_first {
+            self.draw_members(node, &mut placed, depth)?;
         }
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
         Ok(Some(group))
     }
 
-    /// Does the art of the symbol named `name` show that symbol again?
-    fn shows_itself(&self, name: &str) -> Result<bool> {
+    /// Does the symbol named `name`, or one that its art shows, show itself again?
+    fn shows_a_symbol_in_itself(&self, name: &str) -> Result<bool> {
         let reserve = |nodes| self.charge(nodes).is_ok();
-        self.row_effects.shows_itself(name, &reserve).ok_or_else(|| self.row_effect_error())
+        self.row_effects.shows_a_symbol_in_itself(name, &reserve).ok_or_else(|| self.row_effect_error())
     }
 
     /// Outline `placed`, the art of symbol instance `node`, whose `groups` were made for its 9-slice guides.

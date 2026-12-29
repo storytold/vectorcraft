@@ -728,10 +728,43 @@ impl<'a> InstanceEffectTransfer<'a> {
         apply_rows(art, rows, self.print_transfer(reserve, outline))
     }
 
-    /// Does the art of the symbol named `symbol` show that symbol again, itself or through others? Those
+    /// Does the symbol named `symbol`, or one that its art shows at any depth, show itself again? Those
     /// instances take no effects from the instance around them. `None` once `reserve` refuses.
-    pub fn shows_itself(&self, symbol: &str, reserve: &dyn Fn(usize) -> bool) -> Option<bool> {
-        self.places_symbol(symbol, symbol, reserve)
+    pub fn shows_a_symbol_in_itself(&self, symbol: &str, reserve: &dyn Fn(usize) -> bool) -> Option<bool> {
+        let shown = |name: &str| {
+            let mut names = vec![];
+            if let Some(definition) = self.symbols.symbol(name) {
+                definition.art.walk(&mut |node| {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
+                        names.push(symbol.clone());
+                    }
+                });
+            }
+            names
+        };
+        // Each symbol is looked into once: `open` holds those on the way to the current one.
+        let mut stack = vec![(symbol.to_string(), shown(symbol))];
+        let (mut open, mut done) = (HashSet::from([symbol.to_string()]), HashSet::new());
+        while let Some((name, pending)) = stack.last_mut() {
+            if !reserve(0) {
+                return None;
+            }
+            match pending.pop() {
+                Some(next) if open.contains(&next) => return Some(true),
+                Some(next) if done.contains(&next) => {}
+                Some(next) => {
+                    let names = shown(&next);
+                    open.insert(next.clone());
+                    stack.push((next, names));
+                }
+                None => {
+                    open.remove(name.as_str());
+                    done.insert(std::mem::take(name));
+                    stack.pop();
+                }
+            }
+        }
+        Some(false)
     }
 
     fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>, outline: PrintOutliner<'b>) -> RowTransfer<'b> {
@@ -6523,7 +6556,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
 
 /// Mark `art`, which clipping type paints, and the objects in it
 /// ([`vectorcraft_doc::NodeExtras::clip_type_paint`]).
-fn mark_clip_paint(art: &mut Node) {
+pub fn mark_clip_paint(art: &mut Node) {
     art.extras_mut().clip_type_paint = true;
     for c in art.children_mut().into_iter().flatten() {
         mark_clip_paint(Arc::make_mut(c));

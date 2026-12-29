@@ -5655,6 +5655,30 @@ fn print_copies_before_a_plane_past_the_artwork_limit_are_refused_before_any_is_
     assert_eq!(run(13), (false, 0, 2), "room for 13 objects");
 }
 
+/// Print finds a symbol that shows itself at any depth of the symbols that a symbol places. Two symbols
+/// that place the same third one show nothing in itself. A refusal gives no answer.
+#[test]
+fn print_finds_a_symbol_in_itself_at_any_depth() {
+    let placing = |names: &[&str]| Node::group(NodeId(20), names.iter().map(|name| Arc::new(instance_of(6, name))).collect());
+    let doc = doc_with_symbols(vec![
+        ("leaf", white_square(1)),
+        ("left", placing(&["leaf"])),
+        ("right", placing(&["leaf", "left"])),
+        ("shared", placing(&["left", "right"])),
+        ("itself", placing(&["leaf", "itself"])),
+        ("around", placing(&["left", "itself"])),
+        ("there", placing(&["back"])),
+        ("back", placing(&["there"])),
+    ]);
+    let symbols = doc.symbol_boxes().quick();
+    let transfer = crate::InstanceEffectTransfer::new(&symbols);
+    for (name, found) in [("leaf", false), ("shared", false), ("missing", false), ("itself", true), ("around", true), ("there", true), ("back", true)]
+    {
+        assert_eq!(transfer.shows_a_symbol_in_itself(name, &|_| true), Some(found), "{name}");
+    }
+    assert_eq!(transfer.shows_a_symbol_in_itself("shared", &|_| false), None);
+}
+
 /// The Transform effects of nested groups with strokes of their own, in a group with a 3D effect, all run
 /// before the plane, and each group is looked at a few times for each level.
 #[test]
