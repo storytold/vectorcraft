@@ -484,6 +484,11 @@ is active (its chip or text field was clicked or focused last), these actions an
 panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. The first Escape turns off an armed eyedropper,
 and the next Escape ends the active field.
+You can drag a color chip onto art, onto a Find or Replace color, or to another place in the Swatches panel. Dropping
+it on the canvas where there is no art places a rectangle filled with the swatch. The None chip takes the paint off
+the art it is dropped on and sets a Find or Replace color to None. The Swatches panel and the canvas where there is no
+art do not accept the None chip. A Find or Replace color takes a solid color or None dragged from any panel, whether
+or not the color is active, and records no undo step.
 
 The Fonts panel (`window.panel {panel: "fonts"}`, desktop only) has a Browse tab that searches the font list on this
 computer. The list starts as the one that ships with the app and reflects updates and sources added in Font Sources.
