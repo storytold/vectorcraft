@@ -12,6 +12,13 @@ fn b64(bytes: &[u8]) -> String {
     vectorcraft_format::base64_encode(bytes)
 }
 
+/// Puts the top-left corner of the first artboard at (`x`, `y`), also outside the drawing area, where
+/// `artboard.setProps` does not move it.
+fn move_first_artboard(s: &mut Session, x: f64, y: f64) {
+    let board = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0];
+    board.rect = board.rect.with_origin((x, y));
+}
+
 /// An inch-wide red square and a black diagonal, with the thinnest pen.
 const PLOT: &[u8] = b"IN;SP2;PW0;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;SP1;PD1016,1016;PU;";
 
@@ -160,7 +167,7 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     let read = s.prepare_place(&params).unwrap().read().unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "x": -150, "y": 2999900})).unwrap();
+    move_first_artboard(&mut s, -150.0, 2_999_900.0);
     let r = s.place_read(read).unwrap();
     let bounds = placed(&s, &r);
     assert_eq!(bounds.len(), 10, "{r}");
@@ -178,7 +185,7 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
 
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+    move_first_artboard(&mut s, 3_899_850.0, -100.0);
     let old = s.execute("shape.rectangle", &json!({"x": -5, "y": -5, "width": 10, "height": 10})).unwrap()["id"].clone();
     s.execute("select.set", &json!({"ids": [old]})).unwrap();
     let replace = json!({"name": "page.plt", "dataBase64": b64(b"IN;SP1;PA0,0;PD10000000,10000000;PU;"), "replace": true});
@@ -230,7 +237,7 @@ fn file_place_refuses_a_plot_that_does_not_fit_where_the_artboard_moved() {
         } else {
             std::fs::write(&path, large).unwrap();
         }
-        s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+        move_first_artboard(&mut s, 3_899_850.0, -100.0);
         let e = s.place_read(read).expect_err("refused");
         assert!(e.to_string().contains("no art to place"), "gone: {gone}: {e}");
         let placed: usize = s.doc().unwrap().doc.layers.iter().filter_map(|l| l.children()).map(Vec::len).sum();
@@ -360,6 +367,34 @@ fn export_writes_a_plot_of_one_artboard_or_each() {
     assert_eq!(back["format"], "hpgl", "{back}");
     // One file holds one artboard.
     assert!(s.execute("document.export", &json!({"format": "hpgl", "artboards": [0, 1]})).is_err());
+}
+
+/// The export warns when a plot is empty or leaves art out, and says why. Art on another artboard is
+/// no reason to warn about a plot that draws lines.
+#[test]
+fn export_warns_about_an_empty_plot_and_about_art_it_leaves_out() {
+    let mut s = two_boards();
+    let export = |s: &mut Session, p: Value| -> Vec<String> {
+        let mut p = p;
+        p["format"] = json!("hpgl");
+        serde_json::from_value(s.execute("document.export", &p).unwrap()["warnings"].clone()).unwrap()
+    };
+    assert_eq!(export(&mut s, json!({})), Vec::<String>::new());
+    assert_eq!(export(&mut s, json!({"useArtboards": true})), Vec::<String>::new());
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    let on = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    s.execute("paint.setStroke", &json!({"ids": [on], "color": "#000000"})).unwrap();
+    assert_eq!(export(&mut s, json!({"useArtboards": true})), ["the plot of artboard 2 is empty: it leaves out art off the artboard"]);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 500, "width": 30, "height": 30})).unwrap();
+    assert_eq!(export(&mut s, json!({})), ["the plot leaves out art off the artboard"]);
+    let bare = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 30, "height": 30})).unwrap()["id"].clone();
+    s.execute("paint.setStroke", &json!({"ids": [bare], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [bare], "none": true})).unwrap();
+    s.execute("object.hide", &json!({"ids": [on]})).unwrap();
+    let all = "art off the artboard, hidden or non-printing art and art with no visible fill or stroke";
+    assert_eq!(export(&mut s, json!({"artboard": 0})), [format!("the plot of artboard 1 is empty: it leaves out {all}")]);
 }
 
 /// A plot read back opens with the same squares: as wide as the art drew them, a point at most
