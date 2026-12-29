@@ -306,7 +306,7 @@ fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
     peer.write_all(b"late\x03").unwrap();
     // The handshake: the late reply has arrived before it is discarded.
     let mut first = [0u8; 1];
-    stream.try_clone().unwrap().peek(&mut first).unwrap();
+    stream.peek(&mut first).unwrap();
     let mut port = NetworkPort { stream: Some(stream), _busy: Connected::claim(&[]).unwrap() };
     port.discard_input().unwrap();
     peer.write_all(b"now\x03").unwrap();
@@ -422,7 +422,7 @@ fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
 
 #[test]
 fn a_hard_link_to_a_file_in_use_is_refused() {
-    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-in-use-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
     std::fs::write(&path, b"").unwrap();

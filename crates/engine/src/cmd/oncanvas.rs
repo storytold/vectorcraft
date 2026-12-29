@@ -1,15 +1,17 @@
-//! The `drawn` param of the commands that edit points and segments: their coordinates and offsets
-//! are those of the canvas, where a blend can draw a key turned or away from where it is stored
-//! ([`vectorcraft_doc::hit::drawn_transform`]).
+//! The `drawn` param of the commands that edit points and segments or transform objects: their
+//! coordinates, offsets and matrices are those of the canvas, where a blend can draw a key turned
+//! or away from where it is stored ([`vectorcraft_doc::hit::drawn_transform`]).
 
-use craft_geom::{Affine, Point, Vec2};
+use std::borrow::Cow;
+
+use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{HeldKeys, drawn_transform};
+use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::live::{envelope_grid, warp_grid};
-use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Selection};
 
 use super::{finite_numbers, object_param, switch_or};
-use crate::{Result, Session};
+use crate::{DocState, Result, Session};
 
 /// How close a converted point has to come to a point the object has for it to be that point: the
 /// rounding of a turn and its inverse, far below what a drag can place.
@@ -21,6 +23,72 @@ pub(crate) fn stored_offset(doc: &Document, id: NodeId, d: Vec2) -> Vec2 {
     if m == Affine::IDENTITY { d } else { offset(m.inverse(), d) }
 }
 
+/// Offset `d` on the canvas as an offset of where an object is stored that `m`
+/// ([`drawn_transform`]) takes to where it is drawn. One within the rounding of a turn is none.
+pub(crate) fn stored_move(m: Affine, d: Vec2) -> Vec2 {
+    if m == Affine::IDENTITY {
+        d
+    } else if d.hypot() <= SAME {
+        Vec2::ZERO
+    } else {
+        offset(m.inverse(), d)
+    }
+}
+
+/// The transform `xf` of what the canvas shows of `id` as a transform of where it is stored. A move
+/// stays an exact move.
+pub(crate) fn stored_transform(doc: &Document, id: NodeId, xf: Affine) -> Affine {
+    stored_transform_in(drawn_transform(doc, id), xf)
+}
+
+pub(crate) fn stored_transform_in(m: Affine, xf: Affine) -> Affine {
+    if m == Affine::IDENTITY {
+        xf
+    } else if xf.with_translation(Vec2::ZERO) == Affine::IDENTITY {
+        Affine::translate(stored_move(m, xf.translation()))
+    } else {
+        m.inverse() * xf * m
+    }
+}
+
+/// Whether the transform params `p` give their matrix, origin and bounds on the canvas (`drawn`,
+/// which [`super::check_switches`] has checked).
+pub(crate) fn is_drawn(p: &Value) -> bool {
+    super::bool_or(p, "drawn", false)
+}
+
+/// Sets `drawn` in `p`, the params of a tool's preview `cmd` in the canvas's coordinates, when `cmd`
+/// takes it and a blend of `doc` draws one of the objects it edits away from where it is stored: those
+/// `p` names (`id` or `ids`), else those of `selection`, and the `id` of each item of a list of `p`.
+pub(crate) fn mark_drawn(cmd: &str, p: &mut Value, doc: &Document, selection: &Selection) {
+    if !super::find_command(cmd).is_some_and(|spec| super::plugin_call::takes_param(spec, "drawn")) {
+        return;
+    }
+    let Some(params) = p.as_object_mut().filter(|params| !params.contains_key("drawn")) else { return };
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
+    let mut edited: Vec<NodeId> = params.get("id").into_iter().chain(ids).filter_map(Value::as_u64).map(NodeId).collect();
+    if edited.is_empty() {
+        edited.extend(selection.objects.iter().chain(selection.anchors.keys()).copied());
+    }
+    let items = params.values().filter_map(Value::as_array).flatten().filter_map(|item| item.get("id"));
+    edited.extend(items.filter_map(Value::as_u64).map(NodeId));
+    if !drawn_transforms(doc, edited).is_empty() {
+        params.insert("drawn".into(), Value::Bool(true));
+    }
+}
+
+/// The active document for measuring the objects `ids` of a command with the params `p`: with
+/// [`is_drawn`], with those objects where the canvas shows them ([`drawn_document`]), and the
+/// selection too unless `p` names its objects.
+pub(crate) fn measured_doc<'a>(st: &'a DocState, p: &Value, ids: &[NodeId]) -> Cow<'a, Document> {
+    if !is_drawn(p) {
+        return Cow::Borrowed(&*st.doc);
+    }
+    let selected = st.selection.objects.iter().chain(st.selection.anchors.keys());
+    let selected = selected.filter(|_| p.get("ids").is_none_or(Value::is_null));
+    drawn_document(&st.doc, ids.iter().chain(selected).copied())
+}
+
 /// Offset `d` turned and scaled by `m`.
 fn offset(m: Affine, d: Vec2) -> Vec2 {
     (m.with_translation(Vec2::ZERO) * d.to_point()).to_vec2()
@@ -30,19 +98,24 @@ fn offset(m: Affine, d: Vec2) -> Vec2 {
 /// put where it is drawn already is then exactly where it is stored, and the edit changes nothing.
 fn settled(n: &Node, q: Point) -> Point {
     let near = |at: &Point| at.distance(q) <= SAME;
-    let on_path = || n.anchor_path().and_then(|path| path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).find(near));
+    let on_anchors = |path: &PathData| path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).find(near);
+    let on_path = || n.anchor_path().and_then(|path| on_anchors(&path));
     let on_grid = |m: &GradientMesh| m.points.iter().flat_map(|pt| std::iter::once(pt.p).chain(pt.handles.iter().map(|h| pt.p + *h))).find(near);
     let on_mesh = || match &n.kind {
         NodeKind::Mesh(m) => on_grid(m),
         NodeKind::Envelope { kind, .. } => match &**kind {
-            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles),
-            EnvelopeKind::Warp { .. } => warp_grid(n),
-            EnvelopeKind::TopObject { .. } => None,
-        }
-        .and_then(|m| on_grid(&m)),
+            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles).and_then(|m| on_grid(&m)),
+            EnvelopeKind::Warp { .. } => warp_grid(n).and_then(|m| on_grid(&m)),
+            EnvelopeKind::TopObject { path, .. } => on_anchors(path),
+        },
         _ => None,
     };
     on_path().or_else(on_mesh).unwrap_or(q)
+}
+
+/// Convert a drawn point to stored coordinates and preserve exact existing points.
+pub(super) fn stored_point(n: &Node, transform: Affine, point: Point) -> Point {
+    if transform == Affine::IDENTITY { point } else { settled(n, transform.inverse() * point) }
 }
 
 /// The points of `n` that the pieces of `path.quickPen`'s params `p` can end on, each where `m` draws
@@ -94,7 +167,7 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     let mut q = p.clone();
     let number = |key: &str| p.get(key).and_then(Value::as_f64);
     if let (Some(x), Some(y)) = (number("x"), number("y")) {
-        let at = settled(n, back * Point::new(x, y));
+        let at = stored_point(n, m, Point::new(x, y));
         (q["x"], q["y"]) = (json!(at.x), json!(at.y));
     }
     for key in ["in", "out", "at"] {
@@ -116,23 +189,37 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     holding(s, [id], |s| f(s, &q))
 }
 
-/// `p` with 0 for a `dx` or `dy` left out, for a command that reads them so: a turn makes it part of
-/// the other one.
-pub(crate) fn with_whole_offset(p: &Value) -> Value {
-    let mut q = p.clone();
-    if let Some(o) = q.as_object_mut() {
-        for key in ["dx", "dy"] {
-            o.entry(key).or_insert(json!(0.0));
-        }
-    }
-    q
-}
-
 /// Run `f`, the command `cmd`, with the params `p`, with the turned blend keys that hold the object
 /// `id` keeping their placement ([`holding`]): for an edit that takes no coordinates.
 pub(crate) fn keeping_turn(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
     let id = object_param(p, "id", cmd)?;
     holding(s, id, |s| f(s, p))
+}
+
+/// The way new art goes from where it is drawn on the canvas to where the container that takes it
+/// stores its contents ([`drawing_into`]).
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasArt(Affine);
+
+impl CanvasArt {
+    /// Takes `n`, drawn on the canvas, to where the container stores it, so that the canvas shows it
+    /// where it was drawn.
+    pub(crate) fn store(self, n: &mut Node) {
+        if self.0 != Affine::IDENTITY {
+            n.transform(self.0.inverse(), false);
+        }
+    }
+}
+
+/// Run `f`, an edit that puts new art drawn on the canvas into `container` (`None`: the art stays at
+/// the coordinates it has). `f` puts each new object through [`CanvasArt::store`] before it goes in.
+/// The turned blend keys that hold the container keep their placement ([`holding`]).
+pub(crate) fn drawing_into<T>(s: &mut Session, container: Option<NodeId>, f: impl FnOnce(&mut Session, CanvasArt) -> Result<T>) -> Result<T> {
+    let m = match container {
+        Some(id) => drawn_transform(&s.doc()?.doc, id),
+        None => Affine::IDENTITY,
+    };
+    holding(s, container, |s| f(s, CanvasArt(m)))
 }
 
 /// Run the edit `f` makes of the objects `ids` with the turned blend keys that hold them keeping

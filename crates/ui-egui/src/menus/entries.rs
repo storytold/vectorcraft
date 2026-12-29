@@ -1,7 +1,9 @@
 use craft::keymap::{Chord, CommandRef};
+use vectorcraft_ui_dialogs::menus::entries::UI_STEP_COMMANDS;
+pub use vectorcraft_ui_dialogs::menus::entries::{plays_from_window_menu, plays_in_app};
 
 use super::context::context_items;
-use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
+use super::labels::{display_label, dynamic_label, effect_item_label, listed_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
 use super::state::{command_shortcuts, shown_state};
 use super::tree::{Listed, menu_tree_named};
@@ -37,7 +39,10 @@ pub struct MenuEntry {
 pub fn menu_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
     let mut out = vec![];
     let chord = command_shortcuts(app);
-    for (title, items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+    for (title, mut items) in menu_tree_named(app.session.prefs.font_names_in_english, &Listed::of(app)) {
+        if title == "Edit" {
+            super::recorded::place(&mut items, super::recorded::rows(app));
+        }
         flatten(app, &chord, vec![title.to_string()], vec![crate::i18n::t(title).to_string()], &items, &mut out);
     }
     out
@@ -56,16 +61,39 @@ pub fn context_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
 pub struct InsertableItem {
     /// The menu title and the submenus that hold the item, as the tree names them in English.
     pub path: Vec<String>,
-    /// The item's label in the tree, in English.
+    /// The item's label in the tree, in English. The item that resets the current workspace is
+    /// [`RESET_WORKSPACE`], since its label in the menus names the workspace in use.
     pub label: String,
     pub command: String,
     /// The item's params; `{}` for an item that has none.
     pub params: Value,
 }
 
+/// The label of Window › Workspace › Reset as a step of an action, which resets the workspace that
+/// is current when it plays.
+const RESET_WORKSPACE: &str = "Reset Workspace";
+
+impl InsertableItem {
+    /// The menu path and label in `lang` (`Object › Group`). The item is named by its command or
+    /// effect id first, as its menu names it. The name of a proof setup, a workspace or a toolbar that
+    /// the user saved is shown as it is.
+    pub fn shown(&self, lang: crate::i18n::Lang) -> String {
+        let id = self.command.as_str();
+        let own_name = id == crate::dialogs::proof_setup::LOAD || (plays_from_window_menu(id) && super::shows_a_name(id, &self.label));
+        let label = if own_name {
+            self.label.clone()
+        } else if self.label == RESET_WORKSPACE {
+            crate::i18n::fmt(crate::i18n::tr(lang, "Reset {name}"), &[("name", crate::i18n::tr(lang, "Workspace"))])
+        } else {
+            effect_item_label(id, &self.params, lang).unwrap_or_else(|| crate::i18n::tr_id(lang, id, &self.label).to_string())
+        };
+        self.path.iter().map(|s| crate::i18n::tr(lang, s)).chain(std::iter::once(label.as_str())).collect::<Vec<_>>().join(" › ")
+    }
+}
+
 /// The menus whose items are not added to actions: the application menu, File (documents and
-/// files), Window (panels and workspaces) and Help.
-const NOT_INSERTED_MENUS: [&str; 4] = ["VectorCraft", "File", "Window", "Help"];
+/// files) and Help.
+const NOT_INSERTED_MENUS: [&str; 3] = ["VectorCraft", "File", "Help"];
 
 /// Commands whose menu items do more than run the command, which action playback does not do:
 /// Object › Image Trace › Make and Make and Expand trace off the UI thread with progress and Cancel
@@ -74,55 +102,51 @@ const NOT_INSERTED_MENUS: [&str; 4] = ["VectorCraft", "File", "Window", "Help"];
 /// dialog ([`crate::dialogs::find_replace::find_next`]).
 const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExpand", "object.pattern.make", "object.pattern.edit", "edit.findNext"];
 
-/// The View menu commands that the app runs itself, not the engine, and that can be steps of an
-/// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
-/// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
-/// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 31] = [
-    "view.outline",
-    "view.pixelPreview",
-    "view.trimView",
-    "view.presentation",
-    "view.screenMode",
-    "view.zoomIn",
-    "view.zoomOut",
-    "view.fitArtboard",
-    "view.fitAll",
-    "view.actualSize",
-    "view.rotate",
-    "view.rotateToSelection",
-    "view.rotateReset",
-    "view.edges",
-    "view.artboards",
-    "view.template",
-    "view.rulers",
-    "view.videoRulers",
-    "view.boundingBox",
-    "view.textThreads",
-    "view.gradientAnnotator",
-    "view.cornerWidget",
-    "view.livePaintGaps",
-    "view.curvatureComb",
-    "view.guides",
-    "view.smartGuides",
-    "view.grid",
-    "view.snapToGrid",
-    "view.snapToPixel",
-    "view.snapToPoint",
-    "view.snapToGlyph",
-];
-
-/// Whether a step that runs command `id` is a View menu command that the app runs itself
-/// ([`UI_STEP_COMMANDS`]). Action playback runs such a step on its own, as its menu item runs it,
-/// and not inside `command.batch`.
-pub fn plays_in_app(id: &str) -> bool {
-    UI_STEP_COMMANDS.contains(&id)
+/// The menu path and label, in `lang`, of the View or Window menu item that a step running `id` with
+/// `p` stands for ([`plays_in_app`]); the command's own label for params that no item has, and `None`
+/// for any other command. `one_list` is whether the Window menu lists all panels in one list
+/// ([`Listed::panels_in_one_list`]).
+pub fn app_step_label(lang: crate::i18n::Lang, one_list: bool, id: &str, p: &Value) -> Option<String> {
+    type Items = std::collections::HashMap<String, Vec<InsertableItem>>;
+    /// The items by command id. The saved workspaces and toolbars, which the user can rename, are
+    /// not among them.
+    fn items_with(one_list: bool) -> Items {
+        let mut items = Items::new();
+        for item in insertable_items(true, &Listed { panels_in_one_list: one_list, ..Listed::default() }) {
+            if plays_in_app(&item.command) {
+                items.entry(item.command.clone()).or_default().push(item);
+            }
+        }
+        items
+    }
+    static GROUPED: std::sync::LazyLock<Items> = std::sync::LazyLock::new(|| items_with(false));
+    static ONE_LIST: std::sync::LazyLock<Items> = std::sync::LazyLock::new(|| items_with(true));
+    if !plays_in_app(id) {
+        return None;
+    }
+    // A step with no params plays with `{}`.
+    let stands_for = |item: &&InsertableItem| item.params == *p || (p.is_null() && item.params.as_object().is_some_and(serde_json::Map::is_empty));
+    let items = if one_list { &ONE_LIST } else { &GROUPED };
+    if let Some(item) = items.get(id).and_then(|items| items.iter().find(stands_for)) {
+        return Some(item.shown(lang));
+    }
+    let menu = match id {
+        "window.workspace" => Some("Workspace"),
+        "window.toolbar.custom" => Some("Toolbars"),
+        _ => None,
+    };
+    if let (Some(menu), Some(name)) = (menu, p.get("name").and_then(Value::as_str)) {
+        let path = vec!["Window".to_string(), menu.to_string()];
+        return Some(InsertableItem { path, label: name.to_string(), command: id.to_string(), params: Value::Null }.shown(lang));
+    }
+    super::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| crate::i18n::tr_id(lang, id, c.1).to_string())
 }
 
 /// Whether the item labeled `label` in menu `title`, which runs command `id` with `p`, can be a step
 /// of an action. It can when it runs an engine command, which action playback runs as the menu
-/// does, or is a View menu item that the app runs itself ([`plays_in_app`]); its label does not end
-/// with "…", the mark of an item that asks for values first; it is not in a menu of
+/// does, or is a View or Window menu item that the app runs itself ([`plays_in_app`]); its label does not end
+/// with "…", the mark of an item that asks for values first, unless it is the name of a saved
+/// workspace or toolbar; it is not in a menu of
 /// [`NOT_INSERTED_MENUS`]; and it is not Undo, Redo, a Paste, an item that stands for a saved
 /// selection, a saved view or a recent font, a plug-in's item, an action's own command or another
 /// item of [`MENU_ONLY_COMMANDS`]. An Object › Align item can be a step: inserting it adds the Align
@@ -130,11 +154,19 @@ pub fn plays_in_app(id: &str) -> bool {
 /// ([`crate::panels::align::with_align_to`]).
 pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
     use super::slots::{RECENT_FONT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
-    (vectorcraft_engine::find_command(id).is_some() || (title == "View" && plays_in_app(id)))
-        && !label.ends_with('…')
+    let in_app = match title {
+        "View" => UI_STEP_COMMANDS.contains(&id) || super::smart_guides::option(id).is_some(),
+        "Window" => plays_from_window_menu(id),
+        _ => false,
+    };
+    // A workspace or toolbar the user named can end with "…" too.
+    let own_name = plays_from_window_menu(id) && super::shows_a_name(id, label);
+    (vectorcraft_engine::find_command(id).is_some() || in_app)
+        && (own_name || !label.ends_with('…'))
         && !NOT_INSERTED_MENUS.contains(&title)
         && !matches!(id, "edit.undo" | "edit.redo" | "command.batch")
         && !MENU_ONLY_COMMANDS.contains(&id)
+        && !super::snapping_presets::is_status(id, p)
         && !id.starts_with("edit.paste")
         && !id.starts_with("prefs.")
         && !id.starts_with("action.")
@@ -158,7 +190,7 @@ pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableI
                     if insertable(title, &it.label, id, &it.command.params) {
                         out.push(InsertableItem {
                             path: path.clone(),
-                            label: it.label.clone(),
+                            label: if id == "window.workspace.reset" { RESET_WORKSPACE.to_string() } else { it.label.clone() },
                             command: id.to_string(),
                             params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
                         });
@@ -220,10 +252,7 @@ pub(super) fn flatten(
                     command: Some(id.to_string()),
                     params: p.clone(),
                     enabled,
-                    shortcut: item_shortcut_in(chord, id, p)
-                        .or_else(|| chord(&crate::keymap::command_of(id)))
-                        .map(|c| c.to_string())
-                        .unwrap_or_default(),
+                    shortcut: listed_shortcut_in(chord, id, p).map(|c| c.to_string()).unwrap_or_default(),
                     shown_path: shown.clone(),
                 })
             }

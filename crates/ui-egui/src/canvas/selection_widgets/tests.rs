@@ -129,6 +129,7 @@ fn mirror_axis_tracks_selection_options_and_view_without_editing_art() {
     let revision = app.session.active().unwrap().revision;
     let l = layout(&mut app, ALL);
     let (ends, centre) = l.mirror.unwrap();
+    // test-lint: allow all-unguarded an axis always has two ends
     assert!(ends.iter().all(|e| e.distance(centre) > 10.0));
     app.view_mut().unwrap().zoom *= 2.0;
     let zoomed = layout(&mut app, ALL).mirror.unwrap();
@@ -616,6 +617,61 @@ fn escape_cancels_a_repeater_handle_preview_without_an_undo_step() {
     assert!(held.is_none());
     assert_eq!(app.session.active().unwrap().doc, before);
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn shift_on_the_repeater_spacing_handle_changes_both_spacings_in_one_undo_step() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({"extentW": 10, "extentH": 10, "spaceX": 10, "spaceY": 4})).unwrap();
+    let steps = app.session.active().unwrap().history.undo.len();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let shift = Mods { shift: true, ..Mods::default() };
+    let spacings = |app: &mut VectorcraftApp| {
+        let info = app.session.execute("object.repeater.info", &json!({})).unwrap();
+        [info["repeaters"][0]["spaceX"].clone(), info["repeaters"][0]["spaceY"].clone()]
+    };
+    let mut held = None;
+    let to = at + DocVec::new(5.0, 0.0);
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(to), Mods::default());
+    assert_eq!(spacings(&mut app), [json!(20.0), json!(4.0)]);
+    // Shift goes down with the pointer still: the next pass of the held drag reads it.
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(to), shift);
+    assert_eq!(spacings(&mut app), [json!(20.0), json!(14.0)]);
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Release(to), shift);
+    assert!(held.is_none());
+    assert_eq!(spacings(&mut app), [json!(20.0), json!(14.0)]);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(spacings(&mut app), [json!(10.0), json!(4.0)]);
+}
+
+#[test]
+fn a_repeater_spacing_release_uses_the_shift_state_of_the_release() {
+    let none = Mods::default();
+    let shift = Mods { shift: true, ..none };
+    for (moved, released, space_y) in [(none, shift, 14.0), (shift, none, 4.0)] {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({"extentW": 10, "extentH": 10, "spaceX": 10, "spaceY": 4})).unwrap();
+        let info = app.view_info();
+        let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+        let to = at + DocVec::new(5.0, 0.0);
+        let mut held = None;
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), none);
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(to), moved);
+        // Shift changes in the pass of the release, where the pointer already was.
+        advance(&mut app, &mut held, Widget::Repeater, Gesture::Release(to), released);
+        let info = app.session.execute("object.repeater.info", &json!({})).unwrap();
+        assert_eq!(info["repeaters"][0]["spaceX"], json!(20.0));
+        assert_eq!(info["repeaters"][0]["spaceY"], json!(space_y), "moved {moved:?}, released {released:?}");
+    }
 }
 
 #[test]

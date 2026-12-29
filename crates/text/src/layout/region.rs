@@ -57,6 +57,22 @@ fn polygons(path: &BezPath) -> Option<Vec<Vec<Point>>> {
     Some(polys)
 }
 
+/// Do `polys` fill their bounding box `bbox`, as one polygon?
+fn is_rectangle(polys: &[Vec<Point>], bbox: Rect) -> bool {
+    polys.len() == 1 && {
+        let area = polys[0].iter().zip(polys[0].iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>().abs() * 0.5;
+        (area - bbox.area()).abs() <= bbox.area() * 1e-6 + 1e-9
+    }
+}
+
+/// Whether area type uses the shape of its frame to measure line widths.
+pub fn uses_shaped_frame(t: &vectorcraft_doc::TextObject) -> bool {
+    let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return false };
+    let path = frame.to_bezpath();
+    let path = if t.vertical { super::vertical::QUARTER_TURN.inverse() * path } else { path };
+    polygons(&path).is_some_and(|polys| !polys.is_empty() && !is_rectangle(&polys, path.bounding_box()))
+}
+
 /// Inside intervals (even-odd) of the horizontal line at `y` through `polys`.
 fn poly_intervals(polys: &[Vec<Point>], y: f64) -> Vec<(f64, f64)> {
     let mut xs = Vec::new();
@@ -940,10 +956,7 @@ impl Region {
         let mut union_budget = MAX_INVERT_WRAP_WORK;
         let wraps: std::sync::Arc<[FlatWrap]> = wrap.iter().flat_map(|w| flat_wrap(w, &mut union_budget)).collect();
         let bbox = path.bounding_box();
-        let rect = polys.len() == 1 && {
-            let area: f64 = polys[0].iter().zip(polys[0].iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>().abs() * 0.5;
-            (area - bbox.area()).abs() <= bbox.area() * 1e-6 + 1e-9
-        };
+        let rect = is_rectangle(&polys, bbox);
         let max = vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS;
         let (rows, cols) = (opts.rows.clamp(1, max), opts.columns.clamp(1, max));
         let gutter = opts.gutter.max(0.0);
@@ -1664,6 +1677,7 @@ fn intervals_intersect_as_every_pair_of_them_does() {
         for b in &lists {
             let got = intersect_intervals(a, b);
             assert_eq!(got, intersect_every_pair(a, b), "{a:?} ∩ {b:?}");
+            // test-lint: allow all-unguarded two lists that share nothing have no intervals; the line above checks them
             assert!(got.iter().all(|(x, y)| y > x) && got.windows(2).all(|w| w[0].1 <= w[1].0), "{got:?}");
         }
     }

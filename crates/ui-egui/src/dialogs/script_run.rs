@@ -54,21 +54,28 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use vectorcraft_ui_dialogs::script_run::close_question;
+pub(crate) use vectorcraft_ui_dialogs::script_run::{CloseQuestion, forget, with_host};
 
+use craft::behavior::ColumnWidth;
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
 use craft::keymap::Key;
+use craft::text::segment::{Options, emergency_breaks, line_breaks};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Outcome as _, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Gap, Outcome as _, Props as _, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::{
     DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, HeldOk, Prompt, PromptAnswer, PromptChoice, StackDialog, StandardPrompt, dialog_id,
 };
 use craft::ui::display::Text;
-use craft::ui::layout_components::Stack;
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Stack};
+use craft::ui::runtime::env::Env;
 use craft::ui::runtime::keys;
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::{Span, StyleCx, TypeRole};
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -88,8 +95,7 @@ use crate::file_asks::{self, Owner};
 pub const KIND: &str = "scriptRun";
 /// The dialog kind of the question a run asks when it has added a great deal.
 pub const GROWTH_KIND: &str = "scriptGrowth";
-/// The dialog kind of the question quitting asks while a script runs.
-pub const CLOSE_KIND: &str = "scriptClose";
+pub use vectorcraft_ui_dialogs::script_run::CLOSE_KIND;
 /// The dialog kind of a script's `alert`, `confirm` and `prompt`.
 pub const NOTICE_KIND: &str = "scriptDialog";
 /// The dialog kind of a script's file dialogs.
@@ -156,15 +162,15 @@ impl StackDialog for RunQuestion {
     fn preview_color(&mut self, key: &str, color: Option<craft::theme::Srgba>) {
         self.0.preview_color(key, color);
     }
+
+    fn drawn_colors(&mut self, drawn: Option<craft::ui::dialog::DrawnColors>) {
+        self.0.drawn_colors(drawn);
+    }
 }
 
 /// The question a run asks when it has added a great deal.
 pub(crate) struct GrowthQuestion(pub(crate) StandardPrompt);
 crate::dialogs::confirm::wrapped_dialog!(GrowthQuestion, StandardPrompt, GROWTH_KIND);
-
-/// The question quitting asks while a script runs.
-pub(crate) struct CloseQuestion(pub(crate) StandardPrompt);
-crate::dialogs::confirm::wrapped_dialog!(CloseQuestion, StandardPrompt, CLOSE_KIND);
 
 /// The tag of the warning: the params `script.run` takes once the warning is answered, and the
 /// parts of `script.check`'s report the warning lists ([`reaches`]).
@@ -348,6 +354,8 @@ impl StackDialog for ScriptNotice {
         Some(fields)
     }
 
+    super::batch::sets_all_or_none!(value, answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "value" if self.kind == "prompt" => {
@@ -463,7 +471,15 @@ impl StackDialog for ScriptFiles {
             if Button::new(tl!("Choose…")).show(ui).response().clicked() {
                 *choose = true;
             }
-            let rows = |ui: &mut Ui| paths.iter().for_each(|path| drop(Text::new(shown_text(path, false)).show(ui)));
+            let rows = |ui: &mut Ui| {
+                let width = ui.available_width();
+                let env = Env::of(ui);
+                let ctx = ui.ctx().clone();
+                let style = StyleCx::of_env(&ctx, &env);
+                for path in paths {
+                    name_text(path, width, &style).show(ui);
+                }
+            };
             if paths.len() > 1 {
                 Stack::new()
                     .label(tl!("Picked files"))
@@ -495,6 +511,8 @@ impl StackDialog for ScriptFiles {
         }))
     }
 
+    super::batch::sets_all_or_none!(answer);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "answer" {
             return Err(FieldRefusal::Unknown.message(field));
@@ -516,12 +534,6 @@ fn picker_request(kind: &PickerKind) -> &'static str {
         PickerKind::Save => tl!("The script asks to read and write a file you choose."),
         PickerKind::Folder => tl!("The script asks to read and write a folder you choose, with everything in it."),
     }
-}
-
-/// Runs `f` on the window's dialog host; `None` without a window, where nothing can be asked.
-pub(crate) fn with_host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost, &egui::Context) -> R) -> Option<R> {
-    let ctx = app.ui_ctx.clone()?;
-    Some(app.dialogs()?.with(|host| f(host, &ctx)))
 }
 
 /// Whether the question asked on quitting with a script running is open.
@@ -555,34 +567,13 @@ pub(crate) fn can_ask(app: &VectorcraftApp) -> bool {
 }
 
 /// Opens `dialog` over the script's ScriptUI dialog when that is the top dialog, so the ScriptUI
-/// dialog keeps its queued events and typed text under it; otherwise over nothing.
-fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) {
+/// dialog keeps its queued events and typed text under it; otherwise over nothing. → its id, or
+/// `None` without a window.
+pub(crate) fn open_over_window<D: StackDialog>(app: &VectorcraftApp, dialog: D) -> Option<DialogId> {
     with_host(app, |host, _| match host.get::<ScriptWindow>().map(StackDialog::id).filter(|id| host.stack().is_top(*id)) {
-        Some(parent) => {
-            host.open_child(dialog, parent);
-        }
-        None => {
-            host.open(dialog);
-        }
-    });
-}
-
-/// Closes the open `D` the run no longer waits at, and drops its result: only answers the person
-/// or automation gave reach [`pump`]. A quit question asked over it stays, now over nothing, so
-/// its Cancel does not show the dialog again.
-pub(crate) fn forget<D: StackDialog>(app: &VectorcraftApp) {
-    with_host(app, |host, ctx| {
-        if !host.is_open::<D>() {
-            return;
-        }
-        let asking = host.is_open::<CloseQuestion>();
-        host.cancel::<D>(ctx);
-        let _ = host.take::<D>();
-        if asking {
-            let _ = host.take::<CloseQuestion>();
-            host.open(close_question());
-        }
-    });
+        Some(parent) => host.open_child(dialog, parent),
+        None => host.open(dialog),
+    })
 }
 
 /// [`forget`] for the Color Picker a script's `app.showColorPicker` opened.
@@ -748,15 +739,6 @@ fn growth_question() -> GrowthQuestion {
             .title(tl!("A Script Is Running"))
             .button(PromptChoice::Proceed, tl!("Continue"))
             .button(PromptChoice::Cancel, tl!("Stop")),
-    )
-}
-
-fn close_question() -> CloseQuestion {
-    CloseQuestion(
-        StandardPrompt::custom(tl!("Stop the script and undo what it did? Then quit again."))
-            .title(tl!("A Script Is Running"))
-            .button(PromptChoice::Proceed, tl!("Stop"))
-            .button(PromptChoice::Cancel, tl!("Cancel")),
     )
 }
 
@@ -1058,21 +1040,55 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
-/// canvas has the keyboard it waits, and a later poll opens it. A script's palettes stay open beside
-/// the question.
+/// canvas has the keyboard it waits, and a later poll opens it, or [`ask_print_over_text`]. A script's
+/// palettes stay open beside the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
+    // A hidden window draws no pass, and its canvas takes no keys.
+    let hidden = app.ui_ctx.as_ref().is_some_and(|ctx| app.viewport_hidden(ctx));
+    if !app.session.tool_wants_text() || (hidden && app.session.script_left_text()) {
+        open_print_question(app);
+    }
+}
+
+/// [`ask_print`] while the tool edits text as the run left it, which is not being typed. The app calls
+/// this at the end of a pass: the text has taken the pass's keys and clicks by then, in a floating
+/// document window too, and text they changed is being typed. After a pass with keys or clicks the next
+/// one asks, so that a popup a click opened blocks the question. While a pointer button is held none asks.
+pub(crate) fn ask_print_over_text(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    use egui::Event;
+    if !app.session.tool_wants_text() || !app.session.script_left_text() || !app.session.script_prints_waiting() {
+        return;
+    }
+    let used = |e: &Event| {
+        matches!(e, Event::Copy | Event::Cut | Event::Paste(_) | Event::Text(_) | Event::Key { .. } | Event::PointerButton { .. } | Event::Ime(_))
+    };
+    if ctx.input(|i| i.events.iter().any(used)) {
+        ctx.request_repaint();
+        return;
+    }
+    // A press goes on until its button is released, so that the click ends where it began. The release
+    // is a click that the next pass comes after.
+    if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    open_print_question(app);
+}
+
+fn open_print_question(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
     let blocked = app.asking_dialog_open() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false);
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
-    let typing = app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) || app.session.tool_wants_text();
-    if typing {
+    if app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) {
         return;
     }
     let dialog = ScriptPrint::new(app.session.script_prints());
-    with_host(app, |host, _| host.open(dialog));
+    with_host(app, |host, ctx| {
+        host.open(dialog);
+        ctx.request_repaint();
+    });
 }
 
 /// One job as the print question lists it.
@@ -1086,6 +1102,84 @@ struct PrintRow {
 /// What the print question answers with: whether Print was clicked.
 pub(crate) struct PrintAnswer {
     pub(crate) print: bool,
+}
+
+/// The most width of the print question's list, in control heights.
+const PRINT_LIST: f32 = 22.0;
+
+/// Document and Printer share the width that Pages leaves, also when a name in them has a longer word.
+const PRINT_COLUMNS: &[ColumnWidth] = &[ColumnWidth::fill(1.0).giving_way(), ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content];
+
+/// The print question's list of `jobs`, which scrolls when it is long.
+fn print_jobs(ui: &mut Ui, jobs: &[PrintRow]) {
+    egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
+        ui.set_max_width(ui.available_width().min(PRINT_LIST * Env::of(ui).tokens.size.control.md));
+        Grid::new(PRINT_COLUMNS).gap(Gap::Row).cells(CellAlign::Top).fill_width().show(ui, |ui, _| {
+            for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
+                Text::new(head).show(ui);
+            }
+            for job in jobs {
+                name_cell(ui, &job.document);
+                name_cell(ui, &job.printer);
+                Text::new(job.pages.to_string()).show(ui);
+            }
+        });
+    });
+}
+
+/// A grid cell with `name` as [`name_text`] fits it to the cell's width.
+fn name_cell(ui: &mut Ui, name: &str) {
+    Stack::new().fill_width().show(ui, |ui, _| {
+        let (env, ctx) = (Env::of(ui), ui.ctx().clone());
+        name_text(name, ui.available_width(), &StyleCx::of_env(&ctx, &env)).show(ui);
+    });
+}
+
+/// Text fitted to `width` with the original name exposed to assistive technology.
+fn name_text(name: &str, width: f32, style: &StyleCx<'_>) -> Text {
+    let name = shown_text(name, false);
+    let wrapped = wrap_name(&name, width, |word| style.text_width(TypeRole::Body, word));
+    if wrapped == name { Text::new(name) } else { Text::styled(vec![Span::new(wrapped)]).label(name) }
+}
+
+/// Explicit breaks inside overlong words make Text measure all the lines it will paint. A line ends at its last
+/// line-break opportunity, and between two grapheme clusters where it has none.
+fn wrap_name(name: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
+    let mut wrapped = String::with_capacity(name.len());
+    for part in name.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end_matches(char::is_whitespace);
+        let mut start = 0;
+        if !word.is_empty() && measure(word) > width {
+            let mut breaks = emergency_breaks(word, 0..word.len());
+            breaks.push(word.len());
+            let mut ends = breaks.as_slice();
+            let lines = line_breaks(word, &Options::default());
+            while !ends.is_empty() {
+                let fits = |&end: &usize| measure(&word[start..end]) <= width;
+                // Doubling the probe bounds the search without measuring distant prefixes on short lines.
+                let mut probe = 1;
+                while probe < ends.len() && fits(&ends[probe - 1]) {
+                    probe *= 2;
+                }
+                let lower = probe / 2;
+                let count = (lower + ends[lower..probe.min(ends.len())].partition_point(fits)).max(1);
+                let mut end = ends[count - 1];
+                if count < ends.len()
+                    && let Some(before) = lines[..lines.partition_point(|line| line.offset <= end)].last().filter(|line| line.offset > start)
+                {
+                    end = before.offset;
+                }
+                ends = &ends[ends.partition_point(|&at| at <= end)..];
+                if !ends.is_empty() {
+                    wrapped.push_str(&word[start..end]);
+                    wrapped.push('\n');
+                    start = end;
+                }
+            }
+        }
+        wrapped.push_str(&part[start..]);
+    }
+    wrapped
 }
 
 /// The question before the jobs a script prepared for a printer are sent. It lists the jobs as they
@@ -1136,22 +1230,7 @@ impl StackDialog for ScriptPrint {
         let prompt =
             Prompt::new(tl!("Print"), tl!("The script asks to print these jobs. Its changes to the documents are kept whether or not you print."))
                 .answers(buttons)
-                .extras(move |ui| {
-                    egui::ScrollArea::vertical().id_salt("script-print-jobs").max_height(200.0).show(ui, |ui| {
-                        egui::Grid::new("script-print-jobs").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
-                            for head in [tl!("Document"), tl!("Printer"), tl!("Pages")] {
-                                Text::new(head).show(ui);
-                            }
-                            ui.end_row();
-                            for job in jobs {
-                                Text::new(shown_text(&job.document, false)).show(ui);
-                                Text::new(shown_text(&job.printer, false)).show(ui);
-                                Text::new(job.pages.to_string()).show(ui);
-                                ui.end_row();
-                            }
-                        });
-                    });
-                });
+                .extras(move |ui| print_jobs(ui, jobs));
         match prompt.show(ui).picked? {
             0 if wait <= 0.0 && !enter => Some(DialogResult::Ok(PrintAnswer { print: true })),
             0 => None,
@@ -1168,6 +1247,8 @@ impl StackDialog for ScriptPrint {
         let jobs: Vec<Value> = self.jobs.iter().map(|j| json!({"document": j.document, "printer": j.printer, "pages": j.pages})).collect();
         Some(json!({ "jobs": jobs, "answer": self.answer }))
     }
+
+    super::batch::sets_all_or_none!(answer);
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "answer" {
@@ -1216,11 +1297,11 @@ mod tests {
     use vectorcraft_engine::script::DialogKind;
     use vectorcraft_engine::script::dom::preferences::WARNING_OFF_QUESTION;
 
-    #[test]
-    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
-        let d = ScriptDialog {
+    /// A script's confirm that asks `message`.
+    fn confirm(message: &str) -> ScriptDialog {
+        ScriptDialog {
             kind: DialogKind::Confirm,
-            message: WARNING_OFF_QUESTION.into(),
+            message: message.into(),
             title: None,
             error_icon: false,
             no_as_default: true,
@@ -1228,7 +1309,99 @@ mod tests {
             color: None,
             cmyk_document: false,
             profiles: (None, None),
+            picker_document: None,
+        }
+    }
+
+    #[test]
+    fn only_overlong_words_break_and_clusters_stay_whole() {
+        for (name, width, wrapped) in [
+            ("Autumn_cover.vcraft", 19.0, "Autumn_cover.vcraft"),
+            ("Autumn cover", 6.0, "Autumn cover"),
+            ("المطبوعات", 9.0, "المطبوعات"),
+            ("Short abcdefghij end", 5.0, "Short abcde\nfghij end"),
+            ("abe\u{301}cd", 3.0, "ab\ne\u{301}c\nd"),
+            ("a\u{0915}\u{094D}\u{0937}b", 3.0, "a\n\u{0915}\u{094D}\u{0937}\nb"),
+            ("e\u{301}x", 1.0, "e\u{301}\nx"),
+            ("日本語。印刷", 3.0, "日本\n語。印\n刷"),
+            ("", 3.0, ""),
+        ] {
+            assert_eq!(wrap_name(name, width, |word| word.chars().count() as f32), wrapped, "{name}");
+        }
+
+        let invisible = "\u{200b}".repeat(4096);
+        let measurements = std::cell::Cell::new(0);
+        let wrapped = wrap_name(&format!("a{invisible}b"), 1.0, |word| {
+            measurements.set(measurements.get() + 1);
+            word.chars().filter(|&ch| ch != '\u{200b}').count() as f32
+        });
+        assert_eq!(wrapped, format!("a{invisible}\nb"));
+        assert!(measurements.get() < 64, "{} width measurements", measurements.get());
+    }
+
+    #[test]
+    fn a_long_print_job_name_wraps_inside_its_column_in_a_narrow_window() {
+        let jobs = [
+            PrintRow { document: "WideDocumentName".repeat(4), printer: "Office".into(), pages: 17 },
+            PrintRow { document: "Proof".into(), printer: "Studio".into(), pages: 3 },
+        ];
+        let ctx = crate::testing::ui_context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 400.0));
+        let mut gap = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            gap = Gap::Row.points(ui);
+            print_jobs(ui, &jobs);
+        });
+        out.textures_delta.clear();
+        let shapes = crate::testing::labels::painted_shapes(&out.shapes);
+        let text = |label: &str| {
+            shapes
+                .iter()
+                .find_map(|&(shape, transform, clip)| match shape {
+                    egui::Shape::Text(t) if t.galley.text().chars().filter(|&ch| ch != '\n').eq(label.chars()) => {
+                        Some((transform * t.galley.rect.translate(t.pos.to_vec2()), clip, t.galley.rows.len()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing print list text: {label}"))
         };
+
+        let (document, _, lines) = text(&jobs[0].document);
+        let (printer, _, _) = text(&jobs[0].printer);
+        assert!(lines > 1);
+        assert!(document.left() >= screen.left());
+        assert!(document.right() <= printer.left() - gap, "{document:?} exceeds the column before {printer:?}");
+        for job in &jobs {
+            let (pages, clip, _) = text(&job.pages.to_string());
+            assert!(pages.left() > printer.right());
+            assert!(screen.contains_rect(pages) && clip.contains_rect(pages), "{pages:?} outside the visible list");
+        }
+        let (next_document, _, _) = text(&jobs[1].document);
+        assert!(next_document.top() > document.bottom());
+    }
+
+    /// A refused batch leaves each of the script dialogs without an answer.
+    #[test]
+    fn a_refused_batch_leaves_no_answer() {
+        let batch = |answer: &str| [("answer", json!(answer)), ("noSuchField", json!(1))];
+        let mut notice = ScriptNotice::new(&confirm("Continue?"), false);
+        crate::dialogs::batch::refused(&mut notice, &batch("yes"));
+        assert_eq!(notice.answer, None);
+
+        let picker =
+            ScriptPicker { kind: PickerKind::Open, prompt: String::new(), multiple: false, start: None, filters: Vec::new(), can_always: false };
+        let mut files = ScriptFiles::new(picker);
+        crate::dialogs::batch::refused(&mut files, &batch("deny"));
+        assert_eq!(files.answer, None);
+
+        let mut print = ScriptPrint::new(&[]);
+        crate::dialogs::batch::refused(&mut print, &batch("cancel"));
+        assert_eq!(print.answer, None);
+    }
+
+    #[test]
+    fn automation_answers_yes_by_the_confirm_origin_not_its_text() {
+        let d = confirm(WARNING_OFF_QUESTION);
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.
         let mut script = ScriptNotice::new(&d, false);

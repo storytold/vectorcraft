@@ -166,7 +166,7 @@ fn anchor(h: &Host, item: Item, r: Option<Rect>, name: &str) -> std::result::Res
 }
 
 /// The matrix `m` (Y up) as it acts on the page (Y down), about `o`.
-fn on_page(m: Matrix, o: Point) -> Affine {
+pub(super) fn on_page(m: Matrix, o: Point) -> Affine {
     let [a, b, c, d, tx, ty] = m;
     let (b, c, ty) = (0.0 - b, 0.0 - c, 0.0 - ty);
     if [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] {
@@ -215,9 +215,9 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
         let hidden = line.as_ref().is_none_or(|a| a.iter().chain(std::iter::once(&item.id)).any(|i| d.node(*i).is_none_or(|n| !n.visible)));
         let (mut uses, mut clipped) = (false, false);
         if let Some(n) = d.node(item.id) {
+            uses = vectorcraft_doc::pattern::uses_pattern_with_linked_masks(n);
             n.walk(&mut |c| {
                 locked |= c.locked;
-                uses |= vectorcraft_doc::pattern::uses_pattern(c, None);
                 // A Shaper group's original shapes and an Image Trace object's source image are
                 // left out of its bounds too.
                 clipped |=
@@ -308,13 +308,7 @@ pub(super) fn translate(h: &Host, a: &[Data]) -> Answer {
     if let Err(e) = limit {
         let moves = opts.objects
             || opts.patterns
-                && with_doc(h, item.doc, |_, st| {
-                    st.doc.node(item.id).is_some_and(|n| {
-                        let mut uses = false;
-                        n.walk(&mut |c| uses |= vectorcraft_doc::pattern::uses_pattern(c, None));
-                        uses
-                    })
-                });
+                && with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(vectorcraft_doc::pattern::uses_pattern_with_linked_masks));
         if moves {
             return Err(e);
         }

@@ -4,6 +4,7 @@ use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, SymbolRegistration};
+use vectorcraft_engine::cmd::{REPEATER_BOUNDARY_KINDS, can_make_repeater};
 use vectorcraft_engine::{Prefs, Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -241,7 +242,6 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     select(&mut s, &[boundary, art]);
     s.execute("object.repeater.make", &json!({ "distorted": true })).unwrap();
     // With each: how often the export warns when the Repeater fits in the allowance, and when not.
-    // The legacy .ai writer doesn't bake, so it writes every distorted Repeater undistorted.
     // Flattening for EPS draws a live one with its distortion; the editing data doesn't.
     let mut wrong = vec![];
     for (params, fits, live) in [
@@ -249,7 +249,7 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
         (json!({ "format": "pdf" }), 0, 1),
         (json!({ "format": "ai" }), 0, 1),
         (json!({ "format": "ai", "pdfCompatible": false }), 0, 1),
-        (json!({ "format": "ai", "aiVersion": "7" }), 1, 1),
+        (json!({ "format": "ai", "aiVersion": "7" }), 0, 1),
         (json!({ "format": "eps" }), 0, 0),
         (json!({ "format": "eps", "editableEps": true }), 0, 1),
         (json!({ "format": "dxf" }), 0, 1),
@@ -275,8 +275,8 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     if got != (0, 1) {
         wrong.push(format!("the EPS writer: {got:?}, not (0, 1)"));
     }
-    // Baking leaves the art of a placed document as it is, so its Repeater stays live in every file.
-    // As the art of an opacity mask or a pattern tile, it counts in the files that hold those.
+    // The Repeater in the art of a placed document is baked too when it fits, but not one in an opacity
+    // mask or a pattern tile there. These count in the files that hold masks or patterns.
     let (mut masked, mut tiled) = (Document::clone(&doc), Document::clone(&doc));
     let layer = doc.default_layer().unwrap();
     let repeater = doc.node(layer).unwrap().children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Repeat(_))).unwrap().clone();
@@ -293,11 +293,14 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
     let mut clear = Document::clone(&doc);
     clear.node_mut(repeater.id).unwrap().opacity = 0.0;
     let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
-    for (what, doc, without) in [
-        ("a placed document", &*doc, &[][..]),
-        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..]),
-        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
-        ("art at 0% opacity in a placed document", &clear, &["ai7", "hpgl"][..]),
+    // With each: the files that don't warn when the Repeater does not fit in the allowance, and
+    // whether it is baked when it does.
+    for (what, doc, without, bakes) in [
+        ("a placed document", &*doc, &[][..], true),
+        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..], false),
+        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..], false),
+        // These formats hold no opacity, so their writers leave the art out.
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..], true),
     ] {
         std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
         let mut s = session();
@@ -313,14 +316,109 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
                 "eps" => json!({ "format": "eps", "editableEps": true }),
                 _ => json!({ "format": format }),
             };
-            let out = s.execute("document.export", &params).unwrap();
-            let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
-            let expected = usize::from(!without.contains(&format));
-            if warned != expected {
-                wrong.push(format!("{format}, in {what}: {warned}, not {expected}"));
+            let mut warned = || {
+                let out = s.execute("document.export", &params).unwrap();
+                out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count()
+            };
+            let got = (warned(), with_repeater_allowance(0, &mut warned));
+            let live = usize::from(!without.contains(&format));
+            // The legacy .ai writer doesn't bake the art of placed documents.
+            let expected = (if bakes && format != "ai7" { 0 } else { live }, live);
+            if got != expected {
+                wrong.push(format!("{format}, in {what}: {got:?}, not {expected:?}"));
             }
         }
         std::fs::remove_file(&path).unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A live object can hold a distorted Repeater in art that a writer bakes first, leaves out, cuts off
+/// or paints over: that Repeater is not written without its distortion, so the export doesn't warn.
+/// Where the same art is written, it does.
+#[test]
+fn exports_warn_of_a_live_distorted_repeater_only_where_they_write_it() {
+    use vectorcraft_doc::repeater::{BackdropMode, BoundaryDistortion};
+    use vectorcraft_doc::{Appearance, Effect, RepeatSpec, Symbol, TextObject};
+    use vectorcraft_render::effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+    let square = |side| Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let repeater = |art: Node, distorted: bool, colorizer| {
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(square(60.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.backdrop.colorizer = colorizer;
+        let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+        grid.boundary_distortion = distorted.then(|| Box::new(BoundaryDistortion { outline: None, effects }));
+        Node::new(NodeId(0), NodeKind::Repeat(spec))
+    };
+    let shows = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let grid = |art: Node| Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(art)], 0.0, 0.0)));
+    let mut tiled = square(20.0);
+    tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let mut text = TextObject::point(Point::new(10.0, 40.0), "A", Default::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Copies"), Default::default()));
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+    let plain = || repeater(square(10.0), true, BackdropMode::None);
+    // A distorted Repeater in `levels` intertwined objects, one in another.
+    let nest = |levels| (0..levels).fold(plain(), |art, _| Node::new(NodeId(0), NodeKind::Intertwine { children: vec![Arc::new(art)] }));
+    let doc = |art: Node| {
+        let mut d = Document::new(100.0, 100.0);
+        // Link 0 shows Link 1, and so on to Link 9, which shows Copies.
+        let links = (0..10).map(|i| (format!("Link {i}"), shows(&if i < 9 { format!("Link {}", i + 1) } else { "Copies".into() })));
+        for (name, art) in links.chain([("Copies".into(), plain())]) {
+            d.symbols.push(Symbol { name, dynamic: false, art: Arc::new(art) });
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(plain())]));
+        let art = Node { id: d.alloc_id(), ..art };
+        let layer = d.default_layer();
+        d.insert(layer, 0, art).unwrap();
+        d
+    };
+    let mut wrong = vec![];
+    // `fits`: whether a distorted Repeater that is baked fits in the export's allowance.
+    for (what, art, format, fits, live) in [
+        // HP-GL bakes the art of each symbol instance that it places.
+        ("a symbol", grid(shows("Copies")), "hpgl", true, false),
+        ("a symbol", grid(shows("Copies")), "hpgl", false, true),
+        // It expands live objects 8 levels deep.
+        ("a Repeater at the deepest level", nest(7), "hpgl", false, true),
+        ("a Repeater past the deepest level", nest(8), "hpgl", false, false),
+        // It leaves the graphics in type out.
+        ("a graphic in type", grid(text.clone()), "hpgl", false, false),
+        ("a graphic in type", grid(text), "svg", false, true),
+        // The sampled color of a copy replaces its pattern.
+        ("a pattern in colored copies", repeater(tiled.clone(), false, BackdropMode::BackdropContent), "svg", false, false),
+        ("a pattern in colored copies", repeater(tiled.clone(), false, BackdropMode::BackdropContent), "pdf", false, false),
+        ("a pattern in copies", repeater(tiled.clone(), false, BackdropMode::None), "svg", false, true),
+        ("a pattern in copies", repeater(tiled, false, BackdropMode::None), "pdf", false, true),
+        // A legacy .ai file holds the art of symbols with a distorted Repeater at any depth.
+        ("a symbol", grid(shows("Copies")), "ai7", true, false),
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", true, false),
+        ("a chain of symbols", grid(shows("Link 0")), "ai7", false, true),
+        ("the end of a chain of symbols", grid(shows("Link 8")), "ai7", false, true),
+        // The writers that place a symbol's art still find the Repeater in it, through other symbols too.
+        ("a symbol in a symbol", grid(shows("Link 9")), "svg", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "pdf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "ai", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "dxf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "emf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "wmf", false, true),
+        ("a symbol in a symbol", grid(shows("Link 9")), "pict", false, true),
+    ] {
+        let params = match format {
+            "ai7" => json!({ "format": "ai", "aiVersion": "7" }),
+            // The editing data holds the pattern swatch too, whether or not the art shows it.
+            "pdf" => json!({ "format": "pdf", "preserveEditing": false }),
+            _ => json!({ "format": format }),
+        };
+        let mut s = Session::new();
+        s.add_document(doc(art), None);
+        let mut export = || s.execute("document.export", &params).unwrap();
+        let out = if fits { export() } else { with_repeater_allowance(0, export) };
+        let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+        if warnings.iter().any(|w| w == REPEATER_UNDISTORTED) != live {
+            wrong.push(format!("{format}, {what}, fits: {fits}: {warnings:?}"));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -449,9 +547,593 @@ fn make_refuses_a_default_boundary_when_only_groups_are_selected() {
     let before = s.doc().unwrap().doc.clone();
     let steps = undo_steps(&s);
     let error = s.execute("object.repeater.make", &json!({})).unwrap_err().to_string();
-    assert!(error.contains("path or compound path"), "{error}");
+    assert!(error.contains(REPEATER_BOUNDARY_KINDS), "{error}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// Text around a circle 80 pt wide.
+fn text_on_circle(s: &mut Session) -> NodeId {
+    let circle = s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    id_of(&s.execute("text.createInPath", &json!({"path": circle, "mode": "onPath", "text": "Around", "size": 8})).unwrap())
+}
+
+/// The ids of the Repeater's sources, its boundary last.
+fn source_ids(s: &Session, id: NodeId) -> Vec<NodeId> {
+    let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a Repeat") };
+    spec.source.iter().map(|node| node.id).collect()
+}
+
+const MAKE: &str = "object.repeater.make";
+
+/// Large type in the bundled Inter, and a dot smaller than its letters, both selected.
+fn letters_and_dot(s: &mut Session) -> (NodeId, NodeId) {
+    let text = id_of(&s.execute("text.create", &json!({"x": 5, "y": 60, "text": "HI", "size": 60, "font": "Inter"})).unwrap());
+    let dot = rect(s, 0.0, 0.0, 2.0, 2.0);
+    select(s, &[text, dot]);
+    (text, dot)
+}
+
+/// A placed image 40 pt wide and high.
+fn image(s: &mut Session) -> NodeId {
+    let mut png = Vec::new();
+    let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+    pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    s.execute("file.place", &json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [20, 20]})).unwrap();
+    let id = s.doc().unwrap().selection.objects[0];
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    s.execute("object.scale", &json!({"sx": 4000.0 / bounds.width(), "sy": 4000.0 / bounds.height()})).unwrap();
+    id
+}
+
+/// The Repeater `id` of the active document.
+fn repeater(s: &Session, id: NodeId) -> vectorcraft_doc::RepeatSpec {
+    let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a Repeat") };
+    spec.clone()
+}
+
+/// The bounds of the boundary's shape in the Repeater `id`.
+fn filled(s: &Session, id: NodeId) -> craft_geom::Rect {
+    repeater(s, id).boundary_area().unwrap().geometric_bounds().unwrap()
+}
+
+/// Whether two rectangles are the same within a hundredth of a point.
+fn close(a: craft_geom::Rect, b: craft_geom::Rect) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01)
+}
+
+#[test]
+fn make_fills_the_letters_of_the_largest_object() {
+    let mut s = session();
+    let (text, dot) = letters_and_dot(&mut s);
+    assert_eq!(can_make_repeater(&s), Ok(()));
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    assert_eq!(source_ids(&s, id), [dot, text], "the type is the boundary");
+    let letters = repeater(&s, id).boundary_area().unwrap();
+    // The copies whose centers are in the letters are fewer than those that the box of the letters holds.
+    let area = letters.path_data().unwrap().to_bezpath();
+    let centers: Vec<Point> = {
+        s.execute("object.repeater.options", &json!({"clipped": false})).unwrap();
+        let spec = repeater(&s, id);
+        let middle = spec.source_bounds().unwrap().center();
+        spec.transforms(None).iter().map(|place| *place * middle).collect()
+    };
+    assert!(centers.len() > 4, "{}", centers.len());
+    assert!(centers.iter().all(|at| craft_geom::kurbo::Shape::winding(&area, *at) != 0), "every copy is centered in a letter");
+}
+
+#[test]
+fn copies_follow_an_edit_of_the_boundary_text() {
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let before = (filled(&s, id), info(&mut s)["copies"].as_u64().unwrap());
+    s.execute("text.setText", &json!({"id": text.0, "text": "H"})).unwrap();
+    select(&mut s, &[id]);
+    let after = (filled(&s, id), info(&mut s)["copies"].as_u64().unwrap());
+    assert!(after.0.width() < before.0.width() && after.1 < before.1, "{before:?} {after:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(close(filled(&s, id), before.0), "Undo gives the letters back");
+}
+
+#[test]
+fn opening_a_drawing_lays_out_its_repeater_boundary_text_again() {
+    use craft_geom::{FillRule, Rect, shapes};
+
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({"boundary": text.0})).unwrap());
+    let letters = filled(&s, id);
+    let mut saved = Document::clone(&s.doc().unwrap().doc);
+    let NodeKind::Repeat(spec) = &mut saved.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    let stale = Rect::new(1.0, 1.0, 3.0, 3.0);
+    grid.boundary_region = Some(Box::new((shapes::rectangle(stale), FillRule::NonZero)));
+    assert!(!close(letters, stale));
+    let (_, anchors) = saved.native_read_size();
+    let mut bare = saved.clone();
+    let NodeKind::Repeat(spec) = &mut bare.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.boundary_region = None;
+    assert_eq!(anchors, bare.native_read_size().1 + shapes::rectangle(stale).anchor_count(), "the saved letters count as read");
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&saved));
+    s.execute("document.open", &json!({"name": "letters.vectorcraft", "dataBase64": data})).unwrap();
+    assert!(close(filled(&s, id), letters));
+}
+
+/// A brush of the file can hold the only Repeater that fills type.
+#[test]
+fn opening_a_drawing_lays_out_the_boundary_text_of_a_brush_again() {
+    use craft_geom::{FillRule, Rect, shapes};
+
+    /// The Repeater of the brush "Band" in `brushes`.
+    fn band(brushes: &mut [vectorcraft_brush::Brush]) -> &mut vectorcraft_doc::RepeatSpec {
+        let brush = brushes.iter_mut().find(|brush| brush.name == "Band").unwrap();
+        let NodeKind::Repeat(spec) = &mut brush.art_mut().remove(0).kind else { panic!("a Repeat") };
+        spec
+    }
+    let bounds = |doc: &Document| band(&mut vectorcraft_brush::library(doc)).boundary_area().unwrap().geometric_bounds().unwrap();
+
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({"boundary": text.0})).unwrap());
+    s.execute("brush.new", &json!({"type": "art", "name": "Band", "ids": [id.0]})).unwrap();
+    select(&mut s, &[id]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    let mut saved = Document::clone(&s.doc().unwrap().doc);
+    let letters = bounds(&saved);
+    let stale = Rect::new(1.0, 1.0, 3.0, 3.0);
+    let mut brushes = vectorcraft_brush::library(&saved);
+    let RepeatKind::Repeater(grid) = &mut band(&mut brushes).kind else { panic!("a Repeater") };
+    grid.boundary_region = Some(Box::new((shapes::rectangle(stale), FillRule::NonZero)));
+    vectorcraft_brush::store(&mut saved, &brushes);
+    assert!(close(bounds(&saved), stale) && !close(letters, stale));
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&saved));
+    s.execute("document.open", &json!({"name": "brush.vectorcraft", "dataBase64": data})).unwrap();
+    let opened = bounds(&s.doc().unwrap().doc);
+    assert!(close(opened, letters), "{opened:?} {letters:?}");
+}
+
+/// The boundary's letters go around an inline symbol, whose size a file does not hold.
+#[test]
+fn opening_a_drawing_keeps_the_copies_in_reshaped_letters_beside_a_symbol() {
+    let mut s = session();
+    let bar = rect(&mut s, 0.0, 0.0, 30.0, 10.0);
+    s.execute("symbol.new", &json!({"ids": [bar.0], "name": "Bar"})).unwrap();
+    let (text, dot) = letters_and_dot(&mut s);
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 0, "symbol": "Bar"})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [text.0], "item": null, "effect": "distort.transform", "params": {"rotate": 30}})).unwrap();
+    let id = id_of(&s.execute(MAKE, &json!({"ids": [text.0, dot.0], "boundary": text.0, "distorted": false})).unwrap());
+    let places = |s: &Session| repeater(s, id).transforms(Some(&s.doc().unwrap().doc));
+    let before = places(&s);
+    assert!(before.len() > 1);
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    s.execute("document.open", &json!({"name": "bar.vectorcraft", "dataBase64": data})).unwrap();
+    let after = places(&s);
+    assert_eq!(after.len(), before.len());
+    let moved = after.iter().zip(&before).map(|(a, b)| (a.translation() - b.translation()).hypot()).fold(0.0, f64::max);
+    assert!(moved < 0.01, "a copy moved by {moved} pt");
+}
+
+/// Art that takes the place of the boundary's type is filled by the area it covers, and nothing is once it is empty.
+#[test]
+fn a_group_in_place_of_the_boundary_text_is_filled() {
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let square = craft_geom::Rect::new(10.0, 10.0, 40.0, 40.0);
+    for full in [true, false] {
+        s.edit("Replace the boundary", |d, _| {
+            let path = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(square), vectorcraft_doc::Appearance::default_art());
+            let art = if full { vec![Arc::new(path)] } else { vec![] };
+            *d.node_mut(text).unwrap() = Node::group(text, art);
+            Ok(())
+        })
+        .unwrap();
+        let spec = repeater(&s, id);
+        let copies = spec.transforms(None).len();
+        if full {
+            assert!(close(filled(&s, id), square));
+            assert!(copies > 1, "{copies}");
+        } else {
+            assert_eq!(copies, 0);
+        }
+    }
+}
+
+/// In a clipping path, Create Outlines turns a Repeater into the region it clips to, as it does another live object.
+#[test]
+fn outlining_the_boundary_text_in_a_clipping_path_replaces_its_repeater() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 90.0, 90.0);
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    select(&mut s, &[art, id]);
+    let mask = id_of(&s.execute("object.group", &json!({})).unwrap());
+    // Make Clipping Mask takes no Repeater, which a file can hold as a clipping path.
+    s.edit("Clip by the Repeater", |d, _| {
+        d.node_mut(mask).unwrap().set_clips(true);
+        d.node_mut(id).unwrap().set_clipping_path(true);
+        Ok(())
+    })
+    .unwrap();
+    select(&mut s, &[text]);
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(id).is_none_or(|n| !matches!(n.kind, NodeKind::Repeat(_))), "the clip is no longer live");
+    let group = doc.node(mask).unwrap();
+    let region = group.children().unwrap()[group.clipping_path_index().unwrap()].id;
+    assert_eq!(reply["ids"], json!([region.0]), "the region takes the Repeater's place as the clipping path");
+}
+
+#[test]
+fn a_moved_repeater_moves_the_letters_it_fills() {
+    let mut s = session();
+    letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let before = filled(&s, id);
+    s.execute("object.move", &json!({"dx": 7, "dy": 3})).unwrap();
+    assert!(close(filled(&s, id), before + craft_geom::Vec2::new(7.0, 3.0)));
+}
+
+#[test]
+fn an_image_is_filled_by_its_frame() {
+    let mut s = session();
+    let picture = image(&mut s);
+    let dot = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+    select(&mut s, &[picture, dot]);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    assert_eq!(source_ids(&s, id), [dot, picture]);
+    let frame = s.doc().unwrap().doc.node(picture).unwrap().geometric_bounds().unwrap();
+    assert!(close(filled(&s, id), frame));
+    let RepeatKind::Repeater(grid) = repeater(&s, id).kind else { panic!("a Repeater") };
+    assert!(grid.boundary_region.is_none(), "the frame is read from the image");
+    assert!(info(&mut s)["copies"].as_u64().unwrap() > 9);
+}
+
+#[test]
+fn expand_clips_the_copies_to_the_letters_and_to_the_frame() {
+    for with_text in [true, false] {
+        let mut s = session();
+        if with_text {
+            letters_and_dot(&mut s);
+        } else {
+            let picture = image(&mut s);
+            let dot = rect(&mut s, 0.0, 0.0, 4.0, 4.0);
+            select(&mut s, &[picture, dot]);
+        }
+        let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+        let area = filled(&s, id);
+        s.execute("object.repeat.expand", &json!({})).unwrap();
+        let mut clips = vec![];
+        for layer in &s.doc().unwrap().doc.layers {
+            layer.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { clipping: true, .. }) {
+                    clips.push(n.geometric_bounds().unwrap());
+                }
+            });
+        }
+        assert_eq!(clips.len(), 1, "text: {with_text}");
+        assert!(close(clips[0], area), "text: {with_text}");
+    }
+}
+
+#[test]
+fn outlining_the_boundary_text_keeps_the_copies() {
+    let mut s = session();
+    let (text, _) = letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let (before, copies) = (filled(&s, id), info(&mut s)["copies"].clone());
+    select(&mut s, &[text]);
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    assert_eq!(reply["ids"], json!([text.0]));
+    assert_eq!(s.doc().unwrap().selection.objects, [text], "the outlines stay selected");
+    assert!(matches!(repeater(&s, id).boundary().unwrap().kind, NodeKind::Path { .. }), "the type is a path of its letters now");
+    assert!(close(filled(&s, id), before));
+    select(&mut s, &[id]);
+    assert_eq!(info(&mut s)["copies"], copies);
+}
+
+#[test]
+fn outlining_the_boundary_text_keeps_the_paint_of_its_first_character() {
+    for mixed in [false, true] {
+        let mut s = session();
+        let (text, _) = letters_and_dot(&mut s);
+        s.execute("text.setStyle", &json!({"id": text.0, "fill": "#ff0000"})).unwrap();
+        if mixed {
+            s.execute("text.setStyle", &json!({"id": text.0, "start": 1, "end": 2, "fill": "#0000ff"})).unwrap();
+        }
+        s.execute(MAKE, &json!({})).unwrap();
+        select(&mut s, &[text]);
+        let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+        assert_eq!(reply.get("warning").is_some(), mixed, "{reply}");
+        let outlines = s.doc().unwrap().doc.node(text).unwrap().appearance.fill_paint();
+        let vectorcraft_doc::color::Paint::Solid { color, .. } = outlines else { panic!("a solid fill") };
+        assert_eq!(color.to_rgba8(1.0), [255, 0, 0, 255]);
+    }
+}
+
+/// A space before the letters has no outline, so its paint is neither used nor reported as left out.
+#[test]
+fn outlining_the_boundary_text_passes_over_the_paint_of_a_leading_space() {
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x": 5, "y": 60, "text": " A", "size": 60, "font": "Inter"})).unwrap());
+    s.execute("text.setStyle", &json!({"id": text.0, "start": 0, "end": 1, "fill": "#ff0000"})).unwrap();
+    s.execute("text.setStyle", &json!({"id": text.0, "start": 1, "end": 2, "fill": "#0000ff"})).unwrap();
+    let dot = rect(&mut s, 0.0, 0.0, 2.0, 2.0);
+    s.execute(MAKE, &json!({"ids": [text.0, dot.0], "boundary": text.0})).unwrap();
+    select(&mut s, &[text]);
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    assert!(reply.get("warning").is_none(), "{reply}");
+    let outlines = s.doc().unwrap().doc.node(text).unwrap().appearance.fill_paint();
+    let vectorcraft_doc::color::Paint::Solid { color, .. } = outlines else { panic!("a solid fill") };
+    assert_eq!(color.to_rgba8(1.0), [0, 0, 255, 255]);
+}
+
+#[test]
+fn outlining_the_boundary_text_with_uniform_ruby_keeps_the_letters_without_warning() {
+    let mut s = session();
+    let (text, dot) = letters_and_dot(&mut s);
+    s.execute("type.ruby", &json!({"id": text.0, "text": "hi", "start": 0, "end": 2})).unwrap();
+    let id = id_of(&s.execute(MAKE, &json!({"ids": [text.0, dot.0], "boundary": text.0})).unwrap());
+    let before = filled(&s, id);
+    select(&mut s, &[text]);
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    assert!(reply.get("warning").is_none(), "{reply}");
+    assert!(close(filled(&s, id), before));
+}
+
+#[test]
+fn outlining_the_boundary_text_warns_when_omitting_a_frame_or_object_fill() {
+    use vectorcraft_doc::Appearance;
+    use vectorcraft_doc::color::{Color, Paint};
+
+    for frame in [true, false] {
+        let mut s = session();
+        let text = id_of(&s.execute("text.create", &json!({"x": 5, "y": 5, "text": "HI", "size": 36, "area": {"width": 80, "height": 80}})).unwrap());
+        s.execute("text.setStyle", &json!({"id": text.0, "fill": "#ff0000"})).unwrap();
+        s.edit("Paint the frame or object", |d, _| {
+            let n = d.node_mut(text).unwrap();
+            let paint = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            if frame {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("area type") };
+                t.type_path_paint = Some(Box::new(paint));
+            } else {
+                n.appearance.items = paint.items;
+                n.appearance.set_contents_at(1);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let dot = rect(&mut s, 0.0, 0.0, 2.0, 2.0);
+        select(&mut s, &[text, dot]);
+        s.execute(MAKE, &json!({"boundary": text.0})).unwrap();
+        select(&mut s, &[text]);
+        let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+        assert!(reply.get("warning").is_some(), "{reply}");
+        let outlines = s.doc().unwrap().doc.node(text).unwrap().appearance.fill_paint();
+        let Paint::Solid { color, .. } = outlines else { panic!("a solid fill") };
+        assert_eq!(color.to_rgba8(1.0), [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn outlining_the_boundary_text_with_geometry_effects_requires_uniform_paint() {
+    for mixed in [false, true] {
+        let mut s = session();
+        let (text, dot) = letters_and_dot(&mut s);
+        s.execute("text.setStyle", &json!({"id": text.0, "fill": "#ff0000"})).unwrap();
+        if mixed {
+            s.execute("text.setStyle", &json!({"id": text.0, "start": 1, "end": 2, "fill": "#0000ff"})).unwrap();
+        }
+        s.execute("effect.apply", &json!({"ids": [text.0], "item": null, "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
+        s.execute(MAKE, &json!({"ids": [text.0, dot.0], "boundary": text.0})).unwrap();
+        select(&mut s, &[text]);
+        let before = s.doc().unwrap().doc.clone();
+        let result = s.execute("type.createOutlines", &json!({}));
+        if mixed {
+            assert!(result.is_err());
+            assert_eq!(s.doc().unwrap().doc, before);
+        } else {
+            let reply = result.unwrap();
+            assert_eq!(reply["ids"], json!([text.0]));
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+    }
+}
+
+fn boundary_text_on_plane(s: &mut Session) -> (NodeId, NodeId) {
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HI", "size": 48})).unwrap());
+    s.execute("perspective.attach", &json!({"ids": [text.0], "plane": "right"})).unwrap();
+    let dot = rect(s, 0.0, 0.0, 2.0, 2.0);
+    select(s, &[text, dot]);
+    (text, dot)
+}
+
+#[test]
+fn outlining_the_boundary_text_keeps_its_perspective_plane() {
+    let mut s = Session::new();
+    let (text, _) = boundary_text_on_plane(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({"boundary": text.0})).unwrap());
+    let before = filled(&s, id);
+    select(&mut s, &[text]);
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let spec = repeater(&s, id);
+    let boundary = spec.boundary().unwrap();
+    assert!(matches!(boundary.kind, NodeKind::Path { .. }));
+    let attachment = boundary.extras().perspective.as_deref().unwrap();
+    assert_eq!(attachment.plane, "right");
+    assert!(attachment.projection.is_none(), "the letters are already projected");
+    assert!(close(filled(&s, id), before));
+}
+
+#[test]
+fn outlining_the_boundary_text_in_perspective_with_geometry_effects_is_refused() {
+    let mut s = Session::new();
+    let (text, dot) = boundary_text_on_plane(&mut s);
+    s.execute("effect.apply", &json!({"ids": [text.0], "item": null, "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
+    select(&mut s, &[text, dot]);
+    s.execute(MAKE, &json!({"boundary": text.0})).unwrap();
+    select(&mut s, &[text]);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(before.node(text).unwrap().projection().is_some());
+    assert!(s.execute("type.createOutlines", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn outlining_the_boundary_text_keeps_its_wrap_options() {
+    let mut s = session();
+    let (text, dot) = letters_and_dot(&mut s);
+    s.execute("object.textWrap.make", &json!({"ids": [text.0], "offset": 3})).unwrap();
+    select(&mut s, &[text, dot]);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let wrap = repeater(&s, id).boundary().unwrap().extras().wrap.unwrap();
+    select(&mut s, &[text]);
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let spec = repeater(&s, id);
+    let boundary = spec.boundary().unwrap();
+    assert!(matches!(boundary.kind, NodeKind::Path { .. }));
+    assert_eq!(boundary.extras().wrap, Some(wrap));
+}
+
+#[test]
+fn pasted_geometry_keeps_the_letters_of_the_target() {
+    let mut s = session();
+    letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let letters = filled(&s, id);
+    let packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    assert!(packet["geometry"].get("boundaryRegion").is_none(), "copied geometry leaves out the letters");
+    let mut turned = packet;
+    turned["geometry"]["angle"] = json!(20);
+    s.execute("object.repeater.geometry.paste", &json!({ "data": turned })).unwrap();
+    assert!(close(filled(&s, id), letters));
+}
+
+#[test]
+fn a_saved_repeater_keeps_the_letters_it_fills() {
+    let mut s = session();
+    letters_and_dot(&mut s);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    let doc = &s.doc().unwrap().doc;
+    let read: Document = serde_json::from_value(serde_json::to_value(&**doc).unwrap()).unwrap();
+    let (NodeKind::Repeat(was), NodeKind::Repeat(now)) = (&doc.node(id).unwrap().kind, &read.node(id).unwrap().kind) else { panic!("Repeats") };
+    let copies = was.transforms(None).len();
+    assert!(copies > 1);
+    assert_eq!(now.transforms(None).len(), copies);
+}
+
+#[test]
+fn the_create_mode_chooses_what_make_fills() {
+    let mut s = session();
+    let large = rect(&mut s, 0.0, 0.0, 80.0, 80.0);
+    let small = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+    let dot = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+    for (mode, sources) in [("largest", [small, dot, large]), ("first", [large, dot, small])] {
+        // The preference and the param choose alike, and the journal holds the preference's choice.
+        for named in [false, true] {
+            s.execute("prefs.set", &json!({"key": "repeaterCreateMode", "value": if named { "all" } else { mode }})).unwrap();
+            select(&mut s, &[small, dot, large]);
+            let start = s.journal.len();
+            let id = id_of(&s.execute(MAKE, &if named { json!({ "createMode": mode }) } else { json!({}) }).unwrap());
+            assert_eq!(source_ids(&s, id), sources, "{mode}");
+            let (_, params) = s.journal.since(start).last().cloned().unwrap();
+            assert_eq!(params["createMode"], json!(mode));
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+    // With `ids`, the first of them counts, not the object selected or painted first.
+    select(&mut s, &[small, dot, large]);
+    let id = id_of(&s.execute(MAKE, &json!({"ids": [dot.0, large.0, small.0], "createMode": "first"})).unwrap());
+    assert_eq!(source_ids(&s, id), [large, small, dot]);
+}
+
+#[test]
+fn create_from_all_repeats_every_object_without_a_boundary_shape() {
+    let mut s = session();
+    let left = rect(&mut s, 20.0, 20.0, 10.0, 10.0);
+    let right = rect(&mut s, 40.0, 20.0, 10.0, 10.0);
+    s.execute("prefs.set", &json!({"key": "repeaterCreateMode", "value": "all"})).unwrap();
+    for ids in [vec![left, right], vec![left]] {
+        select(&mut s, &ids);
+        assert_eq!(can_make_repeater(&s), Ok(()));
+        let id = id_of(&s.execute(MAKE, &json!({"angle": 30})).unwrap());
+        let sources = source_ids(&s, id);
+        assert_eq!(&sources[..ids.len()], &ids[..]);
+        assert_eq!(sources.len(), ids.len() + 1, "a new boundary comes last");
+        let spec = repeater(&s, id);
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("a Repeater") };
+        assert!(!grid.clipped, "the copies are whole");
+        assert_eq!(spec.transforms(None).len(), 9, "three cells across and down");
+        let boundary = spec.boundary().unwrap();
+        assert!(boundary.appearance.fill_paint().is_none() && boundary.appearance.stroke_paint().is_none());
+        assert!(boundary.geometric_bounds().unwrap().center().distance(spec.source_bounds().unwrap().center()) < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn make_refuses_a_create_mode_it_cannot_follow() {
+    let mut s = session();
+    let (boundary, art) = shapes(&mut s);
+    select(&mut s, &[art]);
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    select(&mut s, &[group, boundary]);
+    let before = s.doc().unwrap().doc.clone();
+    for (params, reason) in [
+        (json!({"createMode": "biggest"}), "createMode"),
+        (json!({"createMode": "all", "boundary": boundary.0}), "createMode"),
+        // The first object is a group.
+        (json!({"createMode": "first"}), REPEATER_BOUNDARY_KINDS),
+    ] {
+        let error = s.execute(MAKE, &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+/// A step saved before the Create Mode existed fills the path it filled then, whatever the preference is.
+#[test]
+fn a_saved_make_without_a_create_mode_fills_the_largest_path() {
+    let mut s = session();
+    let (text, dot) = letters_and_dot(&mut s);
+    s.execute("prefs.set", &json!({"key": "repeaterCreateMode", "value": "first"})).unwrap();
+    let id = id_of(&s.replay(MAKE, &json!({})).unwrap());
+    assert_eq!(source_ids(&s, id), [text, dot]);
+}
+
+#[test]
+fn make_passes_over_text_without_a_visible_character() {
+    // Spaces, and zero-width spaces, which have no letters either.
+    for blank in ["   ", "\u{200b}\u{200b}"] {
+        let mut s = session();
+        let area = json!({"x": 0, "y": 0, "text": blank, "size": 20, "font": "Inter", "area": {"width": 90, "height": 90}});
+        let text = id_of(&s.execute("text.create", &area).unwrap());
+        let path = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let dot = rect(&mut s, 0.0, 0.0, 2.0, 2.0);
+        select(&mut s, &[text, path, dot]);
+        let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+        assert_eq!(source_ids(&s, id).last(), Some(&path), "{blank:?}");
+    }
+}
+
+#[test]
+fn make_fills_text_on_a_circle_with_a_smaller_path() {
+    let mut s = session();
+    let text = text_on_circle(&mut s);
+    let small = rect(&mut s, 0.0, 40.0, 3.0, 3.0);
+    select(&mut s, &[text, small]);
+    let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
+    assert_eq!(source_ids(&s, id), [small, text]);
+    // The path named as the boundary is filled with the text.
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[text, small]);
+    let id = id_of(&s.execute(MAKE, &json!({"boundary": small.0})).unwrap());
+    assert_eq!(source_ids(&s, id), [text, small]);
 }
 
 #[test]
@@ -1018,23 +1700,30 @@ fn symbol_color_bypasses_reuse_and_survives_export() {
     assert_eq!(restored.pixels, ordinary.pixels, "generated colors must not change the symbol definition or ordinary cache");
 }
 
+/// A Repeat made from the paths of a compound path, given by id, repeats the compound path whole. An
+/// unknown id is an error that changes nothing.
 #[test]
-fn repeat_makers_reject_compound_destinations_atomically() {
+fn repeat_makers_take_the_compound_path_of_the_paths_given() {
     for command in ["object.repeat.radial", "object.repeat.grid", "object.repeat.mirror"] {
-        let mut s = session();
-        let (boundary, source) = shapes(&mut s);
-        s.execute("object.compoundPath.make", &json!({})).unwrap();
-        let compound = s.doc().unwrap().selection.objects[0];
-        let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
-        assert!(s.execute(command, &json!({"ids":[u64::MAX]})).is_err());
-        assert!(s.execute(command, &json!({"ids":[source.0,boundary.0]})).is_err(), "{command}");
-        assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(undo_steps(&s), steps);
-        let id = id_of(&s.execute(command, &json!({"ids":[compound.0]})).unwrap());
-        let doc = &s.doc().unwrap().doc;
-        assert!(matches!(doc.node(id).unwrap().kind, NodeKind::Repeat(_)));
-        assert!(doc.node(id).unwrap().geometric_bounds().is_some());
+        for whole in [true, false] {
+            let mut s = session();
+            let (boundary, source) = shapes(&mut s);
+            s.execute("object.compoundPath.make", &json!({})).unwrap();
+            let compound = s.doc().unwrap().selection.objects[0];
+            let before = s.doc().unwrap().doc.clone();
+            let steps = undo_steps(&s);
+            assert!(s.execute(command, &json!({"ids":[u64::MAX]})).is_err());
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+            let ids = if whole { vec![compound.0] } else { vec![source.0, boundary.0] };
+            let id = id_of(&s.execute(command, &json!({ "ids": ids })).unwrap());
+            assert_eq!(undo_steps(&s), steps + 1, "{command}");
+            let doc = &s.doc().unwrap().doc;
+            let NodeKind::Repeat(repeat) = &doc.node(id).unwrap().kind else { panic!("{command}: not a Repeat") };
+            assert_eq!(repeat.source.len(), 1, "{command}");
+            assert_eq!(repeat.source[0].as_ref(), before.node(compound).unwrap(), "{command}");
+            assert!(doc.node(id).unwrap().geometric_bounds().is_some());
+        }
     }
 }
 

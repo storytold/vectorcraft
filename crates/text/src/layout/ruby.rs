@@ -1,4 +1,4 @@
-use super::driver::layout;
+use super::driver::layout_with;
 use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
 
 /// Fixed work floor for one text object's ruby annotations. The budget charges the
@@ -146,6 +146,7 @@ fn char_style_heap_bytes(style: &vectorcraft_doc::text::CharStyle) -> usize {
     style.font_family.len()
         + style.font_style.len()
         + style.font_version.as_deref().map_or(0, str::len)
+        + style.font_postscript.as_deref().map_or(0, str::len)
         + style.font_axes.keys().map(|key| size_of::<(String, f64)>() + key.len()).sum::<usize>()
         + style.features.len() * size_of::<String>()
         + style.features.iter().map(String::len).sum::<usize>()
@@ -342,7 +343,8 @@ fn place_ruby_pieces(cx: &Ctx<'_>, pieces: &[RubyPiece], baselines: &[f64], old_
 fn place_ruby_piece(cx: &Ctx<'_>, piece: &RubyPiece, baselines: &[f64], old_descent: &[f64]) -> Option<PlacedRuby> {
     let baseline = baselines.get(piece.line).copied()?;
     let mini = TextObject::point(Point::ZERO, &piece.reading, piece.style.clone());
-    let layout = layout(cx.db, &mini);
+    let options = crate::LayoutOptions { features: crate::OtFeatures { pen_rotation: true, ..Default::default() }, ..Default::default() };
+    let layout = layout_with(cx.db, &mini, &options);
     let first_line = layout.lines.first()?;
     let base_width = (piece.x1 - piece.x0).max(0.0);
     let ruby_y = ruby_baseline(piece, baseline, first_line.ascent, first_line.descent, old_descent);
@@ -533,6 +535,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         gid: g.gid,
         xf: Affine::IDENTITY,
         rtl: false,
+        upright: false,
         scale: 1.0,
         // Ruby draws outlines only.
         image: None,
@@ -540,6 +543,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         bend: None,
         unturned: Affine::IDENTITY,
         pivot: m * g.origin,
+        turn_center: m * g.origin,
         carets: Vec::new(),
         width: 0.0,
         width_start: 0.0,

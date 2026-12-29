@@ -8,7 +8,7 @@ use vectorcraft_pdf::PrintSettings;
 
 use super::fileio::pdf::changed;
 use super::print::settings_over;
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or};
 
 /// The built-in preset's name.
 pub const DEFAULT_PRESET: &str = "[Default]";
@@ -224,7 +224,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a print presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
     for mut preset in file.presets {
@@ -240,7 +240,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             None => {
-                preset.name = super::unique_name_from(&base, &mut next, |n| s.print_preset_taken(n, None));
+                preset.name = super::unique_name_from(&base, &mut next, str::to_ascii_lowercase, |n| s.print_preset_taken(n, None));
                 imported.push(preset.name.clone());
                 s.prefs.print_presets.push(preset);
             }

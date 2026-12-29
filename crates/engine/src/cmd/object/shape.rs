@@ -161,7 +161,7 @@ pub(in crate::cmd) fn needs_recut(path: &PathData, live: &LiveShape) -> bool {
 }
 
 /// Whether two outlines differ by more than the rounding differences a move can introduce.
-pub(in crate::cmd) fn drawn_differently(path: &PathData, other: &PathData) -> bool {
+fn drawn_differently(path: &PathData, other: &PathData) -> bool {
     path.subpaths.len() != other.subpaths.len()
         || path.subpaths.iter().zip(&other.subpaths).any(|(a, b)| {
             a.closed != b.closed
@@ -591,6 +591,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 let bbox_angle = n.bbox_angle;
                 n.transform(xf, sc);
                 n.bbox_angle = bbox_angle;
+                n.settle_port_frame();
             } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
                 // Lengthening a point creates new line geometry with no affine map from the old line.
                 let mut extras = n.extras_mut();

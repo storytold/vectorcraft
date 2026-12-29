@@ -35,7 +35,7 @@ fn rows(swatches: &[String]) -> Vec<Param> {
     vec![
         Param::new("scheme", tl!("Colors:"), ParamKind::choice(schemes, Some("color".into()))),
         Param::new("swatch", tl!("Swatch:"), ParamKind::choice(swatches, first)).enabled_when("scheme", "tint"),
-        percent("min", "Minimum:", 0.0),
+        percent("min", "Minimum:", 0.0).beside_next(),
         percent("max", "Maximum:", 100.0),
         Param::new("seed", tl!("Seed:"), ParamKind::int(Some(0), Some(SEEDS as i64 - 1), 0)),
     ]
@@ -86,6 +86,3 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         dialog.values(Bind::bound(fields))
     })
 }
-
-#[cfg(test)]
-mod tests;

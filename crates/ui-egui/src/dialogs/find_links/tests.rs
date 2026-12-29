@@ -134,6 +134,15 @@ fn state(v: Value) -> Fields {
     }
 }
 
+/// A refused batch leaves the folder to search and the fields the dialog did not have yet as they were.
+#[test]
+fn a_refused_batch_sets_no_search_folder_and_no_copy() {
+    let mut dialog = FindLinksDialog::new(&drive::app(), state(json!({})));
+    let before = dialog.fields.clone();
+    crate::dialogs::batch::refused(&mut dialog, &[("searchFolder", json!("/elsewhere")), ("copy", json!(true)), ("copy", json!("yes"))]);
+    assert_eq!((dialog.search_folder.as_str(), &dialog.fields), ("", &before));
+}
+
 /// Find in Folder… in Linked File Not Found: each missing file's same file is chosen, and Relink
 /// relinks them.
 #[test]
@@ -226,6 +235,84 @@ fn the_last_find_in_folder_answer_keeps_the_open_notes() {
     assert!(!drive::is_open::<FindLinksDialog>(&app) && !drive::is_open::<MissingLinksDialog>(&app));
     assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
     assert_eq!((&app.ui.status, &app.ui.status_notes), (&opened, &Some((opened.clone(), notes.clone()))), "Relink");
+}
+
+/// Relink in the Find Linked Files dialog that Linked File Not Found's Find in Folder… opened: what
+/// the relinked files warn of joins the open's notes, once for a file chosen for two rows, and for
+/// each of two files of one name.
+#[test]
+fn relink_warnings_join_the_open_notes() {
+    drive::with_default_colors(|| {
+        let root = folder("warned");
+        let mut app = app_for(&root);
+        opened_without(&mut app, &root, &["a.png", "b.png", "c.png"]);
+        let files = ["found/inks.tif", "found/more/inks.tif"].map(|rel| at(&root, rel));
+        for file in &files {
+            write(file, &drive::unusable_cmyk_tiff());
+        }
+        let missing = drive::fields::<MissingLinksDialog>(&app)["missing"].as_array().cloned().unwrap();
+        drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+        from_missing_links(&mut app, missing, vec![], vec!["a note".to_string()], &root.join("found").to_string_lossy()).unwrap();
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!([files[0], files[0], files[1]]))], true);
+        assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
+        let opened = crate::io::opened_with_notes(3, "a note");
+        let (shown, notes) = app.ui.status_notes.clone().unwrap();
+        assert_eq!((&app.ui.status, &shown), (&opened, &opened));
+        assert_eq!((notes.len(), notes[0].as_str()), (3, "a note"), "{notes:?}");
+        for (note, file) in notes[1..].iter().zip(&files) {
+            assert!(note.starts_with(&format!("{}: ", file.display())), "{notes:?}");
+        }
+    });
+}
+
+/// A file that Linked File Not Found's Replace already named in the open's notes, by another
+/// spelling of its path, isn't named again when Relink in Find Linked Files uses it too.
+#[test]
+fn relink_does_not_repeat_the_warning_of_a_replacement() {
+    drive::with_default_colors(|| {
+        let root = folder("warned-replaced");
+        let mut app = app_for(&root);
+        opened_without(&mut app, &root, &["a.png", "b.png"]);
+        let file = at(&root, "found/inks.tif");
+        write(&file, &drive::unusable_cmyk_tiff());
+        std::fs::create_dir_all(at(&root, "found/more")).unwrap();
+        let other = at(&root, "found/more/../inks.tif");
+        app.link_asks.as_mut().unwrap().notes.clear();
+        drive::answer::<MissingLinksDialog>(&mut app, &[("applyToAll", json!(false)), ("path", json!(other))], true);
+        let asked = drive::fields::<MissingLinksDialog>(&app);
+        let (missing, notes) = (asked["missing"].as_array().cloned().unwrap(), asked["notes"].as_array().unwrap());
+        let notes: Vec<String> = notes.iter().map(|note| note.as_str().unwrap().to_string()).collect();
+        assert!(notes.len() == 1 && notes[0].starts_with(&format!("{}: ", other.display())), "{notes:?}");
+        drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+        from_missing_links(&mut app, missing, vec![], notes.clone(), &root.join("found").to_string_lossy()).unwrap();
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!([file]))], true);
+        assert_eq!(app.run("links.check", json!({})).unwrap()["missing"], 0);
+        assert_eq!(app.ui.status_notes.clone().unwrap().1, notes);
+    });
+}
+
+/// Relink in the dialog opened from the Links panel: the status bar names the file that failed and
+/// also what the file that was relinked warns of, which nothing shows later.
+#[test]
+fn a_failed_file_leaves_the_warnings_of_the_relinked_ones_in_the_status_bar() {
+    drive::with_default_colors(|| {
+        let root = folder("failed-and-warned");
+        let mut app = app_for(&root);
+        opened_without(&mut app, &root, &["a.png", "b.png"]);
+        let (inks, broken) = (at(&root, "found/inks.tif"), at(&root, "found/broken.png"));
+        write(&inks, &drive::unusable_cmyk_tiff());
+        write(&broken, b"not an image");
+        drive::answer::<MissingLinksDialog>(&mut app, &[], false);
+        app.run("ui.findLinksInFolder", json!({"folder": root.join("found")})).unwrap();
+        let picks: Vec<&PathBuf> =
+            found(&app)["missing"].as_array().unwrap().iter().map(|row| if row["name"] == "a.png" { &inks } else { &broken }).collect();
+        assert_eq!(picks.len(), 2);
+        drive::answer::<FindLinksDialog>(&mut app, &[("picks", json!(picks))], true);
+        let status = &app.ui.status;
+        assert!(status.starts_with("Relinked 1 image; b.png couldn't be relinked: "), "{status}");
+        assert!(status.contains(&format!(". {}: ", inks.display())), "{status}");
+        assert!(!status.contains(".. "), "{status}");
+    });
 }
 
 /// A file is chosen when the choice is clear: the only same file, else the only file. A row the
@@ -412,6 +499,58 @@ fn the_links_panel_looks_for_the_selected_or_the_missing_files() {
 #[test]
 fn a_row_without_its_path_shows_the_files_found_for_its_objects() {
     let found = [json!({"name": "a.png", "path": "/elsewhere/a.png", "ids": [3], "files": [{"path": "/root/a.png"}]})];
-    assert_eq!(files_for(&found, &json!({"name": "a.png", "ids": [3]})), [json!({"path": "/root/a.png"})]);
-    assert!(files_for(&found, &json!({"name": "a.png", "ids": [4]})).is_empty());
+    let found = FoundFiles::new(&found);
+    assert_eq!(found.of(&json!({"name": "a.png", "ids": [3]})), [json!({"path": "/root/a.png"})]);
+    assert!(found.of(&json!({"name": "a.png", "ids": [4]})).is_empty());
+}
+
+/// Of the results with a row's ids, the first with its path or without a path is the row's.
+#[test]
+fn a_row_shows_the_files_of_the_first_result_it_matches() {
+    let result = |ids: Value, path: Value, file: &str| json!({"ids": ids, "path": path, "files": [{"path": file}]});
+    let found = [
+        result(json!([3]), json!("/a.png"), "a"),
+        result(json!([3]), json!("/b.png"), "b"),
+        result(json!([3]), json!("/a.png"), "a again"),
+        result(json!([3]), Value::Null, "no path"),
+        result(json!([3]), json!("/c.png"), "c"),
+        result(json!([4]), json!("/a.png"), "other ids"),
+    ];
+    let found = FoundFiles::new(&found);
+    let file = |ids: Value, path: Value| found.of(&json!({"ids": ids, "path": path})).first().map(|f| f["path"].clone());
+    assert_eq!(file(json!([3]), json!("/a.png")), Some(json!("a")));
+    assert_eq!(file(json!([3]), json!("/b.png")), Some(json!("b")));
+    assert_eq!(file(json!([3]), json!("/c.png")), Some(json!("no path")), "the result without a path comes first");
+    assert_eq!(file(json!([3]), json!("/d.png")), Some(json!("no path")));
+    assert_eq!(file(json!([3]), Value::Null), Some(json!("a")));
+    assert_eq!(file(json!([4]), json!("/b.png")), None);
+}
+
+/// A search's answer and a pass that draws the dialog each index the results once, however many
+/// files are missing.
+#[test]
+fn the_results_are_indexed_once_for_all_rows() {
+    let mut app = drive::app();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let rows = |file: bool| -> Vec<Value> {
+        let row = |i: usize| {
+            let mut row = json!({"name": format!("{i}.png"), "path": format!("/{i}.png"), "ids": [i]});
+            if file {
+                row["files"] = json!([{"path": format!("/found/{i}.png")}]);
+            }
+            row
+        };
+        (0..20).map(row).collect()
+    };
+    let mut fields = dialog(&app, rows(false), vec![], false).unwrap();
+    FOUND_ROWS_READ.set(0);
+    update(&mut fields, &json!({"state": "done", "links": rows(true)}));
+    assert_eq!(FOUND_ROWS_READ.get(), 20);
+    assert_eq!(fields["picks"][19], json!("/found/19.png"));
+    open(&mut app, fields).unwrap();
+    FOUND_ROWS_READ.set(0);
+    drive::frame(&mut app);
+    // A frame may draw the dialog in more than one pass.
+    let read = FOUND_ROWS_READ.get();
+    assert!((20..20 * 20).contains(&read), "{read} rows read");
 }

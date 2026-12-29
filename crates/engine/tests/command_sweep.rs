@@ -379,6 +379,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("errorLogPath", Location::File),
     ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
@@ -392,11 +393,13 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
 ];
 
 /// Param keys that read like a file or folder key ([`reads_like_a_location`]) and name neither:
-/// web links, an export's grouping of its files, and choices and switches.
+/// web links, an export's grouping of its files, the name of a folder beside a page, and choices and
+/// switches.
 const NOT_LOCATIONS: &[&str] = &[
     "url",
     "copyrightUrl",
     "folders",
+    "imagesFolder",
     "alignToPath",
     "wholePaths",
     "emptyTextPaths",
@@ -404,13 +407,16 @@ const NOT_LOCATIONS: &[&str] = &[
     "alterPaths",
     "compoundPaths",
     "includeLinkedFiles",
+    "readFiles",
     "requireSavePath",
     "linksFolder",
     "typePath",
+    "typePaths",
     "alongPath",
     "offsetPath",
     "rotateByPath",
     "scaledPath",
+    "dontFillOpenPaths",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -421,8 +427,10 @@ const DOCUMENT_PARTS: &[(&str, &str)] = &[
     ("object.pathfinder.options", "paths"),
     ("object.maskImage", "path"),
     ("text.createInPath", "path"),
+    ("type.fitTextToPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
     ("svgInteractivity.info", "files"),
     ("addon.cleanup.rejoin", "paths"),
@@ -997,6 +1005,10 @@ fn structured_junk() {
         ("addon.pathtools.shape.set", json!({"id": 2, "center": [1, 2, 3], "radius": "big"})),
         ("addon.pathtools.shape.convert", json!({"ids": [0, 1, 2, 3, u64::MAX]})),
         ("addon.pathtools.shape.convert", json!({"ids": "all"})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": {"a": 1}})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": null})),
         // Path Precision Tools: the Corner Tool and Slide Anchor Along Path.
         ("addon.pathtools.cornerSet", json!({"ids": [2], "radius": 1e6, "kind": "chamfer"})),
         ("addon.pathtools.cornerSet", json!({"ids": [2, 3], "anchors": [0, 1, u64::MAX], "radius": 5})),
@@ -1489,6 +1501,7 @@ fn every_command_undoes_exactly() {
 /// Data Recovery reads whatever its store holds: damaged copies and details fail cleanly, and junk
 /// params never panic.
 #[test]
+// test-lint: allow census fuzz test over junk params and a damaged store; it fails on a panic or when check_session finds a broken document
 fn recovery_commands_with_a_damaged_store_and_junk_params() {
     use std::sync::Arc;
     use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};

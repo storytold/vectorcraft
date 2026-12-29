@@ -24,8 +24,8 @@ use craft::ui::style::TypeRole;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset, fileio};
 use vectorcraft_eps::{Level, Overprint, Preview};
+use vectorcraft_ui_dialogs::drawing_options::{check_param, choice_param};
 
-use super::dxf_options::{check_param, choice_param};
 use super::export_host::{self, After, Export, Open};
 use super::{flatten, form};
 use crate::{VectorcraftApp, io};
@@ -105,7 +105,7 @@ fn rows(presets: &Arc<[(String, String)]>) -> Vec<Param> {
         Param::section(tl!("Options")),
         check_param("editableEps", tl!("Editable EPS"))
             .tooltip(TooltipSpec::new(tl!("Include an editing copy for other applications. Requires one artboard and the whole document."))),
-        check_param("includeLinkedFiles", tl!("Include Linked Files")),
+        check_param("includeLinkedFiles", tl!("Include Linked Files")).beside_previous(),
         check_param("thumbnails", tl!("Include Document Thumbnails")),
         check_param("cmykPostScript", tl!("Include CMYK PostScript in RGB Files")),
         check_param("compatibleGradients", tl!("Compatible Gradient and Gradient Mesh Printing")),
