@@ -846,6 +846,12 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Number fields that keep a value for the next selection
+
+A `NumberField` keeps what the user has typed and not entered while its panel shows it. When another object is selected in between, Enter gives the value to that object. Give a field that shows a value of the selection `.edit_target(selection_target(app))`, from `crates/ui-egui/src/panels/transform.rs`: the field drops the value when the target changes. Use `shape_edit_target(app)` where the edit itself clears the selected anchors.
+
+The lint fails on a hit of `untargeted-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. In a file that calls `apply_edits`, `apply_event`, `apply_number` or `apply_number_event`, it reports a `NumberField` made with `Bind::given`, and a `size_field`, in a function that names no `edit_target`. It does not report a function that returns the field. It does not find a field without a target in a function that gives one to another field, or a field in a file that calls none of these functions. For a value that is no value of the selection, such as a preference, write `// test-lint: allow untargeted-field <reason>` above the field.
+
 ### Command params of the wrong type
 
 `str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type.

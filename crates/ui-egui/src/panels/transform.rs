@@ -48,7 +48,7 @@ use crate::panel_docking::visible;
 use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
 
 mod shape;
-pub(crate) use shape::live_shape_rows;
+pub(crate) use shape::{live_shape_rows, shape_edit_target};
 
 pub const ANGLE_PRESETS: [f64; 9] = [-180.0, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0];
 /// The shear angle's presets: steep enough to be useful, short of the degenerate ±90°.
@@ -495,10 +495,11 @@ fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
 }
 
-/// The target of X, Y, W and H, and of the Path Length panel's field, includes the document, selected objects,
-/// anchors, segments, ruler guides, the selected symbol part or Objects on Path member, and selected type paths.
+/// The target of the fields that show and set a value of the selection, such as X, Y, W and H, Path Length, the Anchor
+/// Inspector's fields and Fold Angle. It includes the document, selected objects, anchors, segments, ruler guides, the
+/// selected symbol part or Objects on Path member, and selected type paths.
 /// The cache uses the active document's ID and revision.
-pub(super) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+pub(crate) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
     let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
     let key = (st.uid, st.revision);
     if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
@@ -879,14 +880,14 @@ pub(crate) fn selected_guides(app: &VectorcraftApp) -> Option<(Option<f64>, Opti
 
 /// The selected ruler guides' view of the panel (#1597), also the Properties panel's Transform
 /// section for them: X moves the vertical ones and Y the horizontal ones, together, and Rotate
-/// turns them ([`guide_rotate_field`]).
+/// turns them ([`guide_rotate_field`]). X and Y drop an unfinished value when the selection changes.
 pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Option<f64>, Option<f64>)) {
-    let lengths = general_lengths(app);
+    let (lengths, target) = (general_lengths(app), selection_target(app));
     let origin = app.ruler_origin();
     for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
-            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit)
+            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit)
             .inner;
         let Some(edit) = edit else { continue };
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {

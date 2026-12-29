@@ -295,6 +295,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
+//! keeps a value typed for one object when another is selected ([`untargeted_field`]).
+//!
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
@@ -419,6 +422,7 @@ mod unpainted_bounds;
 mod unpainted_stroke;
 mod unseeded_random;
 mod unseen_move;
+mod untargeted_field;
 mod value_skip;
 mod whole_file;
 mod written_id;
@@ -558,6 +562,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedNotes,
     IdleFrame,
+    UntargetedField,
 }
 
 impl Rule {
@@ -651,6 +656,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedNotes,
         Rule::IdleFrame,
+        Rule::UntargetedField,
     ];
 
     pub fn id(self) -> &'static str {
@@ -744,6 +750,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::IdleFrame => "idle-frame",
+            Rule::UntargetedField => "untargeted-field",
         }
     }
 
@@ -966,6 +973,9 @@ impl Rule {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
+            Rule::UntargetedField => {
+                "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
+            }
         }
     }
 
@@ -1068,7 +1078,8 @@ fn route_gate_changed(
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit` and `dropped-notes`, which read the
 /// code that ships too.
-/// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
+/// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
+/// hit if the field lost its target.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1085,6 +1096,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedNotes
             | Rule::IdleFrame
+            | Rule::UntargetedField
     )
 }
 
@@ -3777,6 +3789,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
+    hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)

@@ -876,6 +876,37 @@ fn the_crop_box_steps_by_the_units_own_step_with_the_preference_on() {
     }
 }
 
+/// A value typed for one image in Crop Image's fields and not entered is dropped when another image is selected.
+#[test]
+fn an_unfinished_crop_value_does_not_reach_another_image() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-other");
+    let path = dir.file("crop.png", &png(100, 50, 72.0));
+    for (label, option) in [("Resolution", "/ppi"), ("Width", "/rect/2")] {
+        let mut app = app();
+        let [first, second] = [(); 2].map(|()| {
+            app.run("file.place", json!({"path": path, "link": false})).unwrap();
+            selected_image(&app).id.0
+        });
+        app.run("select.set", json!({"ids": [first]})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar.click_role(label, Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("20+");
+        bar.app().run("select.set", json!({"ids": [second]})).unwrap();
+        bar.frame();
+        bar.type_text("30");
+        bar.key(Key::Enter, Modifiers::NONE);
+        let app = bar.app();
+        assert_eq!(app.session.tool_id(), "cropImage", "{label}");
+        let set = app.session.tool_options().pointer(option).and_then(Value::as_f64).expect(label);
+        assert!((set - 30.0).abs() < 1e-6, "{label}: the second image takes 30, not 20+30: {set}");
+    }
+}
+
 /// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
 /// decoded, as raster exports do.
 #[test]

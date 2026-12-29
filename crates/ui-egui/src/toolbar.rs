@@ -1405,7 +1405,8 @@ fn select_by_path_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// Crop Image's cropping options: the cropped image's resolution (PPI: a list, with the
 /// resolutions above what the image allows disabled, or a typed value), the reference point, the
 /// box's X and Y (that point) and size (W, H) in the general unit with the link that keeps their
-/// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape).
+/// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape). The
+/// fields drop an unfinished value when another image is selected.
 fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     use vectorcraft_tools::cropimage::{self as crop, PPI_CHOICES};
     let opts = app.session.tool_options();
@@ -1421,6 +1422,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }) else {
         return;
     };
+    let target = crate::panels::transform::selection_target(app);
     let reference = opts["reference"].as_u64().filter(|v| *v <= 8).map_or(crop::CENTER, |v| v as usize);
     let linked = opts["linked"].as_bool().unwrap_or(false);
     let mut edits = Vec::new();
@@ -1435,7 +1437,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
         // shows as it is; an edit there sets at most the limit.
         let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=max.max(ppi).max(1.0)).fixed_decimals(2);
-        if let Some(v) = field.show(ui).value().copied().flatten() {
+        if let Some(v) = field.edit_target(target).show(ui).value().copied().flatten() {
             edits.push(("ppi", json!(v.min(max.max(1.0)))));
         }
     });
@@ -1451,6 +1453,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         .length_decimals(crate::canvas::rulers::length_decimals)
         .reference_look(ReferencePointLook::Squares)
         .groups(groups)
+        .edit_target(target)
         .bar();
     let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
     if let Some(on) = out.linked {
