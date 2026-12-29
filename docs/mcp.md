@@ -14046,6 +14046,7 @@ id can claim the link, and copies can keep it only when no library claims it. A 
 a count greater than every existing claim (`linksMoved: {file: {from, count}}`), and its claim gives way if the source
 still claims the link with a lower count, with an absent entry counting as zero. The highest remaining count wins,
 with ties going to the first library when finding an owner or to the library that already had the link when rereading it in the same window.
+After an older copy of the source library's file is put back, the link belongs to that library again, also in a window that was open meanwhile.
 While the folder or a library file in it can't be read, moving a graphic with a linked file is an error that moves nothing.
 Deleting the graphic or its library deletes the file, and
 the link is then missing; the file stays while another library file in the folder names it, or the folder or any of them can't be read.

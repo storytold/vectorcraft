@@ -303,6 +303,8 @@ pub struct Libraries {
     saves: u64,
     /// The value of `saves` after the last save of each item.
     saved_at: HashMap<EditedItem, u64>,
+    /// What the libraries that linked files were moved from claim in their files.
+    sources: linked::SourceClaims,
 }
 
 impl Libraries {
@@ -1240,7 +1242,7 @@ fn library_paths(dir: &str) -> (Vec<String>, std::io::Result<()>) {
     v.retain(|(_, path)| {
         std::fs::canonicalize(path).map_or(true, |file| {
             // One whose kind can't be read is listed: it may be a library.
-            std::fs::metadata(&file).map_or(true, |m| m.is_file()) && files.insert(file)
+            crate::file_access::unconfined(|| std::fs::metadata(&file)).map_or(true, |m| m.is_file()) && files.insert(file)
         })
     });
     (v.into_iter().map(|(_, path)| path).collect(), listed)

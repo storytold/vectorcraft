@@ -29,6 +29,7 @@ use super::{
     EditedItem, Imported, ItemKind, ItemRef, Libraries, Library, LibraryGraphic, LinkMove, Received, WriteFailed, end_edits, file_stem_for,
     in_one_step, item_param, library_paths, open_to_edit, place_center, read_library, remove_file, stem_of,
 };
+use crate::SourceStamp;
 
 /// The folder of the linked graphics' files, in the library folder.
 const LINKED_DIR: &str = "Linked Graphics";
@@ -67,6 +68,10 @@ impl LinkClaim {
 }
 
 type FileClaims = HashMap<String, Vec<LinkClaim>>;
+
+/// The counts with which library files claim linked files, by library id, each with its file's stamp from before it was
+/// read. A linked file is named in lowercase.
+pub(super) type SourceClaims = HashMap<String, (SourceStamp, HashMap<String, u32>)>;
 
 struct BestClaim {
     index: usize,
@@ -222,6 +227,32 @@ impl Libraries {
         (named, unread)
     }
 
+    /// Bring [`Self::sources`] up to date for the libraries that the linked files of `lib` were moved from. A file is
+    /// read again when its stamp has changed, when it was too new to tell, or when it could not be read.
+    fn refresh_sources(&mut self, lib: &Library) {
+        let from: HashSet<_> = lib.links_moved.values().map(|movement| movement.from.as_str()).collect();
+        for id in from {
+            // A library file can give any id: one with a folder in it is not a library of this folder.
+            let path = self.path(id).filter(|_| std::path::Path::new(id).file_name().is_some_and(|name| name == id));
+            let stamped = path.and_then(|path| Some((crate::file_access::unconfined(|| fileio::source_stamp(&path))?, path)));
+            let Some((stamp, path)) = stamped else {
+                self.sources.remove(id);
+                continue;
+            };
+            if self.sources.get(id).is_some_and(|(kept, _)| kept.link_time.is_some() && *kept == stamp) {
+                continue;
+            }
+            let Some(source) = read_library(&path) else {
+                self.sources.remove(id);
+                continue;
+            };
+            let mut named = FileClaims::new();
+            source.add_claims(id, &mut named);
+            let counts = named.into_iter().filter_map(|(file, claims)| Some((file, claims.first()?.count()?))).collect();
+            self.sources.insert(id.to_string(), (stamp, counts));
+        }
+    }
+
     /// Read library `id` and refresh its linked files here. When its file is gone, keep links nobody else
     /// names. When it can't be read, keep all of them.
     pub(super) fn read_again(&mut self, id: &str) -> Option<Library> {
@@ -243,7 +274,8 @@ impl Libraries {
             return None;
         };
         note(&lib);
-        let mut staying = self.links_to_keep(id, &lib, here);
+        self.refresh_sources(&lib);
+        let mut staying = self.links_to_keep(id, &lib, self.get(id)?);
         for g in &mut lib.graphics {
             g.linked_files.retain(|file| staying.remove(&file.to_lowercase()));
         }
@@ -264,9 +296,18 @@ impl Libraries {
     fn links_to_keep(&self, id: &str, lib: &Library, here: &Library) -> HashSet<String> {
         let had: HashSet<_> = here.linked_files(None).into_iter().map(|file| file.to_lowercase()).collect();
         let files = lib.linked_files(None);
-        let ask = files
-            .iter()
-            .any(|file| !lib.owns_links(id) || !had.contains(&file.to_lowercase()) || lib.links_moved.get(file) != here.links_moved.get(file));
+        // The library a file was moved from claims it again once an older copy of its file is back.
+        let claimed_again = |file: &str| {
+            let Some(movement) = lib.links_moved.get(file) else { return false };
+            let count = self.sources.get(&movement.from).and_then(|(_, counts)| counts.get(&file.to_lowercase()));
+            count.is_some_and(|count| *count < movement.count)
+        };
+        let ask = files.iter().any(|file| {
+            !lib.owns_links(id)
+                || !had.contains(&file.to_lowercase())
+                || lib.links_moved.get(file) != here.links_moved.get(file)
+                || claimed_again(file)
+        });
         if !ask {
             return files.into_iter().map(|file| file.to_lowercase()).collect();
         }

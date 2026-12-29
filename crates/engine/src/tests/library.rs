@@ -217,12 +217,58 @@ fn an_interrupted_move_leaves_the_link_with_one_library() {
     let moved = run(&mut s, "library.moveItems", json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"}));
     let g = moved["items"][0]["item"].as_str().unwrap().to_string();
     let after = std::fs::read(&zulu).unwrap();
+    let mut window = session();
+    window.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    assert_eq!(window.linked_graphic(&file).unwrap().unwrap().library, "Alpha");
     std::fs::write(&zulu, before).unwrap();
     assert_eq!(owner_after_restart(&dir, &file), "Zulu", "the files as they were between the two writes");
+    assert_eq!(window.linked_graphic(&file).unwrap().unwrap().library, "Zulu", "a window that had the link in Alpha");
 
     std::fs::write(&zulu, after).unwrap();
     move_refused_after(&mut s, "Alpha", &g, "Zulu");
     assert_eq!(owner_after_restart(&dir, &file), "Alpha");
+}
+
+/// A window that has a moved link reads the library it came from again only when that library's file changes, also
+/// one with a file name that the app would not give it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_window_reads_the_library_a_link_came_from_once_until_its_file_changes() {
+    use crate::cmd::{fileio::FILES_READ, links::test_clock};
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-source");
+    let (_, g, file) = linked_in_zulu(&dir);
+    let brand = dir.join("Brand.v2.vclibrary");
+    let before = std::fs::read_to_string(dir.join("Zulu.vclibrary")).unwrap().replace("\"Zulu\"", "\"Brand.v2\"");
+    std::fs::remove_file(dir.join("Zulu.vclibrary")).unwrap();
+    std::fs::write(&brand, &before).unwrap();
+    let open = || {
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        s
+    };
+    let owner = |s: &mut Session| s.linked_graphic(&file).unwrap().unwrap().library;
+    run(&mut open(), "library.moveItems", json!({"library": "Brand.v2", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"}));
+
+    let mut window = open();
+    let brand_path = brand.to_string_lossy().to_string();
+    let mut looks = || {
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let library = owner(&mut window);
+        (library, FILES_READ.with(|r| r.take()).contains(&brand_path))
+    };
+    let written = std::fs::metadata(&brand).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let _just_written = test_clock::at(written);
+    assert_eq!(looks(), ("Alpha".to_string(), true));
+    // From here on, the file's time tells whether it has changed.
+    let _later = test_clock::at(written + 60_000);
+    assert_eq!(looks(), ("Alpha".to_string(), true), "it was read when it was too new to tell");
+    assert_eq!(looks(), ("Alpha".to_string(), false), "it has not changed");
+    std::fs::write(&brand, "{").unwrap();
+    assert_eq!(looks(), ("Alpha".to_string(), true), "it can't be read");
+    assert_eq!(looks(), ("Alpha".to_string(), true), "it is tried again");
+    std::fs::write(&brand, &before).unwrap();
+    assert_eq!(looks(), ("Brand.v2".to_string(), true));
+    assert_eq!(owner(&mut open()), "Brand.v2", "after a restart");
 }
 
 /// A later move wins over the claim left by a failed move without rewriting that library.
