@@ -295,7 +295,7 @@ fn warp_node(n: &mut Node, f: &dyn Fn(Point) -> Point, h: Option<&Homography>, s
     let eps = bounds.map_or(0.5, |b| (b.width().max(b.height()) * 0.05).max(0.5));
     // A step from a point in front of the viewer can reach past the horizon, so a projection gives
     // its own derivative there. A gradient placed past the horizon goes with the art in front of it.
-    let near = |p: Point| h.and_then(|h| affine_in_front(h, p, || bounds)).unwrap_or_else(|| affine_near(f, p, eps));
+    let near = |p: Point| h.map_or_else(|| affine_near(f, p, eps), |h| affine_in_front(h, p, || bounds));
     n.pin_gradients();
     // The steps follow the spine onto the plane. A puppet mesh does not cover the spine.
     let spine = h.and_then(|h| blend_spine(n).or_else(|| unused_spine(n, h)));

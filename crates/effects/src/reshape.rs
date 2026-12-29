@@ -8824,10 +8824,11 @@ fn project_path_leaves(art: &mut Node, h: &craft_geom::Homography, least: f64) {
     let mut each_path = |leaf: &mut Node| {
         let fitted = FITTED_GRADIENTS.get().then(|| leaf.appearance.clone());
         leaf.pin_gradients();
-        // Solid art has no gradient to place, so it is not measured.
-        let bounds = if leaf.appearance.drawing_gradients().next().is_some() { leaf.geometric_bounds() } else { None };
-        let near = |p| vectorcraft_doc::live::affine_in_front(h, p, || bounds).unwrap_or(craft_geom::Affine::IDENTITY);
-        leaf.appearance.warp_gradients(&near);
+        // The path is measured only for a gradient past the horizon, and then once.
+        let mut look = std::mem::take(&mut leaf.appearance);
+        let bounds = std::cell::LazyCell::new(|| leaf.geometric_bounds());
+        look.warp_gradients(&|p| vectorcraft_doc::live::affine_in_front(h, p, || *bounds));
+        leaf.appearance = look;
         if let Some(fitted) = fitted {
             leaf.appearance.refit_gradients_of(&fitted);
         }

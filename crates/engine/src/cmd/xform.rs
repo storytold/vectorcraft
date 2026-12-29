@@ -142,10 +142,10 @@ impl Projective {
     /// A perspective warp gives its own derivative at `p` in front of its horizon. Its slope changes so
     /// fast beside the horizon that steps of a fixed length would give another one.
     /// When `p` is at or past the horizon, the derivative is that in front of it in `art`, the box of the
-    /// art that `p` belongs to ([`affine_in_front`]).
+    /// art that `p` belongs to ([`affine_in_front`]), or the identity when all of `art` is past it.
     fn affine_near(&self, p: Point, art: Option<Rect>) -> Affine {
-        if let Some(exact) = self.is_projective().then(|| affine_in_front(&self.homography(), p, || art)).flatten() {
-            return exact;
+        if self.is_projective() {
+            return affine_in_front(&self.homography(), p, || art);
         }
         let eps = 1.0;
         let o = self.apply(p);

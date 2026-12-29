@@ -18233,10 +18233,10 @@ art, with 1 pt added on each side, reaches past the warp's horizon, the object c
 When the center is at or past the horizon, the distort is an error and nothing changes. This rule is VectorCraft's own.
 
 A placed gradient follows the warp at its own center, and each point of a freeform gradient at its own place. When that
-place is at or past the warp's horizon, the gradient or the point follows the warp at the center of its object instead,
-so the colors at that center stay as they were. When the object's center is past the horizon too, the corner of the
-object's box that the warp enlarges least counts. Art on a perspective plane follows the same rule. This rule is
-VectorCraft's own.
+place is at or past the warp's horizon, the gradient or the point follows the warp at the center of its object instead.
+When the object's center is past the horizon too, the corner of the object's box that the warp enlarges least counts.
+When the whole box is past the horizon, the gradient stays where it is. Art on a perspective plane follows the same
+rule. This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}

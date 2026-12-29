@@ -2516,6 +2516,12 @@ fn a_gradient_placed_past_the_warps_horizon_goes_with_the_art() {
         let start = fill_geom(&s, id).start;
         assert!(start.distance(want) < 1e-6, "on {place}: {start:?}, not {want:?}");
     }
+    // All of this path is past the horizon, so its gradient stays.
+    let mut s = session();
+    let id = rect(&mut s, 210.0, 0.0, 20.0, 20.0);
+    s.execute("paint.setFill", &radial).unwrap();
+    warp(&mut s, id);
+    assert_eq!(fill_geom(&s, id).start, Point::new(220.0, 10.0));
     let mut s = session();
     let id = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
     let points = json!([{"at": [40, 10], "color": "#ff0000"}, {"at": [220, 10], "color": "#0000ff"}]);
