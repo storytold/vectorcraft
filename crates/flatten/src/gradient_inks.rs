@@ -1,0 +1,369 @@
+//! The swatches of a gradient that Object › Expand and Outline Stroke turn into plain art.
+//!
+//! A solid paint and a mesh point link to one swatch, and a gradient mixes several. Where two spot
+//! inks mix, each goes in a layer of its own, and the upper layers multiply over the lowest one: the
+//! canvas shows and the plates print the inks over each other, as they do for the gradient.
+
+use std::sync::Arc;
+
+use vectorcraft_color::cms::{Cms, Intent, Model};
+use vectorcraft_color::gradient::{GradientMethod, MidpointCurve};
+use vectorcraft_color::swatch::REGISTRATION;
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::inks::{spot_color, stop_inks};
+use vectorcraft_doc::live::GradientMesh;
+use vectorcraft_doc::{ColorMode, Document, Knockout, Node, OpacityMask};
+use vectorcraft_engine_art::doc_cms;
+
+/// The warning for a gradient whose spot colors its expanded art can't keep ([`InkNotes::lost`]).
+pub const SPOTS_TO_PROCESS: &str = "Spot colors in freeform gradients, in gradients mixed around the hue wheel and in gradients that mix Registration became process colors, as they are exported";
+/// The warning for art in layers that shows other colors than its gradient ([`InkNotes::shifted`]).
+pub const MIXES_SHIFTED: &str = "Some gradients became art with each spot color in a part of its own, so that it stays on its plate: the colors in between look a little different";
+
+/// An amount of ink that prints nothing.
+const NO_INK: f32 = 1e-4;
+
+/// A gradient in layers from the bottom up, each printing one spot ink at most at any place.
+/// Their midpoints are all centered, and [`Gradient::stop_at`] gives the links of the colors between
+/// their stops.
+pub struct InkLayers {
+    pub layers: Vec<Gradient>,
+    /// With several layers, which are opaque: the gradient's opacity as the grays of an opacity mask,
+    /// unless it is opaque.
+    pub opacity: Option<Gradient>,
+}
+
+/// A place along a gradient: what prints there.
+#[derive(Clone)]
+struct Mix {
+    offset: f32,
+    opacity: f32,
+    /// The color shown.
+    color: Color,
+    /// How much of each spot ink.
+    spots: Vec<f32>,
+    /// The process inks beside them, and their color.
+    process: [f32; 4],
+    process_color: Color,
+    /// A swatch without a plate of its own and its tint.
+    link: Option<(String, f32)>,
+}
+
+impl Mix {
+    fn prints_process(&self) -> bool {
+        self.process.iter().any(|v| *v > NO_INK)
+    }
+
+    fn is_paper(&self) -> bool {
+        !self.prints_process() && self.spots.iter().all(|v| *v <= NO_INK)
+    }
+
+    /// The mix at `v` (0..1) of the way to `next`.
+    fn toward(&self, next: &Mix, offset: f32, v: f32) -> Mix {
+        let lerp = |a: f32, b: f32| a + (b - a) * v;
+        let tint = |m: &Mix| m.link.as_ref().map_or(0.0, |(_, tint)| *tint);
+        let name = |m: &Mix| m.link.as_ref().map(|(name, _)| name.clone());
+        let link = match (name(self), name(next)) {
+            (a, b) if a == b => a,
+            (a, None) if next.is_paper() => a,
+            (None, b) if self.is_paper() => b,
+            _ => None,
+        };
+        Mix {
+            offset,
+            opacity: lerp(self.opacity, next.opacity),
+            color: mixed(&self.color, &next.color, v),
+            spots: self.spots.iter().zip(&next.spots).map(|(a, b)| lerp(*a, *b)).collect(),
+            process: std::array::from_fn(|i| lerp(self.process[i], next.process[i])),
+            process_color: mixed(&self.process_color, &next.process_color, v),
+            link: link.map(|name| (name, lerp(tint(self), tint(next)))),
+        }
+    }
+}
+
+fn is_white(c: &Color) -> bool {
+    *c == c.tinted(0.0)
+}
+
+/// Colors `a` and `b` mixed at `v` in the model they share, white in the model of the other one.
+fn mixed(a: &Color, b: &Color, v: f32) -> Color {
+    let (a, b) = match (is_white(a), is_white(b)) {
+        (true, false) => (b.tinted(0.0), *b),
+        (false, true) => (*a, a.tinted(0.0)),
+        _ => (*a, *b),
+    };
+    if a == b { a } else { a.lerp_keep_model(&b, v) }
+}
+
+/// The names of the spot inks with plates of their own in the stops of `g`.
+fn spot_names(d: &Document, g: &Gradient) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for name in g.stops.iter().filter_map(|s| s.swatch.as_ref()) {
+        if !names.contains(name) && spot_color(d, name).is_some() {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// Does `g` mix Registration, which prints on every plate, with another color?
+fn mixes_registration(g: &Gradient) -> bool {
+    let on_all = |s: &GradientStop| s.swatch.as_deref() == Some(REGISTRATION);
+    g.stops.iter().any(on_all) && !g.stops.iter().all(|s| on_all(s) || (s.swatch.is_none() && is_white(&s.color)))
+}
+
+/// Can the colors between the stops of `g` be mixes of their inks?
+fn mixes_inks(g: &Gradient) -> bool {
+    g.kind != GradientKind::Freeform && !g.method.is_hue() && !mixes_registration(g)
+}
+
+/// The stops of `g` and those its midpoints and its method add, as mixes of the inks `names`; `None`
+/// for a curve of too many stops. The colors are CMYK in a CMYK document that has others in `g`.
+fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent) -> Option<Vec<Mix>> {
+    let same_model = |model| g.stops.iter().all(|s| s.color.model() == model);
+    let separate = d.color_mode == ColorMode::Cmyk && !same_model(Model::Cmyk) && !same_model(Model::Gray);
+    let shown = |c: &Color| if separate { cms.convert(c, Model::Cmyk, intent) } else { *c };
+    let own = |s: &GradientStop| -> Mix {
+        let inks = stop_inks(d, cms, &s.color, s.swatch.as_deref().map(|n| (n, s.tint)), s.plates, intent);
+        let color = shown(&s.color);
+        let spots: Vec<f32> = names.iter().map(|n| inks.spot.as_ref().filter(|(name, _)| name == n).map_or(0.0, |(_, tint)| *tint)).collect();
+        let spot = s.swatch.as_ref().is_some_and(|n| names.contains(n));
+        let white = !spot && is_white(&s.color);
+        let [c, m, y, k] = inks.cmyk;
+        Mix {
+            offset: s.offset,
+            opacity: s.opacity,
+            color,
+            spots,
+            process: if white { [0.0; 4] } else { inks.cmyk },
+            process_color: if spot { Color::cmyk(c, m, y, k) } else { color },
+            link: s.swatch.clone().filter(|n| !spot && d.global_color(n).is_some()).map(|n| (n, s.tint)),
+        }
+    };
+    let stops: Vec<Mix> = g.stops.iter().map(own).collect();
+    let mut out = Vec::with_capacity(stops.len());
+    if g.method == GradientMethod::Perceptual {
+        for (offset, i, v, opacity) in g.ink_mixes()? {
+            let a = stops.get(i)?;
+            match stops.get(i + 1).filter(|_| v > 0.0) {
+                Some(b) => out.push(Mix { opacity, color: shown(&g.sample(offset).0), ..a.toward(b, offset, v) }),
+                None => out.push(a.clone()),
+            }
+        }
+        return Some(out);
+    }
+    let curve = g.painted_midpoints();
+    for (i, a) in stops.iter().enumerate() {
+        out.push(a.clone());
+        if let (Some(b), [from, to, ..]) = (stops.get(i + 1), g.stops.get(i..).unwrap_or_default())
+            && from.offset < to.offset
+        {
+            out.extend(curve.stops_between(from, to).into_iter().map(|(t, v)| a.toward(b, t, v)));
+        }
+    }
+    Some(out)
+}
+
+/// The layer of each spot ink, from `first` up, so that no two inks that print between the same two
+/// `stops` share one. The inks beside process colors come first when `with_process`.
+fn layers_of(stops: &[Mix], inks: usize, first: usize, with_process: bool) -> Vec<usize> {
+    let mut beside = vec![vec![false; inks]; inks];
+    let mut on_process = vec![false; inks];
+    for w in stops.windows(2).filter(|w| w[0].offset < w[1].offset) {
+        let printed: Vec<usize> = (0..inks).filter(|&i| w.iter().any(|m| m.spots[i] > NO_INK)).collect();
+        for &i in &printed {
+            on_process[i] |= with_process && w.iter().any(Mix::prints_process);
+            printed.iter().filter(|&&j| j != i).for_each(|&j| beside[i][j] = true);
+        }
+    }
+    let mut layers = vec![usize::MAX; inks];
+    let mut order: Vec<usize> = (0..inks).collect();
+    order.sort_by_key(|&i| !on_process[i]);
+    for i in order {
+        layers[i] = (first..).find(|l| (0..inks).all(|j| !beside[i][j] || layers[j] != *l)).unwrap_or(first);
+    }
+    layers
+}
+
+/// Gradient `g` of document `d` in layers that keep its spot inks and the links of its other global
+/// swatches. A stop of the lowest layer can print process inks with its spot ink
+/// ([`GradientStop::plates`]); with `apart`, as for a mesh, whose points can't, the process colors have
+/// that layer to themselves. `None` when `g` links to no swatch or its colors aren't mixes of inks.
+pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> {
+    let in_order = g.stops.windows(2).all(|w| w[0].offset <= w[1].offset);
+    if !in_order || g.stops.iter().all(|s| s.swatch.is_none()) || !mixes_inks(g) {
+        return None;
+    }
+    let (cms, names) = (doc_cms(d), spot_names(d, g));
+    let stops = mixes(d, g, &names, &cms, cms.settings().intent)?;
+    let bottom = usize::from(apart && stops.iter().any(Mix::prints_process));
+    let layer_of = layers_of(&stops, names.len(), bottom, bottom == 0);
+    let count = layer_of.iter().map(|l| l + 1).max().unwrap_or(1).max(1);
+    let layer = |l: usize| {
+        let on = |m: &Mix, i: usize| layer_of[i] == l && m.spots[i] > NO_INK;
+        // Stop `m` of a stretch where the layer prints ink `ink`, beside process colors or not.
+        let stop = |m: &Mix, ink: Option<usize>, beside: bool| -> GradientStop {
+            let white = || if is_white(&m.color) { m.color } else { m.color.tinted(0.0) };
+            let shows_all = count == 1 || (0..names.len()).all(|i| m.spots[i] <= NO_INK || layer_of[i] == l);
+            let process = l == 0 && m.prints_process();
+            let spot = ink.filter(|&i| on(m, i)).and_then(|i| d.tint_paint(&names[i], m.spots[i])?.color());
+            let color = match spot {
+                _ if (process || beside) && shows_all => m.color,
+                Some(ink) if process => over(&ink, &m.process_color),
+                Some(ink) => ink,
+                None if process => m.process_color,
+                None => white(),
+            };
+            let link = match ink {
+                Some(i) => Some((names[i].clone(), m.spots[i])),
+                None => m.link.clone().filter(|_| l == 0),
+            };
+            let (swatch, tint) = link.map_or((None, 1.0), |(name, tint)| (Some(name), tint));
+            let plates = ink.filter(|_| beside).map(|_| m.process);
+            let opacity = if count == 1 { m.opacity } else { 1.0 };
+            GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(m.offset, color) }
+        };
+        let mut out: Vec<GradientStop> = vec![];
+        let mut put = |s: GradientStop| {
+            if out.last() != Some(&s) {
+                out.push(s);
+            }
+        };
+        for w in stops.windows(2) {
+            let [a, b] = w else { continue };
+            let ink = (0..names.len()).find(|&i| on(a, i) || on(b, i)).filter(|_| a.offset < b.offset);
+            let beside = l == 0 && (a.prints_process() || b.prints_process());
+            // Two stops at one place are the ends of the stretches beside them, but for the first and
+            // the last stop, which color what lies past them.
+            if a.offset < b.offset {
+                put(stop(a, ink, beside));
+                put(stop(b, ink, beside));
+            }
+        }
+        for (at_end, m) in [(false, stops.first()), (true, stops.last())] {
+            let Some(m) = m else { continue };
+            let ink = (0..names.len()).find(|&i| on(m, i));
+            let s = stop(m, ink, l == 0 && m.prints_process());
+            match at_end {
+                false if out.first().is_none_or(|first| first.color != s.color) => out.insert(0, s),
+                true if out.last().is_none_or(|last| last.color != s.color) => out.push(s),
+                _ => {}
+            }
+        }
+        with_stops(g, out)
+    };
+    let see_through = count > 1 && stops.iter().any(|m| m.opacity < 1.0);
+    let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
+    Some(InkLayers { layers: (0..count).map(layer).collect(), opacity })
+}
+
+/// `g` with `stops`, which mix evenly.
+fn with_stops(g: &Gradient, stops: Vec<GradientStop>) -> Gradient {
+    Gradient { stops, method: GradientMethod::Classic, midpoints: MidpointCurve::Straight, ..g.clone() }
+}
+
+/// Color `a` printed over color `b`: in CMYK when both are, otherwise on screen.
+fn over(a: &Color, b: &Color) -> Color {
+    let both = |a: f32, b: f32| 1.0 - (1.0 - a) * (1.0 - b);
+    if let (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) = (a, b) {
+        return Color::cmyk(both(*c, *c2), both(*m, *m2), both(*y, *y2), both(*k, *k2));
+    }
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    Color::from_display_rgb(std::array::from_fn(|i| a[i] * b[i]))
+}
+
+/// Does `s` print process inks with a tint of its swatch, which only a gradient's stop holds?
+pub fn prints_both(s: &GradientStop) -> bool {
+    s.swatch.is_some() && s.tint > NO_INK && s.plates.is_some_and(|p| p.iter().any(|v| *v > NO_INK))
+}
+
+/// The color of `s` ([`Gradient::stop_at`] of a layer) as a fill: a tint of its swatch or an unlinked
+/// color, and for a spot ink with process inks a gradient that has `s` at both ends.
+pub fn flat_paint(d: &Document, s: &GradientStop) -> Paint {
+    if prints_both(s) {
+        let stops = [0.0, 1.0].map(|offset| GradientStop { offset, opacity: 1.0, midpoint: 0.5, ..s.clone() }).to_vec();
+        return Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    }
+    s.swatch.as_ref().filter(|_| s.tint > NO_INK).and_then(|name| d.tint_paint(name, s.tint)).unwrap_or_else(|| Paint::solid(s.color))
+}
+
+/// Is `g` one color of a spot ink with process inks ([`flat_paint`])? Expanding it would only repeat it.
+pub fn is_flat_mix(g: &Gradient) -> bool {
+    let first = g.stops.first();
+    first.is_some_and(prints_both)
+        && g.stops.iter().all(|s| first.is_some_and(|f| GradientStop { offset: s.offset, midpoint: s.midpoint, ..f.clone() } == *s))
+}
+
+/// Give the points of `m` that link to a swatch the color of its tint, and unlink those that print none
+/// of it, so a patch beside them can hold another ink.
+pub fn settle_links(d: &Document, m: &mut GradientMesh) {
+    for p in &mut m.points {
+        if let Some(name) = &p.swatch {
+            let paint = Some(p.tint).filter(|t| *t > NO_INK).and_then(|tint| d.tint_paint(name, tint));
+            p.set_paint(&paint.unwrap_or_else(|| Paint::solid(p.color)));
+        }
+    }
+}
+
+/// The art of each of `layers`, from the bottom up, in one place: the upper parts multiply over the
+/// lowest one, with `opacity` as an opacity mask. A single part is itself.
+pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opacity: Option<Node>) -> Option<Node> {
+    if parts.len() == 1 && opacity.is_none() {
+        return parts.pop();
+    }
+    for (i, (part, layer)) in parts.iter_mut().zip(layers).enumerate() {
+        if i > 0 {
+            part.blend = BlendMode::Multiply;
+        }
+        let mut names: Vec<&String> = layer.stops.iter().filter_map(|s| s.swatch.as_ref()).collect();
+        names.dedup();
+        if let [name] = names[..] {
+            part.name = Some(name.clone());
+        }
+    }
+    let mut group = Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect());
+    // The parts only mix with each other, also in a knockout group.
+    (group.isolate, group.knockout) = (true, Knockout::Off);
+    group.extras_mut().mask = opacity.map(|art| Box::new(OpacityMask::new(art, true)));
+    Some(group)
+}
+
+/// What expanding gradients changes about their inks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InkNotes {
+    /// Spot inks become process colors.
+    pub lost: bool,
+    /// Colors between a spot ink and other colors look different.
+    pub shifted: bool,
+}
+
+impl InkNotes {
+    /// Note what happens to `g`, expanded to a mesh or to steps.
+    pub fn add(&mut self, d: &Document, g: &Gradient, mesh: bool) {
+        let names = spot_names(d, g);
+        if names.is_empty() {
+            return;
+        }
+        let Some(kept) = ink_layers(d, g, mesh) else {
+            self.lost = true;
+            return;
+        };
+        let perceptual = !g.method.is_classic() && kept.layers.len() > 1;
+        // A process layer that no spot ink overlaps, as in a gradient that goes through white, shows as it is.
+        let overlaps = || {
+            g.stops.windows(2).any(|w| {
+                let spot = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| names.contains(n)) && s.tint > NO_INK;
+                let process = |s: &GradientStop| (!spot(s) && !is_white(&s.color)) || s.plates.is_some();
+                (spot(&w[0]) && process(&w[1])) || (process(&w[0]) && spot(&w[1]))
+            })
+        };
+        // A mesh along a line holds an even mix of two colors in the points at its ends.
+        let even = g.kind == GradientKind::Linear && !g.moves_midpoints() && g.method.is_classic();
+        self.shifted |= perceptual || (mesh && !even && overlaps());
+    }
+
+    /// The warnings, in order.
+    pub fn warnings(self) -> impl Iterator<Item = &'static str> {
+        [(self.lost, SPOTS_TO_PROCESS), (self.shifted, MIXES_SHIFTED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text)
+    }
+}

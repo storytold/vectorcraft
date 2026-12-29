@@ -48,7 +48,12 @@ fn black() -> Value {
 /// per point, and the answer. `flattener` flattens each plate of "postscript" and the composite page
 /// of "flattened pdf"; "pdf" keeps its transparency.
 fn plate(s: &mut Session, format: &str, ink: &str, flattener: &str) -> (Rendered, Value) {
-    let inks = INKS.map(|name| json!({"name": name, "print": name == ink}));
+    plate_among(s, &INKS, format, ink, flattener)
+}
+
+/// [`plate`] of a document with these `inks`.
+fn plate_among(s: &mut Session, inks: &[&str], format: &str, ink: &str, flattener: &str) -> (Rendered, Value) {
+    let inks: Vec<Value> = inks.iter().map(|name| json!({"name": name, "print": *name == ink})).collect();
     let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "output": {"mode": "separations", "inks": inks}});
     let mut p = json!({"format": if format == "postscript" { "postscript" } else { "pdf" }, "settings": settings});
     match format {
@@ -703,4 +708,122 @@ fn spot_art_multiplied_over_an_ink_of_its_own_color_keeps_that_ink() {
     square(&mut s, 60.0, 100.0, red_ink());
     run(&mut s, "transparency.set", json!({"blend": "Multiply"}));
     check_composite(&mut s, &[((40, 40), &[("Yellow", 100)]), ((90, 90), &[("Yellow", 100), ("Red Ink", 100)]), ((140, 140), &[("Red Ink", 100)])]);
+}
+
+/// The inks of [`two_inks`].
+const TWO_INKS: [&str; 6] = ["Cyan", "Magenta", "Yellow", "Black", "Red Ink", "Blue Ink"];
+
+/// A 200 × 200 document in `mode` with the spot inks Red Ink and Blue Ink.
+fn two_inks(mode: &str) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+    let inks = if mode == "cmyk" {
+        [json!({"c": 0, "m": 90, "y": 80, "k": 0}), json!({"c": 90, "m": 60, "y": 0, "k": 20})]
+    } else {
+        [json!("#d0202a"), json!("#1a2a60")]
+    };
+    for (name, color) in ["Red Ink", "Blue Ink"].into_iter().zip(inks) {
+        run(&mut s, "swatch.new", json!({"name": name, "color": color, "spot": true}));
+    }
+    s
+}
+
+/// The document as the canvas shows it, at one pixel per point.
+fn canvas(s: &Session) -> Rendered {
+    Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
+}
+
+/// The two stops of a gradient from Red Ink to `to`.
+fn red_to(to: Value) -> Value {
+    json!([{"offset": 0, "swatch": "Red Ink"}, to])
+}
+
+/// Checks that running `expand` with `p` on the selection leaves the plates and, within `levels`, the
+/// colors on the canvas as they are, and gives its answer.
+fn check_expanded(s: &mut Session, what: &str, (expand, p): (&str, Value), levels: i32) -> Value {
+    const AT: [(u32, u32); 6] = [(30, 100), (60, 95), (99, 60), (110, 130), (140, 105), (170, 100)];
+    let look = |s: &mut Session| -> (Vec<[i32; 6]>, Vec<[u8; 4]>) {
+        let plates = TWO_INKS.map(|ink| {
+            let drawn = plate_among(s, &TWO_INKS, "pdf", ink, "medium").0;
+            AT.map(|at| ink_at(&drawn, at))
+        });
+        let shown = canvas(s);
+        (plates.to_vec(), AT.map(|(x, y)| shown.pixel(x, y)).to_vec())
+    };
+    let (plates, colors) = look(s);
+    let reply = run(s, expand, p);
+    let (after, shown) = look(s);
+    for (ink, (before, after)) in TWO_INKS.iter().zip(plates.iter().zip(&after)) {
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() <= 3), "{what}: the {ink} plate has {after:?}, not {before:?}");
+    }
+    for (at, (a, b)) in AT.iter().zip(colors.iter().zip(&shown)) {
+        assert!(a.iter().zip(b).all(|(a, b)| (i32::from(*a) - i32::from(*b)).abs() <= levels), "{what} at {at:?}: {b:?}, not {a:?}");
+    }
+    reply
+}
+
+/// Expand leaves a gradient's inks on their plates and its colors on the canvas: tints of one ink, two
+/// inks over each other, and an ink beside process colors, in shapes and in a mesh.
+#[test]
+fn an_expanded_gradient_prints_on_its_own_plates() {
+    let blue = || json!({"offset": 1, "swatch": "Blue Ink"});
+    for mode in ["rgb", "cmyk"] {
+        let process = if mode == "cmyk" { json!({"c": 80, "m": 0, "y": 30, "k": 0}) } else { json!("#1090d0") };
+        let gradients = [
+            ("a tint", json!({"stops": red_to(json!({"offset": 1, "swatch": "Red Ink", "tint": 10}))})),
+            ("white, midpoint moved", json!({"stops": [{"offset": 0, "swatch": "Red Ink", "midpoint": 30}, {"offset": 1, "color": {"gray": 0}}]})),
+            ("two inks", json!({"stops": red_to(blue())})),
+            ("two inks, radial", json!({"kind": "radial", "stops": red_to(blue())})),
+            ("two inks, fading", json!({"stops": red_to(json!({"offset": 1, "swatch": "Blue Ink", "opacity": 20}))})),
+            (
+                "two inks and process",
+                json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "color": process}]}),
+            ),
+            ("process", json!({"stops": red_to(json!({"offset": 1, "color": process}))})),
+        ];
+        for (name, gradient) in gradients {
+            for to in ["objects", "mesh"] {
+                let mut s = two_inks(mode);
+                square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+                let what = format!("{mode}, {name}, {to}");
+                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), 4);
+                assert!(reply["warning"].is_null(), "{what}: {reply}");
+            }
+        }
+    }
+}
+
+/// So do the meshes of a gradient that runs along or across a stroke.
+#[test]
+fn an_outlined_stroke_gradient_prints_on_its_own_plates() {
+    for mode in ["along", "across"] {
+        let mut s = two_inks("rgb");
+        let id = run(&mut s, "path.create", json!({"d": "M20 100H180"}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"none": true}));
+        run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear", "stops": red_to(json!({"offset": 1, "swatch": "Blue Ink"}))}}));
+        run(&mut s, "stroke.set", json!({"weight": 120}));
+        run(&mut s, "paint.editGradient", json!({"ids": [id], "stroke": true, "strokeMode": mode}));
+        check_expanded(&mut s, mode, ("object.path.outlineStroke", json!({})), 6);
+    }
+}
+
+/// A step that prints an ink and process colors is a fill Expand leaves alone, and an ink that the
+/// expanded art can't keep gives a warning.
+#[test]
+fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
+    let process = json!({"offset": 1, "color": "#1090d0"});
+    let mut s = two_inks("rgb");
+    square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": red_to(process.clone())}}));
+    assert!(run(&mut s, "object.expand", json!({"steps": 5}))["warning"].is_null());
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["gradient"], false, "the steps are flat colors");
+    for (gradient, to, want) in [
+        (json!({"kind": "freeform", "stops": red_to(process.clone())}), "mesh", "became process colors"),
+        (json!({"method": "hue-clockwise", "stops": red_to(process.clone())}), "objects", "became process colors"),
+        (json!({"kind": "radial", "stops": red_to(process.clone())}), "mesh", "look a little different"),
+    ] {
+        let mut s = two_inks("rgb");
+        square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+        let reply = run(&mut s, "object.expand", json!({"gradient": to}));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains(want)), "{gradient}: {reply}");
+    }
 }

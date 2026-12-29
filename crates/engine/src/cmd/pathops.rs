@@ -15,6 +15,7 @@ use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{
     AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
 };
+use vectorcraft_flatten::gradient_inks::InkNotes;
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::outline::OUTLINE_TOO_COMPLEX;
 use vectorcraft_flatten::outline::each_leaf;
@@ -28,7 +29,7 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback,
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::oncanvas::holding;
-use super::textwrap_results::{warn_dropped, with_dropped};
+use super::textwrap_results::{append_warning, warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_or, switch_or, text_param,
@@ -2863,10 +2864,28 @@ pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStro
 /// Replace the selected strokes with filled outlines using the current trimming setting.
 fn outline_selection(s: &mut Session, stays: StaysStroked) -> Result<Value> {
     let roots = selected_roots(s)?;
+    let inks = stroke_ink_notes(&s.doc()?.doc, &roots);
     let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays))?;
     let mut reply = ids_json(&ids);
     warn_dropped(&mut reply, wrap_dropped);
+    for note in inks.warnings() {
+        append_warning(&mut reply, note);
+    }
     Ok(reply)
+}
+
+/// What outlining the strokes under `roots` changes about the inks of their gradients along or across them.
+pub(super) fn stroke_ink_notes(d: &Document, roots: &[NodeId]) -> InkNotes {
+    let mut inks = InkNotes::default();
+    for root in roots.iter().filter_map(|id| d.node(*id)) {
+        root.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                let strokes = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None });
+                strokes.filter(|st| outlinable(st)).filter_map(|st| st.path_gradient()).for_each(|g| inks.add(d, &g.gradient, true));
+            }
+        });
+    }
+    inks
 }
 
 /// Replace the strokes of `roots` with filled outlines in one undo step, and select the results.

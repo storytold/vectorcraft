@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, Gradient};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::placed_document::BrushOwners;
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ShapeMode};
@@ -15,6 +15,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy};
+use crate::gradient_inks::{InkLayers, ink_layers, settle_links, stacked};
 use crate::wraps::note_dropped;
 
 /// Paint identity carried through a Pathfinder operation.
@@ -246,13 +247,33 @@ pub fn outlined_stroke(
     }
     if let Some(g) = st.path_gradient() {
         // A gradient along or across the stroke: gradient meshes clipped to its outline.
-        let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, &g.gradient);
         let mut clip = shape_node(d, outline, None);
         if crate::clipping::as_clipping_path(&mut clip).is_err() {
             return Ok(None);
         }
-        let meshes: Vec<Node> = meshes.into_iter().map(|m| Node::new(d.alloc_id(), NodeKind::Mesh(m))).collect();
-        let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
+        let meshes = |d: &mut Document, g: &Gradient| -> Vec<Node> {
+            let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, g);
+            let mut made = Vec::with_capacity(meshes.len());
+            for mut m in meshes {
+                settle_links(d, &mut m);
+                made.push(Node::new(d.alloc_id(), NodeKind::Mesh(m)));
+            }
+            made
+        };
+        let art = match ink_layers(d, &g.gradient, true) {
+            Some(InkLayers { layers, opacity: None }) if layers.len() == 1 => meshes(d, &layers[0]),
+            Some(InkLayers { layers, opacity }) => {
+                let mut part = |d: &mut Document, g: &Gradient| {
+                    let art = meshes(d, g).into_iter().map(Arc::new).collect();
+                    Node::group(d.alloc_id(), art)
+                };
+                let parts = layers.iter().map(|layer| part(d, layer)).collect();
+                let opacity = opacity.map(|grays| part(d, &grays));
+                stacked(d, &layers, parts, opacity).into_iter().collect()
+            }
+            None => meshes(d, &g.gradient.without_links()),
+        };
+        let children = std::iter::once(clip).chain(art).map(Arc::new).collect();
         let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
         let mut art = with_transparency(d, group, st.opacity, st.blend);
         art.appearance.effects = st.effects.clone();

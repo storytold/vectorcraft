@@ -74,6 +74,7 @@ pub mod envelope;
 pub mod expand;
 pub mod families;
 mod files;
+pub mod gradient_inks;
 pub mod inks;
 pub mod intertwine;
 pub mod names;
