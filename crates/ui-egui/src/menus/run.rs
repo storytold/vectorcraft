@@ -424,6 +424,9 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.exportForScreens" => io::export_for_screens(app, p.clone()),
         "file.export.png" if s("path").is_none() => {
+            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
+                return Some(Err(e));
+            }
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
             io::target_path(app, None, "png", move |app, path| {
                 let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
@@ -1378,6 +1381,9 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
+            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
+                return Some(Err(e));
+            }
             if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
                 return Some(Err("`useArtboards` must be true or false".into()));
             }

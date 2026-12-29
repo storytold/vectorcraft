@@ -3142,17 +3142,23 @@ fn save_command(mode: SaveMode) -> &'static str {
     }
 }
 
-/// `p` with `acknowledgeLoss: true`.
+/// `p` with `acknowledgeLoss: true`. A value that a save refuses stays, so that [`plan`] refuses it.
 fn acknowledged(p: &Value) -> Value {
     let mut p = if p.is_object() { p.clone() } else { json!({}) };
-    p["acknowledgeLoss"] = json!(true);
+    if fileio::check_acknowledge_loss(&p, "file.save", true).is_ok() {
+        p["acknowledgeLoss"] = json!(true);
+    }
     p
 }
 
-/// `p` with `file` first in the list of files whose losses `acknowledgeLoss` accepts.
+/// `p` with `file` first in the list of files whose losses `acknowledgeLoss` accepts. Of a list that
+/// is full, the last file is left out: a write over it is still refused or asked about. A list that a
+/// save refuses, which only a saved step can bring here, is left out.
 fn acknowledging(p: &Value, file: String) -> Value {
     let mut p = if p.is_object() { p.clone() } else { json!({}) };
-    let mut files = p["acknowledgeLoss"].as_array().cloned().unwrap_or_default();
+    let taken = fileio::check_acknowledge_loss(&p, "file.save", true).is_ok();
+    let mut files = p["acknowledgeLoss"].as_array().filter(|_| taken).cloned().unwrap_or_default();
+    files.truncate(fileio::MAX_ACKNOWLEDGED - 1);
     files.insert(0, Value::String(file));
     p["acknowledgeLoss"] = Value::Array(files);
     p
@@ -4040,6 +4046,22 @@ mod tests {
         assert_eq!(older.files, ["allowed.eps", "finished.eps"]);
         assert_eq!(older.finished, [("finished.eps".to_owned(), None)]);
         assert_eq!(older.free.take(), ["free.eps"]);
+    }
+
+    /// The answer to the question about a file is a list that a save takes, also beside a full list or
+    /// one that a save refuses.
+    #[test]
+    fn the_answer_about_a_file_is_a_list_that_a_save_takes() {
+        use super::{acknowledging, fileio::MAX_ACKNOWLEDGED};
+
+        let path = |name: &str| std::env::temp_dir().join(name).to_string_lossy().into_owned();
+        let (source, other) = (path("source.svg"), path("other.svg"));
+        let answer = |before: serde_json::Value| acknowledging(&json!({"acknowledgeLoss": before}), source.clone())["acknowledgeLoss"].clone();
+        assert_eq!(answer(json!(false)), json!([source]));
+        assert_eq!(answer(json!([other])), json!([source, other]));
+        assert_eq!(answer(json!([other, 42])), json!([source]));
+        let full = answer(json!(vec![other; MAX_ACKNOWLEDGED]));
+        assert_eq!((&full[0], full.as_array().map(Vec::len)), (&json!(source), Some(MAX_ACKNOWLEDGED)));
     }
 
     #[test]

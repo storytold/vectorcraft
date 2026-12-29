@@ -284,6 +284,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
 /// [`save_plan`] once the readers know whether `p` is a saved step.
 fn read_save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     let cmd = mode.command();
+    super::check_acknowledge_loss(p, cmd, true)?;
     let st = s.doc()?;
     let source = st.confirmed_doc();
     let path = str_param(p, "path").map(str::to_string);

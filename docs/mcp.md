@@ -16501,10 +16501,14 @@ objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
-For these three commands, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the loss of those files
-alone, for a save that writes a file per artboard. Give the real path of each refused file, absolute and without links or
-`..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another path. The
-real path of another hard link to the file counts too, and any other spelling does not.
+For these three commands and `file.saveAsTemplate`, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the
+loss of those files alone, for a save that writes a file per artboard. Give the real path of each refused file, absolute and
+without links or `..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another
+path. The real path of another hard link to the file counts too, and any other spelling does not.
+Any other `acknowledgeLoss` is an error, also for a new file: a value of another type, a longer list, or a list with a
+relative path or an entry that is not a string. `document.export`, `document.exportSelection`, `document.exportPdf`,
+`document.exportEps`, `document.exportDxf`, `document.exportForOffice`, `cut.export` and `file.print` take `true` or `false`
+alone. For all of these commands, null is the same as leaving the key out.
 
 ## SVG interactivity
 

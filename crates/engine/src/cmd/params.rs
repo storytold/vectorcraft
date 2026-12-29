@@ -1185,9 +1185,28 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
+/// The `acknowledgeLoss` of a save, which can list files, or of an export to the file at its `path`
+/// ([`super::fileio::check_acknowledge_loss`]). The exports that name their files themselves and those
+/// of a font check theirs as they run.
+fn check_loss_answer(id: &str, params: &Value) -> Result<()> {
+    let lists = match id {
+        "document.save" | "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" => true,
+        "document.export"
+        | "document.exportSelection"
+        | "document.exportPdf"
+        | "document.exportEps"
+        | "document.exportDxf"
+        | "document.exportForOffice"
+        | "cut.export"
+        | "file.print" => false,
+        _ => return Ok(()),
+    };
+    super::fileio::check_acknowledge_loss(params, id, lists)
+}
+
 /// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
-/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
-/// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
+/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds, and
+/// [`check_export_options`] and [`check_loss_answer`] for a save or an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
@@ -1252,6 +1271,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::effectcmd::check_texture_type(id, texture)?;
     }
     check_export_options(id, params)?;
+    check_loss_answer(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
     if id == "object.ungroup" {
         super::switch_or(params, "includeClipGroups", false, id)?;
