@@ -1875,7 +1875,7 @@ fn a_file_recovered_with_unread_art_is_not_written_over_unasked() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// A `.ai` with a brush that is left out and two that lose a setting is written over only with
+/// A `.ai` or EPS with a brush that is left out and two that lose a setting is written over only with
 /// `acknowledgeLoss`: one refusal names both notes. Another file is written without it, and a file
 /// whose brushes are all read is written over without it.
 #[test]
@@ -1888,30 +1888,38 @@ fn a_file_with_brushes_that_lose_settings_is_not_written_over_unasked() {
     let unread = ["Flat", "Oval"].map(|name| object("Calligraphic", name, "1 2 6 40 60 -30 10 7 0 2 0")).concat();
     let no_art = object("Scatter", "Spray", "2 /Missing art/ 5 1 0 0 / 0 1 1 0 1 1 0 0 0 0 0 0 0 0 0");
     let layer = ai::layer("Art", &format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0)));
-    let file = |brushes: &str| ai::ai(&compressed(ai::editing_data(200.0, 100.0, &format!("{brushes}{layer}")).as_bytes()), "0 g 20 20 40 30 re f");
+    let data = |brushes: &str| ai::editing_data(200.0, 100.0, &format!("{brushes}{layer}")).into_bytes();
+    let ai_file = |brushes: &str| ai::ai(&compressed(&data(brushes)), "0 g 20 20 40 30 re f");
+    let eps_file = |brushes: &str| ai::eps(&data(brushes), "0 setgray 20 20 40 30 rectfill\n");
+    let some_unread = [read.as_str(), &unread, &no_art].concat();
     let dir = std::env::temp_dir().join(format!("vc-ai-brush-losses-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let mut s = Session::new();
+    for (ext, command, lossy_bytes, whole_bytes) in
+        [("ai", "document.export", ai_file(&some_unread), ai_file(&read)), ("eps", "document.save", eps_file(&some_unread), eps_file(&read))]
+    {
+        let lossy = path(&format!("lossy.{ext}"));
+        std::fs::write(&lossy, &lossy_bytes).unwrap();
+        let r = s.execute("document.open", &json!({"path": lossy})).unwrap();
+        let notes: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("rushes")).collect();
+        let [left_out, settings] = notes.as_slice() else { panic!("a note for each kind of loss: {r}") };
+        assert!(left_out.ends_with("(1)") && settings.ends_with("(2)"), "{ext}: {notes:?}");
+        let error = s.execute(command, &json!({"path": lossy})).unwrap_err().to_string();
+        assert!(error.contains("left things out") && error.contains(left_out) && error.contains(settings), "{ext}: {error}");
+        assert_eq!(std::fs::read(&lossy).unwrap(), lossy_bytes, "{ext}");
+        s.execute("document.export", &json!({"path": path(&format!("copy.{ext}"))})).unwrap();
+        s.execute(command, &json!({"path": lossy, "acknowledgeLoss": true})).unwrap();
+        assert_ne!(std::fs::read(&lossy).unwrap(), lossy_bytes, "{ext}");
 
-    let (lossy, lossy_bytes) = (path("lossy.ai"), file(&[read.as_str(), &unread, &no_art].concat()));
-    std::fs::write(&lossy, &lossy_bytes).unwrap();
-    let r = s.execute("document.open", &json!({"path": lossy})).unwrap();
-    let notes: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("rushes")).collect();
-    let [left_out, settings] = notes.as_slice() else { panic!("a note for each kind of loss: {r}") };
-    assert!(left_out.ends_with("(1)") && settings.ends_with("(2)"), "{notes:?}");
-    let error = s.execute("document.export", &json!({"path": lossy})).unwrap_err().to_string();
-    assert!(error.contains("left things out") && error.contains(left_out) && error.contains(settings), "{error}");
-    assert_eq!(std::fs::read(&lossy).unwrap(), lossy_bytes);
-    s.execute("document.export", &json!({"path": path("copy.ai")})).unwrap();
-    s.execute("document.export", &json!({"path": lossy, "acknowledgeLoss": true})).unwrap();
-    assert_ne!(std::fs::read(&lossy).unwrap(), lossy_bytes);
-
-    let (whole, whole_bytes) = (path("whole.ai"), file(&read));
-    std::fs::write(&whole, &whole_bytes).unwrap();
-    s.execute("document.open", &json!({"path": whole})).unwrap();
-    s.execute("document.export", &json!({"path": whole})).unwrap();
-    assert_ne!(std::fs::read(&whole).unwrap(), whole_bytes);
+        let whole = path(&format!("whole.{ext}"));
+        std::fs::write(&whole, &whole_bytes).unwrap();
+        s.execute("document.open", &json!({"path": whole})).unwrap();
+        let list = s.execute("brush.list", &json!({})).unwrap();
+        assert!(list["brushes"].as_array().unwrap().iter().any(|b| b["name"] == "Nib"), "{ext}: {list}");
+        s.execute(command, &json!({"path": whole})).unwrap();
+        assert_ne!(std::fs::read(&whole).unwrap(), whole_bytes, "{ext}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

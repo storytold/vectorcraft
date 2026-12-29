@@ -1937,10 +1937,12 @@ const BRUSH_NOTES: &[fn(usize) -> String] = &[
     colors_unread_note,
 ];
 
-/// Is `note`, or its end after the name of a placed file, one of [`BRUSH_NOTES`]?
+/// Is `note` one of [`BRUSH_NOTES`]? One about a placed EPS file isn't: the document keeps that
+/// file's bytes, its brushes among them, or, for one that an image variable binds, none of the file
+/// but its preview, which has a note of its own.
 pub(crate) fn is_brush_loss(note: &str) -> bool {
     let count = note.strip_suffix(')').and_then(|n| n.rsplit_once('(')).and_then(|(_, n)| n.parse::<usize>().ok());
-    count.is_some_and(|n| BRUSH_NOTES.iter().any(|text| note.ends_with(&text(n))))
+    count.is_some_and(|n| BRUSH_NOTES.iter().any(|text| note == text(n)))
 }
 
 /// Is `n` a frame: an unnamed, unpainted rectangle with nothing of its own (shown, unlocked, at full

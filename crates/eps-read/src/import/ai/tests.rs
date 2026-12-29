@@ -27205,7 +27205,8 @@ fn brushes_without_art_slots_are_noted_when_settings_are_replaced() {
 }
 
 /// The notes for brushes left out and for settings that aren't read count as losses, whatever the
-/// number of brushes. Other notes that end with a number of brushes don't.
+/// number of brushes. Those about a placed EPS file, which the document keeps as it is, don't, and
+/// neither do other notes that end with such text or a count.
 #[test]
 fn notes_for_brushes_left_out_or_without_settings_are_losses() {
     for note in [
@@ -27221,7 +27222,7 @@ fn notes_for_brushes_left_out_or_without_settings_are_losses() {
         for n in [1, 12] {
             let note = note(n);
             assert!(crate::is_loss(&note), "{note}");
-            assert!(crate::is_loss(&format!("a placed EPS file: {note}")), "{note}, in an EPS file it places");
+            assert!(!crate::is_loss(&format!("a placed EPS file: {note}")), "{note}, in an EPS file it places");
             assert!(!crate::is_loss(&format!("{note} and more")), "{note}, with other text after it");
         }
     }
