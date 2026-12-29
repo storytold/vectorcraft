@@ -12,11 +12,12 @@ use craft_geom::{Point, Rect};
 use crate::read_notes::CountedNote;
 use crate::{CanvasKind, Document, Node, NodeId, NodeKind, clipping_path_in};
 
-/// What [`Document::drop_beyond_canvas`] removed.
+/// What [`Document::drop_beyond_canvas`] removed or reset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BeyondCanvas {
     /// Objects removed whole (a layer or group keeps its children within the canvas).
     pub objects: usize,
+    /// Artboards removed.
     pub artboards: usize,
     /// Guides beyond the canvas, the artboard guides of the artboards removed, and the layer
     /// guides of the layers removed.
@@ -26,7 +27,7 @@ pub struct BeyondCanvas {
     /// The center of the drawing area ([`Document::canvas_center`]) was beyond the canvas and is back
     /// at the artboards' center.
     pub canvas_center: bool,
-    /// The canvas whose limit was applied, which the warnings name.
+    /// The canvas whose coordinate limit was applied. The warnings give the limit.
     pub canvas: CanvasKind,
 }
 

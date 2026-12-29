@@ -4039,11 +4039,11 @@ mod tests {
             let losses = vec![LOSS.to_string(); losses];
             crate::i18n::in_language(de, || [losing_question("/art/a.pdf", &losses).1, losing_note("/art/a.pdf", &losses)])
         };
-        for (losses, more) in [(1, None), (3, None), (4, Some("1 weitere"))] {
+        let three = [shown.as_str(); 3].join("; ");
+        let two_more = crate::i18n::fmt(crate::i18n::tr(de, "{list} and {n} more"), &[("list", &three), ("n", "2")]);
+        for (losses, what) in [(1, shown), (3, three), (5, two_more)] {
             for question in questions(losses) {
-                assert_eq!(question.matches(&shown).count(), losses.min(3), "{question}");
-                assert_eq!(question.contains(" weitere"), more.is_some(), "{question}");
-                assert!(more.is_none_or(|more| question.contains(more)), "{question}");
+                assert!(question.contains(&format!("({what})")), "{question}");
             }
         }
     }
