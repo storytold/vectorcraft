@@ -755,10 +755,11 @@ impl Exporter<'_> {
     /// Whether the elements of a knockout group (with their boxes) are drawn over each other without a
     /// group: in a PDF 1.3 file, which has no transparency groups, when that looks the same. Each one
     /// above another is then as opaque as its knockout shape ([`paints_as_shape`]) and does not blend with
-    /// or overprint what is below it.
+    /// or overprint what is below it, also when it isolates blending.
     #[inline(never)]
     fn stack_in_flat_file(&self, elements: &[(&Node, Measured)]) -> bool {
-        self.pdf13 && elements.iter().skip(1).all(|(c, _)| paints_as_shape(c) && !self.mixes_below(c))
+        let mixes = |c: &Node| self.mixes_below(&Node { isolate: false, ..c.clone() });
+        self.pdf13 && elements.iter().skip(1).all(|(c, _)| paints_as_shape(c) && !mixes(c))
     }
 
     /// Whether the elements of a knockout group (with their boxes) are to be drawn through soft masks:
