@@ -846,6 +846,12 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Menu choices that stay in English
+
+The `label()` of a type outside the interface, such as `Dither::label`, gives an English text. Translate it where a menu or a radio row shows it: `Entry::new(dither, tl!(dither.label()))`.
+
+`english-label` reads the code of the interface crates (`crates/ui-*`) that ships. It reports a `label()` without `tl!` in the choices of `ParamKind::choice`, `ParamKind::radio` and `ParamKind::radio_with_details`, and in the label of `Entry::new`, also through a local that is the whole argument. It does not report a label that another function gets, or a file whose own `label` function translates with `tl!`. It does not find a label from a table of names, such as `TILES.iter().map(|(id, name)| Entry::new(*id, *name))`, so translate those with `tl!(*name)` as well. When the names are the same in every language, write `// test-lint: allow english-label <reason>` on the line above.
+
 ### Command params of the wrong type
 
 `str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type.
