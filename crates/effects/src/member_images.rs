@@ -314,6 +314,13 @@ pub(crate) fn has_place(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.id == PLACED)
 }
 
+/// Is `n` the group with the raster effects around the art of an object that names a place for its own
+/// images ([`group_around_image`])?
+pub(crate) fn is_around_own_images(n: &Node) -> bool {
+    let Some([image]) = n.children().map(Vec::as_slice) else { return false };
+    image.id == n.id && !is_path(image) && has_place(image) && !n.appearance.effects.is_empty()
+}
+
 /// Is `n` a path or compound path?
 fn is_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
@@ -648,20 +655,25 @@ fn raise_with(art: &mut Node, n: &Node) {
 /// ([`own_images`]). When raster effects are listed after the Transform effects that place it, those
 /// outlines are in a group that has these raster effects ([`group_around_image`]).
 fn own_images_type_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if let Some((mut group, image)) = group_around_image(n) {
-        *group.children_mut()? = vec![Arc::new(own_images_type_art(doc, &image)?)];
-        raise_with(&mut group, n);
-        return Some(group);
-    }
-    let images = own_images(doc, n, || true)?;
+    let around = group_around_image(n);
+    let source = around.as_ref().map_or(n, |(_, image)| &**image);
+    let images = own_images(doc, source, || true)?;
     let before = n.count_with_masks();
     let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
-    let make = || without_places(|| as_art(doc, n, None));
+    let make = || {
+        let mut art = without_places(|| as_art(doc, source, None))?;
+        mark_type_art(&mut art, source);
+        let Some((group, _)) = &around else { return Some(art) };
+        let mut group = group.clone();
+        *group.children_mut()? = vec![Arc::new(art)];
+        raise_with(&mut group, n);
+        Some(group)
+    };
     let charged = vectorcraft_doc::live::counts_work();
     let mut art = if charged { vectorcraft_doc::live::charging_unreserved(make, added).flatten() } else { make() }?;
-    mark_type_art(&mut art, n);
-    name_own_images(n, images, &mut art);
-    has_place(&art).then_some(art)
+    let outlines = if around.is_some() { Arc::make_mut(art.children_mut()?.first_mut()?) } else { &mut art };
+    name_own_images(source, images, outlines);
+    has_place(outlines).then_some(art)
 }
 
 /// The art of type, a group whose pieces all have one outline, as one path. One drawn piece keeps its
@@ -1613,6 +1625,26 @@ mod tests {
                     assert_eq!(ids(letters), [vec![crate::RASTERIZE], after].concat(), "{what}: moves {moves}");
                 }
             }
+        }
+    }
+
+    /// Each copy that a group with a fill of its own makes of type has the shadow that the type lists after
+    /// the Transform effect of its image, around an image of its own.
+    #[test]
+    fn copies_of_type_have_the_shadow_around_their_image() {
+        let [red, blue] = [(1.0, 0.0), (0.0, 1.0)].map(|(r, b)| Paint::solid(Color::rgb(r, 0.0, b)));
+        let shadow = fx("stylize.dropShadow", json!({"x": 3, "y": 1, "blur": 2}));
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90})), shadow];
+        let mut g = Node::group(NodeId(2), vec![Arc::new(typed(&[("H", red), ("I", blue)], list))]);
+        g.appearance.items = vec![fill()];
+        g.appearance.effects = vec![transform(json!({"moveH": 5, "copies": 1}))];
+        let art = drawn_container(None, &g).unwrap();
+        let around = carrying(&art, "stylize.dropShadow");
+        assert_eq!(around.len(), 2);
+        for group in around {
+            let made = carrying(group, crate::RASTERIZE);
+            let [image] = made.as_slice() else { panic!("{} images", made.len()) };
+            assert!(matches!(image.kind, NodeKind::Text(_)));
         }
     }
 
