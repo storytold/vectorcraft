@@ -355,6 +355,20 @@ pub(super) fn item_paints(i: &AppearanceItem) -> bool {
     }
 }
 
+/// Whether [`Writer::shape`] writes `i` and it isn't fully transparent.
+fn item_shows(i: &AppearanceItem) -> bool {
+    item_paints(i) && i.opacity() > 0.0
+}
+
+/// Whether `n` is type that shows something below the lowest of its own fills and strokes: its frame or
+/// path, or its characters and inline art.
+fn type_shows_below_items(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let (below, _) = n.appearance.split_contents();
+    let contents = || t.runs.iter().any(|r| r.inline.is_some() || (!r.text.is_empty() && (!r.style.fill.is_none() || r.style.has_stroke())));
+    node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows)) || (!below.iter().any(item_shows) && contents())
+}
+
 /// Can a fill or stroke of `n`, or inline art of its type, blend with the art below it? Brush art
 /// and inline art count as if they had a blend mode.
 fn blends_inside(n: &Node) -> bool {
@@ -718,6 +732,10 @@ const MASK_BLENDS: &str = "blend modes inside some objects with an opacity mask 
 /// What SVG loses of an object that it isolates for its opacity, blend mode, clipping path or effects,
 /// when its blend modes can't go on the object itself ([`Writer::with_sole_blend`]).
 const GROUP_BLENDS: &str = "blend modes inside some translucent, clipped or filtered objects do not blend with the art below the object";
+
+/// What SVG loses of a fill or stroke that blends and has a shadow or glow of its own: the canvas draws
+/// that in a mode of its own, and SVG isolates the two together.
+const EFFECT_BLENDS: &str = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
 
 /// The blend modes in an object that reach the art below it ([`Writer::blends_in`]).
 #[derive(Clone, Copy, PartialEq)]
@@ -1446,6 +1464,32 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether the outermost filter group of fill or stroke `item` takes its blend mode, as the art that
+    /// Expand Appearance makes of it does ([`vectorcraft_effects::hoists_blend`]). It doesn't with a shadow
+    /// or glow, which the canvas draws beside the paint in a mode of its own. In SVG Source the blend mode
+    /// stays on the element of the fill or stroke.
+    fn filter_takes_blend(&self, item: &AppearanceItem) -> bool {
+        item.blend() != BlendMode::Normal
+            && !self.opts.editor_markers
+            && vectorcraft_effects::raster_effects(item.effects()).iter().all(|f| f.mode().is_none())
+            && vectorcraft_effects::hoists_blend(item)
+    }
+
+    /// Opens the filter groups of the raster effects that fill or stroke `item` of `n` has of its own
+    /// ([`Self::open_filters`]). Returns how many groups to close, and the blend mode to write on the
+    /// element inside them: that of `item`, unless the outermost group has it
+    /// ([`Self::filter_takes_blend`]).
+    fn open_item_filters(&mut self, n: &Node, item: &AppearanceItem) -> (usize, Option<(&'static str, String)>) {
+        let blend = (item.blend() != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(item.blend()).to_string()));
+        if !self.filter_takes_blend(item) {
+            let (opened, _) = self.open_filters(n, Some(item), &mut None, item_mixes(item));
+            return (opened, blend);
+        }
+        let mut outer: Option<Props> = Some(blend.into_iter().collect());
+        let (opened, _) = self.open_filters(n, Some(item), &mut outer, "");
+        (opened, outer.and_then(|props| props.into_iter().next()))
+    }
+
     /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
     fn shape_with_path_data<'p>(
         &mut self,
@@ -1517,8 +1561,7 @@ impl Writer<'_> {
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone, with its opacity.
-            let mixes = item_mixes(it);
-            let (filters, _) = self.open_filters(n, Some(it), &mut None, mixes);
+            let (filters, blend) = self.open_item_filters(n, it);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -1526,7 +1569,6 @@ impl Writer<'_> {
             let mut p = Props::new();
             match (it, plan) {
                 (AppearanceItem::Fill(f), _) => {
-                    let blend = (f.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(f.blend).to_string()));
                     if let Paint::Gradient(g) = &f.paint
                         && g.contour().is_some()
                     {
@@ -1552,9 +1594,7 @@ impl Writer<'_> {
                     if s.opacity < 1.0 {
                         p.push(("opacity", fmt_num(s.opacity as f64, 3)));
                     }
-                    if s.blend != BlendMode::Normal {
-                        p.push(("mix-blend-mode", blend_css(s.blend).into()));
-                    }
+                    p.extend(blend);
                     let a = self.attrs(&p);
                     self.line(&format!("<g{a}>"));
                     self.depth += 1;
@@ -1572,7 +1612,7 @@ impl Writer<'_> {
                         continue;
                     }
                     p.extend((s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3))));
-                    p.extend((s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).into())));
+                    p.extend(blend);
                     let bp = bp.get_or_insert_with(|| doc_path(paths));
                     match contour_stroke_region(bp, rule, s, stroke_scale) {
                         Ok(region) => self.contour_image(g, &region, FillRule::NonZero, &p, false),
@@ -1596,7 +1636,6 @@ impl Writer<'_> {
                         let d = path_data(self);
                         self.side_attr(side, (shape, d), rule, reach)
                     });
-                    let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
                     let paint_reach = |outline: &BezPath| {
@@ -2126,6 +2165,28 @@ impl Writer<'_> {
         // ([`Self::blending_children`]).
         if found.any && isolates && !knockout && !masked && !self.knockout && self.blends_in_clip(n) {
             self.warn_blends(GROUP_BLENDS);
+        }
+    }
+
+    /// Warns about the fills and strokes of path, compound path or type `n` whose blend mode stays inside
+    /// the filter group of their own effects ([`Self::filter_takes_blend`]). The lowest one, with nothing
+    /// of `n` below it, loses nothing when `n` has nothing below it, and [`Self::warn_lost_blends`] tells
+    /// what it loses when SVG isolates `n`.
+    fn warn_lost_item_blends(&mut self, n: &Node, isolated: bool) {
+        if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) {
+            return;
+        }
+        let filtered = |i: &AppearanceItem| {
+            let fx = vectorcraft_effects::raster_effects(i.effects());
+            fx.iter().any(|f| !matches!(f, vectorcraft_effects::RasterFx::Pixel(_) | vectorcraft_effects::RasterFx::Rasterize(_)))
+        };
+        let lost = |i: &AppearanceItem| i.blend() != BlendMode::Normal && !self.filter_takes_blend(i) && filtered(i);
+        let mut shown = n.appearance.items.iter().filter(|i| item_shows(i));
+        let lowest = shown.next().is_some_and(lost);
+        if shown.any(lost) || (lowest && type_shows_below_items(n)) {
+            self.warn_blends_of(EFFECT_BLENDS, false);
+        } else if lowest && !(isolated || n.isolate || svg_isolates(n) || self.over_nothing()) {
+            self.warn_blends(EFFECT_BLENDS);
         }
     }
 
@@ -3831,6 +3892,7 @@ impl Writer<'_> {
         if is_leaf_that_blends(n) && svg_isolates(n) {
             self.warn_lost_blends(n, isolated);
         }
+        self.warn_lost_item_blends(n, isolated);
         // Brush art and inline graphics can be over the object's other paint.
         self.lowest &= !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
         match &n.kind {
@@ -3919,7 +3981,7 @@ impl Writer<'_> {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
             NodeKind::Path { .. } => self.path_body(n),
             NodeKind::Compound { children, rule } => self.compound_body(n, children, *rule),
-            NodeKind::Text(t) => self.text_node(n, t),
+            NodeKind::Text(t) => self.text_node(n, t, isolated),
             NodeKind::Image(im) if !n.is_distorted_image() => self.image_node(n, im),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;

@@ -190,7 +190,8 @@ impl Writer<'_> {
     /// other than the em box is written at the em size it is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]). Type in a font only the document
     /// carries is live text only with that font embedded ([`Self::carried_font_outlines`]).
-    pub(super) fn text_node(&mut self, n: &Node, t: &TextObject) {
+    /// `isolated`: the type has nothing below it ([`Writer::wrapped`]).
+    pub(super) fn text_node(&mut self, n: &Node, t: &TextObject, isolated: bool) {
         let doc = self.doc;
         let resolved = doc.inline_resolved(t);
         let heights = vectorcraft_text::FontDb::global().font_heights_resolved(&resolved);
@@ -328,6 +329,7 @@ impl Writer<'_> {
         if let Some(frame) = framed {
             let suppressed = self.suppress_identity;
             self.suppress_identity = true;
+            self.wrapped = isolated || n.isolate;
             self.node_body(&frame);
             self.suppress_identity = suppressed;
         }

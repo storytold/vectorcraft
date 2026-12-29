@@ -9577,6 +9577,11 @@ nothing below it to blend with, such as the only member of an isolated group or 
 A blend mode that was written on the group of a mask opens on the object with the opacity mask, or on the element of
 the knockout group, and no longer on the fill, stroke or member that had it. One that was written on a translucent or
 clipped object opens on that object in the same way.
+
+A fill or stroke with a blur or Feather of its own has its blend mode written on the group of that effect's SVG filter,
+so that it blends with the art below. With a shadow or glow of its own, which the canvas draws in a mode of its own, the
+blend mode stays inside the filter's group and the export reports a warning.
+
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
 blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
 (`data-vc-blend-through`), and import opens those as they were.
