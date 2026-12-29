@@ -816,7 +816,7 @@ fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -
 /// Finds wraps with area type below them at or inside each root. Marks groups in `bare_groups`
 /// for replacement by their single member when dropped. Skips wraps that already affect area
 /// type and keep their kind and options without growing. Includes wraps whose clipping changes
-/// to expose more of their members.
+/// to expose more of their members. Includes wraps that lose a wrapped ancestor.
 fn find_plain_wraps(
     d: &Document,
     roots: impl IntoIterator<Item = NodeId>,
@@ -833,15 +833,15 @@ fn find_plain_wraps(
         let Some(n) = d.node(id) else { continue };
         n.walk(&mut |c| {
             if with_text_below.contains(&c.id) && seen.insert(c.id) {
+                let old = wrapped_before.get(&c.id).and_then(|&id| before.node(id)).filter(|old| {
+                    std::mem::discriminant(&old.kind) == std::mem::discriminant(&c.kind)
+                        && old.extras().wrap == c.extras().wrap
+                        && (!old.clips() || c.clips())
+                        && overlap_masks_in(before, old) <= overlap_masks_in(d, c)
+                        && wrapped_ancestor_count(d, c.id) >= wrapped_ancestor_count(before, c.id)
+                });
                 let units = wrap_outline_units(c);
-                let unchanged = wrapped_before.contains(&c.id)
-                    && before.node(c.id).is_some_and(|old| {
-                        std::mem::discriminant(&old.kind) == std::mem::discriminant(&c.kind)
-                            && old.extras().wrap == c.extras().wrap
-                            && overlap_masks_in(before, old) <= overlap_masks_in(d, c)
-                            && (!old.clips() || c.clips())
-                            && wrap_outline_units(old) >= units
-                    });
+                let unchanged = old.is_some_and(|old| wrap_outline_units(old) >= units);
                 if units > 0 && !unchanged {
                     found.push(PlainWrap { units, id: c.id, bare: bare_groups.contains(&c.id), root });
                 }
@@ -849,6 +849,10 @@ fn find_plain_wraps(
         });
     }
     found
+}
+
+fn wrapped_ancestor_count(d: &Document, id: NodeId) -> usize {
+    d.ancestry(id).into_iter().flatten().filter(|&ancestor| ancestor != id && d.node(ancestor).is_some_and(|n| n.extras().wrap.is_some())).count()
 }
 
 /// Take the objects' own text wrap options off. The member of a `bare` group goes in its place.

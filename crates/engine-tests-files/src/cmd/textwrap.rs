@@ -1708,6 +1708,43 @@ mod tests {
         assert_eq!([source, group].map(|id| wrap_of(&s, id)), [Some(OTHER), Some(WRAP)]);
     }
 
+    /// Releasing a clipping mask drops a costly group wrap and the inner wrap it exposes to the frames below.
+    #[test]
+    fn releasing_a_clipping_mask_drops_costly_group_and_inner_wraps() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::text::MAX_WRAP_WORK;
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut s, text) = short_area_type_page(5 * MAX_WRAP_WORK / (4 * CORNERS));
+        let (group, path) = s
+            .edit("Add Mask", |d, _| {
+                let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+                mask.set_clipping_path(true);
+                let frame = d.node(NodeId(text)).unwrap().clone();
+                let frame = d.reid(&frame);
+                let mut path = round_path(d);
+                path.extras_mut().wrap = Some(OTHER);
+                let path_id = path.id.0;
+                let children = vec![Arc::new(mask), Arc::new(frame), Arc::new(path)];
+                let mut group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+                group.extras_mut().wrap = Some(WRAP);
+                Ok((d.insert(d.default_layer(), usize::MAX, group)?.0, path_id))
+            })
+            .unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let reply = run(&mut s, "layer.clippingMask.toggle", json!({"id": group}));
+        assert_eq!(reply["clip"], false);
+        assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+        assert_eq!([group, path].map(|id| wrap_of(&s, id)), [None, None]);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!([group, path].map(|id| wrap_of(&s, id)), [Some(WRAP), Some(OTHER)]);
+    }
+
     /// A clipping path that clips to where its members overlap counts as that area for the type below, and
     /// as all its members once it is released. When that is too much work, it or the clip group with the
     /// options loses them, and each command that releases it warns about it.
