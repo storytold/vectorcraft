@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::live::MAX_CORNER_REACH;
 use vectorcraft_doc::node::ClipHooks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
@@ -1639,10 +1640,8 @@ fn path_points(path: &BezPath) -> Vec<craft_geom::Point> {
 }
 
 /// Triangle `t` with each side moved inward by `by`, or by less so that it keeps half of its size and
-/// no corner moves more than eight times `by`.
+/// no corner moves more than [`MAX_CORNER_REACH`] times `by`.
 fn inset_triangle(t: [craft_geom::Point; 3], by: f64) -> [craft_geom::Point; 3] {
-    /// How far a corner can move, as a multiple of how far a side moves.
-    const MAX_CORNER_REACH: f64 = 8.0;
     let sides = [t[1].distance(t[2]), t[2].distance(t[0]), t[0].distance(t[1])];
     let perimeter: f64 = sides.iter().sum();
     if perimeter <= 0.0 {

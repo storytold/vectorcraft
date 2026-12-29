@@ -83,7 +83,9 @@ pub use expand::{
     subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work,
     with_placement_work, with_placement_work_limiting_copies, without_second_charge, work_left,
 };
-pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, grown_cell_overlap, shows_hidden_members, with_distorted_repeater_work};
+pub use expand::{
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, grown_cell_overlap, shows_hidden_members, with_distorted_repeater_work,
+};
 pub(crate) use expand::{
     TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
     max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,

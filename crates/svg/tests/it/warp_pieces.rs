@@ -1122,6 +1122,10 @@ fn scaled_pieces_of_an_opaque_distorted_image_take_no_knockout_masks() {
     }
 }
 
+/// The start of the warning that pieces are written without knockout masks.
+// test-lint: allow copied-message an integration test sees only the public API, and the crate keeps this text private
+const CROWDED_PIECES: &str = "pieces of warped images with too many overlapping neighbors";
+
 /// The export writes one knockout mask per lower piece when the top piece knocks out by its outline.
 /// A stack that knocks out entirely by its own alpha needs zero masks. Both stacks fit the comparison budget.
 #[test]
@@ -1134,7 +1138,7 @@ fn overlapping_warp_pieces_with_at_most_one_outline_knockout_export_all_masks_wi
         pieces[count - 1].knockout_shape = !top_by_outline;
         let d = knockout_page(d, pieces, false);
         let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
-        let warned = warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
+        let warned = warnings.iter().any(|w| w.contains(CROWDED_PIECES));
         assert!(!warned, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {warnings:?}");
         let masks = svg.matches("<mask id=\"knockout").count();
         assert_eq!(masks, expected_masks, "{count} pieces, top knocks out by outline: {top_by_outline}");
@@ -1168,7 +1172,7 @@ fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
     }));
     let d = knockout_page(d, pieces, false);
     let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
-    assert!(warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(CROWDED_PIECES)), "{warnings:?}");
     assert_eq!(svg.matches("<mask id=\"knockout").count(), 0);
 }
 

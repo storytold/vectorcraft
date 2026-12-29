@@ -3800,7 +3800,7 @@ pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout
 
 /// The warning for pieces of a mesh-warped image that are drawn without soft masks because too many
 /// others overlap them ([`PieceBoxes::above`]).
-const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
+pub(crate) const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
 
 /// The soft masks of a knockout group's elements ([`Exporter::element_masks`]).
 struct ElementMasks {

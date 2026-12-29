@@ -1330,8 +1330,9 @@ pub fn grown_cell_overlap(im: &ImageObject, clipped: [Point; 3]) -> Option<f64> 
     })
 }
 
-/// How far [`grown_triangle`] can move a corner, as a multiple of how far it moves a side.
-const MAX_CORNER_REACH: f64 = 8.0;
+/// How far the triangle of an image piece can reach past a corner of its cell, as a multiple of how
+/// far it reaches past the sides.
+pub const MAX_CORNER_REACH: f64 = 8.0;
 
 /// Move piece `n` of an image that [`mesh_warp_image`] cut into cells ([`warp_piece_corners`])
 /// through point map `f`, as that function places a piece: the image takes the affine map from the

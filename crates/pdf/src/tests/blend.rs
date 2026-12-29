@@ -1684,7 +1684,7 @@ fn overlapping_warp_pieces_with_at_most_one_outline_knockout_export_without_an_o
         group.knockout = vectorcraft_doc::Knockout::On;
         add(&mut d, group);
         let r = export_with_report(&d, &PdfOptions::default()).unwrap();
-        let warned = r.warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
+        let warned = r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES);
         assert!(!warned, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {:?}", r.warnings);
     }
 }
@@ -1721,7 +1721,7 @@ fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
     group.knockout = vectorcraft_doc::Knockout::On;
     add(&mut d, group);
     let r = export_with_report(&d, &PdfOptions::default()).unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_WARP_PIECES), "{:?}", r.warnings);
 }
 
 /// A piece whose image was moved off part of its triangle knocks out the piece below it over the whole
