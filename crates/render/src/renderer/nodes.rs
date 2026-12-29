@@ -5,10 +5,10 @@ use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
 use super::{
-    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM,
-    Ink, MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes,
-    TraceView, blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value,
-    painted_items, plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, Ink,
+    MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
+    blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
+    plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, InlineSizes, MemberGrids, art_in_type_grid, art_in_view, text_snap};
@@ -1393,10 +1393,21 @@ impl Renderer {
         Some((isolated, path))
     }
 
-    /// `draw` at [`ISOLATION_DIM`], with nothing inside dimmed again.
+    /// `draw` at [`RenderOptions::isolation_dim`], with nothing inside dimmed again.
+    /// Applies in both Preview and Outline modes.
     fn dimmed(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut group::Content) {
         let settled = std::mem::replace(&mut self.isolation_settled, true);
-        let comp = Composite { opacity: ISOLATION_DIM, ..Default::default() };
+        let opacity = f.opts.isolation_dim.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            self.isolation_settled = settled;
+            return;
+        }
+        if opacity >= 1.0 {
+            draw(self, ctx, f);
+            self.isolation_settled = settled;
+            return;
+        }
+        let comp = Composite { opacity, ..Default::default() };
         self.group(ctx, f, comp, draw);
         self.isolation_settled = settled;
     }

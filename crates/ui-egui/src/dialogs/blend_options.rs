@@ -15,6 +15,7 @@
 
 use craft::behavior::IconId;
 use craft::ui::choice::Segmented;
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use craft::ui::contract::{Bind, Entry, Show as _};
@@ -129,13 +130,10 @@ impl Making {
                 && let Some(interaction) = &st.interaction
             {
                 let mut objects: Vec<NodeId> = vec![];
+                let mut listed = HashSet::new();
                 for id in &current.objects {
-                    let keys: Vec<NodeId> = if shown.objects.contains(id) { interaction.selection.objects.clone() } else { vec![*id] };
-                    for key in keys {
-                        if !objects.contains(&key) {
-                            objects.push(key);
-                        }
-                    }
+                    let keys = if shown.objects.contains(id) { interaction.selection.objects.as_slice() } else { std::slice::from_ref(id) };
+                    objects.extend(keys.iter().copied().filter(|key| listed.insert(*key)));
                 }
                 current.set(objects);
             }

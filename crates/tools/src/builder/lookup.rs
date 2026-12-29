@@ -704,6 +704,7 @@ pub fn drawn_outlines(doc: &Document, leaves: &[&Node]) -> Vec<PathData> {
         }
         false
     };
+    // test-lint: allow uncut-outline a split cuts the whole outline, found by a click on the cut map
     leaves.iter().map(|l| if in_live_group(l.id) { None } else { node_outline(l) }.map_or_else(PathData::default, |o| o.0)).collect()
 }
 

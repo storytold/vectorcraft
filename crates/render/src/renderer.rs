@@ -12,7 +12,7 @@ use super::node_checks::{
     depends_on_document, drawable, holds_instance, holds_plugin_effect, holds_type, owns_stroke, painted_items, place, single_plain_fill, stain_bits,
 };
 use super::options::{
-    AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, MAX_INK_SUPERSAMPLE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor,
+    AntiAlias, MAX_CONTEXT_SIDE, MAX_INK_SUPERSAMPLE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor,
     supersample_fits,
 };
 use super::paint::{SUBSTITUTED, blend_mode, fill_rule};

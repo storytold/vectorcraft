@@ -340,6 +340,18 @@ pub fn separates_images_as_shown(doc: &Document, set: &PdfSettings) -> bool {
     ColorOut::new(doc, set).is_ok_and(|out| separates(&out))
 }
 
+/// Whether `set` converts the CMYK images of `doc` that carry the document's CMYK profile while the
+/// ones without a profile keep their ink amounts: the file keeps CMYK numbers in a CMYK destination
+/// of another profile ([`ColorOut::recode_cmyk_image`]).
+pub fn converts_profiled_images(doc: &Document, set: &PdfSettings) -> bool {
+    let another = |source: &Cms, dest: &Cms| {
+        let profiles = source.cmyk_icc_bytes().ok().zip(dest.cmyk_icc_bytes().ok());
+        profiles.is_some_and(|(a, b)| !cms::same_cmyk_profile(&a, &b))
+    };
+    let converts = |out: &ColorOut| out.dest.as_ref().is_some_and(|d| d.keep && d.model == Model::Cmyk && another(&out.source, &d.cms));
+    ColorOut::new(doc, set).is_ok_and(|out| converts(&out))
+}
+
 /// Whether `set` writes the images of `doc` with their spot plates: with process inks, so not when
 /// colors are converted to RGB, nor in a PDF/A file.
 pub fn keeps_spot_plates(doc: &Document, set: &PdfSettings) -> bool {
