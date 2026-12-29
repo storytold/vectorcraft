@@ -2294,6 +2294,41 @@ fn a_transform_after_rasterize_moves_the_image_of_type_in_a_group_with_geometry_
     }
 }
 
+/// The image that a Rasterize effect makes of a placed image or a symbol instance turns with the Transform
+/// effect after it in a group that offsets paths: the canvas draws the picture that the group shows of the
+/// object before that turn, turned about the center of the art. The object is measured where it is drawn,
+/// and the group's art is culled no closer.
+#[test]
+fn a_transform_after_rasterize_turns_the_image_of_art_in_a_group_that_offsets_paths() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    // The edges of the art lie between the pixels of its image.
+    let offset = [("path.offsetPath", json!({"offset": 1.7}))];
+    for art in [Art::Image, Art::Symbol] {
+        // A Transform effect that moves nothing gives an image the paths of its frame.
+        let still = ("distort.transform", json!({"moveH": 0}));
+        let before = grouped(art_doc(art, &[vec![still, white_raster()]]), &offset);
+        let image = crate::drawn_bounds(&before, &first(&before)).unwrap();
+        let turned = art_doc(art, &[vec![("distort.transform", json!({"rotate": 90}))]]);
+        let c = crate::drawn_bounds(&turned, &first(&turned)).unwrap().center().to_vec2();
+        for degrees in [90, 30] {
+            let what = format!("{art:?} {degrees}");
+            let map = Affine::translate(c) * craft_geom::rotate_deg(-f64::from(degrees)) * Affine::translate(-c);
+            let d = grouped(art_doc(art, &[vec![white_raster(), ("distort.transform", json!({"rotate": degrees}))]]), &offset);
+            let want = Renderer::new().render(&before, 300, 300, Affine::scale(5.0) * map, &opts);
+            assert_same_picture(&draw(&d, 5.0, 300), &want, &what);
+
+            let (group, at) = (first(&d), map.transform_rect_bbox(image));
+            let b = crate::drawn_bounds(&d, &group).unwrap();
+            let off = [b.x0 - at.x0, b.y0 - at.y0, b.x1 - at.x1, b.y1 - at.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+            assert!(off < 1e-3, "{what}: {b:?}, not {at:?}");
+            let shown = crate::effects::drawn_container(Some(&d), &group).unwrap();
+            let culled = crate::fx::cull_bounds(&d.symbol_boxes(), &shown).unwrap();
+            let short = [culled.x0 - at.x0, culled.y0 - at.y0, at.x1 - culled.x1, at.y1 - culled.y1].into_iter().fold(0.0, f64::max);
+            assert!(short < 1e-3, "{what}: {culled:?} leaves out a part of {at:?}");
+        }
+    }
+}
+
 /// A stroke's own Feather, Inner Glow and Rasterize with Create Clipping Mask cut to the outline of
 /// the stroke when a Transform effect moves it, in the stroke's list or the object's: the canvas draws
 /// what it does without the Transform effect, moved.

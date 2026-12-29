@@ -437,11 +437,12 @@ fn is_bare_warp_piece(n: &Node) -> bool {
 }
 
 /// Is `n` one of what `is` finds, or a group of nothing else without fills and strokes that draw, such as
-/// the group that holds the copies of one that a Transform effect makes?
+/// the group that holds the copies of one that a Transform effect makes? A group without members is one,
+/// such as the group for the pieces of an image where the limit on generated objects leaves room for none.
 fn holds_only(n: &Node, is: &dyn Fn(&Node) -> bool) -> bool {
     is(n)
         || matches!(&n.kind, NodeKind::Group { children, clip: false }
-            if !children.is_empty() && !has_drawn_paint(n) && children.iter().all(|c| holds_only(c, is)))
+            if !has_drawn_paint(n) && children.iter().all(|c| holds_only(c, is)))
 }
 
 /// Is `n` the art of a distorted image ([`vectorcraft_doc::image_quad::distorted_art_at`]), also after
@@ -4956,11 +4957,16 @@ fn placed_member_has_room(doc: Option<&Document>, n: &Node) -> bool {
 /// effects around it only move that image, the art names a place for `c`
 /// ([`crate::member_images::name_own_images`]). When raster effects are listed after those Transform
 /// effects, that art is in a group that has them ([`crate::member_images::group_around_image`]).
-/// The group counts as one more object alongside the enclosed art.
+/// The group counts as one more object alongside the enclosed art. Under effects that reshape the art, it
+/// is replaced by that art in each place of its image ([`reshaped_member_images`]).
 fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
     use crate::member_images::{group_around_image, name_own_images, own_images};
 
     let n: &Node = c;
+    if let Some(art) = reshaped_member_images(doc, n, masks) {
+        *c = Arc::new(art);
+        return;
+    }
     let images_of = |n: &Node| own_images(doc, n, || placed_member_has_room(doc, n));
     let around = group_around_image(n).and_then(|(group, image)| {
         let images = images_of(&image)?;
@@ -4974,12 +4980,7 @@ fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
     let wrapper_nodes = u64::from(around.is_some());
     let draw = || {
         replaced(n, || {
-            let art = if is_image {
-                drawn_image(doc, source, masks, wrapper_nodes)?
-            } else {
-                let symbols = source.extras().inside_symbols.clone().unwrap_or_default();
-                in_symbols(&symbols, || drawn_instance(doc?, source, masks, wrapper_nodes))?
-            };
+            let art = placed_member_art(doc, source, masks, wrapper_nodes)?;
             let Some((group, ..)) = &around else { return Some(art) };
             let mut group = group.clone();
             *group.children_mut()? = vec![Arc::new(art)];
@@ -4999,6 +5000,68 @@ fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
         }
     }
     *c = Arc::new(art);
+}
+
+/// The art of `n`, an image or symbol instance with geometry effects of its own ([`drawn_image`],
+/// [`drawn_instance`]), with `wrapper_nodes` more objects around it.
+fn placed_member_art(doc: Option<&Document>, n: &Node, masks: bool, wrapper_nodes: u64) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Image(_)) {
+        return drawn_image(doc, n, masks, wrapper_nodes);
+    }
+    let symbols = n.extras().inside_symbols.clone().unwrap_or_default();
+    in_symbols(&symbols, || drawn_instance(doc?, n, masks, wrapper_nodes))
+}
+
+/// The images that `n`, an image or symbol instance, places under effects that reshape its art
+/// ([`crate::member_images::reshaped_images_art`]), marked as one object. The art in each place and the
+/// group around it count toward the total of [`DrawnPlaced`]. `None`, with what it counted taken back, when
+/// `n` places none or there is no room for them.
+fn reshaped_member_images(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
+    if !crate::reshape::ReshapedInstances::on() {
+        return None;
+    }
+    let (drawn, before) = (DRAWN.get(), Charged::now());
+    let is_image = matches!(n.kind, NodeKind::Image(_));
+    let room = |stage: &Node| placed_member_has_room(doc, stage);
+    let art_of = |stage: &Node| if room(stage) { placed_member_art(doc, stage, masks, 1) } else { None };
+    // The copies count in the symbols that the art itself is made in.
+    let symbols = n.extras().inside_symbols.clone().unwrap_or_default();
+    let takes = |copies: u64| in_symbols(&symbols, || takes_placed_copies(is_image, copies));
+    let member = crate::member_images::MemberArt { room: &room, art: &art_of, takes: &takes };
+    let art = crate::member_images::try_placement(|| {
+        replaced(n, || {
+            let mut group = crate::member_images::reshaped_images_art(doc, n, &member)?;
+            let mut extras = group.extras_mut();
+            (extras.drawn_object, extras.drawn_instance) = (true, !is_image);
+            drop(extras);
+            Some(group)
+        })
+        .ok_or(())
+    })
+    .ok();
+    if art.is_none() {
+        DRAWN.set(drawn);
+        before.restore_counts();
+    }
+    art
+}
+
+/// Count `nodes` more objects of the art of an image, or of a symbol instance, whose first place counts
+/// already. `false` when they pass the total of [`DrawnPlaced`] or the limit of an export on the art of
+/// symbols ([`crate::bake::nested_reaches`]), for which a limit on the work stands in as in
+/// [`drawn_instance`].
+fn takes_placed_copies(is_image: bool, nodes: u64) -> bool {
+    if is_image {
+        let fits = DrawnPlaced::has_image_room(nodes);
+        DrawnPlaced::take(nodes);
+        return fits;
+    }
+    if vectorcraft_doc::live::counts_work() {
+        return true;
+    }
+    let inside = SHOWN.with_borrow(|shown| !shown.is_empty());
+    let nested = crate::bake::nested_count(inside).map(|nested| nested.saturating_add(nodes));
+    DrawnPlaced::reaches(DrawnPlaced::state().0.saturating_add(nodes)) && nested.is_none_or(|total| crate::bake::nested_reaches(total, true))
 }
 
 /// Replace `c`, a symbol instance without geometry effects of its own under an effect that reshapes the

@@ -856,14 +856,17 @@ impl Measure<'_, '_> {
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
             return self.live(n);
         }
-        if effects::has_container_appearance(n) {
+        // A group of reshaped art whose image its Transform effects place is measured in those places.
+        let places_art = stages_art(n) && (effects::placed_image_group(n).is_some() || effects::rasterize_stage(n).is_some());
+        if effects::has_container_appearance(n) && !places_art {
             return self.container(n);
         }
         self.painted_object(n)
     }
 
     /// [`Self::object`] of `n` other than a blend, an envelope, a repeat, or a group or layer with an
-    /// appearance of its own: measured by the art its effects make, or by its own strokes and members.
+    /// appearance of its own that places no image: measured by the art its effects make, or by its own
+    /// strokes and members.
     fn painted_object(&self, n: &Node) -> Option<Rect> {
         let doc = self.symbols.document();
         if effects::has_painted_effects(n)

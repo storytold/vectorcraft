@@ -204,8 +204,8 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// Is `n` type, an image or a symbol instance, whose Rasterize image ([`rasterize_stage`]) is made of
-/// its art ([`Renderer::fx_art`]) instead of a path?
+/// Is `n` type, an image, a symbol instance or a group of the reshaped art of one, whose Rasterize image
+/// ([`rasterize_stage`]) is made of its art ([`Renderer::fx_art`]) instead of a path?
 pub(super) fn stages_art(n: &Node) -> bool {
     effects::places_art_images(n)
 }
@@ -2185,6 +2185,14 @@ fn measured_cull_bounds_in(
         {
             let around = around.as_deref().unwrap_or_else(|| effects::outer_effects(n));
             bounds.map(|b| with_reach_around(symbols, around, n.id, b))
+        }
+        // A group of the reshaped art of type, an image or a symbol instance, whose image its Transform
+        // effects place.
+        _ if is_container(n)
+            && stages_art(n)
+            && let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
+        {
+            b
         }
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => container_cull_bounds(symbols, n, after_reshape, brush, painted_results, work),

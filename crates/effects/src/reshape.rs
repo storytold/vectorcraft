@@ -7409,10 +7409,17 @@ pub(crate) fn places_no_image(n: &Node) -> bool {
         || copied_raster_at(n).is_some()
 }
 
-/// Is `n` type, an image or a symbol instance, whose Rasterize image is made of its art
-/// ([`crate::rasterize_stage`]) instead of a path?
+/// Is `n` type, an image, a symbol instance or a group of the reshaped art of one
+/// ([`is_placed_art`]), whose Rasterize image is made of its art ([`crate::rasterize_stage`]) instead
+/// of a path?
 pub fn places_art_images(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. })
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) || is_placed_art(n)
+}
+
+/// Is `n` a group of art that Transform effects place the image of
+/// ([`vectorcraft_doc::ImageMarks::placed_art`])?
+fn is_placed_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && n.extras().image_marks.as_ref().is_some_and(|marks| marks.placed_art)
 }
 
 /// How many objects in the art of nested symbol instances [`MeasuredPaths`] takes the paths of. The
@@ -7541,8 +7548,8 @@ fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx:
     (letters.unwrap_or_else(|| paths(&art)), carry)
 }
 
-/// The places that the Transform effects at `at` of `n`, type, an image or a symbol instance, put its
-/// Rasterize image in ([`crate::stage_maps`]). `stage` is `n` with those effects hidden
+/// The places that the Transform effects at `at` of `n`, one of the objects [`places_art_images`] finds,
+/// put its Rasterize image in ([`crate::stage_maps`]). `stage` is `n` with those effects hidden
 /// ([`crate::staged`]). `None` for any other object, for one in perspective or drawn through other art
 /// ([`places_no_image`]), when its art is empty, and for an instance when `doc` does not have its symbol.
 pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize]) -> Option<Vec<Affine>> {
@@ -7554,6 +7561,12 @@ pub fn art_stage_maps(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usiz
 pub(crate) fn art_stage_maps_within(doc: Option<&Document>, stage: &Node, n: &Node, at: &[usize], most: usize) -> Option<Vec<Affine>> {
     if !places_art_images(stage) || stage.projection().is_some() || places_no_image(stage) {
         return None;
+    }
+    if is_placed_art(stage) {
+        let path = MeasuredPaths::of(doc, stage);
+        let ctx = GeomContext { doc, ..GeomContext::of(stage) };
+        let geometry = |fx: &[Effect]| crate::apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
+        return crate::raster::stage_maps_within(n, at, &geometry, most);
     }
     let shown = match &stage.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
@@ -8365,13 +8378,14 @@ fn unmark_kept(n: &mut Node) {
 }
 
 /// Run `f` on the appearance of each object with raster effects under `n` that [`own_effects_art`]
-/// made (and of `n` with `own`), and of the copies in it. The paths in it are left to
-/// [`transform_leaf`]. An object that kept its shape, or has a path under it that did, is left out
+/// made (and of `n` with `own`), and of the copies in it, and of each group with the raster effects around
+/// the images that type places ([`crate::member_images::is_around_own_images`]). The paths in it are left
+/// to [`transform_leaf`]. An object that kept its shape, or has a path under it that did, is left out
 /// ([`holds_kept`]).
 fn each_drawn_object(n: &mut Node, own: bool, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
     /// Returns [`holds_kept`] of `n`.
     fn walk(n: &mut Node, inside: bool, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) -> bool {
-        let inside = inside || n.extras().drawn_object;
+        let inside = inside || n.extras().drawn_object || crate::member_images::is_around_own_images(n);
         let mut keeps = n.extras().kept_shape;
         let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return keeps };
         for c in children.iter_mut() {
@@ -10147,7 +10161,7 @@ struct MaskStep<'a> {
 /// with its own geometry effects, or a path or compound path with a linked opacity mask, which
 /// [`own_effects_art`] marks ([`vectorcraft_doc::NodeExtras::drawn_object`],
 /// [`vectorcraft_doc::NodeExtras::drawn_instance`]), or the art of an object that names a place for its own
-/// images ([`crate::member_images::has_place`]), alone or in the group with the raster effects around it
+/// images ([`crate::member_images::has_place`]), alone or in the group around all the images of the object
 /// ([`crate::member_images::is_around_own_images`])? The art of an image or a path is a group of
 /// paths, and of clip groups of an image, that all have its id. The pieces that Expand Appearance puts
 /// in the document have ids of their own.

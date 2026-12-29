@@ -3354,15 +3354,18 @@ fn a_probe_returns_work_and_leaves_effects_complete() {
     });
 }
 
-/// A shadow around a placed instance's rasterized art takes one more object from both limits.
+/// A shadow around the rasterized art of a placed instance or image takes one more object from the limit on
+/// placed art, and that of an instance from the limit of an export too.
 #[test]
-fn a_placed_instance_needs_room_for_the_group_with_its_raster_effect() {
+fn a_placed_member_needs_room_for_the_group_with_its_raster_effect() {
     let doc = doc_with_symbols(vec![("s", square_at_100())]);
-    let instance = with_effect(
-        with_effect(instance_of(6, "s"), effect("rasterize", serde_json::json!({}))),
-        effect("distort.transform", serde_json::json!({"rotate": 30})),
-    );
-    let shadowed = with_effect(instance.clone(), effect("stylize.dropShadow", serde_json::json!({"x": 3, "y": 1, "blur": 2})));
+    let turned = |member: Node| {
+        let raster = with_effect(member, effect("rasterize", serde_json::json!({})));
+        with_effect(raster, effect("distort.transform", serde_json::json!({"rotate": 30})))
+    };
+    let shadow = |member: &Node| with_effect(member.clone(), effect("stylize.dropShadow", serde_json::json!({"x": 3, "y": 1, "blur": 2})));
+    let (instance, image) = (turned(instance_of(6, "s")), turned(image_node(6)));
+    let shadowed = shadow(&instance);
     // Is the art of `member` made while images keep their places?
     let draws = |member: &Node, room: u64| {
         let made = Cell::new(None);
@@ -3377,8 +3380,10 @@ fn a_placed_instance_needs_room_for_the_group_with_its_raster_effect() {
         made.get() == Some(true)
     };
     let least = |member: &Node| (0..100).find(|&room| draws(member, room));
-    let alone = least(&instance).unwrap();
-    assert_eq!(least(&shadowed), Some(alone + 1));
+    for member in [&instance, &image] {
+        let alone = least(member).unwrap();
+        assert_eq!(least(&shadow(member)), Some(alone + 1));
+    }
 
     let exported = |member| {
         let (drawn, counted) = crate::bake::counting_nested(|| in_symbols(&["outer".into()], || draws(member, 100)));
@@ -3388,6 +3393,43 @@ fn a_placed_instance_needs_room_for_the_group_with_its_raster_effect() {
     let (nodes, dropped) = exported(&instance);
     assert!(nodes > 0);
     assert_eq!(exported(&shadowed), (nodes + 1, dropped));
+}
+
+/// The copies of an instance's image under a group effect that reshapes its art count toward the limit of
+/// an export on the art of symbols, whether the evaluation or the instance names the symbols it is in.
+#[test]
+fn the_places_of_an_instances_reshaped_art_count_in_an_export() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let instance = |copies: u32| {
+        let raster = with_effect(instance_of(6, "s"), effect("rasterize", serde_json::json!({})));
+        with_effect(raster, effect("distort.transform", serde_json::json!({"moveH": 200, "copies": copies})))
+    };
+    let counted = |member: &Node| {
+        let (images, (nodes, _)) = crate::bake::counting_nested(|| {
+            let made = Cell::new(0);
+            with_placed_room(1000, || {
+                crate::member_images::placing_images(|| {
+                    let _reshaping = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+                    let mut drawn = Arc::new(member.clone());
+                    draw_placed_member(Some(&doc), &mut drawn, true);
+                    made.set(drawn.children().map_or(0, Vec::len));
+                    Some((*drawn).clone())
+                })
+            });
+            made.get()
+        });
+        (images, nodes)
+    };
+    let inside = |copies: u32| {
+        let mut n = instance(copies);
+        n.extras_mut().inside_symbols = Some(vec!["outer".to_string()].into());
+        n
+    };
+    let [one, two, three] = [0, 1, 2].map(|copies| counted(&inside(copies)));
+    assert_eq!([one.0, two.0, three.0], [1, 2, 3], "the places of the image");
+    assert!(one.1 < two.1, "{} objects, then {}", one.1, two.1);
+    assert_eq!(three.1 - two.1, two.1 - one.1, "each copy counts as many objects");
+    assert_eq!(in_symbols(&["outer".into()], || counted(&instance(2))), three);
 }
 
 /// Measuring an instance requires room for its symbol's art, masks, and enclosing group.
@@ -11759,6 +11801,82 @@ fn a_distorted_image_in_a_live_object_adds_no_shape_to_a_groups_fill() {
     assert_eq!(shapes(vec![square.clone(), live()]), 1);
     assert_eq!(shapes(vec![square.clone(), Arc::new(one_cell((*square).clone()))]), 2, "the shapes in a live object count");
     assert_eq!(in_region(true, || shapes(vec![square.clone(), live()])), 2, "a clipping path");
+
+    let distorted = |id| crate::tests::distorted_warp_test_image(id);
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = NodeKind::Blend { children: vec![distorted(3), distorted(4)], spec: Box::new(spec) };
+    assert_eq!(shapes(vec![square.clone(), Arc::new(Node::new(NodeId(20), blend))]), 1, "a blend");
+    let bend = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![distorted(3)],
+        kind: Box::new(bend),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    assert_eq!(shapes(vec![square, Arc::new(Node::new(NodeId(21), envelope))]), 1, "an envelope");
+}
+
+/// The art of a distorted image adds no shape to the own fill of a group around it when the limit on
+/// generated objects leaves no room for the pieces of the image: the outline of its corners is no shape.
+#[test]
+fn a_distorted_image_without_its_pieces_adds_no_shape_to_a_groups_fill() {
+    let doc = Document::new(100.0, 100.0);
+    let mut art = vectorcraft_doc::image_quad::distorted_art(&crate::tests::distorted_warp_test_image(3)).unwrap();
+    let mesh = Arc::make_mut(&mut art.children_mut().unwrap()[1]);
+    assert_ne!(mesh.children().map(Vec::len), Some(0), "the pieces with room for them");
+    mesh.children_mut().unwrap().clear();
+    let group = Node::group(NodeId(40), vec![sq(2, 5.0, Color::BLACK), Arc::new(art)]);
+    let shapes = member_shapes(Some(&doc), &group);
+    let bounds: Vec<Rect> = shapes.iter().filter_map(|(path, _)| path.bounds()).collect();
+    let square = member_shapes(Some(&doc), &Node::group(NodeId(40), vec![sq(2, 5.0, Color::BLACK)]));
+    assert_eq!(bounds, [square[0].0.bounds().unwrap()]);
+}
+
+/// A Transform effect of a group that scales strokes or moves patterns takes the user space of an SVG Filter
+/// listed after the Transform effect that places the image of type with it, alone or after an Offset Path
+/// effect: two origins 10 pt apart are 20 pt apart in a doubled group.
+#[test]
+fn a_groups_transform_moves_the_svg_filter_around_the_image_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    // The scale and the origin of the filter of a member that has it at (`x`, 100), in a group with `effects`.
+    let filter = |x: f64, effects: &[Effect]| {
+        let run = |letters: &str, color| {
+            let style = CharStyle { size: 40.0, fill: Paint::solid(color), ..Default::default() };
+            vectorcraft_doc::TextRun::new(letters, style)
+        };
+        let mut text = TextObject::point(Point::new(10.0, 60.0), "", CharStyle::default());
+        text.runs = vec![run("H", Color::rgb(1.0, 0.0, 0.0)), run("I", Color::BLACK)];
+        let mut member = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        member.appearance.effects = vec![
+            effect(crate::RASTERIZE, serde_json::json!({})),
+            effect("distort.transform", serde_json::json!({"rotate": 90})),
+            effect(crate::SVG_FILTER, serde_json::json!({"scale": 1.0, "origin": [x, 100.0]})),
+        ];
+        let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
+        group.appearance.effects = effects.to_vec();
+        let art = crate::drawn_container(None, &group).unwrap();
+        let mut found = vec![];
+        art.walk(&mut |c| found.extend(c.appearance.effects.iter().filter(|e| e.id == crate::SVG_FILTER).map(|e| e.params.clone())));
+        let [filter] = found.as_slice() else { panic!("{} filters", found.len()) };
+        [&filter["scale"], &filter["origin"][0], &filter["origin"][1]].map(|v| v.as_f64().unwrap())
+    };
+    for (option, scale) in [("strokes", 2.0), ("patterns", 1.0)] {
+        let mut params = serde_json::json!({"scaleH": 200, "scaleV": 200, "moveH": 300});
+        params[option] = true.into();
+        let double = effect("distort.transform", params);
+        for effects in [vec![double.clone()], vec![offset_10(), double]] {
+            let what = format!("{option}, {} effects", effects.len());
+            let [left, right] = [100.0, 110.0].map(|x| filter(x, &effects));
+            assert_eq!([left[0], right[0]], [scale; 2], "{what}: the scale of the filter");
+            assert!((right[1] - left[1] - 20.0).abs() < 1e-6, "{what}: {left:?}, {right:?}");
+            assert!((right[2] - left[2]).abs() < 1e-6, "{what}: {left:?}, {right:?}");
+            assert!(left[1] > 200.0, "{what}: the origins move by 300 pt, {left:?}");
+        }
+    }
 }
 
 /// The own fill of a group with a geometry effect paints the same shapes with and without an image in the

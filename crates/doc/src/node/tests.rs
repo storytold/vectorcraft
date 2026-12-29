@@ -160,13 +160,23 @@ fn image_marks_are_not_saved_or_read() {
     let saved = serde_json::to_value(&plain).unwrap();
     let mut marked = plain.clone();
     let blend = vectorcraft_color::BlendMode::Multiply;
-    let marks = crate::ImageMarks { draws: 7, images: 2, symbol_images: 1, moves_art: vec![0], items_stay: true, cuts_to_stroke: true, blend };
+    let marks = crate::ImageMarks {
+        draws: 7,
+        images: 2,
+        symbol_images: 1,
+        moves_art: vec![0],
+        items_stay: true,
+        cuts_to_stroke: true,
+        placed_art: true,
+        blend,
+    };
     marked.extras_mut().image_marks = Some(Box::new(marks));
     assert_ne!(marked, plain);
     assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
     let mut file = saved;
     file["image_marks"] = serde_json::json!({
-        "draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true, "cuts_to_stroke": true, "blend": "Multiply",
+        "draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true, "cuts_to_stroke": true, "placed_art": true,
+        "blend": "Multiply",
     });
     let back: Node = serde_json::from_value(file).unwrap();
     assert!(back.extras().image_marks.is_none());
