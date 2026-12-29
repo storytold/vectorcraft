@@ -9825,9 +9825,12 @@ other object, the command clears the selection.
 
 ## Shaper Groups
 
-By default, clipping masks hide art from `shaper.scribble` and `shaper.select`. A stroke that
-shows within the hit tolerance can still be reached across a mask edge. Pass `outline: true`
-for outline view, where clipping masks hide nothing.
+By default, clipping masks hide art from `shaper.scribble` and `shaper.select`. A scribble can
+still reach a stroke that shows within `tolerance` across a mask edge. So can a `shaper.select`
+click on an original shape's outline while its group or one of the group's faces is selected.
+Any other click without `source` needs a point that the masks show. With `source: true` the
+click reaches an outline that shows less than 6 points away, whatever `tolerance` is. Pass
+`outline: true` for outline view, where clipping masks hide nothing.
 
 `shaper.releaseSource {source, group?}` takes the original shape `source` out of its Shaper Group: the shape becomes a
 path just above the group with its own fill and stroke, and is selected. The group's result is computed again from the

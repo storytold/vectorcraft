@@ -359,9 +359,9 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
-    /// Whether a selected object shows an outline for Live Paint, for (document uid, revision): the
-    /// Quick Actions read it on each frame.
-    pub(crate) live_paint_outline: Cell<Option<((u64, u64), bool)>>,
+    /// Whether a selected object shows an outline for Live Paint, for (document uid, revision,
+    /// plug-ins, type layout inputs): the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<((u64, u64, u64, u64), bool)>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's

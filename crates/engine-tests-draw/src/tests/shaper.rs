@@ -1209,6 +1209,53 @@ fn shaper_scribble_erases_the_visible_fill_of_an_open_triangle() {
     assert_eq!(fill(&s, g, 30.0, 45.0), None);
 }
 
+/// A scribble that starts outside an Even-Odd fill and ends in its hole erases the visible fill it crosses, where
+/// only the lines that close the open subpaths bound that fill and the mask hides the drawn outline.
+#[test]
+fn shaper_scribble_erases_a_visible_fill_it_only_crosses() {
+    let mut s = session();
+    let compound = s
+        .edit("Open compound path", |d, _| {
+            let part = |id, points: [(f64, f64); 3]| {
+                let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points.map(Point::from), false));
+                std::sync::Arc::new(Node::path(id, path, Default::default()))
+            };
+            let children =
+                vec![part(d.alloc_id(), [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)]), part(d.alloc_id(), [(10.0, 20.0), (190.0, 50.0), (10.0, 80.0)])];
+            let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: craft_geom::FillRule::EvenOdd });
+            compound.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+            Ok(d.insert(d.default_layer(), 0, compound)?)
+        })
+        .unwrap();
+    let mask = s.execute("shape.rectangle", &json!({"x": -20, "y": 40, "width": 50, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let clip = mask_art(&mut s, &[compound], mask);
+    s.execute("object.isolate", &json!({"id": clip.0})).unwrap();
+    let v = s.execute("shaper.scribble", &json!({"points": [[-10, 50], [20, 50]], "tolerance": 0.1})).unwrap();
+    assert_eq!(v["regions"], json!(1), "{v}");
+    let g = NodeId(v["id"].as_u64().unwrap());
+    assert_eq!(fill(&s, g, 5.0, 50.0), None);
+    assert_eq!(source_ids(&s, g), vec![compound]);
+}
+
+/// A source pick inside the fill of an open original selects it, more than six points from its drawn outline.
+#[test]
+fn shaper_source_pick_reaches_the_fill_of_an_open_original() {
+    let mut s = session();
+    let points = [(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)].map(Point::from);
+    let triangle = s
+        .edit("Open triangle", |d, _| {
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+            let triangle = Node::path(d.alloc_id(), path, look);
+            Ok(d.insert(d.default_layer(), 0, triangle)?)
+        })
+        .unwrap();
+    let group = scribble(&mut s, &[[30.0, 45.0], [35.0, 55.0]]);
+    assert_eq!(source_ids(&s, group), vec![triangle]);
+    let picked = s.execute("shaper.select", &json!({"point": [30, 50], "source": true})).unwrap();
+    assert_eq!(picked["id"], json!(triangle.0));
+}
+
 /// A scribble over art that a clipping mask hides is one on empty canvas: it erases nothing, and one
 /// that starts on visible art and ends there removes the strokes too. In outline view it counts.
 #[test]

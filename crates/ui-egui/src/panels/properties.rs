@@ -448,8 +448,8 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
-/// The default actions read the selection and never lay type out, so the fonts are left out: they change while the
-/// installed ones are scanned and when one is loaded.
+/// The fonts are left out: they change while the installed ones are scanned and when one is loaded, and the default
+/// actions lay type out only where it masks art selected with a Live Paint group.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -464,6 +464,8 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     crate::i18n::current().code().hash(&mut h);
     app.any_dialog_open().hash(&mut h);
     if app.ui.quick_actions.is_empty() {
+        // Merge Live Paint reads the art that masks show, which a plug-in's effect on a mask can change.
+        vectorcraft_render::effects::plugin_revision().hash(&mut h);
         // These checks can change whether a default is listed. Their published values
         // avoid reclassifying the selected artwork after unrelated shell commands.
         for id in [
@@ -667,10 +669,11 @@ fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
 }
 
 /// Whether one of `roots`, the outermost selected objects, has an outline for Live Paint that its own clipping masks
-/// do not hide; memoised per document revision, which a change of the selection raises too.
+/// do not hide; memoised per document revision, which a change of the selection raises too, and per state of the
+/// plug-ins and of type layout, which an effect on a mask and a mask made of type read.
 fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     let Some(st) = app.session.active() else { return false };
-    let key = (st.uid, st.revision);
+    let key = (st.uid, st.revision, vectorcraft_render::effects::plugin_revision(), vectorcraft_text::layout_inputs());
     if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
         return shows;
     }

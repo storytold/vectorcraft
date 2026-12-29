@@ -15,6 +15,7 @@ use super::{Result, bad, close_filled_subpaths, source_fits};
 const MAX_PARTS: usize = 65_536;
 const TOO_MANY_PARTS: &str = "a clipping mask cuts the scribble into too many parts";
 const TOO_MANY_OUTLINE_PARTS: &str = "a clipping mask cuts the outline into too many parts";
+const TOO_MANY_CROSSINGS: &str = "the scribble crosses the outlines of masked artwork too many times";
 
 /// How far, in points, a stretch of a gesture that a mask cuts ends inside the mask, so it does not touch
 /// a hidden shape that starts at the edge of the mask.
@@ -147,7 +148,7 @@ fn reaches_source(source: &Node, masks: &AncestorClips, gesture: &Gesture<'_>, s
     // test-lint: allow uncut-outline the stretches are visible and the stroke test clips the outline
     let Some((path, rule)) = b::node_outline(source) else { return Ok(false) };
     // Keep oversized sources so the planar map can report the size error.
-    if !source_fits(&path, &mut 0) || holds_any(source, &path, rule, stretches) {
+    if !source_fits(&path, &mut 0) || holds_any(source, &path, rule, stretches, parts)? {
         return Ok(true);
     }
     gesture.nears_outline(masks, &path, rule, parts)
@@ -263,19 +264,59 @@ fn shown_stretches(masks: &AncestorClips, pts: &[Point]) -> Result<Vec<Vec<Point
     Ok(stretches)
 }
 
-/// Tests whether the source fill encloses a point of a visible stretch.
-fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Point>]) -> bool {
+/// Tests whether a visible stretch runs in the source fill, also where it only crosses the fill between
+/// two of its points. Counts the places it tests between them toward a shared limit of [`MAX_PARTS`].
+fn holds_any(source: &Node, path: &PathData, rule: FillRule, stretches: &[Vec<Point>], count: &mut usize) -> Result<bool> {
     if stretches.is_empty() || source.appearance.fill_paint().is_none() {
-        return false;
+        return Ok(false);
     }
     let mut path = path.clone();
     close_filled_subpaths(source, &mut path);
-    let Some(bounds) = path.bounds().map(|b| b.inflate(1e-6, 1e-6)) else { return false };
+    let Some(bounds) = path.bounds().map(|b| b.inflate(1e-6, 1e-6)) else { return Ok(false) };
     let path = path.to_bezpath();
-    stretches.iter().flatten().filter(|p| bounds.contains(**p)).any(|p| {
-        let winding = path.winding(*p);
+    let filled = |p: Point| {
+        let winding = path.winding(p);
         if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
-    })
+    };
+    if stretches.iter().flatten().any(|p| bounds.contains(*p) && filled(*p)) {
+        return Ok(true);
+    }
+    let outline: Vec<_> = path.segments().map(|seg| (seg, seg.bounding_box())).collect();
+    let lines = stretches.iter().flat_map(|stretch| stretch.iter().zip(stretch.iter().skip(1)));
+    for (a, b) in lines.filter(|(a, b)| bounds.overlaps(Rect::from_points(**a, **b))) {
+        let middles = between_crossings(&outline, *a, *b);
+        *count = count.saturating_add(middles.len());
+        if *count > MAX_PARTS {
+            return Err(bad("shaper.scribble", TOO_MANY_CROSSINGS));
+        }
+        if middles.into_iter().any(filled) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The middle of each part of the line from `a` to `b` that the segments of `outline`, each with the box
+/// around it, divide the line into; none when they do not cross it. Crossings closer than 1e-9 points are
+/// one place.
+fn between_crossings(outline: &[(PathSeg, Rect)], a: Point, b: Point) -> Vec<Point> {
+    let line = Line::new(a, b);
+    let area = Rect::from_points(a, b);
+    let mut crossings: Vec<f64> = outline
+        .iter()
+        .filter(|(_, bounds)| bounds.overlaps(area))
+        .flat_map(|(seg, _)| seg.intersect_line(line))
+        .map(|crossing| crossing.line_t)
+        .filter(|t| (0.0..=1.0).contains(t))
+        .collect();
+    if crossings.is_empty() {
+        return vec![];
+    }
+    crossings.extend([0.0, 1.0]);
+    crossings.sort_by(f64::total_cmp);
+    let gap = 1e-9 / a.distance(b);
+    let parts = crossings.iter().zip(crossings.iter().skip(1));
+    parts.filter(|(from, to)| *to - *from > gap).map(|(from, to)| a.lerp(b, (from + to) / 2.0)).collect()
 }
 
 /// Move the first point of `stretch` [`INSIDE`] along it, unless it is `end`, an end of the whole polyline.
@@ -302,10 +343,14 @@ pub(super) fn outline_distance(masks: &AncestorClips, source: &Node, point: Poin
     Ok(distance(&shown_path(masks, &path, area, "shaper.select", &mut parts)?))
 }
 
-/// Whether `point`, which the masks around the Shaper Group show, lies in source shape `source`.
+/// Whether `point`, which the masks around the Shaper Group show, lies in source shape `source`. A fill
+/// closes an open subpath.
 pub(super) fn covers(source: &Node, point: Point) -> bool {
     // test-lint: allow uncut-outline the caller has found that the masks show the point
-    b::node_outline(source).is_some_and(|(path, rule)| b::path_contains(&path, rule, point))
+    b::node_outline(source).is_some_and(|(mut path, rule)| {
+        close_filled_subpaths(source, &mut path);
+        b::path_contains(&path, rule, point)
+    })
 }
 
 #[cfg(test)]
@@ -313,7 +358,8 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::SubPath;
-    use vectorcraft_doc::NodeKind;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeKind};
 
     use super::*;
 
@@ -332,6 +378,11 @@ mod tests {
 
     fn square(x: f64) -> PathData {
         craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0))
+    }
+
+    /// A black fill without a stroke.
+    fn filled() -> Appearance {
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0)
     }
 
     /// A scribble that a mask cuts into more stretches than the limit is refused.
@@ -374,6 +425,22 @@ mod tests {
         assert!(refused.to_string().contains(TOO_MANY_OUTLINE_PARTS), "{refused}");
     }
 
+    /// A scribble that crosses the fill between two of its points is in it, and the places tested between
+    /// the points count toward the shared limit.
+    #[test]
+    fn a_crossed_fill_is_found_within_the_limit() {
+        let source = Node::path(NodeId(1), square(0.0), filled());
+        let across = [vec![Point::new(-10.0, 50.0), Point::new(110.0, 50.0)]];
+        let holds = |stretches: &[Vec<Point>], count: &mut usize| holds_any(&source, &square(0.0), FillRule::NonZero, stretches, count);
+        let mut count = MAX_PARTS - 3;
+        assert!(holds(&across, &mut count).unwrap());
+        assert_eq!(count, MAX_PARTS, "before, in and after the square");
+        let refused = holds(&across, &mut count).unwrap_err();
+        assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+        let above = [vec![Point::new(-10.0, -10.0), Point::new(110.0, -10.0)]];
+        assert!(!holds(&above, &mut 0).unwrap());
+    }
+
     /// A scribble inside the hole of a masked Even-Odd compound path misses its fill and outline.
     #[test]
     fn a_scribble_in_a_masked_even_odd_hole_misses() {
@@ -381,7 +448,8 @@ mod tests {
         let inner = craft_geom::shapes::rectangle(Rect::new(25.0, 25.0, 75.0, 75.0));
         let children =
             vec![Arc::new(Node::path(NodeId(2), square(0.0), Default::default())), Arc::new(Node::path(NodeId(3), inner, Default::default()))];
-        let source = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        let mut source = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        source.appearance = filled();
         let points = [Point::new(45.0, 50.0), Point::new(55.0, 50.0)];
         let area = Rect::from_points(points[0], points[1]).inflate(0.1, 0.1);
         let gesture = Gesture { points: &points, samples: &points, tolerance: 0.1, area };
