@@ -329,14 +329,15 @@ fn a_random_blend_in_a_symbol_mask_counts_toward_the_object_limit() {
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
     let d = s.doc().unwrap().doc.as_ref();
 
-    let expand = |objects_left| {
+    let expand = |objects_left, next_id| {
         let mut d = d.clone();
+        d.raise_next_id(next_id);
         let mut budget = super::RasterBudget { objects_left, ..super::RasterBudget::new() };
         let mut out = vec![];
         super::expand_node(&mut d, id, &[], &mut out, &mut budget);
         (d, budget, out)
     };
-    let (expanded, budget, out) = expand(1_000);
+    let (expanded, budget, out) = expand(1_000, 0);
     assert_eq!(budget.effects_left, 0);
     assert!(out.contains(&id));
     let mut ids = HashSet::new();
@@ -351,11 +352,14 @@ fn a_random_blend_in_a_symbol_mask_counts_toward_the_object_limit() {
 
     let spent = 1_000 - budget.objects_left;
     assert!(spent > 0);
-    let (short, budget, out) = expand(spent - 1);
-    assert_eq!(short.node(id), d.node(id));
-    assert!(out.is_empty());
-    assert_eq!(budget.effects_left, 1);
-    assert!(budget.refused.contains(&id));
+    // One object too few, then no id left below the limit of 2^62.
+    for (objects_left, next_id) in [(spent - 1, 0), (1_000, 1 << 62)] {
+        let (short, budget, out) = expand(objects_left, next_id);
+        assert_eq!(short.layers, d.layers, "{objects_left} objects, next id {next_id}");
+        assert!(out.is_empty());
+        assert_eq!(budget.effects_left, 1);
+        assert!(budget.refused.contains(&id));
+    }
 }
 
 /// Expand Appearance expands what a clipping path paints once to check it. The objects made for that

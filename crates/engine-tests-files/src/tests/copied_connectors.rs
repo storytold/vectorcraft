@@ -165,6 +165,7 @@ fn replacement_scaled_to_bounds_keeps_the_curved_connector_handles() {
     assert_eq!(copied.extras().connector.unwrap().route, Route::Curved);
     let before = &doc.node(wire).unwrap().path_data().unwrap().subpaths[0].anchors;
     let after = &copied.path_data().unwrap().subpaths[0].anchors;
+    let (before, after) = (before.to_vec(), after.to_vec());
     let ([a, b], [c, d]) = (before.as_slice(), after.as_slice()) else { panic!("two curved paths: {before:?}, {after:?}") };
     let sx = (d.p.x - c.p.x) / (b.p.x - a.p.x);
     let sy = (d.p.y - c.p.y) / (b.p.y - a.p.y);

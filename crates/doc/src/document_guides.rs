@@ -12,6 +12,8 @@ struct ConnectorScopes {
     subtree_ends: Vec<usize>,
     groups: Vec<Range<usize>>,
     next: usize,
+    /// Whether [`Self::follow`] points linked dimensions at the new IDs too.
+    dimensions: bool,
 }
 
 impl ConnectorScopes {
@@ -54,15 +56,24 @@ impl ConnectorScopes {
 
     /// Points the connectors of `n`, a tree that kept its shape while some of its nodes got new IDs, at
     /// the new IDs of their targets. `source` is the tree with the IDs from before. A target that is not
-    /// in the tree stays.
+    /// in the tree stays. A dimension whose target repeats without one next to it measures the first.
     fn follow(&mut self, source: &Node, n: &mut Node) {
         let at = self.next;
         self.next += 1;
         let kept_id = source.id == n.id;
-        restore_connector(source, n, |id| match self.occurrences.get(&id) {
+        let renamed = |id: NodeId| match self.occurrences.get(&id) {
             None => Some(id),
             Some(targets) => self.target(at, source.id, id).or_else(|| (kept_id && targets.iter().any(|&(_, new)| new == id)).then_some(id)),
-        });
+        };
+        restore_connector(source, n, renamed);
+        if self.dimensions
+            && let Some(mut measured) = source.extras().dimension.as_ref().and_then(|d| d.source.clone())
+            && let Some(dimension) = n.extras_if_any().and_then(|e| e.dimension.as_mut())
+        {
+            let first = |id: NodeId| self.occurrences.get(&id).and_then(|targets| targets.first()).map_or(id, |&(_, new)| new);
+            measured.map_nodes(|id| renamed(id).unwrap_or_else(|| first(id)));
+            dimension.source = Some(measured);
+        }
         let group = matches!(source.kind, NodeKind::Group { .. });
         if group {
             self.groups.push(at..self.subtree_ends[at]);
@@ -1229,15 +1240,30 @@ impl Document {
     /// a connector stays attached to the one in the smallest group that holds both. Connectors in
     /// opacity-mask art stay as `rename` leaves them.
     pub fn with_connectors_kept(&mut self, art: &mut Node, rename: impl FnOnce(&mut Document, &mut Node)) {
-        let mut linked = false;
-        art.walk(&mut |n| linked |= n.extras().connector.is_some());
-        let before = linked.then(|| art.clone());
+        self.with_scoped_links(art, false, rename);
+    }
+
+    /// [`Self::with_connectors_kept`] that also points the linked dimensions in `art` at the new IDs of
+    /// the objects they measure, by the same rule. A dimension that finds no such object measures the
+    /// first one with the ID.
+    pub(crate) fn with_links_kept(&mut self, art: &mut Node, rename: impl FnOnce(&mut Document, &mut Node)) {
+        self.with_scoped_links(art, true, rename);
+    }
+
+    fn with_scoped_links(&mut self, art: &mut Node, dimensions: bool, rename: impl FnOnce(&mut Document, &mut Node)) {
+        let (mut connected, mut measured) = (false, false);
+        art.walk(&mut |n| {
+            let extras = n.extras();
+            connected |= extras.connector.is_some();
+            measured |= dimensions && extras.dimension.as_ref().is_some_and(|d| d.source.is_some());
+        });
+        let before = (connected || measured).then(|| art.clone());
         rename(self, art);
         if let Some(before) = before {
-            let mut scopes = ConnectorScopes::default();
+            let mut scopes = ConnectorScopes { dimensions, ..Default::default() };
             scopes.index(&before, art);
             scopes.follow(&before, art);
-            self.connectors = true;
+            self.connectors |= connected;
         }
     }
 

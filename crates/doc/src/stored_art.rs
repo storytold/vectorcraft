@@ -954,8 +954,8 @@ impl Document {
     }
 
     /// Give borrowed objects in `art`, including opacity masks, new IDs without changing the tree's shape.
-    /// ID references follow the renamed objects, and connectors resolve repeated IDs by scope
-    /// ([`Self::with_connectors_kept`]). Random Transform effects keep the values they draw with under
+    /// ID references follow the renamed objects, and connectors and dimensions resolve repeated IDs by
+    /// scope ([`Self::with_links_kept`]). Random Transform effects keep the values they draw with under
     /// their old IDs. Repeat sources keep their random effects because copies use ID 0. The key trees
     /// of blends with random effects keep their IDs because keys and steps use different seeds.
     /// If there are too few IDs available, all objects keep their IDs. Returns the old and new IDs
@@ -968,7 +968,7 @@ impl Document {
         if places.is_empty() || next.saturating_add(places.len() as u64) > MAX_NEXT_ID {
             return vec![];
         }
-        self.with_connectors_kept(art, |_, art| {
+        self.with_links_kept(art, |_, art| {
             let mut root = Arc::new(art.clone());
             if !random.is_empty() {
                 settle_places(&mut root, &random, &mut 0);
@@ -1826,6 +1826,27 @@ mod tests {
             assert_eq!(params["moveH"], serde_json::json!(100.0 * crate::random_transform::share(old, 2)));
         }
         assert_eq!(d.renumber_borrowed(&mut art, |id| id.0 < 20), []);
+    }
+
+    /// Two groups hold the same object 11 and a dimension that measures it. Each dimension measures the
+    /// object of its own group, and one outside both measures the first.
+    #[test]
+    fn borrowed_dimensions_measure_the_object_of_their_own_group() {
+        let mut d = Document::new(100.0, 100.0);
+        d.raise_next_id(40);
+        let part = || Arc::new(Node::group(NodeId(12), vec![Arc::new(rect(11)), measure(13, 11)]));
+        let mut art = Node::group(NodeId(30), vec![part(), part(), measure(14, 11), measure(15, 99)]);
+        assert_eq!(d.renumber_borrowed(&mut art, |id| id.0 < 20).len(), 8);
+
+        let [first, second, beside, outside] = art.children().unwrap().as_slice() else { panic!("four objects") };
+        let [(a, by_a), (b, by_b)] = [first, second].map(|part| {
+            let [object, dimension] = part.children().unwrap().as_slice() else { panic!("an object and its dimension") };
+            (object.id, measured(dimension))
+        });
+        assert_ne!(a, b);
+        assert_eq!([by_a, by_b], [[a], [b]]);
+        assert_eq!(measured(beside), [a]);
+        assert_eq!(measured(outside), [NodeId(99)], "an object that is not in the art");
     }
 
     /// Art beside the borrowed objects is not copied.
