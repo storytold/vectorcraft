@@ -2095,8 +2095,7 @@ fn a_saved_param_of_another_type_plays_as_an_omitted_one() {
         ("text.create", json!({"x": 0, "y": 0, "text": "Hi"}), "size", json!("9 pt")),
         ("perspective.plane.move", json!({"plane": "left", "by": 5}), "objects", json!(5)),
         ("brush.addFromLibrary", json!({"library": "arrows", "name": "Double Arrow"}), "names", json!(5)),
-        ("view.saved.edit", json!({"name": "Front", "newName": "Back"}), "edits", json!("Front")),
-        ("view.saved.edit", json!({"name": "Front", "newName": "Back"}), "delete", json!("true")),
+        ("text.createInPath", json!({"mode": "area", "text": "Hi"}), "size", json!("9 pt")),
         ("command.batch", json!({ "commands": lock }), "label", json!(5)),
         ("prefs.set", json!({"key": "keyboardIncrement", "value": 3}), "values", json!(5)),
     ] {
@@ -2104,10 +2103,10 @@ fn a_saved_param_of_another_type_plays_as_an_omitted_one() {
             let (mut s, id) = square();
             let (mut other, other_id) = square();
             assert_eq!(id, other_id);
-            for s in [&mut s, &mut other] {
-                s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
-            }
             let mut omitted = omitted.clone();
+            if command == "text.createInPath" {
+                omitted["path"] = json!(id);
+            }
             if matches!(command, "node.move" | "select.magicWand") {
                 omitted["id"] = json!(id);
             }
@@ -2122,6 +2121,66 @@ fn a_saved_param_of_another_type_plays_as_an_omitted_one() {
             let played = s.replay(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
             assert_eq!(played, other.execute(command, &omitted).unwrap(), "{command} {params}");
             assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command} {params}");
+        }
+    }
+}
+
+/// The parameter schema of a view command decides for a new call and for a saved step alike: a null counts as
+/// left out, and a value of another type is refused and changes nothing.
+#[test]
+fn a_view_param_is_read_alike_in_a_new_call_and_in_a_saved_step() {
+    let rename = json!({"name": "Front", "newName": "Back"});
+    let edits = json!({ "edits": [rename] });
+    for (command, omitted, place, key, wrong) in [
+        ("view.saved.new", json!({"center": [0, 0], "zoom": 1}), "", "name", json!(5)),
+        ("view.saved.edit", rename.clone(), "", "edits", json!("Front")),
+        ("view.saved.edit", rename, "", "delete", json!("true")),
+        ("view.saved.edit", edits, "/edits/0", "delete", json!("true")),
+        ("view.saved.edit", json!({"name": "Front", "delete": true}), "", "newName", json!(5)),
+    ] {
+        for saved in [false, true] {
+            let session = || {
+                let (mut s, _) = square();
+                s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+                s
+            };
+            let run = |s: &mut Session, value: &Value| {
+                let mut params = omitted.clone();
+                params.pointer_mut(place).unwrap()[key] = value.clone();
+                if saved { s.replay(command, &params) } else { s.execute(command, &params) }
+            };
+            let (mut s, mut other) = (session(), session());
+            let before = s.doc().unwrap().doc.clone();
+            let refused = run(&mut s, &wrong).unwrap_err().to_string();
+            assert!(refused.contains(key), "{command} {key}, saved {saved}: {refused}");
+            assert!(s.doc().unwrap().doc == before, "{command} {key}, saved {saved}");
+            let played = run(&mut s, &Value::Null).unwrap_or_else(|e| panic!("{command} {key}, saved {saved}: {e}"));
+            assert_eq!(played, other.execute(command, &omitted).unwrap(), "{command} {key}, saved {saved}");
+            assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command} {key}, saved {saved}");
+        }
+    }
+}
+
+/// The commands that read a file from `dataBase64` take a null `name` as left out, and refuse another type, in a
+/// new call and in a saved step.
+#[test]
+fn a_null_name_of_a_file_given_as_data_counts_as_left_out() {
+    let (mut s, _) = square();
+    let native = s.execute("file.saveCopy", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].clone();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#;
+    let svg = json!(vectorcraft_format::base64_encode(svg));
+    for (command, data) in [("document.open", &svg), ("file.place", &svg), ("file.newFromTemplate", &native)] {
+        for saved in [false, true] {
+            let run = |params: Value| {
+                let (mut s, _) = square();
+                let reply = if saved { s.replay(command, &params) } else { s.execute(command, &params) };
+                reply.map(|reply| (reply, s.documents().len()))
+            };
+            let omitted = run(json!({ "dataBase64": data })).unwrap_or_else(|e| panic!("{command}, saved {saved}: {e}"));
+            let null = run(json!({"dataBase64": data, "name": null})).unwrap_or_else(|e| panic!("{command}, saved {saved}: {e}"));
+            assert_eq!(null, omitted, "{command}, saved {saved}");
+            let refused = run(json!({"dataBase64": data, "name": 5})).unwrap_err().to_string();
+            assert!(refused.contains("`name`"), "{command}, saved {saved}: {refused}");
         }
     }
 }

@@ -5412,9 +5412,10 @@ takes an exporter plug-in's format. The error names the row (`formats[1].marks.u
 (`{"png": "transparent"}`) are errors too, and null counts as left out when reading these options. So are an EPS or PDF
 `flattener` that is not an object, a `selectedOnly` of DXF and DWG and a `useArtboards` of the plot, drawing and metafile formats that
 are not true or false. Saved steps, saved presets and the settings a document keeps leave such values out instead. The one
-exception is a `flattener` in a row of a saved step: it still takes the place of the `flattener` in the format's `settings`
-and makes the row a file of its own beside a row that is otherwise the same, as when the step was recorded, and is left out
-only when the file is written.
+exception is a `flattener` of a saved step, in a row or in the format's `settings`: it is left out only when the file is
+written, so the step writes as many files as when it was recorded. In a row it still takes the place of the `flattener` in the
+format's `settings`. Two rows that are otherwise the same are two files when their `flattener` values differ, and one file when
+both have the same value, also when one of them has it from the format's `settings`.
 If the request supplies `settings`, that value replaces the preset's entire `settings` object, including when the value is null.
 A key that only another format takes is accepted and not used, and the reply's `warnings` name it as the request does
 ("`formats[0].quality` was not used: PNG files don't read it", `settings.png.quality`), with the `.ai` rules of an
@@ -5809,6 +5810,9 @@ take a name or a list of names. A saved step that was recorded before these para
 when one of them is null or of another type. Of a list of names, `graphicStyle.delete`, `graphicStyle.merge` and the commands
 that add to or save a brush or symbol library leave out the entries that are not strings in such a step; the preset
 exports refuse them.
+A command with a parameter schema, such as `view.saved.edit`, follows its schema in a new call and in a saved step alike: a
+null that the schema allows counts as left out, and a value of another type is refused (see
+[Parameter schemas](#parameter-schemas)).
 A few saved steps also keep the default for another word: `path.average` averages both axes when `axis` is another
 word or type, and `path.setHandle` without `proportional` and without a list in `with` moves the outgoing handle when
 `which` is. A saved `path.setHandle` step with `proportional` or with objects in `with` refuses such a `which`. `perspective.move`
@@ -5826,7 +5830,7 @@ when `select.globalEdit` starts, `source` in `shaper.select`, and `selectionOnly
 The `separateArtboards` option of a save in a VectorCraft format, `.ai` or `.ait` and the `selectedOnly` option of an EPS save
 are checked in the same way, but there a null counts as left out. The `range` that goes with `separateArtboards` must be a
 string or null, which saves every artboard. A save with `aiVersion` `"7"` does not read
-`separateArtboards`. `document.patch` refuses such an `editLocked`, and `view.saved.edit` such a `delete`. A saved step with
+`separateArtboards`. `document.patch` refuses such an `editLocked`. A saved step with
 such a value plays with the default, except for a `range` in a `.ai`, `.ait` or EPS save.
 
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with

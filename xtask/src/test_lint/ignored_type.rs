@@ -116,9 +116,18 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
     Some(Read { at, param, outcome })
 }
 
-/// The object a param is read from as the code names it, without a `&` and comments: `p`.
+/// The object a param is read from as the code names it, without a `&`, comments and parentheses around it: `p`.
 fn object_name(file: &File, m: &[u8], object: Span) -> String {
-    file.src_norm(unborrowed(m, object))
+    file.src_norm(ungrouped(m, object))
+}
+
+/// `span` without the `&` in front of it and the parentheses around it.
+fn ungrouped(m: &[u8], span: Span) -> Span {
+    let (mut from, mut to) = unborrowed(m, span);
+    while m[from..to].starts_with(b"(") && matching(m, from) == Some(to - 1) {
+        (from, to) = unborrowed(m, (from + 1, to - 1));
+    }
+    (from, to)
 }
 
 /// Checks for a keyword before the call, including a call with a module path.
@@ -187,8 +196,16 @@ fn takes_none(m: &[u8], (from, to): Span) -> bool {
 /// `p.get("axis").is_none()`, alone or joined to other conditions by `&&`.
 fn needs_left_out(file: &File, m: &[u8], (from, arrow): Span, param: &Param) -> bool {
     let Some(mut part) = guard(m, (from, arrow)) else { return false };
-    let test = format!("{}.get({}).is_none()", param.object, file.src_norm(param.key));
-    let is_test = |from: usize, to: usize| file.src_norm((from, to)) == test;
+    let test = format!(".get({}).is_none()", file.src_norm(param.key));
+    let is_test = |from: usize, to: usize| {
+        let part = file.src_norm(ungrouped(m, (from, to)));
+        let Some(mut object) = part.strip_suffix(&test) else { return false };
+        while object != param.object {
+            let Some(inner) = object.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')) else { return false };
+            object = inner;
+        }
+        true
+    };
     let mut found = false;
     let mut at = part;
     while at < arrow {
@@ -419,7 +436,7 @@ fn key_checked(file: &File, m: &[u8], body: Span, pattern: &[u8], object: &str, 
 
 /// Whether the expression is `p` or `params`, borrowed or not.
 fn is_params(m: &[u8], span: Span) -> bool {
-    let (from, to) = unborrowed(m, span);
+    let (from, to) = ungrouped(m, span);
     matches!(&m[from..to], b"p" | b"params")
 }
 
@@ -525,6 +542,9 @@ mod tests {
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let copy = bool_or(p, \"copy\", false);",
             // A check of another object.
             "    check_switches(params, &[\"copy\"], C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    check_switches((params), &[\"copy\"], C)?;\n    let copy = bool_or((p), \"copy\", false);",
+            "    let size = (p).get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    match str_param(p, \"axis\") { None if (params).get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    if let Some(v) = params.get(\"size\") {\n        size_of(v)?;\n    }\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
             "    text_param(p, \"suffix\", C)?;\n    let suffix = str_param(row, \"suffix\").unwrap_or(\"\");",
             "    match str_param(p, \"axis\") { None if params.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
@@ -588,6 +608,11 @@ mod tests {
             "    match text_param(p, \"key\", C)? {\n        None => Ok(all),\n        Some(k) => one(k),\n    }",
             "    let copy = switch_or(p, \"copy\", false, C)?;",
             "    check_switches(p, &[\"copy\", \"big\"], C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            // Parentheses around the object of the check or of the read.
+            "    check_switches((p), &[\"copy\"], C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    check_switches(p, &[\"copy\"], C)?;\n    let copy = bool_or(&((p)), \"copy\", false);",
+            "    match (p).get(\"axis\").and_then(Value::as_str) { None if (p).get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { None if a && ((p).get(\"axis\").is_none()) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    let copy = bool_or(p, key, false);",
             "    let copy = bool_or(entry, \"copy\", false);",
             "    let first = p.get(\"names\").and_then(first_name).unwrap_or(\"A\");",
