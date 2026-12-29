@@ -298,7 +298,18 @@ fn a_process_plate_overprints_only_with_art_in_its_own_swatch() {
     d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(overprinting(ink())), dynamic: false }];
     let mut instance = Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
     instance.appearance.items.push(AppearanceItem::Fill(FillLayer::new(cyan())));
-    assert_eq!(plates(&d, vec![instance]), BTreeSet::from(["Cyan".to_owned()]));
+    assert_eq!(plates(&d, vec![instance.clone()]), BTreeSet::from(["Cyan".to_owned()]));
+    // So does one of a symbol that shows it.
+    let shown = Node::new(NodeId(104), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(shown), dynamic: false });
+    let mut outer = instance.clone();
+    outer.kind = NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY };
+    assert_eq!(plates(&d, vec![outer.clone()]), BTreeSet::from(["Cyan".to_owned()]));
+    // Art of the symbol that does not overprint gives none, also beside another object that does.
+    d.symbols[0].art = Arc::new(square(ink()));
+    for n in [instance, outer] {
+        assert!(plates(&d, vec![n, overprinting(ink())]).is_empty());
+    }
 }
 
 #[test]
