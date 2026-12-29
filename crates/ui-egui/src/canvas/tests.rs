@@ -6932,6 +6932,33 @@ fn queued_fit_all_fits_inside_the_rulers() {
     assert!((queued.zoom / at_once.zoom - 1.0).abs() < 1e-6, "{} against {}", queued.zoom, at_once.zoom);
 }
 
+/// With every artboard far outside the drawing area and no art, Fit All shows the first artboard.
+#[test]
+fn fit_all_shows_the_first_artboard_when_the_drawing_area_is_empty() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600, "artboards": 2})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let da = doc.drawing_area();
+    let first = Rect::new(1_400_000.0, 0.0, 1_400_800.0, 600.0);
+    let second = Rect::new(-1_400_000.0, 0.0, -1_399_200.0, 600.0);
+    doc.artboards[0].rect = first;
+    doc.artboards[1].rect = second;
+    assert_eq!(doc.drawing_area(), da);
+    assert!(doc.artboards.iter().all(|a| doc.falls_off_drawing_area(a.rect)));
+
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let visible = app.canvas_view().unwrap().visible();
+    assert!(visible.contains(Point::new(first.x0, first.y0)));
+    assert!(visible.contains(Point::new(first.x1, first.y1)));
+    assert!(!visible.contains(second.center()));
+}
+
 #[test]
 fn large_canvas_zoom_floor_and_artboard_limits() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

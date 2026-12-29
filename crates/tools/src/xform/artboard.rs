@@ -802,12 +802,19 @@ impl ArtboardTool {
         self.drag = Some(Drag::Move { index: i, many, start: p, rect, bounds, began: false, copy: false });
     }
 
-    /// Starts creating a new artboard when the snapped press lands inside the document's drawing area.
+    /// Snap a press on the drawing area and keep the snapped point on it.
+    fn create_start(&mut self, cx: &ToolContext, p: Point) -> Option<Point> {
+        if cx.doc.canvas.is_infinite() {
+            return Some(self.draw.press(cx, p, &[], None));
+        }
+        let da = cx.doc.drawing_area();
+        rect_contains_inclusive(da, p).then(|| clamp_point_from(p, self.draw.press(cx, p, &[], None), da))
+    }
+
     fn start_create_drag(&mut self, cx: &ToolContext, p: Point) {
         self.others.clear();
-        let snapped = self.draw.press(cx, p, &[], None);
-        if cx.doc.canvas.is_infinite() || rect_contains_inclusive(cx.doc.drawing_area(), snapped) {
-            self.drag = Some(Drag::Create { start: snapped, cur: snapped, raw: p, toggle: None });
+        if let Some(start) = self.create_start(cx, p) {
+            self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: None });
         }
     }
 
@@ -842,12 +849,7 @@ impl ArtboardTool {
             // touches toggle on release.
             match cx.doc.artboard_at(p) {
                 Some(i) => {
-                    let start = if cx.doc.canvas.is_infinite() {
-                        self.draw.press(cx, p, &[], None)
-                    } else {
-                        let da = cx.doc.drawing_area();
-                        if rect_contains_inclusive(da, p) { clamp_point_from(p, self.draw.press(cx, p, &[], None), da) } else { p }
-                    };
+                    let start = self.create_start(cx, p).unwrap_or(p);
                     self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: Some((i, p)) });
                 }
                 None => self.drag = Some(Drag::Marquee { start: p, cur: p }),

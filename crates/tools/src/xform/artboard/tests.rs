@@ -2018,35 +2018,63 @@ fn shift_drag_in_an_artboard_outside_the_drawing_area_draws_nothing() {
     assert!(selected.contains(&1), "a click selects it: {selected:?}");
 }
 
+/// Plain and Shift-drags use the pointer position to decide whether creation can start.
 #[test]
-fn shift_drag_at_the_drawing_area_edge_uses_the_unsnapped_press() {
+fn create_drag_at_the_drawing_area_edge_uses_the_unsnapped_press() {
     let (s, p) = (Selection::default(), paint());
     let shift = Mods { shift: true, ..Default::default() };
     for (edge, press_x, draws) in [(10_001.0, 10_002.0, false), (9_999.0, 9_998.0, true)] {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         d.canvas_center = Some(Point::new(edge - vectorcraft_doc::DRAWING_AREA_HALF, 250.0));
         d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
-        let straddling = Rect::new(edge - 200.0, 0.0, edge + 200.0, 500.0);
-        d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: straddling, ..d.artboards[0].clone() });
-        let c = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
         let from = Point::new(press_x, 100.0);
         let to = Point::new(9_900.0, 200.0);
         let da = d.drawing_area();
         assert_eq!(rect_contains_inclusive(da, from), draws);
-        assert_eq!(rect_contains_inclusive(da, c.snap_grid_point(from)), !draws);
 
-        let mut t = ArtboardTool::default();
-        t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(shift));
-        t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(shift));
-        assert_eq!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), draws);
-        let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
-        if draws {
-            let want = Rect::new(to.x, from.y, da.x1, to.y);
-            assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
-        } else {
-            assert!(actions.is_empty(), "{actions:?}");
+        for mods in [Mods::default(), shift] {
+            if mods.shift {
+                let straddling = Rect::new(edge - 200.0, 0.0, edge + 200.0, 500.0);
+                d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: straddling, ..d.artboards[0].clone() });
+            }
+            let c = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+            assert_eq!(rect_contains_inclusive(da, c.snap_grid_point(from)), !draws);
+
+            let mut t = ArtboardTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(mods));
+            t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+            assert_eq!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), draws);
+            let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(mods));
+            if draws {
+                let want = Rect::new(to.x, from.y, da.x1, to.y);
+                assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
+            } else {
+                assert!(actions.is_empty(), "{actions:?}");
+            }
         }
     }
+}
+
+/// On an infinite canvas a Shift-drag draws an artboard anywhere.
+#[test]
+fn shift_drag_in_a_distant_artboard_creates_on_an_infinite_canvas() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let outside = Rect::new(100_000.0, 0.0, 100_500.0, 500.0);
+    assert!(d.falls_off_drawing_area(outside));
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: outside, ..d.artboards[0].clone() });
+    d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { allow_snapping: false, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    let shift = Mods { shift: true, ..Default::default() };
+    let from = outside.center();
+    let to = from + Vec2::new(100.0, 100.0);
+    let want = Rect::from_points(from, to);
+    t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(shift));
+    t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(shift));
+    assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(r) if *r == want)));
+    let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
+    assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
 }
 
 #[test]
@@ -2076,19 +2104,16 @@ fn dragging_outside_artboard_does_not_jump_and_shift_drag_preserves_angle() {
 }
 
 #[test]
-fn start_create_drag_checks_snapped_press_point() {
+fn start_create_drag_clamps_the_snapped_press_point() {
     let d = vectorcraft_doc::Document::new(500.0, 500.0);
     let da = d.drawing_area();
     let (s, p) = (Selection::default(), paint());
     let mut c = cx(&d, &s, &p);
     c.snap_to_grid = true;
     let mut t = ArtboardTool::default();
-    // Right on the inside edge of da.x1, grid snap pushes past da.x1 (8441.5 -> grid multiple).
     let edge = Point::new(da.x1 - 0.1, 100.0);
+    assert!(c.snap_grid_point(edge).x > da.x1);
     t.start_create_drag(&c, edge);
-    assert!(
-        t.drag.is_none() || matches!(t.drag, Some(Drag::Create { start, .. }) if rect_contains_inclusive(da, start)),
-        "drag must only start when the snapped press lies inside da: {:?}",
-        t.drag
-    );
+    let on_edge = |start: Point| (start.x - da.x1).abs() < 1e-6 && rect_contains_inclusive(da, start);
+    assert!(matches!(t.drag, Some(Drag::Create { start, .. }) if on_edge(start)), "{:?}", t.drag);
 }

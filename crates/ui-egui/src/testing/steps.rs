@@ -262,6 +262,7 @@ pub mod dialogs {
         }
     }
 
+    /// Inspect open messages and confirmation dialogs.
     pub mod confirm {
         /// The message open now, if one is: its message and detail.
         pub fn open_message(app: &crate::VectorcraftApp) -> Option<(String, String)> {

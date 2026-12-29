@@ -111,9 +111,6 @@ fn compensation_warning_translates_alone_and_in_an_open_summary() {
     assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
 }
 
-/// A paste's message shows the feature it dropped by the label's exact message row, else its plain
-/// row, or by the unknown feature's message row, and keeps an unknown feature's own name. The same
-/// word in another message's `{first}` is not a label.
 /// The message for a layer entering isolation mode shows in the interface language with the layer's name as it is,
 /// and a message a script raises with the same words shows as it was given.
 #[test]
@@ -137,6 +134,9 @@ fn only_the_apps_own_queued_messages_are_translated() {
     assert!(message_literals().contains("Layer [{name}] entered isolation mode."), "the list for translators has it");
 }
 
+/// A paste's message shows the feature it dropped by the label's exact message row, else its plain
+/// row, or by the unknown feature's message row, and keeps an unknown feature's own name. The same
+/// word in another message's `{first}` is not a label.
 #[test]
 fn a_paste_message_translates_the_feature_it_dropped() {
     let pasted = crate::sysclip::PASTED_WITH_LOSSES.join("|");

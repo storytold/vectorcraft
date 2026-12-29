@@ -3578,6 +3578,15 @@ fn artboard_edits_and_fits_refuse_to_move_an_artboard_off_the_drawing_area() {
     let doc = &s.doc().unwrap().doc;
     assert!(doc.is_large_canvas());
     assert_eq!(doc.artboards.iter().map(|a| (a.rect.x0, a.rect.width())).collect::<Vec<_>>(), [(-10_000.0, 20_000.0), (40_000.0, 500.0)]);
+
+    let mut batch = session();
+    batch.execute("artboard.new", &json!({"x": da.x1 - 400.0, "y": 0, "width": 300, "height": 300})).unwrap();
+    rect(&mut batch, 50.0, 50.0, 100.0, 100.0);
+    rect(&mut batch, da.x1 - 200.0, 50.0, 400.0, 50.0);
+    refused(&mut batch, "artboard.fitToArt", json!({"indices": [0, 1]}));
+    let first = batch.doc().unwrap().doc.artboards[0].rect;
+    batch.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+    assert_ne!(batch.doc().unwrap().doc.artboards[0].rect, first);
 }
 
 /// Several artboards copied together: when the copy of one of them would leave the drawing area, none
