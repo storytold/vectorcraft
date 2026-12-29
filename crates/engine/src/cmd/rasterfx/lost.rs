@@ -3,9 +3,12 @@
 //! misses one of them. Also the images that a size limit made coarser than they were asked for.
 
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, ImageBlob};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
+use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, ObjectLoss, Reduction, reduction_warnings};
@@ -95,8 +98,14 @@ impl LostImages {
         let mut objects = written.objects;
         let art = |doc: &Document| {
             let mut art = shown_art(doc, regions.unwrap_or_default(), hidden);
-            if omit_masks {
-                art.edit_nodes_where(|n| n.extras().mask.is_some(), |n| n.extras_mut().mask = None);
+            if omit_masks || self.omit_pattern_tiles {
+                let roots =
+                    art.layers.iter_mut().chain(art.symbols.iter_mut().map(|s| &mut s.art)).chain(art.patterns.iter_mut().flat_map(|p| &mut p.art));
+                for root in roots {
+                    if let Some(node) = omit_vector_art(root, which, omit_masks, self.omit_pattern_tiles) {
+                        *root = Arc::new(node);
+                    }
+                }
             }
             art
         };
@@ -189,6 +198,39 @@ impl LostImages {
         }
         Ok(written.missing_in_effect || self.missing_from(doc, &written.images, &written.objects)?)
     }
+}
+
+/// Remove masks and pattern paints the format omits from vector objects. Artwork inside an object
+/// drawn into an image keeps both. Return a copy only when the node or its descendants change.
+fn omit_vector_art(n: &Node, which: Which, omit_masks: bool, omit_pattern_tiles: bool) -> Option<Node> {
+    if imaged(n, which) {
+        return None;
+    }
+
+    let mut out = None;
+    if omit_masks && n.extras().mask.is_some() {
+        out.insert(n.clone()).extras_mut().mask = None;
+    } else if let Some(mask) = &n.extras().mask
+        && let Some(art) = omit_vector_art(&mask.art, which, omit_masks, omit_pattern_tiles)
+        && let Some(mask) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().mask
+    {
+        mask.art = Arc::new(art);
+    }
+    if omit_pattern_tiles && node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. })) {
+        for paint in node_paints_mut(out.get_or_insert_with(|| n.clone())) {
+            if matches!(paint, Paint::Pattern { .. }) {
+                *paint = Paint::None;
+            }
+        }
+    }
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(child) = omit_vector_art(child, which, omit_masks, omit_pattern_tiles)
+            && let Some(children) = out.get_or_insert_with(|| n.clone()).children_mut()
+        {
+            children[i] = Arc::new(child);
+        }
+    }
+    out
 }
 
 /// Whether one of `images` can't be decoded, so the art it belongs to is written without it.

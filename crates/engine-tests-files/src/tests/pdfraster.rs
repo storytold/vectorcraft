@@ -406,6 +406,43 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
     }
 }
 
+#[test]
+fn svg_tiny_names_a_symbols_reduced_image_in_a_blurred_groups_masked_member() {
+    let mut d = two_wide_artboards();
+    let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
+    strip.appearance.effects = moved_image();
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
+    member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    add(&mut d, with(group, blur()));
+
+    let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), 1, "{warnings:?}");
+}
+
+#[test]
+fn only_emf_names_a_symbols_reduced_image_in_a_vector_pattern() {
+    let mut d = two_wide_artboards();
+    let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(instance)]) });
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    add(&mut d, filled);
+
+    for (format, want) in [("wmf", 0), ("emf", 1)] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), want, "{format}: {warnings:?}");
+    }
+}
+
 /// How the art of a page uses the symbol or pattern `Strip` ([`strip_is_named`]).
 #[derive(Clone, Copy, Debug)]
 enum Use {
