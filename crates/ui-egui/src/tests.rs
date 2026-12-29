@@ -4,6 +4,7 @@ mod autosave;
 pub(super) mod background;
 mod clipboard;
 mod close_waits;
+mod closed_images;
 mod closed_memory;
 mod contextmenu;
 mod contextwidget;

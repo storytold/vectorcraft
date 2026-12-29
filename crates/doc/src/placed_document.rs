@@ -556,6 +556,14 @@ fn unnumbered_nested(key: &str) -> Option<String> {
     (plain != key).then_some(plain)
 }
 
+/// Returns `key` for a directly placed file or the outermost resource key for a nested file.
+fn outermost_key(key: &str) -> &str {
+    if !key.starts_with(RESOURCE_PREFIX) {
+        return key;
+    }
+    key.trim_start_matches(RESOURCE_PREFIX).split('/').next().unwrap_or(key)
+}
+
 /// What the names of the resources of the art that `read` gives placed documents of `key` start with
 /// in `doc`, the document showing it, or in the document that mounted it.
 fn read_prefix(doc: Option<&Document>, key: &str, read: &ReadDocument) -> String {
@@ -1663,6 +1671,16 @@ impl ReadDocument {
             Some(art) => holds_image_places(art),
             None => shows_image_places(&self.doc, &self.art),
         })
+    }
+
+    /// The documents that hold the resources of the file, as it is drawn and as it is edited.
+    fn documents(&self) -> impl Iterator<Item = &Document> {
+        std::iter::once(&*self.doc).chain(self.doc.editable_read.iter().map(|(doc, _)| &**doc))
+    }
+
+    /// Returns the image files and their proxy buffers.
+    fn image_files(&self) -> impl Iterator<Item = Arc<Vec<u8>>> {
+        self.documents().flat_map(|d| d.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy))).cloned()
     }
 
     /// Whether this is the saved preview, one image, and not the file.
@@ -2963,6 +2981,42 @@ pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 /// callers that may read other files is not given.
 pub fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
     read_for_caller(kept_read(key)?, None, None)
+}
+
+/// The image files in the reads kept of placed files, whichever caller they are for ([`images_of_reads`]).
+#[derive(Default)]
+pub struct ReadImages {
+    /// Those of the files that are shown.
+    pub shown: Vec<Arc<Vec<u8>>>,
+    /// Those of the other files.
+    pub unshown: Vec<Arc<Vec<u8>>>,
+}
+
+/// The image files in the reads kept of placed files. `shown` are the keys of the images
+/// ([`Document::images`]) of the documents that show placed files. A file placed in a shown file is shown too, and so is
+/// each of the previews kept of a shown file, which are small ([`crate::links::PROXY_SIZE`]).
+pub fn images_of_reads(shown: &HashSet<&str>) -> ReadImages {
+    let mut left: Vec<Arc<ReadDocument>> = cache().entries.values().flatten().map(|x| x.e.clone()).collect();
+    let mut out = ReadImages::default();
+    let mut keys: HashSet<String> = HashSet::new();
+    loop {
+        let (now, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|e| {
+            let outer = outermost_key(&e.key);
+            shown.contains(outer)
+                || (e.key.starts_with(RESOURCE_PREFIX) && unnumbered(outer).is_some_and(|key| shown.contains(key)))
+                || keys.contains(&e.key)
+        });
+        left = others;
+        if now.is_empty() {
+            break;
+        }
+        for e in &now {
+            keys.extend(e.documents().flat_map(|d| d.images.keys().cloned()));
+            out.shown.extend(e.image_files());
+        }
+    }
+    out.unshown.extend(left.iter().flat_map(|e| e.image_files()));
+    out
 }
 
 /// Whether `check` holds for the art that [`read_cached`] gives for `p` without reading a file: never
@@ -9437,6 +9491,53 @@ pub(crate) mod tests {
             caches: Default::default(),
             inks: ReadInks::default(),
         })
+    }
+
+    /// Image files and proxies follow their placements, including nested reads and images kept for editing.
+    #[test]
+    fn images_of_reads_follow_the_files_shown() {
+        let keep_read = |key: &str, doc: Document| {
+            let read = page_read(key, &Arc::new(vec![1]), Node::group(NodeId(0), vec![]), doc);
+            cache().insert(None, read, 0);
+        };
+        let keep = |key: &str, holds: &str| {
+            let mut doc = Document::new(40.0, 20.0);
+            let image = ImageBlob::new("image/png", key.as_bytes().to_vec());
+            let file = image.bytes.clone();
+            doc.images.insert(holds.into(), image);
+            keep_read(key, doc);
+            file
+        };
+        let outer = keep("reads-outer", "reads-inner");
+        let mounted = keep(&format!("{RESOURCE_PREFIX}reads-outer~2/reads-other"), "picture");
+        let inner = keep("reads-inner", "picture");
+        let other = keep("reads-unshown", "picture");
+        let literal = "reads-literal~2";
+        let literal_child = keep(&format!("{RESOURCE_PREFIX}{literal}/reads-child"), "picture");
+        let mut doc = Document::new(40.0, 20.0);
+        let mut image = ImageBlob::new("image/png", b"literal".to_vec());
+        let literal_file = image.bytes.clone();
+        let proxy = Arc::new(b"proxy".to_vec());
+        image.proxy = Some(proxy.clone());
+        doc.images.insert("picture".into(), image);
+        let mut editable = Document::new(40.0, 20.0);
+        let image = ImageBlob::new("image/png", b"editable".to_vec());
+        let editable_file = image.bytes.clone();
+        editable.images.insert("editable-picture".into(), image);
+        doc.keep_editable_read(editable, Arc::new(Node::group(NodeId(0), vec![])));
+        keep_read(literal, doc);
+        let holds = |files: &[Arc<Vec<u8>>], file: &Arc<Vec<u8>>| files.iter().any(|f| Arc::ptr_eq(f, file));
+
+        let shown_files = [&outer, &mounted, &inner, &literal_file, &literal_child, &proxy, &editable_file];
+        let reads = images_of_reads(&HashSet::from(["reads-outer", literal]));
+        for file in shown_files {
+            assert!(holds(&reads.shown, file) && !holds(&reads.unshown, file));
+        }
+        assert!(holds(&reads.unshown, &other) && !holds(&reads.shown, &other));
+        let reads = images_of_reads(&HashSet::new());
+        for file in shown_files.into_iter().chain([&other]) {
+            assert!(holds(&reads.unshown, file) && !holds(&reads.shown, file));
+        }
     }
 
     fn cached_keys(cache: &Cache) -> Vec<String> {
