@@ -6397,7 +6397,8 @@ impl<'a> StrokeTest<'a> {
     }
 }
 
-fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
+/// `bp` with every open subpath closed, as a fill draws it.
+pub(crate) fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
     let mut open = false;
     let mut needs = false;
     for el in bp.elements() {

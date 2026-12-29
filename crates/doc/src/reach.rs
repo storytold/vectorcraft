@@ -610,9 +610,15 @@ impl StrokeLayer {
     }
 
     /// The outlines of the arrowheads this stroke draws along `bp`, before an inside or outside stroke is
-    /// cut to its side of the fill.
+    /// cut to its side of the fill. A custom head can have open contours, which are closed here as its fill
+    /// closes them.
     fn head_outlines(&self, bp: &BezPath) -> Vec<BezPath> {
-        crate::arrow::stroke_pieces(bp, self).heads.into_iter().map(|head| head.outline).filter(|outline| !outline.elements().is_empty()).collect()
+        let heads = crate::arrow::stroke_pieces(bp, self).heads;
+        heads
+            .iter()
+            .filter(|head| !head.outline.elements().is_empty())
+            .map(|head| crate::hit::close_open_subpaths(&head.outline).into_owned())
+            .collect()
     }
 
     /// Do the heads paint within `tol` of `p` after clipping to the stroke's fill side?
@@ -4818,6 +4824,23 @@ mod tests {
         assert!(!st.hits(&bp, FillRule::EvenOdd, Point::new(0.0, -90.05), tol));
     }
 
+    /// A custom head whose outline is left open is filled as if it were closed, and clicks hit within their
+    /// tolerance of the side that closes it.
+    #[test]
+    fn clicks_hit_beside_the_open_side_of_a_custom_arrowhead() {
+        let mut bp = polyline(&[(0.0, 0.0), (100.0, 0.0)]);
+        let rectangle = closed_polyline(&[(-200.0, -200.0), (200.0, -200.0), (200.0, 200.0), (-200.0, 200.0)]);
+        bp.extend(rectangle.elements().iter().copied());
+        // The tip is at x = -60, and the open side runs along x = 60 from y = -60 to 60.
+        let outline = PathData::from_bezpath(&polyline(&[(4.0, 2.0), (0.0, 0.0), (4.0, -2.0)]));
+        let mut st = with_triangles(StrokeAlign::Inside, (true, false));
+        st.start_arrow = Some(Arrowhead::Custom(std::sync::Arc::new(crate::CustomArrowhead::new("Open".into(), outline))));
+        for (x, painted) in [(59.95, true), (60.05, true), (60.2, false)] {
+            assert_eq!(st.hits(&bp, FillRule::NonZero, Point::new(x, 40.0), 0.1), painted, "x = {x}");
+        }
+    }
+
+    /// A custom head without an outline draws nothing.
     #[test]
     fn an_empty_arrowhead_adds_no_hit_past_a_butt_cap() {
         let mut bp = polyline(&[(0.0, 0.0), (100.0, 0.0)]);

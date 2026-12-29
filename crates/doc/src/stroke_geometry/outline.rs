@@ -110,7 +110,7 @@ pub fn trimmed_stroke_hit(st: &StrokeLayer, bp: &BezPath, rule: FillRule, p: Poi
     let aligned = closed && st.align != StrokeAlign::Center;
     let on_side = !aligned
         || fill_contains(bp, rule, p) == (st.align == StrokeAlign::Inside)
-        || fill_edges(bp).any(|edge| edge.nearest(p, 1e-9).distance_sq.sqrt() <= tol);
+        || fill_edges(bp).any(|edge| Shape::bounding_box(&edge).inflate(tol, tol).contains(p) && edge.nearest(p, 1e-9).distance_sq.sqrt() <= tol);
     hit_outline(st, bp, aligned_width(st, closed), |outline| {
         outline
             .hit(|path| on_side && paints_near(path, p, tol))
@@ -463,7 +463,7 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
                 key: (bp.clone(), st.clone(), width, trim),
                 trimmed,
                 untrimmed,
-                heads: pieces.heads.into_iter().map(|head| head.outline).collect(),
+                heads: pieces.heads.iter().map(|head| crate::hit::close_open_subpaths(&head.outline).into_owned()).collect(),
             };
             keep_recent(&mut memo, entry, HIT_OUTLINE_LIMIT, HitOutline::elements);
         }
