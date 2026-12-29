@@ -13,8 +13,8 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use super::{
-    ART_LOST, ArtAllowance, GROUP_EFFECTS_LOST, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, item_effects, keeping_spot_blends,
-    needs_bake,
+    ART_LOST, ArtAllowance, BlendLosses, GROUP_EFFECTS_LOST, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, item_effects,
+    keeping_spot_blends, needs_bake,
 };
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
@@ -72,6 +72,7 @@ impl BrushArtBaker {
     /// [`Self::bake`] to measure the pieces before the writer draws them, if it does: nothing of it counts
     /// toward the limits or for the warning.
     pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
+        let _blends = BlendLosses::start();
         let lost = (ART_LOST.get(), GROUP_EFFECTS_LOST.get());
         let pieces = self.baked(doc, pieces, false);
         ART_LOST.set(lost.0);

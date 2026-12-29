@@ -1208,8 +1208,10 @@ impl<'a> Separator<'a> {
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
-        // The effects in the symbols that brushes stamp apply to the source colors too.
-        let effects = || source.symbols.iter().any(|s| vectorcraft_effects::needs_bake(&s.art));
+        // The effects in the symbols that brushes stamp, and those on a stamp or around it, apply to the
+        // source colors too.
+        let needs_bake = vectorcraft_effects::needs_bake;
+        let effects = || source.symbols.iter().any(|s| needs_bake(&s.art)) || mask_brushes.art().any(needs_bake);
         let keep_stamp_symbols = mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint || effects());
         let mut brush_symbols = BTreeMap::new();
         let spot_ink = spot_plate(plate);
@@ -4566,7 +4568,7 @@ mod mask_tests {
 
     /// The effects in a brush's art apply in its own colors, before the pieces take the ink of a plate: a red
     /// stamp that Hue/Saturation turns green prints the inks that the same pieces print as objects, also when
-    /// the stamp is a symbol.
+    /// the stamp is a symbol, with the effect in its art or on the instance that the brush holds.
     #[test]
     fn effects_in_brush_art_apply_before_the_plate() {
         use craft_geom::{Affine, Rect, shapes};
@@ -4581,13 +4583,17 @@ mod mask_tests {
             n.appearance.effects = vec![hue(degrees)];
             n
         };
-        for symbol in [false, true] {
+        let cases = [("a path", false), ("a symbol", false), ("an instance", false), ("a symbol", true), ("an instance", true)];
+        for (effect_on, discard_white) in cases {
             let made = |degrees: f64| {
                 let mut brushed = Document::new(100.0, 60.0);
+                brushed.setup.discard_white_overprint = discard_white;
                 let mut art = stamp(degrees);
-                if symbol {
+                if effect_on != "a path" {
+                    let effects = if effect_on == "an instance" { std::mem::take(&mut art.appearance.effects) } else { vec![] };
                     brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
                     art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+                    art.appearance.effects = effects;
                 }
                 let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
                 let brush = Brush { name: "Stamps".into(), kind };
@@ -4609,8 +4615,9 @@ mod mask_tests {
                     .map(|ink| vectorcraft_testkit::raster::render_artboard(&printed_plate(d, process_plate(ink))).over_white(50, 30))
             };
             let (brushed, objects) = made(120.0);
-            assert_eq!(inks(&brushed), inks(&objects), "symbol: {symbol}");
-            assert_ne!(inks(&brushed), inks(&made(0.0).0), "the green stamp prints other inks than the red one, symbol: {symbol}");
+            let what = format!("{effect_on}, Discard White Overprint {discard_white}");
+            assert_eq!(inks(&brushed), inks(&objects), "{what}");
+            assert_ne!(inks(&brushed), inks(&made(0.0).0), "the green stamp prints other inks than the red one: {what}");
         }
     }
 
