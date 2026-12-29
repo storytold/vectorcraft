@@ -1,9 +1,10 @@
 //! Brushed strokes in the art a version 7 file writes: that of live objects, pattern tiles and
 //! placed files. [`write`] compares the page each file prints with the canvas.
 
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType, pattern_paint};
-use vectorcraft_doc::{Document, Node, NodeKind, RepeatSpec, Symbol};
+use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, RepeatSpec, StrokeLayer, Symbol};
 
 use super::{
     Affine, Arc, DEEP_ART, LegacyAiOptions, MAX_NEST, Paint, Rect, STROKES, TILES_KNOCK_OUT, Writer, export_legacy_ai, red, shape, shapes, write,
@@ -224,7 +225,6 @@ fn fill_overprints(doc: &Document) -> Vec<Fill> {
 #[test]
 fn the_symbols_and_placed_files_in_brush_art_overprint_with_their_stroke() {
     use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
-    use vectorcraft_color::BlendMode;
     // The fills of each case, in order, with whether they follow the stroke in place of the overprint.
     let cases: [(&str, &[Fill]); _] = [
         ("symbol", &[(true, "blue", true)]),
@@ -256,24 +256,36 @@ fn the_symbols_and_placed_files_in_brush_art_overprint_with_their_stroke() {
     }
 }
 
-/// The tiles of an overprinting pattern fill overprint what is below it. An object over another color of
-/// its tile knocks out, with a warning, so that the two don't mix.
+/// Pattern tiles overprint with their fill or stroke in Normal mode. Overlapping colors in a tile can knock out.
 #[test]
 fn tiles_overprint_with_their_fill() {
-    for (at, overprint, blue_overprints, red_overprints) in [(20.0, true, true, true), (20.0, false, false, false), (5.0, true, false, true)] {
+    let normal = BlendMode::Normal;
+    for (at, stroke, overprint, blend, blue_overprints, red_overprints) in [
+        (20.0, false, true, normal, true, true),
+        (20.0, false, false, normal, false, false),
+        (5.0, false, true, normal, false, true),
+        (20.0, true, true, normal, true, true),
+        (20.0, true, true, BlendMode::Multiply, false, false),
+    ] {
         let mut doc = with_nibs(&[]);
         let red_square = shape(&mut doc, shapes::rectangle(Rect::new(2.0, 2.0, 12.0, 12.0)), red(), Paint::None);
         let blue = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
         let blue_square = shape(&mut doc, shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0)), blue, Paint::None);
         let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
         doc.patterns.push(PatternDef { tile, ..PatternDef::new("Squares", vec![Arc::new(red_square), Arc::new(blue_square)]) });
-        let mut n = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 80.0)), pattern_paint("Squares"), Paint::None);
-        *n.appearance.items[0].overprint_mut() = overprint;
+        let paint = pattern_paint("Squares");
+        let item = if stroke {
+            AppearanceItem::Stroke(StrokeLayer { overprint, blend, ..StrokeLayer::new(paint, 40.0) })
+        } else {
+            AppearanceItem::Fill(FillLayer { overprint, blend, ..FillLayer::new(paint) })
+        };
+        let mut n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 100.0)), Paint::None, Paint::None);
+        n.appearance.items = vec![item];
         put(&mut doc, n);
-        let what = format!("blue at {at}, overprint {overprint}");
+        let what = format!("blue at {at}, stroke {stroke}, overprint {overprint}, {blend:?}");
         assert_eq!(fill_overprints(&doc), [(true, "blue", blue_overprints), (true, "red", red_overprints)], "{what}");
         let warnings = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap().warnings;
-        assert_eq!(warnings.iter().any(|w| w == TILES_KNOCK_OUT), blue_overprints != red_overprints, "{what}: {warnings:?}");
+        assert_eq!(warnings.contains(&TILES_KNOCK_OUT.to_owned()), blue_overprints != red_overprints, "{what}: {warnings:?}");
     }
 }
 

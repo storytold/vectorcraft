@@ -20,8 +20,9 @@ pub fn can_overprint(f: &FillLayer, tile: &[Node]) -> bool {
 }
 
 /// `tile`, one tile of the art of pattern `def`, as fill `f` of that pattern prints it: with the
-/// overprints of [`overprint_tiles`] where the fill overprints. True with it when any of it still knocks
-/// out what is below such a fill, as all art of a tile of more than [`MAX_COMPARED_TILE_OBJECTS`] does.
+/// overprints of [`overprint_tiles`] where the fill overprints. The count includes stored fills, strokes,
+/// and runs of type, with at least one count per object. Past [`MAX_COMPARED_TILE_OBJECTS`], the art keeps
+/// its own overprint settings. The flag is true if any tile art still knocks out what is below the fill.
 pub fn printed_tile(f: &FillLayer, def: &PatternDef, mut tile: Vec<Node>) -> (Vec<Node>, bool) {
     if !overprints(f) {
         return (tile, false);
@@ -57,13 +58,14 @@ fn paints(i: &AppearanceItem) -> bool {
     i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
 }
 
-/// Whether `n` knocks out. Blending outside Normal mode and art such as symbol instances count as knockouts.
+/// Whether `n` knocks out. Isolated art overprints only inside its own object or group.
 fn knocks_out(n: &Node) -> bool {
     if !n.visible || n.opacity <= 0.0 {
         return false;
     }
     let any = |items: &[AppearanceItem]| items.iter().any(|i| paints(i) && (i.blend() != BlendMode::Normal || !i.overprint()));
-    n.blend != BlendMode::Normal
+    n.isolate
+        || n.blend != BlendMode::Normal
         || any(&n.appearance.items)
         || match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => false,
@@ -123,7 +125,7 @@ pub fn overprint_tiles(tiles: &mut [Node], def: &PatternDef) {
             overprint_art(&mut n.clone(), &mut under);
         }
         let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-        under.iter_mut().for_each(|(b, _)| *b = anywhere);
+        under.iter_mut().for_each(|entry| entry.bounds = anywhere);
     }
     for n in first.iter_mut() {
         overprint_art(n, &mut under);
@@ -133,15 +135,21 @@ pub fn overprint_tiles(tiles: &mut [Node], def: &PatternDef) {
     }
 }
 
-/// [`overprint_tiles`] for `n`, art over the paints `under`, to which its own are added: the box of
-/// each and its color, `None` for one that is not a flat opaque color.
-fn overprint_art(n: &mut Node, under: &mut Vec<(Rect, Option<Paint>)>) {
+/// A paint's bounds and its color when flat and opaque.
+struct ComparedPaint {
+    bounds: Rect,
+    color: Option<Paint>,
+    stroke: bool,
+}
+
+/// Compares `n` with the paints below it and adds its own paints in drawing order.
+fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
     if !n.visible {
         return;
     }
     let Some(b) = n.visual_bounds() else { return };
     if !n.has_default_transparency() {
-        under.push((b, None));
+        under.push(ComparedPaint { bounds: b, color: None, stroke: false });
         return;
     }
     let below = n.appearance.contents_at();
@@ -153,8 +161,18 @@ fn overprint_art(n: &mut Node, under: &mut Vec<(Rect, Option<Paint>)>) {
             let clipping = if *clip { clipping_path_in(children) } else { None };
             let before = clipping.map(|i| {
                 let before = children[i].clone();
+                let start = under.len();
                 overprint_art(Arc::make_mut(&mut children[i]), under);
-                (i, before)
+                // Only the clipping object's fills are below the clipped art.
+                let mut strokes = vec![];
+                for entry in under.split_off(start) {
+                    if entry.stroke {
+                        strokes.push(entry);
+                    } else {
+                        under.push(entry);
+                    }
+                }
+                (i, before, strokes)
             });
             for (i, c) in children.iter_mut().enumerate() {
                 if Some(i) != clipping {
@@ -162,42 +180,45 @@ fn overprint_art(n: &mut Node, under: &mut Vec<(Rect, Option<Paint>)>) {
                 }
             }
             // The strokes of the clipping object are drawn over the art it clips.
-            if let Some((i, before)) = before {
+            if let Some((i, before, strokes)) = before {
                 knock_out_strokes(&before, Arc::make_mut(&mut children[i]), under);
+                under.extend(strokes);
             }
         }
         NodeKind::Text(t) => {
             if let Some(frame) = t.type_path_paint.as_deref_mut() {
                 overprint_items(&mut frame.items, b, under);
             }
-            let mut own = vec![];
+            let mut own: Vec<(Paint, bool)> = vec![];
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
                 let (fills, strokes) = (!style.fill.is_none(), style.has_stroke());
                 style.overprint_fill |= fills && overprints_over(&style.fill, b, under);
                 style.overprint_stroke |= strokes && overprints_over(&style.stroke, b, under) && (!fills || hides(&style.stroke, &style.fill));
-                for paint in [fills.then_some(&style.fill), strokes.then_some(&style.stroke)].into_iter().flatten() {
-                    if !own.contains(paint) {
-                        own.push(paint.clone());
+                for (paint, stroke) in [(fills.then_some(&style.fill), false), (strokes.then_some(&style.stroke), true)] {
+                    if let Some(paint) = paint
+                        && !own.iter().any(|(p, s)| p == paint && *s == stroke)
+                    {
+                        own.push((paint.clone(), stroke));
                     }
                 }
             }
-            under.extend(own.into_iter().map(|p| (b, flat_color(&p))));
+            under.extend(own.into_iter().map(|(paint, stroke)| ComparedPaint { bounds: b, color: flat_color(&paint), stroke }));
         }
         NodeKind::Image(_) => {
             // The color fades with the pixels: it hides nothing, and no color over it is known to hide it.
-            if n.extras().colorize.as_deref().is_some_and(|p| !p.is_none()) && !under.iter().any(|(r, _)| overlap(*r, b)) {
+            if n.extras().colorize.as_deref().is_some_and(|p| !p.is_none()) && !under.iter().any(|entry| overlap(entry.bounds, b)) {
                 n.extras_mut().colorize_overprint = true;
             }
-            under.push((b, None));
+            under.push(ComparedPaint { bounds: b, color: None, stroke: false });
         }
-        _ => under.push((b, None)),
+        _ => under.push(ComparedPaint { bounds: b, color: None, stroke: false }),
     }
     overprint_items(&mut n.appearance.items[below..], b, under);
 }
 
 /// Take back the overprints given to the strokes of clipping object `n`, `before` without them, that
 /// would mix with one of the paints `under`, those of the art it clips included.
-fn knock_out_strokes(before: &Node, n: &mut Node, under: &[(Rect, Option<Paint>)]) {
+fn knock_out_strokes(before: &Node, n: &mut Node, under: &[ComparedPaint]) {
     let Some(b) = n.visual_bounds() else { return };
     let recheck = |items: &mut [AppearanceItem], before: &[AppearanceItem]| {
         for (i, was) in items.iter_mut().zip(before) {
@@ -226,7 +247,7 @@ fn flat_color(paint: &Paint) -> Option<Paint> {
 }
 
 /// [`overprint_art`] for the fills and strokes `items` of an object that paints inside `b`.
-fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<(Rect, Option<Paint>)>) {
+fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<ComparedPaint>) {
     for i in items {
         if !i.visible() || i.paint().is_none() || matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) {
             continue;
@@ -234,13 +255,17 @@ fn overprint_items(items: &mut [AppearanceItem], b: Rect, under: &mut Vec<(Rect,
         if overprints_over(i.paint(), b, under) {
             *i.overprint_mut() = true;
         }
-        under.push((b, flat_color(i.paint()).filter(|_| i.opacity() >= 1.0)));
+        under.push(ComparedPaint {
+            bounds: b,
+            color: flat_color(i.paint()).filter(|_| i.opacity() >= 1.0),
+            stroke: matches!(i, AppearanceItem::Stroke(_)),
+        });
     }
 }
 
 /// Does `paint`, drawn inside `b`, look the same over the paints `under` when it overprints them?
-fn overprints_over(paint: &Paint, b: Rect, under: &[(Rect, Option<Paint>)]) -> bool {
-    under.iter().all(|(r, p)| !overlap(*r, b) || p.as_ref().is_some_and(|p| hides(paint, p)))
+fn overprints_over(paint: &Paint, b: Rect, under: &[ComparedPaint]) -> bool {
+    under.iter().all(|entry| !overlap(entry.bounds, b) || entry.color.as_ref().is_some_and(|p| hides(paint, p)))
 }
 
 /// Do `a` and `b` share an area?
@@ -329,9 +354,15 @@ mod tests {
         let mut blended_object = overprinting.clone();
         blended_object.blend = BlendMode::Multiply;
         assert_eq!(printed(vec![blended_object], true, normal), (vec![true], true));
-        let mut blended_group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(overprinting)], clip: false });
+        let mut isolated_object = overprinting.clone();
+        isolated_object.isolate = true;
+        assert_eq!(printed(vec![isolated_object], true, normal), (vec![true], true));
+        let mut blended_group = Node::group(NodeId(0), vec![Arc::new(overprinting.clone())]);
         blended_group.blend = BlendMode::Multiply;
         assert_eq!(printed(vec![blended_group], true, normal), (vec![false], true));
+        let mut isolated_group = Node::group(NodeId(0), vec![Arc::new(overprinting)]);
+        isolated_group.isolate = true;
+        assert_eq!(printed(vec![isolated_group], true, normal), (vec![false], true));
         assert_eq!(printed(apart(), false, normal), (vec![false, false], false));
         assert_eq!(printed(apart(), true, BlendMode::Multiply), (vec![false, false], false));
     }
@@ -351,8 +382,9 @@ mod tests {
             let mut art = [Node::new(NodeId(0), NodeKind::Group { children, clip: true })];
             let def = PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Tile", vec![Arc::new(art[0].clone())]) };
             overprint_tiles(&mut art, &def);
-            let stroke = art[0].children().unwrap()[0].appearance.stroke().unwrap();
-            assert_eq!(stroke.overprint, overprints);
+            let children = art[0].children().unwrap();
+            assert_eq!(children[0].appearance.stroke().unwrap().overprint, overprints);
+            assert!(children[1].appearance.fill().unwrap().overprint);
         }
     }
 
@@ -373,14 +405,17 @@ mod tests {
         assert!(!children[0].appearance.fill().unwrap().overprint);
     }
 
-    /// The art of a tile is compared up to the limit, each fill and stroke counted. All of it knocks out
-    /// past that.
+    /// Tile art keeps its own overprint settings past the paint limit.
     #[test]
     fn a_tile_of_too_many_paints_knocks_out() {
         let squares = |count: usize| (0..count).map(|_| square(5.0, Color::BLACK)).collect::<Vec<_>>();
         let paints = compared_paints(&square(5.0, Color::BLACK));
         let most = MAX_COMPARED_TILE_OBJECTS / paints;
         assert_eq!(printed(squares(most), true, BlendMode::Normal), (vec![true; most], false));
-        assert_eq!(printed(squares(most + 1), true, BlendMode::Normal), (vec![false; most + 1], true));
+        let mut over_limit = squares(most + 1);
+        over_limit[0].appearance.fill_mut().unwrap().overprint = true;
+        let mut expected = vec![false; most + 1];
+        expected[0] = true;
+        assert_eq!(printed(over_limit, true, BlendMode::Normal), (expected, true));
     }
 }

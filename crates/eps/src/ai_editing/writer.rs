@@ -3598,7 +3598,9 @@ impl<'a> Writer<'a> {
             // A gradient not placed yet: placed on the path, or its average color.
             Paint::Solid { .. } | Paint::Gradient(_) => {
                 let flat = self.placed(&f.paint, path.to_bezpath().bounding_box());
-                self.path_object(path, rule, Some(&FillLayer { paint: flat, ..f.clone() }), None, xy);
+                if let AppearanceItem::Fill(fill) = self.with_brush_mark(AppearanceItem::Fill(FillLayer { paint: flat, ..f.clone() })) {
+                    self.path_object(path, rule, Some(&fill), None, xy);
+                }
             }
             Paint::Pattern { pattern, xf } => {
                 // The tiles are written in the pattern's space, which a large canvas's scale doesn't

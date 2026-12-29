@@ -19,7 +19,7 @@ pub(in crate::ai_editing) const BRUSH_SYMBOLS_KNOCK_OUT: &str = "symbols in the 
 
 pub(in crate::ai_editing) const BRUSH_MESHES_KNOCK_OUT: &str = "gradient meshes and freeform gradients in the brush art of overprinting strokes knock out what is below them in the editing data for other apps, which has no overprint for them";
 
-pub(in crate::ai_editing) const TILES_KNOCK_OUT: &str = "in the tiles of some overprinting pattern fills, objects over another color, images, live art, art that can blend with what is below the fill and the art of tiles of more than 512 objects knock out in the editing data for other apps";
+pub(in crate::ai_editing) const TILES_KNOCK_OUT: &str = "some objects in overprinting pattern tiles knock out in the editing data for other apps, including objects over another color, images, live art and art that can blend with what is below the fill. Overprint settings are kept for the art of tiles of more than 512 fills, strokes and runs of type";
 
 /// How the art being written follows the overprinting brush stroke it is in.
 #[derive(Clone, Copy, Default)]
@@ -60,9 +60,10 @@ impl Writer<'_> {
         if !st.overprint || st.blend != BlendMode::Normal {
             return BrushMarks::default();
         }
-        // Half of the room for objects and for the anchors of copies is left to the rest of the document.
-        let room = self.marked_symbol_room.min(self.object_room() / 2);
-        let mut left = (room, self.copied_anchor_room().min(self.made_room()) / 2);
+        // Node and anchor budgets together bound the objects written, since each subpath needs an anchor.
+        let object_room = self.object_room();
+        let room = self.marked_symbol_room.min(object_room / 2);
+        let mut left = (room, self.copied_anchor_room().min(self.made_room()).min(object_room) / 2);
         let live_symbols = !pieces.iter().all(|piece| take_symbol_art(self.symbol_doc, piece, self.nest, &mut left));
         if !live_symbols {
             self.marked_symbol_room -= room - left.0;
@@ -130,11 +131,12 @@ impl Writer<'_> {
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::{Affine, Point, Rect, Vec2, shapes};
-    use vectorcraft_color::{Color, Gradient, GradientPaint};
+    use craft_geom::{Affine, FillRule, Point, Rect, Vec2, shapes};
+    use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientPaint};
     use vectorcraft_doc::live::{GradientMesh, MeshPoint};
     use vectorcraft_doc::{Appearance, NodeId, Symbol};
 
+    use super::super::Xy;
     use super::*;
 
     /// A document with the symbol `Dot`, a black square, and `Pair`, a group of two instances of it.
@@ -163,13 +165,17 @@ mod tests {
         let pieces = [instance("Pair")];
         let overprinting = StrokeLayer { overprint: true, ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
         // Half of the room for anchors is for these symbols: the squares have eight.
-        for (room, anchors, expanded) in [(5, 16, true), (4, 16, false), (5, 15, false)] {
+        for (room, anchors, objects, expanded) in [(5, 16, 16, true), (4, 16, 16, false), (5, 15, 16, false), (5, 16, 15, false)] {
             let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
-            (w.marked_symbol_room, w.max_copied_anchors) = (room, anchors);
+            (w.marked_symbol_room, w.max_copied_anchors, w.max_objects) = (room, anchors, objects);
             w.brush_marks = w.marks_of(&overprinting, &pieces);
-            assert_eq!((w.brush_marks.overprint, w.expands_marked_symbols()), (true, expanded), "room for {room}, {anchors} anchors");
+            assert_eq!(
+                (w.brush_marks.overprint, w.expands_marked_symbols()),
+                (true, expanded),
+                "room for {room}, {anchors} anchors, {objects} objects"
+            );
             assert_eq!(w.marked_symbol_room, if expanded { 0 } else { room });
-            assert_eq!(w.warnings.iter().any(|w| w == BRUSH_SYMBOLS_KNOCK_OUT), !expanded, "{:?}", w.warnings);
+            assert_eq!(w.warnings, if expanded { vec![] } else { vec![BRUSH_SYMBOLS_KNOCK_OUT] });
             w.brush_marks = w.marks_of(&StrokeLayer { overprint: false, ..overprinting.clone() }, &pieces);
             assert!(!w.brush_marks.overprint && !w.expands_marked_symbols());
         }
@@ -184,7 +190,7 @@ mod tests {
             let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
             (w.nest, w.brush_marks.overprint) = (nest, true);
             assert_eq!(w.expands_marked_symbols(), expanded, "nested {nest} deep");
-            assert_eq!(w.warnings.iter().any(|w| w == BRUSH_SYMBOLS_KNOCK_OUT), !expanded, "{:?}", w.warnings);
+            assert_eq!(w.warnings, if expanded { vec![] } else { vec![BRUSH_SYMBOLS_KNOCK_OUT] });
         }
     }
 
@@ -219,6 +225,27 @@ mod tests {
             w.brush_marks = BrushMarks { overprint, live_symbols: false };
             let marked = [&normal, &multiplied, &freeform].map(|f| w.with_brush_mark(AppearanceItem::Fill(f.clone())).overprint());
             assert_eq!(marked, [overprint, false, false]);
+        }
+    }
+
+    /// A freeform fill written as a flat color takes the brush stroke's overprint.
+    #[test]
+    fn a_freeform_fill_written_as_its_average_color_takes_the_brush_mark() {
+        let doc = pairs();
+        let path = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0));
+        let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+        gradient.set_freeform(Freeform {
+            points: vec![FreeformPoint::new((30.0, 30.0).into(), Color::BLACK), FreeformPoint::new((70.0, 50.0).into(), Color::BLACK)],
+            ..Default::default()
+        });
+        let fill = FillLayer::new(Paint::Gradient(Box::new(gradient)));
+        for (overprint, expected) in [(true, "1 O"), (false, "0 O")] {
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            w.freeform_patches = 0;
+            w.brush_marks.overprint = overprint;
+            w.fill_object(&path, FillRule::NonZero, &fill, Xy::OPAQUE);
+            let marks: Vec<_> = w.body.lines().filter(|line| line.ends_with(" O")).collect();
+            assert_eq!(marks, [expected]);
         }
     }
 }
