@@ -84,7 +84,8 @@ fn released_and_broken_threads_keep_patterns_and_ruby_in_place() {
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
         t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "reading")];
-        s.execute("select.set", &json!({"ids": [[a, b][released]]})).unwrap();
+        let selected = [a, b][released];
+        s.execute("select.set", &json!({"ids": [selected]})).unwrap();
         let params = if command == "text.thread.break" { json!({"id": b, "port": "in"}) } else { json!({}) };
         s.execute(command, &params).unwrap();
         let what = format!("{command} of frame {released}");
