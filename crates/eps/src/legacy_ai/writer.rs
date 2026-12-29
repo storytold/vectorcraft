@@ -49,11 +49,12 @@ fn written_as_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
 }
 
-/// Whether `n` is or holds a symbol instance or a placed file, whose art is kept outside the object.
-fn holds_other_art(n: &Node) -> bool {
+/// Whether `n` is or holds a symbol instance, a placed file or a gradient mesh, whose fills and strokes
+/// are not in the object: overprint marks reach them only in the art it is written as.
+fn paints_from_elsewhere(n: &Node) -> bool {
     use std::ops::ControlFlow;
-    let kept_outside = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_));
-    n.try_walk(&mut |n| if kept_outside(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+    let elsewhere = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::Mesh(_));
+    n.try_walk(&mut |n| if elsewhere(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
@@ -612,12 +613,12 @@ impl<'a> Writer<'a> {
     }
 
     /// Make `art`, which `n` is written as, overprint where `n` is in the art of an overprinting brush
-    /// stroke ([`Self::brush_overprints`]) and is or holds a symbol instance or a placed file. Other live
-    /// objects are made from art that is marked already, and the pattern tiles they bend stay as they are.
-    /// Tiles bent together with a symbol or placed file can't be told from its art and overprint with it,
-    /// as all of a brush's art does in EPS files.
+    /// stroke ([`Self::brush_overprints`]) and is or holds a symbol, placed file or mesh
+    /// ([`paints_from_elsewhere`]). Other live objects are made from art that is marked already, and the
+    /// pattern tiles they bend stay as they are. Tiles bent in a live object that holds one of those can't
+    /// be told from its art and overprint with it, as all of a brush's art does in EPS files.
     fn mark_expanded(&self, n: &Node, art: &mut Node) {
-        if self.brush_overprints && holds_other_art(n) {
+        if self.brush_overprints && paints_from_elsewhere(n) {
             vectorcraft_brush::mark_brush_overprints(art);
         }
     }
