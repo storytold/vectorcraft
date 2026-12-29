@@ -14994,7 +14994,8 @@ ones. The limit does not count the Repeaters that an instance with a color adjus
 adjustment. It also does not count what is expanded only to find the shapes that the
 fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect. The Repeaters in an opacity mask that a
 geometry effect or a perspective moves with its object count toward the 4,000,000 objects of the effects in symbol
-instances or of those in other objects, and an object whose masks do not fit there is one that does not fit. The Repeaters in the enabled opacity
+instances or of those in other objects, and an object whose masks do not fit there is one that does not fit. When it is a
+symbol instance in the art of another, the outer instance can still be written with its own effects. The Repeaters in the enabled opacity
 masks that the file holds (SVG other than SVG Tiny, PDF and print) count with the object that has the mask, for each
 object with that mask, and formats without masks do not count them. Those in the pattern tiles that its art uses (SVG,
 PDF, print, EPS and EMF) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and

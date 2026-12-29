@@ -6527,7 +6527,8 @@ fn a_pathfinder_group_charges_the_repeater_of_an_instance_that_other_bakes_leave
 
 /// The distorted Repeater in an opacity mask that the effect of a group or instance moves is expanded
 /// within the limit on what effects make. The first object whose mask does not fit stays as it is, and so
-/// does the second one, whose mask is not expanded.
+/// does the second one, whose mask is not expanded. Of an instance around others, only the ones in it stay
+/// when it is the first: its own effect moves them and expands no mask.
 #[test]
 fn the_repeater_in_a_mask_that_an_effect_moves_stops_at_the_limit() {
     const ROOM: usize = 1_000_000;
@@ -6536,11 +6537,22 @@ fn the_repeater_in_a_mask_that_an_effect_moves_stops_at_the_limit() {
     let group = |id| moved(Node::group(NodeId(id), vec![Arc::new(masked(id + 1))]));
     let shown = |id| moved(instance(id, "Masked", craft_geom::Affine::IDENTITY));
     let nested = |id| moved(instance(id, "Shows", craft_geom::Affine::IDENTITY));
-    let cases: [(&str, &dyn Fn(u64) -> Node); 3] = [("a group", &group), ("an instance", &shown), ("an instance around another", &nested)];
-    for (what, make) in cases {
+    let around_two = |id| moved(instance(id, "Shows two", craft_geom::Affine::IDENTITY));
+    // With how many instances the first object holds that stay in its place.
+    let cases: [(&str, &dyn Fn(u64) -> Node, u64); 4] = [
+        ("a group", &group, 0),
+        ("an instance", &shown, 0),
+        ("an instance around another", &nested, 1),
+        ("an instance around two others, one in a group", &around_two, 2),
+    ];
+    for (what, make, inside) in cases {
         let mut d = doc_with(make(900));
         d.symbols.push(symbol("Masked", masked(700)));
         d.symbols.push(symbol("Shows", shown(750)));
+        d.symbols.push(symbol(
+            "Shows two",
+            Node::group(NodeId(760), vec![Arc::new(shown(761)), Arc::new(Node::group(NodeId(762), vec![Arc::new(shown(763))]))]),
+        ));
         let layer = d.layers[0].id;
         d.insert(Some(layer), 1, make(910)).unwrap();
         d.fix_next_id();
@@ -6554,10 +6566,24 @@ fn the_repeater_in_a_mask_that_an_effect_moves_stops_at_the_limit() {
         let (whole, lost, work) = baked(ROOM);
         assert_eq!(lost, 0, "{what}");
         let (short, lost, bounded) = baked(20);
-        assert_eq!(lost, 2, "{what}");
+        assert_eq!(lost, inside.max(1) + 1, "{what}");
         for id in [900, 910].map(NodeId) {
             assert_ne!(whole.node(id), d.node(id), "{what}: {id:?} fits");
+            if id == NodeId(900) && inside > 0 {
+                continue;
+            }
             assert_eq!(short.node(id), d.node(id), "{what}: {id:?} stays as it is");
+        }
+        if inside > 0 {
+            assert!(!is_instance(&short, 900), "{what}: the outer instance is placed");
+            let mut left = 0;
+            short.node(NodeId(900)).unwrap().walk(&mut |n| {
+                let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return };
+                assert_eq!((symbol.as_str(), n.appearance.effects.len()), ("Masked", 1), "{what}: the inner instance keeps its effect");
+                assert_ne!(*xf, craft_geom::Affine::IDENTITY, "{what}: the outer effect moves the inner instance");
+                left += 1;
+            });
+            assert_eq!(left, inside, "{what}: the inner instances stay");
         }
         assert!(bounded < work / 4, "{what}: {bounded} of {work}");
     }

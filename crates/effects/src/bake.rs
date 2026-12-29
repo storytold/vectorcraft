@@ -2731,6 +2731,15 @@ fn subtree_makes_copies(n: &Node, drawn_only: bool) -> bool {
     check(n, drawn_only, IN_BLEND.get())
 }
 
+/// Is `n` a group or layer that nothing of its own reshapes, so that only the effects of its members make
+/// art of them? Raster effects make none.
+fn only_holds_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && !has_own_paint(n)
+        && n.projection().is_none()
+        && n.appearance.effects.iter().all(|e| !e.visible || crate::is_raster(&e.id))
+}
+
 /// Checks whether geometry effects in `n` reshape a mask that contains a distorted Repeater.
 /// With `around`, effects outside `n` also count. The search follows symbol instances and
 /// includes disabled masks because their art expands too.

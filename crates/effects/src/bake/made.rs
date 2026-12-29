@@ -14,7 +14,7 @@ use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work, with_inner_placement_work};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, reshapes_repeater_masks, subtree_makes_copies};
+use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, only_holds_members, reshapes_repeater_masks, subtree_makes_copies};
 
 /// How many objects baking has added to written art and to omitted art, in that order.
 type Added = (usize, usize);
@@ -206,10 +206,12 @@ pub(super) fn made(d: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) 
 /// ([`reshapes_repeater_masks`]) are expanded under a work limit of four times the object limit, as in
 /// [`within_work`]. The allowance for distorted Repeaters does not count those. `None` when they do not
 /// fit, or when the art that they count toward has passed its limit before. `instance`: `n` is the art of a
-/// symbol, which an instance of it reshapes, and the caller leaves that instance out. Otherwise the object
-/// being baked is refused. In a Repeater or live object they are charged there.
+/// symbol, which an instance of it reshapes, and the caller leaves that instance out. An `n` that is itself
+/// an instance in the art of another is left out alone too ([`super::skip_instance_art`]). Otherwise the
+/// object being baked is refused. A group whose members alone have effects ([`only_holds_members`]) leaves
+/// the limit to each of them. In a Repeater or live object they are charged there.
 pub(super) fn within_mask_work<T>(d: &Document, n: &Node, instance: bool, make: impl FnOnce() -> T) -> Option<T> {
-    if IN_REPEATER.get() || !(instance || limited()) || !reshapes_repeater_masks(d, n, instance) {
+    if IN_REPEATER.get() || !(instance || limited() && !only_holds_members(n)) || !reshapes_repeater_masks(d, n, instance) {
         return Some(make());
     }
     let instances = instance || INSTANCE_DEPTH.get() > 0;
@@ -222,7 +224,7 @@ pub(super) fn within_mask_work<T>(d: &Document, n: &Node, instance: bool, make: 
             add_to(instances, limit().saturating_add(1));
         }
     }
-    if made.is_none() && !instance {
+    if made.is_none() && !instance && !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         REFUSED.set(true);
     }
     made
