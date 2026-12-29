@@ -587,13 +587,25 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
 fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     not_confined(REMOVE)?;
     let fonts = own_fonts(session, REMOVE)?;
-    let saved = session.active().and_then(|st| crate::font_export::saved_family_style(kept_drawing(session, st)));
+    let drawing = session.active().map(|st| kept_drawing(session, st)).filter(|doc| doc.unknown.contains_key(KEY));
     let family = crate::cmd::text_param(p, "family", REMOVE)?.map(|name| name.trim().to_owned());
     let style = match p.get("style").filter(|style| !style.is_null()) {
         Some(style) => {
             Some(serde_json::from_value(style.clone()).map_err(|_| bad(REMOVE, "Use regular, italic, bold or boldItalic for the style."))?)
         }
         None => None,
+    };
+    let saved = match drawing.map(|doc| (doc, crate::font_export::saved_family_style(doc))) {
+        None => None,
+        Some((_, Ok(saved))) => Some(saved),
+        Some((doc, Err(error))) => {
+            // The saved style applies only to the saved family.
+            let same = |name: &String| crate::font_export::saved_family(doc).is_some_and(|saved| saved.eq_ignore_ascii_case(name));
+            if family.is_none() || (style.is_none() && family.as_ref().is_some_and(same)) {
+                return Err(bad(REMOVE, error));
+            }
+            None
+        }
     };
     let (family, style) = match (family, saved) {
         (None, None) => return Err(bad(REMOVE, "Specify a font family.")),

@@ -525,6 +525,23 @@ fn files_are_written_beside_the_path() {
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
 }
 
+/// A page that cannot be written, here for its long name, leaves no empty images folder. A folder
+/// that was there before the export stays.
+#[test]
+fn a_page_that_cannot_be_written_leaves_no_images_folder() {
+    let mut s = two_colours();
+    for kept in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("webexport-failed-page");
+        if kept {
+            std::fs::create_dir(dir.join("images")).unwrap();
+        }
+        let page = dir.join(format!("{}.html", "a".repeat(252)));
+        s.execute("document.exportForWeb", &json!({"path": page, "output": "html"})).unwrap_err();
+        assert_eq!(dir.join("images").exists(), kept);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), usize::from(kept));
+    }
+}
+
 /// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose
 /// images go beside it is refused before anything is written.
 #[test]

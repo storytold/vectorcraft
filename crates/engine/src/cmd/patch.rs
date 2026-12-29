@@ -709,6 +709,10 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     if *it.selection != base_selection {
         it.selection = Arc::new(base_selection);
     }
+    // A preview on show was patched as it is. A queued one runs on the patched document.
+    if it.preview_queued {
+        it.keep_preview_on_canvas();
+    }
     st.doc = preview;
     st.selection = selection;
     st.selection.prune(&st.doc);
@@ -996,14 +1000,20 @@ fn rect(v: &Value) -> Option<Rect> {
     ([x, y, x1, y1].iter().all(|n| n.is_finite()) && x1 > x && y1 > y).then(|| Rect::new(x, y, x1, y1))
 }
 
-/// An object from the client, its values kept within their ranges as a file's are. A Mockup in it
-/// whose settings can't be used is an error, where a file's opens as a plain group. The JSON holds
-/// each clip's clipping path first, as `document.node` gives it; it goes back on top, marked.
+/// An object from the client, its values kept within their ranges as a file's are. Settings of a
+/// Mockup or a distortion of an image that can't be used are an error, and so are matched points of a
+/// blend that can't be read, where a file opens without them. The JSON holds each clip's clipping
+/// path first, as `document.node` gives it; it goes back on top, marked.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    let (node, unusable) = vectorcraft_doc::mockup::counting_unusable(|| Node::from_value(json));
+    let (node, lost) = vectorcraft_doc::lost::counting(|| Node::from_value(json));
     let mut node = node.map_err(|e| bad(CMD, format!("{key}: {e}")))?;
-    if unusable > 0 {
-        return Err(bad(CMD, format!("{key}: the settings of a Mockup can't be used")));
+    let unusable = [
+        (lost.mockups, "the settings of a Mockup"),
+        (lost.distortions, "the distortion of an image"),
+        (lost.blends, "the matched points of a blend"),
+    ];
+    if let Some((_, what)) = unusable.iter().find(|(count, _)| *count > 0) {
+        return Err(bad(CMD, format!("{key}: {what} can't be used")));
     }
     node.keep_values_in_range();
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
@@ -1086,9 +1096,12 @@ fn settle_lists(doc: &mut Document, parents: HashSet<Option<NodeId>>) -> Result<
         let in_compound = node.is_some_and(|node| matches!(node.kind, NodeKind::Compound { .. }));
         if let Some(NodeKind::Repeat(repeat)) = node.map(|node| &node.kind)
             && let Some(boundary) = repeat.boundary()
-            && !super::repeater::boundary_kind(boundary)
+            && !vectorcraft_doc::repeater::can_bound(boundary)
         {
-            return Err(bad(CMD, format!("object {}: a Repeater's last object is its boundary, a path or compound path", boundary.id)));
+            return Err(bad(
+                CMD,
+                format!("object {}: a Repeater's last object is its boundary, a path, compound path, text object or image", boundary.id),
+            ));
         }
         let children = doc.children(parent).map(Vec::as_slice).unwrap_or_default();
         for child in children {

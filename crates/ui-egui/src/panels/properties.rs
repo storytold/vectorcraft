@@ -49,6 +49,8 @@ pub struct PropertiesUi {
     tool_draft: Option<tool_section::ToolDraft>,
     /// The values of the tool's option rows during an edit that has not ended.
     rows_draft: Option<tool_rows::RowsDraft>,
+    /// The row edit saved on a canvas press while the field may still commit it.
+    rows_saved_on_press: Option<tool_rows::RowsSavedOnPress>,
     /// What the tool's option rows remember beside the saved options.
     remembered: tool_rows::Remembered,
 }
@@ -59,6 +61,7 @@ impl PropertiesUi {
         self.focus_selection.is_some()
             || self.tool_draft.is_some()
             || self.rows_draft.is_some()
+            || self.rows_saved_on_press.is_some()
             || self.global_edit_open
             || self.more_options_open
             || self.grid_options_open
@@ -197,7 +200,6 @@ pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else if let Some(first) = first_selected(app) {
         if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
             super::image_trace::trace_button(app, ui);
-            super::image_trace::enlarge::show_for_selection(app, ui);
         }
         quick_action_buttons(app, ui);
         let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
@@ -722,6 +724,7 @@ mod type_sections;
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
 pub(crate) use object_sections::objects_on_path_detachable;
+pub(crate) use tool_rows::{RowEdits, range_message};
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;

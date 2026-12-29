@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use vectorcraft_doc::hit::hit_test_visible;
 
 use super::targets::{PIXEL_ALIGNED, ShownTargets, Targets, is_whole, span};
@@ -1058,12 +1060,19 @@ impl DrawSnap {
 pub struct HandleSnap {
     draw: DrawSnap,
     at: Option<Point>,
+    /// The other anchors with a handle that moves with the dragged one.
+    with: Vec<(NodeId, usize, usize)>,
 }
 
 impl HandleSnap {
-    /// Rebuild the snap targets with the dragged anchor at its current position.
+    /// Snapping for a handle whose companions belong to the anchors in `with`.
+    pub(crate) fn along(with: Vec<(NodeId, usize, usize)>) -> Self {
+        Self { with, ..Self::default() }
+    }
+
+    /// Rebuild the snap targets with the dragged anchors at their current position.
     pub(crate) fn reset_at(&mut self, at: Option<Point>) {
-        *self = Self { at, ..Self::default() };
+        *self = Self { at, ..Self::along(std::mem::take(&mut self.with)) };
     }
 
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
@@ -1080,10 +1089,19 @@ impl HandleSnap {
             return (at + constrain_angle_from(p - at, 45.0, cx.constrain_angle), vec![]);
         }
         if self.draw.targets.is_none() {
-            let moved = self.at.map(|at| ((id, si, ai), at));
-            // A move preview can change the path's anchor indexes.
-            let path_doc = if moved.is_some() { cx.interaction_doc.unwrap_or(cx.doc) } else { cx.doc };
-            self.draw.hold(cx, || Targets::for_handle_at(cx.snap_art(), path_doc, id, moved));
+            self.draw.hold(cx, || {
+                // A move preview can change the path's anchor indexes.
+                let path_doc = if self.at.is_some() { cx.interaction_doc.unwrap_or(cx.doc) } else { cx.doc };
+                let mut seen = HashSet::from([id]);
+                let paths: Vec<_> = std::iter::once(id).chain(self.with.iter().map(|&(id, ..)| id).filter(|&id| seen.insert(id))).collect();
+                let moved = self.at.map(|at| {
+                    let editable = path_doc.editable();
+                    let anchors: HashSet<_> =
+                        std::iter::once((id, si, ai)).chain(self.with.iter().copied().filter(|&(id, ..)| editable(id))).collect();
+                    (anchors, at)
+                });
+                Targets::for_handle_at(cx.snap_art(), path_doc, &paths, moved.as_ref().map(|(anchors, at)| (anchors, *at)))
+            });
         }
         let q = self.draw.drag(cx, p, None);
         (q, self.draw.guides().to_vec())

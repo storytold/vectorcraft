@@ -44,7 +44,7 @@ use super::brushsym::InstanceClip;
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::effectcmd::{
-    EFFECT_INCOMPLETE, EFFECTS_LEFT, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
+    EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
 use super::intertwine::Arrivals;
 use super::menucmds::{run_raw, squash};
@@ -1004,7 +1004,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;
     let mut appearance = AppearanceExpansion::NoWarning;
-    let mut fill_effects = FillEffects { objects: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), left: false };
+    let mut fill_effects = FillEffects { objects: EffectObjects::new(), left: false };
     if object && e.effects {
         // Outline projected type with its own geometry effects before unchecked appearance baking.
         super::typecmd::outline_plane_effects(s)?;
@@ -1201,9 +1201,9 @@ enum AppearanceExpansion {
 
 impl AppearanceExpansion {
     /// Run the step. Effects that Expand Appearance can't expand are left as they are. `linked`
-    /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies. `objects`
-    /// is how many objects the effects may make, and then how many those of fills may still make.
-    fn run(s: &mut Session, linked: &mut Vec<NodeId>, objects: &mut usize) -> Result<Self> {
+    /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies. The effects
+    /// take from `objects`, which gets the objects that stay as they are because they made too many.
+    fn run(s: &mut Session, linked: &mut Vec<NodeId>, objects: &mut EffectObjects) -> Result<Self> {
         match super::effectcmd::expand_appearance_except(s, &json!({}), linked, true, objects) {
             Ok(mut result) => {
                 let warning = result["warning"].take();
@@ -1271,35 +1271,34 @@ fn end_dimension_links(s: &mut Session, ended: &mut Vec<EndedLink>) -> Result<()
 /// The geometry effects that Expand applies while it outlines strokes and expands gradient and pattern
 /// fills.
 struct FillEffects {
-    /// The objects that they may still make: none once Expand Appearance left an object as it is because its
-    /// effects made too many.
-    objects: usize,
-    /// The paths that kept their strokes because the effects of those make too many objects.
-    whole: HashSet<NodeId>,
+    /// The objects that they may still make, and the ones that keep their fills and strokes because effects
+    /// made too many: those that Expand Appearance left as they are, and the paths whose stroke effects do.
+    objects: EffectObjects,
     /// Whether a path kept its fills or strokes because its effects could not be applied in full.
     left: bool,
 }
 
 impl FillEffects {
-    /// [`effect_objects`] of path `l`, whose fills that `picked` picks expand. Once nothing more may be made,
-    /// and for a path that kept its strokes, those of all its fills and strokes: the path stays whole.
-    fn objects_of(&self, d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bool) -> usize {
-        let all = self.objects == 0 || self.whole.contains(&l.id);
-        effect_objects(d, l, |i| all || picked(i))
+    /// [`effect_objects`] of path `l`, whose fills or strokes that `picked` picks expand: none when it has
+    /// none of its own (`own`). `None` for a path that stays whole.
+    fn objects_of(&self, d: &Document, l: &Node, own: bool, picked: impl Fn(&AppearanceItem) -> bool) -> Option<usize> {
+        if self.objects.whole.contains(&l.id) {
+            return None;
+        }
+        Some(if own { effect_objects(d, l, picked) } else { 0 })
     }
 
-    /// Does path `l` keep its strokes, as outlining them would make more objects than may still be made?
-    /// Takes the objects of the strokes that are outlined.
+    /// Does path `l` keep its strokes, as it stays whole or outlining them would make more objects than may
+    /// still be made? Takes the objects of the strokes that are outlined.
     fn keep_strokes(&mut self, d: &Document, l: &Node) -> bool {
         let stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if outlinable(st));
-        if self.objects > 0 && !l.appearance.items.iter().any(stroke) {
+        if !l.appearance.items.iter().any(stroke) {
             return false;
         }
-        let objects = effect_objects(d, l, |i| self.objects == 0 || stroke(i));
-        let left = self.objects.checked_sub(objects);
-        self.objects = left.unwrap_or(self.objects);
+        let left = self.objects_of(d, l, true, stroke).and_then(|objects| self.objects.left.checked_sub(objects));
+        self.objects.left = left.unwrap_or(self.objects.left);
         if left.is_none() {
-            self.whole.insert(l.id);
+            self.objects.whole.insert(l.id);
             self.left = true;
         }
         left.is_none()
@@ -1322,11 +1321,11 @@ fn effect_objects(d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bo
 
 /// What `expand` makes of a path, or `None`, which keeps the path with its effects, when a geometry
 /// effect or the outline of a stroke one makes could not be made in full, or when the `objects` that its
-/// effects make ([`effect_objects`]) are more than may still be made. `effects.left` is then set if the
-/// path has a fill to expand, of its own (`own_fill`) or in what its effects made.
-fn with_whole_effects(effects: &mut FillEffects, objects: usize, own_fill: bool, expand: impl FnOnce() -> Option<Node>) -> Option<Node> {
+/// effects make ([`FillEffects::objects_of`]) are more than may still be made or `None`. `effects.left` is
+/// then set if the path has a fill to expand, of its own (`own_fill`) or in what its effects made.
+fn with_whole_effects(effects: &mut FillEffects, objects: Option<usize>, own_fill: bool, expand: impl FnOnce() -> Option<Node>) -> Option<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
-    let Some(objects_left) = effects.objects.checked_sub(objects) else {
+    let Some(objects_left) = objects.and_then(|objects| effects.objects.left.checked_sub(objects)) else {
         effects.left |= own_fill;
         return None;
     };
@@ -1343,7 +1342,7 @@ fn with_whole_effects(effects: &mut FillEffects, objects: usize, own_fill: bool,
         return None;
     };
     if made.is_some() {
-        effects.objects = objects_left;
+        effects.objects.left = objects_left;
     }
     made
 }
@@ -1362,7 +1361,7 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
                 if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
                     return Ok(None);
                 }
-                let objects = if own_fill { effects.objects_of(d, &drawn, |i| gradient_fill(i).is_some()) } else { 0 };
+                let objects = effects.objects_of(d, &drawn, own_fill, |i| gradient_fill(i).is_some());
                 let (art, inks) = noting_inks(|| {
                     with_whole_effects(effects, objects, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art)))
                 });
@@ -1691,7 +1690,7 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                 if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
                     return Ok(None);
                 }
-                let objects = if own_fill { effects.objects_of(d, &drawn, |i| pattern_fill(d, i).is_some()) } else { 0 };
+                let objects = effects.objects_of(d, &drawn, own_fill, |i| pattern_fill(d, i).is_some());
                 Ok(with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);

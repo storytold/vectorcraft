@@ -338,7 +338,9 @@ impl Document {
                 }
                 NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect, exact, brush)),
                 NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
-                NodeKind::Path { .. } | NodeKind::Compound { .. } => art_box_meets(c, s, rect, exact) || brush(c, false, rect, exact),
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
+                    art_box_meets(c, s, rect, exact) || brush(c, false, rect, exact)
+                }
                 _ => art_box_meets(c, s, rect, exact),
             }
         }

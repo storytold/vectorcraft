@@ -64,6 +64,31 @@ fn opts(version: u32, compress: bool) -> SaveOptions {
 }
 
 #[test]
+fn spot_tint_sources_round_trip() {
+    use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+
+    let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+    d.set_tint_source("Harbor", rgb);
+    let mut g = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop { swatch: Some("Harbor".into()), tint: 0.5, ..GradientStop::new(0.0, rgb.tinted(0.5)) },
+            GradientStop::new(1.0, Color::WHITE),
+        ],
+    );
+    assert!(d.source_stops(&mut g));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    d.swatches.push(Swatch { name: "Fade".into(), paint, global: false, spot: false });
+    let back = load(&save(&d, false)).unwrap();
+    assert_eq!(back.tint_paint("Harbor", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)));
+    let Paint::Gradient(g) = &back.swatch("Fade").unwrap().paint else { panic!("a gradient") };
+    let stop = &g.gradient.stops[0];
+    assert_eq!((stop.swatch.as_deref(), stop.tint, stop.tint_source()), (Some("Harbor"), 0.5, Some(rgb)));
+}
+
+#[test]
 fn area_type_vertical_alignment_round_trips() {
     let d = rich_doc();
     let text = String::from_utf8(save(&d, false)).unwrap();
