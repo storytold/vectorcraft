@@ -255,7 +255,7 @@ fn effect_menu_keeps_glowing_edges_out_of_the_vector_stylize() {
         .collect();
     assert_eq!(stylize.len(), 2);
     assert!(stylize[0].0 < raster && raster < stylize[1].0);
-    assert_eq!(stylize[0].1, ["Round Corners…", "Scribble…", "Drop Shadow…", "Inner Glow…", "Outer Glow…", "Feather…"]);
+    assert_eq!(stylize[0].1, ["Round Corners…", "Vector Bevel…", "Scribble…", "Drop Shadow…", "Inner Glow…", "Outer Glow…", "Feather…"]);
     assert_eq!(stylize[1].1, ["Glowing Edges…"]);
 }
 
@@ -264,10 +264,7 @@ fn window_library_submenus_have_no_placeholders() {
     let app = app();
     let entries = menus::menu_entries(&app);
     for lib in ["Brush Libraries", "Graphic Style Libraries", "Swatch Libraries", "Symbol Libraries"] {
-        let items: Vec<_> = entries
-            .iter()
-            .filter(|e| e.path.first().map(String::as_str) == Some("Window") && e.path.get(1).map(String::as_str) == Some(lib))
-            .collect();
+        let items: Vec<_> = entries.iter().filter(|e| e.path.starts_with(&["Window", "Artwork Libraries", lib].map(String::from))).collect();
         assert!(!items.is_empty(), "{lib}");
         assert!(items.iter().all(|e| e.command.is_some()), "{lib}: {:?}", items.iter().map(|e| &e.label).collect::<Vec<_>>());
     }

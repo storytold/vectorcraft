@@ -198,6 +198,23 @@ pub const STORAGE_IMPORTS: &str = r#"(import "env" "vc_settings_get" (func $vc_s
 /// that uses it lists `files.read`.
 pub const FILE_IMPORT: &str = r#"(import "env" "vc_file_read" (func $vc_file_read (param i32 i64 i32 i32) (result i32)))"#;
 
+/// The import of plug-in API level 10 that reads the file being opened ([`crate::host::IMPORTS`]), as
+/// `$vc_import_read`; a manifest that uses it sets `readsParts`.
+pub const IMPORT_READ: &str = r#"(import "env" "vc_import_read" (func $vc_import_read (param i64 i32 i32) (result i32)))"#;
+
+/// An importer of API level 10 whose `vc_run` runs `first`, which may call the import
+/// ([`IMPORT_READ`]), then returns the `cap` bytes, or the fewer there are, at `at` in its file. A read
+/// that fails traps.
+pub fn returning_part(manifest: &str, first: &str, at: u64, cap: usize) -> String {
+    let run = format!(
+        r#"(local $got i32) {first}
+    (local.set $got (call $vc_import_read (i64.const {at}) (i32.const {OUTPUT_AT}) (i32.const {cap})))
+    (if (i32.lt_s (local.get $got) (i32.const 0)) (then unreachable))
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $got)) (i64.const 32)) (i64.const {OUTPUT_AT}))"#
+    );
+    module(manifest, &run, IMPORT_READ, (OUTPUT_AT + cap).div_ceil(0x1_0000) as u32 + 1)
+}
+
 /// A plug-in of API level 8 whose `vc_run` runs `first`, which may call the file import
 /// ([`FILE_IMPORT`]), then returns at most `cap` bytes of the run's first picked file, or `none`
 /// when it can't read the file with handle 1.

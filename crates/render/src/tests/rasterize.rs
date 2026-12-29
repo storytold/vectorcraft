@@ -1498,18 +1498,21 @@ fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
 
     // A shadow in the darkened colors of the image, 40 points to its right, is cast by an image of its own.
     let darkness = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 40, "y": 0, "blur": 0, "shade": "darkness", "darkness": 25}));
-    let d = art_doc(Art::Symbol, &[vec![white_raster(), darkness]]);
     let beside = |r: &Rendered| r.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(i, p)| i % 100 >= 45 && p[3] != 0).count();
-    let (denied, _) = limited(&d, 3, 0);
-    let [red, green, _, alpha] = pixel(&denied, 20, 20);
-    assert!(alpha == 255 && red > 200 && green < 50, "the red art shows");
-    assert_eq!(beside(&denied), 0, "a shadow without room leaves no white patch");
-    let (admitted, _) = limited(&d, 3, 1_000);
-    assert!(beside(&admitted) > 0, "the shadow shows when it has room");
+    for (label, first) in [("Rasterize", white_raster()), ("Gaussian Blur", ("blur.gaussian", json!({"radius": 1})))] {
+        let d = art_doc(Art::Symbol, &[vec![first, darkness.clone()]]);
+        let (denied, _) = limited(&d, 3, 0);
+        let [red, green, _, alpha] = pixel(&denied, 20, 20);
+        assert!(alpha == 255 && red > 200 && green < 50, "{label}: the red art shows");
+        assert_eq!(beside(&denied), 0, "{label}: the shadow has no room");
+        let (admitted, _) = limited(&d, 3, 1_000);
+        assert!(beside(&admitted) > 0, "{label}: the shadow shows when it has room");
+    }
 }
 
-/// Symbols nested in each other, each instance with a shadow, are charged for the draws that the shadows
-/// add: every level doubles the draws of the levels in it.
+/// Symbols nested in each other, each instance with a shadow: every level doubles the draws of the levels
+/// in it. The outermost four levels share a charge between their draws and count the ones that the
+/// shadows add, and the levels in them charge the frame for every draw.
 #[test]
 fn shadows_at_every_level_of_nested_symbols_are_charged_for_their_draws() {
     use vectorcraft_doc::{NodeKind, Symbol};
@@ -1531,7 +1534,11 @@ fn shadows_at_every_level_of_nested_symbols_are_charged_for_their_draws() {
         let mut renderer = Renderer::new();
         renderer.threads = 1;
         draw_with(&mut renderer, &d);
-        assert!(renderer.symbol_nodes >= 1 << levels, "{what}: {} objects charged", renderer.symbol_nodes);
+        let (charged, repeated) = (renderer.symbol_nodes, renderer.repeat_symbol_nodes);
+        assert!(charged + repeated >= 1 << levels, "{what}: {charged} objects charged and {repeated} counted as repeated");
+        // Each of the six symbols holds a group and an instance, and "Mark" a group of two boxes.
+        let once = 2 * levels + 3;
+        assert!(charged > once && charged < 1 << levels, "{what}: {charged} objects charged, {once} of them in one draw");
     }
 }
 
@@ -2138,6 +2145,35 @@ fn stroked(fx: &[(&str, Value)]) -> Document {
     d
 }
 
+#[test]
+fn expanding_a_strokes_white_rasterize_preserves_row_transparency() {
+    // The image has the blend mode of its stroke: white over the black fill, or multiplied with it.
+    let blends = [(vectorcraft_color::BlendMode::Normal, [255; 4]), (vectorcraft_color::BlendMode::Multiply, [0, 0, 0, 255])];
+    for (width, opacity) in [(0.0, 0.0), (0.0, 0.5), (2.0, 0.0), (2.0, 0.5)] {
+        for (blend, inside) in blends {
+            let mut d = on_item(stroked(&[("rasterize", json!({"background": "white"}))]), &[]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            let st = n.appearance.stroke_mut().unwrap();
+            st.width = width;
+            st.opacity = opacity;
+            st.blend = blend;
+            n.appearance.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+
+            let canvas = draw(&d, 1.0, 40);
+            assert_eq!(pixel(&canvas, 20, 18), inside, "width {width}, opacity {opacity}, {blend:?}: the white background is opaque");
+            if width > 0.0 && opacity > 0.0 && blend == vectorcraft_color::BlendMode::Normal {
+                assert!(pixel(&canvas, 10, 18)[1] < pixel(&canvas, 20, 18)[1], "the stroke tints the image");
+            }
+            let source = d.node(id).unwrap().clone();
+            let mut stroke_art = |_: &mut Document, _: &PathData, _: craft_geom::FillRule, _: &StrokeLayer| None;
+            let expanded = vectorcraft_effects::expand_leaf(&mut d, &source, &mut stroke_art).unwrap();
+            *d.node_mut(id).unwrap() = expanded;
+            assert_eq!(draw(&d, 1.0, 40).pixels, canvas.pixels, "width {width}, opacity {opacity}, {blend:?}");
+        }
+    }
+}
+
 /// A Transform effect after a fill's or a stroke's own Rasterize effect turns or stretches the image
 /// that effect makes, its pixel grid included, and so does the object's own Transform effect, which
 /// comes after the effects of its fills and strokes: the canvas draws what the object without the
@@ -2166,6 +2202,98 @@ fn a_transform_after_a_fills_or_strokes_own_rasterize_moves_its_image() {
     }
 }
 
+/// `d` with its first object in a group with the Transform effect `params`, and the id of that group.
+fn in_transform_group(mut d: Document, params: Value) -> (Document, vectorcraft_doc::NodeId) {
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let children = d.children_mut(Some(l)).unwrap();
+    let mut group = Node::group(id, vec![children.remove(0)]);
+    group.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    children.insert(0, Arc::new(group));
+    (d, id)
+}
+
+/// The image that a fill's, a stroke's or an object's own Rasterize effect makes turns with the Transform
+/// effect after it in a group with a geometry effect as it does outside the group, and then moves and
+/// turns with the group's Transform effect. Use Preview Bounds measures the image where it is drawn.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_in_a_group_with_geometry_effects() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let groups = [
+        (json!({"moveH": 0}), Affine::IDENTITY),
+        (json!({"moveH": 5}), Affine::translate((5.0, 0.0))),
+        (json!({"rotate": 30, "reference": 0}), Affine::rotate(-30f64.to_radians())),
+    ];
+    let list = |params: Value| vec![white_raster(), ("distort.transform", params)];
+    let turn = list(json!({"rotate": 90}));
+    // The image of a turned image, stretched.
+    let nested: Vec<_> = turn.iter().cloned().chain(list(json!({"scaleH": 150}))).collect();
+    let cases = [
+        ("a nested image", doc(triangle(), &nested, 72.0), (5.0, 10.0)),
+        ("a fill's nested image", on_item(doc(triangle(), &nested, 72.0), &[]), (5.0, 10.0)),
+        ("a fill", on_item(doc(triangle(), &turn, 72.0), &[]), (10.0, 10.0)),
+        ("a stroke", on_item(stroked(&turn), &[]), (12.0, 8.0)),
+        ("an object", doc(triangle(), &turn, 72.0), (10.0, 10.0)),
+        ("a stretched fill", on_item(doc(triangle(), &list(json!({"scaleH": 150})), 72.0), &[]), (5.0, 10.0)),
+    ];
+    for (name, d, corner) in cases {
+        let id = d.layers[0].children().unwrap()[0].id;
+        let alone = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        for (params, map) in &groups {
+            // The group turns about the top left corner of the turned path.
+            let map = Affine::translate(corner) * *map * Affine::translate((-corner.0, -corner.1));
+            let want = Renderer::new().render(&d, 400, 400, Affine::scale(10.0) * map, &opts);
+            let (grouped, id) = in_transform_group(d.clone(), params.clone());
+            assert_same_picture(&draw(&grouped, 10.0, 400), &want, &format!("{name}, {params}"));
+            if params.get("rotate").is_none() {
+                let b = crate::effects::preview::bounds_of(&grouped, &[id], true).unwrap();
+                let (b, want) = ([b.x0, b.y0, b.x1, b.y1], map.transform_rect_bbox(alone));
+                let off = b.iter().zip([want.x0, want.y0, want.x1, want.y1]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{name}, {params}: {b:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// The image that a Rasterize effect makes of type turns with the Transform effect after it in a group
+/// with geometry effects as the image of a path of the type's outline does, and Use Preview Bounds
+/// measures it where it is drawn. In a group that only moves it, it is the picture drawn without the
+/// group, moved.
+#[test]
+fn a_transform_after_rasterize_moves_the_image_of_type_in_a_group_with_geometry_effects() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let typed = art_doc(Art::Type, &[vec![white_raster(), ("distort.transform", json!({"rotate": 30}))]]);
+    let l = typed.layers[0].id;
+    let outlines = crate::effects::outline_text(&first(&typed)).unwrap();
+    let Some([outline]) = outlines.children().map(Vec::as_slice) else { panic!("one run") };
+    let mut outlined = typed.clone();
+    let path = Arc::make_mut(&mut outlined.children_mut(Some(l)).unwrap()[0]);
+    path.kind = outline.kind.clone();
+    path.appearance.items = outline.appearance.items.clone();
+    let groups = [
+        ("moved", vec![("distort.transform", json!({"moveH": 5}))]),
+        ("offset", vec![("path.offsetPath", json!({"offset": 2}))]),
+        ("offset and turned", vec![("path.offsetPath", json!({"offset": 2})), ("distort.transform", json!({"rotate": 45}))]),
+    ];
+    for (name, effects) in groups {
+        let grouped = |d: &Document| {
+            let (mut d, id) = in_transform_group(d.clone(), json!({}));
+            d.node_mut(id).unwrap().appearance.effects =
+                effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            (d, id)
+        };
+        let ((typed, id), (outlined_group, _)) = (grouped(&typed), grouped(&outlined));
+        let drawn = draw(&typed, 5.0, 300);
+        assert_same_picture(&drawn, &draw(&outlined_group, 5.0, 300), name);
+        if name == "moved" {
+            let want = Renderer::new().render(&outlined, 300, 300, Affine::scale(5.0) * Affine::translate((5.0, 0.0)), &opts);
+            assert_same_picture(&drawn, &want, "moved, beside the path without a group");
+        }
+        let [b, want] = [&typed, &outlined_group].map(|d| crate::effects::preview::bounds_of(d, &[id], true).unwrap());
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+        assert!(off < 1e-6, "{name}: {b:?}, not {want:?}");
+    }
+}
+
 /// A stroke's own Feather, Inner Glow and Rasterize with Create Clipping Mask cut to the outline of
 /// the stroke when a Transform effect moves it, in the stroke's list or the object's: the canvas draws
 /// what it does without the Transform effect, moved.
@@ -2191,6 +2319,111 @@ fn a_moved_strokes_own_effects_cut_to_the_outline_of_the_stroke() {
             let off = drawn.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
             assert_eq!(off, 0, "{what:?}, {whose}");
         }
+    }
+}
+
+/// The moved image of a brushed stroke's own Rasterize with Create Clipping Mask is cut to the outline
+/// of the brush art, here 6 pt wide because the 2 pt stroke scales the 3 pt nib. The mask clears the
+/// white padding outside the brush outline.
+#[test]
+fn a_moved_brushed_strokes_clipped_image_holds_its_brush_art() {
+    let raster = ("rasterize", hard(json!({"background": "white", "clippingMask": true, "addAround": 3})));
+    let mut d = on_item(stroked(&[raster, ("distort.transform", json!({"moveH": 6}))]), &[]);
+    set_nib(&mut d, 3.0);
+    let l = d.layers[0].id;
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let drawn = draw(&d, 10.0, 400);
+    // The left side of the path is moved to x 16: the brush art starts at 13 and the plain stroke at 15.
+    assert!(pixel(&drawn, 140, 180)[3] > 200, "the brush art past the plain stroke");
+    assert_eq!(pixel(&drawn, 115, 180)[3], 0, "inside the image padding past the brush art");
+}
+
+/// The image of an inside or outside stroke's own Rasterize with Create Clipping Mask is cut to the side
+/// of the path that the stroke paints, in place and moved by a Transform effect: its white background
+/// doesn't show on the other side.
+#[test]
+fn an_aligned_strokes_clipped_image_stays_on_its_side() {
+    let raster = ("rasterize", hard(json!({"background": "white", "clippingMask": true})));
+    for (align, painted, clear) in [(vectorcraft_doc::StrokeAlign::Outside, 90, 110), (vectorcraft_doc::StrokeAlign::Inside, 110, 90)] {
+        for moved in [false, true] {
+            let fx = [raster.clone(), ("distort.transform", json!({"moveH": 6}))];
+            let mut d = on_item(stroked(&fx[..1 + usize::from(moved)]), &[]);
+            let l = d.layers[0].id;
+            Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().align = align;
+            let drawn = draw(&d, 10.0, 400);
+            // The left side of the path is at x 10, and the stroke is 2 pt wide on one side of it.
+            let right = if moved { 60 } else { 0 };
+            assert!(pixel(&drawn, painted + right, 180)[3] > 200, "{align:?} moved {moved}: the stroke");
+            assert_eq!(pixel(&drawn, clear + right, 180)[3], 0, "{align:?} moved {moved}: the other side of the path");
+        }
+    }
+}
+
+/// A stroke's own Rasterize with Create Clipping Mask, Feather and Inner Glow keep its arrowhead, in
+/// place and moved by a Transform effect.
+#[test]
+fn a_clipped_strokes_arrowhead_stays_in_its_image() {
+    let raster = ("rasterize", hard(json!({"background": "transparent", "clippingMask": true})));
+    let feather = ("stylize.feather", json!({"radius": 0.5}));
+    let glow = ("stylize.innerGlow", json!({"color": "#00ff00", "mode": "normal", "opacity": 100, "blur": 1, "source": "edge"}));
+    for effect in [raster, feather, glow] {
+        for moved in [false, true] {
+            let fx = [effect.clone(), ("distort.transform", json!({"moveH": 5}))];
+            let mut d = on_item(doc(shapes::line((10.0, 20.0).into(), (30.0, 20.0).into()), &fx[..1 + usize::from(moved)], 72.0), &[]);
+            let l = d.layers[0].id;
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+            stroke.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+            stroke.arrow_align = vectorcraft_doc::ArrowAlign::Tip;
+            let n = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+            stroke.effects = n.appearance.items[0].effects().to_vec();
+            n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            let drawn = draw(&d, 10.0, 400);
+            // The head reaches from x 22 to its tip at x 30, 4 pt to either side at its back.
+            let right = if moved { 50 } else { 0 };
+            for y in [180, 200, 220] {
+                assert!(pixel(&drawn, 238 + right, y)[3] > 100, "{} moved {moved}, y {y}: {:?}", effect.0, pixel(&drawn, 238 + right, y));
+            }
+        }
+    }
+}
+
+/// The pixel grid of the image that a stroke's own Rasterize with Create Clipping Mask makes turns with
+/// a Transform effect, in the stroke's list or the object's: inside the turned stroke, whose gradient
+/// shows the pixels, the canvas draws what it does without the clipping mask.
+#[test]
+fn a_transform_turns_the_pixel_grid_of_a_strokes_clipped_image() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let graded = |fx: &[(&str, Value)]| {
+        let mut d = stroked(fx);
+        let l = d.layers[0].id;
+        let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().paint = ramp;
+        d
+    };
+    let raster = |clip: bool| ("rasterize", hard(json!({"background": "transparent", "clippingMask": clip})));
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let center = Affine::translate((20.0, 18.0));
+    let back = (Affine::scale(10.0) * center * Affine::rotate(-30f64.to_radians()) * center.inverse()).inverse();
+    // Inside the stroke of 2 pt along the rectangle, a margin away from its edges.
+    let in_stroke = |x: usize, y: usize| {
+        let p = back * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+        Rect::new(9.4, 9.4, 30.6, 26.6).contains(p) && !Rect::new(10.6, 10.6, 29.4, 25.4).contains(p)
+    };
+    for own in [true, false] {
+        let drawn = |clip: bool| {
+            let d = if own { on_item(graded(&[raster(clip), turn()]), &[]) } else { on_item(graded(&[raster(clip)]), &[turn()]) };
+            draw(&d, 10.0, 400)
+        };
+        let (clipped, whole) = (drawn(true), drawn(false));
+        let (mut seen, mut off) = (0, 0);
+        for (x, y) in (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|(x, y)| in_stroke(*x, *y)) {
+            let (a, b) = (pixel(&clipped, x, y), pixel(&whole, x, y));
+            seen += usize::from(b[3] == 255);
+            off += usize::from(a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 2));
+        }
+        assert!(seen > 5000, "the stroke's own list {own}: {seen} pixels of the stroke");
+        assert_eq!(off, 0, "the stroke's own list {own}");
     }
 }
 
@@ -2225,23 +2458,27 @@ fn kept_bounds_of_a_brushed_path_follow_a_symbol_in_its_brush() {
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
 
         let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
-        let mut renderer = Renderer::new();
-        renderer.threads = 1;
-        let mut measured = vec![];
-        let mut frame = |d: &Document| {
-            let drawn = renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
-            measured.push(renderer.brushes.measured);
-            drawn
-        };
-        frame(&d);
-        frame(&d);
-        d.symbols[0].art = square(&mut d, 35.0);
-        let warm = frame(&d);
+        let mut grown = d.clone();
+        grown.symbols[0].art = square(&mut grown, 35.0);
+        let (measured, warm) = super::widelayer::with_bounds_kept(|| {
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let mut measured = vec![];
+            let mut frame = |d: &Document| {
+                let drawn = renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
+                measured.push(renderer.brushes.measured);
+                drawn
+            };
+            frame(&d);
+            frame(&d);
+            let warm = frame(&grown);
+            (measured, warm)
+        });
         let what = &on_object[0].id;
         assert_eq!(measured, [1, 1, 2], "{what}");
         // The line's brush art reaches 24 pt from it at most without the symbol.
         assert!(pixel(&warm, 45, 20)[3] > 200, "{what}");
-        assert!(warm.pixels == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}");
+        assert!(warm.pixels == Renderer::new().render(&grown, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}");
     }
 }
 
@@ -2609,10 +2846,48 @@ fn an_image_of_type_in_a_symbol_counts_the_images_around_its_instance() {
         let mut d = in_symbol(&typed);
         first_mut(&mut d).appearance.effects = (0..images).flat_map(|_| around()).map(effect).collect();
         let r = draw(&d, 1.0, 100);
-        // A corner of the box of the turned letter, which only the upright image covers.
-        let corner = Point::new(b.x0 + f64::from(images) + 2.0, b.y0 + 2.0);
+        // The bottom left corner of the box of the turned letter, which only the upright image covers. The
+        // turned image reaches past the letter and covers the top left one.
+        let corner = Point::new(b.x0 + f64::from(images) + 2.0, b.y1 - 2.0);
         assert!(r.pixels.chunks(4).any(|p| p[3] == 255 && p[0] > p[1]), "{images} images around: the red letter is drawn");
         assert_eq!(pixel(&r, corner.x as usize, corner.y as usize)[3], if upright { 255 } else { 0 }, "{images} images around");
+    }
+}
+
+/// In a group with a Transform effect of its own, Use Preview Bounds measures a member's stroke as wide as
+/// it is in the image that the member's Transform effect makes smaller, as outside the group. A stroke
+/// beside it that is not rasterized counts at its full width.
+#[test]
+fn preview_bounds_shrink_a_group_members_stroke_with_its_image() {
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = || ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 0, "color": "#00ff00"}));
+    let mut beside = on_item(stroked(&[raster(), shrink()]), &[]);
+    let l = beside.layers[0].id;
+    let plain = stroked(&[]).layers[0].children().unwrap()[0].appearance.items[0].clone();
+    Arc::make_mut(&mut beside.children_mut(Some(l)).unwrap()[0]).appearance.items.push(plain);
+    // The group moves its member 5 pt to the right. The 2 pt stroke is 1 pt wide in the smaller image.
+    let small = Rect::new(19.5, 13.5, 30.5, 22.5);
+    let cases = [
+        ("the stroke's effects", on_item(stroked(&[raster(), shrink()]), &[]), small),
+        ("the object's Transform", on_item(stroked(&[raster()]), &[shrink()]), small),
+        ("the object's effects", stroked(&[raster(), shrink()]), small),
+        ("a later shadow", stroked(&[raster(), shrink(), shadow()]), small),
+        ("a plain stroke beside it", beside, Rect::new(14.0, 9.0, 36.0, 27.0)),
+    ];
+    for (what, member, want) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        d.alloc_id();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(first(&member))]);
+        let id = group.id;
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let b = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The stroke at its full width would reach 0.5 pt further.
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+        assert_eq!(off, 0, "{what}: {b:?}, not {want:?}");
     }
 }
 

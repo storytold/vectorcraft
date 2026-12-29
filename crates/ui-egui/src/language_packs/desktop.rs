@@ -82,12 +82,16 @@ type IndexKey = (bool, u64, u64);
 /// list doesn't have; the tag when there is neither.
 pub(crate) fn language_name(tag: &str, own: Option<&str>) -> String {
     let own = own.map(|o| shown(o, MAX_NAME)).filter(|o| !o.is_empty());
-    let primary = |t: &str| t.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    let subtags = |t: &str| t.split(['-', '_']).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let wanted = subtags(tag);
     let languages = vectorcraft_doc::setup::LANGUAGES;
+    // The listed tag that `tag` starts with, the longest one (`sr-Latn` for `sr-latn-rs`), else the
+    // first of the same language (`en-US` for `en-au`).
     let known = languages
         .iter()
-        .find(|(_, t, _)| t.eq_ignore_ascii_case(tag))
-        .or_else(|| languages.iter().find(|(_, t, _)| primary(t) == primary(tag)))
+        .filter(|(_, t, _)| wanted.starts_with(&subtags(t)))
+        .max_by_key(|(_, t, _)| t.len())
+        .or_else(|| languages.iter().find(|(_, t, _)| subtags(t).first() == wanted.first()))
         .map(|(name, _, _)| tl!(name).to_string());
     match (known, own) {
         (Some(k), Some(o)) if k != o => format!("{k} ({o})"),

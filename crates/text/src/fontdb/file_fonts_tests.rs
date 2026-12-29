@@ -15,6 +15,21 @@ fn family_blob(family: &str, width: f64) -> ImageBlob {
     ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap())
 }
 
+/// Inserted text keeps its retained face until the requested font changes.
+#[test]
+fn insertion_in_another_font_releases_the_retained_face() {
+    let db = FontDb::global();
+    let family = "Retained Insertion Fixture";
+    let blob = family_blob(family, 600.0);
+    let retained = db.keep_file_font(&blob).expect("the file font");
+    let style = CharStyle { font_family: family.into(), file_font_id: Some(retained.id()), ..Default::default() };
+    let same = crate::edit::with_insert_font(style.clone(), family.into(), "Regular".into());
+    assert_eq!(db.style_face(&same).unwrap().id(), retained.id());
+    let inserted = crate::edit::with_insert_font(style, crate::FALLBACK_FAMILY.into(), "Regular".into());
+    assert_eq!(inserted.file_font_id, None);
+    assert_eq!(db.style_face(&inserted).unwrap().family, crate::FALLBACK_FAMILY);
+}
+
 fn text(key: &str) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "x", CharStyle { font_family: FAMILY.into(), size: 20.0, ..Default::default() });
     t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: FAMILY.into(), style: "Regular".into(), key: key.into() }], "x")));
@@ -213,6 +228,21 @@ fn removing_an_installed_exact_face_uses_the_owned_snapshot_fallback() {
     assert!(db.face_by_id(carried_id).is_none());
     assert!(db.file_faces(&cached_text).is_empty(), "text bindings alone do not own admission");
     assert!(db.keep_file_font_up_to(&replacement, 1).is_some(), "closing the last resource owner releases allowance");
+}
+
+/// Each live file font takes one place, which it gives back when its owner drops it.
+#[test]
+fn room_for_file_fonts_counts_the_live_ones() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let all = super::super::MAX_FILE_FACES;
+    assert!(db.has_room_for_file_fonts(all));
+    assert!(!db.has_room_for_file_fonts(all + 1));
+    let owner = blob(200.0);
+    let face = db.keep_file_font_up_to(&owner, 1).unwrap();
+    assert!(db.has_room_for_file_fonts(all - 1));
+    assert!(!db.has_room_for_file_fonts(all));
+    drop((face, owner));
+    assert!(db.has_room_for_file_fonts(all));
 }
 
 #[test]

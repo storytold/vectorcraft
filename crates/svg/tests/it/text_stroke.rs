@@ -52,11 +52,12 @@ fn filter_attribute(svg: &str, name: &str) -> f64 {
 
 /// A filter region cuts off what is outside it, so the region of a shadow, and that of an SVG
 /// filter that measures its region against the object, hold the miter spikes of character strokes:
-/// of type, of type in a group, a symbol and a nested symbol, and of type that clips a group.
+/// of type, of type in a group, a symbol, a nested symbol and an inline graphic of other type, and
+/// of type that clips a group.
 #[test]
 fn filter_regions_hold_the_miter_spikes_of_type() {
     use std::sync::Arc;
-    use vectorcraft_doc::{Effect, Symbol};
+    use vectorcraft_doc::{Effect, InlineArt, Symbol};
 
     let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 1, "y": 1, "blur": 0}), visible: true };
     let measured = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feOffset dx="0"/></filter>"#;
@@ -64,7 +65,7 @@ fn filter_regions_hold_the_miter_spikes_of_type() {
     let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
     // The wedge's tip is at x = 110 and the spike's point at about x = 138.
     let t = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
-    for what in ["type", "group", "symbol", "nested symbol", "clip group"] {
+    for what in ["type", "group", "symbol", "nested symbol", "inline graphic", "clip group"] {
         for effect in [&shadow, &measured] {
             let mut d = text_doc(t.clone(), vec![]);
             let id = d.layers[0].children().unwrap()[0].id;
@@ -86,6 +87,16 @@ fn filter_regions_hold_the_miter_spikes_of_type() {
                         d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
                         Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY })
                     }
+                }
+                "inline graphic" => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                    // At its natural size the art's box, stroke weight included, starts at the type's origin.
+                    let art = d.inline_art_bounds("Wedge").unwrap();
+                    let mut host = TextObject::point(Point::new(art.x0, 100.0), "", CharStyle::default());
+                    host.runs = vec![TextRun::inline(InlineArt::new("Wedge"), CharStyle { size: art.height(), ..Default::default() })];
+                    assert!(d.resolve_text_inline(&mut host));
+                    host.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &host).bounds);
+                    Node::new(d.alloc_id(), NodeKind::Text(Box::new(host)))
                 }
                 _ => text,
             };
@@ -492,5 +503,35 @@ fn an_aligned_character_stroke_keeps_the_text_live() {
                 assert!(svg[svg.find("</text>").unwrap()..].contains("stroke-width=\"4\""), "the aligned stroke lies over the text");
             }
         }
+    }
+}
+
+/// The aligned stroke over live type follows the outside of a letter whose contours overlap: the
+/// path it is drawn on, and the one that keeps it on its side, hold one contour.
+#[test]
+fn an_aligned_character_stroke_follows_the_outside_of_overlapping_contours() {
+    for stroke_align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, stroke_align, ..Default::default() };
+        let t = vectorcraft_text::test_fonts::overlap_type(Point::new(20.0, 100.0), "H", style).unwrap();
+        let svg = export(&text_doc(t, vec![]), &ExportOptions::default());
+        assert!(svg.contains("<text"), "{svg}");
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let contours: Vec<usize> = xml.descendants().filter_map(|n| n.attribute("d")).map(|d| d.matches(['M', 'm']).count()).collect();
+        assert_eq!(contours, [1, 1], "{stroke_align:?}: {svg}");
+    }
+}
+
+/// Type written as outlines is one path with its fill and stroke. Where a letter runs against one
+/// whose contours overlap, the fill is a path of the contours of the font, under a path with the
+/// stroke.
+#[test]
+fn an_outlined_fill_has_a_path_of_its_own_only_where_opposite_letters_overlap() {
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    for (text, expected) in [("HO", vec![3]), ("Hx", vec![4, 2])] {
+        let t = vectorcraft_text::test_fonts::overlap_type(Point::new(20.0, 100.0), text, style.clone()).unwrap();
+        let svg = export(&text_doc(t, vec![]), &ExportOptions { outline_text: true, ..Default::default() });
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let contours: Vec<usize> = xml.descendants().filter_map(|n| n.attribute("d")).map(|d| d.matches(['M', 'm']).count()).collect();
+        assert_eq!(contours, expected, "{text}: {svg}");
     }
 }

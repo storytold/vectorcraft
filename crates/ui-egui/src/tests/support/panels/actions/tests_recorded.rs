@@ -1,4 +1,5 @@
 const POINTS: i64 = 592_476_268;
+const PERCENT: i64 = 592_474_723;
 
 fn hex(text: &str) -> String {
     format!("[ {} {} ]", text.len(), text.bytes().map(|b| format!("{b:02x}")).collect::<String>())
@@ -20,6 +21,10 @@ fn whole(name: &str, n: i64) -> String {
 
 fn choice(name: &str, n: i64) -> String {
     format!("{} /name {}", value(name, "enumerated", &n.to_string()), hex("Shown"))
+}
+
+fn real(name: &str, n: &str) -> String {
+    value(name, "real", n)
 }
 
 fn measure(name: &str, n: &str, unit: i64) -> String {
@@ -55,6 +60,14 @@ fn move_values(right: &str, up: &str, copy: u8) -> Vec<String> {
     vec![measure("hozn", right, POINTS), measure("vtcl", up, POINTS), flag("copy", copy)]
 }
 
-fn menu_values(item: &str, label: &str) -> Vec<String> {
-    vec![text("itnm", item), text("lcnm", label), whole("cmid", 1234)]
+fn scale_values(uniform: u8, x: &str, y: &str) -> Vec<String> {
+    vec![flag("unfm", uniform), flag("line", 1), measure("hozn", x, PERCENT), measure("vtcl", y, PERCENT), flag("copy", 0)]
+}
+
+fn blend_values(menu: i64, steps: i64, rota: i64) -> Vec<String> {
+    vec![choice("menu", menu), whole("step", steps), choice("rota", rota)]
+}
+
+fn expand_values(object: u8, fill: u8, stroke: u8, gradient: u8) -> Vec<String> {
+    vec![flag("objt", object), flag("fill", fill), flag("strk", stroke), flag("smth", gradient)]
 }

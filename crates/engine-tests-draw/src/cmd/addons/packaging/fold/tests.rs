@@ -155,4 +155,36 @@ fn the_print_leaves_out_fold_lines_and_layers_that_do_not_print() {
     let (blanks, issues) = cmd::fold_source(d);
     assert_eq!((blanks.len(), blanks[0].panels.len()), (1, 5));
     assert!(issues.is_empty(), "{issues:?}");
+    s.edit("Change role strokes", |d, _| {
+        for (&id, (visible, width, opacity)) in creases.iter().zip([(false, 1.0, 1.0), (true, 0.0, 1.0), (true, 1.0, 0.0)]) {
+            let stroke = d.node_mut(NodeId(id)).unwrap().appearance.stroke_mut().unwrap();
+            (stroke.visible, stroke.width, stroke.opacity) = (visible, width, opacity);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let hidden = cmd::print_hidden(&s.doc().unwrap().doc, false);
+    assert!(creases[..3].iter().all(|&id| !hidden.contains(&NodeId(id))));
+    assert!(hidden.contains(&NodeId(creases[3])));
+}
+
+/// A blend of fold lines is a fold line to the print; one that also blends artwork prints whole.
+#[test]
+fn the_print_leaves_out_a_blend_of_fold_lines() {
+    let mut s = session();
+    let ends = [path(&mut s, "M10 10 L60 10"), path(&mut s, "M10 60 L60 60")];
+    let mixed = [path(&mut s, "M110 10 L160 10"), path(&mut s, "M110 60 L160 60")];
+    role(&mut s, "crease", &[ends[0], ends[1], mixed[0]]);
+    let mut blend = |ids: [u64; 2]| s.execute("object.blend.make", &json!({"ids": ids, "steps": 1})).unwrap()["id"].as_u64().unwrap();
+    let (lines, mixed) = (blend(ends), blend(mixed));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(cmd::print_hidden(d, false), [NodeId(lines)], "the mixed blend {mixed} prints");
+    assert!(cmd::print_hidden(d, true).is_empty(), "shown with the fold lines");
+    s.edit("Add crop marks", |d, _| {
+        let marks = vectorcraft_doc::Effect { id: "cropMarks".into(), params: json!({}), visible: true };
+        d.node_mut(NodeId(lines)).unwrap().appearance.effects.push(marks);
+        Ok(())
+    })
+    .unwrap();
+    assert!(cmd::print_hidden(&s.doc().unwrap().doc, false).is_empty(), "the crop marks of the blend print");
 }

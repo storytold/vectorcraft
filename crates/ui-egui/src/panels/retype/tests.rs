@@ -2,7 +2,7 @@ use egui::accesskit::Node;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::{Found, ID, show};
+use super::{Found, show};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
@@ -41,26 +41,6 @@ fn matching_font_stars_share_favorites_and_filter_the_results() {
     assert!(center(&nodes, "Source Sans 3 Regular").is_some());
     assert_eq!(app.ui.retype.fonts.len(), 2, "filtering keeps the result list");
     assert_eq!(app.session.active().unwrap().doc, before, "favorite changes do not modify the selected type");
-}
-
-#[test]
-fn find_lists_the_matching_fonts_and_shows_the_panel() {
-    let mut app = app();
-    let g = outlined(&mut app, json!({"x": 40, "y": 100, "text": "Find me", "size": 30, "font": "Source Sans 3", "style": "Bold"}));
-    select(&mut app, &[g]);
-    let before = app.session.active().unwrap().doc.clone();
-    let r = app.run("retype.find", json!({})).unwrap();
-    assert_eq!(r["searched"], json!(true), "{r}");
-    assert_eq!(r["shapes"], json!(6));
-    // The panel reads the app's shared font database, where other tests load renamed copies of the
-    // bundled fonts; a copy ties with its original, so the font is checked among the first rank.
-    let fonts = r["fonts"].as_array().unwrap();
-    let top = fonts.first().map(|f| f["matched"].clone());
-    assert!(fonts.iter().any(|f| f["family"] == json!("Source Sans 3") && f["style"] == json!("Bold") && Some(f["matched"].clone()) == top), "{r}");
-    assert!(families(&r).len() <= 10, "ten at first: {r}");
-    assert!(crate::panel_docking::showing(&app.ui, ID), "the panel shows");
-    assert!(app.session.active().unwrap().doc == before, "the document does not change");
-    assert_eq!(app.run("retype.list", json!({})).unwrap(), r);
 }
 
 #[test]

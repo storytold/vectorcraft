@@ -1,10 +1,10 @@
 use super::super::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use super::state::{GState, Space, Table, Tiling, Warned, process, tiling_hash};
 use super::{
-    Affine, Arc, CURVES_CUT, Color, Counted, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet,
-    Interp, Key, LIMIT, Live, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj,
-    Paint, PatternDef, Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2,
-    clamp_between, ps_err,
+    Affine, Arc, CURVES_CUT, Circle, Clip, Color, Counted, DictRef, FUNCTION_OPS, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
+    GradientStop, HashSet, Interp, Key, LIMIT, Line, Live, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS,
+    Node, NodeId, NodeKind, Obj, Paint, ParamCurve, ParamCurveNearest, PatternDef, Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES,
+    Shape, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
 use vectorcraft_doc::stroke_geometry::stretched::shown_scale;
 
@@ -28,6 +28,12 @@ pub(crate) fn tilings_compared() -> u64 {
 
 /// Most items read of a colour space's array: the family name and three operands.
 const SPACE_ITEMS: usize = 4;
+
+/// The memory that listing spot ink `name` takes ([`Interp::list_spot`]): both lists keep the name until
+/// the program ends.
+pub(crate) fn spot_bytes(name: &str) -> usize {
+    2 * name.len() + std::mem::size_of::<(String, Color)>() + std::mem::size_of::<(Rc<str>, Color)>()
+}
 
 impl Interp<'_> {
     // ---------- colour ----------
@@ -192,17 +198,12 @@ impl Interp<'_> {
                     }
                     [one] => {
                         self.spend_bytes(one.len())?;
-                        let full = match self.out.spot_colors.get(one) {
-                            Some(c) => *c,
+                        let full = match self.spot_color(one) {
+                            Some(c) => c,
                             None => {
                                 let c = self.tint_color(alt, tint, &[1.0])?;
-                                // Both lists keep the name until the program ends.
-                                let entries = std::mem::size_of::<(String, Color)>() + std::mem::size_of::<(Rc<str>, Color)>();
-                                self.alloc(2 * one.len() + entries)?;
-                                self.out.spots.push((one.to_string(), c));
-                                // The tint transform may have listed this ink already: the color
-                                // listed first stays.
-                                self.out.spot_colors.entry(one.clone()).or_insert(c);
+                                self.alloc(spot_bytes(one))?;
+                                self.list_spot(one, c);
                                 c
                             }
                         };
@@ -221,6 +222,19 @@ impl Interp<'_> {
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
         })
+    }
+
+    /// The color at full tint of spot ink `name`, when the art used it already.
+    pub fn spot_color(&self, name: &str) -> Option<Color> {
+        self.out.spot_colors.get(name).copied()
+    }
+
+    /// List spot ink `name`, of `color` at full tint, among those the art uses. A color listed for
+    /// it already stays: its tint transform may use the ink itself. The caller counts what that takes
+    /// ([`spot_bytes`]) first.
+    pub fn list_spot(&mut self, name: &Rc<str>, color: Color) {
+        self.out.spots.push((name.to_string(), color));
+        self.out.spot_colors.entry(name.clone()).or_insert(color);
     }
 
     /// Count `bytes` that a paint or a type style takes ([`super::paint_bytes`]) in the art drawn.
@@ -283,9 +297,13 @@ impl Interp<'_> {
                 Ok(Paint::None)
             }
             (Some(2.0), Some(Obj::Dict(sh))) => {
-                let paint = self.gradient(&sh, m)?.map_or(Paint::None, |g| Paint::Gradient(Box::new(g)));
-                self.g.shading = Some((sh, m));
-                Ok(paint)
+                let Some(mut g) = self.gradient(&sh, m)? else { return Ok(Paint::None) };
+                self.spend_numbers(&sh, &EXTENT_ARRAYS)?;
+                let ends = ends_of(&sh);
+                if !self.paint_background(&sh, &ends, &mut g)? {
+                    self.g.shading = Some((ends, m));
+                }
+                Ok(Paint::Gradient(Box::new(g)))
             }
             (Some(2.0), _) => ps_err("typecheck", "Shading"),
             _ => self.tiling(d, under, m),
@@ -469,6 +487,8 @@ impl Interp<'_> {
         let frame = std::mem::replace(&mut self.out.frame, frame);
         let merge = self.out.merge.take();
         let (last_clip, repeated) = (self.out.last_clip.take(), self.out.repeated.take());
+        // It shares no clip at a gradient's ends with the art around it.
+        let ends = self.out.ends.take();
         // The art isn't in the groups open around it.
         let groups = std::mem::take(&mut self.out.groups);
         let too_deep = std::mem::take(&mut self.out.too_deep);
@@ -479,6 +499,7 @@ impl Interp<'_> {
         (self.out.page, self.out.frame, self.out.merge) = (page, frame, merge);
         (self.out.groups, self.out.too_deep) = (groups, too_deep);
         (self.out.last_clip, self.out.repeated) = (last_clip, repeated);
+        self.out.ends = ends;
         (self.g, self.saved) = (g, saved);
         r?;
         let mut nodes = vectorcraft_doc::clipnest::nest(&mut self.out.doc, art);
@@ -486,6 +507,73 @@ impl Interp<'_> {
             collapse(&mut nodes, &self.out.shadings);
         }
         Ok(nodes)
+    }
+
+    /// Gives `g`, the gradient of shading pattern `sh`, the shading's `Background` past the ends it
+    /// doesn't extend at, as stops (PLRM 3rd ed. §4.9.3: a pattern paints it before the shading).
+    /// Whether it did: `g` then paints everything. Not for a radial one whose circles don't hold one
+    /// another. `ends`: the shading's entries [`ends_of`] copies.
+    fn paint_background(&mut self, sh: &DictRef, ends: &DictRef, g: &mut GradientPaint) -> Res<bool> {
+        self.spend_numbers(sh, &["Background"])?;
+        let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
+        let item = |k: &str, i: usize| ends.borrow().get(&Key::name(k)).and_then(|o| o.items().and_then(|v| v.get(i)));
+        let extends = |i: usize| matches!(item("Extend", i), Some(Obj::Bool(true)));
+        let numbers = |o: Obj| o.items().and_then(|v| v.borrow().iter().map(Obj::as_num).collect::<Option<Vec<f64>>>());
+        let comps = get("Background").and_then(numbers).unwrap_or_default();
+        let (before, after) = (!extends(0), !extends(1));
+        let Some(geom) = g.geom.as_mut().filter(|geom| geom.start.distance(geom.end) > 1e-9) else { return Ok(false) };
+        if comps.is_empty() || !(before || after) {
+            return Ok(false);
+        }
+        // The stops of a radial one run from its smaller circle outwards. The start of an axial one
+        // is an end like the other.
+        let radial = get("ShadingType").and_then(|o| o.as_num()) == Some(3.0);
+        let (inner, outer) = if radial {
+            let c = |i: usize| item("Coords", i).and_then(|o| o.as_num()).unwrap_or(0.0);
+            let (r0, r1) = (c(2).max(0.0), c(5).max(0.0));
+            // Past this the focal point isn't where the circles' cone ends.
+            let held = Point::new(c(0), c(1)).distance(Point::new(c(3), c(4))) <= HELD * (r1 - r0).abs();
+            if g.gradient.kind != GradientKind::Radial || !held {
+                return Ok(false);
+            }
+            if r0 > r1 { (after, before) } else { (before, after) }
+        } else {
+            (before, after)
+        };
+        let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
+        // One that isn't a color of the shading's space is left out.
+        if comps.len() != space.n() {
+            return Ok(false);
+        }
+        // Nothing a tint transform does for it stays, whether it gives a color or fails.
+        let mut spare = self.out.curve_budget;
+        let paint = self.on_spare(&mut spare, |it| it.paint_of(&space, &comps));
+        self.out.curve_budget = spare;
+        let Some(Paint::Solid { color, swatch, tint }) = paint else { return Ok(false) };
+        let stop = |offset: f32| GradientStop { swatch: swatch.clone(), tint, ..GradientStop::new(offset, color) };
+        // The gradient runs on past those ends in the background, a hard color change at each. A
+        // radial one has room for it inside its smaller circle, and grows about its focal point.
+        let lead = if inner && !radial { PAST } else { 0.0 };
+        let tail = if outer { PAST } else { 0.0 };
+        let whole = 1.0 + lead + tail;
+        if radial {
+            let tip = geom.focal_point();
+            (geom.start, geom.end) = (tip + (geom.start - tip) * whole, tip + (geom.end - tip) * whole);
+        } else {
+            let along = geom.end - geom.start;
+            (geom.start, geom.end) = (geom.start - along * lead, geom.end + along * tail);
+        }
+        let stops = &mut g.gradient.stops;
+        for s in stops.iter_mut() {
+            s.offset = ((f64::from(s.offset) + lead) / whole) as f32;
+        }
+        if inner && let Some(first) = stops.first().map(|s| s.offset).filter(|o| *o > 0.0) {
+            stops.splice(0..0, [stop(0.0), stop(first)]);
+        }
+        if outer && let Some(last) = stops.last().map(|s| s.offset) {
+            stops.extend([stop(last), stop(1.0)]);
+        }
+        Ok(true)
     }
 
     /// An axial or radial shading as a gradient, `m` mapping its space onto the document. What it
@@ -748,6 +836,12 @@ fn is_gradient(sh: &DictRef) -> bool {
     matches!(sh.borrow().get(&Key::name("ShadingType")).and_then(Obj::as_num), Some(2.0 | 3.0))
 }
 
+/// How far past its ends a gradient runs on in its background, as a share of its length.
+const PAST: f64 = 0.25;
+/// How far apart the centers of two circles, one inside the other, may be, as a part of the
+/// difference of their radii, for a radial gradient to have its focal point where their cone ends.
+const HELD: f64 = 0.99;
+
 /// How far (points) the sides of the polygon a radial shading's circle is cut to may lie inside it.
 const RING_TOLERANCE: f64 = 0.01;
 /// Most sides of that polygon.
@@ -761,7 +855,7 @@ pub(super) const EXTENT_ARRAYS: [&str; 2] = ["Extend", "Coords"];
 /// `Extend` an axial shading paints only between the lines through its ends across its axis, and
 /// a radial one only over its circles (PLRM 3rd ed. §4.9.3, shading types 2 and 3: `Extend`
 /// defaults to `[false false]`). A radial shading extended at one end only, or between two circles
-/// that both have a radius, is not bounded here (it paints all of `area`).
+/// that both have a radius, is not bounded here ([`shading_area`] bounds it).
 pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<Point>> {
     let d = sh.borrow();
     let nums = |k: &str| -> Vec<f64> {
@@ -846,6 +940,172 @@ fn clip_half(poly: &[Point], f: impl Fn(Point) -> f64) -> Vec<Point> {
         }
     }
     out
+}
+
+/// The `ShadingType`, `Coords` and `Extend` of a shading.
+pub(crate) type EndsKey = (Option<f64>, [Option<f64>; 6], [bool; 2]);
+
+/// The entries [`shading_extent`] reads of shading `sh`, copied: a program can change them in the
+/// dictionary while the gradient made of it is still the color, or is in a saved graphics state.
+/// Of the `Coords`, the numbers: the gradient is made of those alone.
+fn ends_of(sh: &DictRef) -> DictRef {
+    let d = sh.borrow();
+    let copied = |k: &str, n: usize, keep: fn(&&Obj) -> bool| {
+        let items = d.get(&Key::name(k)).and_then(Obj::items)?;
+        Some(Obj::array(items.borrow().iter().filter(keep).take(n).cloned().collect()))
+    };
+    let entries = [
+        ("ShadingType", d.get(&Key::name("ShadingType")).cloned()),
+        ("Coords", copied("Coords", 6, |o| o.as_num().is_some())),
+        ("Extend", copied("Extend", 2, |_| true)),
+    ];
+    DictRef::new(entries.into_iter().filter_map(|(k, v)| Some((Key::name(k), v?))).collect())
+}
+
+/// What tells the ends of axial or radial shading `sh`.
+pub(super) fn ends_key(sh: &DictRef) -> EndsKey {
+    let d = sh.borrow();
+    let item = |k: &str, i: usize| d.get(&Key::name(k)).and_then(|o| o.items().and_then(|v| v.get(i)));
+    (
+        d.get(&Key::name("ShadingType")).and_then(Obj::as_num),
+        std::array::from_fn(|i| item("Coords", i).and_then(|o| o.as_num())),
+        std::array::from_fn(|i| matches!(item("Extend", i), Some(Obj::Bool(true)))),
+    )
+}
+
+/// What the shading pattern last painted with paints, kept for the art painted with it next.
+pub(crate) struct Ends {
+    /// What tells its ends ([`ends_key`]), and pattern space → the document.
+    pub key: EndsKey,
+    pub m: Affine,
+    /// Where `paints` was found: it holds for art inside.
+    pub within: Rect,
+    /// What the shading paints there ([`shading_area`]).
+    pub paints: Option<Painted>,
+    /// The clip to that, and the innermost clip and group (their ids) when it was made.
+    pub clip: Option<(Arc<Clip>, [u32; 2])>,
+}
+
+/// How much of some art a gradient paints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Whole,
+    Some,
+    Nothing,
+}
+
+/// How far (points) art may reach past the ends of a gradient that still paints it whole: a file
+/// rounds its numbers.
+const END_TOLERANCE: f64 = 0.01;
+/// How far (points) an end may reach into art it only touches, and paint none of it: what working
+/// out where it lies rounds off.
+const TOUCH_TOLERANCE: f64 = 1e-6;
+
+/// The part of the page a gradient that stops at an end paints.
+pub(crate) struct Painted {
+    pub path: kurbo::BezPath,
+    pub rule: FillRule,
+    /// Its outline as straight lines, where it goes through the area it was found for.
+    edges: Vec<Line>,
+}
+
+impl Painted {
+    fn new(path: kurbo::BezPath, rule: FillRule, area: Rect) -> Self {
+        // A few thousand lines at most, however large the area is.
+        let tolerance = (area.width().max(area.height()) * 3e-7).max(END_TOLERANCE);
+        let mut edges = vec![];
+        let mut pieces: Vec<_> = path.segments().map(|s| s.to_cubic()).collect();
+        while let Some(c) = pieces.pop() {
+            let line = Line::new(c.p0, c.p3);
+            let bends = [c.p1, c.p2].iter().any(|p| line.nearest(*p, 1e-9).distance_sq > tolerance * tolerance);
+            if Rect::from_points(c.p0, c.p1).union(Rect::from_points(c.p2, c.p3)).overlaps(area) {
+                if bends {
+                    let (a, b) = c.subdivide();
+                    pieces.extend([a, b]);
+                } else {
+                    edges.push(line);
+                }
+            }
+        }
+        Self { path, rule, edges }
+    }
+
+    /// Its size for the operation budget: what telling how much of some art it covers takes, and
+    /// its whole path, which a clip or a fill keeps.
+    pub fn work(&self) -> u64 {
+        (self.edges.len() + self.path.elements().len()) as u64
+    }
+
+    /// How much of `area`, in the area it was found for, it covers.
+    pub fn part_of(&self, area: Rect) -> Part {
+        // Up to an end is not past it, and a path of no width or height has an area to paint too.
+        let within = |tolerance: f64| {
+            let by = |size: f64| if size > 0.0 { -tolerance.min(size / 4.0) } else { tolerance };
+            area.inflate(by(area.width()), by(area.height()))
+        };
+        let r = within(END_TOLERANCE);
+        if self.edges.iter().any(|l| crosses(*l, r)) {
+            return Part::Some;
+        }
+        let turns = self.path.winding(r.center());
+        let inside = if self.rule == FillRule::EvenOdd { turns % 2 != 0 } else { turns != 0 };
+        if inside {
+            return Part::Whole;
+        }
+        // It can still paint a strip along a side, thinner than the tolerance.
+        let r = within(TOUCH_TOLERANCE);
+        if self.edges.iter().any(|l| crosses(*l, r)) { Part::Some } else { Part::Nothing }
+    }
+}
+
+/// Does `l` go through `r`?
+fn crosses(l: Line, r: Rect) -> bool {
+    let d = l.p1 - l.p0;
+    // The stretch of the line, from 0 to 1, on the inner side of each side of `r`.
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (towards, room) in [(-d.x, l.p0.x - r.x0), (d.x, r.x1 - l.p0.x), (-d.y, l.p0.y - r.y0), (d.y, r.y1 - l.p0.y)] {
+        if towards < 0.0 {
+            from = from.max(room / towards);
+        } else if towards > 0.0 {
+            to = to.min(room / towards);
+        } else if room < 0.0 {
+            return false;
+        }
+    }
+    from <= to
+}
+
+/// The part of `area` (in the document) that axial or radial shading `sh`, mapped into the document
+/// by `m`, paints; `None` when it paints all of it. Circles reach past `area` where they do.
+pub(super) fn shading_area(sh: &DictRef, m: Affine, area: Rect) -> Option<Painted> {
+    let painted = match shading_extent(sh, m, area) {
+        Some(pts) if pts.len() < 3 => Painted::new(kurbo::BezPath::new(), FillRule::NonZero, area),
+        Some(pts) => Painted::new(polygon(&pts), FillRule::NonZero, area),
+        None => Painted::new(circles_area(sh, m, area)?, FillRule::EvenOdd, area),
+    };
+    (painted.part_of(area) != Part::Whole).then_some(painted)
+}
+
+/// The largest coordinate of a circle that bounds what a shading paints: past it, a circle has too
+/// many pieces.
+const MAX_CIRCLE: f64 = 1e12;
+
+/// [`shading_area`], as an even-odd path, for a radial shading that [`shading_extent`] doesn't
+/// bound: it starts from a circle with a radius, or extends at an end.
+fn circles_area(sh: &DictRef, m: Affine, area: Rect) -> Option<kurbo::BezPath> {
+    let (kind, coords, extend) = ends_key(&ends_of(sh));
+    let [x0, y0, r0, x1, y1, r1] = coords.map(|c| c.unwrap_or(0.0));
+    let from_a_point = extend == [false; 2] && (r0 <= 0.0) != (r1 <= 0.0);
+    if kind != Some(3.0) || from_a_point || !m.is_finite() || m.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let own = m.inverse().transform_rect_bbox(area);
+    let numbers = [x0, y0, r0, x1, y1, r1, own.x0, own.y0, own.x1, own.y1];
+    if !numbers.iter().all(|v| v.abs() <= MAX_CIRCLE) {
+        return None;
+    }
+    let (start, end) = (Circle::new((x0, y0), r0.max(0.0)), Circle::new((x1, y1), r1.max(0.0)));
+    Some(m * vectorcraft_pdf::radial_area(start, end, extend, own)?)
 }
 
 /// The convex hull of `pts`, counter-clockwise, its first point repeated at the end.

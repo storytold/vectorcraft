@@ -231,9 +231,9 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     assert_eq!(out, vec![json!(["GroupItem", true])]);
     let st = s.active().unwrap();
     let group = st.doc.layers[0].children().unwrap().last().unwrap();
-    // The clipping path, then the first artboard's two objects.
+    // The clipping path and the first artboard's two objects.
     assert_eq!(group.children().unwrap().len(), 3);
-    let frame = group.children().unwrap()[0].geometric_bounds().unwrap();
+    let frame = group.clipping_path().unwrap().geometric_bounds().unwrap();
     assert!((frame.width() - 100.0).abs() < 1e-6 && (frame.height() - 50.0).abs() < 1e-6, "{frame:?}");
     assert!(st.doc.swatch("Brand").is_some());
     assert!(st.doc.symbols.iter().any(|x| x.name == "Star"));
@@ -1297,6 +1297,29 @@ fn colorize_and_overprint_refuse_a_locked_or_hidden_image() {
     })
     .unwrap();
     refused(&mut s, "on a locked artboard");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn raster_color_space_reports_named_ink_plates_instead_of_the_process_preview() {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let base = folder("raster-spot-color-space");
+    let spot = InkPlate { name: "Harbor Blue".into(), cmyk: [1.0, 0.4, 0.0, 0.0], data: vec![255, 0] };
+    let black = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
+    for (plates, mime, expected) in [
+        (vec![spot.clone()], "image/tiff", "ImageColorSpace.Separation"),
+        (vec![spot, black.clone()], "application/octet-stream", "ImageColorSpace.DeviceN"),
+        (vec![black], "image/tiff", "ImageColorSpace.CMYK"),
+    ] {
+        let image = Separated::new(2, 1, plates).unwrap();
+        let mut blob = ImageBlob::separated_tiff(&image, None, &[]).unwrap();
+        blob.mime = mime.into();
+        let (mut s, _) = with_image("cmyk", blob);
+        let space = log(&mut s, &base, "vc.log(app.activeDocument.rasterItems[0].imageColorSpace);");
+        assert_eq!(space, [json!(expected)]);
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

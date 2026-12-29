@@ -1,0 +1,203 @@
+//! The `repeat-scan-in-loop` rule: a loop that searches the list it builds for an equal entry.
+//!
+//! `if !kept.contains(&id) { kept.push(id); }` in a loop looks at every entry kept so far for each
+//! item. For 100,000 objects that is 5 billion entries, and twice as many objects take four times as
+//! long. A `HashSet` next to the list tells in one step whether an entry is new.
+//!
+//! In code that ships, the rule reports a loop that adds to `list` with `push`, `push_back`, `insert` or
+//! `extend` when one of these says whether an item is new:
+//!
+//! - `!list.contains(&item)`, for a list that the loop adds to with `push` or `push_back`;
+//! - `!list.iter().any(…)` with a closure that uses `==` and no `!=`, or `list.iter().all(…)` with one
+//!   that uses `!=` and no `==`;
+//! - `if list.contains(&item) { continue; }`, and the same with `any`.
+//!
+//! It leaves out the lists and loops that `name-scan-in-loop` leaves out ([`super::name_scan`]), the
+//! searches by name that rule reports, a closure that also compares with `<` or `>`, which a set cannot
+//! answer, and the lists of messages (`warnings`, `skipped_notes`), which hold each text once. A search
+//! in a function that the loop calls, one in the head of a `for` or the closure of a `for_each`, and a
+//! search with `find` or `position` are not found, and neither is a search in a closure
+//! that has a name and that a walk calls.
+
+use super::flow::{Span, arguments, receiver};
+use super::loops::{checked_open, is_word};
+use super::name_scan::{GROWS, Scan, compares_name, scans, searched, text};
+use super::os_paths::grouping_paren;
+use super::{File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, skip_ws, statement_start, words};
+
+/// The ends of the names of lists of messages.
+const MESSAGES: [&str; 2] = ["warnings", "notes"];
+
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    let scan = |m: &[u8], at: usize, name: &str| {
+        let (list, grows) = match name {
+            // `insert` and `extend` are also methods of a set.
+            "contains" => (text(m, receiver(m, at)), &["push", "push_back"][..]),
+            "any" | "all" if compares_equal(m, at, name) && !compares_name(m, at) => (searched(m, at)?, GROWS),
+            _ => return None,
+        };
+        let plain = !list.is_empty() && list.bytes().all(|c| is_ident(c) || c == b'.');
+        let scan = Scan { list, grows };
+        (plain && !MESSAGES.iter().any(|end| scan.list.ends_with(end)) && skips_repeats(m, at, name, &scan)).then_some(scan)
+    };
+    scans(file, module_cfgs, Rule::RepeatScanInLoop, "for an equal entry ", &scan)
+}
+
+/// Whether the search `name` at `at` keeps an item that the list has out of it: a new item goes on to
+/// the code that adds it, or a known one ends the pass.
+fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
+    let (from, to) = receiver(m, at);
+    let negated = m[..from].trim_ascii_end().ends_with(b"!");
+    let new = negated != (name == "all");
+    let Some(ends) = ending_block(m, from, to) else { return new };
+    // `if !ids.contains(&id) { continue; }` keeps the known ones, and a block that adds the item itself
+    // can end with a `continue` too.
+    let block = text(m, ends);
+    let adds = scan.grows.iter().any(|grow| block.contains(&format!("{}.{grow}(", scan.list)));
+    new == adds
+}
+
+/// The block of the `if` whose condition has the search in `from..to`, when it ends with `continue`.
+fn ending_block(m: &[u8], from: usize, to: usize) -> Option<Span> {
+    let mut around = enclosing_open(m, from);
+    let mut open = to;
+    while let Some(group) = around.filter(|&at| m[at] == b'(' && grouping_paren(m, at)) {
+        open = matching(m, group)? + 1;
+        around = enclosing_open(m, group);
+    }
+    loop {
+        match m.get(open)? {
+            b'{' => break,
+            b'(' | b'[' => open = matching(m, open)? + 1,
+            // A statement or argument list ends before the block.
+            b';' | b'}' | b')' | b']' => return None,
+            _ => open += 1,
+        }
+    }
+    words(m, b"if", around.unwrap_or(0), from).into_iter().rfind(|at| checked_open(m, at + "if".len()) == Some(open))?;
+    let close = matching(m, open)?;
+    let body = m[..close].trim_ascii_end();
+    let last = statement_start(m, open + 1, body.strip_suffix(b";").unwrap_or(body).len());
+    is_word(m, skip_ws(m, last), b"continue").then_some((open, close))
+}
+
+/// Whether `any` gets a closure with equality tests, or `all` one with inequality tests, without
+/// mixing the two or using ordering comparisons.
+fn compares_equal(m: &[u8], at: usize, name: &str) -> bool {
+    let [(from, to)] = arguments(m, at)[..] else { return false };
+    let from = skip_ws(m, from);
+    let pipe = if is_word(m, from, b"move") { skip_ws(m, from + "move".len()) } else { from };
+    let Some(end) = closure_params_end(m, pipe, to).filter(|_| m.get(pipe) == Some(&b'|')) else { return false };
+    let body = closure_body_start(m, end, to).min(to);
+    let test = text(m, (body, to)).replace("=>", " ").replace("->", " ").replace("::<", " ");
+    let (uses, avoids) = if name == "all" { ("!=", "==") } else { ("==", "!=") };
+    test.contains(uses) && !test.contains(avoids) && !test.contains(['<', '>']) && !test.contains(".abs()")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+    use super::Hit;
+
+    const FILE: &str = "crates/x/src/pick.rs";
+
+    fn hits_in(path: &str, src: &str) -> Vec<Hit> {
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "repeat-scan-in-loop").collect()
+    }
+
+    fn lines_of(body: &str) -> Vec<usize> {
+        hits_in(FILE, &format!("fn pick(items: &[Item]) {{\n{body}\n}}\n")).iter().map(|h| h.line).collect()
+    }
+
+    /// A list that takes each id once.
+    const PLAIN: &str = "for i in items {\n    if !ids.contains(&i.id) {\n        ids.push(i.id);\n    }\n}";
+
+    #[test]
+    fn a_loop_that_searches_for_repeats_is_reported() {
+        for (body, line) in [
+            (PLAIN, 3),
+            // The entries hold more than the value they are compared by.
+            ("for i in items {\n    if i.shown && !out.iter().any(|(id, _)| *id == i.id) {\n        out.push((i.id, i.paint()));\n    }\n}", 3),
+            ("for i in items {\n    if out.iter().all(|o| o.id != i.id) {\n        out.insert(0, i);\n    }\n}", 3),
+            // A known item ends the pass.
+            ("for i in items {\n    if out.iter().any(|o| o.id == i.id) {\n        skipped += 1;\n        continue;\n    }\n    out.push(i);\n}", 3),
+            ("for i in items {\n    if i.hidden || self.ids.contains(&i.id) {\n        continue\n    }\n    self.ids.push(i.id);\n}", 3),
+            ("for i in items {\n    if (i.hidden || ids.contains(&i.id)) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}", 3),
+            // The braces of a pattern in the condition.
+            ("for i in items {\n    if let Item::Path { id, .. } = i && ids.contains(id) {\n        continue;\n    }\n    ids.push(i.id());\n}", 3),
+            // A new item is added and ends the pass.
+            ("for i in items {\n    if !ids.contains(&i.id) {\n        ids.push(i.id);\n        continue;\n    }\n    repeats += 1;\n}", 3),
+            // The search is in a closure of the pass.
+            ("for i in items {\n    let Some(id) = i.owner().filter(|id| !seen.contains(id)) else { continue };\n    seen.push(id);\n}", 3),
+            ("for i in items {\n    i.walk(&mut |c| {\n        if !ids.contains(&c.id) {\n            ids.push(c.id);\n        }\n    });\n}", 4),
+            ("for i in items {\n    if let Some(id) = i.owner()\n        && !queue.contains(&id)\n    {\n        queue.push_back(id);\n    }\n}", 4),
+        ] {
+            assert_eq!(lines_of(body), [line], "{body}");
+        }
+    }
+
+    #[test]
+    fn other_searches_are_not_reported() {
+        for body in [
+            // A set tells whether the item is new.
+            "for i in items {\n    if seen.insert(i.id) {\n        ids.push(i.id);\n    }\n}",
+            "for i in items {\n    if !seen.contains(&i.id) {\n        seen.insert(i.id);\n    }\n}",
+            // The list does not grow, or grows once.
+            "for i in items {\n    if !ids.contains(&i.id) {\n        others.push(i.id);\n    }\n}",
+            "for i in items {\n    if !ids.contains(&i.id) {\n        ids.push(i.id);\n        break;\n    }\n}",
+            "if !ids.contains(&id) {\n    ids.push(id);\n}",
+            // The list stays short.
+            "for i in items {\n    if ids.len() < MAX_IDS && !ids.contains(&i.id) {\n        ids.push(i.id);\n    }\n}",
+            "for i in items {\n    if !ids.iter().take(1).any(|id| *id == i.id) {\n        ids.push(i.id);\n    }\n}",
+            "for i in items {\n    if !read.warnings.contains(&i.note) {\n        read.warnings.push(i.note);\n    }\n}",
+            "for i in items {\n    if !skipped_notes.iter().any(|n| *n == i.note) {\n        skipped_notes.push(i.note);\n    }\n}",
+            // The test is not one that a set answers.
+            "for i in items {\n    if !out.iter().any(|o| o.id == i.id && o.page != i.page) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().any(|o| o.page == i.page && o.at < i.at) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().any(|o| overlaps(o, i)) {\n        out.push(i);\n    }\n}",
+            // The search does not leave the item out.
+            "for i in items {\n    let known = ids.contains(&i.id);\n    ids.push(i.id);\n}",
+            "for i in items {\n    if ids.contains(&i.id) {\n        repeats += 1;\n    }\n    ids.push(i.id);\n}",
+            "for i in items {\n    if ids.contains(&i.id) {\n        continue_editing();\n    }\n    ids.push(i.id);\n}",
+            "for i in items {\n    if check((i.hidden || ids.contains(&i.id))) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}",
+            "for i in items {\n    if check(|| (i.hidden || ids.contains(&i.id))) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}",
+            "for i in items {\n    if out.iter().all(|o| o.id == i.id) {\n        out.push(i);\n    }\n}",
+            // Only a known item is added.
+            "for i in items {\n    if !ids.contains(&i.id) {\n        continue;\n    }\n    ids.push(i.id);\n}",
+        ] {
+            assert_eq!(lines_of(body), Vec::<usize>::new(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_search_by_name_is_a_hit_of_one_rule() {
+        let src = "fn pick(items: &[Item]) {\n    for i in items {\n        if !out.iter().any(|o| o.name == i.name) {\n            out.push(i);\n        }\n    }\n}\n";
+        let rules: Vec<&str> = lint_file(FILE, src, &Ctx::default()).iter().map(|h| h.rule.id()).collect();
+        assert_eq!(rules, ["name-scan-in-loop"]);
+    }
+
+    #[test]
+    fn only_code_that_ships_is_read() {
+        let src = format!("fn pick(items: &[Item]) {{\n{PLAIN}\n}}\n");
+        for (path, hits) in [(FILE, 1), ("crates/x/src/tests.rs", 0), ("xtask/src/main.rs", 0)] {
+            assert_eq!(hits_in(path, &src).len(), hits, "{path}");
+        }
+        assert_eq!(hits_in(FILE, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
+    }
+
+    #[test]
+    fn the_hit_names_the_list_and_takes_a_reason() {
+        let src = format!("fn pick(items: &[Item]) {{\n\n{PLAIN}\n}}\n");
+        let found = hits_in(FILE, &src);
+        let shown: Vec<_> = found.iter().map(|h| (h.line, h.note.as_str())).collect();
+        assert_eq!(shown, [(4, "each pass searches `ids` for an equal entry and the loop adds to it")]);
+        for (line, touched) in [(2, false), (3, true), (4, true), (5, true)] {
+            assert_eq!(touches(&found[0], Some(&[line].into())), touched, "line {line}");
+        }
+        let failed = finish(&found, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("repeat-scan-in-loop") && failed.contains("HashSet"), "{failed}");
+        let allowed = src.replace("    if !ids", "    // test-lint: allow repeat-scan-in-loop a page has at most 8 of them\n    if !ids");
+        assert_ne!(src, allowed);
+        assert_eq!(hits_in(FILE, &allowed), []);
+    }
+}

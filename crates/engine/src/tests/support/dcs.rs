@@ -10,7 +10,7 @@ fn temp_dir(name: &str) -> vectorcraft_testkit::TempDir {
 }
 
 /// A plate program: one 2 × 2 grayscale image (`gray`, row by row) on a 20 × 10 pt page.
-fn plate_eps(gray: [u8; 4]) -> String {
+pub(crate) fn plate_eps(gray: [u8; 4]) -> String {
     let hex: String = gray.iter().map(|g| format!("{g:02x}")).collect();
     format!(
         "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%EndComments\n20 10 scale\n2 2 8 [2 0 0 -2 0 2] <{hex}> image\nshowpage\n%%Trailer\n%%EOF\n"

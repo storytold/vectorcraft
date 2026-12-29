@@ -5,12 +5,16 @@
 //! carry (effects, brushes, width profiles, opacity masks, patterns, live objects, ...) is listed
 //! in the node's `requires` under a VectorCraft name no reader knows, so every reader draws the
 //! node's fallback: the node expanded as Object › Expand expands it, or, where that still holds
-//! something the core can't carry, a rendered PNG.
+//! something the core can't carry, a rendered PNG. A node without a fallback can't have `requires`, so
+//! a copy with an object that draws something and gets no fallback, in itself or in an object that
+//! holds it, goes without this format, and other apps paste one of the copy's other formats.
 //!
 //! Paste ([`from_objects`]) bakes each node's transform into its geometry (VectorCraft has no
 //! per-node transform; images keep theirs) and returns a [`Clipboard`] the existing paste path
 //! takes as it takes a same-app copy.
 
+mod budget;
+mod images;
 mod read;
 mod text;
 mod write;
@@ -50,6 +54,8 @@ pub enum Requirement {
     GradientSpread,
     /// How a gradient interpolates colors.
     GradientMethod,
+    /// A gradient's smooth mix through its midpoints.
+    GradientMidpoints,
     /// How a gradient follows or crosses a stroke.
     StrokeGradient,
     /// A brush applied to a stroke.
@@ -133,6 +139,7 @@ pub fn requirement(name: &str) -> Option<Requirement> {
         needs::DIAMOND_GRADIENT => Requirement::DiamondGradient,
         needs::GRADIENT_SPREAD => Requirement::GradientSpread,
         needs::GRADIENT_METHOD => Requirement::GradientMethod,
+        needs::GRADIENT_MIDPOINTS => Requirement::GradientMidpoints,
         needs::STROKE_GRADIENT => Requirement::StrokeGradient,
         needs::BRUSH => Requirement::Brush,
         needs::WIDTH_PROFILE => Requirement::WidthProfile,
@@ -180,6 +187,7 @@ pub(super) fn to_objects_with_limit(clip: &Clipboard, offer_limit: usize) -> Opt
     // Another app draws the objects as their document does (VectorCraft's own copy keeps the fills).
     let drawn = clip.dont_fill_open_paths.then(|| clip.with_document(&clip.own_document().with_open_fills_hidden()));
     let writer = write::Writer::new(drawn.as_ref().unwrap_or(clip), offer_limit);
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
     vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
 }
 

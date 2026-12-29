@@ -172,7 +172,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
         Row::new().fit_rank(rank::DETAIL).show(ui, |ui, _| {
             Divider::vertical().show(ui);
             if icon_button(ui, "dc-artboard-options", tl!("Artboard Options"), true) {
-                app.run("tool.options", json!({"tool": "artboard"})).ok();
+                super::run_or_report(app, "tool.options", json!({"tool": "artboard"}));
             }
             if icon_button(ui, "dc-rearrange", tl!("Rearrange All Artboards"), n > 1) {
                 open_rearrange(app);
@@ -761,13 +761,13 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
             }
             PageListEvent::New { duplicate: Some(row), .. } => duplicate(app, row),
             PageListEvent::New { options: true, .. } => {
-                app.run("ui.newArtboard", json!({})).ok();
+                super::run_or_report(app, "ui.newArtboard", json!({}));
             }
             PageListEvent::New { .. } => add_new(app),
             PageListEvent::Delete(_) => delete_selected(app),
             PageListEvent::Options(row) => {
                 select(app, row);
-                app.run("tool.options", json!({"tool": "artboard"})).ok();
+                super::run_or_report(app, "tool.options", json!({"tool": "artboard"}));
             }
             PageListEvent::Fit(row) => {
                 app.run("view.goToArtboard", json!({"index": row})).ok();
@@ -790,7 +790,7 @@ fn reorder(app: &mut VectorcraftApp, edit: &EditEvent<craft::ui::contract::Reord
 
 /// Open Rearrange All Artboards (#681).
 pub(crate) fn open_rearrange(app: &mut VectorcraftApp) {
-    app.run("ui.menuDialog", json!({ "command": "artboard.rearrange" })).ok();
+    super::run_or_report(app, "ui.menuDialog", json!({ "command": "artboard.rearrange" }));
 }
 
 /// Open Rearrange for the selected artboards ([`picked`]), whose OK waits for a click on the
