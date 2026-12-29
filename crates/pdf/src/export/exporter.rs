@@ -143,7 +143,7 @@ impl<'a> Exporter<'a> {
             gradients_in_group: false,
             gradients_cover: false,
             slice_inks: [false; 4],
-            mesh_plates: None,
+            drawn_mesh: None,
             tiles_knock_out: false,
             tile_inks: HashMap::new(),
             blending_stand_ins: HashMap::new(),
