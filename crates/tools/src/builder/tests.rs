@@ -386,14 +386,23 @@ fn edits_that_change_no_input_keep_a_large_map() {
 }
 
 /// A change of the fonts, plug-ins or placed files, without an edit, has the next hover read art again that a
-/// group clips, as such a clipping path can depend on them. Until then nothing is highlighted. Art without
-/// such a clipping path keeps its map.
+/// group clips, as such a clipping path can depend on them, and art of a document with a locked artboard, as
+/// what is on it can. Until then nothing is highlighted. Other art keeps its map.
 #[test]
-fn a_change_outside_the_document_reads_the_art_that_a_live_mask_clips_again() {
+fn a_change_outside_the_document_reads_the_art_that_depends_on_it_again() {
     let _held = hold_outside_inputs();
     let p = paint();
     let hover = ev(PointerKind::Move, 15.0, 10.0);
-    for (what, (d, s), again) in [("plain", square_row(40), false), ("clipped by a group", squares_clipped_by_a_group(), true)] {
+    let mut beside_a_locked_artboard = square_row(40);
+    let mut locked = beside_a_locked_artboard.0.artboards[0].clone();
+    (locked.id, locked.rect, locked.locked) = (locked.id + 1, Rect::new(1000.0, 0.0, 1500.0, 500.0), true);
+    beside_a_locked_artboard.0.artboards.push(locked);
+    let cases = [
+        ("plain", square_row(40), false),
+        ("clipped by a group", squares_clipped_by_a_group(), true),
+        ("beside a locked artboard", beside_a_locked_artboard, true),
+    ];
+    for (what, (d, s), again) in cases {
         let cx = cx(&d, &s, &p);
         let mut t = ShapeBuilderTool::default();
         HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
@@ -483,6 +492,7 @@ fn a_press_builds_the_map_that_failed_on_its_thread() {
 /// what the groups, layers and artboards around them do to them are the same.
 #[test]
 fn art_is_the_same_only_with_the_same_objects_and_surroundings() {
+    let _held = hold_outside_inputs();
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::default_art());
