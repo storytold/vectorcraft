@@ -260,6 +260,31 @@ impl Exporter<'_> {
         }
     }
 
+    /// Draws opaque art with `draw` in the clipping path `bp` (`path`, filled by `rule`): once, or once for
+    /// each part of a path that is longer than some renderers draw on `page` ([`Self::written_parts`]).
+    pub(super) fn draw_opaque_clipped(
+        &self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        rule: krilla::paint::FillRule,
+        page: Rect,
+        draw: impl Fn(&mut Surface),
+    ) {
+        let clipped = |s: &mut Surface, path: &Path| {
+            s.push_clip_path(path, &rule);
+            draw(s);
+            s.pop();
+        };
+        let Some(parts) = self.written_parts(s, &[bp], page, page) else { return clipped(s, path) };
+        for part in &parts {
+            s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
+            for path in &part.paths {
+                clipped(s, path);
+            }
+            s.pop();
+        }
+    }
+
     /// `outlines`, which clip inside one another, in the parts that cover what `page` shows of them
     /// within `within`. `None` when each is short enough on `page` to write whole, or they can't be
     /// divided ([`parts`]) or written in parts.
