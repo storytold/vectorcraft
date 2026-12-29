@@ -520,6 +520,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
+    start_corner_axes: false,
 };
 
 #[test]
@@ -1206,6 +1207,25 @@ fn objects_are_read_within_the_node_budget() {
     // A budget left by a read that failed doesn't carry over to the next one.
     assert!(with_node_budget(1, read).is_err());
     assert!(with_node_budget(3, read).is_ok());
+}
+
+/// A document read in chunks may hold the objects of one for each of them. Those past the first
+/// chunk's need free memory, and the error names what ran out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn objects_past_the_first_chunk_need_free_memory() {
+    use crate::source::{Chunks, SPARE_MEMORY, SourceError, with_free};
+    let group = Node::group(NodeId(1), (2..=6).map(|id| Arc::new(Node::group(NodeId(id), vec![]))).collect());
+    let json = serde_json::to_string(&group).unwrap();
+    let read = |max, chunks, free| {
+        with_free(Some(free), None, || with_node_budget_in_chunks(max, Chunks::of(chunks, 1), || serde_json::from_str::<Node>(&json)))
+    };
+    assert_eq!(read(6, 1, 0).unwrap(), group, "one chunk's objects need no look at the memory");
+    assert_eq!(read(2, 3, SPARE_MEMORY + (1 << 20)).unwrap(), group);
+    let why = read(2, 2, SPARE_MEMORY + (1 << 20)).unwrap_err().to_string();
+    assert!(why.contains("more than 4 objects"), "{why}");
+    let why = read(2, 3, SPARE_MEMORY).unwrap_err().to_string();
+    assert!(why.contains(&SourceError::Memory.to_string()), "{why}");
 }
 
 /// An Intertwine member's areas of tier 2 and up are written and read back, and each one counts

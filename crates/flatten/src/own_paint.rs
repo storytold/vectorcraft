@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use vectorcraft_doc::live::{self, MAX_GENERATED, is_live};
+use vectorcraft_doc::live::{self, is_live};
 use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
@@ -322,7 +322,7 @@ pub fn before_steps(d: &mut Document, n: &mut Node, scope: PaintScope) -> HashSe
     fix_ids(d, n);
     // The paint becomes art in the room that the steps leave, which the caller takes from its budget
     // with the art.
-    let room = live::generation_left().unwrap_or(MAX_GENERATED).saturating_sub(n.count_with_masks());
+    let room = live::generation_left().unwrap_or_else(live::max_generated).saturating_sub(n.count_with_masks());
     with_paint_budget(room, || before_replacing(d, n, scope, &none))
 }
 

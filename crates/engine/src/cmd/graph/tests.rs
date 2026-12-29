@@ -920,14 +920,28 @@ fn a_design_library_keeps_the_sources_color_for_a_default_swatch_name() {
 }
 
 #[test]
-fn inline_swatch_library_data_over_the_size_limit_is_refused_before_it_is_read() {
-    // With a limit of 3 bytes: text and base64 of 3 bytes pass, and of 4 bytes are refused.
-    let too_big = |p: serde_json::Value| crate::cmd::swatchlib::library_too_big(&p, "swatch.library.load", 3).unwrap();
-    assert!(!too_big(json!({"data": "abc"})));
-    assert!(too_big(json!({"data": "abcd"})));
+fn a_swatch_library_is_measured_before_it_is_read() {
+    let len = |p: serde_json::Value| crate::cmd::swatchlib::library_len(&p, "swatch.library.load").unwrap();
+    assert_eq!(len(json!({"data": "abcd"})), 4);
     let b64 = |n: usize| vectorcraft_format::base64_encode(&vec![7u8; n]);
-    assert!(!too_big(json!({"dataBase64": b64(3)})));
-    assert!(too_big(json!({"dataBase64": b64(4)})));
+    assert_eq!([3, 4, 5].map(|n| len(json!({"dataBase64": b64(n)}))), [3, 4, 5]);
+    assert_eq!(len(json!({})), 0);
+}
+
+/// A swatch library longer than one chunk is refused before it is read when the free memory has no room
+/// for it.
+#[test]
+fn a_swatch_library_file_without_the_memory_for_it_is_refused() {
+    use crate::cmd::place::document::MAX_FILE;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+    let dir = vectorcraft_testkit::TempDir::new("swatch-library-memory");
+    let path = dir.join("big.gpl");
+    // Only the length is set, so nothing is written.
+    std::fs::File::create(&path).unwrap().set_len(MAX_FILE as u64 + 1).unwrap();
+    let mut s = Session::new();
+    let load = || s.execute("swatch.library.load", &json!({"path": path}));
+    let e = with_free(Some(SPARE_MEMORY + MAX_FILE as u64), None, load).unwrap_err().to_string();
+    assert!(e.contains(&SourceError::Memory.to_string()), "{e}");
 }
 
 #[test]

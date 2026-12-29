@@ -681,7 +681,7 @@ mod tests {
         let grid = |n: usize| envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![at; n], handles: vec![[kurbo::Vec2::ZERO; 4]; n] });
         let outline = |n: usize| {
             let path = PathData::single(SubPath::new(vec![Anchor::corner(at); n], true));
-            envelope(EnvelopeKind::TopObject { path, corners: None })
+            envelope(EnvelopeKind::TopObject { path, corners: None, axes: None })
         };
         let bytes = |kind| Node::new(crate::NodeId(1), kind).held_bytes();
         for (what, few, many, each) in [
@@ -702,7 +702,7 @@ mod tests {
         let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
         let kind = NodeKind::Envelope {
             content: vec![],
-            kind: Box::new(EnvelopeKind::TopObject { path, corners: None }),
+            kind: Box::new(EnvelopeKind::TopObject { path, corners: None, axes: None }),
             fidelity: 50.0,
             editing: false,
             options: Default::default(),
@@ -729,7 +729,7 @@ mod tests {
         let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
         let kind = NodeKind::Envelope {
             content: vec![],
-            kind: Box::new(EnvelopeKind::TopObject { path: path.clone(), corners: None }),
+            kind: Box::new(EnvelopeKind::TopObject { path: path.clone(), corners: None, axes: None }),
             fidelity: 50.0,
             editing: false,
             options: Default::default(),

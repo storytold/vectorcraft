@@ -5,6 +5,7 @@
 //! QuickDraw pictures (PICT) are written (`format: pict`) and open and place the same way. Binary
 //! Computer Graphics Metafiles (CGM) open and place the same way; they are never written.
 
+use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_doc::Document;
 use vectorcraft_metafile::{Kind, Picture, ReadError};
@@ -24,6 +25,11 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
     encode_flattening(doc, p, use_artboards, kind, flatten_raster_effects_in_rgb)
+}
+
+/// Checks whether the writer for `kind` accepts each region.
+pub(super) fn check_regions(cmd: &str, regions: &[Rect], kind: Kind) -> Result<()> {
+    vectorcraft_metafile::check_regions_for(regions, kind).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode`] with `flatten` turning raster effects into images, with the images that failed to
@@ -50,7 +56,7 @@ pub(super) fn encode_flattening(
         .iter()
         .map(|&b| doc.artboards.get(b).map(|a| a.rect).ok_or_else(|| bad(C, format!("no artboard {}", b + 1))))
         .collect::<Result<Vec<_>>>()?;
-    vectorcraft_metafile::check_regions_for(&rects, kind).map_err(|e| bad(C, e))?;
+    check_regions(C, &rects, kind)?;
     use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
 
     // Keep the writer's own region and clipping rules, and carry any raster fallback with
@@ -90,7 +96,7 @@ pub(super) fn encode_flattening(
     if enc.files.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
-    let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
+    let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     // The writer finds only the finished pixels of raster effects.
     lost.note_over(doc, Some(&rects), hidden, true, &mut enc.warnings);
     // Only an EMF clips the art to its artboard; a WMF or PICT writes it whole, past the edge too.
@@ -132,8 +138,12 @@ fn failed(e: ReadError) -> EngineError {
     }
 }
 
-/// A QuickDraw picture's document and the import's warnings.
-pub(super) fn import_pict(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let p = vectorcraft_metafile::import_pict(bytes).map_err(super::err)?;
-    Ok((p.document, p.warnings))
+/// The QuickDraw picture `bytes`, `None` when they aren't one that can be read. An error when the memory
+/// runs out or the read is canceled.
+pub(super) fn pict_in(bytes: &[u8]) -> Result<Option<Read>> {
+    match vectorcraft_metafile::import_pict_from(Source::Borrowed(bytes)) {
+        Ok(p) => Ok(Some(picture(p))),
+        Err(ReadError::Metafile(_)) => Ok(None),
+        Err(ReadError::Source(e)) => Err(e.into()),
+    }
 }

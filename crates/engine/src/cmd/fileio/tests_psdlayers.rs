@@ -3858,6 +3858,52 @@ fn the_layer_options_leave_the_file_on_disk() {
     assert_eq!(read_whole("document.open", json!({"colorMode": "cmyk"})), [""; 0]);
 }
 
+/// A file larger than Place holds stays on disk whatever part of it is placed, and comes in as from memory.
+/// A linked one keeps the size and hash of its file. One that changes while its layers are read places nothing.
+#[test]
+fn a_large_file_is_placed_from_disk_as_from_memory() {
+    let mut f = comps_file();
+    // The reader stops at the end of the merged image.
+    f.resize(MAX_HELD_DRAWING as usize + 1, 0);
+    let (_dir, path) = on_disk(&f);
+    let name = path.to_string_lossy().into_owned();
+    let placed = |p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+        s.execute("file.place", &p).unwrap();
+        let read = super::access::FILES_READ.with(|r| r.take());
+        let doc = &s.doc().unwrap().doc;
+        let images: Vec<_> = doc.images.iter().map(|(key, blob)| (key.clone(), blob.bytes.to_vec())).collect();
+        (read, serde_json::to_value(&doc.layers).unwrap(), images)
+    };
+    let data = vectorcraft_format::base64_encode(&f);
+    for p in [json!({"link": false}), json!({"layers": true}), json!({"layers": true, "hiddenLayers": true, "layerComp": 1})] {
+        let (read, objects, images) = placed(merge(json!({"path": name}), p.clone()));
+        assert_eq!(read, [""; 0], "{p}");
+        let (_, held, held_images) = placed(merge(json!({"name": "layers.psd", "dataBase64": data}), p.clone()));
+        assert_eq!(objects, held, "{p}");
+        assert!(images == held_images, "{p}: the images differ");
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    super::access::FILES_READ.with(|r| r.borrow_mut().clear());
+    s.execute("file.place", &json!({"path": name})).unwrap();
+    assert_eq!(super::access::FILES_READ.with(|r| r.take()), [""; 0]);
+    let st = s.doc().unwrap();
+    let [id] = st.selection.objects[..] else { panic!("one object is placed") };
+    let NodeKind::Image(image) = &st.doc.node(id).unwrap().kind else { panic!("not an image") };
+    let (link, whole) = (image.link.as_ref().unwrap(), crate::cmd::links::link_info(&name, &f));
+    assert_eq!((&link.path, link.size, &link.hash), (&whole.path, whole.size, &whole.hash));
+
+    let nodes = st.doc.node_count();
+    let job = s.prepare_place(&json!({"path": name, "layers": true})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
+    std::fs::write(&path, comps_file()).unwrap();
+    assert_eq!(job.read().err().map(|e| e.to_string()), Some(vectorcraft_doc::source::SourceError::Changed.to_string()));
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
 /// A layer comp reads its settings and the shape's vector mask at their offsets on disk.
 #[test]
 fn a_layer_comp_reads_its_settings_and_vector_mask_from_disk() {
@@ -3913,6 +3959,31 @@ fn psd_info_reports_a_file_that_stops_being_readable() {
         let expected = if cancels { crate::EngineError::Cancelled } else { SourceError::Changed.into() };
         assert_eq!(info.unwrap_err().to_string(), expected.to_string());
     }
+}
+
+/// PSD info that is canceled while the slices of a file held in memory are read says so.
+#[test]
+fn psd_info_canceled_in_the_slices_is_a_cancellation() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    // One slice made by the user, 4 x 4 px, in version 6 of the resource.
+    let mut slices = 6u32.to_be_bytes().to_vec();
+    slices.extend([0; 16 + 4]);
+    for v in [1u32, 1, 0, 2, 0, 1, 0, 0, 4, 4, 0, 0, 0, 0] {
+        slices.extend(v.to_be_bytes());
+    }
+    // No HTML text, an empty cell text, the alignments and the background color.
+    slices.extend([0; 1 + 4 + 8 + 4 + 1]);
+    let mut resource = [b"8BIM".as_slice(), &1050u16.to_be_bytes(), &[0, 0], &(slices.len() as u32).to_be_bytes()].concat();
+    resource.extend(&slices);
+    let f = file_in(8, 8, &[layer("One", [0, 0, 4, 4], [255, 0, 0, 255])], 8, (false, false), 3, &resource);
+    let tell = || super::psdinfo::tell(vectorcraft_doc::source::Source::Borrowed(&f));
+    assert_eq!(tell().unwrap()["slices"], json!(1));
+
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, tell);
+    assert!(matches!(canceled, Err(crate::EngineError::Cancelled)), "{canceled:?}");
 }
 
 /// A file that is canceled or changes while its layers are read opens nothing, not its merged image.

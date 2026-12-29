@@ -49,11 +49,10 @@ pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The one selected Image Trace object: its preset (choosing another traces it again with that
-/// one), AI Enlarge, view, a button to reveal the tracing controls, Expand and Release.
+/// one), view, a button to reveal the tracing controls, Expand and Release.
 pub(super) fn trace_section(app: &mut VectorcraftApp, ui: &mut Ui, preset: &str, view: vectorcraft_doc::TraceView) {
     super::section(tl!("Image Trace")).show(ui, |ui, _| {
         Field::new(tl!("Preset")).show(ui, |ui, _| crate::panels::image_trace::preset_dropdown(app, ui, preset));
-        crate::panels::image_trace::enlarge::show_for_selection(app, ui);
         crate::panels::image_trace::view_row(app, ui, view);
         crate::panels::image_trace::split_row(app, ui);
         if Button::new(tl!("Image Trace")).sizing(Sizing::FillWidth).show(ui).clicked() {

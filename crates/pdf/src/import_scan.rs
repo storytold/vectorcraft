@@ -10,6 +10,7 @@
 //! group of its own by its dictionary, unless it can't read it. To import content that is off as
 //! hidden layers, [`all_on`] gives the file an update that turns every group on.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -25,6 +26,7 @@ use craft::pdf::syntax::content::ops::TypedInstruction;
 use craft::pdf::syntax::object::{Array, Dict, FromBytes, MaybeRef, Name, Number, Object, ObjectIdentifier, Stream, dict_or_stream};
 use craft::pdf::syntax::page::{Page, Resources};
 use kurbo::{Affine, BezPath, Rect};
+use vectorcraft_doc::source::{Chunks, Room};
 
 use crate::PdfError;
 use crate::import_color::ink_names;
@@ -36,7 +38,13 @@ pub(crate) const MAX_DEPTH: u32 = 50;
 pub(crate) const MAX_STATES: usize = 65_536;
 /// The interpreter's limit on saved graphics states.
 const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
-/// The most content operators walked per page (a guard against forms drawn within each other
+/// About the memory that what the walk notes of one operator takes, in bytes.
+const OP_MEMORY: u64 = 32;
+/// The memory that a marked-content sequence noted takes, and a change of ink.
+const TAG_MEMORY: u64 = size_of::<(Mark, Option<usize>)>() as u64;
+const INK_MEMORY: u64 = 24;
+/// The most content operators walked per page for each chunk of the file ([`Chunks::of_art`]), as
+/// [`MAX_FORM_CONTENT`], [`MAX_TAGS`] and [`MAX_INK_CHANGES`] are (a guard against forms drawn within each other
 /// many times over): the art past it can't be told apart by group. A drawing of a million paths
 /// takes a few million; the walk reads about 15 million a second, twice as fast as the
 /// interpreter draws them. A page with more content than this many bytes raises it for that
@@ -878,12 +886,12 @@ struct Changes<T>(Vec<(usize, T)>);
 
 impl<T: Copy + Default + PartialEq> Changes<T> {
     /// The value is `v` from index `at` on (`at` past the indices set before). `false`: the value
-    /// changes there and [`MAX_INK_CHANGES`] changes are kept already, so this one isn't kept.
-    fn set(&mut self, at: usize, v: T) -> bool {
+    /// changes there and `most` changes are kept already, so this one isn't kept.
+    fn set(&mut self, at: usize, v: T, most: usize) -> bool {
         if self.0.last().map_or(T::default(), |(_, last)| *last) == v {
             return true;
         }
-        if self.0.len() >= MAX_INK_CHANGES {
+        if self.0.len() >= most {
             return false;
         }
         self.0.push((at, v));
@@ -1172,19 +1180,21 @@ pub(crate) enum Cut {
     Incomplete,
     /// More operators on the page, its forms included, than this limit ([`page_ops_limit`]).
     Operators(usize),
-    /// More operators in the forms alone than this limit ([`MAX_OPS`]), a form drawn again
-    /// counted again.
+    /// More operators in the forms alone than this limit ([`MAX_OPS`] for each chunk of the file), a
+    /// form drawn again counted again.
     FormOperators(usize),
-    /// [`MAX_TAGS`] marked-content sequences.
-    Tags,
+    /// This many marked-content sequences ([`MAX_TAGS`] for each chunk of the file).
+    Tags(usize),
     /// One instruction or comment fills a window of this many bytes ([`MAX_WINDOW`]).
     Instruction(usize),
-    /// No memory for the next window of content.
+    /// No memory for the next window of content, or for what is noted of more operators than one chunk
+    /// may have.
     Memory,
     /// Forms drawn within each other past [`MAX_DEPTH`].
     FormDepth,
-    /// More form content than [`MAX_FORM_CONTENT`], a form drawn again counted again.
-    FormContent,
+    /// More bytes of form content than this limit ([`form_content_limit`] for each chunk of the file), a
+    /// form drawn again counted again.
+    FormContent(usize),
     /// One form with filters decodes to this many bytes or more, the reader's limit for a stream.
     FormSize(usize),
 }
@@ -1200,19 +1210,18 @@ impl Cut {
             Self::FormOperators(max) => {
                 PdfError::Parse(format!("the forms a page draws have more than {max} operators, the most that can be read; no document was imported"))
             }
-            Self::Tags => {
-                PdfError::Parse(format!("a page has {MAX_TAGS} or more marked-content sequences, more than can be read; no document was imported"))
+            Self::Tags(max) => {
+                PdfError::Parse(format!("a page has {max} or more marked-content sequences, more than can be read; no document was imported"))
             }
             Self::Instruction(max) => PdfError::Parse(format!(
                 "one instruction or comment of a page takes {max} bytes or more, more than can be read; no document was imported"
             )),
-            Self::Memory => PdfError::Parse("there is not enough memory to read a page; no document was imported".into()),
+            Self::Memory => no_memory(),
             Self::FormDepth => {
                 PdfError::Parse(format!("a page draws forms more than {MAX_DEPTH} levels deep, more than can be read; no document was imported"))
             }
-            Self::FormContent => PdfError::Parse(format!(
-                "the forms a page draws have more than {} bytes of content, the most that can be read; no document was imported",
-                form_content_limit()
+            Self::FormContent(max) => PdfError::Parse(format!(
+                "the forms a page draws have more than {max} bytes of content, the most that can be read; no document was imported"
             )),
             Self::FormSize(max) => {
                 PdfError::Parse(format!("a form of a page decodes to {max} bytes or more, more than can be read; no document was imported"))
@@ -1221,14 +1230,18 @@ impl Cut {
     }
 }
 
-/// The most operators walked on the page of the dictionary `page`: [`MAX_OPS`], or as many as the
-/// bytes the file has for its content where that is more (before its filters; a stream listed
-/// again counts once). Content written out has fewer operators than bytes, so a page isn't refused
-/// for being large. What the page's forms add stays within [`MAX_OPS`] on any page, so forms drawn
-/// within each other many times over still stop there. A 32-bit build keeps [`MAX_OPS`] for the
-/// page too: the document of a larger page would not fit its memory.
-fn page_ops_limit(page: &Dict<'_>) -> usize {
-    let max = max_ops();
+/// The error of an import that has no memory for more of a page.
+pub(crate) fn no_memory() -> PdfError {
+    PdfError::Parse("there is not enough memory to read a page; no document was imported".into())
+}
+
+/// The most operators walked on the page of the dictionary `page`: `max` ([`MAX_OPS`] for each chunk of
+/// the file), or as many as the bytes the file has for its content where that is more (before its
+/// filters; a stream listed again counts once). Content written out has fewer operators than bytes, so a
+/// page isn't refused for being large. What the page's forms add stays within `max` on any page, so forms
+/// drawn within each other many times over still stop there. A 32-bit build keeps `max` for the page too:
+/// the document of a larger page would not fit its memory.
+fn page_ops_limit(page: &Dict<'_>, max: usize) -> usize {
     if !cfg!(target_pointer_width = "64") {
         return max;
     }
@@ -1256,6 +1269,39 @@ thread_local! {
 #[cfg(test)]
 fn max_ops() -> usize {
     TEST_MAX_OPS.with(std::cell::Cell::get)
+}
+
+/// [`MAX_TAGS`], lowered by tests that need a page past it.
+#[cfg(not(test))]
+const fn max_tags() -> usize {
+    MAX_TAGS
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The marked-content limit for one chunk that tests can lower on this thread.
+    pub(crate) static TEST_MAX_TAGS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_TAGS) };
+}
+
+#[cfg(test)]
+fn max_tags() -> usize {
+    TEST_MAX_TAGS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn max_ink_changes() -> usize {
+    MAX_INK_CHANGES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ink change limit for one chunk that tests can lower on this thread.
+    pub(crate) static TEST_MAX_INK_CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_INK_CHANGES) };
+}
+
+#[cfg(test)]
+fn max_ink_changes() -> usize {
+    TEST_MAX_INK_CHANGES.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -1378,17 +1424,26 @@ pub(crate) struct Walker<'w, 'p> {
     layer_tag: usize,
     /// The operators walked so far, those of forms included.
     ops: usize,
-    /// [`MAX_OPS`] until the walk passes it, then [`page_ops_limit`].
+    /// [`Self::max_ops`] until the walk passes it, then [`page_ops_limit`].
     max_page_ops: usize,
+    /// The memory for operators, marked content, ink changes and active decoded content past the limits of one chunk.
+    /// This is `None` for a file of one chunk.
+    room: Option<[Room; 4]>,
+    /// The chunks of the file, for each of which the page may have [`MAX_FORM_CONTENT`], [`MAX_TAGS`] and
+    /// [`MAX_INK_CHANGES`].
+    chunks: Chunks,
     /// The page's dictionary, taken when its content is measured for [`Self::max_page_ops`].
     unmeasured: Option<Dict<'p>>,
-    /// The operators of forms among them ([`MAX_OPS`], which also bounds [`Self::hidden_ops`] and
-    /// [`Self::nested_ops`]).
+    /// The operators of forms among them.
     form_ops: usize,
+    /// [`MAX_OPS`] for each chunk of the file: the most of [`Self::form_ops`], [`Self::hidden_ops`] and
+    /// [`Self::nested_ops`].
     max_ops: usize,
     max_form_bytes: usize,
-    /// The bytes of form content walked so far ([`MAX_FORM_CONTENT`]).
+    /// The bytes of form content walked so far ([`MAX_FORM_CONTENT`] for each chunk of the file).
     form_content: usize,
+    /// The bytes of owned decoded content held by the current walk and its enclosing streams.
+    active_content: usize,
     /// Separate budgets keep nested-image diagnostics out of the page alignment walk.
     max_nested_content: usize,
     nested_content: usize,
@@ -1416,8 +1471,12 @@ pub(crate) struct Walker<'w, 'p> {
     text: TextOverprint,
     /// The path being built.
     path: BuiltPath,
+    /// `W` or `W*` makes the path being built a clip once it is painted.
+    pending_clip: bool,
     /// How many states were saved when the content stream walked now began ([`Self::saves`]).
     stream_floor: (usize, usize),
+    /// How many levels of marked content were open when the content stream walked now began.
+    marked_floor: usize,
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
     text_inks: [RunInk; 2],
     /// The index in [`Scan::inks`] of each list of colorant names.
@@ -1697,23 +1756,11 @@ impl<'p> Walker<'_, 'p> {
         Some(levels)
     }
 
-    /// The form or image that [`Self::begin_xobject`] began in `levels` levels ends. The interpreter ends
-    /// one level with it. Those that its content leaves open beyond that one hide the art after it as
-    /// they did, up to their `EMC`, but that art goes to the layer of the art round the form.
+    /// The form or image that [`Self::begin_xobject`] began in `levels` levels ends, and its level with it.
     fn end_xobject(&mut self, levels: usize) {
-        if self.visible.len() <= levels {
-            return;
+        if self.visible.len() > levels {
+            self.end();
         }
-        self.end();
-        let round = levels.checked_sub(1);
-        let seen = round.and_then(|i| self.seen.get(i)).copied().unwrap_or(Seen { shows: true, prints: true });
-        let layer = round.and_then(|i| self.layers.get(i)).copied().flatten();
-        let route = round.and_then(|i| self.reopen.get(i)).and_then(|(_, route)| *route);
-        for (open, &on) in self.seen.iter_mut().skip(levels).zip(self.visible.iter().skip(levels)) {
-            *open = Seen { shows: seen.shows && on, prints: seen.prints && on };
-        }
-        self.layers.iter_mut().skip(levels).for_each(|open| *open = layer);
-        self.reopen.iter_mut().skip(levels).for_each(|open| open.1 = route);
     }
 
     /// The layer for a form or image of group `g` that is `seen` so, `None` to keep it on the layer of
@@ -1749,8 +1796,8 @@ impl<'p> Walker<'_, 'p> {
         self.end_past(levels);
     }
 
-    /// [`Self::reopen_hidden_form`]'s walk: `false` when the form could not be read whole.
-    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, mut text_mode: i64) -> bool {
+    /// Reads a hidden form and returns whether the walk read it whole.
+    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) -> bool {
         if depth >= MAX_DEPTH {
             return false;
         }
@@ -1764,6 +1811,11 @@ impl<'p> Walker<'_, 'p> {
         let dict = form.dict();
         let own = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let inner = Resources::from_scope(own, res.clone());
+        self.with_active_content(data, |walk, data| walk.hidden_form_ops(data, &inner, depth, text_mode)).unwrap_or(false)
+    }
+
+    /// Walks the operators of a hidden form and returns whether the walk completed.
+    fn hidden_form_ops(&mut self, data: &[u8], inner: &Resources<'p>, depth: u32, mut text_mode: i64) -> bool {
         // An `EMC` in the form never ends content tagged outside it.
         let levels = self.visible.len();
         // Each `q` saves the open frame count and the text rendering mode.
@@ -1773,7 +1825,7 @@ impl<'p> Walker<'_, 'p> {
         // `W` or `W*` makes the path being built a clip once it is painted.
         let mut clip = false;
         let mut text_clip = TextClip::default();
-        let mut iter = TypedIter::new(&data);
+        let mut iter = TypedIter::new(data);
         while let Some(op) = iter.next() {
             if self.reopen_unsafe {
                 return true;
@@ -1795,7 +1847,7 @@ impl<'p> Walker<'_, 'p> {
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     self.begin(true);
-                    if let Some((dict, id)) = marked_content_oc(bdc.1, &inner) {
+                    if let Some((dict, id)) = marked_content_oc(bdc.1, inner) {
                         // An all-on copy routes the tag to its first group, as `begin_tagged_content` does.
                         let layer_on = self.ocgs.routed_layer_visible(&dict, id, self.xref);
                         if let Some(layer_on) = layer_on {
@@ -1831,7 +1883,7 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
                     if let Some(s) = inner.get_x_object(x.0) {
-                        self.hidden_xobject(&s, &inner, depth, text_mode);
+                        self.hidden_xobject(&s, inner, depth, text_mode);
                     }
                 }
                 _ => {}
@@ -2003,8 +2055,9 @@ impl<'p> Walker<'_, 'p> {
         let k = self.out.paints.len();
         self.out.paints.push(on);
         self.out.texts.push(std::mem::take(&mut self.text));
-        self.inks_cut |= !self.out.paint_inks.set(k, s.inks[usize::from(stroke)]);
-        self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink));
+        let most = self.chunks.count(max_ink_changes());
+        self.inks_cut |= !self.out.paint_inks.set(k, s.inks[usize::from(stroke)], most);
+        self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink), most);
     }
 
     /// The interpreter shows text. An operator without a glyph (`() Tj`) draws nothing: its graphics
@@ -2146,7 +2199,7 @@ impl<'p> Walker<'_, 'p> {
         res: &Resources<'p>,
         depth: u32,
         images: &mut ScopedImageSpaces,
-        mut state: ImageState<'p>,
+        state: ImageState<'p>,
     ) -> Option<usize> {
         if depth >= MAX_DEPTH || self.nested_ops >= self.max_ops || self.nested_content >= self.max_nested_content {
             return None;
@@ -2158,15 +2211,24 @@ impl<'p> Walker<'_, 'p> {
             return None;
         }
         self.nested_content = self.nested_content.saturating_add(data.len());
+        let len = data.len();
+        // A bounded filtered decode may return a prefix at the limit.
+        let whole = len < remaining || stream.filters().is_empty();
+        let complete = self.with_active_content(data, |walk, data| walk.nested_image_ops(data, res, depth, images, state))?;
+        (whole && complete).then_some(len)
+    }
+
+    /// Follows nested artwork for image diagnostics and returns whether the walk completed.
+    fn nested_image_ops(&mut self, data: &[u8], res: &Resources<'p>, depth: u32, images: &mut ScopedImageSpaces, mut state: ImageState<'p>) -> bool {
         let mut saved = Vec::new();
         let mut skipped_saves = 0usize;
         let mut visibility = Vec::new();
         let mut has_path = false;
-        let mut iter = TypedIter::new(&data);
+        let mut iter = TypedIter::new(data);
         while let Some(op) = iter.next() {
             self.nested_ops += 1;
             if self.nested_ops > self.max_ops {
-                return None;
+                return false;
             }
             let (visible, reopened) = visibility.last().copied().unwrap_or((true, true));
             let sides = path_paint(&op, &mut has_path).unwrap_or_default();
@@ -2229,9 +2291,7 @@ impl<'p> Walker<'_, 'p> {
                 _ => {}
             }
         }
-        // A bounded filtered decode may return a prefix at the limit.
-        ((data.len() < remaining || stream.filters().is_empty()) && blank_tail(data.get(iter.committed()..).unwrap_or_default()))
-            .then_some(data.len())
+        blank_tail(data.get(iter.committed()..).unwrap_or_default())
     }
 
     fn nested_xobject_images(
@@ -2492,8 +2552,9 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn paint_image_mask(&mut self, dict: &Dict<'_>, mask: Option<MaskSelection>) {
-        // The interpreter discards the graphics-state mask for images with their own transparency.
-        if mask.is_some() && ![b"SMask".as_slice(), b"Mask", b"SMaskInData"].into_iter().any(|key| dict.contains_key(key)) {
+        // An `/SMask` or a stencil `/Mask` replaces the graphics-state mask; a color key does not. Opacity that
+        // `/SMaskInData` selects replaces it only when the data has some, which is not read here.
+        if mask.is_some() && ![b"SMask".as_slice(), b"Mask"].into_iter().any(|key| dict.get::<Stream<'_>>(key).is_some()) {
             self.paint_mask(mask);
         }
     }
@@ -2627,18 +2688,31 @@ impl<'p> Walker<'_, 'p> {
         {
             state.images.mask = mask;
         }
-        // The interpreter has one path for a page and its forms: a form starts without one, and
-        // what it leaves goes on after it.
-        self.path = BuiltPath::default();
-        let (mut clip, mut text_clip) = (false, TextClip::default());
+        // The path being built, the clip it is to make and the marked content stay in the content
+        // stream that began them: the interpreter drops or ends them where a form begins and ends.
+        self.discard_path();
+        let mut text_clip = TextClip::default();
         let own = self.saves();
         let floor = std::mem::replace(&mut self.stream_floor, own);
-        self.walk_ops(&mut iter, res, depth, &mut clip, &mut text_clip);
+        let levels = self.visible.len();
+        let marked_floor = std::mem::replace(&mut self.marked_floor, levels);
+        self.walk_ops(&mut iter, res, depth, &mut text_clip);
         self.stream_floor = floor;
+        self.marked_floor = marked_floor;
+        while self.visible.len() > levels {
+            self.end();
+        }
+        self.discard_path();
         if !blank_tail(data.get(iter.committed()..).unwrap_or_default()) {
             self.cut(Cut::Incomplete);
         }
         self.end_stream(saves);
+    }
+
+    /// Drop the path being built and the clip it is to make.
+    fn discard_path(&mut self) {
+        self.path = BuiltPath::default();
+        self.pending_clip = false;
     }
 
     /// Note why the walk stopped before the content's end. The first reason stays: what is left
@@ -2659,11 +2733,11 @@ impl<'p> Walker<'_, 'p> {
         let mut window = Vec::new();
         let limit = max_window();
         let mut exhausted = false;
-        let (mut clip, mut text_clip) = (false, TextClip::default());
+        let mut text_clip = TextClip::default();
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0, &mut clip, &mut text_clip);
+                self.walk_ops(&mut ops, resources, 0, &mut text_clip);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -2749,6 +2823,25 @@ impl<'p> Walker<'_, 'p> {
         self.follows_state() && clip.is_some_and(|c| c.width() <= 0.0 || c.height() <= 0.0)
     }
 
+    /// Checks room for owned decoded bytes held together and releases the charge when the walk returns.
+    fn with_active_content<T>(&mut self, data: Cow<'_, [u8]>, walk: impl FnOnce(&mut Self, &[u8]) -> T) -> Option<T> {
+        let enclosing = self.active_content;
+        let owned = match &data {
+            Cow::Owned(bytes) => bytes.len(),
+            Cow::Borrowed(_) => 0,
+        };
+        let active = enclosing.saturating_add(owned);
+        if self.room.as_mut().is_some_and(|[_, _, _, room]| room.check(active).is_err()) {
+            self.cut(Cut::Memory);
+            return None;
+        }
+        self.active_content = active;
+        let result = walk(self, &data);
+        drop(data);
+        self.active_content = enclosing;
+        Some(result)
+    }
+
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
             self.hidden_xobject(s, res, depth, self.state().images.text_mode);
@@ -2776,8 +2869,9 @@ impl<'p> Walker<'_, 'p> {
             return;
         };
         self.form_content = self.form_content.saturating_add(data.len());
-        if self.form_content > form_content_limit() {
-            self.cut(Cut::FormContent);
+        let most = self.chunks.count(form_content_limit());
+        if self.form_content > most {
+            self.cut(Cut::FormContent(most));
             return;
         }
         // Ordinary filtered form decoders may return a prefix at their limit.
@@ -2786,6 +2880,11 @@ impl<'p> Walker<'_, 'p> {
             self.cut(Cut::FormSize(self.max_form_bytes));
             return;
         }
+        let _ = self.with_active_content(data, |walk, data| walk.walk_decoded_form(data, d, res, depth));
+    }
+
+    /// Walks the form's operators in its resource scope and restores the enclosing state.
+    fn walk_decoded_form(&mut self, data: &[u8], d: &Dict<'p>, res: &Resources<'p>, depth: u32) {
         // A form with no resources uses the resources of the enclosing scope.
         let own = d.contains_key(b"Resources").then(|| d.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let inner = Resources::from_scope(own, res.clone());
@@ -2796,7 +2895,7 @@ impl<'p> Walker<'_, 'p> {
         }
         self.concat(form_matrix(d));
         self.open_state_frame(d.contains_key(b"Group"));
-        self.walk_form(data.as_ref(), &inner, d, depth + 1);
+        self.walk_form(data, &inner, d, depth + 1);
         self.restore();
         if let Some(levels) = levels {
             self.end_xobject(levels);
@@ -2814,33 +2913,44 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// Walk the operators of `iter`. `clip`: `W` or `W*` makes the path being built a clip once it is
-    /// painted.
-    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, clip: &mut bool, text_clip: &mut TextClip) {
+    /// Counts an operator `depth` forms deep: why the walk can't go on with it, if it can't.
+    fn count_op(&mut self, depth: u32) -> Option<Cut> {
+        self.ops += 1;
+        if self.ops > self.max_page_ops
+            && let Some(page) = self.unmeasured.take()
+        {
+            self.max_page_ops = page_ops_limit(&page, self.max_ops);
+        }
+        if self.ops > self.max_page_ops {
+            return Some(Cut::Operators(self.max_page_ops));
+        }
+        self.form_ops += usize::from(depth > 0);
+        if self.form_ops > self.max_ops {
+            return Some(Cut::FormOperators(self.max_ops));
+        }
+        let tags = self.chunks.count(max_tags());
+        if self.out.tags.len() >= tags {
+            return Some(Cut::Tags(tags));
+        }
+        let made = [self.ops, self.out.tags.len(), self.out.paint_inks.0.len().max(self.out.text_inks.0.len())];
+        let full = self
+            .room
+            .as_mut()
+            .is_some_and(|[ops, tags, inks, _]| [ops, tags, inks].into_iter().zip(made).any(|(room, made)| room.check(made).is_err()));
+        full.then_some(Cut::Memory)
+    }
+
+    /// Walk the operators of `iter`, which are `depth` forms deep.
+    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, text_clip: &mut TextClip) {
         while let Some(op) = iter.next() {
-            self.ops += 1;
-            if self.ops > self.max_page_ops
-                && let Some(page) = self.unmeasured.take()
-            {
-                self.max_page_ops = page_ops_limit(&page);
-            }
-            if self.ops > self.max_page_ops {
-                self.cut(Cut::Operators(self.max_page_ops));
-                return;
-            }
-            self.form_ops += usize::from(depth > 0);
-            if self.form_ops > self.max_ops {
-                self.cut(Cut::FormOperators(self.max_ops));
-                return;
-            }
-            if self.out.tags.len() >= MAX_TAGS {
-                self.cut(Cut::Tags);
+            if let Some(why) = self.count_op(depth) {
+                self.cut(why);
                 return;
             }
             let strokes = self.path.follow(&op, self.states.last().is_some_and(|s| s.round_caps));
             if let Some(sides) = path_paint(&op, &mut self.path.begun) {
                 self.follow_path_paint(sides, res);
-                let clips = std::mem::take(clip);
+                let clips = std::mem::take(&mut self.pending_clip);
                 self.clip_to_path(clips);
                 // The interpreter sets no clip for an empty path.
                 if clips && self.path.ended.is_some() {
@@ -2869,13 +2979,14 @@ impl<'p> Walker<'_, 'p> {
                     self.begin(true);
                     self.out.tags.push((Mark::Tag(tag_key(bmc.0.as_ref())), None));
                 }
-                TypedInstruction::EndMarkedContent(_) => self.end(),
+                // The interpreter ignores an `EMC` without a sequence in its own content stream.
+                TypedInstruction::EndMarkedContent(_) if self.visible.len() > self.marked_floor => self.end(),
                 TypedInstruction::DashPattern(_) | TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
                     if let Some(state) = self.states.last_mut() {
                         state.variable_storage = true;
                     }
                     if !matches!(op, TypedInstruction::DashPattern(_)) {
-                        *clip = true;
+                        self.pending_clip = true;
                     }
                 }
                 TypedInstruction::TextRenderingMode(mode) => {
@@ -3297,15 +3408,16 @@ fn embeds_glyphs(f: &Dict<'_>) -> bool {
 
 /// Walk `page` as the interpreter will: `all_on` when [`all_on`] turned every group on. Fonts
 /// found are noted in `fonts` (their cache key → base font name, and whether the file carries its
-/// glyphs).
+/// glyphs). The limits of the walk hold for each of the file's `chunks`.
 pub(crate) fn scan_page<'p>(
     page: &Page<'p>,
     ocgs: &mut Ocgs,
     all_on: bool,
     fonts: &mut FontNames,
     max_form_bytes: usize,
+    chunks: Chunks,
 ) -> Result<Scan<'p>, PdfError> {
-    let walked = walk_page(page, ocgs, all_on, false, fonts, max_form_bytes);
+    let walked = walk_page(page, ocgs, all_on, false, fonts, max_form_bytes, chunks);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
     let mut scan = walked.out;
@@ -3327,7 +3439,7 @@ thread_local! {
     pub(crate) static FORM_CONTENT_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The bytes of form content a page's scan walks before it refuses the page.
+/// The bytes of form content a page's scan walks before it refuses the page, for each chunk of the file.
 pub fn form_content_limit() -> usize {
     #[cfg(test)]
     if let Some(limit) = TEST_FORM_CONTENT_LIMIT.get() {
@@ -3345,7 +3457,12 @@ pub(crate) fn walk_page<'w, 'p>(
     check_reopen: bool,
     fonts: &'w mut FontNames,
     max_form_bytes: usize,
+    chunks: Chunks,
 ) -> Walker<'w, 'p> {
+    #[cfg(not(test))]
+    let max_nested_content = MAX_FORM_CONTENT;
+    #[cfg(test)]
+    let max_nested_content = TEST_MAX_NESTED_CONTENT.get();
     let off = if all_on { HashSet::new() } else { ocgs.off.clone() };
     let mut w = Walker {
         ocgs,
@@ -3365,16 +3482,23 @@ pub(crate) fn walk_page<'w, 'p>(
         layer_begins: false,
         layer_tag: 0,
         ops: 0,
-        max_page_ops: max_ops(),
+        max_page_ops: chunks.count(max_ops()),
+        room: (chunks != Chunks::default()).then(|| {
+            [
+                Room::new(max_ops(), OP_MEMORY),
+                Room::new(max_tags(), TAG_MEMORY),
+                Room::new(max_ink_changes(), 2 * INK_MEMORY),
+                Room::new(form_content_limit(), 1),
+            ]
+        }),
+        chunks,
         unmeasured: Some(page.raw().clone()),
         form_ops: 0,
-        max_ops: max_ops(),
+        max_ops: chunks.count(max_ops()),
         max_form_bytes,
         form_content: 0,
-        #[cfg(not(test))]
-        max_nested_content: MAX_FORM_CONTENT,
-        #[cfg(test)]
-        max_nested_content: TEST_MAX_NESTED_CONTENT.get(),
+        active_content: 0,
+        max_nested_content: chunks.count(max_nested_content),
         nested_content: 0,
         nested_ops: 0,
         nested_image_notes: 0,
@@ -3392,14 +3516,23 @@ pub(crate) fn walk_page<'w, 'p>(
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
         path: BuiltPath::default(),
+        pending_clip: false,
         stream_floor: (0, 0),
+        marked_floor: 0,
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,
     };
     w.page(page);
     w.out.has_transfer_images |= w.transfer_seen && w.transfer_restore_uncertain;
-    w.inks_cut |= !w.out.text_inks.set(w.out.paints.len(), w.text_inks.map(RunInk::ink));
+    w.inks_cut |= !w.out.text_inks.set(w.out.paints.len(), w.text_inks.map(RunInk::ink), chunks.count(max_ink_changes()));
+    let changes = w.out.paint_inks.0.len().max(w.out.text_inks.0.len());
+    if w.out.cut.is_none()
+        && let Some([_, _, room, _]) = &mut w.room
+        && room.check(changes).is_err()
+    {
+        w.cut(Cut::Memory);
+    }
     if w.inks_cut {
         w.out.inks.clear();
     }
@@ -3408,9 +3541,9 @@ pub(crate) fn walk_page<'w, 'p>(
 }
 
 /// Would reopening change visibility that the builder cannot retain through layer routing?
-pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, max_form_bytes: usize) -> Result<bool, PdfError> {
+pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, max_form_bytes: usize, chunks: Chunks) -> Result<bool, PdfError> {
     let mut fonts = HashMap::new();
-    let walk = walk_page(page, ocgs, false, true, &mut fonts, max_form_bytes);
+    let walk = walk_page(page, ocgs, false, true, &mut fonts, max_form_bytes, chunks);
     walk.out.cut.map_or(Ok(walk.reopen_unsafe), |why| Err(why.error()))
 }
 
@@ -3460,4 +3593,40 @@ fn trailer_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_FORM_CONTENT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::source::with_free;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// The page keeps ink changes past one chunk's limit only when there is free memory for them.
+    #[test]
+    fn ink_changes_past_one_chunk_need_memory() {
+        let content = "/Spot cs 1 scn 10 10 10 10 re f /DeviceGray cs 0 sc 30 10 10 10 re f /Spot cs 1 scn 50 10 10 10 re f";
+        let resources = "/ColorSpace << /Spot [/Separation /Harbor /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>";
+        let page = PdfPage { resources: resources.into(), ..PdfPage::new(100.0, 100.0, content) };
+        let pdf = Pdf::new(std::sync::Arc::new(pdf_with(&[page], &[], None))).unwrap();
+        let read = |chunks, free| {
+            with_free(Some(free), None, || {
+                scan_page(
+                    &pdf.pages()[0],
+                    &mut Ocgs::read(&pdf),
+                    false,
+                    &mut FontNames::new(),
+                    pdf.decode_limits().max_decoded_stream(),
+                    Chunks::of(chunks, 1),
+                )
+                .map(|scan| scan.ink(Walked::Path(2), false, false).map(|names| names.to_vec()))
+                .map_err(|why| why.to_string())
+            })
+        };
+        let old = TEST_MAX_INK_CHANGES.replace(2);
+        let (single, enough, short) = (read(1, 1 << 40), read(2, 1 << 40), read(2, 0));
+        TEST_MAX_INK_CHANGES.set(old);
+        assert_eq!(single, Ok(None));
+        assert_eq!(enough, Ok(Some(vec![String::from("Harbor")])));
+        assert!(short.unwrap_err().contains("not enough memory"));
+    }
 }

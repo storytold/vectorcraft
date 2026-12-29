@@ -8,6 +8,10 @@
 //! read ([`crate::cancel::progress`], as [`READ_STEP`]). A reader ends with [`Source::finish`], which
 //! fails when the file was changed, replaced or removed since it was opened: what was read may then
 //! mix two versions of it.
+//!
+//! Readers can use [`Chunks`] to scale selected limits by chunk count. Format-specific and
+//! whole-file limits still apply. [`need_memory`] and [`need_disk`] check available room, and [`Room`]
+//! checks it while what a file makes is counted.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -17,8 +21,13 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cancel;
 
+mod chunks;
 mod detached;
 
+pub use chunks::{Chunks, Room, SPARE_MEMORY, follow_free_memory, free_memory, need_disk, need_memory};
+#[cfg(any(test, feature = "image-room"))]
+#[doc(hidden)]
+pub use chunks::{with_art_chunk, with_free};
 pub use detached::DetachedReader;
 
 /// The bytes at the start of a file on disk that [`Source::head`] gives, which tell its format.
@@ -42,6 +51,8 @@ pub enum SourceError {
     Changed,
     /// There is not enough memory for the bytes asked for.
     Memory,
+    /// There is not enough free disk space for what the read keeps in a temporary file.
+    Disk,
     /// The system can't read the file.
     Io(io::Error),
 }
@@ -52,6 +63,7 @@ impl std::fmt::Display for SourceError {
             Self::Cancelled => cancel::Cancelled.fmt(f),
             Self::Changed => f.write_str("the file was changed or removed while it was read: open it again"),
             Self::Memory => f.write_str("there isn't enough memory to read the file"),
+            Self::Disk => f.write_str("there isn't enough free disk space to read the file"),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -74,6 +86,7 @@ impl From<io::Error> for SourceError {
 
 /// What tells one version of a file from another. The time its metadata changed is left out: a file
 /// manager writes to that of a file it opens (its tags, when it was last used) and leaves the contents.
+/// So an edit in place that keeps the length and puts the modification time back is not noticed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Version {
     len: u64,
@@ -102,37 +115,63 @@ impl Version {
 /// A regular file on disk, opened to be read in parts.
 #[derive(Debug)]
 pub struct OpenFile {
-    file: File,
+    /// The open file, shared with what [`Self::again`] and [`Self::detached`] give: reading it again takes no
+    /// other handle of the system, so it can't fail for want of one.
+    file: Arc<File>,
+    /// Where it was opened.
     path: PathBuf,
+    /// Whether it has to stay there while it is read ([`Self::again_without_path`]).
+    in_place: bool,
     /// The file as it was when it was opened.
     version: Version,
     /// Its first [`HEAD`] bytes, or all of it when it is shorter.
     head: Vec<u8>,
     /// All of it, once a reader asked for that.
     whole: OnceLock<Arc<Vec<u8>>>,
+    read: Arc<Reads>,
+}
+
+/// What the reads of an open file came to, those of its detached readers included.
+#[derive(Debug, Default)]
+struct Reads {
     /// The bytes read so far, for the progress.
-    read: Arc<AtomicU64>,
+    bytes: AtomicU64,
+    /// The first error that the system gave for a read, which [`Source::finish`] gives again.
+    failed: OnceLock<(io::ErrorKind, String)>,
 }
 
 impl OpenFile {
     /// Opens the file at `path` and reads its first bytes. A folder, a pipe or a device is an error.
     pub fn open(path: &Path) -> Result<Self, SourceError> {
-        let not_a_file = || SourceError::Io(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        Self::open_as(path, None)
+    }
+
+    /// [`Self::open`], and nothing is read of a file that is not of `version`, when one is given.
+    fn open_as(path: &Path, expected: Option<Version>) -> Result<Self, SourceError> {
         // Asked first: opening a pipe waits for its other end.
         if !std::fs::metadata(path)?.is_file() {
-            return Err(not_a_file());
+            return Err(if expected.is_some() { SourceError::Changed } else { io::Error::new(io::ErrorKind::InvalidInput, "not a file").into() });
         }
         let file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(not_a_file());
+            return Err(SourceError::Changed);
         }
         let version = Version::of(&meta);
-        let mut open = Self { file, path: path.to_owned(), version, head: Vec::new(), whole: OnceLock::new(), read: Arc::default() };
+        if expected.is_some_and(|expected| expected != version) {
+            return Err(SourceError::Changed);
+        }
+        let (head, whole, read) = (Vec::new(), OnceLock::new(), Arc::default());
+        let mut open = Self { file: Arc::new(file), path: path.to_owned(), in_place: true, version, head, whole, read };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
         Ok(open)
+    }
+
+    /// The open file, for what the system says of it.
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     /// Its size when it was opened.
@@ -157,15 +196,27 @@ impl OpenFile {
 
     /// The same version of the file, to keep for another read. A change made since this one was opened
     /// is an error of that read.
-    pub fn again(&self) -> io::Result<Self> {
-        Ok(Self {
-            file: self.file.try_clone()?,
+    pub fn again(&self) -> Self {
+        Self {
+            file: Arc::clone(&self.file),
             path: self.path.clone(),
+            in_place: self.in_place,
             version: self.version,
             head: self.head.clone(),
             whole: OnceLock::new(),
             read: Arc::default(),
-        })
+        }
+    }
+
+    /// [`Self::again`] for a read that goes on when the file is removed from its path, or another one takes
+    /// its place there: the bytes are still those of the open file. A change of those bytes is an error.
+    pub fn again_without_path(&self) -> Self {
+        Self { in_place: false, ..self.again() }
+    }
+
+    /// What it takes to open the same version of the file later, without keeping it open until then.
+    pub fn to_reopen(&self) -> ClosedFile {
+        ClosedFile { path: self.path.clone(), version: self.version }
     }
 
     /// Fills `out` with the bytes at `at`, all of which were there when the file was opened.
@@ -174,11 +225,14 @@ impl OpenFile {
             cancel::check()?;
             read_exact_at(&self.file, part, at).map_err(|e| match e.kind() {
                 io::ErrorKind::UnexpectedEof => SourceError::Changed,
-                _ => SourceError::Io(e),
+                kind => {
+                    self.read.failed.get_or_init(|| (kind, e.to_string()));
+                    SourceError::Io(e)
+                }
             })?;
             let n = part.len() as u64;
             at += n;
-            let before = self.read.fetch_add(n, Ordering::Relaxed);
+            let before = self.read.bytes.fetch_add(n, Ordering::Relaxed);
             let read = before.saturating_add(n);
             if before / REPORT != read / REPORT || read >= self.len() {
                 // Bytes read twice don't take the count past the file.
@@ -199,9 +253,10 @@ impl OpenFile {
         Ok(out)
     }
 
-    /// All of it. A second call gives the same buffer.
+    /// All of it. A second call gives the same buffer, or an error when the file changed since.
     fn whole(&self) -> Result<&Arc<Vec<u8>>, SourceError> {
         if let Some(whole) = self.whole.get() {
+            self.unchanged()?;
             return Ok(whole);
         }
         let read = Arc::new(self.read_vec(0, self.len())?);
@@ -209,11 +264,45 @@ impl OpenFile {
         Ok(self.whole.get_or_init(|| read))
     }
 
-    /// Fails unless the open file and the one at its path still are what was opened.
+    /// Fails unless the open file and the one at its path, if it has to stay there, still are what was opened.
     fn unchanged(&self) -> Result<(), SourceError> {
         cancel::check()?;
         let same = |meta: io::Result<Metadata>| meta.is_ok_and(|meta| Version::of(&meta) == self.version);
-        if same(self.file.metadata()) && same(std::fs::metadata(&self.path)) { Ok(()) } else { Err(SourceError::Changed) }
+        let in_place = || !self.in_place || same(std::fs::metadata(&self.path));
+        if same(self.file.metadata()) && in_place() { Ok(()) } else { Err(SourceError::Changed) }
+    }
+}
+
+/// One version of a file on disk that is not open ([`OpenFile::to_reopen`]).
+#[derive(Clone, Debug)]
+pub struct ClosedFile {
+    path: PathBuf,
+    version: Version,
+}
+
+impl ClosedFile {
+    /// Whether the open file has the same recorded version, regardless of its path.
+    pub fn is_version_of(&self, file: &OpenFile) -> bool {
+        self.version == file.version
+    }
+
+    /// Its size when it was first opened.
+    pub fn len(&self) -> u64 {
+        self.version.len
+    }
+
+    /// Whether it had no bytes when it was first opened.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Opens it again. A file that was changed, replaced or removed meanwhile is [`SourceError::Changed`],
+    /// and nothing is read of it.
+    pub fn open(&self) -> Result<OpenFile, SourceError> {
+        match OpenFile::open_as(&self.path, Some(self.version)) {
+            Err(SourceError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err(SourceError::Changed),
+            opened => opened,
+        }
     }
 }
 
@@ -311,14 +400,18 @@ impl<'a> Source<'a> {
         SourceReader { source: self, at }
     }
 
-    /// Checks whether the file changed during the read and reports final progress.
-    /// Call this after decoding, even if decoding fails.
+    /// Checks whether the file changed or a read of it failed, reports final progress, and checks for a
+    /// cancel that came with that report. Call this after decoding, even if decoding fails.
     pub fn finish(self) -> Result<(), SourceError> {
         match self {
             Self::File(file) => {
                 file.unchanged()?;
+                if let Some((kind, why)) = file.read.failed.get() {
+                    return Err(SourceError::Io(io::Error::new(*kind, why.as_str())));
+                }
                 // The parts that the reader left out don't keep the progress short of the end.
                 cancel::progress(file.len(), file.len(), READ_STEP);
+                cancel::check()?;
                 Ok(())
             }
             Self::Borrowed(_) | Self::Shared(_) => Ok(()),
@@ -390,7 +483,7 @@ mod tests {
         assert!(!open.is_held_whole(), "read in parts only");
         assert_eq!(file.whole().unwrap().head(), bytes);
         assert!(open.is_held_whole());
-        let again = open.again().unwrap();
+        let again = open.again();
         assert!(!again.is_held_whole(), "the file to read again holds its first bytes only");
         assert_eq!(Source::File(&again).read_at(0, end).unwrap().as_deref(), Some(bytes.as_slice()));
         Source::File(&again).finish().unwrap();
@@ -401,7 +494,7 @@ mod tests {
     #[test]
     fn a_file_changed_replaced_or_removed_while_it_is_read_is_an_error() {
         type Change = fn(&Path);
-        let changes: [(&str, Change); 4] = [
+        let changes: [(&str, Change); 5] = [
             ("cut short", |p| File::options().write(true).open(p).unwrap().set_len(HEAD as u64).unwrap()),
             ("longer", |p| File::options().write(true).open(p).unwrap().set_len(1 << 20).unwrap()),
             ("replaced", |p| {
@@ -410,15 +503,30 @@ mod tests {
                 std::fs::rename(&new, p).unwrap();
             }),
             ("removed", |p| std::fs::remove_file(p).unwrap()),
+            ("replaced with a directory", |p| {
+                std::fs::remove_file(p).unwrap();
+                std::fs::create_dir(p).unwrap();
+            }),
         ];
         for (what, change) in changes {
             let (_dir, path, _) = file_of(HEAD * 2);
             let open = OpenFile::open(&path).unwrap();
             Source::File(&open).finish().unwrap();
+            let detached = open.again_without_path();
+            let held = open.again();
+            assert!([&detached, &held].iter().all(|again| std::ptr::eq(again.file(), open.file())), "{what}: no other handle is opened");
+            assert_eq!(Source::File(&held).whole().unwrap().len(), open.len(), "{what}: held whole before");
+            assert_eq!(open.to_reopen().open().unwrap().head(), open.head(), "{what}: opened again before");
             change(&path);
+            // Without its path, only a change of its own bytes counts.
+            let own = matches!(what, "cut short" | "longer");
+            assert_eq!(matches!(Source::File(&detached).finish(), Err(SourceError::Changed)), own, "{what}: detached");
+            assert_eq!(Source::File(&detached).whole().is_ok(), !own, "{what}: detached, read whole");
             assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)), "{what}");
-            assert!(matches!(Source::File(&open.again().unwrap()).finish(), Err(SourceError::Changed)), "{what}: read again");
+            assert!(matches!(Source::File(&open.again()).finish(), Err(SourceError::Changed)), "{what}: read again");
             assert!(matches!(Source::File(&open).whole(), Err(SourceError::Changed)), "{what}: read whole");
+            assert!(matches!(Source::File(&held).whole(), Err(SourceError::Changed)), "{what}: what is held is of the old version");
+            assert!(matches!(open.to_reopen().open(), Err(SourceError::Changed)), "{what}: opened again");
         }
         // Bytes that are gone are never made up.
         let (_dir, path, _) = file_of(HEAD * 2);
@@ -501,6 +609,42 @@ mod tests {
         cancel::scope(&cancel::CancelToken::new(), Some(sink), || Source::File(&open).finish()).unwrap();
         let end = bytes.len() as u64;
         assert_eq!(last.get(), (end, end));
+    }
+
+    #[test]
+    fn a_cancel_at_the_final_report_cancels_the_read() {
+        let (_dir, path, _) = file_of(HEAD * 2);
+        let open = OpenFile::open(&path).unwrap();
+        let token = cancel::CancelToken::new();
+        let raised = token.clone();
+        let sink: cancel::ProgressSink = Rc::new(move |_, _, _| raised.cancel());
+        let finished = cancel::scope(&token, Some(sink), || Source::File(&open).finish());
+        assert!(matches!(finished, Err(SourceError::Cancelled)), "{finished:?}");
+    }
+
+    /// A reader can take a failed read for a damaged file and read the file another way. The error is
+    /// still that of the whole read, also when later reads succeed.
+    #[test]
+    fn a_read_that_failed_is_the_error_of_the_file() {
+        for detached in [false, true] {
+            let (_dir, path, bytes) = file_of(HEAD * 2);
+            let end = bytes.len() as u64;
+            let mut open = OpenFile::open(&path).unwrap();
+            // Nothing can be read through a handle that only writes.
+            let readable = std::mem::replace(&mut open.file, Arc::new(File::options().append(true).open(&path).unwrap()));
+            let read = if detached {
+                open.detached().read(&mut [0; 9]).map(drop).map_err(SourceError::from)
+            } else {
+                Source::File(&open).read_at(0, end).map(drop)
+            };
+            let Err(SourceError::Io(why)) = read else { panic!("detached {detached}: {read:?}") };
+            open.file = readable;
+            assert_eq!(Source::File(&open).read_at(0, end).unwrap(), Some(bytes), "detached {detached}");
+            let finished = Source::File(&open).finish();
+            let Err(SourceError::Io(kept)) = finished else { panic!("detached {detached}: {finished:?}") };
+            assert_eq!((kept.kind(), kept.to_string()), (why.kind(), why.to_string()), "detached {detached}");
+            assert!(Source::File(&open.again()).finish().is_ok(), "detached {detached}: another read of the file");
+        }
     }
 
     #[test]

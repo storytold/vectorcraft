@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cms::Model;
+use crate::gradient::TintSource;
 use crate::{Color, Gradient, GradientKind, GradientStop, Paint};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15,6 +16,40 @@ pub struct Swatch {
     /// Spot colour (prints on its own plate).
     #[serde(default)]
     pub spot: bool,
+}
+
+/// What colors linked to a global or spot swatch show: the swatch's color at 100%, and its tints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InkColor {
+    /// The color at 100%.
+    pub color: Color,
+    /// The RGB color that the tints below 100% are mixed from ([`TintSource::ink`]); `None` when they
+    /// are tints of `color`.
+    pub tints: Option<Color>,
+}
+
+impl InkColor {
+    /// The color at `tint` (0..1).
+    pub fn tinted(&self, tint: f32) -> Color {
+        self.tints.filter(|_| tint < 1.0).unwrap_or(self.color).tinted(tint)
+    }
+    /// The [`TintSource`] of a gradient stop at `tint`, if the ink has one.
+    pub fn source(&self, tint: f32) -> Option<TintSource> {
+        self.tints.map(|ink| TintSource { shown: self.tinted(tint), ink })
+    }
+    /// The [`TintSource`] of `stop`, a gradient stop linked to the ink: [`Self::source`] at its tint, or
+    /// the one the stop has while that is the ink's own color, as when a file gives an ink only in tints
+    /// of an RGB color. `None` when the stop has another color than the ink at its tint.
+    pub fn stop_source(&self, stop: &GradientStop) -> Option<TintSource> {
+        self.source(stop.tint).or(stop.tints.filter(|t| t.ink == self.color)).filter(|t| t.shown == stop.color)
+    }
+}
+
+/// An ink whose tints are mixed from its own color.
+impl From<Color> for InkColor {
+    fn from(color: Color) -> Self {
+        Self { color, tints: None }
+    }
 }
 
 /// The name of the built-in Registration swatch ([`registration`]).
@@ -156,6 +191,23 @@ fn base_swatches() -> (Vec<Swatch>, Vec<SwatchGroup>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop takes the source of its ink's tints, or keeps its own where the ink is that very color.
+    #[test]
+    fn a_stop_has_the_tint_source_of_its_ink() {
+        let (cmyk, rgb) = (Color::cmyk(0.2, 0.9, 0.4, 0.1), Color::rgb(0.9, 0.1, 0.5));
+        let half = rgb.tinted(0.5);
+        let mut stop = GradientStop::new(0.0, half);
+        stop.set_color(half, Some(("Ink".into(), 0.5)));
+        let source = Some(TintSource { shown: half, ink: rgb });
+        assert_eq!(InkColor { color: cmyk, tints: Some(rgb) }.stop_source(&stop), source);
+        assert_eq!(InkColor::from(rgb).stop_source(&stop), None);
+        stop.tints = source;
+        assert_eq!(InkColor::from(rgb).stop_source(&stop), source, "the ink's own color");
+        assert_eq!(InkColor::from(cmyk).stop_source(&stop), None, "another ink");
+        stop.color = Color::WHITE;
+        assert_eq!(InkColor { color: cmyk, tints: Some(rgb) }.stop_source(&stop), None, "another color");
+    }
 
     #[test]
     fn defaults_start_with_none() {

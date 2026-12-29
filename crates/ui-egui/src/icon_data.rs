@@ -3,7 +3,7 @@
 
 /// The Selection and Direct Selection arrows' fill, painted black or white under their outline.
 pub const DC_ARROW_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-arrow-fill.svg");
-/// The fill of the arrow in `dc-shared-points`.
+/// The fill of the arrow and the front square in `dc-shared-points`.
 pub const DC_SHARED_POINTS_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-shared-points-fill.svg");
 
 /// VectorCraft's own `dc-*` icons, drawn with 1.5-unit strokes in a 24-unit view box.
@@ -90,6 +90,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-fill-area", include_bytes!("../../../assets/icons/dc-fill-area.svg")),
     ("dc-fill-none", include_bytes!("../../../assets/icons/dc-fill-none.svg")),
     ("dc-filter", include_bytes!("../../../assets/icons/dc-filter.svg")),
+    ("dc-find-replace-art", include_bytes!("../../../assets/icons/dc-find-replace-art.svg")),
     ("dc-flare", include_bytes!("../../../assets/icons/dc-flare.svg")),
     ("dc-flip-columns-left-right", include_bytes!("../../../assets/icons/dc-flip-columns-left-right.svg")),
     ("dc-flip-columns-top-bottom", include_bytes!("../../../assets/icons/dc-flip-columns-top-bottom.svg")),

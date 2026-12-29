@@ -588,6 +588,7 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
 pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
+    let sc = Scaling { start_corner_axes: true, ..sc };
     if objects {
         n.transform(xf, sc);
         return super::pixelgrid::keep_pixel_aligned(n, sc);
@@ -675,6 +676,7 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
+    let sc = Scaling { start_corner_axes: true, ..sc };
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
         n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
@@ -684,6 +686,50 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
         }
     }
     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
+}
+
+/// Returns the subset of `ids` whose nodes currently do not fall completely outside `doc.drawing_area()`.
+pub(crate) fn on_drawing_area(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    if doc.canvas.is_infinite() || ids.is_empty() {
+        return Vec::new();
+    }
+    let da = doc.drawing_area();
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    if ids.len() == 1 {
+        let id = ids[0];
+        return doc.node(id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref())).then_some(id).into_iter().collect();
+    }
+    let paths = doc.index_paths(ids.iter().copied());
+    ids.iter()
+        .copied()
+        .filter(|id| paths.get(id).and_then(|p| node_arc(doc, p)).is_some_and(|n| !Document::node_falls_off_rect(&n, da, symbols.as_ref())))
+        .collect()
+}
+
+/// Rejects an edit when any node that started on the drawing area (`before`) now falls completely outside it.
+pub(crate) fn ensure_stayed_on_drawing_area(doc: &Document, before: &[NodeId]) -> Result<()> {
+    if doc.canvas.is_infinite() || before.is_empty() {
+        return Ok(());
+    }
+    let da = doc.drawing_area();
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    if before.len() == 1 {
+        if let Some(n) = doc.node(before[0])
+            && Document::node_falls_off_rect(n, da, symbols.as_ref())
+        {
+            return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+        }
+        return Ok(());
+    }
+    let paths = doc.index_paths(before.iter().copied());
+    for id in before {
+        if let Some(n) = paths.get(id).and_then(|p| node_arc(doc, p))
+            && Document::node_falls_off_rect(&n, da, symbols.as_ref())
+        {
+            return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+        }
+    }
+    Ok(())
 }
 
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
@@ -934,8 +980,25 @@ fn apply_transform_moving_guides(
             let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
             let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
             let frame_for = |id: &NodeId| frames.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(Affine::IDENTITY);
+            let check_da = objects && !d.canvas.is_infinite();
+            let da = d.drawing_area();
+            let has_symbols = check_da && !d.symbols.is_empty();
+            // Capture pre-move on-area membership via `paths` (zero id lookups) before mutating nodes.
+            let mut on_area_before: Vec<NodeId> = if has_symbols {
+                let symbols = d.symbol_boxes();
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| paths.get(id).and_then(|p| node_arc(d, p)).is_some_and(|n| !Document::node_falls_off_rect(&n, da, Some(&symbols))))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for id in &targets {
                 let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
+                if check_da && !has_symbols && !Document::node_falls_off_rect(n, da, None) {
+                    on_area_before.push(*id);
+                }
                 let frame = frame_for(id);
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
@@ -968,6 +1031,16 @@ fn apply_transform_moving_guides(
                         } else {
                             super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame)
                         };
+                    }
+                }
+                if !on_area_before.is_empty() {
+                    let symbols = has_symbols.then(|| d.symbol_boxes());
+                    for id in &on_area_before {
+                        if let Some(n) = paths.get(id).and_then(|p| node_arc(d, p))
+                            && Document::node_falls_off_rect(&n, da, symbols.as_ref())
+                        {
+                            return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+                        }
                     }
                 }
                 // Moving all of the tile art moves the tile as far.
@@ -1252,27 +1325,35 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 
 pub(crate) use vectorcraft_tools::nudge_step;
 
-/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
-/// guides selected with either), else the selected ruler guides move by [`nudge_step`] in the arrow's
-/// direction, in one undo step.
-pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
+/// Returns the page offsets for art and anchors, then for ruler guides, with y down.
+/// Uses the keyboard increment and constrain angle unless `gridDelta` gives the offsets.
+/// Returns an error for a nonnumeric `dx` or `dy`, a non-boolean `big` or `fine`,
+/// or a `gridDelta` other than an array of two finite numbers.
+pub fn nudge_distance(prefs: &crate::Prefs, p: &Value) -> Result<(Vec2, Vec2)> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
-    check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
-    check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
-    let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
-    let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
+    check_switches(p, &["big", "fine"], "object.nudge")?;
     // The canvas records its resolved grid displacement so actions replay the move independently
     // of the current snapping preference and Transform panel reference point. It is an offset on the
     // page, which guides and art both move by.
-    let ((dx, dy), (gx, gy)) = if crate::cmd::given(p, "gridDelta").is_some() {
+    if crate::cmd::given(p, "gridDelta").is_some() {
         let delta = point_param(p, "gridDelta")
             .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
             .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
-        ((delta.x, delta.y), (delta.x, delta.y))
-    } else {
-        // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-        (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
-    };
+        return Ok((delta.to_vec2(), delta.to_vec2()));
+    }
+    let k = nudge_step(prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
+    let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
+    // Guides keep to the page's axes; art and anchors move along the constrain angle's.
+    let (ax, ay) = along_constrain_angle(dx, dy, prefs.constrain_angle);
+    Ok((Vec2::new(ax, ay), Vec2::new(dx, dy)))
+}
+
+/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
+/// guides selected with either), else the selected ruler guides move by [`nudge_distance`], in one undo step.
+pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
+    check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
+    check_switches(p, &["interpolate"], "object.nudge")?;
+    let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(&s.prefs, p)?;
     let objects = transforms_objects(p);
     let with = p.get("with").is_some_and(|v| !v.is_null());
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
@@ -1457,6 +1538,28 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
     Ok(if flat < SHEAR_ANGLE_TOLERANCE || 180.0 - flat < SHEAR_ANGLE_TOLERANCE { 0.0 } else { angle.to_radians().tan() })
 }
 
+/// The shear `object.shear` applies for its `axis` param and the slant `t` ([`shear_tangent`]): along a named axis
+/// (`"horizontal"`, the default, or `"vertical"`), or along a line on the page at an angle in degrees from -359 to 359,
+/// counter-clockwise from horizontal. Any other axis is an error.
+pub fn shear_matrix(axis: Option<&Value>, t: f64) -> std::result::Result<Affine, String> {
+    let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
+    match axis {
+        None | Some(Value::Null) => Ok(horizontal),
+        Some(Value::String(a)) if a == "horizontal" => Ok(horizontal),
+        Some(Value::String(a)) if a == "vertical" => Ok(Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0])),
+        Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
+            // y is down, so the page's counter-clockwise angle turns the other way on screen.
+            let turn = craft_geom::rotate_deg(-n.as_f64().unwrap_or(0.0));
+            Ok(turn * horizontal * turn.inverse())
+        }
+        Some(v) => {
+            let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            let range = format!("from -{SHEAR_AXIS_MAX} to {SHEAR_AXIS_MAX}");
+            Err(format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`"))
+        }
+    }
+}
+
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     if !p.is_object() {
         return Err(bad("object.shear", "params must be an object"));
@@ -1475,23 +1578,7 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     if s.depth == s.note_depth {
         s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
     }
-    let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
-    // A named axis, or a line on the page at an angle in degrees, counter-clockwise from horizontal.
-    let m = match p.get("axis") {
-        None | Some(Value::Null) => horizontal,
-        Some(Value::String(a)) if a == "horizontal" => horizontal,
-        Some(Value::String(a)) if a == "vertical" => Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0]),
-        Some(Value::Number(n)) if n.as_f64().is_some_and(|a| (-SHEAR_AXIS_MAX..=SHEAR_AXIS_MAX).contains(&a)) => {
-            // y is down, so the page's counter-clockwise angle turns the other way on screen.
-            let r = -n.as_f64().unwrap_or(0.0).to_radians();
-            Affine::rotate(r) * horizontal * Affine::rotate(-r)
-        }
-        Some(v) => {
-            let given = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-            let range = format!("from -{SHEAR_AXIS_MAX} to {SHEAR_AXIS_MAX}");
-            return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
-        }
-    };
+    let m = shear_matrix(p.get("axis"), t).map_err(|e| bad("object.shear", e))?;
     // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
     // recorded in the journal, and a saved step without it (recorded before shears kept the
     // angles) replays with the old tracking, so a later absolute rotation turns as far as when

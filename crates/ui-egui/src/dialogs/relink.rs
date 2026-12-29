@@ -3,15 +3,16 @@
 //! object linked to the same files, and Missing Links from This Folder the selected ones and then
 //! every other missing link whose file name is in the new file's folder. Each Link Separately asks
 //! for a file for each link in turn, one OK each, and relinks them all at the last one. Every
-//! choice is one `links.relink` call: one undo step.
+//! choice is one `links.relink` call: one undo step. Rows with the same name show the folders of their files.
 //!
-//! Fields: `ids` (the images and placed documents), `links` (`[{name, ids}]`, one row per linked
-//! file, as `links.check` lists them, then one per embedded image), `scope` (each|selected|all|missingInFolder; default
+//! Fields: `ids` (the images and placed documents), `links` (`[{name, ids}]`, one row per stored path
+//! and found file, then one per embedded image), `scope` (each|selected|all|missingInFolder; default
 //! selected), `path` (the file; picked when empty) and `paths` (with each: the files chosen so
 //! far, one per row of `links` in order; the next OK takes `path` or picks one for the next row).
 
 // PLAN: assumed craft_ui paths for CloseReason, HoldsOk, List, ListRow, SelectMode, ResetFooter, ResetPick, Field and craft_behavior's DisplayOrder/ItemSource.
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use craft::behavior::{DisplayOrder, ItemSource};
 use craft::host::{Host, PickId, PickRequest};
@@ -25,6 +26,9 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::overlay::CloseReason;
 use serde_json::{Value, json};
+use vectorcraft_doc::links::path_separators;
+use vectorcraft_doc::{Document, LinkInfo, NodeKind};
+use vectorcraft_engine::cmd::links::with_brush_art;
 
 use crate::VectorcraftApp;
 
@@ -34,6 +38,8 @@ const CMD: &str = "links.relink";
 const SCOPES: [&str; 4] = ["each", "selected", "all", "missingInFolder"];
 /// The rows the link list shows before it scrolls.
 const LIST_ROWS: u16 = 6;
+/// The most lines a folder can take in a link row.
+const FOLDER_LINES: u8 = 3;
 
 fn scope_label(scope: &str) -> Label {
     match scope {
@@ -65,35 +71,184 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err("select the images to relink, or pass ids".into());
     }
     let check = app.session.execute("links.check", &json!({ "ids": ids })).map_err(|e| e.to_string())?;
-    // Objects that share a stored path and find the same file can share a row.
-    let mut by_file: Vec<(Value, Value, Value, Vec<Value>)> = vec![];
-    for l in check["links"].as_array().into_iter().flatten() {
-        let ids = l["ids"].as_array().cloned().unwrap_or_default();
-        match by_file.iter_mut().find(|(path, found, _, _)| *path == l["path"] && *found == l["found"]) {
-            Some((_, _, _, all)) => all.extend(ids),
-            None => by_file.push((l["path"].clone(), l["found"].clone(), l["name"].clone(), ids)),
-        }
-    }
-    let mut links: Vec<Value> = by_file.into_iter().map(|(_, _, name, ids)| json!({ "name": name, "ids": ids })).collect();
+    let st = app.session.active().ok_or("no document open")?;
+    let mut links = linked_rows(&check, &st.doc);
     // Embedded images have no link: each gets a row of its own, named as the Links panel lists it.
-    let linked: Vec<&Value> = links.iter().flat_map(|l| l["ids"].as_array().into_iter().flatten()).collect();
-    let mut embedded: Vec<Value> = vec![];
-    for id in ids.iter().filter(|id| !linked.contains(id)) {
-        if !embedded.contains(id) {
-            embedded.push(id.clone());
-        }
-    }
+    let mut listed: HashSet<&Value> = links.iter().flat_map(|l| &l.ids).collect();
+    let embedded: Vec<Value> = ids.iter().filter(|id| listed.insert(*id)).cloned().collect();
     if !embedded.is_empty() {
         let list = app.session.execute("links.list", &json!({})).map_err(|e| e.to_string())?;
-        let rows = list["links"].as_array().cloned().unwrap_or_default();
+        let mut rows = HashMap::new();
+        for row in list["links"].as_array().into_iter().flatten() {
+            rows.entry(&row["id"]).or_insert(row);
+        }
         for id in embedded {
-            let name = rows.iter().find(|r| r["id"] == id).map_or(Value::Null, |r| r["name"].clone());
-            links.push(json!({ "name": name, "ids": [id] }));
+            let name = rows.get(&id).and_then(|r| r["name"].as_str()).ok_or_else(|| format!("no image or placed document with id {id}"))?.to_owned();
+            links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
         }
     }
     let dialog = RelinkDialog::new(document, ids, links);
     crate::dialogs::host::open_held(app, dialog, relink).ok_or("no window")?;
     Ok(Value::Null)
+}
+
+/// One row of the list: a linked file, or an embedded image.
+#[derive(Default)]
+struct LinkRow {
+    name: String,
+    /// The path the link stores. An embedded image has none, and `links.check` leaves out a path outside the read roots.
+    path: Option<String>,
+    /// The file the link finds away from `path`.
+    found: Option<String>,
+    ids: Vec<Value>,
+}
+
+impl LinkRow {
+    /// The file the row stands for: the one its link finds, else the one its link stores.
+    fn file(&self) -> Option<&str> {
+        self.found.as_deref().or(self.path.as_deref())
+    }
+}
+
+/// Recover stored paths that `links.check` leaves out.
+fn hidden_paths(links: &[Value], doc: &Document) -> HashMap<u64, String> {
+    let mut hidden: HashSet<_> =
+        links.iter().filter(|l| l["path"].is_null()).flat_map(|l| l["ids"].as_array().into_iter().flatten()).filter_map(Value::as_u64).collect();
+    let mut paths = HashMap::new();
+    if !hidden.is_empty() {
+        let doc = with_brush_art(doc);
+        doc.visit_stored(|node, place| {
+            if !hidden.contains(&node.id.0) || doc.is_variant_art(place.root) {
+                return;
+            }
+            let link = match &node.kind {
+                NodeKind::Image(image) => image.link.as_ref(),
+                NodeKind::PlacedDocument(placed) => Some(&placed.link),
+                _ => None,
+            };
+            if let Some(link) = link {
+                hidden.remove(&node.id.0);
+                paths.insert(node.id.0, link.path.clone());
+            }
+        });
+    }
+    paths
+}
+
+/// Group links by stored path and found file. A link whose stored path is unknown keeps its own row.
+fn linked_rows(check: &Value, doc: &Document) -> Vec<LinkRow> {
+    let links = check["links"].as_array().map_or(&[][..], Vec::as_slice);
+    let hidden = hidden_paths(links, doc);
+    let mut by_file = HashMap::new();
+    let mut rows: Vec<LinkRow> = vec![];
+    for l in links {
+        let (path, found) = (l["path"].as_str(), l["found"].as_str());
+        let ids = l["ids"].as_array().cloned().unwrap_or_default();
+        // Use recovered paths for grouping only. The row keeps the paths from the reply.
+        let stored = path.or_else(|| ids.iter().find_map(|id| hidden.get(&id.as_u64()?).map(String::as_str)));
+        let key = stored.map(|stored| (stored, found));
+        let at = rows.len();
+        let row = key.map_or(at, |key| *by_file.entry(key).or_insert(at));
+        if row == at {
+            rows.push(LinkRow {
+                name: l["name"].as_str().unwrap_or_default().to_owned(),
+                path: path.map(str::to_owned),
+                found: found.map(str::to_owned),
+                ids,
+            });
+        } else {
+            rows[row].ids.extend(ids);
+        }
+    }
+    rows
+}
+
+/// The folder shown under the name of a row that shares its name with another row, or the path of the row's file when
+/// that file has another name (a link can find a renamed file). A row whose file another row finds too also shows the
+/// folder its link stores: `stored → found`.
+#[derive(Clone)]
+struct RowFolder {
+    /// The end of the path, as many parts as it takes to differ from the other rows of the name.
+    shown: String,
+    whole: String,
+}
+
+/// The folder each row shows: `None` for a row whose name no other row has, and for one without a known folder.
+fn row_folders(rows: &[LinkRow]) -> Vec<Option<RowFolder>> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        by_name.entry(&row.name).or_default().push(at);
+    }
+    let mut folders = vec![None; rows.len()];
+    for places in by_name.into_values().filter(|places| places.len() > 1) {
+        let mut finds: HashMap<&str, usize> = HashMap::new();
+        for file in places.iter().filter_map(|&at| rows[at].file()) {
+            *finds.entry(file).or_default() += 1;
+        }
+        let place = |at: usize, path: &str| {
+            let link = LinkInfo::new(path);
+            let whole = if link.name() == rows[at].name { link.folder() } else { path };
+            Place { at, whole: whole.to_owned(), separators: path_separators(path) }
+        };
+        let files: Vec<Place> = places.iter().filter_map(|&at| Some(place(at, rows[at].file()?))).collect();
+        for (at, folder) in places_apart(&files) {
+            folders[at] = Some(folder);
+        }
+        // Rows that find one file differ by the paths their links store.
+        let stored = places.iter().filter_map(|&at| {
+            let (path, found) = (rows[at].path.as_deref()?, rows[at].found.as_deref()?);
+            (finds[found] > 1).then(|| place(at, path))
+        });
+        for (at, from) in places_apart(&stored.collect::<Vec<_>>()) {
+            folders[at] = Some(match folders[at].take() {
+                Some(to) => RowFolder { shown: format!("{} → {}", from.shown, to.shown), whole: format!("{} → {}", from.whole, to.whole) },
+                None => from,
+            });
+        }
+    }
+    folders
+}
+
+/// Where the file of row `at` is: its folder, or its path ([`RowFolder`]).
+struct Place {
+    at: usize,
+    whole: String,
+    separators: &'static [char],
+}
+
+impl Place {
+    /// The last `parts` parts of the path; the whole path when it has no more than that.
+    fn end(&self, parts: usize) -> &str {
+        let start = self.whole.rmatch_indices(self.separators).nth(parts - 1).map_or(0, |(at, separator)| at + separator.len());
+        self.whole.get(start..).unwrap_or(&self.whole)
+    }
+}
+
+/// Each of `places` with its row and an end of its path that no other path among them is shown by. An end grows by one
+/// part while another path is shown by the same one. A file whose path names no folder is left out.
+fn places_apart(places: &[Place]) -> Vec<(usize, RowFolder)> {
+    let mut shown: Vec<(&Place, usize)> = places.iter().filter(|place| !place.whole.is_empty()).map(|place| (place, 1)).collect();
+    loop {
+        // Each end shown, with a path that has it and whether every path with that end is that one.
+        let mut ends: HashMap<&str, (&str, bool)> = HashMap::new();
+        for &(place, parts) in &shown {
+            let whole = place.whole.as_str();
+            ends.entry(place.end(parts)).and_modify(|(first, only)| *only &= *first == whole).or_insert((whole, true));
+        }
+        // An end that is the whole path stays, so the loop stops.
+        let mut grew = false;
+        for (place, parts) in &mut shown {
+            let end = place.end(*parts);
+            if !ends[end].1 && end != place.whole {
+                *parts += 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    shown.into_iter().map(|(place, parts)| (place.at, RowFolder { shown: place.end(parts).to_owned(), whole: place.whole.clone() })).collect()
 }
 
 /// The relink rule: one `links.relink` call with the answer's parameters, and the status it earns. OK is refused in
@@ -141,7 +296,9 @@ pub(crate) struct RelinkDialog {
     /// The document that owns the link IDs: its uid and revert count.
     document: (u64, u64),
     ids: Vec<Value>,
-    links: Vec<Value>,
+    links: Vec<LinkRow>,
+    /// The folder each of `links` shows ([`row_folders`]).
+    folders: Vec<Option<RowFolder>>,
     scope: String,
     path: String,
     paths: Vec<String>,
@@ -151,11 +308,12 @@ pub(crate) struct RelinkDialog {
 }
 
 impl RelinkDialog {
-    fn new(document: (u64, u64), ids: Vec<Value>, links: Vec<Value>) -> Self {
+    fn new(document: (u64, u64), ids: Vec<Value>, links: Vec<LinkRow>) -> Self {
         RelinkDialog {
             id: dialog_id(KEY),
             document,
             ids,
+            folders: row_folders(&links),
             links,
             scope: "selected".into(),
             path: String::new(),
@@ -166,7 +324,7 @@ impl RelinkDialog {
     }
 
     fn names(&self) -> Vec<String> {
-        self.links.iter().map(|l| l["name"].as_str().unwrap_or_default().to_owned()).collect()
+        self.links.iter().map(|l| l.name.clone()).collect()
     }
 
     /// OK: the file in `path` (set by automation), else a file picked from the user. Does nothing while an answer is
@@ -195,7 +353,7 @@ impl RelinkDialog {
             if self.paths.len() < self.links.len() {
                 return;
             }
-            let entries: Vec<Value> = self.links.iter().zip(&self.paths).map(|(l, p)| json!({ "ids": l["ids"], "path": p })).collect();
+            let entries: Vec<Value> = self.links.iter().zip(&self.paths).map(|(l, p)| json!({ "ids": l.ids, "path": p })).collect();
             self.held.file(json!({ "scope": "each", "paths": entries }));
         } else {
             self.held.file(json!({ "ids": self.ids, "path": path, "scope": self.scope }));
@@ -246,7 +404,7 @@ impl StackDialog for RelinkDialog {
         let names = self.names();
         let (each, done) = (self.scope == "each", self.paths.len());
         let entries: Vec<Entry<String>> = SCOPES.iter().map(|s| Entry::new((*s).to_owned(), scope_label(s))).collect();
-        let paths = &self.paths;
+        let (paths, folders) = (&self.paths, &self.folders);
         let mut taken = None;
         let footer = ResetFooter::new(ui, None, true);
         let shown = FormDialog::new(tl!("Relink"), Bind::bound(&mut self.scope))
@@ -263,6 +421,10 @@ impl StackDialog for RelinkDialog {
                 let source = Names(&names);
                 List::new(tl!("Links")).id_salt("links").select(SelectMode::None).max_rows(LIST_ROWS).show_items(ui, &source, &mut |&i, _| {
                     let row = ListRow::new(names[i].clone()).strong(each && i == done);
+                    let row = match &folders[i] {
+                        Some(folder) => row.lines(folder.shown.clone()).line_limit(FOLDER_LINES).room_tip(folder.whole.clone()),
+                        None => row,
+                    };
                     match paths.get(i).filter(|_| each) {
                         Some(path) => {
                             let name = std::path::Path::new(path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
@@ -313,7 +475,9 @@ impl StackDialog for RelinkDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
-        Some(json!({ "ids": self.ids, "links": self.links, "scope": self.scope, "path": self.path, "paths": self.paths }))
+        // A caller with read roots can read a dialog opened without them, so a link's paths are left out.
+        let links: Vec<Value> = self.links.iter().map(|l| json!({ "name": l.name, "ids": l.ids })).collect();
+        Some(json!({ "ids": self.ids, "links": links, "scope": self.scope, "path": self.path, "paths": self.paths }))
     }
 
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -345,6 +509,57 @@ mod tests {
     use vectorcraft_engine::Session;
 
     include!("../tests/support/dialogs/relink/tests.rs");
+
+    /// The folder shown by the row of each `(name, path, found)`; an empty path or found is one the row has not.
+    fn shown_folders(rows: &[(&str, &str, &str)]) -> Vec<Option<String>> {
+        let given = |path: &str| (!path.is_empty()).then(|| path.to_owned());
+        let rows: Vec<LinkRow> = rows
+            .iter()
+            .map(|(name, path, found)| LinkRow { name: (*name).to_owned(), path: given(path), found: given(found), ids: vec![] })
+            .collect();
+        row_folders(&rows).into_iter().map(|folder| folder.map(|f| f.shown)).collect()
+    }
+
+    #[test]
+    fn rows_of_one_name_show_as_many_folders_as_tell_them_apart() {
+        let shown = |folders: &[&str]| folders.iter().map(|f| (!f.is_empty()).then(|| (*f).to_owned())).collect::<Vec<_>>();
+        // A name of its own shows no folder; the last folder alone does not tell the first two apart.
+        assert_eq!(
+            shown_folders(&[
+                ("x.png", "/art/2024/img/x.png", ""),
+                ("x.png", "/art/2025/img/x.png", ""),
+                ("x.png", "/art/x.png", ""),
+                ("y.png", "/art/y.png", "")
+            ]),
+            shown(&["2024/img", "2025/img", "art", ""])
+        );
+        // One folder's path is the end of the other's.
+        assert_eq!(shown_folders(&[("x.png", "/img/x.png", ""), ("x.png", "/art/img/x.png", "")]), shown(&["/img", "art/img"]));
+        assert_eq!(shown_folders(&[("x.png", r"C:\x.png", ""), ("x.png", r"C:\art\x.png", "")]), shown(&["C:", "art"]));
+        // The file found counts, not the stored path; rows that find one file also show where their links point.
+        let moved = [("x.png", "/old/x.png", "/a/x.png"), ("x.png", "/old/x.png", "/b/x.png")];
+        assert_eq!(shown_folders(&moved), shown(&["a", "b"]));
+        assert_eq!(
+            shown_folders(&[("x.png", "/one/x.png", "/doc/x.png"), ("x.png", "/two/x.png", "/doc/x.png")]),
+            shown(&["one → doc", "two → doc"])
+        );
+        assert_eq!(
+            shown_folders(&[moved[0], moved[1], ("x.png", "/a/x.png", ""), ("x.png", "/b/x.png", "")]),
+            shown(&["old → a", "old → b", "a", "b"])
+        );
+        // Links that find renamed files in one folder show the files' names.
+        assert_eq!(
+            shown_folders(&[("x.png", "/one/x.png", "/doc/first.png"), ("x.png", "/two/x.png", "/doc/second.png")]),
+            shown(&["first.png", "second.png"])
+        );
+        // Paths written for different systems split at different separators, and the ends shown still differ.
+        assert_eq!(
+            shown_folders(&[("x.png", "/img/x.png", ""), ("x.png", "Disk:img:x.png", ""), ("x.png", "/Disk:img/x.png", "")]),
+            shown(&["/img", "Disk:img", "/Disk:img"])
+        );
+        // Embedded images and paths outside the read roots have no folder, and neither has a file at the root.
+        assert_eq!(shown_folders(&[("x.png", "", ""), ("x.png", "/a/x.png", ""), ("x.png", "/x.png", "")]), shown(&["", "a", ""]));
+    }
 
     /// A CMYK image file whose embedded profile can't convert: the status bar says so after Relink's count, and when a
     /// data set chooses the file.

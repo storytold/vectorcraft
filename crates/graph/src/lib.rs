@@ -20,7 +20,8 @@ use vectorcraft_doc::{
 
 use vectorcraft_engine_art::type_layout::refresh_bounds;
 use vectorcraft_engine_art::{
-    char_stroke_scale, clip_group, default_black, default_white, doc_cms, placed, scale_layer, unplaced, utf16_order_without_mark,
+    char_stroke_scale, clip_group, default_black, default_white, doc_cms, placed, scale_layer, semicolon_separated_sheet, separator_line, unplaced,
+    utf16_order_without_mark,
 };
 use vectorcraft_engine_base::{EngineError, Result};
 
@@ -40,7 +41,8 @@ mod series;
 pub use axis::{MAX_TICK_MARKS, one_line};
 pub use columns::holds_total;
 pub use data::{
-    MAX_GRAPH_DATA_FILE, drop_empty_rows, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text, keep_right_series,
+    MAX_GRAPH_DATA_FILE, drop_empty_rows, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text,
+    keep_right_series,
 };
 pub use designs::{
     design_names, drawn_designs, draws_with, holds, names_design, names_in, redraw_detached, redraw_in, redraw_with_designs, rename_in,

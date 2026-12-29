@@ -525,6 +525,7 @@ impl DocSettings {
                 guide_label: None,
             })
             .collect();
+        d.recenter_canvas();
         d
     }
 
@@ -1365,7 +1366,9 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
         ProfileFile::NotPlain | ProfileFile::Folder => return Err(profile_error(format!("{path}: {}", crate::store::NOT_PLAIN), &path)),
         // Made new, so a dangling link put there since is not written through.
         ProfileFile::None => {
-            let bytes = vectorcraft_format::save(&shipped_profile(s, name), false);
+            let doc = shipped_profile(s, name);
+            let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
+            let bytes = vectorcraft_format::save_with(&doc, &options).map_err(|e| profile_error(format!("{path}: {e}"), &path))?;
             file.parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&file))
@@ -1419,7 +1422,11 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     let fonts_before = s.doc()?.doc.composite_fonts.to_vec();
     let fonts = family
         .and_then(|f| CompositeFont::named(&src.composite_fonts, f))
-        .map(|f| super::compositefonts::with_font(&fonts_before, f))
+        .map(|f| {
+            let mut after = fonts_before.clone();
+            super::compositefonts::put_font(&mut after, f);
+            after
+        })
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
         super::compositefonts::check_set(after, &fonts_before, C)?;

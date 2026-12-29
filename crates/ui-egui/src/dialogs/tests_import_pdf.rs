@@ -147,6 +147,200 @@ fn the_choices_go_under_the_preview_in_a_narrow_window() {
     assert!(is_whole(&panel, last, Role::CHECK_BOX), "the dialog scrolls to the check box");
 }
 
+/// Two pages, the second of which can't be read, and why.
+fn second_page_damaged() -> (Vec<u8>, String) {
+    let bytes = pdf(&[PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(200.0, 100.0, "0 g (unfinished")], None);
+    let why = fileio::page_document(&bytes, 1, &fileio::LoadOptions::default()).unwrap_err().to_string();
+    (bytes, why)
+}
+
+/// A page that can't be read shows why under the choices, opening and placing, until another page is shown.
+#[test]
+fn a_page_that_cannot_be_read_shows_why_it_has_no_picture() {
+    use crate::tests::panel_harness::Panel;
+
+    let (bytes, why) = second_page_damaged();
+    for placing in [false, true] {
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 900.0));
+        if placing {
+            place(&mut panel.app(), &bytes, json!({"link": false})).unwrap();
+        } else {
+            io::open_bytes(&mut panel.app(), "two.pdf", &bytes, None).unwrap();
+        }
+        let shown = |panel: &Panel| {
+            let app = panel.app();
+            (field(&app, "previewed"), field(&app, "previewError"))
+        };
+        panel.frame();
+        panel.frame();
+        assert_eq!(shown(&panel), (json!(true), json!(null)), "page 1, placing: {placing}");
+        assert!(panel.shows("Page preview"));
+
+        set(&mut panel.app(), "page", json!(2));
+        assert_eq!(shown(&panel), (json!(false), json!(null)), "page 2 before its preview, placing: {placing}");
+        panel.take_said();
+        panel.frame();
+        panel.frame();
+        let (previewed, reason) = shown(&panel);
+        let reason = reason.as_str().expect("the preview gives a reason").to_string();
+        assert_eq!(previewed, json!(true));
+        assert!(reason.contains(&why), "placing: {placing}: {reason}");
+        assert!(panel.take_said().contains(&reason), "the reason is announced, placing: {placing}");
+        // The announcement ends, and the text stays.
+        panel.advance(1.0);
+        panel.frame();
+        assert!(panel.shows(&reason) && !panel.shows("Page preview"), "placing: {placing}");
+
+        set(&mut panel.app(), "page", json!(1));
+        panel.frame();
+        panel.advance(1.0);
+        panel.frame();
+        assert_eq!(shown(&panel), (json!(true), json!(null)), "page 1 again, placing: {placing}");
+        assert!(!panel.shows(&reason) && panel.shows("Page preview"), "placing: {placing}");
+    }
+}
+
+/// The frame in which a control turns the page no longer shows the reason of the page before.
+#[test]
+fn the_reason_goes_in_the_frame_that_turns_the_page() {
+    use crate::tests::panel_harness::Panel;
+
+    let (bytes, _) = second_page_damaged();
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1000.0, 900.0));
+    io::open_bytes(&mut panel.app(), "two.pdf", &bytes, None).unwrap();
+    set(&mut panel.app(), "page", json!(2));
+    panel.frame();
+    panel.frame();
+    let reason = field(&panel.app(), "previewError").as_str().expect("the preview gives a reason").to_string();
+    // The announcement, which has the same text, ends.
+    panel.advance(1.0);
+    panel.press("Previous Page");
+    assert_eq!(field(&panel.app(), "page"), json!(2));
+    assert!(panel.shows(&reason));
+    let (pos, modifiers) = (panel.rect("Previous Page").center(), egui::Modifiers::NONE);
+    panel.frame_with(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers }]);
+    assert_eq!(field(&panel.app(), "page"), json!(1));
+    assert!(!panel.shows(&reason));
+}
+
+#[test]
+fn preview_fields_are_read_only() {
+    let mut app = app();
+    io::open_bytes(&mut app, "three.pdf", &three_pages(), None).unwrap();
+    let previewed = field(&app, "previewed");
+    let preview_error = field(&app, "previewError");
+    assert!(try_set(&app, "previewed", json!(!previewed.as_bool().unwrap())).is_err());
+    assert!(try_set(&app, "previewError", json!("A new reason")).is_err());
+    assert_eq!(field(&app, "previewed"), previewed);
+    assert_eq!(field(&app, "previewError"), preview_error);
+}
+
+/// A refused OK hides the preview's reason. The dialog announces the reason again when it returns.
+#[test]
+fn a_reason_a_refused_ok_replaced_is_announced_when_it_shows_again() {
+    use crate::tests::panel_harness::Panel;
+
+    let (bytes, _) = second_page_damaged();
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-preview-refused");
+    let missing = dir.join("missing.pdf").to_string_lossy().into_owned();
+    let mut panel = Panel::new(app_with_files(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1000.0, 900.0));
+    io::open_bytes(&mut panel.app(), "two.pdf", &bytes, None).unwrap();
+    set(&mut panel.app(), "page", json!(2));
+    panel.frame();
+    panel.frame();
+    let reason = field(&panel.app(), "previewError").as_str().expect("the preview gives a reason").to_string();
+    let times = |said: &[String]| said.iter().filter(|text| **text == reason).count();
+    assert_eq!(times(&panel.take_said()), 1);
+    panel.frame();
+    assert_eq!(times(&panel.take_said()), 0, "it is announced once");
+    set(&mut panel.app(), "path", json!(missing));
+    confirm(&mut panel.app()).expect_err("the missing file can't be opened");
+    panel.frame();
+    panel.advance(1.0);
+    panel.frame();
+    assert!(!panel.shows(&reason));
+    assert_eq!(field(&panel.app(), "previewError"), json!(reason));
+    panel.take_said();
+    set(&mut panel.app(), "range", json!("1"));
+    panel.frame();
+    panel.frame();
+    assert_eq!(times(&panel.take_said()), 1, "the changed range clears the refusal");
+}
+
+/// Drops every job without running it.
+struct Dropping;
+
+impl craft::host::Jobs for Dropping {
+    fn spawn(&self, _name: &str, _job: Box<dyn FnOnce() + Send>) {}
+}
+
+/// Where files are read off the UI thread, the preview's job gives the reason, and so does one that never ran.
+#[test]
+fn a_preview_job_that_fails_or_never_runs_gives_a_reason() {
+    let (bytes, why) = second_page_damaged();
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        let ctx = ctx(&app);
+        let use_jobs = |app: &mut VectorcraftApp, jobs: std::sync::Arc<dyn craft::host::Jobs>| {
+            let host = craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build();
+            app.host = std::sync::Arc::new(host);
+        };
+        use_jobs(&mut app, std::sync::Arc::new(craft::host::InlineJobs));
+        place(&mut app, &bytes, json!({"link": false})).unwrap();
+        set(&mut app, "page", json!(2));
+        super::import_pdf::pump(&mut app, &ctx);
+        assert_eq!(field(&app, "previewed"), json!(false), "the job's result has not been taken yet");
+        super::import_pdf::pump(&mut app, &ctx);
+        let reason = field(&app, "previewError");
+        assert!(reason.as_str().is_some_and(|reason| reason.contains(&why)), "{reason}");
+
+        use_jobs(&mut app, std::sync::Arc::new(Dropping));
+        set(&mut app, "page", json!(1));
+        super::import_pdf::pump(&mut app, &ctx);
+        super::import_pdf::pump(&mut app, &ctx);
+        assert_eq!(field(&app, "previewError"), json!(crate::background::WORKER_STOPPED));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stopped_preview_refuses_the_ok_waiting_for_it() {
+    use std::sync::Arc;
+
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-stopped-preview");
+    let path = dir.join("two.pdf");
+    std::fs::write(&path, import_pdf::tests::large_pdf(false, false)).unwrap();
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": "outlines"})).unwrap();
+        app.host = Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(Arc::new(Dropping)).build());
+        crate::place::run_for_user(&mut app, &json!({"path": path.to_string_lossy(), "link": false})).unwrap();
+        let (ctx, id) = (ctx(&app), dialog_id(&app).unwrap());
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Waiting));
+        import_pdf::pump(&mut app, &ctx);
+        let reason = crate::background::WORKER_STOPPED;
+        assert_eq!(field(&app, "previewError"), json!(reason));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Refused(craft::ui::runtime::env::Label::from(reason.to_string()))));
+        assert!(app.placing.pending.is_empty());
+
+        app.host =
+            Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(Arc::new(craft::host::InlineJobs)).build());
+        dialogs.with(|host| host.confirm_by_id(&ctx, id));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Waiting));
+        import_pdf::pump(&mut app, &ctx);
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Accepted));
+    });
+}
+
 #[test]
 fn pdf_page_footer_ok_opens_the_chosen_range() {
     let mut app = app();
@@ -1207,7 +1401,7 @@ fn placing_a_locked_pdf_with_a_changed_path_unlocks_the_file_set() {
     assert_eq!(placed_width(&mut app), 700.0);
 }
 
-/// With Show Import Options off, the first page of the file `path` was set to is placed once its password is given.
+/// With Show Import Options off, the first page of the replacement file is placed once it can be read.
 #[test]
 fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-password-only");
@@ -1222,25 +1416,58 @@ fn a_place_asking_only_for_the_password_places_the_file_its_path_was_set_to() {
     confirm(&mut app).unwrap();
     assert!(!is_open(&app));
     assert_eq!(placed_width(&mut app), 120.0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(&other, import_pdf::tests::large_pdf(false, false)).unwrap();
+        let mut app = app_with_files();
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": false, "showImportOptions": false})).unwrap();
+        assert_eq!(field(&app, "__passwordOnly"), json!(true));
+        app.services.read = Some(Box::new(|_| panic!("the replacement file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("first"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert!(app.placing.pending.is_empty());
+        assert_eq!(placed_width(&mut app), 100.0);
+    }
 }
 
 /// A file without a password that a locked place's `path` was set to shows its pages, and its page stays linked: the
 /// password typed is not used.
 #[test]
 fn a_locked_place_set_to_a_file_without_a_password_places_it_linked() {
+    locked_place_set_to_unencrypted_pdf(&pages_to_width(700.0), 700.0, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    locked_place_set_to_unencrypted_pdf(&import_pdf::tests::large_pdf(false, false), 200.0, true);
+}
+
+fn locked_place_set_to_unencrypted_pdf(bytes: &[u8], width: f64, on_disk: bool) {
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-unlocked");
     let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
     std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
-    std::fs::write(&other, pages_to_width(700.0)).unwrap();
+    std::fs::write(&other, bytes).unwrap();
     let mut app = app_with_files();
     crate::place::run_for_user(&mut app, &json!({"path": read, "link": true})).unwrap();
+    assert_eq!(field(&app, "__locked"), true);
+    if on_disk {
+        app.services.read = Some(Box::new(|_| panic!("the replacement file is left on disk")));
+        app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+    }
     set(&mut app, "path", json!(other));
     set(&mut app, "password", json!("first"));
     confirm(&mut app).unwrap();
     assert_eq!((field(&app, "__locked"), field(&app, "pageCount"), field(&app, "password")), (json!(false), json!(2), json!("")));
     set(&mut app, "page", json!(2));
+    #[cfg(not(target_arch = "wasm32"))]
+    if on_disk {
+        let ctx = ctx(&app);
+        import_pdf::pump(&mut app, &ctx);
+        assert!(!import_pdf::tests::shown(&app).1);
+    }
     confirm(&mut app).unwrap();
-    assert_eq!(placed_width(&mut app), 700.0);
+    assert_eq!(placed_width(&mut app), width);
     let st = app.session.active().unwrap();
     let placed = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
@@ -2337,6 +2564,48 @@ fn an_empty_password_still_asks_for_the_password() {
     let p = json!({"name": "locked.pdf", "dataBase64": data, "password": "pw"});
     assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
     assert!(!is_open(&app));
+}
+
+#[test]
+fn an_invalid_password_refuses_place_without_a_dialog() {
+    let mut app = app();
+    let data = vectorcraft_format::base64_encode(&two_pages(false, None));
+    let err = crate::place::run(&mut app, &json!({"name": "two.pdf", "dataBase64": data, "password": 42})).unwrap_err();
+    assert!(err.contains("`password` must be a string"), "{err}");
+    assert!(!app.modal_pending());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn place_large_pdf_without_dialog(pages: usize, show_import_options: bool) {
+    let dir = vectorcraft_testkit::TempDir::new("place-large-pdf");
+    let path = dir.join("art.pdf");
+    let pages = vec![PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"); pages];
+    // An unused stream before the cross-reference table brings the file up to the excerpt reader's minimum size.
+    let padding = " ".repeat(1 << 20);
+    let stream = format!("<< /Length {} >>\nstream\n{padding}\nendstream", padding.len());
+    let bytes = pdf_with(&pages, &[&stream], None);
+    assert!(bytes.len() as u64 > crate::placing::MAX_HELD);
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|_| panic!("the dialog check reads only parts of the file")));
+    app.services.open_source = Some(Box::new(|p| fileio::OpenFile::open(std::path::Path::new(p))));
+    let p = json!({"path": path.to_string_lossy(), "link": false, "showImportOptions": show_import_options});
+    crate::place::run_for_user(&mut app, &p).unwrap();
+    assert!(!is_open(&app));
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_single_page_pdf_places_without_import_options() {
+    place_large_pdf_without_dialog(1, true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_unencrypted_pdf_places_without_a_password_dialog() {
+    place_large_pdf_without_dialog(2, false);
 }
 
 /// A page number the Page field refuses when Tab leaves it goes back to the page shown before the edit, and OK places

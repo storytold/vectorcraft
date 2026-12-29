@@ -38,7 +38,7 @@ use craft::ui::text::{NumberField, NumberValue, TextField};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_tools::distort::perspective::define::{first_artboard, is_builtin};
-use vectorcraft_tools::distort::perspective::{GridDefinition, Rgb};
+use vectorcraft_tools::distort::perspective::{GridDefinition, PerspectiveGrid, Rgb};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
@@ -242,8 +242,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     open_on(app, def, GridMode::Define)
 }
 
-/// View → Perspective Grid → Save Grid as Preset…: the grid's fields under a new preset name.
+/// View → Perspective Grid → Save Grid as Preset…: the grid's fields under a new preset name. An error when
+/// the document's grid can't be read.
 pub fn open_save(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if let Some(cause) = app.session().active().and_then(|st| PerspectiveGrid::unreadable(&st.doc)) {
+        return Err(cause);
+    }
     let mut def: GridDefinition = serde_json::from_value(grid_fields(app)?).map_err(|e| e.to_string())?;
     def.name = app.session().new_perspective_preset_name();
     open_on(app, def, GridMode::Save { back: false })
@@ -769,7 +773,9 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             Err(why) => dialog.refuse(Label::from(why.clone())),
         }
     });
-    if let Ok(Next::Presets(name)) = next {
-        super::perspective_presets::open(app, Some(&name));
+    if let Ok(Next::Presets(name)) = next
+        && let Err(why) = super::perspective_presets::open(app, Some(&name))
+    {
+        app.status(why);
     }
 }

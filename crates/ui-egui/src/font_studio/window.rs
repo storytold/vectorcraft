@@ -5,7 +5,7 @@ use craft::theme::TypeRole;
 use craft::theme::variant::{Emphasis, Variant};
 use craft::ui::buttons::{IconButton, SplitButton};
 use craft::ui::contract::{FieldLayout, Gap, PopupKind, Trigger};
-use craft::ui::display::Shade;
+use craft::ui::display::{Elide, Shade};
 use craft::ui::layout::RowAlign;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -177,6 +177,28 @@ pub(super) fn painted(ui: &egui::Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
+/// Why the characters entered in `studio` cannot be assigned to the `picked` artboards selected with the Artboard tool, in
+/// `lang`, for a drawing with the character sequence `saved_sequence` in its settings.
+fn assign_refusal(lang: crate::i18n::Lang, studio: &Studio, saved_sequence: &str, picked: usize) -> Option<String> {
+    let tr = |text: &'static str| crate::i18n::tr(lang, text);
+    let entered = studio.assign_characters.chars().count();
+    if !studio.sequence.is_empty() && studio.sequence != saved_sequence {
+        Some(tr("Clear or save the character sequence before assigning glyphs.").to_owned())
+    } else if !saved_sequence.is_empty() && !studio.assign_use_names {
+        Some(tr("Convert the saved character sequence to artboard names first.").to_owned())
+    } else if picked == 0 {
+        Some(tr("Select artboards with the Artboard tool.").to_owned())
+    } else if picked != entered {
+        let counts = [("artboards", picked.to_string()), ("characters", entered.to_string())];
+        let counts = counts.each_ref().map(|(key, count)| (*key, count.as_str()));
+        Some(crate::i18n::fmt(tr("Selected artboards: {artboards}. Characters entered: {characters}."), &counts))
+    } else if studio.unread.is_some() {
+        Some(tr("Save the settings before you assign characters.").to_owned())
+    } else {
+        None
+    }
+}
+
 impl Contents<'_> {
     /// Lays the window out: the header and the footer stay in place while the settings scroll between them, or
     /// everything scrolls together where the window is too short for that ([`Parts::scroll_together`]). Import Fonts takes
@@ -265,6 +287,10 @@ impl Contents<'_> {
     /// The part above the settings: an import or export error, the preview with its sample under it, and the tabs.
     fn header(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         self.panel_error(ui, scrolls);
+        if let Some(error) = &self.s.unread {
+            show_error(ui, self.lang, error);
+            Text::new(self.tr("This window shows the default settings. Save Settings replaces the saved ones.")).show(ui);
+        }
         let label = self.tr("Sample");
         let hint = self.tr("The preview shows up to 80 characters per line.");
         let before = self.s.sample.clone();
@@ -369,8 +395,9 @@ impl Contents<'_> {
         // A font needs a name, so the section with the field is open until it has one.
         let unnamed = s.family.trim().is_empty();
         section_from(ui, tr("Family and characters"), unnamed, |ui| {
-            Text::new(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance.")).show(ui);
-            Text::new(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order.")).show(ui);
+            Text::new(tr("Draw one glyph with closed paths on each artboard.")).show(ui);
+            Text::new(tr("The artboard width is the default advance.")).show(ui);
+            Text::new(tr("Name the artboards A, B or U+0043, or enter the characters in order.")).show(ui);
             FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
                 field_pair(ui, "family-characters", |ui| {
                     changed |= wide_text(ui, tr("Family"), 1, &mut s.family).1;
@@ -413,15 +440,11 @@ impl Contents<'_> {
         let s = &mut *self.s;
         let assign = &mut self.asked.assign;
         section(ui, tr("Assign glyph artboards"), |ui| {
-            Text::new(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order.")).show(ui);
+            Text::new(tr("Enter one character for each selected artboard, in document order.")).show(ui);
             pending_text(ui, tr("Characters to assign"), &mut s.assign_characters);
             let saved_sequence = saved.and_then(|settings| settings.get("sequence")).and_then(Value::as_str).unwrap_or("");
             if !saved_sequence.is_empty() {
                 Checkbox::new(Bind::bound(&mut s.assign_use_names)).label(tr("Convert the saved character sequence to artboard names")).show(ui);
-            }
-            let draft_sequence = !s.sequence.is_empty() && s.sequence != saved_sequence;
-            if draft_sequence {
-                Text::new(tr("Clear or save the character sequence before assigning glyphs.")).show(ui);
             }
             let saved_fitted = saved.map(|settings| settings.get("autoSpace").and_then(Value::as_bool).unwrap_or(false));
             if saved_fitted.is_some_and(|fitted| fitted != s.auto_space) {
@@ -443,9 +466,11 @@ impl Contents<'_> {
                 };
                 Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
-            let matches = picked > 0 && picked == s.assign_characters.chars().count();
-            let names_active = !draft_sequence && (saved_sequence.is_empty() || s.assign_use_names);
-            *assign = Button::new(tr("Assign characters")).enabled(names_active && matches).show(ui).clicked();
+            let refusal = assign_refusal(lang, s, saved_sequence, picked);
+            if let Some(reason) = &refusal {
+                Text::new(reason.clone()).shade(Shade::Muted).show(ui);
+            }
+            *assign = button_unless(tr("Assign characters"), refusal).show(ui).clicked();
             if let Some((revision, count, unchecked)) = &s.assigned_artboards
                 && *revision == st.revision
             {
@@ -992,7 +1017,8 @@ impl Contents<'_> {
             found(Message::SpecimenSizes, notice(ui, Tone::Good, message));
         }
         if !s.mapped.is_empty() {
-            Text::new(s.mapped.clone()).show(ui);
+            // The characters have no space to wrap at.
+            Text::new(s.mapped.clone()).elide(Elide::End).show(ui);
         }
         if let Some((added, missing, full)) = &s.suggestion {
             let status = if *full {
@@ -1621,6 +1647,40 @@ mod tests {
         panel.frame();
         panel.frame();
         assert!(visible(&panel, "Spacing proof ready."), "the new proof is inside the settings' view");
+    }
+
+    /// The characters of a font have no space to wrap at. They end short of the window's edge, and Export stays in it.
+    #[test]
+    fn a_long_run_of_characters_leaves_the_export_button_in_the_window() {
+        let mut panel = studio_with_a_clean_glyph();
+        settle_preview(&mut panel);
+        let characters: String = ('0'..='~').collect();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.mapped = characters.clone();
+        }
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows(&characters));
+        assert!(dialog(&panel).contains_rect(panel.rect("Export TTF")));
+    }
+
+    /// Each state that keeps characters from being assigned has its own reason.
+    #[test]
+    fn a_dimmed_assign_button_has_a_reason() {
+        let lang = crate::i18n::Lang::EN;
+        let studio =
+            |sequence: &str, characters: &str| Studio { sequence: sequence.into(), assign_characters: characters.into(), ..Default::default() };
+        let reason = |studio: &Studio, saved, picked| assign_refusal(lang, studio, saved, picked).unwrap_or_default();
+        assert!(reason(&studio("AB", "X"), "", 1).starts_with("Clear or save the character sequence"));
+        let mut mapped = studio("AB", "X");
+        assert!(reason(&mapped, "AB", 1).starts_with("Convert the saved character sequence"));
+        mapped.assign_use_names = true;
+        assert_eq!(assign_refusal(lang, &mapped, "AB", 1), None);
+        assert_eq!(reason(&studio("", "X"), "", 0), "Select artboards with the Artboard tool.");
+        assert_eq!(reason(&studio("", "XY"), "", 1), "Selected artboards: 1. Characters entered: 2.");
+        let mut unread = studio("", "X");
+        unread.unread = Some("Unreadable settings".into());
+        assert_eq!(reason(&unread, "", 1), "Save the settings before you assign characters.");
     }
 
     /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.

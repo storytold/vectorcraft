@@ -429,7 +429,7 @@ fn a_remote_call_stops_waiting_for_the_app_when_cancelled() {
     let (asked, request_read) = mpsc::channel::<()>();
     let app = std::thread::spawn(move || {
         let (conn, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let mut reader = BufReader::new(&conn);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let auth: Value = serde_json::from_str(&line).unwrap();

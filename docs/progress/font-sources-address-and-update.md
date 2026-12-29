@@ -1,0 +1,1 @@
+A person can edit the address of an added source in Font Sources. An update that finishes after the dialog closes takes effect right away. The dialog shows how the update ended when it opens again. Headline numbers unchanged.

@@ -10,10 +10,11 @@ use std::sync::Arc;
 use egui::accesskit::Role;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::file_access::{AutomationRoots, confine};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use super::export_for_screens;
-use super::tests_export::{fields, frame, kind, set, try_confirm};
+use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use crate::tests_background::{Files, Gate, written};
 use crate::{Services, VectorcraftApp, background};
 
@@ -42,6 +43,39 @@ fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() 
     try_confirm(&mut app).unwrap();
     let log = log.borrow();
     assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
+}
+
+/// The browser downloads a drawing and the images it links to as one ZIP, and a drawing without images as itself.
+#[test]
+fn a_web_download_keeps_a_drawing_with_its_images() {
+    let (mut app, log) = app(1, true);
+    let export = |app: &mut VectorcraftApp| {
+        open(app);
+        set(app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+        set(app, "subfolders", json!(false));
+        try_confirm(app).unwrap();
+    };
+    export(&mut app);
+    let pixels = vec![200; 8 * 8 * 4];
+    let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+    let image = craft_image_codecs::Image::from_raw(8, 8, layout, sample, pixels).unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app.run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    export(&mut app);
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false})).unwrap();
+    app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": false})).unwrap();
+    let error = app.run("file.exportForScreens", json!({"formats": [{"format": "dxf"}], "subfolders": false, "zip": null})).unwrap_err();
+    assert!(error.contains("expected a boolean"), "{error}");
+    let log = log.borrow();
+    assert_eq!(log.len(), 4, "a download for each successful export");
+    assert_eq!(log[0].0, "Artboard-1.dxf");
+    for (zipped, bytes) in &log[1..] {
+        assert_eq!(zipped, "Artboard-1.zip");
+        let names = zip_names(bytes);
+        let [drawing, image] = names.as_slice() else { panic!("a drawing and its image: {names:?}") };
+        assert_eq!(drawing, "Artboard-1.dxf");
+        assert!(image.ends_with(".png"), "{names:?}");
+    }
 }
 
 #[test]
@@ -617,9 +651,9 @@ fn a_refused_export_keeps_the_dialog_open_with_background_export_on() {
     let (mut app, _, files) = app_with_worker(2, &Gate::default());
     open(&mut app);
     set(&mut app, "folder", json!(temp_folder("refused").to_string_lossy().replace('\\', "/")));
-    set(&mut app, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+    set(&mut app, "formats", json!([{"format": "txt", "scale": "1x", "suffix": ""}]));
     let e = try_confirm(&mut app).unwrap_err();
-    assert!(e.contains("Export for Screens writes png"), "{e}");
+    assert!(e.contains("Export for Screens writes "), "{e}");
     assert_eq!((kind(&app).as_deref(), app.ui.status.as_str()), (Some(export_for_screens::KIND), e.as_str()));
     assert!(app.background.jobs.is_empty() && written(&files).is_empty());
 }
@@ -739,6 +773,171 @@ fn include_artboard_fill_reaches_the_files_and_is_remembered() {
     }
 }
 
+/// The options an export was made with come back in a new document after the app starts again, from the saved
+/// preferences; which artboards were chosen doesn't.
+#[test]
+fn a_new_run_opens_on_the_options_of_the_last_export() {
+    let dir = vectorcraft_testkit::TempDir::new("screens-last-export");
+    let options = [
+        ("folder", json!(dir.to_string_lossy().replace('\\', "/"))),
+        ("documentFolder", json!(true)),
+        ("openLocation", json!(false)),
+        ("folders", json!("none")),
+        ("includeBleed", json!(true)),
+        ("includeArtboardFill", json!(false)),
+        ("pdfs", json!("single")),
+        ("prefix", json!("proof-")),
+        ("name", json!("<name>-##")),
+        ("counterStart", json!(7)),
+        ("formats", json!([{"format": "svg", "scale": "1x", "suffix": "-a"}, {"format": "pdf", "scale": "1x", "suffix": ""}])),
+        ("view", json!("list")),
+    ];
+    let (mut first, _) = app(2, false);
+    open(&mut first);
+    for (key, value) in &options {
+        assert_ne!(field(&first, key), *value, "{key} starts as another value");
+        set(&mut first, key, value.clone());
+    }
+    set(&mut first, "select", json!("range"));
+    set(&mut first, "range", json!("2"));
+    try_confirm(&mut first).unwrap();
+    open(&mut first);
+    assert_eq!(field(&first, "pdfs"), "single");
+    cancel(&mut first);
+
+    let (mut second, _) = app(2, false);
+    second.session.prefs = serde_json::from_value(first.session.prefs.to_json()).unwrap();
+    open(&mut second);
+    for (key, value) in options {
+        assert_eq!(field(&second, key), value, "{key}");
+    }
+    assert_eq!((field(&second, "select"), field(&second, "tab")), (json!("all"), json!("artboards")));
+    // A canceled window keeps nothing.
+    set(&mut second, "prefix", json!("other-"));
+    cancel(&mut second);
+    open(&mut second);
+    assert_eq!(field(&second, "prefix"), "proof-");
+}
+
+#[test]
+fn a_refused_export_keeps_the_choices_of_the_previous_export() {
+    let (mut app, log) = app(1, true);
+    open(&mut app);
+    set(&mut app, "prefix", json!("proof-"));
+    set(&mut app, "view", json!("list"));
+    try_confirm(&mut app).unwrap();
+    let kept = app.session.prefs.last_screen_export.clone();
+    assert_eq!((&kept["prefix"], &kept["view"]), (&json!("proof-"), &json!("list")));
+
+    open(&mut app);
+    set(&mut app, "prefix", json!("other-"));
+    set(&mut app, "view", json!("grid"));
+    set(&mut app, "formats", json!([{"format": "txt", "scale": "1x", "suffix": ""}]));
+    let error = try_confirm(&mut app).unwrap_err();
+    assert!(error.contains("Export for Screens writes "), "{error}");
+    assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
+    assert_eq!(app.session.prefs.last_screen_export, kept);
+    assert_eq!(log.borrow().len(), 1);
+}
+
+/// The Assets tab opens again after an export from it, in a document that has assets.
+#[test]
+fn the_window_opens_on_the_assets_tab_after_an_export_from_it() {
+    let (mut app, _) = app(1, true);
+    app.run("assets.add", json!({})).unwrap();
+    open(&mut app);
+    assert_eq!(field(&app, "tab"), "artboards");
+    set(&mut app, "tab", json!("assets"));
+    try_confirm(&mut app).unwrap();
+    open(&mut app);
+    assert_eq!(field(&app, "tab"), "assets");
+    cancel(&mut app);
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    open(&mut app);
+    assert_eq!(field(&app, "tab"), "artboards", "a document without assets");
+}
+
+/// Export to the Document's Folder exports to the folder of a saved document, and to the folder in the row for a
+/// document that was never saved. The folder in the row stays as it was.
+#[test]
+fn export_to_the_documents_folder_uses_it_when_the_document_has_one() {
+    let (mut app, _) = app(1, false);
+    let home = std::path::absolute("/work/clients").unwrap();
+    open(&mut app);
+    set(&mut app, "folder", json!("/last"));
+    let folder = |app: &VectorcraftApp| export_for_screens::params(app, &values(app)).unwrap().pictures.unwrap()["folder"].clone();
+    for (path, on, want) in [
+        (None, true, "/last".to_string()),
+        (Some(home.join("logo.vectorcraft")), false, "/last".to_string()),
+        (Some(home.join("logo.vectorcraft")), true, home.to_string_lossy().into_owned()),
+    ] {
+        app.session.active_mut().unwrap().path = path.map(|path| path.to_string_lossy().into_owned());
+        set(&mut app, "documentFolder", json!(on));
+        assert_eq!(folder(&app), json!(want));
+        assert_eq!(field(&app, "folder"), "/last");
+    }
+    // The document remembers the folder its files went to; the row keeps its own while the choice is on.
+    cancel(&mut app);
+    let home = json!(home.to_string_lossy());
+    Arc::make_mut(&mut app.session.active_mut().unwrap().doc).export_settings = Map::from_iter([("folder".into(), home.clone())]);
+    for (on, want) in [(true, json!("/last")), (false, home)] {
+        app.session.keep_screen_export(Map::from_iter([("folder".into(), json!("/last")), ("documentFolder".into(), json!(on))]));
+        open(&mut app);
+        assert_eq!(field(&app, "folder"), want);
+        cancel(&mut app);
+    }
+    // A document that exported to a folder of its own choice keeps it, whatever the last window of another one had.
+    Arc::make_mut(&mut app.session.active_mut().unwrap().doc).export_settings = Map::from_iter([("folder".into(), json!("/chosen"))]);
+    app.session.keep_screen_export(Map::from_iter([("folder".into(), json!("/last")), ("documentFolder".into(), json!(true))]));
+    open(&mut app);
+    assert_eq!(field(&app, "folder"), "/chosen");
+}
+
+/// With Export to the Document's Folder on, the disabled row shows the folder the files go to, also after a save that
+/// finished while the window was open gave the document another file without an edit.
+#[test]
+fn the_folder_row_shows_the_folder_of_the_document() {
+    let (mut app, _) = app(1, false);
+    let home = std::path::absolute("/work/clients").unwrap();
+    let mut w = Window::default();
+    open(&mut app);
+    set(&mut app, "folder", json!("/last"));
+    set(&mut app, "documentFolder", json!(true));
+    assert_eq!(w.folder_row(&mut app), ("/last".to_string(), false), "never saved");
+    for folder in [home.clone(), home.join("src")] {
+        app.session.active_mut().unwrap().path = Some(folder.join("logo.vectorcraft").to_string_lossy().into_owned());
+        assert_eq!(w.folder_row(&mut app), (folder.to_string_lossy().into_owned(), true));
+    }
+    set(&mut app, "documentFolder", json!(false));
+    assert_eq!(w.folder_row(&mut app), ("/last".to_string(), false));
+}
+
+/// The replies of `ui.inspect` and `ui.dialog.set` leave the window's folder empty when the request may not read it; the
+/// window keeps it.
+#[test]
+fn a_confined_request_does_not_see_the_folder_of_the_last_export() {
+    let dir = vectorcraft_testkit::TempDir::new("screens-roots");
+    let (inside, outside) = (dir.join("in"), dir.join("clients"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let roots = AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    for (folder, seen) in [(&outside, false), (&inside, true)] {
+        let (mut app, _) = app(1, false);
+        let folder = json!(folder.to_string_lossy());
+        app.session.keep_screen_export(Map::from_iter([("folder".into(), folder.clone())]));
+        open(&mut app);
+        let shown = json!(if seen { folder.as_str().unwrap() } else { "" });
+        let inspected = confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "ui.inspect", json!({})));
+        assert_eq!(inspected["result"]["dialogs"][0]["fields"]["folder"], shown, "{inspected}");
+        let set = json!({"field": "prefix", "value": "x-"});
+        let reply = confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "ui.dialog.set", set));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(!reply.to_string().contains("clients"), "{reply}");
+        assert_eq!(field(&app, "folder"), folder, "the window keeps it");
+    }
+}
+
 #[test]
 fn a_preset_export_reopens_on_its_rows() {
     let (mut app, _) = app(1, true);
@@ -814,6 +1013,15 @@ impl Window {
         update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_string))
     }
 
+    /// The folder the Export to row shows and whether the row is disabled, after the frame that lays the dialogs out.
+    fn folder_row(&mut self, app: &mut VectorcraftApp) -> (String, bool) {
+        self.run(app, vec![]);
+        let update = self.run(app, vec![]).platform_output.accesskit_update.expect("an accessibility tree");
+        let row = update.nodes.iter().find(|(_, n)| n.role() == Role::TextInput && n.label() == Some("Export to:"));
+        let (_, row) = row.expect("the folder row");
+        (row.value().unwrap_or_default().to_string(), row.is_disabled())
+    }
+
     /// Whether the keyboard focus is in a text field, after the frame that lays the dialogs out.
     fn in_text_field(&mut self, app: &mut VectorcraftApp) -> bool {
         self.run(app, vec![]);
@@ -880,6 +1088,102 @@ fn clear_selection_leaves_nothing_to_export() {
     assert_eq!((field(&app, "boards"), field(&app, "select")), (json!([false, false]), json!("range")));
     set(&mut app, "folder", json!(temp_folder("cleared").to_string_lossy()));
     stays_open(&mut app);
+}
+
+#[test]
+fn invalid_tab_view_and_document_folder_values_are_refused() {
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    for (key, value) in [("tab", "layers"), ("view", "tiles"), ("documentFolder", "yes")] {
+        let before = field(&app, key);
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(field(&app, key), before, "{key}");
+    }
+}
+
+/// `ui.dialog.set` refuses a value outside a field's list of values, or of another type, and changes no field.
+#[test]
+fn values_the_fields_cannot_hold_are_refused() {
+    let (mut app, _) = app(2, false);
+    open(&mut app);
+    for (key, value) in [
+        ("pdfs", json!("both")),
+        ("select", json!("some")),
+        ("subfolderBy", json!("artboard")),
+        ("preset", json!("desktop")),
+        ("__settings", json!("bmp")),
+        ("range", json!(2)),
+        ("folder", json!(2)),
+        ("prefix", json!(2)),
+        ("exportPreset", json!(2)),
+        ("__savePreset", json!(2)),
+        ("openLocation", json!("yes")),
+        ("subfolders", json!("no")),
+        ("includeBleed", json!("yes")),
+        ("includeArtboardFill", json!("yes")),
+        ("boards", json!(true)),
+        ("boards", json!([true, "no"])),
+        ("assets", json!(1)),
+        ("assets", json!([-1])),
+        ("formats", json!({"format": "png"})),
+        ("formats", json!(["png"])),
+        ("formats", json!([{"format": 42}])),
+        ("formats", json!([{"format": "png", "scale": 2}])),
+        ("formats", json!([{"format": "png", "width": 100}])),
+        ("formats", json!([{"format": "png", "height": 100}])),
+        ("formats", json!([{"format": "png", "ppi": 144}])),
+        ("formats", json!([{"format": "png", "suffix": 2}])),
+        ("formats", json!([{"format": "png", "folder": 2}])),
+        ("settings", json!([])),
+        ("settings", json!({"png": "transparent"})),
+        ("settings", json!({"pnng": {}})),
+    ] {
+        let before = values(&app);
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
+        assert_eq!(reply["ok"], false, "{key}: {reply}");
+        assert_eq!(values(&app), before, "{key}");
+    }
+}
+
+/// `ui.dialog.set` changes no fields when any value in the request is refused.
+#[test]
+fn a_refused_field_value_leaves_all_fields_unchanged() {
+    let (mut app, _) = app(2, false);
+    open(&mut app);
+    let before = values(&app);
+    let fields = json!({"fields": [{"field": "prefix", "value": "proof-"}, {"field": "pdfs", "value": "both"}]});
+    let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", fields);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(values(&app), before);
+}
+
+/// `ui.dialog.set` takes every value of the fields that have a list of values.
+#[test]
+fn the_listed_values_of_a_field_are_accepted() {
+    let (mut app, _) = app(2, false);
+    open(&mut app);
+    for (key, listed) in [
+        ("pdfs", ["single", "multiple"].as_slice()),
+        ("select", &["range", "full", "all"]),
+        ("subfolderBy", &["format", "scale"]),
+        ("preset", &["mobile", "density", ""]),
+        ("__settings", &["svg", ""]),
+    ] {
+        for value in listed {
+            let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
+            assert_eq!(reply["ok"], true, "{key}: {reply}");
+            assert_eq!(field(&app, key), *value, "{key}");
+        }
+    }
+    // A format without settings, as an applied preset can leave it.
+    set(&mut app, "settings", json!({"png": null}));
+    assert_eq!(field(&app, "settings"), json!({"png": null}));
+    let formats = json!([{
+        "format": "png", "scale": "2x", "suffix": null, "folder": null, "width": null, "height": null, "ppi": null
+    }]);
+    set(&mut app, "formats", formats.clone());
+    assert_eq!(field(&app, "formats"), formats);
 }
 
 /// `ui.dialog.set` of `exportPreset` applies the preset it names, as a pick in the ☰ menu does, so

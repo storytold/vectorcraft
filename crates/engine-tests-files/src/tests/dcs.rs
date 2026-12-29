@@ -625,12 +625,42 @@ fn the_link_watch_reads_the_link_again_when_only_a_plate_file_changes() {
     let mut s = session();
     let r = s.execute("file.place", &json!({ "path": path })).unwrap();
     let id = image_of(&s, &r["ids"][0]).id;
-    let files: Vec<String> = crate::link_watch::linked_files(&s.doc().unwrap().doc).into_iter().map(|(p, _)| p).collect();
+    let files = crate::link_watch::linked_files(s.doc().unwrap());
     assert!(files.iter().any(|p| p.ends_with("pic.C")), "the plate file is watched too: {files:?}");
     // The first look only remembers the files.
     assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
     write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
     assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+    let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
+    assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
+}
+
+/// The plates of a DCS file found by its name beside the document are watched where they are now. A
+/// second DCS file of that folder that names the same plate file, and is away when the plate
+/// changes, is read again once it is back.
+#[test]
+fn the_link_watch_follows_the_plates_of_a_file_found_away_from_its_stored_path() {
+    let (old, dir) = (temp_dir("plate-watch-old"), temp_dir("plate-watch-moved"));
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%EndComments\nshowpage\n";
+    let plate = plate_eps([0, 255, 255, 255]);
+    let mut s = session();
+    s.doc_mut().unwrap().path = Some(dir.join("doc.vectorcraft").to_string_lossy().into_owned());
+    write(&old, "pic.C", plate.as_bytes());
+    let mut place = |folder: &std::path::Path, name: &str| {
+        let path = write(folder, name, main.as_bytes());
+        let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+        image_of(&s, &r["ids"][0]).id
+    };
+    let id = place(&old, "pic.eps");
+    write(&dir, "pic.C", plate.as_bytes());
+    let other = place(&dir, "other.eps");
+    std::fs::rename(old.join("pic.eps"), dir.join("pic.eps")).unwrap();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([]));
+    std::fs::rename(dir.join("other.eps"), dir.join("away.eps")).unwrap();
+    write(&dir, "pic.C", format!("{}% more\n", plate_eps([255, 255, 255, 0])).as_bytes());
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([id.0]));
+    std::fs::rename(dir.join("away.eps"), dir.join("other.eps")).unwrap();
+    assert_eq!(s.execute("links.updateChanged", &json!({})).unwrap()["updated"], json!([other.0]));
     let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
 }
@@ -1067,6 +1097,52 @@ fn update_and_relink_warn_of_a_swatch_kept_for_a_new_spot_plate() {
     assert!(s.execute("links.update", &json!({ "ids": [id.0] })).unwrap().get("warnings").is_some(), "every read warns");
 }
 
+/// An older `.ai` that links to the file `named`.
+fn older_ai(named: &str) -> String {
+    format!(
+        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 51 31\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
+         %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
+         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20.25 10.25 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
+         %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
+    )
+}
+
+/// Whether each placed document of `s` shows a preview, and whether it shows plates.
+fn placed_previews(s: &Session) -> Vec<Option<(bool, bool)>> {
+    let doc = &s.doc().unwrap().doc;
+    let mut shown = vec![];
+    doc.walk(|n| {
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            shown.push(doc.images.get(&p.key).map(|blob| (blob.is_proxy(), blob.separated().is_some())));
+        }
+    });
+    shown
+}
+
+/// A file saved with its linked files keeps a placed document whose DCS file was missing when it opened
+/// as it is: the plates that the file shows by then belong to an image, which only the output has.
+#[test]
+fn a_placed_document_saved_with_its_files_takes_no_dcs_plates() {
+    let dir = temp_dir("legacy-included");
+    std::fs::create_dir(dir.join("links")).unwrap();
+    let path = write(&dir, "poster.ai", older_ai("links/pic.eps").as_bytes());
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": path })).unwrap();
+    assert_eq!(placed_previews(&s), [Some((true, false))]);
+    write(&dir, "links/pic.eps", &two_plates());
+    for (command, format, include) in [
+        ("document.export", "eps", "includeLinkedFiles"),
+        ("document.serialize", "vectorcraft", "includeLinked"),
+        ("document.export", "ai", "includeLinked"),
+    ] {
+        let saved = s.execute(command, &json!({ "format": format, include: true })).unwrap();
+        let mut opened = Session::new();
+        let name = format!("saved.{format}");
+        opened.execute("document.open", &json!({ "name": name, "dataBase64": saved["dataBase64"] })).unwrap();
+        assert_eq!(placed_previews(&opened), [Some((true, false))], "{format}");
+    }
+}
+
 /// An older `.ai` names a linked file by its path alone, so only the file shows that it is a DCS
 /// file: opening the `.ai` reads it as an image of its plates, over the box the record gives.
 #[test]
@@ -1074,13 +1150,7 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let dir = temp_dir("legacy-named");
     let named = "links/pic.eps";
     std::fs::create_dir(dir.join("links")).unwrap();
-    let program = format!(
-        "%!PS-Adobe-3.0\n%%Creator: a script\n%%BoundingBox: 10 10 51 31\n%AI5_FileFormat 4.0\n%AI3_TemplateBox: 100 50 100 50\n\
-         %AI5_ArtSize: 200 100\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%AI5_BeginLayer\n\
-         1 1 1 1 0 0 0 79 128 255 Lb\n(Art) Ln\n0 A\n[2 0 0 2 10 10] 0 0 20.25 10.25 ({named}) `\n%%IncludeFile: {named}\n~\nLB\n\
-         %AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n"
-    );
-    let path = write(&dir, "poster.ai", program.as_bytes());
+    let path = write(&dir, "poster.ai", older_ai(named).as_bytes());
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({ "path": path })).unwrap();
     let node = &s.doc().unwrap().doc.layers[0].children().unwrap()[0];

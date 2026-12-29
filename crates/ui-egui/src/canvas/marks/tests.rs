@@ -149,6 +149,7 @@ fn hidden_characters_off_and_a_closed_document_release_the_text_nodes() {
 /// belong to the edit in the current document.
 #[test]
 fn a_window_shows_the_marks_of_its_own_document() {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let mut app = app();
     text(&mut app, 20, 60, "one two");
     app.session.active_mut().unwrap().print_tiling = true;
@@ -519,14 +520,14 @@ fn live_paint_gaps_follow_the_selected_groups() {
     assert!(live_paint_gap_overlays(&mut app).is_empty());
 }
 
-/// View → Show Curvature Comb: a selected circle of radius 100 gets teeth 20 screen points long at
-/// zoom 1 and 10 at zoom 2, where it shows twice as large (within 3%: the circle is made of cubics),
+/// View → Show Curvature Comb: a selected circle of radius 200 gets teeth 10 screen points long at
+/// zoom 1 and 5 at zoom 2, where it shows twice as large (within 3%: the circle is made of cubics),
 /// and a line through their tips; a compound path gets a comb on each of its paths; nothing
 /// selected draws nothing.
 #[test]
 fn the_curvature_comb_follows_the_selection_and_the_zoom() {
     let mut app = app();
-    let id = app.session.execute("shape.ellipse", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    let id = app.session.execute("shape.ellipse", &json!({"x": 100, "y": 50, "width": 400, "height": 400})).unwrap()["id"].as_u64().unwrap();
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
     let teeth = |o: &[Overlay], zoom: f64| -> Vec<f64> {
         o.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some(a.distance(*b) * zoom) } else { None }).collect()
@@ -536,7 +537,7 @@ fn the_curvature_comb_follows_the_selection_and_the_zoom() {
         let o = curvature_comb_overlays(&app, zoom);
         let got = teeth(&o, zoom);
         assert_eq!(got.len(), 64, "16 teeth on each of the circle's four segments");
-        let want = 2000.0 / (100.0 * zoom);
+        let want = 2000.0 / (200.0 * zoom);
         assert!(got.iter().all(|t| (t - want).abs() < 0.03 * want), "{zoom}: {got:?}");
         assert!(got.iter().zip(&at_one).all(|(t, one)| (t * zoom - one).abs() < 1e-9), "zoom divides each tooth's screen length");
         assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 1, "one line through the tips");
@@ -557,6 +558,85 @@ fn the_curvature_comb_follows_the_selection_and_the_zoom() {
     assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(true));
     assert!(app.ui.view.curvature_comb);
     assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(false));
+}
+
+/// A tooth up to a third of the limit keeps its length; a longer one stays under the limit and
+/// still grows with the curvature.
+#[test]
+fn a_curvature_comb_tooth_grows_toward_its_limit() {
+    assert_eq!(limited_tooth(5.0, 60.0), 5.0);
+    assert_eq!(limited_tooth(20.0, 60.0), 20.0);
+    let long = [20.0, 21.0, 40.0, 200.0, 1000.0, 100_000.0].map(|length| limited_tooth(length, 60.0));
+    assert!(long.windows(2).all(|w| w[0] < w[1] && w[1] < 60.0), "{long:?}");
+    assert_eq!(limited_tooth(f64::INFINITY, 60.0), 60.0);
+    assert_eq!(limited_tooth(20.0, 0.0), 0.0);
+}
+
+/// The limit comes from the whole subpath: a short bend keeps its teeth when the comb's budget
+/// leaves out the segment beside it.
+#[test]
+fn a_curvature_comb_limit_does_not_depend_on_the_budget() {
+    let bend = |x: f64, y: f64, h_in: (f64, f64), h_out: (f64, f64)| {
+        let mut a = craft_geom::Anchor::corner(Point::new(x, y));
+        (a.h_in, a.h_out) = (Point::new(h_in.0, h_in.1), Point::new(h_out.0, h_out.1));
+        a
+    };
+    let anchors =
+        vec![bend(0.0, 0.0, (0.0, 0.0), (0.0, 5.0)), bend(10.0, 10.0, (5.0, 10.0), (10.0, 10.0)), bend(20.0, 10.0, (20.0, 10.0), (100.0, 10.0))];
+    let sp = SubPath::new(anchors, false);
+    let combed = |budget: usize| {
+        let mut teeth = curvature_comb(&sp, 2, COMB_SCALE, budget);
+        limit_comb(&sp, &mut teeth, 1.0);
+        teeth
+    };
+    let (all, some) = (combed(4), combed(2));
+    assert_eq!((all.len(), some.len()), (4, 2), "the smaller budget leaves out the second segment");
+    assert_eq!(all[..2].iter().map(|t| t.tip).collect::<Vec<_>>(), some.iter().map(|t| t.tip).collect::<Vec<_>>());
+    assert!(some[0].at.distance(some[0].tip) > COMB_LONGEST_SHARE * 20.0, "the box holds the last anchor's handle");
+    assert_eq!([all[2].tip, all[3].tip], [all[2].at, all[3].at], "a straight segment's teeth keep no length");
+}
+
+/// The curvature comb of a path that is small on screen, or that has a very tight bend, stays
+/// near the path; the tight ends of an ellipse still have longer teeth than its flat sides, and a
+/// small path inside a large one in a compound path is limited by its own size.
+#[test]
+fn the_curvature_comb_stays_near_a_small_path() {
+    let mut app = app();
+    let ellipse = |app: &mut VectorcraftApp, w: f64, h: f64| {
+        let r = app.session.execute("shape.ellipse", &json!({"x": 300.0 - w / 2.0, "y": 300.0 - h / 2.0, "width": w, "height": h}));
+        let id = r.unwrap()["id"].as_u64().unwrap();
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        id
+    };
+    let teeth = |app: &VectorcraftApp, zoom: f64| -> Vec<(Point, f64)> {
+        let o = curvature_comb_overlays(app, zoom);
+        o.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((*a, a.distance(*b) * zoom)) } else { None }).collect()
+    };
+    for (w, h) in [(8.0, 8.0), (40.0, 10.0), (400.0, 20.0)] {
+        ellipse(&mut app, w, h);
+        for zoom in [1.0, 4.0] {
+            let got = teeth(&app, zoom);
+            let longest = got.iter().map(|(_, t)| *t).fold(0.0, f64::max);
+            let limit = COMB_LONGEST.min(COMB_LONGEST_SHARE * w * zoom);
+            assert!(longest < limit && longest > 0.5 * limit, "{w} × {h} at {zoom}: {longest} of {limit}");
+            let o = curvature_comb_overlays(&app, zoom);
+            let tips: Vec<_> = o.iter().filter_map(|o| if let Overlay::Line { b, .. } = o { Some(*b) } else { None }).collect();
+            let Some(Overlay::Path { path, .. }) = o.last() else { panic!("no line through the tips") };
+            let line: Vec<_> = path.elements().iter().filter_map(|e| e.end_point()).collect();
+            assert_eq!(line[..tips.len()], tips, "the line runs through the shortened teeth's tips");
+            if w > h {
+                let end = got.iter().max_by(|a, b| a.0.x.total_cmp(&b.0.x)).unwrap().1;
+                let side = got.iter().max_by(|a, b| a.0.y.total_cmp(&b.0.y)).unwrap().1;
+                assert!(end > side, "{w} × {h} at {zoom}: {end} at the end, {side} on the side");
+            }
+        }
+    }
+    let ids = [(400.0, 400.0), (8.0, 8.0)].map(|(w, h)| ellipse(&mut app, w, h));
+    app.session.execute("select.set", &json!({"ids": ids})).unwrap();
+    app.session.execute("object.compoundPath.make", &json!({})).unwrap();
+    let inner: Vec<_> = teeth(&app, 1.0).into_iter().filter(|(at, _)| at.distance(Point::new(300.0, 300.0)) < 10.0).collect();
+    assert_eq!(inner.len(), 64, "the small circle's teeth");
+    assert!(inner.iter().all(|(_, t)| *t < COMB_LONGEST_SHARE * 8.0), "{inner:?}");
 }
 
 /// The heights of the guides of the glyph artboards in `view`.
@@ -776,6 +856,8 @@ fn a_guide_error_stays_while_another_document_has_one() {
 /// The status bar draws before the canvas, so a pass whose canvas sets or clears a message asks for another one.
 #[test]
 fn a_message_from_the_canvas_asks_for_a_pass_that_shows_it() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     let ctx = crate::testing::ui_context();
     let settle = |app: &mut VectorcraftApp| assert!((0..50).any(|_| !window_pass(app, &ctx)), "the window comes to rest");
@@ -956,12 +1038,9 @@ fn kept_slices(app: &mut VectorcraftApp) -> Arc<Vec<vectorcraft_doc::SliceArea>>
     kept
 }
 
-/// With Clip to Artboard off, reading a placed file whose brush art reaches past its box lays the
-/// slices out again, in the same document revision.
-#[test]
-fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
+/// A line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
+fn placed_nib(test: &str) -> (VectorcraftApp, vectorcraft_testkit::TempDir) {
     use vectorcraft_color::{Color, Paint};
-    // The file: a line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
     let mut file = vectorcraft_doc::Document::new(100.0, 100.0);
     let mut lib = vectorcraft_brush::library(&file);
     let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
@@ -973,14 +1052,25 @@ fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
     look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     let line = craft_geom::shapes::line(Point::new(50.0, 40.0), Point::new(50.0, 60.0));
     let (id, layer) = (file.alloc_id(), file.layers[0].id);
-    file.insert(Some(layer), 0, Node::path(id, line, look)).unwrap();
-    let dir = vectorcraft_testkit::TempDir::new("marks-slices-placed");
+    let mut art = Node::path(id, line, look);
+    // Each fixture needs distinct file content because parsed reads are shared across tests.
+    art.name = Some(test.into());
+    file.insert(Some(layer), 0, art).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new(test);
     let path = dir.join("nib.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&file)).unwrap();
 
     let mut app = app();
     let place = json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"});
     assert_eq!(app.session.execute("file.place", &place).unwrap()["linked"], true);
+    (app, dir)
+}
+
+/// With Clip to Artboard off, reading a placed file whose brush art reaches past its box lays the
+/// slices out again, in the same document revision.
+#[test]
+fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
+    let (mut app, _dir) = placed_nib("marks-slices-placed");
     app.session.execute("object.slice.create", &json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
     app.session.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
     let left = |slices: &[vectorcraft_doc::SliceArea]| slices.iter().map(|a| a.rect.x0).fold(f64::INFINITY, f64::min);
@@ -994,6 +1084,53 @@ fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
     drop(doc.with_placed_art());
     let read = kept_slices(&mut app);
     assert!(left(&read) < 192.0, "the nib paints 10 pt left of the line: {read:?}");
+}
+
+#[test]
+fn print_tiling_follows_the_brush_art_of_a_placed_file_once_it_is_read() {
+    print_tiling_follows_placed_nib("marks-print-tiling-placed", false);
+}
+
+#[test]
+fn print_tiling_follows_hidden_placed_art_when_printing_all_layers() {
+    print_tiling_follows_placed_nib("marks-print-tiling-hidden-placed", true);
+}
+
+fn print_tiling_follows_placed_nib(test: &str, hidden: bool) {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let (mut app, _dir) = placed_nib(test);
+    // Keep a visible copy to load the link independently of the print layout under test.
+    let source = app.session.active().unwrap().doc.clone();
+    if hidden {
+        app.session.execute("layer.setProps", &json!({"id": source.layers[0].id.0, "visible": false})).unwrap();
+        assert!(!app.session.active().unwrap().doc.layers[0].visible);
+    }
+    let print_layers = if hidden { "all" } else { "visiblePrintable" };
+    app.session
+        .execute(
+            "print.setup",
+            &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false, "printLayers": print_layers}}),
+        )
+        .unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    let st = app.session.active().unwrap();
+    let (doc, revision) = (st.doc.clone(), st.revision);
+    // Evict the read made by placement and keep the first layout on the saved preview.
+    let before = vectorcraft_doc::placed_document::with_previews(|| {
+        drop(source.with_placed_art());
+        marks_of(&mut app, &view());
+        app.canvas.print_tiling.as_ref().unwrap().1.clone()
+    });
+
+    drop(source.with_placed_art());
+    marks_of(&mut app, &view());
+    assert_eq!(app.session.active().unwrap().revision, revision);
+    let after = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert_ne!(*before, *after, "the linked brush changes the printed area");
+    assert_eq!(*after, vectorcraft_engine::cmd::printtiling::pages(&doc).unwrap());
+    marks_of(&mut app, &view());
+    assert!(Arc::ptr_eq(&after, &app.canvas.print_tiling.as_ref().unwrap().1));
 }
 
 /// Installing a plug-in, which can change what the effects of the art draw, lays the slices out
@@ -1019,6 +1156,7 @@ fn a_plug_in_change_lays_the_slices_out_again() {
 
 #[test]
 fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let mut app = app();
     app.session.active_mut().unwrap().print_tiling = true;
     marks_of(&mut app, &view());
@@ -1248,6 +1386,7 @@ fn a_targeted_layers_slice_shows_as_the_selected_one() {
 
 #[test]
 fn ppd_tiling_failures_retry_at_bounded_intervals() {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let mut app = app();
     app.session.execute("print.setup", &json!({"settings": {"media": "custom", "width": 72, "height": 72, "margin": 100}})).unwrap();
     app.session.active_mut().unwrap().print_tiling = true;

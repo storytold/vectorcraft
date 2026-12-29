@@ -102,8 +102,8 @@ pub struct OpenDialogs {
     pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
-    /// The pending color pick for Live Paint's Properties controls.
-    pub live_paint_color: Option<option_form::ToolColorPick>,
+    /// The pending color pick of a tool option in the Properties panel.
+    pub tool_color: Option<option_form::ToolColorPick>,
     /// The preferences that switches of the tools' dialogs follow.
     pub kept: tool_options::KeptPreferences,
 }

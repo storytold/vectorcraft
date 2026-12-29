@@ -339,6 +339,13 @@ fn with_stores(mut h: Headless) -> Headless {
     h
 }
 
+/// The environment variables that a CLI built for the release `channel` asks the launcher to pass on to the app: the one
+/// that moves the settings folder, where the app writes its connection file. A Nightly app refuses that variable, so a
+/// Nightly CLI names none.
+fn launch_variables(channel: Option<&str>) -> &'static [&'static str] {
+    if channel == Some("nightly-v1") { &[] } else { &["VECTORCRAFT_CONFIG_DIR"] }
+}
+
 /// Plain `mcp`'s window lookup: the agent settings in `dir`, the closed-app choice (`--when-closed`
 /// overrides the saved one), the desktop app beside this CLI to start, and headless sessions with
 /// the user's stores, or confined to the agent folders without them.
@@ -346,7 +353,9 @@ fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> L
     let mut cfg = LiveConfig::new(dir, |dir| agent_settings::read_agents(dir).0);
     cfg.read_agents = Some(agent_settings::read_agents);
     cfg.when_closed = when_closed;
-    cfg.launch = std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher(&cli, vectorcraft_mcp::agents::APP_EXE));
+    let passed = launch_variables(option_env!("VECTORCRAFT_BUILD_CHANNEL"));
+    cfg.launch =
+        std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher_with_env(&cli, vectorcraft_mcp::agents::APP_EXE, passed));
     cfg.headless = Box::new(|roots| match roots {
         Some(roots) => Headless::with_document().with_automation_roots(Some(roots)),
         None => with_stores(Headless::with_document()),
@@ -737,10 +746,14 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let mut h = Headless::new();
     h.call("app.open", json!({"path": input})).map_err(|e| format!("{input}: {e}"))?;
     let doc = &h.session.doc().map_err(|e| e.to_string())?.doc;
+    let left_out = vectorcraft_render::made_art_left_out();
+    let img = vectorcraft_render::encode::first_artboard(doc, size);
+    if vectorcraft_render::made_art_left_out() != left_out {
+        errln!("{input}: the thumbnail leaves out some of the art that blends and effects make");
+    }
     // A picture without a visible pixel is an error, and the file manager keeps the file's icon.
-    let img = vectorcraft_render::encode::first_artboard(doc, size)
-        .filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0))
-        .ok_or_else(|| format!("{input}: the document shows nothing"))?;
+    let img =
+        img.filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0)).ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
     write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
 }
@@ -763,7 +776,7 @@ fn limit_thumbnail_time(timer: std::thread::Builder) -> Result<(), String> {
 /// than `size` or without a visible pixel, or can't be read: `thumbnail` then opens the document.
 fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
     let ext = Path::new(input).extension().and_then(|e| e.to_str())?;
-    if !(vectorcraft_format::is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")) {
+    if !vectorcraft_format::is_native_or_template_ext(ext) {
         return None;
     }
     let bytes = vectorcraft_quicklook::read_file(Path::new(input), THUMBNAIL_MAX_FILE).ok()?;
@@ -1071,6 +1084,14 @@ fn bench(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod live_config_tests {
     use super::*;
+
+    #[test]
+    fn the_app_gets_the_settings_folder_variable_except_a_nightly() {
+        for channel in [None, Some("stable")] {
+            assert_eq!(launch_variables(channel), ["VECTORCRAFT_CONFIG_DIR"], "{channel:?}");
+        }
+        assert_eq!(launch_variables(Some("nightly-v1")), <[&str; 0]>::default());
+    }
 
     // Without the suite's AI-MCP flag, “Let AI agents use this window” saved in agents.json lets
     // agents in: while the app is closed, plain `mcp` follows the saved closed-app choice instead of

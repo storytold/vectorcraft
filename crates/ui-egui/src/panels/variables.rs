@@ -95,23 +95,22 @@ const MENU: [&str; 25] = [
     SELECT_ALL_BOUND,
 ];
 
-/// The bottom bar's two rows of buttons: each one's icon and command.
-const FOOTER: [&[(&str, &str)]; 2] = [
-    &[
-        ("type", "variable.makeTextDynamic"),
-        ("eye", "variable.makeVisibilityDynamic"),
-        ("image", "variable.makeImageDynamic"),
-        ("chart-column", "variable.makeGraphDynamic"),
-        ("plus", "variable.define"),
-        ("link-2-off", UNBIND),
-        // The bin deletes the highlighted variable only, as the reference panel's does.
-        ("trash-2", DELETE_VARIABLE),
-        // Drawn pressed while the variables are locked.
-        ("lock", LOCK),
-    ],
+/// The bottom bar's buttons in order: each one's icon and command. Those that do not fit on a line continue on the next.
+const FOOTER: &[(&str, &str)] = &[
+    ("type", "variable.makeTextDynamic"),
+    ("eye", "variable.makeVisibilityDynamic"),
+    ("image", "variable.makeImageDynamic"),
+    ("chart-column", "variable.makeGraphDynamic"),
+    ("plus", "variable.define"),
+    ("link-2-off", UNBIND),
+    // The bin deletes the highlighted variable only.
+    ("trash-2", DELETE_VARIABLE),
+    // Drawn pressed while the variables are locked.
+    ("lock", LOCK),
     // Capture records what the art holds now as a new row (paste: take it in); Update writes the art
     // back into the row that is active (save: write it out).
-    &[("clipboard-paste", "dataset.capture"), ("save", "dataset.update")],
+    ("clipboard-paste", "dataset.capture"),
+    ("save", "dataset.update"),
 ];
 
 /// The file types of the Import… and Import Data Sets… dialogs.
@@ -424,7 +423,7 @@ enum Act {
     Options(String),
 }
 
-/// Draw document variables, data sets and their two-row footer of capture and binding controls.
+/// Draw document variables, data sets and their footer of binding and capture buttons, which wraps to the panel's width.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
         Text::new(tl!("No document")).shade(Shade::Muted).show(ui);
@@ -633,17 +632,13 @@ fn data_set_list(ui: &mut Ui, sets: &[SetRow], acts: &mut Vec<Act>) {
 fn footer(ui: &mut Ui, states: &RowStates) -> Option<&'static str> {
     let mut pressed = None;
     FooterBar::body().show(ui, |ui, _| {
-        Stack::new().show(ui, |ui, _| {
-            for row in FOOTER {
-                Row::new().wrap(true).show(ui, |ui, _| {
-                    for &(icon, id) in row {
-                        let name = title(id, states.locked);
-                        let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).enabled(states.enabled(id));
-                        if button.selected(id == LOCK && states.locked).show(ui).clicked() {
-                            pressed = Some(id);
-                        }
-                    }
-                });
+        Row::new().wrap(true).show(ui, |ui, _| {
+            for &(icon, id) in FOOTER {
+                let name = title(id, states.locked);
+                let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).enabled(states.enabled(id));
+                if button.selected(id == LOCK && states.locked).show(ui).clicked() {
+                    pressed = Some(id);
+                }
             }
         });
     });
@@ -761,7 +756,7 @@ fn import_data_source(app: &mut VectorcraftApp) -> Value {
     ask_open(app, &[("Data sources", &["csv", "tsv", "txt", "xml"]), CSV, XML], "variable.import")
 }
 
-/// Import Data Sets…: a comma- or tab-separated file, and `dataset.import` on it.
+/// Import Data Sets…: a file separated by commas, tabs or semicolons, and `dataset.import` on it.
 fn import_datasets(app: &mut VectorcraftApp) -> Value {
     ask_open(app, &[CSV], "dataset.import")
 }

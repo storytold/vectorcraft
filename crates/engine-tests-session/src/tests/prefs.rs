@@ -354,6 +354,21 @@ fn contrast_takes_standard_high_and_system() {
     assert_eq!(s.prefs.ui_contrast, "standard");
 }
 
+/// Panel Dividers starts at Gray, also in preferences saved without it, and takes its three choices by id or label.
+#[test]
+fn panel_dividers_take_gray_tint_and_glow() {
+    let old: Prefs = serde_json::from_value(json!({"uiContrast": "high"})).unwrap();
+    assert_eq!(old.panel_dividers, "gray");
+    let mut s = Session::new();
+    assert_eq!(s.prefs.panel_dividers, "gray");
+    for (value, saved) in [("Accent Glow", "glow"), ("tint", "tint"), ("Gray", "gray"), ("glow", "glow")] {
+        s.execute("prefs.set", &json!({"key": "panelDividers", "value": value})).unwrap();
+        assert_eq!(s.prefs.panel_dividers, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "panelDividers", "value": "red"})).is_err());
+    assert_eq!(s.prefs.panel_dividers, "glow");
+}
+
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
@@ -1175,6 +1190,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     // Off: the pointer of each tool whose own pointer the preference replaces.
     let own = [
         ("pen", Cursor::Pen),
+        ("quickPen", Cursor::QuickPen),
         ("addAnchor", Cursor::PenAdd),
         ("deleteAnchor", Cursor::PenDelete),
         ("anchorPoint", Cursor::AnchorPoint),
@@ -1274,6 +1290,7 @@ fn precise_cursors_replace_every_pen_state() {
     use vectorcraft_tools::Cursor;
     for c in [
         Cursor::Pen,
+        Cursor::QuickPen,
         Cursor::PenDrawing,
         Cursor::PenAdd,
         Cursor::PenDelete,

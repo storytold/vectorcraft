@@ -100,7 +100,10 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         doc.menu,
                     )
                 }),
-                borrowed(ctx, "screen-export-presets", &prefs.screen_export_presets),
+                (
+                    borrowed(ctx, "screen-export-presets", &prefs.screen_export_presets),
+                    borrowed(ctx, "last-screen-export", &prefs.last_screen_export),
+                ),
                 session.documents().iter().map(|doc| doc.uid).collect::<Vec<_>>(),
                 file_capabilities(app),
                 (prefs.export_for_screens_extended, vectorcraft_render::effects::stroke::trim_key()),
@@ -245,7 +248,16 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.artboard_update_while_dragging,
                     prefs.convert_to_artboards_offset,
                     prefs.move_locked_with_artboard,
-                    (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
+                    // The preferences that the Tool Options section shows.
+                    (
+                        (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
+                        prefs.paintbrush_click_draws_dot,
+                        prefs.measure_curve_normal_divisions,
+                        prefs.ease_arc_ends,
+                        prefs.keep_ellipse_anchors_live,
+                        prefs.blend_options,
+                        prefs.perspective_widget,
+                    ),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),

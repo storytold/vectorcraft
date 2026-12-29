@@ -957,6 +957,22 @@ fn inkscape_pages_become_artboards() {
     assert_eq!(d.artboards.len(), 1);
 }
 
+/// Imported Inkscape pages recenter the document's drawing area on the final artboards rather
+/// than leaving it centered on the root `<svg>` placeholder size.
+#[test]
+fn inkscape_pages_recenter_drawing_area() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" width="100" height="100">
+        <sodipodi:namedview>
+            <inkscape:page x="0" y="0" width="100" height="100"/>
+            <inkscape:page x="9000" y="0" width="100" height="100"/>
+        </sodipodi:namedview>
+        <rect x="10" y="10" width="20" height="20" fill="red"/></svg>"#;
+    let d = import_with(svg, &ImportOptions::default()).unwrap().0;
+    assert_eq!(d.artboards.len(), 2);
+    assert_eq!(d.canvas_center, Some(d.artboards_center()));
+    assert!(d.artboards.iter().all(|a| d.artboard_fits_drawing_area(a.rect)), "all imported pages fit inside drawing area {:?}", d.drawing_area());
+}
+
 fn svg_doc() -> String {
     svg(r#"<rect x="10" y="10" width="20" height="20"/>"#)
 }
@@ -1855,6 +1871,32 @@ fn files_in_the_filters_of_many_objects_share_a_limit() {
     symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
     assert_eq!(filters, 1);
     assert_eq!(art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count(), most + 2);
+}
+
+/// The uses of a symbol whose art passes the limit of the filters' files stay instances of it: each has the
+/// filters that fitted when the symbol was made, all or some of them left out.
+#[test]
+fn a_symbol_made_past_the_filter_file_limit_keeps_its_instances() {
+    let dir = folder("filterpastsymbol");
+    let picture = noise(90);
+    std::fs::write(dir.join("img").join("a.png"), &picture).unwrap();
+    let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
+    let most = (64 << 20) / url;
+    let tile: String = (0..2).map(|i| format!(r#"<rect y="{}" width="50" height="50" filter="url(#f)"/>"#, i * 60)).collect();
+    let symbol = format!(r#"<symbol id="tile" overflow="visible">{tile}</symbol>"#);
+    let uses = r##"<use xlink:href="#tile"/>"##.repeat(3);
+    for fitting in [0, 1] {
+        let before = filtered_by_image(r#"<feImage href="img/a.png"/>"#, most - fitting);
+        let (d, w) = open_in(&dir, &format!("{symbol}{before}{uses}"));
+        let [symbol] = &d.symbols[..] else { panic!("one symbol is made") };
+        let mut filters = 0;
+        symbol.art.walk(&mut |n| filters += n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER).count());
+        assert_eq!(filters, fitting);
+        let instances = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(instances, 3, "{fitting}");
+        assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The patterns and symbols that are first shown by a use of a symbol that comes in as plain art count
