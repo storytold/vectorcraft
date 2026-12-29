@@ -6,7 +6,7 @@ use vectorcraft_engine::file_access::AutomationRoots;
 use vectorcraft_testkit::{
     TempDir,
     fixtures::exec,
-    path_roots::{Folders, Sweep, engine_params},
+    path_roots::{Folders, PathParam, Sweep, engine_params},
 };
 
 use super::{json, session};
@@ -29,6 +29,17 @@ fn every_path_param_keeps_to_the_automation_roots() {
     let sweep = Sweep { params, not_refused: &[], start: &|session, _| session, run: &run, calls: &|_, _| None };
     let problems = sweep.problems();
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+/// The sweep names a command that is refused at the write root and is not on its list of commands that write.
+#[test]
+fn the_sweep_reports_a_write_destination_that_is_not_listed() {
+    let run = |_: &mut Session, _: &Folders, _: &str, _: &Value| Err("automation path rejected: outside the write root".to_string());
+    let params = ["css.export", "file.place"].map(|id| PathParam { id, key: "path", folder: false }).to_vec();
+    let sweep = Sweep { params, not_refused: &[], start: &|session, _| session, run: &run, calls: &|_, _| None };
+    let unlisted: Vec<String> = sweep.problems().into_iter().filter(|problem| problem.contains("`WRITTEN`")).collect();
+    assert_eq!(unlisted.len(), 1, "{unlisted:?}");
+    assert!(unlisted[0].starts_with("file.place `path`"), "{unlisted:?}");
 }
 
 #[test]
