@@ -24,6 +24,19 @@ pub fn install_fonts() {
     }
 }
 
+/// The folder in [`profile::cache_dir`] with a folder for each program's saved font list.
+const FONT_LIST_DIR: &str = "Font List";
+
+/// Have the font scans keep the list of installed fonts for the next launch of `program` (`app` or
+/// `cli`), which then reads only new and changed font files. The two programs keep a list each,
+/// because a list made by another program file is not used. Before the first font scan. A run
+/// without preferences keeps none.
+pub fn install_saved_font_list(program: &str) {
+    if let Some(dir) = profile::cache_dir() {
+        vectorcraft_text::set_saved_font_list_dir(dir.join(FONT_LIST_DIR).join(program));
+    }
+}
+
 /// Have spelling and hyphenation read the Language packs installed in the Craft apps' shared font
 /// store (`proof.installPack`, or another Craft app), and install new ones there (#4936). Like the
 /// Fonts folder, whether or not `VECTORCRAFT_NO_PREFS` is set: the packs are the store's, not
@@ -150,6 +163,12 @@ pub fn attach_bevels(session: &mut vectorcraft_engine::Session) {
     if let Some(path) = store_dir(vectorcraft_engine::cmd::bevels::FILE_NAME) {
         session.attach_bevels_file(path.to_string_lossy().to_string());
     }
+}
+
+/// Have Create Font and `document.installFont` install fonts into the font store the Craft apps share. The store opens
+/// on first use.
+pub fn attach_own_fonts(session: &mut vectorcraft_engine::Session) {
+    session.own_fonts = Some(std::sync::Arc::new(vectorcraft_engine::font_install::OwnFonts::shared()));
 }
 
 #[cfg(test)]

@@ -8,44 +8,14 @@ use egui::{Event, Key, Modifiers};
 use super::*;
 use crate::tests::panel_harness::Panel;
 
-const DRAWN: Rect = Rect::new(240.0, 220.0, 260.0, 280.0);
+include!("../../../tests/support/canvas/selection/tests/turned.rs");
 
 fn drawn_bounds(app: &VectorcraftApp, id: NodeId) -> Rect {
     drawn_object(&app.session.active().unwrap().doc, id).unwrap().geometric_bounds().unwrap()
 }
 
-#[track_caller]
-fn assert_box(at: Rect, want: Rect, why: &str) {
-    assert!(is_box(at, want), "{why}: {at:?}, not {want:?}");
-}
-
 fn undo_steps(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
-}
-
-/// The bounding box, the box of the panels' fields and the selection's outline box go round the
-/// drawn art, for the key alone, with a plain object, and for the whole blend; with anchors
-/// selected, round those as drawn.
-#[test]
-fn the_boxes_of_a_turned_blend_key_go_round_it_where_it_is_drawn() {
-    let (mut app, curve) = canvas_app();
-    let (blend, bar) = turned_bar(&mut app);
-    let plain = app.session.active().unwrap().doc.node(curve).unwrap().geometric_bounds().unwrap();
-    for (ids, want, why) in [
-        (vec![bar], DRAWN, "a key alone"),
-        (vec![bar, curve], DRAWN.union(plain), "a key and a plain object"),
-        (vec![blend], DRAWN.union(Rect::new(40.0, 40.0, 60.0, 60.0)), "the whole blend"),
-    ] {
-        app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
-        let bx = app.selection_box().unwrap();
-        assert_box(bx.to_doc().transform_rect_bbox(bx.rect), want, why);
-        assert_box(app.selection_page_box().unwrap().rect, want, why);
-        // The visual bounds add the half point of the 1 pt stroke.
-        let visual = app.selection_bounds().unwrap();
-        assert!(visual.contains_rect(want) && !visual.contains_rect(want.inset(5.0)), "{why}: {visual:?}");
-    }
-    app.run("select.anchorsMany", json!({"items": [{"id": bar.0, "anchors": [[0, 1], [0, 2]]}], "mode": "set"})).unwrap();
-    assert_box(app.selection_box().unwrap().rect, Rect::new(240.0, 280.0, 260.0, 280.0), "the drawn bottom edge");
 }
 
 /// The middle handle of the drawn bottom edge, dragged down with the Selection tool, stretches the

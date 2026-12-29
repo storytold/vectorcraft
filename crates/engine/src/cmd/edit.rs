@@ -1,6 +1,7 @@
 //! File (document-level) and Edit commands, plus document queries.
 
 use crate::swatch_state::Delivery;
+pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use super::{
     f64_req, finite_numbers, has_clipboard, has_doc, has_selection, has_selection_guides_or_artboard_tool, has_selection_or_guides, index, number_or,
     object_param, ok, point_param, str_param, switch_or, u64_req,
 };
-use crate::{Clipboard, EngineError, SourceLayer, inspect};
+use crate::{Clipboard, DocState, EngineError, SourceLayer, inspect};
 
 /// Register editing commands, including document-to-document artwork drops and their parameter contracts.
 pub fn specs() -> Vec<CommandSpec> {
@@ -27,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New…",
             ["File"],
             None,
-            "{preset?: a name from file.newPresets (start from it; the other params change it), presetCategory?: a category of file.newPresets (preset names a preset of that category; default: a saved preset first, then the built-in ones; an unknown category, or one without preset, is an error), name?|title?: document name (default Untitled-N), width?: pt=612|\"210 mm\", height?: pt=792 (each more than 0 and at most 3,999,856 pt, as artboard.new takes them), units?: \"Pixels\"|\"Points\"|\"Picas\"|\"Inches\"|\"Millimeters\"|\"Centimeters\"|\"Feet\"|\"Yards\"|\"Meters\"|\"Feet & Inches\" (default: prefs unitsGeneral, as print presets; screen presets: Pixels), orientation?: \"portrait\"|\"landscape\" (swaps width and height to match), artboards?: n (a whole number, 1–1000), artboardLayout?: {layout?: \"gridByRow\"|\"gridByColumn\"|\"row\"|\"column\", columns?: n (a whole number, 1–1000; default: all in one row), rows?: n (a whole number, 1–1000; gridByColumn only, an error with another layout: that many rows, in place of columns; a preset keeps them until columns without rows or another layout is given), spacing?: pt=20, rightToLeft?: bool}, bleed?: pt|[top, bottom, left, right]|{top?, …} (0–72 pt), backgroundContents?: \"transparent\"|\"white\" (a white artboard background, not an object), colorMode?: \"rgb\"|\"cmyk\" (a CMYK document starts with CMYK swatches, stores applied colors as CMYK, and has a shipped Default Graphic Style with a CMYK white fill and a 1 pt process black stroke), canvas?: \"standard\"|\"infinite\" (default: the preset's canvas, or standard without a preset; any other value is an error; an infinite canvas holds art up to 1,000,000,000 pt from the origin instead of 4,000,000 pt and zooms from 0.0001% to 10,000,000% instead of 3.13% to 64,000%; it keeps its artboards, whose sizes have the same limits; files of version 6 and later hold it; document.setup changes it later), rasterEffectsPpi?: 72|150|300 (1–2400), previewMode?: \"default\"|\"pixel\"|\"overprint\" (overprint turns Overprint Preview on, pixel Pixel Preview in the app; default leaves both), alignNewObjectsToPixelGrid?: bool (Advanced Options › Align New Objects to Pixel Grid: paths drawn in the document are pixel-aligned; default on for the Mobile and Web presets, else off; document.setup changes it later), profile?: a category of file.newPresets|null (the New Document profile the document starts from, see file.newProfiles; default: a built-in preset's category, kept by the saved and Recent presets made from it; null or no preset: the defaults), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches), size?: a preset's size label (a preset file.newPresets lists can be passed back; ignored)} → {index, previewMode, profile?: the profile applied, warnings?: [text] (a color profile the profile's file carries that can't be used), profileError?: {profile, reason} (its file is a link or a folder, could not be read, was larger than 64 MiB or is not a native document, or the request may not read the profiles folder, a reason that leaves out the folder's path: the document has the defaults)}; new art starts with the new document's Default Graphic Style, as after paint.default, whatever fill, stroke, style, effects or transparency were set before; the size is remembered in file.newPresets' Recent",
+            "{preset?: a name from file.newPresets (start from it; the other params change it), presetCategory?: a category of file.newPresets (preset names a preset of that category; default: a saved preset first, then the built-in ones; an unknown category, or one without preset, is an error), name?|title?: document name (default Untitled-N), width?: pt=612|\"210 mm\", height?: pt=792 (each more than 0 and at most 3,999,856 pt, as artboard.new takes them), units?: \"Pixels\"|\"Points\"|\"Picas\"|\"Inches\"|\"Millimeters\"|\"Centimeters\"|\"Feet\"|\"Yards\"|\"Meters\"|\"Feet & Inches\" (default: prefs unitsGeneral, as print presets; screen presets: Pixels), orientation?: \"portrait\"|\"landscape\" (swaps width and height to match), artboards?: n (a whole number, 1–1000), artboardLayout?: {layout?: \"gridByRow\"|\"gridByColumn\"|\"row\"|\"column\", columns?: n (a whole number, 1–1000; default: all in one row), rows?: n (a whole number, 1–1000; gridByColumn only, an error with another layout: that many rows, in place of columns; a preset keeps them until columns without rows or another layout is given), spacing?: pt=20, rightToLeft?: bool}, bleed?: pt|[top, bottom, left, right]|{top?, …} (0–72 pt), backgroundContents?: \"transparent\"|\"white\" (a white artboard background, not an object), colorMode?: \"rgb\"|\"cmyk\" (a CMYK document starts with CMYK swatches, stores applied colors as CMYK, and has a shipped Default Graphic Style with a CMYK white fill and a 1 pt process black stroke), canvas?: \"standard\"|\"infinite\" (default: the preset's canvas, or standard without a preset; any other value is an error; an infinite canvas holds art up to 1,000,000,000 pt from the origin instead of 4,000,000 pt and zooms from 0.0001% to 10,000,000% instead of 3.13% to 64,000%; it keeps its artboards, whose sizes have the same limits; files of version 6 and later hold it; document.setup changes it later), rasterEffectsPpi?: 72|150|300 (1–2400), previewMode?: \"default\"|\"pixel\"|\"overprint\" (overprint turns Overprint Preview on, pixel Pixel Preview in the app; default leaves both), alignNewObjectsToPixelGrid?: bool (Advanced Options › Align New Objects to Pixel Grid: paths drawn in the document are pixel-aligned; default on for the Mobile and Web presets, else off; document.setup changes it later), profile?: a category of file.newPresets|null (the New Document profile the document starts from, see file.newProfiles; default: a built-in preset's category, kept by the saved and Recent presets made from it; null or no preset: the defaults; inks of a file its art links to that are converted to RGB, such as those of a CMYK image with transparency, go through the CMYK profile that file embeds when it is usable, else through the new document's CMYK space, with the black point compensation of Color Settings both times (the profile of a JPEG 2000 file is used without it)), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches), size?: a preset's size label (a preset file.newPresets lists can be passed back; ignored)} → {index, previewMode, profile?: the profile applied, warnings?: [text] (a color profile the profile's file carries that can't be used), profileError?: {profile, reason} (its file is a link or a folder, could not be read, was larger than 64 MiB or is not a native document, or the request may not read the profiles folder, a reason that leaves out the folder's path: the document has the defaults)}; new art starts with the new document's Default Graphic Style, as after paint.default, whatever fill, stroke, style, effects or transparency were set before; the size is remembered in file.newPresets' Recent",
             always,
             super::newdoc::file_new
         ),
@@ -65,8 +66,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "document.json", "Document JSON", [], None, "{} → complete document model (with automation read roots, a linked or placed file outside them is named by its file name alone, without its relative path, size or date, in brush art too, and so are a data set's image value and a linked JavaScript file in svg_scripts outside them (a URL is kept); a relative path that leads outside them is left out; a stored brush entry that does not read as a brush is left out; a folder outside them is left out of export_settings)", has_doc, |s, _| {
             let st = s.doc()?;
-            let d = super::links::with_hidden_paths_named(&st.doc, super::links::LinkBase::of(st));
-            Ok(serde_json::to_value(&*d).unwrap_or(Value::Null))
+            let mut d = super::links::with_hidden_paths_named(&st.doc, super::links::LinkBase::of(st)).into_owned();
+            vectorcraft_format::put_clipping_paths(&mut d, vectorcraft_doc::ClippingPathAt::First);
+            Ok(serde_json::to_value(&d).unwrap_or(Value::Null))
         }),
         cmd!(
             "document.setUnits",
@@ -127,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drop Artwork",
             [],
             None,
-            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving the grab point and clipboard, as one undo step; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
+            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; members of a compound path are copied as paths of their own, or as the compound path when ids includes all members and the source has no isolated compound path; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
             has_doc,
             drop_selection
         ),
@@ -208,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre), else offset by dx/dy (default: the Paste Offset preference). Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}]}",
+            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre), else offset by dx/dy (default: the Paste Offset preference). Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies)}",
             has_clipboard,
             |s, p| paste(s, p, PasteMode::Offset)
         ),
@@ -336,8 +338,17 @@ fn doc_node(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let doc = &s.doc()?.doc;
     let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
-    opts.compound_member = doc.parent_of(id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, vectorcraft_doc::NodeKind::Compound { .. }));
-    if summary { Ok(inspect::node_summary_opts(n, opts, &doc.symbol_boxes())) } else { Ok(serde_json::to_value(n).unwrap_or(Value::Null)) }
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p));
+    opts.compound_member = parent.is_some_and(|p| matches!(p.kind, vectorcraft_doc::NodeKind::Compound { .. }));
+    opts.clipping_path = parent.and_then(vectorcraft_doc::Node::clipping_path).is_some_and(|c| c.id == id);
+    if summary {
+        return Ok(inspect::node_summary_opts(n, opts, &doc.symbol_boxes()));
+    }
+    // The wire format encodes non-path clipping masks by child order.
+    let mut wire = n.clone();
+    doc.overrides_to_file_order(&mut wire);
+    wire.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    Ok(serde_json::to_value(wire).unwrap_or(Value::Null))
 }
 
 /// Most node ids `document.inspect {ids}` takes.
@@ -362,7 +373,7 @@ fn doc_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `depth` / `childLimit` for a summary read: absent (or null) means no limit.
 fn slice_opts(p: &Value, cmd: &str) -> Result<inspect::SummaryOpts> {
-    Ok(inspect::SummaryOpts { depth: opt_u64(p, cmd, "depth")?, child_limit: opt_u64(p, cmd, "childLimit")?, compound_member: false })
+    Ok(inspect::SummaryOpts { depth: opt_u64(p, cmd, "depth")?, child_limit: opt_u64(p, cmd, "childLimit")?, ..Default::default() })
 }
 
 /// An optional count: absent (or null) is `None`; a present value that is not a
@@ -510,8 +521,10 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     // As a PNG export draws it (linked images and placed documents from their files, not the
     // previews saved for them, the artboard's color behind the art and no editing layer), with the
     // notes it gives.
-    let (rendered, warnings) =
-        super::rasterfx::with_png_export_warnings(doc, artboard, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
+    let base = super::links::LinkBase::of(s.doc()?);
+    let (rendered, warnings) = super::rasterfx::with_png_export_warnings(doc, base, artboard, None, |full| {
+        vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts)
+    });
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
     let rendered = rendered.to_straight();
@@ -755,19 +768,27 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
         s.drop_plugin_tool_gesture();
         return Ok(());
     }
+    if s.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| it.rejected.is_some())) {
+        return s.cancel_interaction();
+    }
     let typing = typing_in_progress(s);
-    match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
+    // The preview applied again here still draws what the tool drew.
+    let by_tool = s.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_preview);
+    let outer = s.set_drawn_by_hand(by_tool);
+    let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }
-                s.commit_interaction()?
+                s.commit_interaction()
             }
-            Err(_) => s.cancel_interaction()?,
+            Err(_) => s.cancel_interaction(),
         },
-        None => s.commit_interaction()?,
-    }
+        None => s.commit_interaction(),
+    };
+    s.set_drawn_by_hand(outer);
+    settled?;
     if typing {
         s.set_tool_option("endTyping", &Value::Bool(true));
     }
@@ -785,20 +806,21 @@ pub(crate) struct Unrecorded {
     export_settings: serde_json::Map<String, Value>,
     brush: Option<Value>,
     symbol: Option<Value>,
-    options: [bool; 5],
-    plane: Plane,
+    perspective: Option<([bool; 5], Plane)>,
 }
 
 impl Unrecorded {
     pub(crate) fn of(d: &Document) -> Self {
-        let g = PerspectiveGrid::current(d);
+        let perspective = PerspectiveGrid::unreadable(d).is_none().then(|| {
+            let g = PerspectiveGrid::current(d);
+            ([g.visible, g.locked, g.lock_station, g.snap, g.rulers], g.plane)
+        });
         Unrecorded {
             grid: d.grid.clone(),
             export_settings: d.export_settings.clone(),
             brush: d.unknown.get(vectorcraft_brush::CURRENT_KEY).cloned(),
             symbol: d.unknown.get(super::brushsym::CURRENT_SYMBOL).cloned(),
-            options: [g.visible, g.locked, g.lock_station, g.snap, g.rulers],
-            plane: g.plane,
+            perspective,
         }
     }
 
@@ -813,14 +835,23 @@ impl Unrecorded {
             export_settings: pick(&back.export_settings, &step.export_settings, &self.export_settings),
             brush: pick(&back.brush, &step.brush, &self.brush),
             symbol: pick(&back.symbol, &step.symbol, &self.symbol),
-            options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &self.options[i])),
-            plane: pick(&back.plane, &step.plane, &self.plane),
+            perspective: match (back.perspective, step.perspective, self.perspective) {
+                (Some((back_options, back_plane)), Some((step_options, step_plane)), Some((now_options, now_plane))) => Some((
+                    std::array::from_fn(|i| pick(&back_options[i], &step_options[i], &now_options[i])),
+                    pick(&back_plane, &step_plane, &now_plane),
+                )),
+                _ => back.perspective,
+            },
         }
     }
 
     /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
     /// the state that comes with `d`.
+    /// An unreadable grid has no view state to carry over.
     pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.perspective.is_none() || back.perspective.is_none() {
+            self.perspective = back.perspective;
+        }
         if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
             self.brush = back.brush.clone();
         }
@@ -857,11 +888,13 @@ pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
             None => m.unknown.remove(key),
         };
     }
-    if (want.options, want.plane) != (back.options, back.plane) {
+    if let Some((options, plane)) = want.perspective
+        && want.perspective != back.perspective
+    {
         let mut g = PerspectiveGrid::current(m);
-        [g.visible, g.locked, g.lock_station, g.snap, g.rulers] = want.options;
-        if g.plane != want.plane {
-            g.plane = want.plane;
+        [g.visible, g.locked, g.lock_station, g.snap, g.rulers] = options;
+        if g.plane != plane {
+            g.plane = plane;
             g.inferred = None;
         }
         g.keep_positioning_valid();
@@ -979,6 +1012,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.new_art_weight = e.new_art_weight;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, group_step);
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
@@ -1008,12 +1042,15 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
         s.paint = before;
+    } else if let Some((before, after)) = e.new_art_weight {
+        s.give_weight_back(before, after);
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
+    s.script_style_trail.relinked = true;
     Ok(json!({ "undone": label, "name": name }))
 }
 
@@ -1060,6 +1097,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.new_art_weight = e.new_art_weight;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, e.group_redo);
     st.svg_source_targets.extend(e.svg_source_targets);
@@ -1087,6 +1125,8 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
         s.paint = after;
+    } else if let Some((before, after)) = e.new_art_weight {
+        crate::history::turn_new_art_weight(&mut s.paint, before, after);
     }
     s.settle_new_art_patterns(true);
     if let Some(marks) = restored {
@@ -1094,6 +1134,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
+    s.script_style_trail.relinked = true;
     Ok(json!({ "redone": label, "name": name }))
 }
 
@@ -1143,6 +1184,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let mut doc = Document::clone(chosen.as_ref().unwrap_or(&st.doc));
     let (imported_from, import_losses, opened_by) = (st.imported_from.clone(), st.import_losses.clone(), st.opened_by.clone());
+    let (also_imported_from, other_losses) = (st.also_imported_from.clone(), st.other_losses.clone());
     let base = super::links::LinkBase::of(st);
     if base.doc.is_some() {
         // Files are looked for within the asking caller's roots, else within those of the caller that opened the source.
@@ -1166,7 +1208,9 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     let i = s.add_document(doc, None);
     let st = s.doc_mut()?;
     st.imported_from = imported_from;
+    st.also_imported_from = also_imported_from;
     st.import_losses = import_losses;
+    st.other_losses = other_losses;
     st.links_from = links_from;
     st.opened_by = st.opened_by.take().or(opened_by);
     st.mark_unsaved();
@@ -1311,6 +1355,37 @@ pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId
     roots_placed(doc, ids, &paths, |_, _| false)
 }
 
+/// The error for object `id`, named in the ids of `cmd`, which edits only objects that are visible, unlocked and not on
+/// a locked artboard ([`Document::is_editable`]).
+pub(crate) fn not_editable(cmd: &str, id: NodeId) -> EngineError {
+    bad(cmd, format!("object {} is hidden or locked, or on a locked artboard", id.0))
+}
+
+/// An error ([`not_editable`]) when one of `ids`, which a caller names for `cmd`, is in `doc` and can't be edited.
+pub(crate) fn check_editable(doc: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let editable = doc.editable();
+    match ids.iter().find(|id| doc.node(**id).is_some() && !editable(**id)) {
+        Some(id) => Err(not_editable(cmd, *id)),
+        None => Ok(()),
+    }
+}
+
+/// [`check_editable`] of `targets`, the objects `cmd` acts on, when its params `p` name objects. Objects taken from the
+/// selection are not checked.
+pub(crate) fn check_named_editable(s: &Session, p: &Value, targets: &[NodeId], cmd: &str) -> Result<()> {
+    if super::named_ids(p)?.is_some() { check_editable(&s.doc()?.doc, targets, cmd) } else { Ok(()) }
+}
+
+/// [`roots_in_paint_order`] of the objects that a caller names in `ids` for `cmd`, a command that takes them out of
+/// their places to make a new object: an error when one of them can't be edited. An object listed with one that holds it
+/// is not checked, since it goes along with that one. Layers are not objects, so an object listed with its layer is
+/// checked.
+pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Result<Vec<NodeId>> {
+    let objects = ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !n.is_layer())).collect();
+    check_editable(doc, &outermost(doc, objects), cmd)?;
+    Ok(roots_in_paint_order(doc, ids))
+}
+
 /// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
 /// compound's id or the member's id.
 fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
@@ -1321,6 +1396,28 @@ fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, N
 
 /// [`roots_within`] with `paths`, the places of `ids` in `doc`'s tree, found already.
 fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
+    without_inner(doc, compounds_placed(doc, ids, paths, keep_member))
+        .filter(|(_, path)| path.as_deref().and_then(|p| doc.node_at(p)).is_some_and(|n| !n.is_layer()))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The objects and layers of `ids` that are in `doc`, each once, in paint order, less those whose
+/// ancestor is also listed. A compound path's member stands for its compound, as in [`roots_of`],
+/// which drops the layers.
+pub(crate) fn outermost_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, ids);
+    without_inner(doc, compounds_placed(doc, ids, &paths, |_, _| false)).map(|(id, _)| id).collect()
+}
+
+/// `ids` with their places among `paths`, less an id that repeats the one before it. A compound
+/// path's member is its compound unless `keep_member` holds for the compound's id and the member's.
+fn compounds_placed(
+    doc: &Document,
+    ids: Vec<NodeId>,
+    paths: &HashMap<NodeId, Vec<usize>>,
+    keep_member: impl Fn(NodeId, NodeId) -> bool,
+) -> Vec<(NodeId, Option<Vec<usize>>)> {
     // A compound-path member acts as its compound (compounds are one object).
     let mut sel: Vec<(NodeId, Option<Vec<usize>>)> = ids
         .into_iter()
@@ -1334,10 +1431,7 @@ fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<us
         })
         .collect();
     sel.dedup_by_key(|(id, _)| *id);
-    without_inner(doc, sel)
-        .filter(|(_, path)| path.as_deref().and_then(|p| doc.node_at(p)).is_some_and(|n| !n.is_layer()))
-        .map(|(id, _)| id)
-        .collect()
+    sel
 }
 
 /// `ids` in the order given, less those whose ancestor is also listed: an object listed with a
@@ -1378,22 +1472,27 @@ fn copy_cut_targets(s: &Session) -> Result<(bool, Vec<NodeId>)> {
     let picked = s.lent_selection.as_ref().is_some_and(|(uid, sel)| *uid == st.uid && *sel == st.selection);
     let in_drawing_tool = matches!(s.tool_id(), "pen" | "curvature") && !picked;
     let direct = !in_drawing_tool && (!st.selection.anchors.is_empty() || !st.selection.segments.is_empty());
-    let in_isolated_compound = st.isolation.is_some_and(|iso| st.doc.node(iso).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
     // A member counts as selected whole when Copy would take it unchanged: no anchors or segments
     // of it are picked, the picked ones cover every segment, or a drawing tool's own anchor is
     // all that is picked.
-    let selected: std::collections::HashSet<NodeId> = st.selection.objects.iter().copied().collect();
-    let whole = |m: &vectorcraft_doc::Node| selected.contains(&m.id) && (!direct || super::clipboard::copied_whole(m, &st.selection));
-    // Worked out once per compound: every selected member asks about its compound.
+    Ok((direct, copied_roots(st, &st.selection.objects, |m| !direct || super::clipboard::copied_whole(m, &st.selection))))
+}
+
+/// The nodes a Copy of `ids` takes, in paint order. A compound-path member stays itself unless every member of its
+/// compound is in `ids` and `whole`; in an isolated compound every member does.
+fn copied_roots(st: &DocState, ids: &[NodeId], whole: impl Fn(&Node) -> bool) -> Vec<NodeId> {
+    let in_isolated_compound = st.isolation.is_some_and(|iso| st.doc.node(iso).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
+    let listed: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    // Worked out once per compound: every listed member asks about its compound.
     let checked = std::cell::RefCell::new(std::collections::HashMap::new());
     let all_members_whole = |compound: NodeId| {
         *checked.borrow_mut().entry(compound).or_insert_with(|| {
-            st.doc.node(compound).and_then(|n| n.children()).is_some_and(|members| !members.is_empty() && members.iter().all(|m| whole(m)))
+            let members = st.doc.node(compound).and_then(|n| n.children());
+            members.is_some_and(|members| !members.is_empty() && members.iter().all(|m| listed.contains(&m.id) && whole(m)))
         })
     };
-    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
-    let roots = roots_placed(&st.doc, ids, &paths, |compound, _member| in_isolated_compound || !all_members_whole(compound));
-    Ok((direct, roots))
+    let (ids, paths) = placed_in_paint_order(&st.doc, ids);
+    roots_placed(&st.doc, ids, &paths, |compound, _member| in_isolated_compound || !all_members_whole(compound))
 }
 
 /// Copy or Cut takes artboards: the Artboard tool is chosen, or the journal recorded the artboards
@@ -1417,6 +1516,19 @@ fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes
         return node.editing_children().iter().any(|child| clipboard_node_on_artboard(child, doc, symbols));
     }
     node.visual_bounds_with(symbols).is_some_and(|bounds| doc.artboard_for_bounds(bounds).is_some())
+}
+
+/// Pasteboard art of `doc` in `clip` keeps its document coordinates in an in-place paste. A plain group's combined
+/// bounds can straddle an artboard even when all of its members are on the pasteboard.
+fn keep_pasteboard_place(clip: &mut Clipboard, doc: &Document) {
+    if clip.nodes.is_empty() || clip.source_artboard.is_none() {
+        return;
+    }
+    let copied = (!doc.unresolved_fonts.is_empty()).then(|| clip.measuring_document());
+    let symbols = copied.as_ref().unwrap_or(doc).symbol_boxes();
+    if !clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, doc, &symbols)) {
+        clip.source_artboard = None;
+    }
 }
 
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1465,14 +1577,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("edit.copy", "`artboard` must be the index of an artboard of the document"))?;
         clip.source_artboard = Some(board.rect);
     }
-    // Pasteboard art keeps its document coordinates in an in-place paste. A plain group's combined
-    // bounds can straddle an artboard even when all of its members are on the pasteboard.
-    if !clip.nodes.is_empty() {
-        clip.source_artboard = clip.source_artboard.filter(|_| {
-            let symbols = st.doc.symbol_boxes();
-            clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, &st.doc, &symbols))
-        });
-    }
+    keep_pasteboard_place(&mut clip, &st.doc);
     clip.guides = guides;
     s.clipboard = clip;
     s.note_copy();
@@ -1716,21 +1821,11 @@ fn clear_with(s: &mut Session, p: &Value, picks: &[PointPicks]) -> Result<Value>
     super::oncanvas::holding(s, picks.iter().map(|(id, _)| *id), |s| {
         s.edit("Clear", |d, sel| {
             remove_point_picks(d, picks)?;
-            let clipped = clipped_ancestors(d, ids.iter().copied());
-            let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
-            // A compound path inside another emptied one leaves with it.
-            let outer: Vec<NodeId> = emptied
-                .iter()
-                .copied()
-                .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
-                .collect();
-            d.remove_many(&ids)?;
-            d.remove_many(&outer)?;
+            remove_objects(d, &ids, keep_empty)?;
             if with_guides {
                 let gone = sel.guides.clone();
                 d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
             }
-            release_empty_clips(d, clipped);
             if is_explicit {
                 sel.remove_all(ids.iter().copied());
                 sel.prune(d);
@@ -1742,6 +1837,23 @@ fn clear_with(s: &mut Session, p: &Value, picks: &[PointPicks]) -> Result<Value>
         })
     })?;
     ok()
+}
+
+/// Remove the objects `ids`, none of them inside another, from `d`. A clipping mask left without its clipping path is
+/// released. The compound paths left without members ([`emptied_compounds`]) are removed too, unless `keep_empty`.
+pub(super) fn remove_objects(d: &mut Document, ids: &[NodeId], keep_empty: bool) -> Result<()> {
+    let clipped = clipped_ancestors(d, ids.iter().copied());
+    let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, ids) };
+    // A compound path inside another emptied one leaves with it.
+    let outer: Vec<NodeId> = emptied
+        .iter()
+        .copied()
+        .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
+        .collect();
+    d.remove_many(ids)?;
+    d.remove_many(&outer)?;
+    release_empty_clips(d, clipped);
+    Ok(())
 }
 
 /// The compound paths that deleting the objects `ids` together leaves with no members, sorted by
@@ -1796,7 +1908,9 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     // the policies say.
     let st = s.doc()?;
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, clip.source_doc == Some(st.uid));
-    let mut r = paste_clip(s, &json!({"center": [center.x, center.y]}), PasteMode::Drag, converted.as_ref().unwrap_or(&clip), &choices);
+    // The art moves as the pointer did, also when the document's fonts, symbols or designs give it
+    // another size.
+    let mut r = paste_clip(s, &json!({"dx": at[0] - grab[0], "dy": at[1] - grab[1]}), PasteMode::Drag, converted.as_ref().unwrap_or(&clip), &choices);
     if let Ok(v) = &mut r {
         report_paste_profiles(v, report);
     }
@@ -1804,7 +1918,8 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The objects `ids` of the open document `sourceDocument` that `edit.dropSelection` drops, copied
-/// as a clipboard is (errors name command `cmd`).
+/// as a clipboard is, each once and stacked as in that document, whatever order `ids` has (errors
+/// name command `cmd`). A compound path's members are taken as a Copy of them takes them ([`copied_roots`]).
 pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> {
     let uid = u64_req(p, "sourceDocument", cmd)?;
     let source = s.documents().iter().find(|d| d.uid == uid).ok_or_else(|| bad(cmd, "that document is no longer open"))?;
@@ -1817,12 +1932,31 @@ pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> 
         .iter()
         .map(|value| value.as_u64().map(NodeId).ok_or_else(|| bad(cmd, format!("invalid object id {value}: expected a non-negative integer"))))
         .collect::<Result<Vec<_>>>()?;
-    // Validate the entire batch in one walk; node ids are local to the source document.
+    all_in(source, &ids)?;
+    Ok(Clipboard::copy(source, &copied_roots(source, &ids, |_| true), false))
+}
+
+/// Refuses `ids` when one of them is not in `source`'s document. Node ids are local to a document.
+fn all_in(source: &DocState, ids: &[NodeId]) -> Result<()> {
+    // Validate the entire batch in one walk.
     let paths = source.doc.index_paths(ids.iter().copied());
-    if let Some(id) = ids.iter().find(|id| !paths.contains_key(id)) {
-        return Err(EngineError::NoNode(*id));
+    ids.iter().find(|id| !paths.contains_key(id)).map_or(Ok(()), |id| Err(EngineError::NoNode(*id)))
+}
+
+impl Session {
+    /// The objects `ids` of the open document `document` (its uid) as a Copy of them takes them, for a drag into
+    /// another app. The clipboard, the selection and the document stay as they are.
+    pub fn drag_clip(&self, document: u64, ids: &[NodeId]) -> Result<Clipboard> {
+        let source =
+            self.documents().iter().find(|d| d.uid == document).ok_or_else(|| EngineError::Other("that document is no longer open".into()))?;
+        all_in(source, ids)?;
+        let mut clip = Clipboard::copy(source, &copied_roots(source, ids, |_| true), false);
+        if clip.nodes.is_empty() {
+            return Err(EngineError::Other("there is no object to drag".into()));
+        }
+        keep_pasteboard_place(&mut clip, &source.doc);
+        Ok(clip)
     }
-    Ok(Clipboard::copy(source, &roots_of(&source.doc, ids), false))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1860,22 +1994,45 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     let profile = super::colormgmt::PasteProfile::param(p, mode.label())?;
     // Taken out of the session for the edit (and put back whatever happens).
     let clip = std::mem::take(&mut s.clipboard);
+    // A bitmap another app copied follows Color Settings' policies in the document it goes into.
+    let (followed, notes) = match s.doc().map(|st| clip.with_policies_of(&st.doc)) {
+        Ok(Ok(followed)) => followed,
+        Ok(Err(e)) => {
+            s.clipboard = clip;
+            return Err(e);
+        }
+        Err(_) => (None, vec![]),
+    };
+    let pasted = followed.as_ref().unwrap_or(&clip);
     // Colors copied from a document with other profiles keep their numbers or convert
     // (Edit › Color Settings' policies, or `profileMismatch`). Paste on All Artboards leaves the
     // copied artboards, and so their backgrounds, behind.
     let (converted, report) = match s.doc() {
-        Ok(st) => super::colormgmt::paste_profiles(&clip, &st.doc, profile, mode != PasteMode::AllArtboards, clip.source_doc == Some(st.uid)),
+        Ok(st) => super::colormgmt::paste_profiles(pasted, &st.doc, profile, mode != PasteMode::AllArtboards, clip.source_doc == Some(st.uid)),
         Err(_) => (None, vec![]),
     };
-    let mut r = paste_clip(s, p, mode, converted.as_ref().unwrap_or(&clip), &choices);
+    let mut r = paste_clip(s, p, mode, converted.as_ref().unwrap_or(pasted), &choices);
+    // What reading another app's art left out, and what its bitmap leaves out here.
+    let notes: Vec<String> = clip.read_warnings.iter().cloned().chain(notes).collect();
     s.clipboard = clip;
     if let Ok(v) = &mut r {
         report_paste_profiles(v, report);
+        append_read_warnings(v, notes);
     }
     r
 }
 
-fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
+/// Adds `notes`, the warnings of reading the art, to the `warnings` of a paste's `reply`, but for those
+/// it has already: the read and the paste both bind the fonts a file carries, and warn alike.
+fn append_read_warnings(reply: &mut Value, notes: Vec<String>) {
+    if let Some(warnings) = reply["warnings"].as_array_mut() {
+        let new: Vec<Value> = notes.into_iter().map(Value::from).filter(|note| !warnings.contains(note)).collect();
+        warnings.extend(new);
+    }
+}
+
+/// Adds what [`super::colormgmt::paste_profiles`] reported to a paste's `reply`.
+pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
     if report.iter().any(|line| line["blackPointCompensationSkipped"] == true) {
         reply["warning"] = json!(super::colormgmt::CMYK_BPC_WARNING);
     }
@@ -1892,7 +2049,9 @@ pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
-    paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)
+    let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
+    append_read_warnings(&mut reply, clip.read_warnings.clone());
+    Ok(reply)
 }
 
 /// The artboards Paste in Place, in Front or in Back puts a copy on, in artboard order: `artboard`
@@ -2045,10 +2204,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         None
     };
-    let placements: Vec<Affine> = match (mode, boards) {
+    // The point the objects are centered on, once the import below shows the bounds they have here.
+    let center = point_param(p, "center").filter(|_| boards.is_none() && matches!(mode, PasteMode::Offset | PasteMode::Library));
+    let mut placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
-        (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match point_param(p, "center") {
-            Some(c) => clip.bounds().map_or(Affine::IDENTITY, |b| Affine::translate(c - b.center())),
+        (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match center {
+            Some(_) => Affine::IDENTITY,
             None => Affine::translate((number_or(p, "dx", off, mode.label())?, number_or(p, "dy", off, mode.label())?)),
         }],
         (PasteMode::AllArtboards, None) => {
@@ -2061,7 +2222,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     };
     // Guides alone don't follow a plain paste's offset or the view centre: they stay where they
     // were. With objects they move as the objects do.
-    let guide_placements: Vec<Affine> = if !clip.nodes.is_empty() || !matches!(mode, PasteMode::Offset | PasteMode::Library | PasteMode::Drag) {
+    let mut guide_placements: Vec<Affine> = if !clip.nodes.is_empty() || !matches!(mode, PasteMode::Offset | PasteMode::Library | PasteMode::Drag) {
         placements.clone()
     } else {
         vec![Affine::IDENTITY]
@@ -2073,6 +2234,13 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Pasted type is measured in the document's composite fonts, those that came with it
         // included, which are registered once the paste is done.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        // A graphic is centered by the art that shows, which its size and thumbnail measure.
+        if let Some(c) = center
+            && let Some(b) = clip.pasted_bounds(d, &mut imported, mode == PasteMode::Library)
+        {
+            placements = vec![Affine::translate(c - b.center())];
+            guide_placements.clone_from(&placements);
+        }
         // Draw Inside: the clip group of the object drawn into, made on the first paste.
         let into = inside.map(|t| super::create::draw_inside_group(d, t)).transpose()?;
         let made_boards: Vec<(u32, usize)> = boards
@@ -2108,31 +2276,29 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 d.carry_set_densities(n, &c, &clip.set_densities);
                 imported.apply(&mut c, d);
                 let marks = board_ids.iter().any(|(from, to)| super::addons::retag_screen_marks(&mut c, *from, *to));
-                let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag, ..Default::default() };
+                let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag || clip.foreign, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
                     // including the pattern phase, independently of transform-tool settings.
-                    c.transform(xf, sc);
+                    // So does art read from another app's data.
+                    move_pasted(&mut c, xf, sc, clip.foreign);
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
                     Some(Some(Remembered::Make { parent, names })) => make_remembered(d, &mut made, &mut made_marks, marks, *parent, names)?,
                     _ => None,
                 };
-                // In a clip group or a clipping layer the bottom child is the clipping path: art pasted
-                // in back goes above it, not below it.
-                let floor = |d: &Document, par: Option<NodeId>| usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
                 let (par, idx) = match (into, anchor, layer) {
                     // Inside the object Draw Inside draws into, on top of what is in it already.
-                    (Some(group), ..) => (Some(group), usize::MAX),
+                    (Some(group), ..) => (Some(group), super::create::draw_inside_index(d, group)),
                     // Next to the anchor, unless the object goes back to another layer.
                     (None, Some((par, i, _)), l) if l.is_none() || l == par => {
                         let k = placed.get(&par).copied().unwrap_or(0);
-                        (par, if front { i + 1 + k } else { i.max(floor(d, par)) + k })
+                        (par, if front { i + 1 + k } else { i + k })
                     }
                     (None, _, l) => {
                         let par = l.or(parent);
-                        (par, if back { floor(d, par) + placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
+                        (par, if back { placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
                     }
                 };
                 *placed.entry(par).or_default() += 1;
@@ -2186,17 +2352,21 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }
-            d.text_threads
-                .extend(clip.text_threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect::<Option<Vec<_>>>()));
+            d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
+        limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
+        super::intertwine::check_placed(d, &new_ids, mode.label())?;
         for id in &new_ids {
             super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
-        // in the pasted objects and in the art of the symbols the paste added.
+        // as those in the art of the symbols the paste added do already. The pasted instances'
+        // changes to parts that were drawn again there are dropped.
         if !imported.kept_designs.is_empty() {
             super::graph::redraw_with_designs(d, &new_ids, &imported.kept_designs)?;
-            super::graph::redraw_symbols_with_designs(d, &imported.added_symbols, &imported.kept_designs);
+        }
+        for (name, old) in &imported.redrawn_symbols {
+            super::symboledit::follow_art_change(d, name, old);
         }
         // The graphs already in the document that draw with a design the paste added are drawn
         // again with it; the pasted ones already draw with it.
@@ -2241,16 +2411,76 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     }))
 }
 
-/// Pair source and pasted area text frames before placement changes their parent.
-fn pasted_frame_ids(source: &Node, pasted: &Node, frames: &mut HashMap<NodeId, NodeId>) {
-    if matches!(source.kind, NodeKind::Text(_)) && matches!(pasted.kind, NodeKind::Text(_)) {
-        frames.insert(source.id, pasted.id);
+/// Moves pasted object `node` by `xf`. The unlinked opacity masks of art read from another app's data
+/// (`foreign`) move with it, as those of placed art do.
+fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, foreign: bool) {
+    if foreign {
+        vectorcraft_doc::pattern::place_art(node, xf, scaling);
+    } else {
+        node.transform(xf, scaling);
     }
-    if let (Some(source), Some(pasted)) = (source.children(), pasted.children()) {
-        for (source, pasted) in source.iter().zip(pasted) {
-            pasted_frame_ids(source, pasted, frames);
+}
+
+/// Brings the objects `ids`, pasted from `clip` into `parents`, within the caps for nesting when they
+/// were read from another app's data. That art fits in a layer, 2 deep, as it was read. What nests
+/// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
+/// becomes what is left of the objects. A path whose pattern paint is left out stays, as Place keeps
+/// it. An error when no object is left, or only hidden ones of art that showed. A clipping path counts
+/// as an object when it paints, or when a group or layer around it paints its members.
+fn limit_pasted(
+    d: &mut Document,
+    clip: &Clipboard,
+    parents: impl Iterator<Item = NodeId>,
+    ids: &mut Vec<NodeId>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    if !clip.foreign {
+        return Ok(());
+    }
+    for parent in parents {
+        let up = d.ancestry(parent).unwrap_or_default();
+        let depth = up.len() + 1;
+        if !(3..=vectorcraft_doc::MAX_DEPTH).contains(&depth) {
+            continue;
         }
+        let painted = up.iter().filter_map(|id| d.node(*id)).any(|n| n.appearance.paints_members());
+        let all: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        // Nothing an object holds fits at the cap: the edit refuses a group there. A compound path
+        // becomes one path.
+        let group =
+            |c: &Arc<Node>| all.contains(&c.id) && !matches!(c.kind, NodeKind::Compound { .. }) && c.children().is_some_and(|held| !held.is_empty());
+        if depth == vectorcraft_doc::MAX_DEPTH && d.node(parent).and_then(Node::children).is_some_and(|held| held.iter().any(group)) {
+            continue;
+        }
+        let held = std::mem::take(d.children_mut(Some(parent))?);
+        let shown = held.iter().any(|c| all.contains(&c.id) && c.visible);
+        let (mut children, mut left, mut changed) = (Vec::with_capacity(held.len()), vec![], false);
+        // Only the pasted objects are limited: the edit refuses a paste that would draw others too deep.
+        for run in held.chunk_by(|a, b| all.contains(&a.id) == all.contains(&b.id)) {
+            let mut run = run.to_vec();
+            if run.first().is_some_and(|c| all.contains(&c.id)) {
+                changed |= d.limit_art_noting(&mut run, depth, notes);
+                left.extend(run.iter().cloned());
+            }
+            children.extend(run);
+        }
+        if changed {
+            if !left.iter().any(|n| (n.visible || !shown) && super::place::holds_art(n, painted)) {
+                return Err(EngineError::Other(crate::TOO_DEEP.into()));
+            }
+            let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
+            ids.retain(|id| !pasted.contains(id));
+            ids.extend(left.iter().map(|c| c.id));
+        }
+        *d.children_mut(Some(parent))? = children;
     }
+    Ok(())
+}
+
+/// The threads of `threads` whose every frame `frames` maps to a copy, as threads of the copies
+/// in the same order. A thread with a frame left behind has no copy: its copied frames stand alone.
+fn copied_threads(threads: &[Vec<NodeId>], frames: &HashMap<NodeId, NodeId>) -> Vec<Vec<NodeId>> {
+    threads.iter().filter_map(|thread| thread.iter().map(|id| frames.get(id).copied()).collect()).collect()
 }
 
 /// What pasted art goes beside: `id`, or the compound path holding it when the art cannot enter
@@ -2448,16 +2678,16 @@ pub(crate) fn duplicate_beside(
 
 /// Copy `roots` directly above each original and return the copies' ids. `change` gets the
 /// document, each original and its copy before the copy goes in, and must leave the document's
-/// tree as it is. The copies take new ids in the order of `roots`. Roots listed twice, or inside
-/// another root, are copied one at a time: each copy is made from the document as the copies
-/// before it left it. Copied type whose layout caches [`Document::reid`] dropped has them again.
+/// tree as it is. The copies take new ids in the order of `roots`, the first copies of every root
+/// before the second copies of roots listed twice. Roots inside another root are copied one at a
+/// time: each copy is made from the document as the copies before it left it. Copied type whose
+/// layout caches [`Document::reid`] dropped has them again.
 pub(crate) fn copy_above(d: &mut Document, roots: &[NodeId], change: impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
     copy_beside(d, roots, false, change)
 }
 
 /// [`copy_above`], with each copy directly below its original, in the same parent, when `below`
-/// is true. The clipping path of a clip group or a clipping layer stays the bottom child: its copy
-/// goes directly above it.
+/// is true.
 pub(crate) fn copy_beside(
     d: &mut Document,
     roots: &[NodeId],
@@ -2467,26 +2697,59 @@ pub(crate) fn copy_beside(
     let paths = d.index_paths(roots.iter().copied());
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
-    // The bottom child of a parent that clips is its clipping path.
-    let clips_at = |d: &Document, up: &[usize], i: usize| i == 0 && !up.is_empty() && d.node_at(up).is_some_and(Node::clips);
+    let twice = found.windows(2).any(|w| w[1] == w[0]);
+    if !twice || found.windows(2).any(|w| w[1] != w[0] && w[1].starts_with(w[0])) {
+        return copy_round(d, roots, below, &mut change);
+    }
+    // Every root once, then the roots listed again, and so on: each round is a whole set of copies,
+    // with its own threads and connectors.
+    let mut seen: HashMap<NodeId, usize> = HashMap::new();
+    let mut rounds: Vec<Vec<(usize, NodeId)>> = vec![];
+    for (at, id) in roots.iter().enumerate().filter(|(_, id)| paths.contains_key(id)) {
+        let n = seen.entry(*id).or_default();
+        if rounds.len() == *n {
+            rounds.push(vec![]);
+        }
+        rounds[*n].push((at, *id));
+        *n += 1;
+    }
+    let mut out = vec![];
+    for round in rounds {
+        let ids: Vec<NodeId> = round.iter().map(|(_, id)| *id).collect();
+        out.extend(round.iter().map(|(at, _)| *at).zip(copy_round(d, &ids, below, &mut change)?));
+    }
+    out.sort_unstable_by_key(|(at, _)| *at);
+    Ok(out.into_iter().map(|(_, id)| id).collect())
+}
+
+/// One set of [`copy_beside`]'s copies, in which a thread or a connector can only join copies of
+/// the same set.
+fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
+    let paths = d.index_paths(roots.iter().copied());
+    let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
+    found.sort_unstable();
+    // The copies of the text frames, by original: a thread whose every frame is copied is copied too.
+    let mut frames = HashMap::new();
     let out = if found.windows(2).all(|w| !w[1].starts_with(w[0])) {
-        let (mut copies, mut above) = (Vec::with_capacity(roots.len()), vec![]);
+        let mut copies = Vec::with_capacity(roots.len());
         let mut out = Vec::with_capacity(roots.len());
-        for id in roots {
-            let Some(p) = paths.get(id) else { continue };
-            let Some(n) = d.node_at(p).cloned() else { continue };
-            let mut c = d.reid(&n);
+        let sources: Vec<(NodeId, Arc<Node>)> = roots.iter().filter_map(|id| Some((*id, Arc::new(d.node_at(paths.get(id)?)?.clone())))).collect();
+        // Copied together, so a connector stays bound to the objects copied with it.
+        let parts: Vec<Arc<Node>> = sources.iter().map(|(_, n)| Arc::clone(n)).collect();
+        let made = d.reid_connector_parts(&parts);
+        for ((id, n), mut c) in sources.into_iter().zip(made) {
+            pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
             out.push(c.id);
-            let on_floor = below && p.split_last().is_some_and(|(i, up)| clips_at(d, up, *i));
-            if !below || on_floor { above.push((*id, vec![c])) } else { copies.push((*id, vec![c])) }
+            copies.push((id, vec![c]));
         }
         if !copies.is_empty() {
-            d.insert_below(copies)?;
-        }
-        if !above.is_empty() {
-            d.insert_beside(above, false)?;
+            if below {
+                d.insert_below(copies)?;
+            } else {
+                d.insert_beside(copies, false)?;
+            }
         }
         out
     } else {
@@ -2494,14 +2757,17 @@ pub(crate) fn copy_beside(
         for id in roots {
             let Some((par, idx, _)) = d.position(*id) else { continue };
             let Some(n) = d.node(*id).cloned() else { continue };
-            let mut c = d.reid(&n);
+            let mut c = d.reid_with_connectors(&n);
+            pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);
-            let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
-            out.push(d.insert(par, if below { idx.max(floor) } else { idx + 1 }, c)?);
+            out.push(d.insert(par, if below { idx } else { idx + 1 }, c)?);
         }
         out
     };
+    // The edit re-flows the new thread, which marks the copied frames that continue a paragraph.
+    let threads = copied_threads(&d.text_threads, &frames);
+    d.text_threads.extend(threads);
     super::typecmd::refresh_bounds_of(d, &out);
     Ok(out)
 }

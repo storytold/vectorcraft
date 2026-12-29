@@ -54,7 +54,7 @@ const ROWS: &[Row] = &[
     (&["symbolSprayer", "symbolStyler"], Some(SYMBOLISM_STYLE), &["style"]),
     (&["mirrorCut"], None, &["axis", "keep"]),
     (&["puppetWarp"], None, &["showMesh", "expand"]),
-    (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc"]),
+    (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc", "join"]),
     (&[crate::select_by_path::ID], None, &[crate::select_by_path::IGNORE_FILL_AREAS]),
     (&[crate::three_point_arc::ID], None, &["direction", "join", "tangentSnap"]),
     (&["spiral"], None, &["decay", "segments", "clockwise"]),
@@ -62,19 +62,18 @@ const ROWS: &[Row] = &[
     // Reference Point a click's dialog opens with.
     (&["rectangularGrid"], None, &["rows", "columns", "rowSkew", "columnSkew", "frame", "fill", "width", "height", "reference"]),
     (&["polarGrid"], None, &["concentric", "radial", "concentricSkew", "radialSkew", "compound", "fill", "width", "height", "reference"]),
-    // Line Segment Tool Options: the Length and Angle a click's dialog opens with, Fill Line.
-    (&["lineSegment"], None, &["length", "angle", "fillLine"]),
-    (&["pencil", "paintbrush"], None, &["fidelity", "fill", "keepSelected", "editWithin", "closeWithin"]),
+    // Line Segment Tool Options: the Length and Angle a click's dialog opens with, Fill Line, Join to
+    // Open Path Ends.
+    (&["lineSegment"], None, &["length", "angle", "fillLine", "join"]),
+    (&["pencil", "paintbrush"], None, &["fidelity", "fill", "keepSelected", "editWithin", "closeWithin", "join"]),
     // Pencil Tool Options' Alt key toggles to Smooth Tool, Live preview and Live curve fitting (the
     // Paintbrush has none of them).
     (&["pencil"], None, &["altSmooth", "livePreview", "liveFit"]),
     (&["smooth"], None, &["fidelity", "smoothness"]),
     (&["blobBrush", "eraser"], None, &["size", "sizeMode", "sizeVariation"]),
     (&["blobBrush"], None, &["fidelity", "keepSelected", "mergeOnlySelection"]),
-    // Eraser Tool Options' tip shape.
-    (&["blobBrush", "eraser"], None, &["angle", "roundness"]),
-    // Eraser Tool Options' Angle and Roundness variation menus and fields.
-    (&["eraser"], None, &["angleMode", "angleVariation", "roundnessMode", "roundnessVariation"]),
+    // Blob Brush and Eraser Tool Options' tip shape, with its variation menus and fields.
+    (&["blobBrush", "eraser"], None, &["angle", "angleMode", "angleVariation", "roundness", "roundnessMode", "roundnessVariation"]),
     // Live Paint Selection Tool Options (`builder::LivePaintSelectionTool`).
     (&["livePaintSelection"], None, &["selectFills", "selectStrokes", "color", "width"]),
     // Live Paint Bucket Options (`builder::LivePaintBucketTool`).
@@ -118,17 +117,22 @@ const ROWS: &[Row] = &[
     // The add-ons' tools (`crate::addons`).
     (&[crate::addons::anchor_eraser::ID], None, &["size", "tolerance", "pressure"]),
     (&[crate::addons::extend_path::ID], None, &["mode"]),
-    (&[crate::addons::corner_tool::ID], None, &["radius", "kind"]),
+    (&[crate::addons::corner_tool::ID], None, &["radius", "kind", crate::addons::corner_tool::USE_LAST_RADIUS]),
     (&[crate::addons::shared_edge::ID], None, &["diameter", "tolerance", "together"]),
     (
         &[crate::addons::tangent_circle::ID],
         None,
         &["radius", "addPoints", "center", "radii", "color", "snapTolerance", "snapWithoutGuides", "askRadius", "autoUpdateDefault"],
     ),
+    (&[crate::addons::parallel_offset::ID], None, &["distance", "step", "count", "side", "joins", "miterLimit", "deleteOriginal"]),
     (&[crate::addons::smart_pen::ID], None, &["next"]),
     (&[crate::addons::trim::ID], None, &["join"]),
     // The kind first: a new kind resets the values after it.
-    (&[crate::addons::parametric_shape::ID], None, &["kind", "count", "a", "b", "radius", "width", "height", "rotation", "sliceStart", "sliceEnd"]),
+    (
+        &[crate::addons::parametric_shape::ID],
+        None,
+        &["kind", "count", "a", "b", "radius", "width", "height", "rotation", "sliceStart", "sliceEnd", "sliceOpen"],
+    ),
     // Flare Tool Options (`extra::FLARE_OPTIONS` and the Rays and Rings checkboxes).
     (
         &["flare"],
@@ -168,7 +172,9 @@ pub fn stores(tool: &str) -> impl Iterator<Item = (&'static str, &'static [&'sta
 mod tests {
     use super::*;
 
+    // test-lint: allow census ROWS is written by hand beside the tools; each tool's own options answer it
     #[test]
+    // test-lint: allow only-weak an option's presence is what the test is about
     fn every_listed_option_is_one_the_tool_reports() {
         for (tools, _, keys) in ROWS {
             for id in *tools {

@@ -600,7 +600,7 @@ fn drop_params(app: &VectorcraftApp, tool: &str, at: DropAt, toolbar: Option<&st
 /// Runs `id` and shows a refusal in the status line.
 fn run(app: &mut VectorcraftApp, id: &str, p: Value) {
     if let Err(e) = app.run(id, p) {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 

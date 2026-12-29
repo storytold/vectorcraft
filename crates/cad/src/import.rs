@@ -7,8 +7,9 @@
 //! becomes a layer (hidden, frozen, locked and non-plotting layers keep that), or all art goes on
 //! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid and
 //! gradient hatches, pattern hatches' lines, solids and regions become paths; text and multiline
-//! text point type; named blocks symbols
-//! (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
+//! text point type; points the marks the drawing shows them with; leaders and multileaders their
+//! lines, arrowheads and text or block; multilines their lines, caps, joints and fill; named blocks
+//! symbols (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
 //! files they name, clipped by their clip boundaries. Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
 //! them. External references draw the drawings they name ([`import_with`]). What can't come in is
@@ -16,7 +17,10 @@
 //!
 //! - `reader`: what the import uses of the drawing `craft_dxf::model` reads: header, tables,
 //!   blocks and layouts.
-//! - `entity`: entities to items (geometry and properties).
+//! - `parts`: the drawing's tags, read in parts from its file.
+//! - `refs`: what entities look up in their drawing: styles and blocks by handle, how points show.
+//! - `entity`: entities to items (geometry and properties); `mark` the points, `leader` the leaders
+//!   and multileaders, `mline` the multilines.
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
@@ -29,14 +33,22 @@ mod build;
 mod curve;
 mod entity;
 mod hatch;
+mod leader;
+mod mark;
+mod mline;
+mod parts;
 mod reader;
+mod refs;
 mod text;
 mod xref;
 
-use vectorcraft_doc::{Document, Unit};
+use vectorcraft_doc::source::{READ_STEP, Source};
+use vectorcraft_doc::{Document, Unit, cancel};
+
+use parts::{Parts, Room, Want};
 
 pub use reader::BINARY_SENTINEL;
-pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs};
+pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, xref_lookups};
 
 use crate::{DxfVersion, INSUNITS, SCALE_RANGE};
 
@@ -61,7 +73,9 @@ pub struct ImportOptions {
     /// The art's centre on the artboard's (else the drawing's origin, or fitted art's
     /// bottom-left corner, on the artboard's bottom-left corner).
     pub center: bool,
-    /// All art on one layer.
+    /// All art on one layer. Art on layers that are off or frozen comes in as hidden objects, and
+    /// art on locked layers as locked ones. The layer prints when any of the art's layers does.
+    /// The art of a block counts as on the layer of its insert (nested blocks: the outermost one).
     pub merge_layers: bool,
     /// The drawing to read for an external reference, by the reference's name (any case; a
     /// nested one's with its parents': `Plan|Doors`), instead of the path it names.
@@ -96,6 +110,9 @@ pub struct Imported {
     /// The names of the external references whose drawings were read (a nested one's with its
     /// parents': `Plan|Doors`), each with the path of the file read.
     pub read_xrefs: Vec<(String, String)>,
+    /// The names of the external references whose files were looked for, found or not. A reference past
+    /// the limits ([`xref_lookups`]) isn't, though `missing_xrefs` can list it.
+    pub checked_xrefs: Vec<String>,
 }
 
 /// What a drawing holds, for the import options.
@@ -136,42 +153,32 @@ pub fn is_dxf(bytes: &[u8]) -> bool {
     false
 }
 
-/// The tags of a DXF file, or of a DWG file converted to DXF ([`crate::dwg`]), and what the read
-/// left out: where the file is damaged, and what the DWG conversion couldn't read.
-fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
-    if let Some(why) = crate::dwg::unreadable(bytes) {
-        return Err(why);
-    }
-    if crate::dwg::is_dwg(bytes) {
-        let converted = crate::dwg::to_dxf(bytes)?;
-        let (tags, mut notes) = dxf_tags(&converted.dxf)?;
-        notes.extend(converted.notes.iter().cloned());
-        return Ok((tags, notes));
-    }
-    // A DWG version code with nothing after it.
-    if [&b"AC10"[..], b"AD10"].iter().any(|magic| bytes.starts_with(magic)) {
-        return Err("DWG: the file is cut short".into());
-    }
-    dxf_tags(bytes)
+/// The steps in which reading a drawing reports its progress ([`READ_STEP`]).
+pub(crate) const STEPS: u64 = 1000;
+
+/// Reports the progress of one pass of the read: a part of [`STEPS`], told as so many bytes of the file,
+/// as the reports of the file itself are.
+pub(crate) struct Steps {
+    /// How many bytes the file has.
+    size: u64,
+    from: u64,
+    to: u64,
+    /// The last step reported.
+    last: Option<u64>,
 }
 
-/// The tags of a DXF file and any warning about incomplete input.
-fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
-    let (tags, damaged) = craft_dxf::parse_recovering(bytes).map_err(|e| match e {
-        craft_dxf::DxfError::TooLarge { .. } => "the drawing is too large to open".to_string(),
-        _ if bytes.starts_with(reader::BINARY_SENTINEL) => "this binary DXF file is damaged or cut short".to_string(),
-        _ => "not a DXF drawing".to_string(),
-    })?;
-    if tags.is_empty() {
-        return Err("not a DXF drawing".into());
+impl Steps {
+    pub fn new(size: u64, from: u64, to: u64) -> Self {
+        Self { size, from, to, last: None }
     }
-    let has_eof = tags.last().is_some_and(|tag| tag.code == 0 && tag.str_ref().is_some_and(|value| value.trim_end() == "EOF"));
-    let warning = match damaged {
-        Some(line) => Some(format!("the file is damaged at line {line}: what follows is left out")),
-        None if !has_eof => Some("the DXF end-of-file marker is missing: the drawing may be incomplete".into()),
-        None => None,
-    };
-    Ok((tags, warning.into_iter().collect()))
+
+    /// `done` of `total` of the pass is done. Reported once for each of the [`STEPS`].
+    pub fn at(&mut self, done: u64, total: u64) {
+        let step = self.from + self.to.saturating_sub(self.from).saturating_mul(done.min(total)) / total.max(1);
+        if self.last.replace(step) != Some(step) {
+            cancel::progress(self.size.saturating_mul(step) / STEPS, self.size, READ_STEP);
+        }
+    }
 }
 
 /// The unit of `$INSUNITS` code `code` and the scale that shows the drawing 1:1 in it.
@@ -222,15 +229,22 @@ pub const UNITS_NAMES: [&str; 25] = [
 
 /// Read what `bytes` holds: its version, units, layouts and layers.
 pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {
-    let (tags, _) = tags(bytes)?;
-    let d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
+    info_of(Source::Borrowed(bytes))
+}
+
+/// [`info`] of the drawing in `source`, which can be on disk. The entities are not kept in memory.
+/// For a file on disk, the caller must call [`Source::finish`] afterward, even if the read fails.
+/// It returns an error if the file changed during the read.
+pub fn info_of(source: Source<'_>) -> Result<DxfInfo, String> {
+    let parts = Parts::read(source, Room::default(), Want::Info)?;
+    let d = reader::Drawing::read(parts.document());
     if d.sections == 0 {
         return Err("not a DXF drawing".into());
     }
     let h = &d.header;
     let (unit, scale) = default_ratio(h);
     // A DWG's own version: the DXF it converts to can be newer (an R12 DWG converts to an R13 DXF).
-    let acadver = craft_dwg::version(bytes).unwrap_or_else(|| h.acadver.clone());
+    let acadver = craft_dwg::version(source.head()).unwrap_or_else(|| h.acadver.clone());
     let version = DxfVersion::ALL.into_iter().find(|v| v.acadver() == acadver).map_or(acadver, |v| v.id().to_string());
     Ok(DxfInfo {
         version,
@@ -251,6 +265,25 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
 /// Import a DXF or DWG drawing with `o`, reading the drawings its external references name
 /// through `x`.
 pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imported, String> {
+    import_from(Source::Borrowed(bytes), o, x)
+}
+
+/// [`import_with`] of the drawing in `source`, which can be on disk. It is read in parts: the header,
+/// tables, objects and blocks stay in memory, and the entities of a large drawing are read a batch at
+/// a time. The read reports [`READ_STEP`] steps, and ends with an error once it is canceled
+/// ([`vectorcraft_doc::cancel`]).
+/// For a file on disk, the caller must call [`Source::finish`] afterward, even if the read fails.
+/// It returns an error if the file changed during the read.
+pub fn import_from(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imported, String> {
+    import_impl(source, o, x, false, Room::default()).map(|(imported, _)| imported)
+}
+
+/// Import a drawing as [`import_from`] does, fitting it if the requested scale fails and returning the reason.
+pub fn import_or_fitted(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
+    import_impl(source, o, x, true, Room::default())
+}
+
+fn import_impl(source: Source<'_>, o: &ImportOptions, x: &Xrefs<'_>, fit_on_refusal: bool, room: Room) -> Result<(Imported, Option<String>), String> {
     let (w, h) = o.fit_to;
     if !(w > 0.0 && h > 0.0 && w.max(h) <= build::MAX_EXTENT) {
         return Err(format!("the artboard to fit must be a positive size up to {} pt", build::MAX_EXTENT));
@@ -260,19 +293,24 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
     {
         return Err(format!("scale must be a number from {} to {}, not {s}", SCALE_RANGE.start(), SCALE_RANGE.end()));
     }
-    let (tags, mut notes) = tags(bytes)?;
-    let mut d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
+    let parts = Parts::read(source, room, Want::Art)?;
+    let mut notes = parts.notes.clone();
+    let mut d = reader::Drawing::read(parts.document());
     if d.sections == 0 {
         return Err("not a DXF drawing".into());
     }
-    let mut loader = xref::Loader::new(o, x);
-    loader.load(xref::named(&d), None, x.path, "", 0);
-    let xref::Loader { files, missing, warnings: xref_notes, .. } = loader;
+    let mut loader = xref::Loader::new(o, x, room);
+    // The progress is that of the drawing itself.
+    cancel::quiet(|| loader.load(&xref::named(&d), xref::Holder::imported(x.path)));
+    if cancel::is_cancelled() {
+        return Err(parts::CANCELED.into());
+    }
+    let xref::Loader { files, missing, checked, warnings: xref_notes, by_memory, .. } = loader;
     let read_xrefs = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
-    let drawings = files.iter().map(|f| reader::Drawing::read(craft_dxf::model::Document::read(&f.tags))).collect();
-    xref::attach(&mut d, &files, drawings);
+    let drawings = xref::drawings(&files, xref::UNCHECKED_MEMORY, by_memory)?;
+    xref::attach(&mut d, &files, drawings)?;
     notes.extend(xref_notes);
-    notes.extend(files.iter().flat_map(|f| f.notes.iter().cloned()));
+    notes.extend(files.iter().flat_map(|f| f.drawing.parts.notes.iter().cloned()));
     let layout = match &o.layout {
         None => d.layouts.first(),
         Some(name) => d.layout(name),
@@ -287,19 +325,31 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
         (None, None) => natural,
         (u, s) => u.unwrap_or(unit).points() / s.unwrap_or(1.0),
     };
-    let (mut document, mut warnings) = build::Build::new(&d, o).run(layout, natural, ratio)?;
-    document.units = if o.fit { unit } else { o.unit.unwrap_or(unit) };
+    // The drawings it references are read in chunks of their own.
+    let dxf_bytes = files.iter().fold(parts.dxf_bytes(), |n, f| n.saturating_add(f.drawing.parts.dxf_bytes()));
+    let built = build::Build::new(&d, o).in_chunks(parts.chunks(dxf_bytes)).run(layout, &parts, (natural, ratio), fit_on_refusal)?;
+    let build::Built { mut document, mut warnings, refused } = built;
+    // A drawing read in one pass has reported that pass only.
+    cancel::progress(source.len(), source.len(), READ_STEP);
+    if cancel::is_cancelled() {
+        return Err(parts::CANCELED.into());
+    }
+    document.units = if o.fit || refused.is_some() { unit } else { o.unit.unwrap_or(unit) };
     warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
-    Ok(Imported { document, warnings, missing_xrefs: missing, read_xrefs })
+    Ok((Imported { document, warnings, missing_xrefs: missing, read_xrefs, checked_xrefs: checked }, refused))
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_annotation;
+#[cfg(test)]
 mod tests_dwg;
 #[cfg(test)]
 mod tests_image;
+#[cfg(test)]
+mod tests_parts;
 #[cfg(test)]
 mod tests_region;
 #[cfg(test)]

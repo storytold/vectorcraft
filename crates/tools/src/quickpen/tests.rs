@@ -218,7 +218,7 @@ fn the_first_click_starts_a_path() {
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 10.0, 10.0));
     assert!(matches!(&a[0], Action::Exec(c, v) if c == COMMAND && v["start"] == json!([10.0, 10.0]) && v["pieces"] == json!([])), "{a:?}");
     assert_eq!(a[1], Action::Notify("created".into()));
-    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::Pen);
+    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::QuickPen);
 }
 
 /// With no path being drawn, the cursor over a selected path shows what a press there does: an
@@ -234,7 +234,7 @@ fn a_selected_paths_anchors_and_segments_show_the_edit_cursors() {
     let mut t = QuickPenTool::default();
     assert_eq!(t.cursor(&cx, pt(100.0, 100.0), Mods::default()), Cursor::DirectAnchor);
     assert_eq!(t.cursor(&cx, pt(150.0, 100.0), Mods::default()), Cursor::Move);
-    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::Pen);
+    assert_eq!(t.cursor(&cx, pt(400.0, 400.0), Mods::default()), Cursor::QuickPen);
     assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 100.0)).is_empty());
     assert!(t.busy());
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 130.0));
@@ -531,6 +531,39 @@ fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
     let seen = Seen::of(&d, id);
     let t = QuickPenTool { drawing: Some(Drawing { id: Some(id), seen, ..Default::default() }), ..Default::default() };
     (d, id, t)
+}
+
+/// The next piece's label stays right of and below the pointer in a view turned with Rotate View.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let (d, id, _) = drawing_line(pt(300.0, 300.0), pt(400.0, 350.0));
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let to = pt(450.0, 250.0);
+    check_label_beside_point("quickPen", &c, |c| {
+        let drawing = Drawing { id: Some(id), seen: Seen::of(&d, id), ..Default::default() };
+        let mut t = QuickPenTool { drawing: Some(drawing), ..Default::default() };
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+        (Box::new(t), to)
+    });
+}
+
+/// With Snap to Pixel on, Smart Guides label the anchor that a press takes, of the path being drawn or
+/// of a selected one, not what the whole pixel beside it lines up with.
+#[test]
+fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
+    let ends = [pt(300.0, 300.0), pt(400.0, 350.0)];
+    let (d, id, drawing) = drawing_line(ends[0], ends[1]);
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (mut t, active) in [(drawing, true), (QuickPenTool::default(), false)] {
+        assert_eq!(t.active(&c).is_some(), active);
+        for end in ends {
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, end.x + 1.6, end.y + 0.1));
+            let guides = drawn_smart_guides(&t, &c);
+            assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == end && text == "anchor"), "active {active}, {end:?}: {guides:?}");
+        }
+    }
 }
 
 /// The actions of a click at `at`. Its press must do nothing yet, and leave the tool waiting.

@@ -6,6 +6,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
+use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
@@ -56,6 +57,20 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
 /// an error when they can't print.
 pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
     pages_with(doc, &json!({}))
+}
+
+/// The full placed-file reads held for the layers that print, without loading files or the PPD.
+pub fn held_reads(doc: &Document) -> Vec<u64> {
+    if doc.images.is_empty() {
+        return Vec::new();
+    }
+    let Ok(set) = settings("print.tiling", doc, &json!({})) else {
+        return Vec::new();
+    };
+    let mut selected = doc.clone();
+    vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
+    vectorcraft_brush::scope_placed_brushes(&mut selected);
+    selected.placed_swatches(PlacedFiles::Read).read
 }
 
 fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {

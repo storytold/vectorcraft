@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Graphic Style",
             ["Window", "Graphic Styles"],
             None,
-            "{name, add?: bool, ids?|id? (layers too), target?: \"object\"|\"contents\"} give the objects (default: the selection; a group or layer itself, its fills and strokes painting its members and its effects applying to them as one piece; target contents: the objects inside instead) the style's appearance, opacity, blend mode, isolate and knockout, and link them to it (placed gradients land at the same place relative to each object's bounds); add: true (Alt-click) adds its fills, strokes and effects on top of the existing appearance instead and unlinks. In the contents of a Live Paint group, each face takes only the style's fills and each edge only its strokes, and neither is linked. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke (with `add`: of the kinds of row the style shows) and, without `add`, the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows (with `add`: of the kinds of row the style shows) and, without `add`, its object opacity and blend mode for every label or line of its kind. With nothing selected (and no ids) the next object drawn takes the style instead (see appearance.newArt) → {newArt: true}",
+            "{name, add?: bool, ids?|id? (layers too), target?: \"object\"|\"contents\"} give the objects (default: the selection; a group or layer itself, its fills and strokes painting its members and its effects applying to them as one piece; target contents: the objects inside instead) the style's appearance, opacity, blend mode, isolate and knockout, and link them to it (placed gradients land at the same place relative to each object's bounds); add: true (Alt-click) adds its fills, strokes and effects on top of the existing appearance instead and unlinks. In the contents of a Live Paint group, each face takes only the style's fills and each edge only its strokes, and neither is linked. On a path directly in a graph series (a series group's id stands for those paths), the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke (with `add`: of the kinds of row the style shows) and, without `add`, the object's opacity and blend mode (exceptions, and the art of a graph design in a series, which is left out: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows (with `add`: of the kinds of row the style shows) and, without `add`, its object opacity and blend mode for every label or line of its kind. With nothing selected (and no ids) the next object drawn takes the style instead (see appearance.newArt) → {newArt: true}",
             has_doc,
             style_apply
         ),
@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Redefine Graphic Style",
             ["Window", "Appearance"],
             None,
-            "{name?, id?} | {name, from} replace the style (default: the one the object was last linked to) with the look of object `id` or the selection's style source (see graphicStyle.new) (a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own: the topmost path directly in it; a graph's Axes or Legend group: its topmost line or label); the objects still linked to it update, and that object becomes linked. With `from`, the style takes the look of the style named `from` (its fills, strokes, effects, opacity, blend mode, isolate and knockout) and keeps its own name and place; `from` and the objects linked to it stay as they are, `from` naming the style itself or a style with the same look changes nothing, and `from` with `id` is an error. The art of a graph design in a series keeps its look and is unlinked, as the source or as a linked object. A linked graph series group passes the style to the paths directly in it, a linked Axes group to its lines and labels and a linked Legend group to its labels, other than the source, paths linked to the style whose look was edited and members linked to another style, and is left cleared (as appearance.clear) and unlinked. On a linked path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {name}",
+            "{name?, id?} | {name, from} replace the style (default: the one the object was last linked to) with the look of object `id` or the selection's style source (see graphicStyle.new) (a graph series group with no fill, stroke, effect, opacity, blend mode, isolation, knockout or style link of its own: the topmost path directly in it; a graph's Axes or Legend group: its topmost line or label); the objects still linked to it update, and that object becomes linked. With `from`, the style takes the look of the style named `from` (its fills, strokes, effects, opacity, blend mode, isolate and knockout) and keeps its own name and place; `from` and the objects linked to it stay as they are, `from` naming the style itself or a style with the same look changes nothing, and `from` with `id` is an error. The art of a graph design in a series keeps its look and is unlinked, as the source or as a linked object. A linked graph series group passes the style to the paths directly in it, a linked Axes group to its lines and labels and a linked Legend group to its labels, other than the source, paths linked to the style whose look was edited and members linked to another style, and is left cleared (as appearance.clear) and unlinked. On a linked path directly in a graph series, the graph also stores the paint, weight, opacity, blend mode and overprint of the topmost visible fill and stroke and the object's opacity and blend mode (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels), the graph stores that object's topmost visible fill and stroke rows and object opacity and blend mode for every label or line of its kind → {name}",
             has_doc,
             style_redefine
         ),
@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             ["Window", "Graphic Styles"],
             None,
-            "{} → {names: [the styles no object is linked to]} (the panel selects them)",
+            "{} → {names: [the styles no object is linked to]} (the panel selects them); objects in opacity masks, symbols, graph designs, pattern tiles and brush art count",
             has_doc,
             style_unused
         ),
@@ -180,7 +180,7 @@ pub(crate) fn in_sync(n: &Node, g: &GraphicStyle) -> bool {
 /// effects aside?
 fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
     let style = g.appearance_on(n);
-    if style.approx_eq(&n.appearance) {
+    if style.is_style_of(&n.appearance) {
         return true;
     }
     if !effects::has_reference_maps(&n.appearance) {
@@ -189,17 +189,22 @@ fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
     let (mut style, mut look) = (style.into_owned(), (*n.appearance).clone());
     effects::forget_reference_maps(&mut style);
     effects::forget_reference_maps(&mut look);
-    style.approx_eq(&look)
+    style.is_style_of(&look)
 }
 
 /// The appearance that holds the maps a placement gave the Transform effects of `n`: its own, or,
-/// for a group or layer without one, that of a painted object in it, which was placed with it.
+/// for a group or layer without one, that of the painted objects in it, which were placed with it.
+/// `None` when these have different maps, or some have none: they were not placed as one.
 fn placed_look(n: &Node) -> Option<&Appearance> {
-    let mut looks = vec![n];
+    let mut looks = vec![];
     if n.appearance == Appearance::default() {
         painted(n, true, &mut looks);
+    } else {
+        looks.push(n);
     }
-    looks.into_iter().map(|n| &*n.appearance).find(|look| effects::has_reference_maps(look))
+    let mut looks = looks.into_iter().map(|n| &*n.appearance);
+    let first = looks.next().filter(|look| effects::has_reference_maps(look))?;
+    looks.all(|look| effects::same_reference_maps(first, look)).then_some(first)
 }
 
 /// The style `n` is linked to (and still looks like).
@@ -241,6 +246,16 @@ fn unitized(mut ap: Appearance, from: Option<Rect>) -> Appearance {
     ap
 }
 
+/// The object supplying the fill and stroke rows that [`captured`] takes from `n`.
+pub(super) fn capture_source(n: &Node) -> &Node {
+    if !n.appearance.items.is_empty() || matches!(n.kind, NodeKind::Text(_)) {
+        return n;
+    }
+    let mut leaves = vec![];
+    painted(n, true, &mut leaves);
+    leaves.last().copied().unwrap_or(n)
+}
+
 /// The appearance a new or redefined style takes from `n`: its own. A group without fills or
 /// strokes of its own lends those of its topmost painted object, and type its characters' fill
 /// and stroke. Placed gradients come relative to the unit box (from the bounds of the object
@@ -261,9 +276,8 @@ pub(crate) fn captured(n: &Node) -> Appearance {
             }
         }
         _ => {
-            let mut leaves = vec![];
-            painted(n, true, &mut leaves);
-            if let Some(top) = leaves.last().filter(|l| l.id != n.id) {
+            let top = capture_source(n);
+            if top.id != n.id {
                 // The topmost object's own effects apply before the group's.
                 let top = captured(top);
                 ap.items = top.items;
@@ -675,9 +689,47 @@ fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn style_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let links = links(d);
-    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !links.contains_key(&g.id)).map(|g| g.name.as_str()).collect();
+    let used = used_styles(d);
+    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !used.contains(&g.id)).map(|g| g.name.as_str()).collect();
     Ok(json!({ "names": names }))
+}
+
+/// The ids of the styles objects are linked to: an object in the layers while it still has the
+/// style's look, and any object that names the style in an opacity mask, a symbol, a graph design, a
+/// pattern tile (those that pattern editing's Cancel puts back included) or the art of a brush.
+fn used_styles(d: &Document) -> HashSet<u32> {
+    fn named(n: &Node, out: &mut HashSet<u32>) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| out.extend(m.extras().graphic_style));
+    }
+    let mut used: HashSet<u32> = links(d).into_keys().collect();
+    for l in &d.layers {
+        l.walk(&mut |n| {
+            if let Some(mask) = &n.extras().mask {
+                named(&mask.art, &mut used);
+            }
+        });
+    }
+    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+    let trees = d.symbols.iter().map(|s| &s.art).chain(d.graph_designs.iter().map(|g| &g.art)).chain(patterns.flat_map(|p| &p.art));
+    trees.for_each(|n| named(n, &mut used));
+    vectorcraft_brush::library(d).iter().flat_map(|b| b.art()).for_each(|n| named(n, &mut used));
+    used
+}
+
+/// Delete the styles no object is linked to ([`style_unused`]) except the Default Graphic Style,
+/// which the panel never deletes → how many went. An object whose look was edited away from a
+/// deleted style forgets it.
+pub(super) fn delete_unused_styles(d: &mut Document) -> usize {
+    let used = used_styles(d);
+    let unused = |g: &GraphicStyle| g.name != DEFAULT_GRAPHIC_STYLE && !used.contains(&g.id);
+    let gone: Vec<u32> = d.graphic_styles.iter().filter(|g| unused(g)).map(|g| g.id).collect();
+    if !gone.is_empty() {
+        d.graphic_styles.retain(|g| !unused(g));
+        let ids: HashSet<u32> = gone.iter().copied().filter(|id| *id != 0).collect();
+        let edited = objects_where(d, |n| n.extras().graphic_style.is_some_and(|id| ids.contains(&id)));
+        set_link(d, &edited, None);
+    }
+    gone.len()
 }
 
 fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {

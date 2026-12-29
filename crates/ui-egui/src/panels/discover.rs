@@ -92,7 +92,7 @@ fn refresh(app: &mut VectorcraftApp) {
             "tool" => {
                 let Some(tool) = vectorcraft_tools::tool_info(&hit.id) else { continue };
                 hit.english_label = tool.label.into();
-                hit.label = crate::i18n::tr(lang, &hit.english_label).into();
+                hit.label = crate::i18n::tool_name(lang, tool).into_owned();
                 hit.shortcut = tool_shortcut_in(&chord, &hit.id);
             }
             "command" => {
@@ -104,10 +104,7 @@ fn refresh(app: &mut VectorcraftApp) {
                 hit.english_path = entry.path.clone();
                 hit.label = menus::shown_label(app, &hit.id, &hit.params, &hit.english_label);
                 hit.path = entry.shown_path.clone();
-                hit.shortcut = menus::item_shortcut_in(&chord, &hit.id, &hit.params)
-                    .or_else(|| chord(&crate::keymap::command_of(&hit.id)))
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
+                hit.shortcut = menus::listed_shortcut_in(&chord, &hit.id, &hit.params).map(|c| c.to_string()).unwrap_or_default();
             }
             "tutorial" => {
                 hit.label = crate::i18n::tr(lang, &hit.english_label).into();
@@ -132,7 +129,7 @@ fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
     let chord = menus::command_shortcuts(app);
     vectorcraft_tools::catalog::tools()
         .map(|tool| {
-            let label: String = crate::i18n::tr(lang, tool.label).into();
+            let label = crate::i18n::tool_name(lang, tool).into_owned();
             let entry = HelpEntry::new(CommandRef::with_params("learn.locateTool", json!({"tool": tool.id})), label.clone())
                 .with_english(tool.label)
                 .with_ids([tool.id])

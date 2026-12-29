@@ -30,7 +30,7 @@ const LEVEL: f64 = 1.0 / 255.0;
 const NEAR: f64 = 1.0;
 
 /// A gray `v` (0..1) at the coverage of `p`.
-fn paint(p: &mut [u8; 4], v: f64) {
+pub(super) fn paint(p: &mut [u8; 4], v: f64) {
     let v = if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 1.0 };
     *p = premultiply([v; 3], f32::from(p[3]) / 255.0);
 }
@@ -48,7 +48,7 @@ fn shaded(base: f64, s: f64) -> f64 {
 
 /// The bounds of what the object paints: the box round the covered pixels, along the document's axes.
 /// (The bounds in [`PixelSpace`] leave room for miters and what else a stroke can reach.)
-struct Bounds {
+pub(super) struct Bounds {
     /// The middle of the box.
     center: Point,
     /// From there to the middles of the outermost pixels.
@@ -59,7 +59,7 @@ struct Bounds {
 
 impl Bounds {
     /// `None` when no pixel is covered.
-    fn new(px: &[[u8; 4]], w: usize, place: &Place) -> Option<Self> {
+    pub(super) fn new(px: &[[u8; 4]], w: usize, place: &Place) -> Option<Self> {
         let mut covered: Option<Rect> = None;
         for (y, row) in px.chunks_exact(w).enumerate() {
             let shown = |p: &[u8; 4]| p[3] > 0;
@@ -74,9 +74,22 @@ impl Bounds {
     }
 
     /// Does `q` lie in the bounds, beyond the pixels that their sides cut across?
-    fn holds(&self, q: Point) -> bool {
+    pub(super) fn holds(&self, q: Point) -> bool {
         let (d, inner) = (q - self.center, self.half - 0.9 * self.pixel);
         d.x.abs() <= inner.x && d.y.abs() <= inner.y
+    }
+
+    /// [`Self::holds`], but all of an object that is at most two pixels thick lies in them.
+    pub(super) fn encloses(&self, q: Point) -> bool {
+        let within = |d: f64, half: f64, pixel: f64| d.abs() <= if half < 0.9 * pixel { half + 0.1 * pixel } else { half - 0.9 * pixel };
+        let d = q - self.center;
+        within(d.x, self.half.x, self.pixel.x) && within(d.y, self.half.y, self.pixel.y)
+    }
+
+    /// Does `q` lie in the bounds, the outermost pixels included?
+    pub(super) fn reaches(&self, q: Point) -> bool {
+        let (d, outer) = (q - self.center, self.half + 0.1 * self.pixel);
+        d.x.abs() <= outer.x && d.y.abs() <= outer.y
     }
 
     /// The point nearest `q` in the bounds, `inset` pixels in from the outermost ones.
@@ -97,10 +110,10 @@ impl Bounds {
 
 /// A plane of values over a raster. Past the raster its edge values carry on.
 #[derive(Clone)]
-struct Field {
-    v: Vec<f32>,
-    w: usize,
-    h: usize,
+pub(super) struct Field {
+    pub(super) v: Vec<f32>,
+    pub(super) w: usize,
+    pub(super) h: usize,
 }
 
 impl Field {
@@ -136,6 +149,18 @@ impl Field {
         Self { v, w, h }
     }
 
+    /// The tones that faint art would have if it covered fully: as if the coverage of its most opaque
+    /// pixel were all of it.
+    pub(super) fn covered_fully(mut self, px: &[[u8; 4]]) -> Self {
+        let cover = f32::from(px.iter().map(|p| p[3]).max().unwrap_or(255).max(1)) / 255.0;
+        if cover < 1.0 {
+            for v in &mut self.v {
+                *v = (1.0 - (1.0 - *v) / cover).max(0.0);
+            }
+        }
+        self
+    }
+
     /// 1 where the value reaches `level`, else 0.
     fn split(mut self, level: f64) -> Self {
         for v in &mut self.v {
@@ -145,15 +170,32 @@ impl Field {
     }
 
     /// Gaussian blur of `sigma` pixels (three box passes along each axis).
-    fn soften(mut self, sigma: f64) -> Self {
+    fn soften(self, sigma: f64) -> Self {
+        self.boxes(sigma, 0.5 * ((4.0 * sigma * sigma + 1.0).sqrt() - 1.0))
+    }
+
+    /// Gaussian blur of `sigma` pixels, as [`Self::soften`], but as exact below 2 pixels as above.
+    pub(super) fn blur(self, sigma: f64) -> Self {
+        // Each box holds `whole` pixels on each side of its middle one and a share of the next two,
+        // chosen so that its variance is a third of σ².
+        let whole = (0.5 * ((4.0 * sigma * sigma + 1.0).sqrt() - 1.0)).floor();
+        let (width, next) = (2.0 * whole + 1.0, (whole + 1.0) * (whole + 1.0));
+        let third = sigma * sigma / 3.0;
+        let share = (third * width - whole * (whole + 1.0) * width / 3.0) / (2.0 * (next - third));
+        self.boxes(sigma, whole + share.clamp(0.0, 1.0))
+    }
+
+    /// Three passes along each axis of a box that reaches `half` pixels past its middle one, for a
+    /// blur of `sigma` pixels.
+    fn boxes(mut self, sigma: f64, half: f64) -> Self {
         if sigma.is_nan() || sigma <= 0.05 || self.v.is_empty() {
             return self;
         }
         let mut tmp = vec![0.0; self.v.len()];
         let mut long = Vec::new();
         for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            // Half the width of each box beyond its middle pixel. Its ends may cover part of a pixel.
-            let half = (0.5 * ((4.0 * sigma * sigma + 1.0).sqrt() - 1.0)).min(2.0 * len as f64);
+            // The box's ends may cover part of a pixel.
+            let half = half.min(2.0 * len as f64);
             for _ in 0..3 {
                 for (row, out) in self.v.chunks_exact(len).zip(tmp.chunks_exact_mut(len)) {
                     box_row(row, out, half, &mut long);
@@ -166,13 +208,13 @@ impl Field {
         self
     }
 
-    fn get(&self, x: isize, y: isize) -> f64 {
+    pub(super) fn get(&self, x: isize, y: isize) -> f64 {
         let (x, y) = (x.clamp(0, self.w as isize - 1) as usize, y.clamp(0, self.h as isize - 1) as usize);
         self.v.get(y * self.w + x).map_or(0.0, |v| f64::from(*v))
     }
 
     /// The value at `q` (relative to the object's center), between the pixels around it.
-    fn read(&self, q: Point, place: &Place) -> f64 {
+    pub(super) fn read(&self, q: Point, place: &Place) -> f64 {
         let p = place.to_px * q;
         let (x, y) = (p.x.clamp(-1.0, self.w as f64 + 1.0) - 0.5, p.y.clamp(-1.0, self.h as f64 + 1.0) - 0.5);
         let (i, j) = (x.floor(), y.floor());
@@ -183,7 +225,7 @@ impl Field {
     }
 
     /// The slope at pixel (`x`, `y`) per document unit along the document's axes.
-    fn slope(&self, x: usize, y: usize, place: &Place) -> Vec2 {
+    pub(super) fn slope(&self, x: usize, y: usize, place: &Place) -> Vec2 {
         let (x, y) = (x as isize, y as isize);
         let gx = 0.5 * (self.get(x + 1, y) - self.get(x - 1, y));
         let gy = 0.5 * (self.get(x, y + 1) - self.get(x, y - 1));
@@ -213,9 +255,9 @@ fn box_row(row: &[f32], out: &mut [f32], half: f64, long: &mut Vec<f32>) {
     }
 }
 
-/// Where the filters of this module start: the raster's place, the object's bounds and its tones;
-/// `None` when there is nothing to draw.
-fn start(px: &[[u8; 4]], w: usize, h: usize, space: &PixelSpace) -> Option<(Place, Bounds, Field)> {
+/// Where the Sketch filters start: the raster's place, the object's bounds and its tones; `None`
+/// when there is nothing to draw.
+pub(super) fn start(px: &[[u8; 4]], w: usize, h: usize, space: &PixelSpace) -> Option<(Place, Bounds, Field)> {
     if w == 0 || h == 0 || w.checked_mul(h) != Some(px.len()) {
         return None;
     }

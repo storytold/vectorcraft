@@ -4,9 +4,9 @@
 
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, export};
+use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
 fn doc() -> Document {
     Document::new(400.0, 300.0)
@@ -93,6 +93,29 @@ fn position_is_from_the_artboard_whose_edge_holds_the_center() {
         let id = add(&mut d, n);
         let r = one(&d, id, &opts);
         assert_eq!((prop(&r, "left"), prop(&r, "top")), (Some(want.0), Some(want.1)), "at ({x}, {y})");
+    }
+}
+
+/// A rule written as a picture is positioned from the artboard that holds the center of the art
+/// without brush art, also when the center of the picture is on another one.
+#[test]
+fn a_picture_is_positioned_from_the_artboard_of_its_object() {
+    let mut d = doc();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(400.0, 0.0, 800.0, 300.0);
+    d.artboards.push(second);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(370.0, 100.0), Point::new(370.0, 140.0)), look);
+    let id = add(&mut d, line);
+
+    let opts = CssOptions { position: true, rasterize: true, ..CssOptions::default() };
+    let picture = Rect::new(340.0, 100.0, 480.0, 140.0);
+    // The second art is moved to the other artboard by an effect.
+    for (art, left) in [(Rect::new(369.0, 100.0, 371.0, 140.0), "340px"), (Rect::new(469.0, 100.0, 471.0, 140.0), "-60px")] {
+        let sheet = css_rules_with(&d, &[id], &opts, &|_| Some((picture, art)));
+        let r = &sheet.rules[0];
+        assert!(r.image.is_some(), "{r:?}");
+        assert_eq!(prop(r, "left"), Some(left), "{art:?}");
     }
 }
 
@@ -213,8 +236,25 @@ fn type_gives_font_properties() {
     assert_eq!(prop(&r, "letter-spacing"), Some("0.9px"));
     assert_eq!(prop(&r, "line-height"), Some("24px"));
     assert_eq!(prop(&r, "text-decoration"), Some("underline"));
+    // The font's underline is 50 of its 1000 units thick, its top edge 50 below the baseline.
+    assert_eq!((prop(&r, "text-decoration-thickness"), prop(&r, "text-underline-offset")), (Some("max(5%, 0.5px)"), Some("5%")));
     assert_eq!(prop(&r, "text-align"), Some("center"));
     assert!(prop(&r, "background-color").is_none() && r.unsupported.is_none());
+}
+
+/// CSS for turned characters omits underline thickness and position.
+#[test]
+fn turned_type_gives_no_thickness_or_place_of_its_line() {
+    for (rotation, given) in [(0.0, true), (30.0, false)] {
+        let mut d = doc();
+        let st = CharStyle { font_family: "Source Sans 3".into(), size: 18.0, underline: true, rotation, ..CharStyle::default() };
+        let n = text(&mut d, "Hello", st);
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        assert_eq!(prop(&r, "text-decoration"), Some("underline"), "{r:?}");
+        let lines = ["text-decoration-thickness", "text-underline-offset"].map(|k| prop(&r, k).is_some());
+        assert_eq!(lines, [given, given], "{rotation}: {r:?}");
+    }
 }
 
 /// Area type that Shrink Text to Fit scales down gives the size, spacing and leading it draws at.
@@ -299,6 +339,57 @@ fn gradients_give_css_gradients() {
     let id = add(&mut d, n);
     let bg = one(&d, id, &CssOptions::default()).props.into_iter().find(|(k, _)| *k == "background-image").unwrap().1;
     assert!(bg.starts_with("radial-gradient(circle ") && bg.contains(" at 50px 50px, #ffffff 0%, #000000 100%)"), "{bg}");
+}
+
+/// Two spot inks print over each other between their stops, which CSS follows with stops of its own.
+#[test]
+fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {
+    let mut d = doc();
+    let stops = [("Warm", 0.0, Color::rgb8(240, 90, 0)), ("Cool", 1.0, Color::rgb8(16, 32, 96))].map(|(name, at, color)| {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    let g = Gradient::new(GradientKind::Linear, stops.to_vec());
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let id = add(&mut d, n);
+    let r = one(&d, id, &CssOptions::default());
+    let css = prop(&r, "background-image").unwrap();
+    assert!(css.matches("%").count() > 2, "{css}");
+}
+
+/// Close ink stops keep distinct CSS percentages for linear, radial and conic gradients.
+#[test]
+fn very_close_spot_ink_stops_keep_distinct_css_percentages() {
+    let mut d = doc();
+    let stops = [("Warm", 0.100_000_1, Color::rgb8(240, 90, 0)), ("Cool", 0.100_000_4, Color::rgb8(16, 32, 96))].map(|(name, at, color)| {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    for (kind, mirrored) in [(GradientKind::Linear, false), (GradientKind::Radial, false), (GradientKind::Conic, false), (GradientKind::Conic, true)]
+    {
+        let mut stops = stops.to_vec();
+        if mirrored {
+            // Both positions round to the same f32 when subtracted from 1.
+            stops[0].offset = 0.100_000_12;
+            stops[1].offset = 0.100_000_16;
+        }
+        let mut g = GradientPaint::new(Gradient::new(kind, stops));
+        if mirrored {
+            g.geom = Some(GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect: -1.0, focal: None });
+        }
+        let paint = Paint::Gradient(Box::new(g));
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        let css = prop(&r, "background-image").unwrap();
+        let positions: Vec<f64> =
+            css.strip_suffix(')').unwrap().split_terminator('%').map(|part| part.split_whitespace().last().unwrap().parse().unwrap()).collect();
+        assert!(positions.len() > 2 && positions.windows(2).all(|w| w[0] < w[1]), "{css}");
+        if mirrored {
+            assert!(css.starts_with("conic-gradient(") && positions[0] > 80.0, "{css}");
+        }
+    }
 }
 
 /// A conic gradient is a CSS conic gradient (CSS turns clockwise from straight up): from where
@@ -413,6 +504,30 @@ fn spread_gradients_give_repeating_css_gradients() {
     assert!(conic.ends_with("#000000 100%)"), "{conic}");
 }
 
+/// A reflected cycle with more Smooth midpoints than one gradient draws Smooth has stops along
+/// their curves, between stops of two process swatches too: CSS holds colors only.
+#[test]
+fn reflected_smooth_midpoints_between_swatches_keep_their_curves_in_css() {
+    let stops = (0..=129u8).map(|i| {
+        let (name, color) = if i.is_multiple_of(2) { ("Ink", Color::BLACK) } else { ("Snow", Color::rgb(0.9, 0.9, 0.9)) };
+        GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new(f32::from(i) / 129.0, color) }
+    });
+    let mut d = doc();
+    let g = Gradient {
+        spread: vectorcraft_color::GradientSpread::Reflect,
+        repeats: 2,
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, stops.collect())
+    };
+    let mut n = rect(&mut d, (0.0, 0.0, 100.0, 60.0), 0.0);
+    n.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0).into();
+    let id = add(&mut d, n);
+    let css = prop(&one(&d, id, &CssOptions::default()), "background-image").map(str::to_string).unwrap();
+    // One stop for each midpoint would make 260 stops and 258 midpoints.
+    let written = css.matches('#').count();
+    assert!(css.starts_with("repeating-linear-gradient(") && written > 4 * 258, "{written} stops");
+}
+
 #[test]
 fn shadows_and_unsupported_art() {
     let mut d = doc();
@@ -450,6 +565,69 @@ fn shadows_and_unsupported_art() {
     assert_eq!(r.image.as_deref(), Some("path.png"));
     assert_eq!(prop(&r, "background-image"), Some("url(path.png)"));
     assert!(prop(&r, "background-color").is_none());
+}
+
+/// A shadow before a blur is a `box-shadow`, which the filter blurs, and one after it is cast from the
+/// blurred art by the filter. An Inner Glow after a blur follows the blurred edge, which CSS can't.
+#[test]
+fn effects_are_written_in_the_listed_order() {
+    let blur = || Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 6}), visible: true };
+    let shadow = || Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 2, "y": 3, "blur": 4, "opacity": 50}), visible: true };
+    let glow = || Effect { id: "stylize.innerGlow".into(), params: serde_json::json!({"blur": 4, "opacity": 100}), visible: true };
+    let rule = |effects: Vec<Effect>| {
+        let mut d = doc();
+        let mut n = rect(&mut d, (0.0, 0.0, 50.0, 50.0), 0.0);
+        n.appearance.effects = effects;
+        let id = add(&mut d, n);
+        one(&d, id, &CssOptions::default())
+    };
+    let boxed = Some("2px 3px 4px rgba(0, 0, 0, 0.5)");
+    let cast = "drop-shadow(2px 3px 2px rgba(0, 0, 0, 0.5))";
+    let r = rule(vec![shadow(), blur()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some("blur(3px)")));
+    let r = rule(vec![blur(), shadow()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (None, Some(format!("blur(3px) {cast}").as_str())));
+    let mut zero_blur = blur();
+    zero_blur.params["radius"] = 0.into();
+    let r = rule(vec![zero_blur, shadow()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some("blur(0)")));
+    assert!(r.unsupported.is_none(), "{r:?}");
+    let r = rule(vec![shadow(), blur(), shadow(), blur()]);
+    assert_eq!((prop(&r, "box-shadow"), prop(&r, "filter")), (boxed, Some(format!("blur(3px) {cast} blur(3px)").as_str())));
+    assert!(r.unsupported.is_none(), "{r:?}");
+    let r = rule(vec![glow(), blur()]);
+    assert!(prop(&r, "box-shadow").is_some_and(|s| s.starts_with("inset ")) && r.unsupported.is_none(), "{r:?}");
+    let r = rule(vec![blur(), glow()]);
+    assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_some(), "{r:?}");
+    let mut clear = glow();
+    clear.params["opacity"] = 0.into();
+    let r = rule(vec![blur(), clear]);
+    assert_eq!(prop(&r, "filter"), Some("blur(3px)"));
+    assert!(prop(&r, "box-shadow").is_none() && r.unsupported.is_none(), "{r:?}");
+    // An Outer Glow falls from the whole shape of blurred art, which `drop-shadow()` does not.
+    let outer =
+        || Effect { id: "stylize.outerGlow".into(), params: serde_json::json!({"color": "#ff0000", "blur": 4, "opacity": 100}), visible: true };
+    let r = rule(vec![blur(), outer()]);
+    assert!(prop(&r, "filter").is_some_and(|f| f.contains("drop-shadow(0 0 2px")) && r.unsupported.is_some(), "{r:?}");
+    assert!(rule(vec![outer(), blur()]).unsupported.is_none());
+    let mut clear = outer();
+    clear.params["opacity"] = 0.into();
+    assert!(rule(vec![blur(), clear]).unsupported.is_none(), "a glow that paints nothing");
+}
+
+/// The rule of a rasterized symbol instance has the box of its symbol's art.
+#[test]
+fn a_rasterized_symbol_instance_has_the_box_of_its_art() {
+    let mut d = doc();
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), look);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((100.0, 50.0)) });
+    let id = add(&mut d, instance);
+    let r = one(&d, id, &CssOptions { position: true, rasterize: true, ..CssOptions::default() });
+    assert!(r.image.is_some(), "{r:?}");
+    let shown = ["left", "top", "width", "height"].map(|k| prop(&r, k));
+    assert_eq!(shown, [Some("100px"), Some("50px"), Some("60px"), Some("40px")]);
 }
 
 #[test]

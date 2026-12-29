@@ -35,6 +35,12 @@ impl ShaperSpec {
             .collect()
     }
 
+    /// The appearances faces and edges can show, now or when a hidden one reappears: those of the
+    /// faces that are not erased, and [`Self::edge_looks`].
+    pub fn piece_looks(&self) -> Vec<&Appearance> {
+        self.faces.iter().filter(|f| !f.erase).filter_map(|f| f.paint.as_ref()).chain(self.edge_looks()).collect()
+    }
+
     /// [`Self::looks`] for editing.
     pub fn looks_mut(&mut self) -> impl Iterator<Item = &mut Appearance> {
         self.faces.iter_mut().filter_map(|f| f.paint.as_mut()).chain(self.edges.iter_mut().filter_map(|e| e.paint.as_mut()))

@@ -62,6 +62,7 @@ fn a_dithered_shallow_gradient_has_no_bands_where_the_plain_one_does() {
 fn dithered_renders_are_the_same_every_time() {
     let d = doc(shallow(GradientKind::Radial, true), Paint::None);
     let (a, b) = (render(&d, Affine::IDENTITY), render(&d, Affine::IDENTITY));
+    // test-lint: allow all-unguarded the ranges cover the fixed W by H view
     assert!((0..H).all(|y| (0..W).all(|x| a.pixel(x, y) == b.pixel(x, y))));
     // And with the grid drawn afresh on another renderer, panned by a whole pixel.
     let moved = Renderer::new().render(
@@ -71,6 +72,7 @@ fn dithered_renders_are_the_same_every_time() {
         Affine::translate((1.0, 0.0)),
         &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() },
     );
+    // test-lint: allow all-unguarded the ranges cover the fixed W by H view
     assert!((0..H).all(|y| (1..W).all(|x| moved.pixel(x, y) == a.pixel(x - 1, y))), "the noise moves with the art");
 }
 
@@ -80,6 +82,7 @@ fn dither_leaves_strokes_and_undithered_fills_as_they_were() {
     let fill = Paint::solid(Color::WHITE);
     let a = render(&doc(fill.clone(), shallow(GradientKind::Linear, false)), Affine::IDENTITY);
     let b = render(&doc(fill, shallow(GradientKind::Linear, true)), Affine::IDENTITY);
+    // test-lint: allow all-unguarded the ranges cover the fixed W by H view
     assert!((0..H).all(|y| (0..W).all(|x| a.pixel(x, y) == b.pixel(x, y))), "a dithered gradient on a stroke draws as an undithered one");
     // Off: the vector gradient, its bands where they always were.
     let plain = render(&doc(shallow(GradientKind::Linear, false), Paint::None), Affine::IDENTITY);
@@ -119,6 +122,7 @@ fn a_large_dithered_box_mostly_off_screen_samples_only_what_shows() {
     let mut part = None;
     let bytes = dither::grid_bytes_after(|| part = Some(Renderer::new().render(&d, 64, 64, Affine::translate((-1000.0, -1000.0)), &opts)));
     let part = part.unwrap();
+    // test-lint: allow all-unguarded the ranges cover the 64 by 64 view
     assert!((0..64).all(|y| (0..64).all(|x| part.pixel(x, y) == whole.pixel(1000 + x, 1000 + y))), "the view draws what the whole render does");
     // ...from the cells around it only, not the whole grid.
     assert!(bytes > 0 && bytes <= 512 * 512 * 4, "{bytes} bytes of grid for a 64-pixel view");
@@ -160,6 +164,7 @@ fn diamond_pixel_paint_matches_the_reference_for_each_stop_list() {
         view: Affine::IDENTITY,
         visible: bounds,
         px: 1.0,
+        coarser: 1.0,
         opts: &opts,
         hidden_inputs: Frame::hidden_inputs(&opts),
         ink: Ink::Display,
@@ -220,6 +225,19 @@ fn blue_yellow(method: vectorcraft_color::GradientMethod, dither: bool) -> Paint
     );
     (g.method, g.dither) = (method, dither);
     Paint::Gradient(Box::new(GradientPaint::new(g)))
+}
+
+/// Gradients drawn as a grid that differ only in the curve of their midpoints don't share it.
+#[test]
+fn a_dithered_gradient_follows_its_own_midpoint_curve() {
+    use vectorcraft_color::MidpointCurve::{Smooth, Straight};
+    for curve in [Straight, Smooth] {
+        let Paint::Gradient(mut g) = blue_yellow(vectorcraft_color::GradientMethod::Classic, true) else { panic!("a gradient") };
+        (g.gradient.stops[0].midpoint, g.gradient.midpoints) = (0.8, curve);
+        let want = g.gradient.sample((W / 2) as f32 / W as f32).0.to_rgb()[0] * 255.0;
+        let got = render(&doc(Paint::Gradient(g), Paint::None), Affine::IDENTITY).pixel(W / 2, 20)[0];
+        assert!((f32::from(got) - want).abs() < 6.0, "{curve:?}: {got} is not {want}");
+    }
 }
 
 #[test]

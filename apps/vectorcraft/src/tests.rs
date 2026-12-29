@@ -1022,11 +1022,12 @@ fn help_links_open_through_the_main_windows_link_opener() {
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
 }
 
-/// The main window's interface takes reduced motion from the system reader it is installed with. An X11 window whose
-/// scale carries the desktop's text size follows no reader, so its interface keeps its size.
+/// The main window's interface takes reduced motion from the system reader it is installed with, also in an X11 window
+/// whose scale carries the desktop's text size. The interface keeps that size and sets UI Scaling over it.
 #[test]
 fn the_main_window_follows_the_systems_reduced_motion() {
     use craft::behavior::MotionMode;
+    use craft::ui::runtime::env::ScaleChoice;
 
     // Whether the system asks for reduced motion, the window's backend, and whether an X11 window's scale carries the
     // text size.
@@ -1037,10 +1038,14 @@ fn the_main_window_follows_the_systems_reduced_motion() {
         let windows = Arc::new(craft::window::system::NoWindows);
         let ctx = egui::Context::default();
         craft::ui::install(&ctx, main_window_spec(desktop_shell_info(backend, false), windows, system, |_| Ok(()))).unwrap();
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiScaling", "value": 1.5})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
         let mut motion = None;
         embed::before_input(&ctx, |out| {
             let input = app.frame_input(out);
+            assert_eq!(input.root.scale_choice, ScaleChoice::OverWindow, "the text size stays in the window's scale");
+            assert_eq!(input.root.scale.0, 1.5, "UI Scaling at 1.5");
             motion = Some(input.root.resolved(&ctx).motion);
             input
         });
@@ -1049,8 +1054,44 @@ fn the_main_window_follows_the_systems_reduced_motion() {
     assert_eq!(motion(true, Backend::Wayland, false), MotionMode::Reduced);
     assert_eq!(motion(false, Backend::Wayland, false), MotionMode::Full);
     assert_eq!(motion(true, Backend::X11, false), MotionMode::Reduced);
-    assert_eq!(motion(true, Backend::Wayland, true), MotionMode::Reduced, "only an X11 window's scale carries the text size");
-    assert_eq!(motion(true, Backend::X11, true), MotionMode::Full, "the reader is left out");
+    assert_eq!(motion(true, Backend::X11, true), MotionMode::Reduced, "the window's scale carries the text size");
+    assert_eq!(motion(false, Backend::X11, true), MotionMode::Full);
+}
+
+/// With User Interface › Contrast at System the main window's interface takes the contrast of the system reader it is
+/// installed with, from its first frame. Standard and High do not read it.
+#[test]
+fn the_main_window_takes_the_systems_contrast_where_the_preference_asks_for_it() {
+    use craft::platform::appearance::Contrast as Asked;
+    use craft::theme::Contrast;
+
+    // An X11 window whose scale carries the desktop's text size, as under GNOME and Cinnamon, reads it too.
+    let shown = |saved: &str, asked: Option<Asked>| {
+        let system = SystemReader::unwatched();
+        system.report_text_in_window(true);
+        if let Some(asked) = asked {
+            system.report_contrast(asked);
+        }
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, main_window_spec(desktop_shell_info(Backend::X11, false), windows, system, |_| Ok(()))).unwrap();
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiContrast", "value": saved})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
+        app.adopt_context(&ctx);
+        let mut shown = None;
+        embed::before_input(&ctx, |out| {
+            let input = app.frame_input(out);
+            shown = Some(input.root.resolved(&ctx).contrast);
+            input
+        });
+        shown.expect("the frame got its root values")
+    };
+    assert_eq!(shown("system", Some(Asked::High)), Contrast::High);
+    assert_eq!(shown("system", Some(Asked::Standard)), Contrast::Standard);
+    assert_eq!(shown("system", None), Contrast::Standard, "no answer");
+    assert_eq!(shown("standard", Some(Asked::High)), Contrast::Standard);
+    assert_eq!(shown("high", Some(Asked::Standard)), Contrast::High);
 }
 
 /// winit converts the position a window moves to at the scale of the display the window opened on. A main window saved
@@ -1428,6 +1469,35 @@ fn read_args(args: Vec<std::ffi::OsString>) -> (Result<CommandLine, std::process
     (read_command_line(args.into_iter(), &mut control, &mut roots, &mut presentation), roots)
 }
 
+/// A window started with `--control <port>` alone makes a token of its own: a connection that does not send it first is
+/// answered with a refusal, and its request does not reach the window.
+#[test]
+fn a_control_port_without_a_token_given_still_asks_every_connection_for_one() {
+    use std::io::{BufRead as _, Write as _};
+    let mut control = automation_args::ControlArg::default();
+    assert_eq!(control.consume("--control=0", &mut std::iter::empty()), Ok(true));
+    // Not `control_channel`, which also reads the environment of the test run.
+    let (port, token) = token_of(&control.options()).unwrap();
+    let (_, token) = token.expect("a token");
+    assert!(craft::automation::security::validate_token(&token).is_ok(), "the token is one a connection has to know");
+    let host = craft::ui::runtime::windows::WindowHost::of(&egui::Context::default());
+    let (requests, listening) = server::listen(port.unwrap(), token, host).unwrap();
+    let mut stream = std::net::TcpStream::connect(listening.addr).unwrap();
+    // Only stops a hung test.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    writeln!(stream, r#"{{"id": 1, "method": "app.quit", "params": {{}}}}"#).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(&stream).read_line(&mut reply).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!((&reply["ok"], &reply["error"]), (&serde_json::json!(false), &serde_json::json!("authentication required")));
+    assert!(requests.try_recv().is_err(), "the request did not reach the window");
+
+    // A token that is no token is an error, so the window does not open with a port anyone could use.
+    assert_eq!(control.consume("--control-token=short", &mut std::iter::empty()), Ok(true));
+    let refusal = craft::automation::security::validate_token("short").unwrap_err().to_string();
+    assert_eq!(token_of(&control.options()), Err(refusal));
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn a_file_name_that_is_not_unicode_is_set_aside_and_the_other_files_still_open() {
@@ -1457,6 +1527,56 @@ fn an_option_or_option_value_that_is_not_unicode_is_refused() {
     let (result, roots) = read_args(vec!["--automation-read-root".into(), "/r.svg".into()]);
     assert!(result.is_ok());
     assert_eq!(roots.read_roots, [std::path::PathBuf::from("/r.svg")]);
+}
+
+/// A start on other graphics than the last one keeps the notice about a saved preference that could not be read.
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_graphics_notice_keeps_the_notice_about_saved_preferences() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.ui.engine_prefs = serde_json::json!({"lockGuidesByDefault": "yes"});
+    vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
+    let preferences = app.ui.status.clone();
+    assert!(!preferences.is_empty());
+
+    tell_graphics_start(&mut app, "Second GPU", false, &[], false, None);
+    assert_eq!(app.ui.status, preferences, "a start on the graphics it tries first adds nothing");
+
+    let skipped = ["first".to_owned()];
+    let adapter = gpu::Crash::Adapter { key: "first".into(), name: "First GPU".into() };
+    let starts: [(bool, &[String], bool, Option<&gpu::Crash>); _] = [
+        (true, &skipped, false, Some(&adapter)),
+        (false, &skipped, false, Some(&adapter)),
+        (false, &skipped, true, None),
+        (false, &[], false, Some(&adapter)),
+        (false, &[], false, Some(&gpu::Crash::Listing)),
+    ];
+    let mut told = Vec::new();
+    for (software, skipped, chosen_gpu, crash) in starts {
+        app.status(preferences.clone());
+        tell_graphics_start(&mut app, "Second GPU", software, skipped, chosen_gpu, crash);
+        let graphics = app.ui.status.strip_suffix(&format!("; {preferences}")).unwrap_or_else(|| panic!("{}", app.ui.status));
+        assert!(graphics.contains("Second GPU"), "{graphics}");
+        told.push(graphics.to_owned());
+    }
+    // A start that draws on the CPU says so, whatever else was left out; then come the skipped processors.
+    let [software, tried, tried_chosen, crashed, listing] = told.as_slice() else { panic!("{told:?}") };
+    assert!(software.contains(gpu::NEEDS), "{software}");
+    assert!(!tried.contains("First GPU") && !tried.contains("Automatic"), "{tried}");
+    assert!(tried_chosen.contains("Automatic"), "{tried_chosen}");
+    assert!(crashed.contains("First GPU"), "{crashed}");
+    assert!(listing.contains("with OpenGL alone"), "{listing}");
+}
+
+/// The files an earlier start could not hand over are named as lost before the start's other notices.
+#[test]
+fn lost_files_are_told_before_the_other_notices() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.status("Another notice");
+    tell_lost_files(&mut app, None);
+    assert_eq!(app.ui.status, "Another notice");
+    tell_lost_files(&mut app, Some("disk full"));
+    assert!(app.ui.status.contains("(disk full)") && app.ui.status.ends_with("; Another notice"), "{}", app.ui.status);
 }
 
 #[test]

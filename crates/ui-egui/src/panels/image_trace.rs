@@ -38,6 +38,7 @@ use craft::ui::sections::Section;
 use craft::ui::style::{ComponentStyle, StyleCx};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::cmd::TracePresetChange;
 
@@ -253,6 +254,16 @@ pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| roots.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
+/// The trace settings that the object `n` stores, without the setting that has no effect
+/// ([`vectorcraft_engine::cmd::REMOVED_TRACE_SETTING`]), so that they compare equal to a preset's.
+fn stored_trace(n: &Node) -> Option<Value> {
+    let mut stored = n.extras().trace.as_deref().cloned()?;
+    if let Some(params) = stored.get_mut("params").and_then(Value::as_object_mut) {
+        params.remove(vectorcraft_engine::cmd::REMOVED_TRACE_SETTING);
+    }
+    Some(stored)
+}
+
 /// The image or Image Trace object `imageTrace.make` takes from the selected roots, else the
 /// first selected non-traceable object's metadata. Release and Expand keep their own selection scope.
 fn find_target(app: &VectorcraftApp) -> Target {
@@ -269,7 +280,7 @@ fn find_target(app: &VectorcraftApp) -> Target {
         object: Some((st.uid, n.id)),
         is_trace: is_trace(n),
         is_image: matches!(n.kind, NodeKind::Image(_)),
-        stored: n.extras().trace.as_deref().cloned(),
+        stored: stored_trace(n),
         any_trace,
     }
 }
@@ -301,7 +312,7 @@ pub(crate) fn selected_trace(app: &VectorcraftApp) -> Option<(String, TraceView)
 fn selected_trace_params(app: &VectorcraftApp) -> Value {
     let Some(st) = app.session.active() else { return Value::Null };
     let [id] = st.selection.objects[..] else { return Value::Null };
-    st.doc.node(id).filter(|n| is_trace(n)).and_then(|n| n.extras().trace.as_ref()).map_or(Value::Null, |t| t["params"].clone())
+    st.doc.node(id).filter(|n| is_trace(n)).and_then(stored_trace).map_or(Value::Null, |t| t["params"].clone())
 }
 
 /// Image Trace › View, in the UI language.
@@ -365,7 +376,7 @@ fn view_pick(ui: &mut Ui, current: TraceView) -> Option<TraceView> {
 /// Show the selected Image Trace objects with `view` (no new trace).
 fn set_view(app: &mut VectorcraftApp, view: TraceView) {
     if let Err(e) = app.run("imageTrace.setView", json!({ "view": view.id() })) {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
@@ -447,8 +458,21 @@ fn cancel_disabled_ignore_sampler(app: &mut VectorcraftApp, params: &Value) {
     }
 }
 
-/// Also runs when the panel is closed: document changes and tool changes end the pick. Whether it ended it.
+/// Ends the pick when a paint or freeform point pick was armed since. The next click is that pick's, so it is not stale.
+fn end_replaced_sampler(app: &mut VectorcraftApp) -> bool {
+    let replaced = app.ui.trace_ignore_sampler.is_some() && crate::dialogs::brush_art_options::art_pick_armed(app);
+    if replaced {
+        cancel_ignore_sampler(app, false);
+    }
+    replaced
+}
+
+/// Also runs when the panel is closed: document changes and tool changes end the pick. Whether it ended it and left the
+/// click of this frame stale.
 pub(crate) fn refresh_ignore_sampler(app: &mut VectorcraftApp) -> bool {
+    if end_replaced_sampler(app) {
+        return false;
+    }
     let Some(s) = app.ui.trace_ignore_sampler.as_ref() else { return false };
     if !sampler_valid(app, s) {
         cancel_ignore_sampler(app, true);
@@ -462,6 +486,9 @@ pub(crate) fn refresh_ignore_sampler(app: &mut VectorcraftApp) -> bool {
 
 /// A stale sampler's click must not become a paint/selection click in the restored tool.
 pub(crate) fn discard_stale_ignore_click(app: &mut VectorcraftApp) -> bool {
+    if end_replaced_sampler(app) {
+        return false;
+    }
     let Some(s) = app.ui.trace_ignore_sampler.as_ref() else { return false };
     if sampler_valid(app, s) && sampler_tool_active(app, s) {
         return false;
@@ -498,8 +525,8 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
     }
 }
 
-/// Sample the source in the color space Image Trace uses for its raster.
-fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
+/// The pixel of the source that the click `p` is on.
+fn ignore_color_pixel(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<craft_geom::Point> {
     let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
@@ -519,8 +546,7 @@ fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampl
     {
         return None;
     }
-    let [r, g, b] = app.session.trace_ignore_sample(s.target, pixel)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    Some(pixel)
 }
 
 /// A miss keeps the pick armed; only a valid source color, Escape or invalid binding ends it.
@@ -540,7 +566,14 @@ pub(crate) fn apply_ignore_color_sample(app: &mut VectorcraftApp, p: &Value) {
     }
     // Outside the source or over a transparent pixel there is no color to accept. Keep the
     // binding and previous tool so the next canvas click can still complete this pick.
-    let Some(color) = sampled_ignore_color(app, s, p) else { return };
+    let Some(pixel) = ignore_color_pixel(app, s, p) else { return };
+    // The source is sampled in the color space Image Trace uses for its raster.
+    let color = match app.session.try_trace_ignore_sample(s.target, pixel) {
+        Ok(Some([r, g, b])) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Ok(None) => return,
+        // The status the Eyedropper sets for such an image.
+        Err(TooLarge) => return app.status("No color was sampled: there isn't enough memory for the CMYK image's inks"),
+    };
     let s = s.clone();
     cancel_ignore_sampler(app, false);
     let list = presets(app);
@@ -589,7 +622,7 @@ pub(crate) fn open_settings(app: &mut VectorcraftApp) {
     if app.ui.open_panel.as_deref() != Some("imageTrace")
         && let Err(e) = app.run("window.panel.activate", json!({ "panel": "imageTrace" }))
     {
-        app.ui.status = e;
+        app.status(e);
         return;
     }
     app.ui.image_trace_advanced = true;
@@ -687,7 +720,7 @@ fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
         // Traced off the UI thread: the result comes to [`traced`].
         Ok(r) if r["background"] == true => {}
         Ok(_) => adopt(st, &target(app)),
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 
@@ -1124,12 +1157,17 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     let (main, advanced) = rows::settings_group(ui, |ui| {
         let data = RowsData::of_selection(app, &st.params);
         let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
-        let advanced = Section::new(tl!("Advanced"))
-            .open(Bind::bound(&mut app.ui.image_trace_advanced))
-            .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
-            .inner
-            .unwrap_or_default();
-        (main, advanced)
+        // Where the Advanced heading ends: at the top of the open section's rows, else at the end of the closed section.
+        let mut rows_top = None;
+        let section = Section::new(tl!("Advanced")).open(Bind::bound(&mut app.ui.image_trace_advanced)).show(ui, |ui, _| {
+            if !ui.is_sizing_pass() {
+                rows_top = Some(ui.max_rect().top());
+            }
+            rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler))
+        });
+        let heading_end = rows_top.unwrap_or(section.output.response.rect.bottom());
+        crate::panel_docking::ask_float_room(app, ui, "imageTrace", heading_end);
+        (main, section.inner.unwrap_or_default())
     });
     // A setting is settled when its pick, check or drag ends. Switching to Custom while a slider
     // still drags would remove the preset's Enhanced row from under it.
