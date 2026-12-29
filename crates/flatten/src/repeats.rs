@@ -308,7 +308,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             if check_paint {
                 // Sampled symbol art can introduce Repeats with paint their effects read.
-                crate::expand::discard_own_paint(art)?;
+                crate::expand::discard_own_paint(art, self.scope)?;
             }
             *art = self.copies(d, art, &mut HashMap::new())?;
             self.keep_look(d, art, nested);
