@@ -10741,6 +10741,12 @@ fn a_clipping_path_in_nested_legacy_wraparound_text_clips_the_clipping_group_aro
         assert!(matches!(after.kind, NodeKind::Path { clipping: false, .. }), "{nested}: {after:?}");
     }
     let painted = format!("0 0 1 Xa\n{}h\nW\nf\n", rect_path(10.0, 10.0, 60.0, 60.0));
+    // The copy of a compound path with painted parts goes out too.
+    let compound = format!("*w\n{}*u\n{painted}{painted}*U\n*W\n", wrapped_area("0"));
+    let r = legacy_read(&format!("q\nu\n{compound}U\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (copy, clipped) = clip_and_art(&a[0]);
+    assert!(matches!(copy.kind, NodeKind::Compound { .. }) && clipped.len() == 2, "{:?}", a[0]);
     for nested in [format!("1 Xw\nu\n0 Xw\n{text}U\n"), format!("u\n{painted}{text}U\n")] {
         let r = legacy_read(&format!("q\n{nested}{square}Q\n"));
         let a = art(&r.doc);

@@ -3375,13 +3375,11 @@ fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
         .unwrap_or_else(|| Rc::from(".notdef"))
 }
 
-/// The character glyph name `name` (at code `code`) says: a single character or `uniXXXX`; a
-/// name of the standard encoding's printable ASCII range (`hyphen`, `quotedbl`: PLRM 3rd ed.,
-/// Appendix E.6); one of the Windows-1252 names; else `None`.
+/// Decode a glyph name directly or look it up in the printable ASCII range of the standard
+/// encoding (PLRM 3rd ed., Appendix E.6) or among the Windows-1252 names at code `code`.
 pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
-    match glyph_char(name) {
-        '\u{2022}' if name != "bullet" => {}
-        c => return Some(c),
+    if let Some(c) = decode_glyph_char(name) {
+        return Some(c);
     }
     use skrifa::raw::ps::encoding::PredefinedEncoding;
     if let Some(c) = (0x20u8..0x7F).find(|c| PredefinedEncoding::Standard.name(*c) == name) {
@@ -3422,20 +3420,26 @@ fn font_bytes(font: &DictRef) -> usize {
 
 /// The character a glyph name stands for (`A`, `space`, `uni20AC`), else a bullet.
 pub(super) fn glyph_char(name: &str) -> char {
+    decode_glyph_char(name).unwrap_or('\u{2022}')
+}
+
+/// [`glyph_char`], or `None` for a name that says no character this way.
+fn decode_glyph_char(name: &str) -> Option<char> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
-        return c;
+        return Some(c);
     }
     if let Some(hex) = name.strip_prefix("uni").or_else(|| name.strip_prefix('u'))
         && hex.len() <= 8
         && hex.chars().all(|c| c.is_ascii_hexdigit())
         && let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
     {
-        return c;
+        return Some(c);
     }
     match name {
-        "space" => ' ',
-        _ => '\u{2022}',
+        "space" => Some(' '),
+        "bullet" => Some('\u{2022}'),
+        _ => None,
     }
 }
 

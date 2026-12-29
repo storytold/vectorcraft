@@ -931,7 +931,7 @@ pub(super) fn build_weighing(
         let kinds = replace_unread(&mut doc, frame, &unread, &unread_elsewhere, &held_frames(&infos, &stories, &threads), &mut copied)?;
         // A placed file beside a symbol left out can be drawn outside its group's box: the art there must
         // have come in with the group.
-        if leaves_page_art(frame, &file_boxes, &copied, MAX_OWNER_CHECKS) {
+        if leaves_page_art(frame, &file_boxes, &doc.artboards, &copied, MAX_OWNER_CHECKS) {
             return Err(why(outlined).into());
         }
         // With the text objects filled, the page art chosen can differ from the first try's: the
@@ -2890,10 +2890,15 @@ fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> 
 }
 
 /// Does the page have art inside one of `areas` that isn't among `copied`, the ids of the page art that
-/// replaced unread objects? Also true when finding out takes more than `checks` comparisons.
-fn leaves_page_art(frame: &Frame<'_>, areas: &[Rect], copied: &BTreeSet<NodeId>, mut checks: usize) -> bool {
+/// replaced unread objects? Also true when finding out takes more than `checks` comparisons, or when an area is on one
+/// of the `artboards` that has no page.
+fn leaves_page_art(frame: &Frame<'_>, areas: &[Rect], artboards: &[Artboard], copied: &BTreeSet<NodeId>, mut checks: usize) -> bool {
     if areas.is_empty() {
         return false;
+    }
+    let pages: Vec<Rect> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
+    if areas.iter().any(|area| lacks_page(*area, &pages, artboards)) {
+        return true;
     }
     let moves: Vec<Affine> = frame.pages.iter().map(|(_, shift)| *shift).collect();
     let (art, by_x) = page_art(frame, &moves);
@@ -2960,6 +2965,12 @@ fn is_free(area: Rect, boxes: impl Iterator<Item = Rect>, art: &[PageArt], by_x:
     page_art_bounds_in(area, art, by_x).all(|r| spend(near.len()) && !near.iter().any(|b| inside(r, *b)))
 }
 
+/// Is a part of `area` on one of the `artboards` that none of the `pages` covers?
+fn lacks_page(area: Rect, pages: &[Rect], artboards: &[Artboard]) -> bool {
+    let mut parts = artboards.iter().map(|a| a.rect.intersect(area));
+    parts.any(|part| pages.iter().all(|page| part.area() > page.intersect(part).area().max(0.0)))
+}
+
 /// The one of the `pages` that art in the boxes `areas` is on, or why the page's art can't stand in for it.
 fn page_of_boxes(areas: &[Rect], pages: &[Rect], artboards: &[Artboard]) -> Result<usize, &'static str> {
     let on = areas.first().map_or(0, |area| page_for(*area, pages));
@@ -2971,7 +2982,7 @@ fn page_of_boxes(areas: &[Rect], pages: &[Rect], artboards: &[Artboard]) -> Resu
         // An artboard that has no page (a PDF part saved with some of the artboards) has no art
         // on the page for the object's part on it.
         if let Some(page) = pages.get(on)
-            && artboards.iter().map(|a| a.rect.intersect(*area)).any(|part| part.area() > page.intersect(part).area().max(0.0))
+            && lacks_page(*area, std::slice::from_ref(page), artboards)
         {
             return Err("an unread object lies on an artboard that has no page");
         }
@@ -8649,11 +8660,18 @@ mod candidate_tests {
             let mut copied = BTreeSet::new();
             let unread = [(group, vec!["placed files".into()])];
             replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut copied).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], &copied, MAX_OWNER_CHECKS), left, "{what}");
-            assert!(!leaves_page_art(&frame, &[], &copied, 0), "{what}");
+            let boards = &doc.artboards;
+            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], boards, &copied, MAX_OWNER_CHECKS), left, "{what}");
+            assert!(!leaves_page_art(&frame, &[], boards, &copied, 0), "{what}");
             // Without comparisons left, art that starts in the width of the box counts as art that stays.
             let near = drawn.contains(&ELSEWHERE);
-            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], &copied, 0), near, "{what}");
+            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], boards, &copied, 0), near, "{what}");
+            // The page doesn't show what is on an artboard that reaches past it.
+            let mut wide = boards.clone();
+            wide[0].rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let past = [Rect::new(150.0, 10.0, 160.0, 20.0)];
+            assert!(leaves_page_art(&frame, &past, &wide, &copied, MAX_OWNER_CHECKS), "{what}");
+            assert!(!leaves_page_art(&frame, &past, boards, &copied, MAX_OWNER_CHECKS), "{what}");
         }
     }
 

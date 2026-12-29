@@ -1881,13 +1881,13 @@ fn notdef_mappings_can_select_base_fonts() {
 /// width. A name that says no character is left out with a warning.
 #[test]
 fn named_base_fonts_set_the_characters_of_a_cmaps_glyph_names() {
-    let cmap = BF_CMAP.replace("<0010> <0012> <41>", "<0010> <0013> [/Scaron /alpha /eacute /NoSuchGlyph]");
+    let cmap = BF_CMAP.replace("<0010> <0012> <41>", "<0010> <0014> [/Scaron /alpha /eacute /uni2022 /NoSuchGlyph]");
     let set = format!("{cmap}/BF /TestBF-H [/Helvetica /Helvetica] composefont 20 scalefont setfont");
     let shown = |hex: &str| super::tests::read(&format!("{set} 0 0 5 5 rectfill 10 20 moveto <{hex}> show"));
-    let r = shown("001000110012");
-    assert_eq!(plain_texts(&r).concat(), "Šαé", "{:?}", r.warnings);
+    let r = shown("0010001100120013");
+    assert_eq!(plain_texts(&r).concat(), "Šαé•", "{:?}", r.warnings);
     assert_eq!(super::tests::program_warnings(&r.warnings), [""; 0]);
-    let r = shown("0013");
+    let r = shown("0014");
     assert!(texts(&r).is_empty(), "{:?}", plain_texts(&r));
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::NO_NOTDEF]);
     check(&format!("{set} <0010> stringwidth pop 1 gt"));

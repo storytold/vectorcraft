@@ -546,7 +546,8 @@ impl<'a> Reader<'a> {
         let clip_indices: HashSet<usize> = clips.iter().copied().collect();
         // The first clipping path of the group that paints, or the paint beside it.
         let paints_here = |(i, n): (usize, &Node)| {
-            let clip = clip_indices.contains(&i) && (paints(n) || is_painted(n));
+            // A copy paints nothing, also when the parts of a compound path in it have paint.
+            let clip = clip_indices.contains(&i) && !self.wrap_clips.contains(&n.id) && (paints(n) || is_painted(n));
             clip || self.clip_fills.contains(&n.id) || self.type_paints.contains_key(&n.id)
         };
         let end = kids.iter().enumerate().position(paints_here).unwrap_or(kids.len());
