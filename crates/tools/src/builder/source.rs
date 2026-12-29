@@ -136,6 +136,11 @@ impl ArtSource {
         Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy: weight.is_heavy(), outside }
     }
 
+    /// Does what this reads depend on the fonts, the plug-ins and the placed files too?
+    pub(super) fn reads_outside(&self) -> bool {
+        self.outside.is_some()
+    }
+
     /// Reads the inputs, cut to where the clipping masks around them show them.
     pub(super) fn read(&self) -> Inputs {
         #[cfg(test)]

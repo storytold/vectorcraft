@@ -385,6 +385,77 @@ fn edits_that_change_no_input_keep_a_large_map() {
     assert_eq!((t.cache.builds, t.cache.background, art_reads() - reads), (1, 2, 0));
 }
 
+/// A change of the fonts, plug-ins or placed files, without an edit, has the next hover read art again that a
+/// group clips, as such a clipping path can depend on them. Until then nothing is highlighted. Art without
+/// such a clipping path keeps its map.
+#[test]
+fn a_change_outside_the_document_reads_the_art_that_a_live_mask_clips_again() {
+    let _held = hold_outside_inputs();
+    let p = paint();
+    let hover = ev(PointerKind::Move, 15.0, 10.0);
+    for (what, (d, s), again) in [("plain", square_row(40), false), ("clipped by a group", squares_clipped_by_a_group(), true)] {
+        let cx = cx(&d, &s, &p);
+        let mut t = ShapeBuilderTool::default();
+        HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+        t.pointer(&cx, &hover);
+        poll_until_ready(&mut t, &cx);
+        assert!(!t.overlays(&cx).is_empty() && t.cache.background == 1, "{what}");
+        HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+        assert_eq!(t.overlays(&cx).is_empty(), again, "{what}: before the pointer moves");
+        t.pointer(&cx, &hover);
+        assert_eq!(t.waiting(), again, "{what}");
+        poll_until_ready(&mut t, &cx);
+        assert_eq!(t.cache.background, if again { 2 } else { 1 }, "{what}");
+        assert!(!t.overlays(&cx).is_empty(), "{what}: with the art as it is now");
+    }
+}
+
+/// The Live Paint Bucket's outline of a region, and its cursor, go with the region map when the fonts,
+/// plug-ins or placed files change, and come back once the pointer moves.
+#[test]
+fn a_change_outside_the_document_takes_the_bucket_highlight_away() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = LivePaintBucketTool::default();
+    t.set_option("cursorSwatchPreview", &json!(false));
+    let mut shown = |inputs: u64, moves: bool| {
+        HELD_OUTSIDE_INPUTS.set(Some((inputs, 0)));
+        if moves {
+            t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
+            poll_until_ready(&mut t, &cx);
+        }
+        (t.overlays(&cx).len(), t.cursor(&cx, Point::new(15.0, 10.0), Mods::default()))
+    };
+    let highlighted = (1, Cursor::LivePaintBucketFace);
+    assert_eq!([shown(1, true), shown(2, false), shown(2, true)], [highlighted, (0, Cursor::LivePaintBucket), highlighted]);
+}
+
+/// A drag keeps its map through release when the outside inputs change.
+#[test]
+fn a_drag_keeps_its_map_when_outside_inputs_change() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    t.pointer(&cx, &ev(PointerKind::Move, 5.0, 10.0));
+    poll_until_ready(&mut t, &cx);
+    let map = Arc::clone(&t.cache.built.map);
+    let reads = art_reads();
+
+    t.pointer(&cx, &ev(PointerKind::Down, 5.0, 10.0));
+    t.pointer(&cx, &ev(PointerKind::Drag, 15.0, 10.0));
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    t.pointer(&cx, &ev(PointerKind::Drag, 25.0, 10.0));
+    assert!(Arc::ptr_eq(&t.cache.built.map, &map));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, 25.0, 10.0));
+    assert_eq!(art_reads(), reads);
+    assert!(matches!(acts.as_slice(), [Action::Exec(id, _)] if id == "shapeBuilder.merge"), "{acts:?}");
+}
+
 /// Art read before stands for the art of another version of the document only when the selected objects and
 /// what the groups, layers and artboards around them do to them are the same.
 #[test]
