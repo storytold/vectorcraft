@@ -2,8 +2,10 @@ pub(in super::super) use vectorcraft_flatten::envelope::{ENVELOPE_EFFECT_INCOMPL
 use vectorcraft_render::effects::take_group_effects;
 
 use super::super::flatten::in_clipping_path;
+use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps};
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{ids_json, in_knockout_group, is_envelope, selected_of, whole_roots_param, wrap};
 use super::mesh::{
     check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
@@ -11,7 +13,8 @@ use super::mesh::{
 };
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
-    PathData, Point, PreserveShape, Result, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or, text_param,
+    PathData, Point, PreserveShape, Result, Selection, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or,
+    text_param,
 };
 
 // ---------- Envelope ----------
@@ -317,7 +320,8 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
 
 pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
     let envs = selected_of(s, is_envelope);
-    let ids = s.edit_keeping_template_sources("Release Envelope", &envs, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &envs);
         for e in &envs {
@@ -332,10 +336,14 @@ pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.put(d, *e, nodes)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Envelope", &envs, release))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -420,14 +428,19 @@ pub(in super::super) fn expand_envelopes_under(d: &mut Document, root: NodeId) -
 pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
     with_trim_param(s, p, "object.envelope.expand", |s| {
         let envs = selected_of(s, is_envelope);
-        let ids = s.edit("Expand Envelope", |d, sel| {
+        let expand = |d: &mut Document, sel: &mut Selection| {
+            let before = d.clone();
             for e in &envs {
                 expand_envelope(d, *e)?;
             }
+            fit_expanded_wraps(&before, d, &envs)?;
             sel.set(envs.iter().copied());
-            Ok(envs.clone())
-        })?;
-        Ok(ids_json(&ids))
+            Ok(())
+        };
+        let ((), wrap_dropped) = with_dropped(|| s.edit("Expand Envelope", expand))?;
+        let mut reply = ids_json(&envs);
+        warn_dropped(&mut reply, wrap_dropped);
+        Ok(reply)
     })
 }
 

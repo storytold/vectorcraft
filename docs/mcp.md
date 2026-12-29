@@ -26187,6 +26187,17 @@ Repeater, the envelope's own shape and a blend's spine do not take part. A blend
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
 
+Area type counts an envelope, blend, Repeat, Repeater or Intertwine group as its frame, and an object that is no longer in it
+by its own outline. When these outlines are too much work for the area type below them, the largest ones lose their
+text wrap options, as many as needed, and the edit goes ahead. This applies to objects that leave a live object, a
+compound path or a Shaper Group in the Layers panel (moved, copied, merged, collected in a new layer or released to layers), by
+`node.move`, `object.arrange.sendToCurrentLayer`, `object.group`, `object.clippingMask.make`, `shaper.releaseSource` or
+`object.transform` with `releaseOutside`. It also applies to the Release commands of envelopes, blends, Repeats, Intertwine groups,
+Mockups and compound paths, to `addon.cleanup.releaseAll`, to the Expand commands of envelopes, blends and Repeats, and to
+`object.expand`. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
+clip group does not count what it clips. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
+VectorCraft's own.
+
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
 give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
 The group's options replace those that a member has, because type uses the options of the outermost object; when the

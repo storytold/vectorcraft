@@ -1385,7 +1385,8 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     let reps = repeat_targets(s, p, "object.repeat.release")?;
     // The last Repeater released, with its settings as they are before the edit takes it apart.
     let remembered = super::repeater::last::of(s, &reps);
-    let ids = s.edit_keeping_template_sources("Release Repeat", &reps, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut selected = vec![];
         let mut released = Beside::replacing(d, &reps);
@@ -1402,11 +1403,15 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
             released.put(d, *r, art)?;
         }
         released.finish(d)?;
+        super::intertwine::fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(selected);
         Ok(out)
-    })?;
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Repeat", &reps, release))?;
     super::repeater::last::remember(s, remembered);
-    Ok(ids_json(&ids))
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
@@ -1440,10 +1445,12 @@ pub(super) fn editable_repeats(s: &Session, mut ids: Vec<NodeId>, command: &str)
 fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let reps = repeat_targets(s, p, "object.repeat.expand")?;
     let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Vec<NodeId>> {
+        let before = d.clone();
         let mut work = RepeatExpansion::new(placed);
         for r in &reps {
             work.replace(d, *r, false)?;
         }
+        super::intertwine::fit_expanded_wraps(&before, d, &reps)?;
         sel.set(reps.iter().copied());
         Ok(work.into_linked())
     };

@@ -8,10 +8,12 @@ mod tests;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
-use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_doc::{Document, NodeId, Selection};
 
 use super::checks::Scope;
 use super::{named, retain_targets, scope_of};
+use crate::cmd::intertwine::fit_freed_wraps;
+use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, selected_root_ids, switch_or};
 use crate::{Result, Session};
 
@@ -27,7 +29,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Release All Containers…",
         ["Object", "Plug-ins", "Artwork Cleanup"],
         None,
-        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; a shown object takes the text wrap options of the outermost of them that has some (in a clipping group, the clipping path does and the art it clipped has none); objects with live effects on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
+        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; a shown object takes the text wrap options of the outermost of them that has some (in a clipping group, the clipping path does and the art it clipped has none); objects with live effects on their appearance or fill and stroke rows, groups with fill or stroke rows of their own, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released), warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
         has_doc,
         release_all
     )]
@@ -129,6 +131,8 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
             remap_clip_paint(node, &run.left);
         }
     }
+    let mut left: Vec<NodeId> = run.left.values().flatten().copied().collect();
+    left.sort_unstable();
     d.insert_beside(items, true)?;
     let mut ids = vec![];
     for id in sel.objects.iter() {
@@ -146,10 +150,13 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     sel.objects = ids.into_iter().filter(|id| seen.insert(*id)).collect();
     sel.prune(&d);
     let ids: Vec<u64> = sel.objects.iter().map(|i| i.0).collect();
-    s.edit("Release All Containers", |doc, selection| {
-        *doc = d;
+    let release = |doc: &mut Document, selection: &mut Selection| {
+        let before = std::mem::replace(doc, d);
         *selection = sel;
-        Ok(())
-    })?;
-    Ok(json!({ "scope": name, "ids": ids, "groups": groups, "clipGroups": clips, "compoundPaths": compounds }))
+        fit_freed_wraps(&before, doc, left)
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit("Release All Containers", release))?;
+    let mut reply = json!({ "scope": name, "ids": ids, "groups": groups, "clipGroups": clips, "compoundPaths": compounds });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }

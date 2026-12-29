@@ -12,6 +12,7 @@ use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::buildcmds::LivePaintMove;
+use super::intertwine::SettledWraps;
 use super::layer::{MAX_ROWS, NewLayers, can_leave, row_roots, rows_param};
 use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
@@ -315,7 +316,8 @@ pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
 /// layers. Their clipping masks are released, and so is that of `into` when an object or
 /// sublayer comes in from outside it. Objects that leave an Intertwine group, another live object or
 /// a compound path are settled as `layer.move` settles them ([`super::intertwine::settle_members`]).
-fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
+/// Returns the roots to fit and the document before the edit when those roots may need fitting.
+fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<(SettledWraps, Option<Document>)> {
     let listed: HashSet<NodeId> = others.iter().copied().collect();
     let own: Vec<NodeId> =
         d.node(into).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).filter(|c| !listed.contains(c)).collect()).unwrap_or_default();
@@ -333,7 +335,7 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     }
     let placed = super::intertwine::Placed::leaving(d, &rows, Some(into));
     let left = super::intertwine::groups_of(d, others);
-    let before = (!left.is_empty()).then(|| d.clone());
+    let before = super::intertwine::Placed::needs_before(&placed, &left).then(|| d.clone());
     // The emptied layers' clipping masks go with them. The target's goes when an object or sublayer
     // comes in from outside it: the mask would clip it, or it would clip in place of the clipping path.
     let outside = |id: &NodeId| d.node(*id).is_some_and(|n| !n.is_ruler_guide()) && !d.ancestry(*id).is_some_and(|above| above.contains(&into));
@@ -352,7 +354,8 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
     all.sort_by_key(|c| c.is_ruler_guide());
     *ch = all;
-    super::intertwine::settle_members(d, &placed, &left, before.as_ref())
+    let wraps = super::intertwine::settle_members(d, &placed, &left)?;
+    Ok((wraps, before))
 }
 
 /// The layer the rows `ids` merge into, the other rows, none inside another, and what the merge does
@@ -417,9 +420,9 @@ fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>, Li
 
 /// Merge `others` into layer `into` as [`merge_plan`] planned it.
 fn merge_rows(d: &mut Document, sel: &mut Selection, into: NodeId, others: &[NodeId], live_paint: LivePaintMove) -> Result<()> {
-    d.keep_template_sources(others, |d| merge_into(d, into, others))?;
+    let (wraps, before) = d.keep_template_sources(others, |d| merge_into(d, into, others))?;
     live_paint.finish(d, sel, others)?;
-    Ok(())
+    wraps.fit(before.as_ref(), d)
 }
 
 /// Whether `layer.merge` and `layer.reverse` take the highlighted rows `ids` (their first [`MAX_ROWS`]).
@@ -492,7 +495,8 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Flatten Artwork", |d, sel| {
         // Hidden layers are discarded with their guides.
         d.remove_many(&hidden)?;
-        merge_into(d, into, &others)?;
+        let (wraps, before) = merge_into(d, into, &others)?;
+        wraps.fit(before.as_ref(), d)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(())
@@ -567,7 +571,11 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
     }
-    let new = s.edit(if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" }, |d, sel| {
+    // A group's objects leave the live object it is in.
+    let into = st.doc.layer_containing(id);
+    let freed = group && st.doc.parent_of(id).is_some_and(|from| super::textwrap::leaves_live_object(&st.doc, from, into));
+    let to_layers = |d: &mut Document, sel: &mut Selection| {
+        let before = freed.then(|| d.clone());
         // A group's objects go into sublayers of the layer holding it, where it was.
         let (parent, index) = if group {
             let layer = d.layer_containing(id).ok_or(EngineError::NoNode(id))?;
@@ -614,11 +622,18 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         if build {
             super::typecmd::refresh_bounds_of(d, &new);
         }
+        if let Some(before) = &before {
+            super::intertwine::fit_freed_wraps(before, d, new.iter().copied())?;
+        }
         sel.prune(d);
         Ok(new)
-    })?;
+    };
+    let label = if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" };
+    let (new, wrap_dropped) = with_dropped(|| s.edit(label, to_layers))?;
     s.doc_mut()?.layer_rows = new.clone();
-    Ok(json!({ "ids": new.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    let mut reply = json!({ "ids": new.iter().map(|i| i.0).collect::<Vec<_>>() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// The places that Reverse Order turns around among the rows `ids`, for each layer or group holding two

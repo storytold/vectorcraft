@@ -851,10 +851,10 @@ fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMo
 /// and Intertwine groups the rows leave are settled as `layer.move` settles them. Returns its id.
 fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: NodeId, live_paint: LivePaintMove) -> Result<NodeId> {
     let left = super::intertwine::groups_of(d, ids);
-    let before = (!left.is_empty()).then(|| d.clone());
     let beside = d.position(top).is_some_and(|(par, _, _)| par.is_none_or(|p| d.node(p).is_some_and(Node::is_layer)));
     let holder = d.layer_containing(top);
     let placed = Placed::leaving(d, ids, holder);
+    let before = Placed::needs_before(&placed, &left).then(|| d.clone());
     let mut layer = make_layer(d, None);
     let lid = layer.id;
     if beside {
@@ -873,8 +873,9 @@ fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: Node
             d.insert(holder, usize::MAX, layer)
         })?;
     }
-    super::intertwine::settle_members(d, &placed, &left, before.as_ref())?;
+    let wraps = super::intertwine::settle_members(d, &placed, &left)?;
     live_paint.finish(d, sel, ids)?;
+    wraps.fit(before.as_ref(), d)?;
     Ok(lid)
 }
 
@@ -1165,11 +1166,14 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     // Intertwine groups it leaves.
     let rows = if copy { vec![] } else { Placed::leaving(d, &ids, parent) };
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
-    let before = (!left.is_empty()).then(|| Arc::clone(d));
+    // For each copy, whether its original stays in a live object or compound path that it leaves.
+    let freed = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, parent));
+    let copies: Vec<bool> = if copy { ids.iter().map(freed).collect() } else { vec![] };
+    let before = (Placed::needs_before(&rows, &left) || copies.contains(&true)).then(|| Arc::clone(d));
     let move_rows = |d: &mut Document, sel: &mut Selection| {
         // A copy takes nothing from where it is.
         let taken: &[NodeId] = if copy { &[] } else { &ids };
-        let out = d.keep_template_sources(taken, |d| -> Result<Vec<NodeId>> {
+        let (out, wraps) = d.keep_template_sources(taken, |d| -> Result<_> {
             let nodes = if copy {
                 let mut nodes = vec![];
                 for id in &ids {
@@ -1208,11 +1212,12 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
             if copy {
                 super::typecmd::refresh_bounds_of(d, &out);
             }
-            let copies: Vec<Placed> = if copy { out.iter().copied().map(Placed::copy).collect() } else { vec![] };
-            super::intertwine::settle_members(d, if copy { &copies } else { &rows }, &left, before.as_deref())?;
-            Ok(out)
+            let copies: Vec<Placed> = out.iter().zip(&copies).map(|(id, freed)| Placed::copy(*id, *freed)).collect();
+            let wraps = super::intertwine::settle_members(d, if copy { &copies } else { &rows }, &left)?;
+            Ok((out, wraps))
         })?;
         let out = live_paint.finish(d, sel, &out)?;
+        wraps.fit(before.as_deref(), d)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(out)
@@ -1304,7 +1309,7 @@ impl NodeMove {
     /// are deselected.
     pub(super) fn apply(self, d: &mut Document, sel: &mut Selection) -> Result<()> {
         let Self { id, placed, parent, index, into, paint, from_aligned, left, live_paint } = self;
-        let before = (!left.is_empty()).then(|| d.clone());
+        let before = Placed::needs_before(&placed, &left).then(|| d.clone());
         d.keep_template_sources(&[id], |d| d.move_node(id, parent, index))?;
         if let Some((c, appearance)) = paint
             && let Some(n) = d.node_mut(c)
@@ -1332,8 +1337,9 @@ impl NodeMove {
                 }
             }
         }
-        super::intertwine::settle_members(d, &placed, &left, before.as_ref())?;
+        let wraps = super::intertwine::settle_members(d, &placed, &left)?;
         live_paint.finish(d, sel, &[id])?;
+        wraps.fit(before.as_ref(), d)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(())

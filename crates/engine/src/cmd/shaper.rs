@@ -2,6 +2,7 @@
 //! art retained underneath. Recipes select topology regions; source edits re-evaluate them in
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, f64_or, has_doc, id_param, number_or, object_param, point_param,
 };
@@ -989,6 +990,7 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         let mut order = shapes.to_vec();
         order.sort_by_key(|(_, source)| std::cmp::Reverse(d.position(*source).map_or(0, |p| p.1)));
         let taken: Vec<NodeId> = order.iter().map(|(_, source)| *source).collect();
+        let before = d.clone();
         d.keep_template_sources(&taken, |d| -> Result<()> {
             for (group, source) in order {
                 let wrap = d.node(group).and_then(|g| g.text_wrap_to_give(d.node(source)));
@@ -996,7 +998,7 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
                 let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
                 d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;
             }
-            Ok(())
+            super::intertwine::fit_freed_wraps(&before, d, taken.iter().copied())
         })?;
         if only {
             sel.set(shapes.iter().map(|(_, source)| *source));
@@ -1025,8 +1027,10 @@ fn release_source(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(id_param(p, "group").ok_or_else(|| bad(C, "group must be the id of a Shaper Group"))?),
     };
     let group = group.filter(|g| held == Some(*g)).ok_or_else(|| bad(C, "the shape is not an editable original shape of that Shaper Group"))?;
-    take_out(s, &[(group, source)], true)?;
-    Ok(json!({"id": source.0}))
+    let ((), wrap_dropped) = with_dropped(|| take_out(s, &[(group, source)], true))?;
+    let mut reply = json!({"id": source.0});
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// What `object.transform`'s `releaseOutside` checks once the move is made: each of `ids` that is

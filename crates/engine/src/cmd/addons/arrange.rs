@@ -671,7 +671,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     sc.patterns = transform_patterns(s, &q, &ids)?;
     let measure = s.bounds_measure();
     let doc = &s.doc()?.doc;
-    let before = (!left.is_empty() || !checked.is_empty()).then(|| Arc::clone(doc));
+    let before = (crate::cmd::intertwine::Placed::needs_before(&placed, &left) || !checked.is_empty()).then(|| Arc::clone(doc));
     let apply = |d: &mut Document, _: &mut Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let on_area_before = on_drawing_area(d, &ids);
         for id in unchanged {
@@ -704,7 +704,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 let moved = d.remove_many(&targets)?;
                 d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
                 // Targets moved out of an Intertwine group leave it as ordinary art.
-                crate::cmd::intertwine::settle_members(d, &placed, &left, before.as_deref())
+                crate::cmd::intertwine::settle_members(d, &placed, &left)?.fit(before.as_deref(), d)
             })?;
         }
         ensure_stayed_on_drawing_area(d, &on_area_before)?;

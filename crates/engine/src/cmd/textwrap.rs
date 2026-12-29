@@ -369,6 +369,16 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
     None
 }
 
+/// Whether an object in container `from` leaves a live object or compound path when it goes to
+/// container `to` (`None`: into no container of the document), before or after the move. The type of
+/// the layer can then wrap around what these hid from it: the outline of the object and the options
+/// on it and in it.
+pub(crate) fn leaves_live_object(d: &Document, from: NodeId, to: Option<NodeId>) -> bool {
+    let stays_in = to.and_then(|to| d.ancestry(to)).unwrap_or_default();
+    let hides = |n: &Node| stands_in_for_children(n) || is_live_paint(n) || n.extras().shaper.is_some();
+    d.ancestry(from).unwrap_or_default().iter().any(|at| !stays_in.contains(at) && d.node(*at).is_some_and(hides))
+}
+
 /// Object `id`, before it moves, with the text wrap options it takes along to container `to`
 /// ([`wrap_to_take_along`]).
 pub(crate) fn taken_to(d: &Document, id: NodeId, to: Option<NodeId>) -> Option<Cow<'_, Node>> {

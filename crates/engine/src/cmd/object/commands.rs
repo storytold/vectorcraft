@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group",
             ["Object"],
             Some("Cmd+G"),
-            "{ids?: [id…] (selected first; default: the selection)} → {id}",
+            "{ids?: [id…] (selected first; default: the selection)} → {id, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
             has_object_selection,
             group
         ),
