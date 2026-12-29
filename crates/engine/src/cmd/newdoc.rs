@@ -376,7 +376,7 @@ impl DocSettings {
         if !side_in_range(self.width) || !side_in_range(self.height) {
             return Err(side_error(cmd, self.units));
         }
-        match p.get("orientation").and_then(Value::as_str) {
+        match text_param(p, "orientation", cmd)? {
             None => {}
             Some(o) if o.eq_ignore_ascii_case("portrait") => (self.width, self.height) = (self.width.min(self.height), self.width.max(self.height)),
             Some(o) if o.eq_ignore_ascii_case("landscape") => (self.width, self.height) = (self.width.max(self.height), self.width.min(self.height)),
@@ -395,7 +395,7 @@ impl DocSettings {
         if let Some(b) = p.get("backgroundContents").filter(|v| !v.is_null()) {
             self.background = super::docsetup::background_param(b, cmd)?;
         }
-        if let Some(m) = str_param(p, "colorMode") {
+        if let Some(m) = text_param(p, "colorMode", cmd)? {
             self.color_mode = match m.to_ascii_lowercase().as_str() {
                 "rgb" | "rgb color" => ColorMode::Rgb,
                 "cmyk" | "cmyk color" => ColorMode::Cmyk,
@@ -1027,6 +1027,8 @@ const RECENT: usize = 12;
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.new";
+    let (name, title) = (text_param(p, "name", C)?, text_param(p, "title", C)?);
+    let title = name.or(title).map(str::trim).filter(|t| !t.is_empty());
     let base = preset_param(s, p, C)?;
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
@@ -1049,7 +1051,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         None => (settings.document(), None, vec![]),
     };
     d.grid = s.prefs.grid();
-    d.title = match str_param(p, "name").or(str_param(p, "title")).map(str::trim).filter(|t| !t.is_empty()) {
+    d.title = match title {
         // New Document offers the next untitled name: taking it uses it up.
         Some(t) if t == s.peek_untitled() => s.next_untitled(),
         Some(t) => t.to_string(),
@@ -1094,7 +1096,7 @@ fn remember(s: &mut Session, settings: &DocSettings) {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<&str> = match str_param(p, "category") {
+    let names: Vec<&str> = match text_param(p, "category", "file.newPresets")? {
         Some(c) => vec![
             category_names()
                 .find(|n| n.eq_ignore_ascii_case(c))
@@ -1152,7 +1154,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newPresets.delete";
-    let name = str_param(p, "name").unwrap_or("").trim();
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.trim();
     let saved = &mut s.prefs.new_doc_presets;
     let i = saved.iter().position(|q| q.name.eq_ignore_ascii_case(name)).ok_or_else(|| bad(C, format!("no saved preset called `{name}`")))?;
     Ok(json!({ "deleted": saved.remove(i).name }))
@@ -1422,7 +1424,11 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     let fonts_before = s.doc()?.doc.composite_fonts.to_vec();
     let fonts = family
         .and_then(|f| CompositeFont::named(&src.composite_fonts, f))
-        .map(|f| super::compositefonts::with_font(&fonts_before, f))
+        .map(|f| {
+            let mut after = fonts_before.clone();
+            super::compositefonts::put_font(&mut after, f);
+            after
+        })
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
         super::compositefonts::check_set(after, &fonts_before, C)?;

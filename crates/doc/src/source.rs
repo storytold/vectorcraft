@@ -86,6 +86,7 @@ impl From<io::Error> for SourceError {
 
 /// What tells one version of a file from another. The time its metadata changed is left out: a file
 /// manager writes to that of a file it opens (its tags, when it was last used) and leaves the contents.
+/// So an edit in place that keeps the length and puts the modification time back is not noticed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Version {
     len: u64,
@@ -114,7 +115,9 @@ impl Version {
 /// A regular file on disk, opened to be read in parts.
 #[derive(Debug)]
 pub struct OpenFile {
-    file: File,
+    /// The open file, shared with what [`Self::again`] and [`Self::detached`] give: reading it again takes no
+    /// other handle of the system, so it can't fail for want of one.
+    file: Arc<File>,
     /// Where it was opened.
     path: PathBuf,
     /// Whether it has to stay there while it is read ([`Self::again_without_path`]).
@@ -159,7 +162,7 @@ impl OpenFile {
             return Err(SourceError::Changed);
         }
         let (head, whole, read) = (Vec::new(), OnceLock::new(), Arc::default());
-        let mut open = Self { file, path: path.to_owned(), in_place: true, version, head, whole, read };
+        let mut open = Self { file: Arc::new(file), path: path.to_owned(), in_place: true, version, head, whole, read };
         open.head = open.read_vec(0, version.len.min(HEAD as u64))?;
         // A caller may go by the first bytes alone and never finish the source.
         open.unchanged()?;
@@ -193,22 +196,22 @@ impl OpenFile {
 
     /// The same version of the file, to keep for another read. A change made since this one was opened
     /// is an error of that read.
-    pub fn again(&self) -> io::Result<Self> {
-        Ok(Self {
-            file: self.file.try_clone()?,
+    pub fn again(&self) -> Self {
+        Self {
+            file: Arc::clone(&self.file),
             path: self.path.clone(),
             in_place: self.in_place,
             version: self.version,
             head: self.head.clone(),
             whole: OnceLock::new(),
             read: Arc::default(),
-        })
+        }
     }
 
     /// [`Self::again`] for a read that goes on when the file is removed from its path, or another one takes
     /// its place there: the bytes are still those of the open file. A change of those bytes is an error.
-    pub fn again_without_path(&self) -> io::Result<Self> {
-        Ok(Self { in_place: false, ..self.again()? })
+    pub fn again_without_path(&self) -> Self {
+        Self { in_place: false, ..self.again() }
     }
 
     /// What it takes to open the same version of the file later, without keeping it open until then.
@@ -480,7 +483,7 @@ mod tests {
         assert!(!open.is_held_whole(), "read in parts only");
         assert_eq!(file.whole().unwrap().head(), bytes);
         assert!(open.is_held_whole());
-        let again = open.again().unwrap();
+        let again = open.again();
         assert!(!again.is_held_whole(), "the file to read again holds its first bytes only");
         assert_eq!(Source::File(&again).read_at(0, end).unwrap().as_deref(), Some(bytes.as_slice()));
         Source::File(&again).finish().unwrap();
@@ -509,8 +512,9 @@ mod tests {
             let (_dir, path, _) = file_of(HEAD * 2);
             let open = OpenFile::open(&path).unwrap();
             Source::File(&open).finish().unwrap();
-            let detached = open.again_without_path().unwrap();
-            let held = open.again().unwrap();
+            let detached = open.again_without_path();
+            let held = open.again();
+            assert!([&detached, &held].iter().all(|again| std::ptr::eq(again.file(), open.file())), "{what}: no other handle is opened");
             assert_eq!(Source::File(&held).whole().unwrap().len(), open.len(), "{what}: held whole before");
             assert_eq!(open.to_reopen().open().unwrap().head(), open.head(), "{what}: opened again before");
             change(&path);
@@ -519,7 +523,7 @@ mod tests {
             assert_eq!(matches!(Source::File(&detached).finish(), Err(SourceError::Changed)), own, "{what}: detached");
             assert_eq!(Source::File(&detached).whole().is_ok(), !own, "{what}: detached, read whole");
             assert!(matches!(Source::File(&open).finish(), Err(SourceError::Changed)), "{what}");
-            assert!(matches!(Source::File(&open.again().unwrap()).finish(), Err(SourceError::Changed)), "{what}: read again");
+            assert!(matches!(Source::File(&open.again()).finish(), Err(SourceError::Changed)), "{what}: read again");
             assert!(matches!(Source::File(&open).whole(), Err(SourceError::Changed)), "{what}: read whole");
             assert!(matches!(Source::File(&held).whole(), Err(SourceError::Changed)), "{what}: what is held is of the old version");
             assert!(matches!(open.to_reopen().open(), Err(SourceError::Changed)), "{what}: opened again");
@@ -627,9 +631,9 @@ mod tests {
             let end = bytes.len() as u64;
             let mut open = OpenFile::open(&path).unwrap();
             // Nothing can be read through a handle that only writes.
-            let readable = std::mem::replace(&mut open.file, File::options().append(true).open(&path).unwrap());
+            let readable = std::mem::replace(&mut open.file, Arc::new(File::options().append(true).open(&path).unwrap()));
             let read = if detached {
-                open.detached().unwrap().read(&mut [0; 9]).map(drop).map_err(SourceError::from)
+                open.detached().read(&mut [0; 9]).map(drop).map_err(SourceError::from)
             } else {
                 Source::File(&open).read_at(0, end).map(drop)
             };
@@ -639,7 +643,7 @@ mod tests {
             let finished = Source::File(&open).finish();
             let Err(SourceError::Io(kept)) = finished else { panic!("detached {detached}: {finished:?}") };
             assert_eq!((kept.kind(), kept.to_string()), (why.kind(), why.to_string()), "detached {detached}");
-            assert!(Source::File(&open.again().unwrap()).finish().is_ok(), "detached {detached}: another read of the file");
+            assert!(Source::File(&open.again()).finish().is_ok(), "detached {detached}: another read of the file");
         }
     }
 

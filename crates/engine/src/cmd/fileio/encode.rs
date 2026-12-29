@@ -597,6 +597,37 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
 }
 
+/// Whether a `format` file of `doc` that leaves placed images out draws anything: an HP-GL plot, a CMX
+/// file, or a DXF or DWG drawing without images.
+pub(super) fn draws_without_images(doc: &Document, format: &str) -> bool {
+    let doc = &*doc.without_edit_modes();
+    let doc = &*doc.without_template_sublayers();
+    let doc = &*doc.with_open_fills_hidden();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let plot = format == "hpgl";
+    let left_out = |n: &Node| draws_only_images(doc, &brushes, n) || (plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n));
+    bounds_without(doc, format, true, &left_out).is_some()
+}
+
+/// Whether `n` is a placed image without a paint, crop marks or halftone dots of its own, or a group of
+/// only such images, whose clipping path paints nothing. What is hidden in the group does not count.
+fn draws_only_images(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    use vectorcraft_cad::hpgl::write::{paints, plots_nothing};
+    if paints(doc, brushes, n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Image(_) => plots_nothing(doc, brushes, n),
+        NodeKind::Group { children, .. } => {
+            let clip = n.clipping_path_index();
+            !n.appearance.effects.iter().any(|e| e.visible)
+                && n.clipping_path().is_none_or(|c| !vectorcraft_render::effects::clip_paints(c))
+                && children.iter().enumerate().all(|(i, c)| clip == Some(i) || !c.visible || draws_only_images(doc, brushes, c))
+        }
+        _ => false,
+    }
+}
+
 /// [`export_art_bounds`] with the files of linked art back, as the page of the exported file is
 /// measured.
 pub fn output_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
@@ -791,6 +822,10 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     let mut d = remapped_doc.map_or(Cow::Borrowed(doc), Cow::Owned);
     if let Some(layers) = layers {
         d.to_mut().layers = layers;
+    }
+    if !symbols.is_empty() {
+        // Type that shows a symbol inline is laid out by the symbol's whole art.
+        d.to_mut().keep_inline_sizes_of(doc);
     }
     for (i, art) in symbols {
         if let Some(s) = d.to_mut().symbols.get_mut(i) {
@@ -1046,6 +1081,7 @@ fn with_placed_copies(
         return None;
     }
     let mut d = doc.clone();
+    d.keep_inline_sizes_of(doc);
     for (n, new) in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).zip(layers.into_iter().chain(arts)) {
         if let Some(new) = new {
             *n = new;
@@ -2041,7 +2077,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
 /// The file exporter plug-in `plugin` writes of `doc` in its format `f`
 /// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
 /// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
-/// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
+/// ([`super::access::for_native_file`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
 /// A document too large to hand over with its parameters is refused before the plug-in runs
@@ -2050,7 +2086,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
-    let doc = &*super::access::with_readable_settings_folder(&doc);
+    let doc = &*super::access::for_native_file(&doc, false);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);

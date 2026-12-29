@@ -97,7 +97,7 @@ fn next_name(s: &Session) -> String {
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "colorTheme.save";
-    let rule = match str_param(p, "rule") {
+    let rule = match super::text_param(p, "rule", C)? {
         Some(r) => Some(harmony::parse(r).ok_or_else(|| bad(C, format!("unknown rule `{r}` (see color.harmony)")))?),
         None => None,
     };
@@ -114,8 +114,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if colors.is_empty() || colors.len() > THEME_SIZE {
         return Err(bad(C, format!("a theme has 1 to {THEME_SIZE} colours")));
     }
-    let replace = str_param(p, "replace").map(|r| find(s, r, C)).transpose()?;
-    let name = match str_param(p, "name").map(str::trim) {
+    let replace = super::text_param(p, "replace", C)?.map(|r| find(s, r, C)).transpose()?;
+    let name = match super::text_param(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "the name is empty")),
         Some(n) => n.to_string(),
         None => replace.map_or_else(|| next_name(s), |i| s.prefs.color_themes[i].name.clone()),

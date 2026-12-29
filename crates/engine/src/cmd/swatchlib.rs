@@ -24,7 +24,7 @@ use super::fileio::{self, create_dir, extension, read_file, write_file, write_ne
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, str_list, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
@@ -178,6 +178,9 @@ struct Extra<L> {
     /// The hash of the bytes parsed from a User Defined file.
     file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
+    /// What a User Defined file lost while it was read, for the commands that use its art. The reply
+    /// of the command that loaded another library had them.
+    notes: Vec<String>,
 }
 
 /// Why the log says a User Defined library file is skipped that can be read but holds no library.
@@ -188,15 +191,15 @@ pub trait LibraryFile: Sized {
     /// The extensions of its files (lower case).
     const EXTS: &'static [&'static str];
     /// Read the bytes of a library file whose name without the extension is `stem` (an unnamed
-    /// library's name).
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String>;
+    /// library's name), with notes about what of the file could not be used.
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String>;
     fn name(&self) -> &str;
 }
 
 impl LibraryFile for SwatchLibrary {
     const EXTS: &'static [&'static str] = LIBRARY_EXTS;
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        palette_io::read_bytes(bytes, stem)
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        palette_io::read_bytes(bytes, stem).map(|lib| (lib, vec![]))
     }
     fn name(&self) -> &str {
         &self.name
@@ -275,7 +278,7 @@ impl<L: LibraryFile> Libraries<L> {
     fn rescan_files(&mut self) -> Vec<(String, String)> {
         let mut skipped = vec![];
         let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
-        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
+        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib, entry.notes)))).collect();
         let Some(dir) = self.user_dir.clone() else { return skipped };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
@@ -283,7 +286,7 @@ impl<L: LibraryFile> Libraries<L> {
             // A file with a parsed library is held whole only when its bytes are no longer the same.
             let read = || {
                 crate::file_access::unconfined(|| {
-                    let same = known.as_ref().map(|(hash, _)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
+                    let same = known.as_ref().map(|(hash, ..)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
                     if let Some(hash) = same {
                         return Ok((hash, vec![]));
                     }
@@ -305,22 +308,28 @@ impl<L: LibraryFile> Libraries<L> {
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
-            let lib = match known {
-                Some((old_hash, lib)) if old_hash == hash => lib,
+            let (lib, notes) = match known {
+                Some((old_hash, lib, notes)) if old_hash == hash => (lib, notes),
                 _ => {
                     let parsed = || L::read(&bytes, stem(&file)).ok();
                     // The reader's own error can quote what the file holds.
-                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else {
+                    let Some((lib, notes)) = crate::guard::catch_panic(parsed).ok().flatten() else {
                         skipped.push((file, DAMAGED_LIBRARY.into()));
                         continue;
                     };
-                    Arc::new(lib)
+                    (Arc::new(lib), notes)
                 }
             };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
-            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
+            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib, notes });
         }
         skipped
+    }
+
+    /// What the file of User Defined library `id` lost while it was read. The reply of the command
+    /// that adds art of the library warns with it.
+    pub(super) fn notes(&self, id: &str) -> &[String] {
+        self.extra.iter().find(|e| e.info.id == id).map_or(&[], |e| &e.notes)
     }
 
     /// The User Defined and loaded libraries, in menu order.
@@ -397,7 +406,7 @@ impl<L: LibraryFile> Libraries<L> {
             let fallback = |other: &str| library_file_name(other, ext).to_lowercase() != file.to_lowercase();
             // A format with no title reads its name from the file name, so a file a device name could
             // have made has no known owner until it is saved here.
-            let untitled = L::read(bytes, "\0").is_ok_and(|lib| lib.name() == "\0");
+            let untitled = L::read(bytes, "\0").is_ok_and(|(lib, _)| lib.name() == "\0");
             let owner = |e: &Extra<L>| match self.saved_as.get(&e.info.id.to_lowercase()) {
                 Some(saved) => Some(saved.name.clone()),
                 None if untitled && device_file_name(e.lib.name()) => None,
@@ -514,7 +523,7 @@ impl<L: LibraryFile> Libraries<L> {
         let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(file)), name: library_tab_name(file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone() });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone(), notes: vec![] });
         Ok((info, lib))
     }
 
@@ -845,14 +854,13 @@ pub(crate) fn limit_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Pa
     Ok(Some(palette))
 }
 
-/// The `names` parameter ([`str_list`]): empty when it is left out; anything but a list of
-/// strings is an error.
+/// The `names` parameter: empty when it is left out; anything but a list of strings is an error.
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
-    match crate::cmd::given(p, "names") {
-        None => Ok(vec![]),
-        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(str_list(p, "names")),
-        Some(_) => Err(bad(cmd, "`names` must be a list of names")),
-    }
+    let names = match crate::cmd::given(p, "names") {
+        None => return Ok(vec![]),
+        Some(names) => names.as_array().and_then(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect()),
+    };
+    names.ok_or_else(|| bad(cmd, "`names` must be a list of names"))
 }
 
 fn library_param(s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<SwatchLibrary>)> {

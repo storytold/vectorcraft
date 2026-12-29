@@ -18,6 +18,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
+use vectorcraft_color::gradient::RunColors;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::{GradientMesh, is_live};
@@ -40,7 +41,7 @@ use super::brushsym::InstanceClip;
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::effectcmd::{
-    EFFECT_INCOMPLETE, EFFECTS_LEFT, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
+    EFFECT_INCOMPLETE, EFFECTS_LEFT, EffectObjects, PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT,
 };
 use super::intertwine::Arrivals;
 use super::menucmds::{run_raw, squash};
@@ -84,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -96,6 +97,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 if e.symbols || e.symbol_art.contains(&true) {
                     let [fill, stroke, gradient] = e.symbol_art;
                     info["symbolArt"] = json!({"fill": fill, "stroke": stroke, "gradient": gradient});
+                }
+                if e.fills_of_stroked {
+                    let mut others = Expandable::reached(&d, &roots, true);
+                    others.add_group_paint(&d, &roots);
+                    let (fill, gradient) = (e.fill && !others.fill, e.gradient && !others.gradient);
+                    if fill || gradient {
+                        info["strokeArt"] = json!({"fill": fill, "gradient": gradient});
+                    }
                 }
                 Ok(info)
             }
@@ -240,11 +249,20 @@ struct Expandable {
     /// paint around an object that Object expands ([`Self::add_group_paint`]): Fill and Stroke reach
     /// them only with Object on.
     symbol_art: [bool; 3],
+    /// A compound shape has a fill that expands only once Stroke makes the shape a path.
+    fills_of_stroked: bool,
+    /// Leave those fills out: what Expand reaches with Stroke off.
+    without_stroke: bool,
 }
 
 impl Expandable {
     fn of(d: &Document, roots: &[NodeId]) -> Self {
-        let mut e = Self::default();
+        Self::reached(d, roots, false)
+    }
+
+    /// [`Self::of`], or with `without_stroke` only the fills that Fill expands with Stroke off.
+    fn reached(d: &Document, roots: &[NodeId], without_stroke: bool) -> Self {
+        let mut e = Self { without_stroke, ..Self::default() };
         let drawn = super::effectcmd::DrawnFills::of(d);
         for n in roots.iter().filter_map(|r| d.node(*r)) {
             e.add(d, &drawn, n, only_shapes(d, n));
@@ -261,7 +279,7 @@ impl Expandable {
             let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { continue };
             let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { continue };
             let inside = only_shapes(d, inst);
-            let mut a = Self::default();
+            let mut a = Self { without_stroke, ..Self::default() };
             if !inst.extras().symbol_overrides.is_empty() {
                 a.add(d, &drawn, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst), inside);
             } else if seen.insert((symbol, inside)) {
@@ -270,6 +288,7 @@ impl Expandable {
             e.fill |= a.fill;
             e.gradient |= a.gradient;
             e.stroke |= a.stroke;
+            e.fills_of_stroked |= a.fills_of_stroked;
         }
         e.symbol_art = [e.fill && !own[0], e.stroke && !own[1], e.gradient && !own[2]];
         e
@@ -323,13 +342,17 @@ impl Expandable {
             };
             e.stroke |= match &c.kind {
                 NodeKind::Text(t) => (own_stroke && whole.is_some()) || t.runs.iter().any(|r| r.style.has_stroke()),
-                _ => shape && own_stroke,
+                // A compound path or shape strokes its area, and none of its members' strokes paint.
+                _ => own_stroke && !members.contains(&c.id) && (shape || c.is_compound_shape()),
             };
             if inside || members.contains(&c.id) {
                 return;
             }
-            // Expand Appearance makes a path with the shape's own fills of a compound shape with effects.
-            if c.is_compound_shape() && c.appearance.effects.iter().any(|e| e.visible) {
+            // Expand Appearance makes a path with the shape's own fills of a compound shape with effects, and
+            // Stroke of one with a stroke.
+            let baked = c.appearance.effects.iter().any(|e| e.visible);
+            if c.is_compound_shape() && (baked || (own_stroke && !e.without_stroke)) {
+                e.fills_of_stroked |= !baked;
                 e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
                 e.fill |= own_pattern;
             }
@@ -528,7 +551,7 @@ fn piece_gradient_expands(d: &Document, l: &Node) -> bool {
     let Some((path, _)) = node_path(l) else { return false };
     let Some(bounds) = path.bounds() else { return false };
     l.appearance.items.iter().filter(|i| gradient_fill(i).is_some()).any(|item| {
-        fill_shape(d, l, item, &path, bounds).is_some_and(|(_, _, b, moved)| gradient_fill(&moved).is_some_and(|(_, g)| padded_on(g, b).is_some()))
+        fill_shape(d, l, item, &path, bounds).is_some_and(|(_, _, b, moved)| gradient_fill(&moved).is_some_and(|(_, g)| padded_on(d, g, b).is_some()))
     })
 }
 
@@ -999,7 +1022,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;
     let mut appearance = AppearanceExpansion::NoWarning;
-    let mut fill_effects = FillEffects { objects: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), left: false };
+    let mut fill_effects = FillEffects { objects: EffectObjects::new(), left: false };
     if object && e.effects {
         // Outline projected type with its own geometry effects before unchecked appearance baking.
         super::typecmd::outline_plane_effects(s)?;
@@ -1190,9 +1213,9 @@ enum AppearanceExpansion {
 
 impl AppearanceExpansion {
     /// Run the step. Effects that Expand Appearance can't expand are left as they are. `linked`
-    /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies. `objects`
-    /// is how many objects the effects may make, and then how many those of fills may still make.
-    fn run(s: &mut Session, linked: &mut Vec<NodeId>, objects: &mut usize) -> Result<Self> {
+    /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies. The effects
+    /// take from `objects`, which gets the objects that stay as they are because they made too many.
+    fn run(s: &mut Session, linked: &mut Vec<NodeId>, objects: &mut EffectObjects) -> Result<Self> {
         match super::effectcmd::expand_appearance_except(s, &json!({}), linked, true, objects) {
             Ok(mut result) => {
                 let warning = result["warning"].take();
@@ -1260,35 +1283,34 @@ fn end_dimension_links(s: &mut Session, ended: &mut Vec<EndedLink>) -> Result<()
 /// The geometry effects that Expand applies while it outlines strokes and expands gradient and pattern
 /// fills.
 struct FillEffects {
-    /// The objects that they may still make: none once Expand Appearance left an object as it is because its
-    /// effects made too many.
-    objects: usize,
-    /// The paths that kept their strokes because the effects of those make too many objects.
-    whole: HashSet<NodeId>,
+    /// The objects that they may still make, and the ones that keep their fills and strokes because effects
+    /// made too many: those that Expand Appearance left as they are, and the paths whose stroke effects do.
+    objects: EffectObjects,
     /// Whether a path kept its fills or strokes because its effects could not be applied in full.
     left: bool,
 }
 
 impl FillEffects {
-    /// [`effect_objects`] of path `l`, whose fills that `picked` picks expand. Once nothing more may be made,
-    /// and for a path that kept its strokes, those of all its fills and strokes: the path stays whole.
-    fn objects_of(&self, d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bool) -> usize {
-        let all = self.objects == 0 || self.whole.contains(&l.id);
-        effect_objects(d, l, |i| all || picked(i))
+    /// [`effect_objects`] of path `l`, whose fills or strokes that `picked` picks expand: none when it has
+    /// none of its own (`own`). `None` for a path that stays whole.
+    fn objects_of(&self, d: &Document, l: &Node, own: bool, picked: impl Fn(&AppearanceItem) -> bool) -> Option<usize> {
+        if self.objects.whole.contains(&l.id) {
+            return None;
+        }
+        Some(if own { effect_objects(d, l, picked) } else { 0 })
     }
 
-    /// Does path `l` keep its strokes, as outlining them would make more objects than may still be made?
-    /// Takes the objects of the strokes that are outlined.
+    /// Does path `l` keep its strokes, as it stays whole or outlining them would make more objects than may
+    /// still be made? Takes the objects of the strokes that are outlined.
     fn keep_strokes(&mut self, d: &Document, l: &Node) -> bool {
         let stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if outlinable(st));
-        if self.objects > 0 && !l.appearance.items.iter().any(stroke) {
+        if !l.appearance.items.iter().any(stroke) {
             return false;
         }
-        let objects = effect_objects(d, l, |i| self.objects == 0 || stroke(i));
-        let left = self.objects.checked_sub(objects);
-        self.objects = left.unwrap_or(self.objects);
+        let left = self.objects_of(d, l, true, stroke).and_then(|objects| self.objects.left.checked_sub(objects));
+        self.objects.left = left.unwrap_or(self.objects.left);
         if left.is_none() {
-            self.whole.insert(l.id);
+            self.objects.whole.insert(l.id);
             self.left = true;
         }
         left.is_none()
@@ -1311,11 +1333,11 @@ fn effect_objects(d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bo
 
 /// What `expand` makes of a path, or `None`, which keeps the path with its effects, when a geometry
 /// effect or the outline of a stroke one makes could not be made in full, or when the `objects` that its
-/// effects make ([`effect_objects`]) are more than may still be made. `effects.left` is then set if the
-/// path has a fill to expand, of its own (`own_fill`) or in what its effects made.
-fn with_whole_effects(effects: &mut FillEffects, objects: usize, own_fill: bool, expand: impl FnOnce() -> Option<Node>) -> Option<Node> {
+/// effects make ([`FillEffects::objects_of`]) are more than may still be made or `None`. `effects.left` is
+/// then set if the path has a fill to expand, of its own (`own_fill`) or in what its effects made.
+fn with_whole_effects(effects: &mut FillEffects, objects: Option<usize>, own_fill: bool, expand: impl FnOnce() -> Option<Node>) -> Option<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
-    let Some(objects_left) = effects.objects.checked_sub(objects) else {
+    let Some(objects_left) = objects.and_then(|objects| effects.objects.left.checked_sub(objects)) else {
         effects.left |= own_fill;
         return None;
     };
@@ -1332,7 +1354,7 @@ fn with_whole_effects(effects: &mut FillEffects, objects: usize, own_fill: bool,
         return None;
     };
     if made.is_some() {
-        effects.objects = objects_left;
+        effects.objects.left = objects_left;
     }
     made
 }
@@ -1351,7 +1373,7 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
                 if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
                     return Ok(None);
                 }
-                let objects = if own_fill { effects.objects_of(d, &drawn, |i| gradient_fill(i).is_some()) } else { 0 };
+                let objects = effects.objects_of(d, &drawn, own_fill, |i| gradient_fill(i).is_some());
                 Ok(with_whole_effects(effects, objects, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);
@@ -1584,7 +1606,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
     } else {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
         // stays a gradient when the box needs more runs than are written).
-        let (g, runs) = padded_on(g, bounds)?;
+        let (g, runs) = padded_on(d, g, bounds)?;
         let g = &*g;
         let frame = Frame::new(g, bounds);
         let mixed = as_drawn(&g.gradient, d);
@@ -1628,7 +1650,7 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                 if (own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l) {
                     return Ok(None);
                 }
-                let objects = if own_fill { effects.objects_of(d, &drawn, |i| pattern_fill(d, i).is_some()) } else { 0 };
+                let objects = effects.objects_of(d, &drawn, own_fill, |i| pattern_fill(d, i).is_some());
                 Ok(with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);
@@ -1702,12 +1724,12 @@ type Runs = Option<(f64, usize)>;
 
 /// `g` placed on box `bounds` as a gradient that pads past its ends: a linear, radial or diamond
 /// gradient that repeats or reflects with its stops repeated as many times as the box needs
-/// ([`vectorcraft_color::Gradient::padded_within`]), a conic one with its stops repeated around the
-/// turn ([`vectorcraft_color::Gradient::unrolled_within`]); others as they are. With it, for the repeated
+/// ([`vectorcraft_color::Gradient::padded_in`]), a conic one with its stops repeated around the
+/// turn ([`vectorcraft_color::Gradient::unrolled_in`]); others as they are. With it, for the repeated
 /// stops, where along the vector (0 to 1) their first run starts and how many runs lie evenly from
 /// there to 1. `None` when the box needs more runs than are written
 /// ([`vectorcraft_color::Padded::capped`]): the gradient stays.
-fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, GradientPaint>, Runs)> {
+fn padded_on<'g>(d: &Document, g: &'g GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'g, GradientPaint>, Runs)> {
     use std::borrow::Cow;
     if !g.gradient.is_spread() {
         return Some((Cow::Borrowed(g), None));
@@ -1717,9 +1739,11 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
     // the runs keep the curve of Smooth midpoints between two swatches.
     let stops = g.gradient.stops.iter().map(|s| GradientStop { swatch: None, ..s.clone() }).collect();
     let colors = Gradient { stops, ..g.gradient.clone() };
-    // Its colors are taken as `sample_keep_model` mixes them, on the curves of its midpoints too.
+    // Its colors are taken as `sample_keep_model` mixes them, on the curves of its midpoints too. A CMYK
+    // document mixes a gray and a CMYK color in inks ([`as_drawn`]).
+    let mixes = if d.color_mode == vectorcraft_doc::ColorMode::Cmyk { RunColors::Inks } else { RunColors::Model };
     let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
-    match colors.padded_within(&geom, bounds, most) {
+    match colors.padded_in(&geom, bounds, most, mixes) {
         Some(p) if p.capped => None,
         Some(p) => {
             let runs = Some((p.first, p.runs));
@@ -1727,7 +1751,7 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         }
         None => {
             let runs = Some((0.0, g.gradient.repeat_count() as usize));
-            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled_within(most).into_owned(), geom: Some(geom), ..g.clone() }), runs))
+            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled_in(most, mixes).into_owned(), geom: Some(geom), ..g.clone() }), runs))
         }
     }
 }

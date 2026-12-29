@@ -119,6 +119,12 @@ pub(super) fn sized_symbols(doc: &Document, room: &mut (usize, usize), report: &
     sizing.out.symbols.retain(|s| !undrawn.contains(&s.name));
     report.unsized_symbols |= sizing.cut;
     *room = (sizing.left, sizing.anchors_left);
+    for ((symbol, ..), name) in &sizing.made {
+        if let Some(name) = name {
+            let source = report.sized_from.get(symbol).unwrap_or(symbol).clone();
+            report.sized_from.insert(name.clone(), source);
+        }
+    }
     // What only opacity masks show stays so at another size.
     let of_masks = sizing.made.iter().filter(|((symbol, ..), _)| report.mask_definitions.contains(symbol));
     let of_masks: Vec<String> = of_masks.filter_map(|(_, name)| name.clone()).collect();

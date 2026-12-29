@@ -1,8 +1,8 @@
 //! The Repeater tool and a selected Repeater's on-canvas handles.
 //!
 //! The Repeater tool (not in the toolbar: `object.repeater.tool` and the Repeater panel choose it)
-//! makes a Repeater from the selection: with the shapes to repeat selected, a click on a path or
-//! compound path runs `object.repeater.make` with that object as the boundary, then goes back to
+//! makes a Repeater from the selection: with the shapes to repeat selected, a click on a path,
+//! compound path, text object or image runs `object.repeater.make` with that object as the boundary, then goes back to
 //! the tool before. Esc or Enter goes back without making one.
 //!
 //! [`RepeaterHandles`] are the controls the Selection tool shows on a single selected Repeater:
@@ -276,17 +276,23 @@ thread_local! {
 fn boundary_rule(n: &Node) -> Option<craft_geom::FillRule> {
     match n.kind {
         NodeKind::Path { rule, guide: false, .. } | NodeKind::Compound { rule, .. } => Some(rule),
+        NodeKind::Text(_) | NodeKind::Image(_) => Some(craft_geom::FillRule::NonZero),
         _ => None,
     }
 }
 
-/// An eligible boundary outline for a path or compound path.
-fn outline(n: &Node, rule: craft_geom::FillRule) -> Option<BezPath> {
+/// The outline of an eligible boundary of `doc`: a path's or compound path's own, the letters of type, or an
+/// image's frame.
+fn outline(doc: &Document, n: &Node, rule: craft_geom::FillRule) -> Option<BezPath> {
     let bounds = n.geometric_bounds()?;
     if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
         return None;
     }
-    let path = n.stroke_path()?;
+    let path = match n.kind {
+        NodeKind::Text(_) => vectorcraft_effects::outline_clip_glyphs(n, Some(&doc.inline_bounds()))?.stroke_path()?,
+        NodeKind::Image(_) => n.image_frame()?,
+        _ => n.stroke_path()?,
+    };
     #[cfg(test)]
     BOUNDARY_VALIDATIONS.with(|n| n.set(n.get() + 1));
     vectorcraft_doc::repeater::boundary_has_area(&path, rule).then_some(path)
@@ -294,6 +300,8 @@ fn outline(n: &Node, rule: craft_geom::FillRule) -> Option<BezPath> {
 
 struct BoundaryOutline {
     node: Arc<Node>,
+    /// The generation of the fonts that letters were outlined in.
+    fonts: u64,
     path: Option<BezPath>,
 }
 
@@ -312,8 +320,8 @@ pub struct RepeaterTool {
 }
 
 impl RepeaterTool {
-    /// The object a click at `p` makes the boundary: the top object there, when it is a path or
-    /// compound path that is not selected and something else is.
+    /// The object a click at `p` makes the boundary: the top object there, when it is a path,
+    /// compound path, text object or image that is not selected and something else is.
     fn boundary_at(&self, cx: &ToolContext, p: Point) -> Option<NodeId> {
         if cx.selection.objects.is_empty() {
             return None;
@@ -333,8 +341,9 @@ impl RepeaterTool {
             return None;
         }
         let mut cached = self.boundary.borrow_mut();
-        if cached.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.node, node)) {
-            *cached = Some(BoundaryOutline { node: Arc::clone(node), path: outline(node, rule) });
+        let fonts = vectorcraft_text::FontDb::global().generation();
+        if cached.as_ref().is_none_or(|old| old.fonts != fonts || !Arc::ptr_eq(&old.node, node)) {
+            *cached = Some(BoundaryOutline { node: Arc::clone(node), fonts, path: outline(cx.doc, node, rule) });
         }
         cached.as_ref()?.path.as_ref().map(use_path)
     }
@@ -375,7 +384,7 @@ impl Tool for RepeaterTool {
                     return vec![];
                 }
                 let Some(boundary) = self.boundary_at(cx, p) else {
-                    return vec![Action::Status("Click a path or compound path to fill with the selected shapes".into())];
+                    return vec![Action::Status("Click a path, compound path, text object or image to fill with the selected shapes".into())];
                 };
                 *self.boundary.get_mut() = None;
                 let mut ids: Vec<u64> = cx.selection.objects.iter().map(|id| id.0).collect();
@@ -453,7 +462,7 @@ mod tests {
     use crate::testutil::{cx, paint};
 
     fn eligible_outline(n: &Node) -> Option<BezPath> {
-        outline(n, boundary_rule(n)?)
+        outline(&Document::new(100.0, 100.0), n, boundary_rule(n)?)
     }
 
     fn path(d: &mut Document, r: Rect) -> Node {
@@ -881,6 +890,46 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
         assert!(matches!(out.as_slice(), [Action::Status(_)]), "{out:?}");
+    }
+
+    /// Type is outlined by its letters and an image by its frame, and a click on either makes it the boundary.
+    #[test]
+    fn a_click_on_type_or_an_image_makes_it_the_boundary() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let shape = path(&mut d, Rect::new(200.0, 0.0, 210.0, 10.0));
+        let mut text = vectorcraft_doc::TextObject::point(Point::new(20.0, 100.0), "H", Default::default());
+        text.xf = craft_geom::Affine::scale(4.0);
+        text.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let picture = vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 100,
+            height: 50,
+            xf: craft_geom::Affine::translate((300.0, 20.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let picture = Node::new(d.alloc_id(), NodeKind::Image(Box::new(picture)));
+        let mut s = Selection::default();
+        s.set([shape.id]);
+        let selected = shape.id.0;
+        let filled = [&text, &picture].map(|n| (n.id.0, n.geometric_bounds().unwrap(), eligible_outline(n).unwrap()));
+        for n in [shape, text, picture] {
+            d.insert(Some(l), 0, n).unwrap();
+        }
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        for (id, bounds, area) in filled {
+            let mut t = RepeaterTool::default();
+            let at = bounds.center();
+            t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+            assert!(matches!(t.overlays(&c).as_slice(), [Overlay::Path { path, .. }] if *path == area), "object {id}");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+            assert_eq!(out[0], Action::Exec("object.repeater.make".into(), json!({ "ids": [selected, id], "boundary": id })));
+        }
     }
 
     #[test]

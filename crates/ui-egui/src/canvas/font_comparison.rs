@@ -182,6 +182,7 @@ impl FontComparison {
                 || self.doc.canvas != doc.canvas
                 || self.doc.swatches != doc.swatches
                 || self.doc.swatch_groups != doc.swatch_groups
+                || self.doc.tint_sources != doc.tint_sources
                 || self.doc.spot_use_lab != doc.spot_use_lab
                 || self.doc.patterns != doc.patterns
                 || self.doc.symbols != doc.symbols

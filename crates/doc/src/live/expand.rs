@@ -185,6 +185,10 @@ pub struct Hooks<'a> {
     /// than the live objects in the copies, such as the symbol instances. Without this hook, the live
     /// objects alone are evaluated to count them ([`copy_anchors`]).
     pub copy_anchors: Option<&'a dyn Fn(&Node) -> usize>,
+    /// Do the distorted images inside the art that [`expand_deep_hooks`] evaluates stay images, for
+    /// a caller that takes shapes from paths and none from images? One that supplies a clipping
+    /// region is expanded all the same.
+    pub keep_distorted_images: bool,
 }
 
 impl Hooks<'_> {
@@ -221,7 +225,7 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        Self { mark_pattern_tiles: false, keep_unread: false, ..self.child().painted_art() }
+        Self { mark_pattern_tiles: false, keep_unread: false, keep_distorted_images: false, ..self.child().painted_art() }
     }
 
     /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
@@ -2161,7 +2165,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// region they clip to. When `n` itself [`draws_as_one_element`], its group has Knockout Group Off
 /// whatever its own setting, so its parts do not knock each other out in a knockout group either.
 /// The art of a live object inside `n` has its attributes and its mode in a compound shape
-/// ([`Node::stand_in_for`]); those of `n` itself are left to the caller.
+/// ([`Node::stand_in_for`]), and that of a distorted image also has its text wrap options; those of
+/// `n` itself are left to the caller.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false, true)
 }
@@ -2231,6 +2236,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
                 continue;
             }
+            let supplies_region = hooks.clipping || Some(index) == clip_at;
+            if hooks.keep_distorted_images && c.is_distorted_image() && !supplies_region {
+                continue;
+            }
             if subtree_has_drawn_live(c) {
                 if draws_as_one_element(c) && c.knockout != group_knockout(c, knocks_out) {
                     Arc::make_mut(c).knockout = group_knockout(c, knocks_out);
@@ -2248,6 +2257,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bo
                     expand_deep_drawing(c, hooks, keep_mounted, knocks_out)
                 });
                 art.stand_in_for(c);
+                if c.is_distorted_image() {
+                    let _ = art.take_text_wrap(c);
+                }
                 *c = Arc::new(art);
             }
         }
@@ -2882,6 +2894,25 @@ impl PlacementCharges {
             PLACEMENT_BUDGET.set(self.0);
         }
     }
+
+    /// [`Self::take_back`] for art that something else than the limit turned down. A limit that has
+    /// refused art keeps its charges and its refusal.
+    pub fn take_back_unrefused(self) {
+        if PlacementBudget::active() && !PlacementBudget::refused() {
+            self.take_back();
+        }
+    }
+}
+
+/// Set how many objects the placement limit running here still takes, to put some aside for later art
+/// or to give back those of art that was not kept. A limit that has refused art goes on refusing it.
+pub fn set_placement_left(left: usize) {
+    if let Some(work) = PLACEMENT_BUDGET.get() {
+        if left > work.left {
+            note_budget_restored();
+        }
+        PLACEMENT_BUDGET.set(Some(PlacementWork { left, ..work }));
+    }
 }
 
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
@@ -3052,6 +3083,12 @@ pub(crate) fn placement_left() -> usize {
     if PlacementBudget::refused() { 0 } else { PlacementBudget::left() }
 }
 
+/// The objects that the placement limit running here has not spent, also once it has refused art and
+/// takes no more. None when no limit runs.
+pub fn placement_unspent() -> usize {
+    PlacementBudget::left()
+}
+
 /// While it lives, a live object is being made whose finished art is charged afterwards, so what is
 /// spent on it is spent twice ([`fits_generation`]). One inside another counts from where the outer
 /// one started.
@@ -3200,7 +3237,8 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 }, art_around);
         let mut reach = own.max(inner).max(content_outset(c, symbols, turned, around));
         if let NodeKind::Blend { children, .. } = &c.kind {
-            reach = reach.max(crate::blend::steps_outset(children, inner));
+            let paint = |n: &Arc<Node>| outset_of(std::slice::from_ref(n), symbols, art_turned, 0.0, art_around);
+            reach = reach.max(crate::blend::steps_outset(children, inner, &paint));
         }
         o = o.max(match c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),

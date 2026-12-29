@@ -81,6 +81,17 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// The params of `links.list` for these options, without `sort` when the rows are in document order.
+    pub(super) fn list_params(&self) -> Value {
+        let mut p = json!({ "show": self.show, "dcsTransparency": self.dcs });
+        if let Some(sort) = self.sort {
+            p["sort"] = json!(sort);
+        }
+        p
+    }
+}
+
 /// The rows outside the layer tree picked in the panel.
 #[derive(Clone, Debug)]
 struct NestedPicks {
@@ -189,7 +200,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     let stale = c.key != key || now - c.at > RECHECK;
     if stale {
         let same_doc = c.key == key;
-        let list = app.session.links_view_list(&json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
+        let list = app.session.links_view_list(&o.list_params()).ok()?;
         // One pass over the stored art for the rows outside the layer tree and the objects whose
         // opacity masks hold them, not one per frame. An object in the layer tree is looked up by
         // its index when drawn.
@@ -344,11 +355,8 @@ fn set_nested_picks(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// the layer tree picked in the panel.
 fn selected_links(app: &VectorcraftApp) -> Vec<u64> {
     let mut ids = selected_images(app);
-    for id in nested_picks(app) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    let mut listed: HashSet<u64> = ids.iter().copied().collect();
+    ids.extend(nested_picks(app).into_iter().filter(|id| listed.insert(*id)));
     ids
 }
 

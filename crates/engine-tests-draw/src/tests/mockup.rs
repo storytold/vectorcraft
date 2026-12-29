@@ -897,7 +897,7 @@ fn settings_that_cannot_be_used_warn_in_a_file_and_refuse_a_patch() {
         let file = vectorcraft_format::base64_encode(&vectorcraft_format::save(&broken, false));
         let mut opened = Session::new();
         let out = opened.execute("document.open", &json!({"name": "mug.vectorcraft", "dataBase64": file})).unwrap();
-        assert_eq!(out["warnings"], json!([vectorcraft_doc::mockup::unusable_note(1).unwrap()]), "{y}");
+        assert_eq!(out["warnings"], json!(vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes()), "{y}");
         let group = opened.doc().unwrap().doc.node(id).unwrap();
         assert_eq!(group.extras().mockup, None);
         let children = group.children().unwrap();

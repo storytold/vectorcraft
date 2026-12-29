@@ -2250,7 +2250,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
                 // The boundary, filled and with the effects that distort it, holds the clipped copies.
                 let RepeatKind::Repeater(grid) = &r.kind else { return None };
-                let mut filled = (**r.boundary()?).clone();
+                let mut filled = r.boundary_area()?;
                 filled.appearance = Appearance::default_art().into();
                 let mut group = Node::group(n.id, vec![Arc::new(filled)]);
                 group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);
@@ -2331,9 +2331,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
     /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
     /// paint overrides and the strokes it scales, scaled and turned whole without 9-slice guides, past
-    /// the box of the art as the symbol has it and of the art with the overrides, or past the box of
-    /// the latter alone when the instance scales its strokes, with and without the hidden members of
-    /// the art ([`vectorcraft_doc::symbol_overrides::reach_past_scaled_art`]). Art that takes the
+    /// the box of the art as the symbol has it with the paint that the overrides draw farther, or past
+    /// the box of the art with the overrides when the instance scales its strokes, with and without the
+    /// hidden members of the art ([`vectorcraft_doc::symbol_overrides::reach_past_scaled_art`]). Art that takes the
     /// effects of the instance's fill or stroke is grown from the box with those effects, and then by
     /// the raster effects of that fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
@@ -3186,13 +3186,49 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let raises = !self.three_d && !has_pathfinder(n) && !geometry_effects(n).is_empty();
         let raised = raises.then(|| with_raised_ids(n, &mut { MAX_LIVE_OBJECTS })).flatten();
         let n = raised.as_ref().unwrap_or(n);
-        // Clicks test the members of a clip in this art as they are ([`Self::with_drawn_members`]), so
-        // they take the paths where the images are drawn.
-        let placed = || match drawn_container(doc, n) {
-            Some(art) if !self.three_d && clips_effects(&art, false) => Err(()),
-            art => Ok(art),
+        // Clicks test the members of a clip in this art as they are ([`Self::with_drawn_members`]).
+        let placed = || -> Result<Option<Node>, ()> {
+            let art = drawn_container(doc, n);
+            let drawn = match &art {
+                Some(art) if !self.three_d => self.with_drawn_clip_members(art, false)?,
+                _ => None,
+            };
+            Ok(drawn.or(art))
         };
         vectorcraft_doc::live::undoing_failed_work(placed).unwrap_or_else(|()| evaluate_container(doc, n))
+    }
+
+    /// `n`, evaluated art, with each object in a clip group or layer that has geometry effects still to
+    /// apply replaced by its [`Self::drawn_art`], as an object outside a clip is. `clipped` when `n` is in
+    /// such a clip. `None` when there is no such object, and an error for one without drawn art and for one
+    /// that is a clipping path or in one, whose effects shape the region it clips to.
+    fn with_drawn_clip_members(&self, n: &Node, clipped: bool) -> Result<Option<Node>, ()> {
+        let clip = n.clipping_path_index();
+        let clipped = clipped || n.clips();
+        let mut drawn: Option<Node> = None;
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            if clip == Some(i) {
+                let mut reshapes = false;
+                c.walk(&mut |part| reshapes |= has_geometry(&part.appearance.effects));
+                if reshapes {
+                    return Err(());
+                }
+                continue;
+            }
+            let art = if clipped && has_geometry(&c.appearance.effects) {
+                let mut art = self.drawn_art(c).ok_or(())?;
+                art.visible &= c.visible;
+                Some(art)
+            } else {
+                self.with_drawn_clip_members(c, clipped)?
+            };
+            if let Some(art) = art
+                && let Some(slot) = drawn.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i))
+            {
+                *slot = Arc::new(art);
+            }
+        }
+        Ok(drawn)
     }
 
     /// The shape of path or compound path `n` where Transform effects move the image of a fill's or
@@ -3305,16 +3341,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let strokes = strokes.or(paint.stroke).map(Arc::new);
         Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(clip.only_fills()))).chain(strokes).collect()))
     }
-}
-
-/// Whether `n`, with `clipped` when it is in a clip group or layer, has an object in such a clip with
-/// geometry effects still to apply.
-fn clips_effects(n: &Node, clipped: bool) -> bool {
-    if clipped && has_geometry(&n.appearance.effects) {
-        return true;
-    }
-    let clipped = clipped || n.clips();
-    n.children().is_some_and(|ch| ch.iter().any(|c| clips_effects(c, clipped)))
 }
 
 /// Whether an appearance item is a painted stroke that can be trimmed.

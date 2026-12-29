@@ -809,6 +809,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
+        crate::color_fields::begin_frame(self, ctx);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -1217,7 +1218,9 @@ impl VectorcraftApp {
         // panel (Show on Shape Creation).
         panels::transform::show_on_shape_creation(self, &ctx);
         for t in self.session.take_toasts() {
-            toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
+            let (tone, seconds) = (tone(t.level), t.seconds as f32);
+            let text = crate::i18n::toast_text(crate::i18n::current(), t);
+            toast::post(&ctx, &WindowKey::main(), Toast::new(text).tone(tone).timeout(Some(seconds)));
         }
         // The menus classify this pass's clicks and keys now, after the canvas marked its own: a rerun's pass gets no
         // events, so a release read only after the frame would be lost.
@@ -1234,6 +1237,7 @@ impl VectorcraftApp {
         panels::properties::drop_unshown_tool_draft(self);
         panels::properties::close_hidden_popovers(self);
         panels::path_length::drop_unshown_draft(self);
+        chrome::drop_unshown_dim(self, &ctx);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.

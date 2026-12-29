@@ -509,6 +509,23 @@ fn effects_that_measure_instances_take_the_box_of_the_canvas() {
     }
 }
 
+/// The PDF warns of an image at a lower resolution in the art of a symbol that is drawn at another size,
+/// when a later effect moves that image too.
+#[test]
+fn a_moved_image_in_a_scaled_instance_warns_of_its_low_resolution() {
+    let warned = |width: f64| {
+        let mut d = marked(effect("rasterize", json!({})));
+        d.raster_effects_ppi = 300.0;
+        Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(effect("distort.transform", json!({"moveH": 5})));
+        let wide = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(width / 20.0, 0.05));
+        add(&mut d, wide);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        r.warnings.iter().filter(|w| w.contains("achieved")).count()
+    };
+    // An image is at most 32,768 pixels wide: 7,864 pt at 300 ppi.
+    assert_eq!([warned(500.0), warned(10_000.0)], [0, 1]);
+}
+
 /// Runs `f` with room for `objects` and `anchors` in the art made for the sizes of instances.
 fn with_sized_room<T>((objects, anchors): (usize, usize), f: impl FnOnce() -> T) -> T {
     use crate::cmd::rasterfx::SIZED_ROOM;

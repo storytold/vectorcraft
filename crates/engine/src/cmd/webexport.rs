@@ -645,6 +645,33 @@ fn is_builtin(name: &str) -> bool {
     builtin_presets().iter().any(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
 
+/// The settings `p` asks for: its `preset`, one of `presets` (else `base`), with its settings keys.
+fn settings_over(presets: &[WebPreset], base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
+    let start = match p.get("preset").filter(|v| !v.is_null()) {
+        Some(name) => {
+            let name = name.as_str().ok_or_else(|| format!("`{key}` must be a string", key = "preset"))?;
+            let key = name.trim();
+            let preset = presets.iter().find(|q| q.name.eq_ignore_ascii_case(key));
+            &preset.ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?.settings
+        }
+        None => base,
+    };
+    start.merged(p)
+}
+
+/// The extension of the file that a `document.exportForWeb` call with the params `p` writes at its
+/// path, and whether it writes other files beside it: a page with its images, or an image for each
+/// slice of `doc`. `presets` holds the presets `p` can name. Params the export refuses count as the
+/// default settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn written_at_path(doc: &Document, presets: &[WebPreset], p: &Value) -> (&'static str, bool) {
+    let settings = settings_over(presets, &WebSettings::default(), p).unwrap_or_default();
+    if settings.output == WebOutput::Html {
+        return ("html", true);
+    }
+    (settings.format.ext(), !settings.without_slices() && !doc.slice_ids().is_empty())
+}
+
 impl Session {
     /// Every Save for Web preset: the built-in ones, then the saved ones.
     pub fn web_presets(&self) -> Vec<WebPreset> {
@@ -655,18 +682,7 @@ impl Session {
 
     /// The settings `p` asks for: its `preset` (else `base`) with its settings keys.
     pub fn web_settings_over(&self, base: &WebSettings, p: &Value) -> std::result::Result<WebSettings, String> {
-        let start = match p.get("preset").and_then(Value::as_str) {
-            Some(name) => {
-                let key = name.trim();
-                self.web_presets()
-                    .into_iter()
-                    .find(|q| q.name.eq_ignore_ascii_case(key))
-                    .ok_or_else(|| format!("unknown preset `{name}` (see webExport.presets.list)"))?
-                    .settings
-            }
-            None => base.clone(),
-        };
-        start.merged(p)
+        settings_over(&self.web_presets(), base, p)
     }
 
     /// The settings of a `document.exportForWeb` call: the defaults (or its preset) with its keys.
@@ -1340,6 +1356,30 @@ fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)
 }
 
+/// The folder an export writes its images into. When the export made the folder and no file went
+/// into it, as when the page could not be written, dropping this removes the folder again.
+struct ImagesFolder {
+    path: String,
+    made: bool,
+}
+
+impl ImagesFolder {
+    /// The folder at `path`, made when nothing is there.
+    fn make(path: String) -> Result<Self> {
+        let made = super::fileio::create_dir_noted(&path)?;
+        Ok(Self { path, made })
+    }
+}
+
+impl Drop for ImagesFolder {
+    fn drop(&mut self) {
+        if self.made && crate::file_access::check_write(&self.path).is_ok() {
+            // Fails, as it should, for a folder that holds a file.
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let rich = rich_black(s, p, C)?;
@@ -1394,9 +1434,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
-    if let Some((folder, _)) = files.iter().find_map(|f| f.name.split_once('/')) {
-        super::fileio::create_dir(&format!("{dir}{folder}"))?;
-    }
+    let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
+    let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
         if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
@@ -2038,7 +2077,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let keys = Value::Object(keys);
     let settings = s.web_settings_over(&base, &keys).map_err(|e| bad(S, e))?;
     settings.output_settings.check_kept(&keys).map_err(|e| bad(S, e))?;
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match super::text_param(p, "newName", S)?.map(str::trim) {
         Some("") => return Err(bad(S, "`newName` is empty")),
         Some(n) if is_builtin(n) || saved_index(&s.prefs.web_export_presets, n).is_some_and(|i| Some(i) != at) => {
             return Err(bad(S, format!("a preset named `{n}` exists")));

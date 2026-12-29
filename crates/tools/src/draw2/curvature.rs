@@ -155,17 +155,35 @@ fn alike(sp: &SubPath, pts: &[(Point, bool)], from: &[usize], rigid: bool) -> bo
     arms.iter().all(|(n, b)| (n - b * scale).abs() <= 1e-6)
 }
 
-/// Whether the anchors of `sp` are the points of `pts`, in their order, moved and scaled along each axis.
-fn stretched(sp: &SubPath, pts: &[(Point, bool)]) -> bool {
-    let fits = |axis: fn(Point) -> f64| {
-        let pairs = || pts.iter().zip(sp.anchors.iter()).map(|((p, _), a)| (axis(*p), axis(a.p)));
+/// Whether the anchors of `sp` are the points of `pts`, in the order `from`, moved and scaled evenly, with no turn or
+/// mirror.
+fn resized(sp: &SubPath, pts: &[(Point, bool)], from: &[usize]) -> bool {
+    let was: Vec<Point> = from.iter().filter_map(|&i| pts.get(i).map(|(p, _)| *p)).collect();
+    let (Some(first), Some(start)) = (sp.anchors.first().map(|a| a.p), was.first().copied()) else { return false };
+    let arms: Vec<(Vec2, Vec2)> = sp.anchors.iter().zip(&was).map(|(a, q)| (a.p - first, *q - start)).collect();
+    let (now, before) = arms.iter().fold((0.0, 0.0), |(now, before), (n, b)| (now + n.hypot(), before + b.hypot()));
+    before > 0.0 && arms.iter().all(|(n, b)| (*n - *b * (now / before)).hypot() <= 1e-6)
+}
+
+/// Whether the anchors of `sp` are the points of `pts`, in their order, moved and scaled along each axis. With
+/// `turned` they are also turned by a quarter, so that each axis lies along the other one; a mirror that swaps
+/// the axes does not count.
+fn stretched(sp: &SubPath, pts: &[(Point, bool)], turned: bool) -> bool {
+    // The scale from one axis of the points to an axis of the anchors.
+    let fits = |was: fn(Point) -> f64, now: fn(Point) -> f64| {
+        let pairs = || pts.iter().zip(sp.anchors.iter()).map(|((p, _), a)| (was(*p), now(a.p)));
         let low = pairs().min_by(|a, b| a.0.total_cmp(&b.0));
         let high = pairs().max_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(((from, to), (far, far_to))) = low.zip(high) else { return false };
+        let ((from, to), (far, far_to)) = low.zip(high)?;
         let scale = if far > from { (far_to - to) / (far - from) } else { 0.0 };
-        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6)
+        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6).then_some(scale)
     };
-    fits(|p| p.x) && fits(|p| p.y)
+    if turned {
+        // A turn takes one axis to the other and that one to the opposite of the first.
+        fits(|p| p.x, |p| p.y).zip(fits(|p| p.y, |p| p.x)).is_some_and(|(across, down)| across * down <= 0.0)
+    } else {
+        fits(|p| p.x, |p| p.x).is_some() && fits(|p| p.y, |p| p.y).is_some()
+    }
 }
 
 /// The points of `sp` with the corner flags and the current point of `pts`, as many points. Anchors all at
@@ -179,8 +197,11 @@ fn carried(sp: &SubPath, pts: &[(Point, bool)], current: Option<usize>) -> Optio
     let forward: Vec<usize> = (0..pts.len()).collect();
     let back: Vec<usize> = (0..pts.len()).rev().collect();
     // Flags that read the same from both ends do not tell the ends apart. The distances can, and a scale of
-    // the points in their own order comes first.
-    let reversed = !stretched(sp, pts) && !alike(sp, pts, &forward, false) && alike(sp, pts, &back, false);
+    // the points in their own order comes first. A quarter turn with an uneven scale comes before a reversal with
+    // a turn or a mirror and a scale, and after one that keeps the size or only scales.
+    let in_order = stretched(sp, pts, false) || alike(sp, pts, &forward, false);
+    let from_the_end = alike(sp, pts, &back, true) || resized(sp, pts, &back);
+    let reversed = !in_order && (from_the_end || !stretched(sp, pts, true) && alike(sp, pts, &back, false));
     let orders = if reversed { [back, forward] } else { [forward, back] };
     let ways = orders.map(|from| {
         let points = flagged(sp, pts, current, &from);
@@ -784,9 +805,17 @@ impl CurvatureTool {
             return Some(d.drawing(id));
         }
         // The same points elsewhere: the path was moved, turned, evenly scaled or reversed. Any two points
-        // draw a line whatever their flags are, so an earlier line counts only at its own length.
+        // draw a line whatever their flags are, so an earlier line counts only at its own length, or when Undo
+        // went back to it.
         let count = sp.anchors.len();
-        let is_line = |d: &Drawn| count == self.pts.len() || count > 2 || alike(&sp, &d.pts, &[0, 1][..count.min(2)], true);
+        let undone = |d: &Drawn| cx.step_undone.zip(d.step).is_some_and(|(undone, step)| undone(step));
+        let left = self.drawn.iter().rev().find(|d| !undone(d));
+        let is_line = |d: &Drawn| {
+            count == self.pts.len()
+                || count > 2
+                || left.is_some_and(|left| std::ptr::eq(left, d))
+                || alike(&sp, &d.pts, &[0, 1][..count.min(2)], true)
+        };
         for d in self.drawn.iter().rev().filter(|d| d.pts.len() == count && is_line(d)) {
             if let Some((pts, current)) = carried(&sp, &d.pts, d.current).filter(|(pts, _)| is_path(pts, d.closed)) {
                 return Some(Drawing { id, pts: Cow::Owned(pts), closed: d.closed, current });

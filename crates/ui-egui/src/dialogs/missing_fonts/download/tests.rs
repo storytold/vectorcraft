@@ -406,6 +406,45 @@ fn a_font_that_fails_stays_listed_with_the_reason() {
     assert_eq!(installed(&store), ["Partial Sans3", "Refused Sans3"]);
 }
 
+/// The font list gives the font another file while the first one downloads, or after that failed.
+#[test]
+fn a_failed_download_leaves_no_error_at_an_offer_that_replaced_its_own() {
+    use crate::font_downloads::tests::{one_file_family, with_craft_fonts};
+    for replaced_while_running in [true, false] {
+        let store = Fake::new(Access::On);
+        let change = |app: &mut VectorcraftApp, file| {
+            store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", file)]));
+            app.font_downloads.list_changed();
+        };
+        store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", 40)]));
+        store.fail("Craft Only", Error::Download { what: "font.ttf".into(), reasons: vec!["no route to host".into()] });
+        let gate = store.gated();
+        let mut app = app_with(&folder("replaced-offer"), &store);
+        dialog_on(&mut app, &["Craft Only"]);
+        set_field(&app, "download", json!(true)).unwrap();
+        answer_ok(&mut app);
+        gate.wait_for_an_install();
+        if replaced_while_running {
+            change(&mut app, 41);
+            pump(&mut app);
+            app.font_downloads.join_list();
+            pump(&mut app);
+        }
+        gate.go_on();
+        downloaded(&mut app);
+        assert!(app.ui.status.contains("Craft Only Regular"), "the status bar says which download failed: {}", app.ui.status);
+        if !replaced_while_running {
+            change(&mut app, 40);
+            listed(&mut app);
+            assert_eq!(families(&field(&app, "downloadErrors")), ["Craft Only"], "the same file is still offered");
+            change(&mut app, 41);
+            listed(&mut app);
+        }
+        assert_eq!(field(&app, "downloadErrors"), json!([]), "replaced while running: {replaced_while_running}");
+        assert_eq!(families(&field(&app, "downloadable")), ["Craft Only"]);
+    }
+}
+
 /// A running script holds the documents, so they take up the downloaded font once it ended.
 #[test]
 fn a_download_that_ends_during_a_script_waits_for_it() {
@@ -574,6 +613,20 @@ fn files_found_for_a_downloaded_font_are_no_longer_chosen() {
     // The search that still runs reports the file again.
     super::super::update(&mut state, &json!({"state": "searching", "fonts": [row("A Sans", "/f/a.otf"), row("B Sans", "/f/b.otf")]}));
     assert_eq!((state.fonts, state.chosen, state.found), (vec![b], vec![json!("/f/b.otf")], vec![row("B Sans", "/f/b.otf")]));
+}
+
+/// A file found for a font that is available now stays chosen while another missing font lists it.
+#[test]
+fn a_file_two_fonts_share_stays_chosen_until_both_are_available() {
+    let font = |style: &str| json!({"family": "A Sans", "style": style});
+    let row = |style: &str| json!({"family": "A Sans", "style": style, "files": ["/f/a.ttc"]});
+    let mut state = State::new(1, vec![font("Regular"), font("Bold")], String::new(), false);
+    state.found = vec![row("Regular"), row("Bold")];
+    state.chosen = vec![json!("/f/a.ttc")];
+    set_fonts(&mut state, vec![font("Bold")]);
+    assert_eq!((&state.chosen, &state.found), (&vec![json!("/f/a.ttc")], &vec![row("Bold")]));
+    set_fonts(&mut state, vec![]);
+    assert_eq!((state.chosen.len(), state.found.len()), (0, 0));
 }
 
 /// One frame of the whole app → its accessibility tree.

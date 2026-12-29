@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Artboard Options…",
             ["Window", "Artboards"],
             None,
-            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, symbolArtStrokes?: bool, corners?: bool, patterns?: bool (the four as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes",
+            "{index | artboards: [{index, name?, color?, guideLabel?, locked?, showCenterMark?, showCrossHairs?, showVideoSafeAreas?, videoRulerPixelAspectRatio?, x?, y?, width?, height?}…] (several artboards in one undo step, each with its own fields; the art on each before any of them changes (as artboard.move takes it) goes with it, and an object on several goes with the first listed that moves or scales its art), name?, color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused: the background color the canvas draws the artboard's paper in, multiplied with the Simulate Colored Paper color while that is on. Supported artboard exports and printing include it by default. This includes raster exports with `selectedOnly: true` when the output area is an artboard. Set `includeArtboardFill: false` on the export or print command to omit it. Exports cropped to selection bounds, artwork bounds, or an explicit raster region leave it out, as do formats that do not support artboard fills) | null (no background color), guideLabel?: name | \"#rrggbb\" | null (the guide label: the canvas draws the artboard's own guides (guide.add with artboard) in this color instead of the guide color preference, selected ones still in the selection color; a layer color's name spelled exactly as Layer Options lists it (\"Light Blue\", \"Red\", …) or #rrggbb; null for none, which new artboards and older files have; screen-only, so exports and print leave it out; it can change on a locked artboard; an invalid value anywhere in the list changes nothing), locked?: bool (the Artboards panel's lock column: a locked artboard keeps its rectangle (a new x, y, width or height is an error unless locked is false), can't be moved, deleted or cut, and Rearrange and Fit to Artwork Bounds leave it as it is; the art on it (each object of a layer or sublayer whose bounds with strokes overlap it, a group as one object) acts as locked art until it is unlocked: clicks, marquees, select.set, select.all and the tools pass over it (art drawn or pasted onto it stays selected and editable until a selection leaves it out or it is moved off the locked artboards), it is deselected, and when another artboard moves or scales it stays unless lockedAndHidden), showCenterMark?: bool (Artboard Options' Show Center Mark: the canvas draws a mark at the artboard's center), showCrossHairs?: bool (Show Cross Hairs: the canvas draws a line from the middle of each side through the center), showVideoSafeAreas?: bool (Show Video Safe Areas: the canvas draws the action-safe area 3.5% and the title-safe area 5% in from each edge, as EBU R 95 sets them; the three are screen-only, as the artboard's edges are: exports and print leave them out), videoRulerPixelAspectRatio?: number 0.1–10 (Video Ruler Pixel Aspect Ratio: the width of one video pixel over its height, which View › Rulers › Show Video Rulers counts the artboard in; default 1, square pixels), x?, y?, width?, height?, moveArt?: bool (default false; a position-only change moves the art on the artboard, as artboard.move takes it, with its artboard, and the artboard's own screen print marks group wherever it lies, while another artboard's group lying on it stays with its own), scaleArt?: bool (Scale Artwork with Artboard: resized, the artboard takes the art on it, as artboard.move takes it (locked and hidden art only with lockedAndHidden?: bool, default prefs moveLockedWithArtboard) and its guides from its old rectangle onto the new one, each side by its own ratio; strokes/corners/patterns as object.scale), strokes?: bool, symbolArtStrokes?: bool, corners?: bool, patterns?: bool (the four as object.scale, for art that moves or scales with the artboard), lockedAndHidden?: bool (locked and hidden art moves along; default: the preference; recorded in the journal so a replay matches)} → null, or with scaleArt {scaled: the art scaled}; no undo step when nothing changes; an error, with nothing changed, when a move takes an artboard from inside the drawing area to outside it. A move changes both edges on either axis. A resize that keeps the opposite edge in place is not checked.",
             has_doc,
             artboard_set
         ),
@@ -177,7 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Artwork Bounds",
             ["Object", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked or none has art",
+            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked, none has art, or a fit would move an artboard that lies on the drawing area outside it",
             has_doc,
             artboard_fit_art
         ),
@@ -186,7 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Selected Art",
             ["Object", "Artboards"],
             None,
-            "{index?: n (0-based; the app passes the active artboard; default: the first)} the artboard fits the selected art (with its strokes, brush art and effects); a locked artboard stays as it is (an error when the fit would change it)",
+            "{index?: n (0-based; the app passes the active artboard; default: the first)} the artboard fits the selected art (with its strokes, brush art and effects); a locked artboard stays as it is (an error when the fit would change it); an error when the fit would move an artboard that lies on the drawing area outside it",
             has_selection,
             artboard_fit_sel
         ),
@@ -446,8 +446,9 @@ fn check_options(cmd: &str, p: &Value, xml_id: bool) -> Result<()> {
     {
         return Err(bad(cmd, "`dimImages` is a percentage or false"));
     }
+    let name = super::text_param(p, "name", cmd)?;
     if xml_id
-        && let Some(name) = str_param(p, "name").filter(|n| !n.trim().is_empty())
+        && let Some(name) = name.filter(|n| !n.trim().is_empty())
         && !vectorcraft_doc::xml_id::is_valid(name)
     {
         return Err(bad(cmd, "Identify Objects By is XML ID: the name must be a valid XML ID (start with a letter, underscore or colon; no spaces)"));
@@ -716,7 +717,7 @@ fn highlight(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.highlight";
     let mut ids = ids_param(p, "ids", C)?.ok_or_else(|| bad(C, "missing ids"))?;
     ids.truncate(MAX_ROWS);
-    let mode = str_param(p, "mode").unwrap_or("set");
+    let mode = super::text_param(p, "mode", C)?.unwrap_or("set");
     let st = s.doc_mut()?;
     ids.retain(|id| st.doc.node(*id).is_some());
     let mut rows = st.highlighted_rows();
@@ -962,6 +963,7 @@ fn draws_without(n: &Node, moved: &HashSet<NodeId>) -> bool {
         }
         match &n.kind {
             // A lone anchor draws nothing, so each subpath with a segment is measured alone.
+            // test-lint: allow uncut-outline only paths that are in no clip group are measured
             NodeKind::Path { .. } | NodeKind::Compound { .. } => node_outline(n).is_some_and(|(path, _)| {
                 let mut lines = path.subpaths.into_iter().filter(|sp| sp.segment_count() > 0);
                 lines.any(|sp| PathData::new(vec![sp]).bounds().is_some_and(|b| b.width().max(b.height()) >= 1.0))
@@ -1080,13 +1082,34 @@ enum Place {
 
 /// An error when the rows `ids`, which go into `parent`, include the sources group of a Live Paint group
 /// or a Shaper Group, which does not leave it but can be copied (`copy`), or when the opacity masks that
-/// the paths or their copies take from compound paths would hold too many objects
-/// ([`super::object::check_mask_copies`]).
+/// the paths or their copies take from compound paths ([`super::object::taken_mask_objects`]), with the
+/// copies of the masks that other copied rows share ([`super::object::shared_mask_objects`]), would hold
+/// too many objects in all.
 fn check_rows_leave(d: &Document, ids: &[NodeId], parent: Option<NodeId>, copy: bool) -> Result<()> {
     if !copy {
         super::shaper::keep_source_groups(d, ids)?;
+        return super::object::check_moved_masks(d, ids, parent);
     }
-    super::object::check_moved_masks(d, ids, parent)
+    let taken = super::object::taken_mask_objects(d, ids.iter().filter_map(|id| d.parent_of(*id)));
+    let own_mask = |id: &&NodeId| !takes_compound_mask(d, **id);
+    let shared = super::object::shared_mask_objects(ids.iter().filter(own_mask).filter_map(|id| d.node(*id)));
+    super::object::check_mask_objects(taken.saturating_add(shared))
+}
+
+/// Whether a copy of row `id` has the opacity mask of the compound path that holds the row, and not the
+/// mask of the row itself.
+fn takes_compound_mask(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).is_some_and(|from| super::object::is_masked_compound(d, from))
+}
+
+/// Row `id` as a copy of it starts: without its own opacity mask when the copy has the mask of the
+/// compound path that holds the row.
+fn row_to_copy(d: &Document, id: NodeId) -> Result<Node> {
+    let mut n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    if takes_compound_mask(d, id) {
+        n.extras_mut().mask = None;
+    }
+    Ok(n)
 }
 
 /// Drag rows in the Layers panel.
@@ -1098,7 +1121,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     };
     ids.truncate(MAX_ROWS);
     let target = object_param(p, "target", C)?.ok_or_else(|| bad(C, "missing target"))?;
-    let place = match str_param(p, "place").unwrap_or("inside") {
+    let place = match super::text_param(p, "place", C)?.unwrap_or("inside") {
         "above" => Place::Above,
         "below" => Place::Below,
         "inside" | "into" => Place::Inside,
@@ -1165,7 +1188,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
             let nodes = if copy {
                 let mut nodes = vec![];
                 for id in &ids {
-                    let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
+                    let n = row_to_copy(d, *id)?;
                     // A copied layer's ruler guides are copied with it.
                     let mut n = d.reid(&n);
                     // A copy outside the live object or compound path the row is in has its text wrap.
@@ -1222,7 +1245,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Null) => None,
         _ => object_param(p, "parent", C)?,
     };
-    let index = p.get("index").and_then(Value::as_u64).map_or(usize::MAX, index);
+    let index = super::index_opt(p, "index", C)?.unwrap_or(usize::MAX);
     let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
     s.edit(plan.label(), |d, sel| plan.apply(d, sel))?;
     ok()
@@ -1698,6 +1721,8 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
     if !edits.iter().any(|e| d.artboards.get(e.index).is_none_or(|a| e.changes(a))) {
         return if scale_art { Ok(json!({ "scaled": [] })) } else { ok() };
     }
+    let rects: Vec<(usize, Rect)> = edits.iter().map(|e| (e.index, e.now)).collect();
+    super::panelcmds::refuse_off_drawing_area(d, &rects, "artboard.setProps")?;
     // Noted in the journal when art goes along, so a replay transforms the same objects whatever
     // the preference is then.
     if edits.iter().any(|e| e.transform.is_some()) {
@@ -1815,6 +1840,8 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     if fits.is_empty() {
         return ok();
     }
+    let rects: Vec<(usize, Rect)> = fits.iter().map(|(i, _, now)| (*i, *now)).collect();
+    super::panelcmds::refuse_off_drawing_area(d, &rects, "artboard.fitToArt")?;
     s.edit("Artboard Options", |d, _| {
         for &(i, was, now) in &fits {
             let a = d.artboards.get_mut(i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;

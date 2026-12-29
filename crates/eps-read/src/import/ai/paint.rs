@@ -3,9 +3,10 @@
 //! - Colours: `g`/`G` grey (1 is white), `k`/`K` CMYK, `x`/`X` a named CMYK colour at a tint
 //!   (`c m y k (name) tint`; tint 0 is the full colour), `Xa`/`XA` RGB (`c m y k r g b`, the CMYK
 //!   values its equivalent), `Xx`/`XX` a named colour of any model
-//!   (`c m y k [r g b | L a b] (name) tint type`, type 0 CMYK, 1 RGB, 2 Lab), `Xk`/`XK` a global
-//!   process colour (its operands as `Xx`'s: a global swatch that isn't an ink of its own),
-//!   `Xs`/`XS` (`c m y k (name) tint`) and `Xz`/`XZ` (`c m y k r g b (name) tint type`) the
+//!   (`c m y k [r g b | L a b] (name) tint type`, type 0 CMYK, 1 RGB, 2 Lab; for a type 1 colour at a
+//!   tint, the CMYK values in files users sent are the tint's own), `Xk`/`XK` a global process
+//!   colour (its operands as `Xx`'s: a global swatch that isn't an ink of its own), `Xs`/`XS`
+//!   (`c m y k (name) tint`) and `Xz`/`XZ` (`c m y k r g b (name) tint type`) the
 //!   Registration colour at a tint, as written in files users sent. Lower case paints fills, upper
 //!   case strokes.
 //! - Gradient definitions: `(name) type stops Bd`, its stops as `colour style [opacity 6]
@@ -25,10 +26,12 @@
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §3.5 documents the gradient operators and §4
 //! the names of global objects.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use kurbo::{Affine, Point, Vec2};
-use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, TintSource};
 use vectorcraft_color::{Color, MidpointCurve, Paint};
 
 use super::MAX_PATTERNS;
@@ -55,9 +58,20 @@ pub(super) struct Named {
     pub name: String,
     /// The full colour.
     pub color: Color,
+    /// The ink's RGB color, where [`Self::color`] is the CMYK one the file gives beside it in a CMYK
+    /// document: its tints are this one mixed with white, as the preview images and the CMYK values of
+    /// tints in files users sent have them.
+    pub rgb: Option<Color>,
     pub tint: f32,
     /// An ink of its own (a spot colour), not a global process colour.
     pub spot: bool,
+}
+
+impl Named {
+    /// The color at the tint.
+    fn tinted(&self) -> Color {
+        self.rgb.filter(|_| self.tint < 1.0).unwrap_or(self.color).tinted(self.tint)
+    }
 }
 
 /// The paint of a colour operator's operands (`op`: its name, lower case or not), with the named
@@ -76,9 +90,9 @@ pub(super) fn color_op_in(op: &str, vals: &[V], names: &mut Names) -> Option<(Pa
             let [r, g, b] = last(3)? else { return None };
             Some((Paint::solid(Color::rgb(unit(*r), unit(*g), unit(*b))), None))
         }
-        "x" => named(vals, Some(false), names),
-        "xx" => named(vals, None, names),
-        "xk" => named(vals, None, names).map(|(p, n)| (p, n.map(|n| Named { spot: false, ..n }))),
+        "x" => named(vals, Some(false), Some(true), names),
+        "xx" => named(vals, None, Some(true), names),
+        "xk" => named(vals, None, Some(false), names),
         "xs" | "xz" => registration(op, vals),
         _ => None,
     }
@@ -113,7 +127,7 @@ pub(super) fn separation_ink(vals: &[V], names: &mut Names) -> Option<(Paint, Op
         return Some((Paint::solid(Color::cmyk(cmyk[0], cmyk[1], cmyk[2], cmyk[3])), None));
     }
     let paint = Paint::Solid { color, swatch: Some(name.clone()), tint: 1.0 };
-    Some((paint, Some(Named { name, color, tint: 1.0, spot: true })))
+    Some((paint, Some(Named { name, color, rgb: None, tint: 1.0, spot: true })))
 }
 
 pub(super) fn is_registration(name: &str) -> bool {
@@ -121,9 +135,12 @@ pub(super) fn is_registration(name: &str) -> bool {
 }
 
 /// `c m y k (name) tint x` or `c m y k [r g b | L a b] (name) tint type Xx` (type 1: RGB, 2: Lab);
-/// `rgb` forces RGB or CMYK. In a CMYK document ([`Names::cmyk`]) a color defined in RGB takes its
-/// CMYK values when the operands have them.
-fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Option<Named>)> {
+/// `rgb` forces RGB or CMYK, and `spot` tells whether the color is an ink of its own. In a CMYK
+/// document ([`Names::cmyk`]) a color defined in RGB takes its CMYK values when the operands have
+/// them. A spot ink at a tint takes those its name has at 100%, or stays in RGB when the file has
+/// none, and shows the tint of its RGB color ([`Named::rgb`]). A global process color scales its CMYK
+/// values. For a gradient stop, `spot` is absent and the swatch kind decides.
+fn named(vals: &[V], rgb: Option<bool>, spot: Option<bool>, names: &mut Names) -> Option<(Paint, Option<Named>)> {
     let at = vals.iter().rposition(|v| matches!(v, V::Str(_) | V::Name(_)))?;
     let name = vals.get(at)?;
     let before: Vec<f32> = vals.get(..at)?.iter().filter_map(V::num).map(|v| v as f32).collect();
@@ -138,9 +155,20 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
     let n = before.len();
     let kind = after.get(1).copied();
     let in_rgb = rgb.unwrap_or(kind == Some(1.0));
-    let color = if in_rgb && !(names.cmyk && n >= 7) {
+    let defined = if in_rgb {
         let [r, g, b] = before.get(n.checked_sub(3)?..)? else { return None };
-        Color::rgb(unit(*r), unit(*g), unit(*b))
+        Some(Color::rgb(unit(*r), unit(*g), unit(*b)))
+    } else {
+        None
+    };
+    let has_cmyk = names.cmyk && n >= 7;
+    let shown_name = names.swatch(name)?;
+    let spot = spot.unwrap_or_else(|| !names.is_process(&shown_name));
+    let own_tints = defined.filter(|_| has_cmyk && spot);
+    let color = if let Some(c) = defined.filter(|_| !has_cmyk) {
+        c
+    } else if let Some(c) = own_tints.filter(|_| tint < 1.0) {
+        names.ink(name).unwrap_or(c)
     } else if rgb.is_none() && kind == Some(2.0) {
         // Type 2: a colour defined in Lab, its L a b values after the CMYK equivalent (#1032).
         let [l, a, b] = before.get(n.checked_sub(3)?..)? else { return None };
@@ -151,9 +179,8 @@ fn named(vals: &[V], rgb: Option<bool>, names: &mut Names) -> Option<(Paint, Opt
         let [c, m, y, k] = before.get(from..from + 4)? else { return None };
         Color::cmyk(unit(*c), unit(*m), unit(*y), unit(*k))
     };
-    let name = names.swatch(name)?;
-    let paint = Paint::Solid { color: color.tinted(tint), swatch: Some(name.clone()), tint };
-    Some((paint, Some(Named { name, color, tint, spot: true })))
+    let named = Named { name: shown_name.clone(), color, rgb: own_tints, tint, spot };
+    Some((Paint::Solid { color: named.tinted(), swatch: Some(shown_name), tint }, Some(named)))
 }
 
 /// `… (name) tint Xs` / `… (name) tint type Xz`: the built-in Registration swatch at the tint (its
@@ -192,7 +219,7 @@ fn stop_color(style: f64, comps: &[V], names: &mut Names) -> Option<(Color, Opti
             (Color::rgb(unit(*r), unit(*g), unit(*b)), None)
         }
         _ => {
-            let (paint, named) = named(comps, Some(style as i64 == 4), names)?;
+            let (paint, named) = named(comps, Some(style as i64 == 4), None, names)?;
             (paint.color()?, named)
         }
     })
@@ -231,7 +258,8 @@ impl GradientDef {
         stop.opacity = opacity.clamp(0.0, 1.0) as f32;
         stop.midpoint = (mid / 100.0).clamp(STOP_MIDPOINTS.0, STOP_MIDPOINTS.1) as f32;
         if let Some(n) = named {
-            stop.set_color(n.color.tinted(n.tint), Some((n.name.clone(), n.tint)));
+            stop.set_color(n.tinted(), Some((n.name.clone(), n.tint)));
+            stop.tints = n.rgb.map(|ink| TintSource { shown: stop.color, ink });
             spots.push(n);
         }
         self.gradient.stops.push(stop);
@@ -270,7 +298,7 @@ impl GradientDef {
 /// also in the color and tile strings of patterns in the version 7 form (`(…) @`, `(…) &`). It
 /// also keeps the names of the gradients `BD` finishes ([`GradientDef::finish`]). One made with
 /// [`Self::inks`] keeps no names but the colors of the named colors, with those of CMYK image
-/// separations (`XC`).
+/// separations (`XC`) and the global process colors of meshes (`X#`).
 #[derive(Default)]
 pub(super) struct ColorNames {
     pub names: HashSet<String>,
@@ -318,12 +346,26 @@ pub(super) enum ColorPlace {
 enum InkRank {
     ArtColor,
     BrushColor,
+    MeshColor,
     ArtStop,
     BrushStop,
+    StyleColor,
 }
 
-/// The color of each named color, by name, and its rank.
-type Inks = HashMap<String, (Color, InkRank)>;
+/// A named color that the art defines.
+#[derive(Clone, Copy)]
+struct ArtInk {
+    rank: InkRank,
+    spot: bool,
+    /// The first color that gives the full ink, with its RGB tint source if present.
+    full: Option<(InkRank, Color, Option<Color>)>,
+    /// The RGB color of the first tint below 100% that is mixed from one: the tint source of a spot ink
+    /// whose full color comes without one.
+    tints: Option<(InkRank, Color)>,
+}
+
+/// Each named color, by name.
+type Inks = HashMap<String, ArtInk>;
 
 /// The section of brush art being read: its name, once read, and the colors found outside brush art.
 struct BrushArtInks {
@@ -331,13 +373,26 @@ struct BrushArtInks {
     page: Inks,
 }
 
-/// Keep `color` for `name` in `inks` unless it has one of the same rank or an earlier one.
-fn keep_ink(inks: &mut Inks, name: &str, color: Color, rank: InkRank) {
+/// Keep the first kind, full color and RGB tint of `name` in swatch order.
+fn keep_ink(inks: &mut Inks, name: &str, ink: ArtInk) {
     match inks.get_mut(name) {
-        Some(kept) if rank < kept.1 => *kept = (color, rank),
-        Some(_) => {}
+        Some(kept) => {
+            if ink.rank < kept.rank {
+                (kept.rank, kept.spot) = (ink.rank, ink.spot);
+            }
+            if let Some(full) = ink.full
+                && kept.full.is_none_or(|old| full.0 < old.0)
+            {
+                kept.full = Some(full);
+            }
+            if let Some(tints) = ink.tints
+                && kept.tints.is_none_or(|old| tints.0 < old.0)
+            {
+                kept.tints = Some(tints);
+            }
+        }
         None => {
-            inks.insert(name.to_string(), (color, rank));
+            inks.insert(name.to_string(), ink);
         }
     }
 }
@@ -407,13 +462,35 @@ impl ColorNames {
         }
         let mut sections: Vec<_> = self.brush_art.into_iter().filter(|(name, _)| used.contains(name.as_str())).map(|(_, art)| art).collect();
         sections.sort_by_key(|(place, _)| *place);
-        for (name, (color, rank)) in sections.into_iter().flat_map(|(_, inks)| inks) {
-            keep_ink(&mut self.inks, &name, color, rank);
+        for (name, ink) in sections.into_iter().flat_map(|(_, inks)| inks) {
+            keep_ink(&mut self.inks, &name, ink);
         }
         let mut names = Names::new(self.decoder.encoding);
         names.cmyk = self.decoder.cmyk;
-        names.add_inks(palette.colors());
-        names.add_inks(self.inks.into_iter().map(|(name, (color, _))| (name, color)));
+        let mut kinds = HashMap::new();
+        for (name, _, spot) in palette.colors() {
+            kinds.entry(name).or_insert(spot);
+        }
+        for (name, ink) in &self.inks {
+            if let Entry::Vacant(kind) = kinds.entry(name.clone()) {
+                kind.insert(ink.spot);
+                if ink.rank == InkRank::MeshColor {
+                    names.process_of_mesh.insert(name.clone());
+                }
+            }
+        }
+        names.process = Arc::new(kinds.into_iter().filter_map(|(name, spot)| (!spot).then_some(name)).collect());
+        names.add_inks(palette.colors().map(|(name, color, _)| (name, color)));
+        names.add_inks(self.inks.iter().filter_map(|(name, ink)| Some((name.clone(), ink.full?.1))));
+        if names.cmyk {
+            // The palette's go before the art's, and each only with the CMYK color that the name has.
+            let art = self.inks.into_iter().filter_map(|(name, ink)| {
+                let (_, color, rgb) = ink.full?;
+                let of_tints = ink.tints.filter(|_| ink.spot).map(|(_, rgb)| rgb);
+                Some((name, color, rgb.or(of_tints)?))
+            });
+            names.add_sources(palette.sources.iter().cloned().chain(art));
+        }
         names
     }
 
@@ -450,23 +527,42 @@ impl ColorNames {
         self.take(tok, true);
     }
 
-    /// Keep the color of `n`, a gradient stop's when `stop`, in a CMYK document. Where the file gives
-    /// one name several colors, the first by [`InkRank`] is kept, as its swatch does.
-    fn define_ink(&mut self, n: &Named, stop: bool) {
-        if !self.collect_inks
-            || !self.decoder.cmyk
-            || self.place == ColorPlace::Styles
-            || (self.place == ColorPlace::BrushArt && self.brush.is_none())
+    /// Are the named colors read now kept: not those of brush art outside a section of it?
+    fn keeps_inks(&self) -> bool {
+        self.collect_inks && !(self.place == ColorPlace::BrushArt && self.brush.is_none())
+    }
+
+    /// Keep the kind of the global process color that a mesh's corners are in, `space` its color space
+    /// (`[c m y k /DeviceCMYK (name) /Process]`), for the gradient stops that name it. The mesh is read
+    /// for its colors later.
+    fn mesh_space(&mut self, space: Option<&V>) {
+        let Some(V::Arr(a)) = space else { return };
+        let [.., name @ V::Str(_), V::Name(kind)] = a.as_slice() else { return };
+        if self.keeps_inks()
+            && kind.trim_start_matches('/') == "Process"
+            && let Some(name) = self.decoder.swatch(name)
         {
+            keep_ink(&mut self.inks, &name, ArtInk { rank: InkRank::MeshColor, spot: false, full: None, tints: None });
+        }
+    }
+
+    /// Keep the kind and full color of `n` in swatch order. An RGB-defined spot's tint
+    /// doesn't give the ink's full CMYK color, but the RGB color its tints are mixed from.
+    fn define_ink(&mut self, n: &Named, stop: bool) {
+        if !self.keeps_inks() {
             return;
         }
-        let rank = match (self.place == ColorPlace::BrushArt, stop) {
-            (false, false) => InkRank::ArtColor,
-            (true, false) => InkRank::BrushColor,
-            (false, true) => InkRank::ArtStop,
-            (true, true) => InkRank::BrushStop,
+        let rank = match (self.place, stop) {
+            (ColorPlace::Art, false) => InkRank::ArtColor,
+            (ColorPlace::BrushArt, false) => InkRank::BrushColor,
+            (ColorPlace::Art, true) => InkRank::ArtStop,
+            (ColorPlace::BrushArt, true) => InkRank::BrushStop,
+            (ColorPlace::Styles, _) => InkRank::StyleColor,
         };
-        keep_ink(&mut self.inks, &n.name, n.color, rank);
+        let colors = self.decoder.cmyk && self.place != ColorPlace::Styles;
+        let tints = n.rgb.filter(|_| colors && n.tint < 1.0).map(|rgb| (rank, rgb));
+        let full = (colors && tints.is_none()).then_some((rank, n.color, n.rgb));
+        keep_ink(&mut self.inks, &n.name, ArtInk { rank, spot: n.spot, full, tints });
     }
 
     /// [`Self::token`], with the names in the strings of a version 7 pattern's layer when `outer`.
@@ -517,6 +613,7 @@ impl ColorNames {
                     self.define_ink(&n, false);
                 }
             }
+            b"X#" => self.mesh_space(array.as_ref()),
             b"Bd" => self.def = GradientDef::begin(&vals, &mut self.decoder),
             b"BD" => {
                 if let Some((name, _)) = self.def.take().and_then(GradientDef::finish)

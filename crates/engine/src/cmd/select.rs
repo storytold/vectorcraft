@@ -13,8 +13,8 @@ use super::panelcmds::artboard_at;
 use super::pathops::{hairline_slivers, sliver_width, unmeasured_warning};
 use super::wand::{fill_of, stroke_of};
 use super::{
-    CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
-    switch_or, text_param,
+    CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, f64_req, has_doc, has_selection, index_opt,
+    number_or, ok, switch_or, text_param,
 };
 use crate::{DocState, LastSelectionCommand};
 
@@ -141,6 +141,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, segments: [[subpath, segment]…], mode?: \"set\"|\"add\"|\"toggle\"} select path segments; their endpoints move with them, Delete removes only their connections. Playback deselects the path and returns {skipped: true, reason} if a recorded segment no longer exists, its endpoint picks do not match, or its subpath anchor count changes",
             has_doc,
             segments
+        ),
+        cmd!(
+            "select.sharedPoints",
+            "Select Shared Points",
+            [],
+            None,
+            "{x, y, tolerance?: pt (1; how far from (x, y) the nearest anchor or segment can be, from 0), mode?: \"set\" (default) | \"add\"} select what shares the place nearest to (x, y), as the Shared Points tool does: coincident anchors at the closest anchor within the tolerance, or the closest segment and those that overlap it. Only visible, unlocked paths are eligible. Clipping masks can hide anchors and limit the closest segment hit. A fill can cover an anchor without excluding it → {anchors: [{id, anchors: [[subpath, anchor], ...]}, ...]} or {segments: [{id, segments: [[subpath, segment], ...]}, ...]}. An error when nothing is that near; the selection then stays as it is",
+            has_doc,
+            shared_points
         ),
         cmd!(
             "select.anchorsMany",
@@ -1166,11 +1175,59 @@ pub(crate) fn recorded_segment_endpoints(doc: &Document, id: NodeId, refs: &BTre
     Some(Value::Array(endpoints))
 }
 
+/// `select.sharedPoints`: selects the anchors, or the segments, that share the place nearest to a point.
+fn shared_points(s: &mut Session, p: &Value) -> Result<Value> {
+    use vectorcraft_tools::shared::{SharedSet, set_at};
+    const C: &str = "select.sharedPoints";
+    let at = craft_geom::Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let tolerance = number_or(p, "tolerance", 1.0, C)?;
+    if !(at.x.is_finite() && at.y.is_finite()) {
+        return Err(bad(C, "x and y must be finite"));
+    }
+    if !(tolerance.is_finite() && tolerance >= 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    let add = super::object::choice(p, C, "mode", &["set", "add"])? == Some("add");
+    s.doc()?;
+    let found = s.with_tool_cx(crate::ViewInfo::default(), |_, cx| set_at(cx, at, tolerance));
+    let found = found.ok_or_else(|| bad(C, "no anchor or segment within the tolerance of the point"))?;
+    let (key, sets) = match &found {
+        SharedSet::Anchors(sets) => ("anchors", sets),
+        SharedSet::Segments(sets) => ("segments", sets),
+    };
+    let mut picks = vec![];
+    for (&id, refs) in sets {
+        let (ends, segments) = match &found {
+            SharedSet::Anchors(_) => (refs.clone(), BTreeSet::new()),
+            SharedSet::Segments(_) => (segment_endpoints(&s.doc()?.doc, id, refs, C)?, refs.clone()),
+        };
+        picks.push((id, ends, segments));
+    }
+    let listed: Vec<Value> = sets.iter().map(|(id, refs)| json!({"id": id.0, key: refs})).collect();
+    s.select(|_, sel| {
+        sel.direction_handles = false;
+        if !add {
+            sel.clear();
+        }
+        for (id, ends, segments) in picks {
+            if sel.contains(id) && sel.partial(id).is_none() {
+                continue;
+            }
+            sel.add(id);
+            sel.anchors.entry(id).or_default().extend(ends);
+            if !segments.is_empty() {
+                sel.segments.entry(id).or_default().extend(segments);
+            }
+        }
+    })?;
+    Ok(json!({ key: listed }))
+}
+
 fn segments(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.segments";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
     let refs: BTreeSet<_> = checked_refs(p.get("segments"), C)?.into_iter().collect();
-    let mode = match str_param(p, "mode") {
+    let mode = match text_param(p, "mode", C)? {
         None | Some("set") => "set",
         Some("add") => "add",
         Some("toggle") => "toggle",
@@ -1256,7 +1313,7 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchors";
     let id = checked_id(s, p.get("id").ok_or_else(|| bad(C, "missing id"))?, C)?;
     let refs = checked_refs(p.get("anchors"), C)?;
-    let mode = match str_param(p, "mode") {
+    let mode = match text_param(p, "mode", C)? {
         None | Some("set") => "set",
         Some("add") => "add",
         Some("toggle") => "toggle",
@@ -1308,7 +1365,7 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn anchors_many(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.anchorsMany";
     // `add: true` is the older spelling of mode add.
-    let mode = match str_param(p, "mode") {
+    let mode = match text_param(p, "mode", C)? {
         Some(m @ ("set" | "add" | "toggle" | "subtract" | "replace")) => m,
         Some(m) => return Err(bad("select.anchorsMany", format!("unknown mode {m:?}"))),
         None if bool_or(p, "add", false) => "add",
@@ -1680,7 +1737,7 @@ fn by_note(s: &mut Session, p: &Value) -> Result<Value> {
 ///
 /// Letter case is compared one character at a time ([`fold_case`]), so a final Σ still matches σ,
 /// and each folded character keeps the byte offset of the character of `note` it comes from.
-fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
+pub(crate) fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool) -> bool {
     if note.is_empty() || query.is_empty() {
         return false;
     }
@@ -1747,6 +1804,11 @@ fn note_matches(note: &str, query: &str, case_sensitive: bool, whole_word: bool)
 /// `c` in lowercase for a comparison that ignores letter case, with the final sigma ς read as σ.
 fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
+}
+
+/// Whether `a` and `b` are the same name, apart from letter case ([`fold_case`]).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(fold_case).eq(b.chars().flat_map(fold_case))
 }
 
 /// Does `document.inspect` report a fill and stroke for `n`, held by `parent`? A compound path's

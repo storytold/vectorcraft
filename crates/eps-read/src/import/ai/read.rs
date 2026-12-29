@@ -206,9 +206,9 @@ mod types;
 
 use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
-pub(crate) use containers::with_parts;
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP};
+pub(crate) use containers::{PATH_EFFECTS_LEFT_OUT, with_parts};
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -1213,6 +1213,9 @@ struct Reader<'a> {
     /// How much more work this import may do on finding the areas that compound paths with type clip to
     /// ([`containers::MAX_TYPE_CUT_WORK`]).
     type_cut_work: usize,
+    /// How many more points the effects on single paths of compound paths may take or make in this import
+    /// ([`containers::MAX_RESHAPED_POINTS`]).
+    reshaped_points: usize,
     /// The drawn looks of the objects read live in the object on `%_` lines being read
     /// ([`member_looks`]).
     member_looks: member_looks::MemberLooks,
@@ -1296,6 +1299,8 @@ struct Reader<'a> {
     /// The fills of compound clipping paths whose subpaths paint differently, as compound paths of their own (drawn
     /// under what they clip).
     clip_fills: HashSet<NodeId>,
+    /// Clipping flags cleared when a clipping group's paths join a compound path that does not clip.
+    cleared_group_clips: HashSet<NodeId>,
     /// Groups closed as an object's drawn look (`9 () XW`).
     looks: HashSet<NodeId>,
     /// How many times, so far, the art had something that didn't come in with its own outline:
@@ -1676,14 +1681,15 @@ impl<'a> Reader<'a> {
         if r.names.cmyk
             && let Some(mut header) = header
         {
-            let of_type: Vec<_> =
-                r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(of_type.into_iter());
+            let of_type: Vec<_> = r.type_colors().into_iter().filter_map(|(_, (_, named))| named.clone()).collect();
+            r.names.type_before_mesh(&of_type);
+            r.names.add_inks(of_type.iter().map(|n| (n.name.clone(), n.color)));
             header.extend_custom_colors(program_colors.iter().cloned());
             // An RGB one keeps its place, as its swatch does: [`obj::Names::ink`] gives only CMYK colors.
             r.names.add_inks(header.custom_colors.into_iter().map(|n| (n.name, n.color)));
-            let inks: Vec<_> = r.style_colors().map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(inks.into_iter());
+            let styles: Vec<_> = r.style_colors().cloned().collect();
+            r.names.add_inks(styles.iter().map(|n| (n.name.clone(), n.color)));
+            r.names.add_sources(of_type.into_iter().chain(styles).filter_map(|n| Some((n.name, n.color, n.rgb?))));
         }
         r
     }
@@ -1819,6 +1825,7 @@ impl<'a> Reader<'a> {
             outlines: ops::OutlineChecks::new(),
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
+            reshaped_points: containers::MAX_RESHAPED_POINTS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::in_chunks(node_room.chunks),
             placed_parts: Some(placed_pdf::PlacedParts::default()),
@@ -1842,6 +1849,7 @@ impl<'a> Reader<'a> {
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
+            cleared_group_clips: HashSet::new(),
             looks: HashSet::new(),
             skipped: 0,
             left_out: 0,

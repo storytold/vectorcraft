@@ -111,6 +111,29 @@ fn compensation_warning_translates_alone_and_in_an_open_summary() {
     assert_eq!(message_in(&catalog, Lang::EN, warning), warning);
 }
 
+/// The message for a layer entering isolation mode shows in the interface language with the layer's name as it is,
+/// and a message a script raises with the same words shows as it was given.
+#[test]
+fn only_the_apps_own_queued_messages_are_translated() {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+    let rows = "\tOpacity\tDeckkraft\n@msg\tLayer [{name}] entered isolation mode.\tEbene [{name}] ist isoliert.";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+
+    let mut s = vectorcraft_engine::Session::new();
+    s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.setProps", &serde_json::json!({"id": layer, "name": "Opacity"})).unwrap();
+    s.execute("object.isolate", &serde_json::json!({"id": layer})).unwrap();
+    let [own] = &s.take_toasts()[..] else { panic!("one message") };
+    let given = Toast::new(own.message.clone(), Level::Info);
+    assert_eq!(toast_text_in(&catalog, de, own.clone()), "Ebene [Opacity] ist isoliert.");
+    assert_eq!(toast_text_in(&catalog, Lang::EN, own.clone()), own.message);
+    assert_eq!(toast_text_in(&catalog, de, given), own.message);
+    assert!(message_literals().contains("Layer [{name}] entered isolation mode."), "the list for translators has it");
+}
+
 /// A paste's message shows the feature it dropped by the label's exact message row, else its plain
 /// row, or by the unknown feature's message row, and keeps an unknown feature's own name. The same
 /// word in another message's `{first}` is not a label.
@@ -2708,7 +2731,8 @@ fn message_scan_reads_tool_statuses() {
     use vectorcraft_tools::builder::{NO_REGION, SELECT_ALL_PATHS};
     use vectorcraft_tools::objects_on_path::{CLICK_PATH, SELECT_OBJECTS};
     let messages = tool_statuses();
-    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, "Click a path or compound path to fill with the selected shapes"] {
+    let literal = "Click a path, compound path, text object or image to fill with the selected shapes";
+    for status in [CLICK_PATH, SELECT_OBJECTS, NO_REGION, SELECT_ALL_PATHS, literal] {
         assert!(messages.contains(status), "{status}");
     }
     for other in ["`space` must be doc or screen", "tool `{_1}`: {e}", "a Shape Builder merge gate is already waiting on this thread"] {
@@ -3067,7 +3091,7 @@ const MESSAGE_CRATES: &[&str] = &[
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.
-const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Other(", "Err(", "ok_or(", "ok_or_else(|| ", "#[error("];
+const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Other(", "Err(", "ok_or(", "ok_or_else(|| ", "#[error(", "Toast::own("];
 
 /// Helpers that make an error from a message, by crate, with the number of arguments before the
 /// message: the engine's `bad(cmd, msg)` (`EngineError::BadParams`), `err(msg)` (`cmd/fileio`)

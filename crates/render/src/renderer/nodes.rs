@@ -5,10 +5,10 @@ use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
 
 use super::{
-    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM,
-    Ink, MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes,
-    TraceView, blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value,
-    painted_items, plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    Affine, AntiAlias, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, Ink,
+    MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
+    blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
+    plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, InlineSizes, MemberGrids, art_in_type_grid, art_in_view, text_snap};
@@ -1210,7 +1210,7 @@ impl Renderer {
             && (!blended || single_plain_fill(a))
             && !a.isolate
             && !fx::has_fx(a)
-            && (opacity >= 1.0 || painted_items(a) == 1)
+            && (opacity >= 1.0 || painted_items(a) == 1 && !self.draws_brush_shapes(f, a))
             && let Some(bp) = self.path_of(f.symbols, a)
         {
             self.alpha = opacity.clamp(0.0, 1.0);
@@ -1371,7 +1371,9 @@ impl Renderer {
             if n.id == isolated {
                 self.draw_layer_node_now(ctx, f, n);
             } else {
-                self.dimmed(ctx, f, &mut |r, c, fr| r.draw_layer_node_now(c, fr, n));
+                let blends = self.blends_through(f.symbols, n) || self.object_composite(f, n).1 != vectorcraft_color::BlendMode::Normal;
+                let blending = blends.then(|| self.offscreen_node_bounds(f, n));
+                self.dimmed(ctx, f, blending, &mut |r, c, fr| r.draw_layer_node_now(c, fr, n));
             }
             self.isolation_settled = false;
             return;
@@ -1384,7 +1386,9 @@ impl Renderer {
     pub(crate) fn isolation_path(&mut self, f: &Frame) -> Option<(NodeId, Vec<NodeId>)> {
         // Opacity-mask editing isolates the temporary layer for tools; that layer is not painted on
         // the page (the mask applies on the object), so canvas dimming would wash out everything.
-        let isolated = f.opts.isolated.filter(|_| f.doc.mask_edit.is_none() && !self.isolation_settled)?;
+        // At 100% nothing is dimmed: everything draws as it does outside isolation mode.
+        let dims = f.doc.mask_edit.is_none() && !self.isolation_settled && f.opts.isolation_dim < 1.0;
+        let isolated = f.opts.isolated.filter(|_| dims)?;
         let doc = std::ptr::from_ref(f.doc) as usize;
         if self.isolation.as_ref().is_none_or(|(stamp, d, id, _)| (*stamp, *d, *id) != (self.stamp, doc, isolated)) {
             self.isolation = Some((self.stamp, doc, isolated, f.doc.ancestry(isolated).unwrap_or_default()));
@@ -1393,10 +1397,18 @@ impl Renderer {
         Some((isolated, path))
     }
 
-    /// `draw` at [`ISOLATION_DIM`], with nothing inside dimmed again.
-    fn dimmed(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut group::Content) {
+    /// `draw` at [`RenderOptions::isolation_dim`], with nothing inside dimmed again.
+    /// Applies in both Preview and Outline modes. `blending` is given for art that blends with the art
+    /// below it, as it then does undimmed too: the box it is drawn in, or `None` for the whole canvas.
+    fn dimmed(&mut self, ctx: &mut RenderContext, f: &Frame, blending: Option<Option<Rect>>, draw: &mut group::Content) {
         let settled = std::mem::replace(&mut self.isolation_settled, true);
-        let comp = Composite { opacity: ISOLATION_DIM, ..Default::default() };
+        let opacity = f.opts.isolation_dim.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            self.isolation_settled = settled;
+            return;
+        }
+        let blending = blending.filter(|_| !f.opts.outline);
+        let comp = Composite { opacity, blends: blending.is_some(), bounds: blending.flatten(), ..Default::default() };
         self.group(ctx, f, comp, draw);
         self.isolation_settled = settled;
     }
@@ -1515,6 +1527,7 @@ impl Renderer {
                     if let ([image], None, None) = (&*rest, &fill, &stroke)
                         && let NodeKind::Image(im) = &image.kind
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
+                        && !self.is_around_isolated(f, image)
                         && !image.is_distorted_image()
                         && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
                     {
@@ -1532,7 +1545,7 @@ impl Renderer {
                     // is no [`plain_image`]. Only the pixels under its clip are taken, when nothing
                     // but the image itself draws in it.
                     let piece = rest.len() == 1 && n.warp_piece_image().is_some_and(|image| image.has_default_transparency() && only_pixels(image));
-                    self.clipped_group(ctx, f, comp, knockout && background.is_some(), &mut |r, c, fr| {
+                    self.clipped_group(ctx, f, comp, (knockout, background.is_some()), &mut |r, c, fr| {
                         if let Some(fill) = &fill {
                             r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
                         }
@@ -2002,31 +2015,69 @@ impl Renderer {
 
     /// The children of a group: as the elements of a knockout group when `knockout`.
     pub(super) fn draw_children(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], knockout: bool) {
+        let isolation = self.isolation_path(f);
         if knockout {
-            self.draw_knockout(ctx, f, children);
-        } else if let Some((_, path)) = self.isolation_path(f) {
+            match isolation {
+                Some((isolated, path)) => self.draw_knockout_around(ctx, f, children, (isolated, &path)),
+                None => self.draw_knockout(ctx, f, children),
+            }
+        } else if let Some((_, path)) = isolation {
             // Isolation mode, in a container on the way down to the isolated one: each run of
-            // members around it draws dimmed as one (#833). A run of ruler guides alone draws
-            // nothing, so it gets no dimmed pass.
-            let draws = |run: &[Arc<Node>]| run.iter().any(|c| !c.is_ruler_guide());
+            // members around it draws dimmed as one (#833).
             let mut rest = children;
             while let Some(i) = rest.iter().position(|c| path.contains(&c.id)) {
                 let (around, from) = rest.split_at(i);
-                if draws(around) {
-                    self.dimmed(ctx, f, &mut |r, c, fr| around.iter().for_each(|n| r.draw_arc(c, fr, n)));
-                }
+                self.draw_dimmed_run(ctx, f, around);
                 let Some((on_path, after)) = from.split_first() else { break };
                 self.draw_arc(ctx, f, on_path);
                 rest = after;
             }
-            if draws(rest) {
-                self.dimmed(ctx, f, &mut |r, c, fr| rest.iter().for_each(|n| r.draw_arc(c, fr, n)));
-            }
+            self.draw_dimmed_run(ctx, f, rest);
         } else {
             for c in children.iter().take_while(|_| !f.patch_rejected()) {
                 self.draw_arc(ctx, f, c);
             }
         }
+    }
+
+    /// Draw `run`, members of a container around the isolated object that follow each other, dimmed as
+    /// one. A run of ruler guides alone draws nothing, so it gets no dimmed pass.
+    fn draw_dimmed_run(&mut self, ctx: &mut RenderContext, f: &Frame, run: &[Arc<Node>]) {
+        if run.iter().all(|c| c.is_ruler_guide()) {
+            return;
+        }
+        if f.opts.isolation_dim <= 0.0 || f.opts.outline || !self.children_blend(f.symbols, run) {
+            return self.dimmed(ctx, f, None, &mut |r, c, fr| run.iter().for_each(|n| r.draw_arc(c, fr, n)));
+        }
+        // Blending art is drawn over a copy of what is below it: only what is in view, over its bounds.
+        let mut shown = run.to_vec();
+        shown.retain(|c| !self.skipped(f, c));
+        if shown.is_empty() || f.patch_rejected() {
+            return;
+        }
+        let blending = self.children_blend(f.symbols, &shown).then(|| self.offscreen_bounds_of_all(f, &shown));
+        self.dimmed(ctx, f, blending, &mut |r, c, fr| shown.iter().for_each(|n| r.draw_arc(c, fr, n)));
+    }
+
+    /// The box `nodes` are drawn offscreen in together ([`Self::offscreen_bounds_of`]).
+    fn offscreen_bounds_of_all(&mut self, f: &Frame, nodes: &[Arc<Node>]) -> Option<Rect> {
+        let mut all: Option<Rect> = None;
+        for n in nodes {
+            let bounds = self.offscreen_bounds_of(f, n)?;
+            all = Some(all.map_or(bounds, |b| b.union(bounds)));
+        }
+        all
+    }
+
+    /// Draw `part` of what a clipping path paints with `draw`, dimmed when the clipping path is art
+    /// around the isolated object.
+    pub(crate) fn dimmed_around(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, draw: &mut group::Content) {
+        if !self.is_around_isolated(f, part) {
+            return draw(self, ctx, f);
+        }
+        let part = std::slice::from_ref(part);
+        let blending = self.children_blend(f.symbols, part).then(|| self.offscreen_bounds_of_all(f, part));
+        self.dimmed(ctx, f, blending, draw);
     }
 
     /// Cull bounds of `n` (symbol instances measured by their art box from `symbols`): cached when
@@ -2214,6 +2265,11 @@ impl Renderer {
     /// draw nested knockout groups is drawn once after [`group::MAX_KNOCKOUT_PASSES`] enclosing
     /// elements drawn in passes ([`Self::knockout_once`]).
     pub(crate) fn draw_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>]) {
+        self.draw_knockout_elements(ctx, f, children, false);
+    }
+
+    /// [`Self::draw_knockout`], or with `as_shape` only the area that the elements knock out together.
+    fn draw_knockout_elements(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], as_shape: bool) {
         if f.reject_patch() {
             return;
         }
@@ -2254,7 +2310,7 @@ impl Renderer {
                 && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
             {
                 if image != run.0 {
-                    self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+                    self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1), as_shape);
                     run.0 = image;
                 }
                 if !self.layer_is_full() {
@@ -2262,7 +2318,7 @@ impl Renderer {
                 }
                 return;
             }
-            self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+            self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1), as_shape);
             // A piece over a backdrop, or given another look, reaches past its triangle too.
             let widened = self.widened_piece(f, c, None);
             let c = widened.as_ref().unwrap_or(c);
@@ -2283,6 +2339,12 @@ impl Renderer {
             // nested groups, and neither can a piece of a mesh-warped image that is erased by its
             // outline.
             let nests = !crate::node_checks::draws_only_leaves(c) && c.knocked_out_outline().is_none();
+            if as_shape {
+                self.knockout_passes += u32::from(nests);
+                self.knockout_pass(ctx, f, c, Compose::SrcOver);
+                self.knockout_passes -= u32::from(nests);
+                return;
+            }
             if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }
@@ -2292,8 +2354,74 @@ impl Renderer {
             self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
             self.knockout_passes -= u32::from(nests);
         });
-        self.draw_warp_pieces(ctx, f, outline(run.0), run.1);
+        self.draw_warp_pieces(ctx, f, outline(run.0), run.1, as_shape);
         self.backdrop = backdrop;
+    }
+
+    /// The children of a knockout group on the way down to the isolated object, whose id and ancestry
+    /// `isolation` holds: the elements on the way draw as usual, and each run of elements around them
+    /// draws dimmed as one ([`Self::draw_dimmed_knockout`]).
+    fn draw_knockout_around(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], isolation: (NodeId, &[NodeId])) {
+        if f.reject_patch() {
+            return;
+        }
+        let mut runs = vec![];
+        knockout_runs(f, children, isolation, false, &mut runs);
+        for (place, elements) in &runs {
+            if f.patch_rejected() {
+                return;
+            }
+            match place {
+                KnockoutPlace::Around => self.draw_dimmed_knockout(ctx, f, elements),
+                KnockoutPlace::OnTheWay => self.draw_knockout(ctx, f, elements),
+                KnockoutPlace::Isolated => {
+                    let settled = std::mem::replace(&mut self.isolation_settled, true);
+                    self.draw_knockout(ctx, f, elements);
+                    self.isolation_settled = settled;
+                }
+            }
+        }
+    }
+
+    /// Draw `elements` of a knockout group, which follow each other, at
+    /// [`RenderOptions::isolation_dim`]: what the group shows below them fades out where they knock it
+    /// out, and they fade in as they draw together.
+    fn draw_dimmed_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, elements: &[Arc<Node>]) {
+        if f.opts.isolation_dim <= 0.0 {
+            return;
+        }
+        let mut shown = elements.to_vec();
+        // Keep warp pieces for shared-edge detection and cull them after widening.
+        shown.retain(|c| c.extras().warp_piece || (!c.is_ruler_guide() && !self.skipped(f, c)));
+        if shown.is_empty() || f.patch_rejected() {
+            return;
+        }
+        let settled = std::mem::replace(&mut self.isolation_settled, true);
+        // What the context holds is rendered before the layers open.
+        self.render_queued(ctx);
+        let made = self.made_art();
+        self.faded_knockout(ctx, f, &shown, Compose::DestOut);
+        self.drawing_again(made, |r| r.faded_knockout(ctx, f, &shown, Compose::Plus));
+        self.isolation_settled = settled;
+    }
+
+    /// Draw `elements` of a knockout group in a layer composited with `compose` at
+    /// [`RenderOptions::isolation_dim`]: the area they knock out (`DestOut`), or the elements (`Plus`).
+    fn faded_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, elements: &[Arc<Node>], compose: Compose) {
+        let dim = f.opts.isolation_dim.clamp(0.0, 1.0);
+        let as_shape = compose == Compose::DestOut;
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, compose)), Some(dim), None, None);
+        self.nested += 1;
+        self.layer_content(ctx, f, &mut |r, c, fr| r.draw_knockout_elements(c, fr, elements, as_shape));
+        self.nested -= 1;
+        ctx.pop_layer();
+    }
+
+    /// Whether `n` is art around the isolated object, which draws dimmed, and not dimmed with the art
+    /// it is part of already.
+    fn is_around_isolated(&mut self, f: &Frame, n: &Node) -> bool {
+        self.isolation_path(f).is_some_and(|(_, path)| !path.contains(&n.id))
     }
 
     /// Draw `pieces` of one mesh-warped image ([`Self::widened_piece`]), which follow each other in a
@@ -2303,8 +2431,15 @@ impl Renderer {
     /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
     /// the area that they knock out, which reaches past an image that covers less than its pieces. The
     /// limit on made art admits or leaves out all of them, so it erases nothing under a piece that isn't
-    /// drawn.
-    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
+    /// drawn. With `as_shape`, only the area that they knock out is drawn.
+    fn draw_warp_pieces(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        outline: Option<(&BezPath, &BezPath)>,
+        mut pieces: Vec<Arc<Node>>,
+        as_shape: bool,
+    ) {
         if pieces.is_empty() || f.patch_rejected() || self.layer_is_full() {
             return;
         }
@@ -2328,7 +2463,7 @@ impl Renderer {
             ctx.push_layer(clip, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
         };
         let (shown, shape) = outline.unzip();
-        layer(ctx, shape, Compose::DestOut);
+        layer(ctx, shape, if as_shape { Compose::SrcOver } else { Compose::DestOut });
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
         // One after the other, as they are painted below: in a pixel that two pieces cover in part, one
         // path of both would erase the sum of what they cover, which is more than they paint there.
@@ -2336,6 +2471,9 @@ impl Renderer {
             ctx.fill_path(&shape.to_bezpath());
         }
         ctx.pop_layer();
+        if as_shape {
+            return;
+        }
         // The outline cuts the pieces before they are added, as a clip does in
         // [`Self::group_offscreen`].
         layer(ctx, None, Compose::Plus);
@@ -2360,6 +2498,42 @@ impl Renderer {
     /// Whether `n` is the knockout element being drawn as its shape (see [`Self::draw_knockout`]).
     pub(super) fn is_shape(&self, n: &Node) -> bool {
         self.shape_of == n as *const Node as usize
+    }
+}
+
+/// Where an element of a knockout group lies from the isolated object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KnockoutPlace {
+    /// It is the isolated object, or one of its members.
+    Isolated,
+    /// It holds the isolated object.
+    OnTheWay,
+    /// It is art around the isolated object.
+    Around,
+}
+
+/// Add the elements among `children` of a knockout group to `runs`, in paint order: each element that
+/// holds the isolated object alone, and the others that follow each other in one place together.
+/// Containers that pass the knockout through give their members, as in [`Renderer::draw_knockout`].
+/// `isolated` is the isolated object's id and its ancestry, and `inside` whether `children` are its own.
+fn knockout_runs(f: &Frame, children: &[Arc<Node>], isolated: (NodeId, &[NodeId]), inside: bool, runs: &mut Vec<(KnockoutPlace, Vec<Arc<Node>>)>) {
+    for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
+        let inside = inside || c.id == isolated.0;
+        if let Some(members) = c.children().filter(|_| c.passes_knockout_through()) {
+            knockout_runs(f, members, isolated, inside, runs);
+            continue;
+        }
+        let place = if inside {
+            KnockoutPlace::Isolated
+        } else if isolated.1.contains(&c.id) {
+            KnockoutPlace::OnTheWay
+        } else {
+            KnockoutPlace::Around
+        };
+        match runs.last_mut() {
+            Some((last, run)) if *last == place && place != KnockoutPlace::OnTheWay => run.push(c.clone()),
+            _ => runs.push((place, vec![c.clone()])),
+        }
     }
 }
 

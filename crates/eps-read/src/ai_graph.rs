@@ -1252,7 +1252,7 @@ fn series_groups(
         let stroke = stroke.flatten().map(|(paint, ..)| paint);
         let drawn = || paths.iter().map(|p| &**p);
         (inks.held(drawn(), fill.as_ref(), stroke.as_ref(), form) && inks.shared_in_file(drawn(), to_art, form)).then_some(())?;
-        gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.reopen_differently(slot, paths.iter().map(|p| &**p)));
+        gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.reopen_differently(slot, drawn(), to_art, form));
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }
     seen.iter().all(|s| *s).then_some((tags, gradient_anchoring_changes))

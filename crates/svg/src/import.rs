@@ -61,6 +61,7 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod filter_budget;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
@@ -380,8 +381,9 @@ fn import_after(
         symbol_suffixes: HashMap::new(),
         pattern_names: HashSet::new(),
         pattern_suffixes: HashMap::new(),
-        filter_metadata: fx::filter_metadata(&xml, &scan.markers),
+        filter_metadata: Arc::new(fx::filter_metadata(&xml, &scan.markers)),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
+        filter_budget: filter_budget::FilterBudget::default(),
         files,
         image_keys: HashMap::new(),
         hidden_images: BTreeMap::new(),
@@ -638,10 +640,12 @@ struct Importer {
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,
-    /// Blend modes and Inner Glow silhouette gains our export recorded, by filter ID ([`fx::filter_metadata`]).
-    filter_metadata: HashMap<String, fx::FilterMetadata>,
+    /// Blend modes and Inner Glow silhouette gains our export recorded on the filters ([`fx::filter_metadata`]).
+    filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,
+    /// What the filters that the objects made so far keep hold.
+    filter_budget: filter_budget::FilterBudget,
     /// The files `<image>` elements link to.
     files: files::Files,
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes

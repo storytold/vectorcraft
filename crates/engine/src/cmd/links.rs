@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Changed Links",
             [],
             None,
-            "{} read again the active document's linked files that changed on disk since they were last seen (size or modification time), whatever Preferences → File Handling → Update Links says; the desktop app looks every two seconds and follows that preference. Files seen for the first time are only remembered. One undo step → {updated: [ids], ask: [], modified: []}",
+            "{} read again the active document's linked files that changed on disk since they were last seen (size, modification time or content), whatever Preferences → File Handling → Update Links says; the desktop app looks every two seconds and follows that preference. A file that is not at its link's path is looked for as links.check does. Files seen for the first time are only remembered. One undo step → {updated: [ids], ask: [], modified: []}",
             has_doc,
             crate::link_watch::update_changed
         ),
@@ -215,8 +215,11 @@ struct Group {
     relatives: Option<Arc<BTreeSet<Option<String>>>>,
 }
 
-/// Links as they are stored: each path with its relative path.
-type StoredLinks = std::collections::HashSet<(String, Option<String>)>;
+/// A link as it is stored: its path and its relative path.
+pub(crate) type StoredLink = (String, Option<String>);
+
+/// Links as they are stored.
+type StoredLinks = std::collections::HashSet<StoredLink>;
 
 impl Group {
     /// The objects showing the file, their copies in the art of symbol variants after them.
@@ -279,16 +282,96 @@ pub(crate) fn has_links(d: &Document) -> bool {
     !groups(d, None).is_empty()
 }
 
-/// Every linked file of `d` with the ids of the objects showing it, wherever they are stored (for
-/// [`crate::link_watch`]): an image placed from a DCS file has its plate files of their own too,
-/// beside its file.
-pub(crate) fn linked_groups(d: &Document) -> Vec<(String, Vec<u64>)> {
-    let mut out = vec![];
-    for g in groups(d, None).into_iter().filter(|g| !g.ids.is_empty()) {
-        let ids = ids_json(&g.ids);
-        let plates: Vec<String> = g.plate_files.iter().filter_map(|f| super::place::dcs::plate_file_path(&g.link.path, &f.name)).collect();
-        out.push((g.link.path, ids.clone()));
-        out.extend(plates.into_iter().map(|p| (p, ids.clone())));
+/// A link of a document and the objects that have it, for [`crate::link_watch`] to look for its file
+/// away from the document.
+pub(crate) struct WatchedLink {
+    link: LinkInfo,
+    ids: Vec<u64>,
+    /// An image placed from a DCS file: the names of its plate files of their own.
+    plates: Vec<String>,
+}
+
+/// Every link of `d` with the ids of the objects that have it, wherever they are stored. No file is
+/// looked for.
+pub(crate) fn watched_links(d: &Document) -> Vec<WatchedLink> {
+    watched_links_of(d, None)
+}
+
+/// [`watched_links`] of objects `ids` alone, or of every object.
+pub(crate) fn watched_links_of(d: &Document, ids: Option<&[NodeId]>) -> Vec<WatchedLink> {
+    groups_by_relative(d, ids)
+        .into_iter()
+        .filter(|g| !g.ids.is_empty())
+        .map(|g| WatchedLink { ids: ids_json(&g.ids), plates: g.plate_files.into_iter().map(|f| f.name).collect(), link: g.link })
+        .collect()
+}
+
+/// A place links lead to: that of a link's file, or of a plate file beside it of an image placed from
+/// a DCS file. Two DCS files that name one plate file have a place each for it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WatchedPlace {
+    /// The link's file.
+    pub(crate) main: String,
+    /// `main`, or its plate file.
+    pub(crate) path: String,
+}
+
+impl WatchedPlace {
+    /// Whether the link's file is there now.
+    pub(crate) fn is_there(&self) -> bool {
+        file_stamp(&self.main).is_some()
+    }
+}
+
+/// A file that links lead to, where [`locate`] finds a link's file and beside it.
+#[derive(Clone)]
+pub(crate) struct WatchedFile {
+    /// Where the link's file was found, and the file to stamp: that one or a plate file beside it.
+    pub(crate) place: WatchedPlace,
+    /// The objects whose link's own path leads there.
+    pub(crate) ids: Vec<u64>,
+    /// The links that find it away from their own path, with their objects.
+    pub(crate) away: BTreeMap<StoredLink, Vec<u64>>,
+}
+
+/// The files that links lead to.
+#[derive(Default)]
+pub(crate) struct WatchedFiles {
+    /// Each file found, once.
+    pub(crate) found: Vec<WatchedFile>,
+    /// The places looked at before a link's file was found, or all of them when it was not, and the
+    /// plate files beside them.
+    pub(crate) passed: BTreeSet<WatchedPlace>,
+}
+
+/// The files `links` (of a document looking from `base`) lead to now.
+pub(crate) fn watched_files(links: &[WatchedLink], base: LinkBase) -> WatchedFiles {
+    let mut out = WatchedFiles::default();
+    let mut index: BTreeMap<WatchedPlace, usize> = BTreeMap::new();
+    // Each place is looked at once, so links that lead to one place agree on whether a file is there.
+    let mut there: BTreeMap<String, bool> = BTreeMap::new();
+    for of in links {
+        let own = fileio::document_path(&of.link.path, base.doc).ok();
+        for main in places(&of.link, base) {
+            let at_own_path = own.as_ref() == Some(&main);
+            let is_file = *there.entry(main.clone()).or_insert_with(|| file_stamp(&main).is_some());
+            let plates = of.plates.iter().filter_map(|name| super::place::dcs::plate_file_path(&main, name));
+            let files = std::iter::once(main.clone()).chain(plates).map(|path| WatchedPlace { main: main.clone(), path });
+            if !is_file {
+                out.passed.extend(files);
+                continue;
+            }
+            for place in files {
+                let i = *index.entry(place).or_insert_with_key(|place| {
+                    out.found.push(WatchedFile { place: place.clone(), ids: vec![], away: BTreeMap::new() });
+                    out.found.len() - 1
+                });
+                let Some(file) = out.found.get_mut(i) else { continue };
+                let ids = if at_own_path { &mut file.ids } else { file.away.entry((of.link.path.clone(), of.link.relative.clone())).or_default() };
+                ids.extend(&of.ids);
+            }
+            break;
+        }
     }
     out
 }
@@ -2199,6 +2282,60 @@ impl ShownInks {
             Ok(None) | Err(_) => blob,
         }
     }
+}
+
+/// `d` as a file that stores only the previews of its linked images holds it. Where linked objects
+/// show one CMYK image both through the document's profile and through the one its file embeds, each
+/// way of showing it has an image with a preview of its own: the objects that show it through the
+/// embedded profile get a copy of the image, its key with a copy number ([`matches_image_key`]).
+/// An image whose pixels `d` does not have stays as it is, and one whose previews can't both be made,
+/// such as for lack of memory, is stored whole.
+pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
+    if d.color_mode == ColorMode::Cmyk || d.images.values().all(|b| b.proxy.is_none()) {
+        return Cow::Borrowed(d);
+    }
+    let stored = with_brush_art(d);
+    // By key: whether an object shows the image through the document's profile, and through its own.
+    let mut shown: BTreeMap<&str, [bool; 2]> = BTreeMap::new();
+    stored.visit_images(|n, im| {
+        shown.entry(im.key.as_str()).or_default()[usize::from(n.extras().embedded_profile)] = true;
+    });
+    shown.retain(|_, ways| *ways == [true; 2]);
+    if shown.is_empty() {
+        return Cow::Borrowed(d);
+    }
+    let linked = stored.linked_only_images();
+    let mut out: Option<Document> = None;
+    for key in shown.into_keys().filter(|key| linked.contains(*key)) {
+        let Some(blob) = d.images.get(key).filter(|b| b.proxy.is_some() && !b.is_proxy() && shows_inks(b)) else { continue };
+        let [plain, own] =
+            [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+        if plain.proxy == own.proxy && plain.proxy.is_some() {
+            if plain.proxy != blob.proxy {
+                out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), plain);
+            }
+            continue;
+        }
+        let out = out.get_or_insert_with(|| d.clone());
+        if plain.proxy.is_none() || own.proxy.is_none() {
+            out.images.insert(key.to_owned(), ImageBlob { proxy: None, ..blob.clone() });
+            continue;
+        }
+        let Some(copy) = (2..).map(|n: u32| format!("{key} {n}")).find(|copy| !out.images.contains_key(copy)) else { continue };
+        out.images.insert(key.to_owned(), plain);
+        out.images.insert(copy.clone(), own);
+        editing_brush_art(out, |d| {
+            d.edit_nodes_where(
+                |n| matches!(&n.kind, NodeKind::Image(im) if im.key == key) && n.extras().embedded_profile,
+                |n| {
+                    if let NodeKind::Image(im) = &mut n.kind {
+                        im.key.clone_from(&copy);
+                    }
+                },
+            );
+        });
+    }
+    out.map_or(Cow::Borrowed(d), Cow::Owned)
 }
 
 /// The linked image file `bytes` (read from `path`, when there is one): a DCS file's plates, else its
@@ -4824,7 +4961,7 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
 
 /// How the new file takes the image's place this time (default: its Placement Options).
 fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
-    let Some(v) = str_param(p, "preserve") else { return Ok(None) };
+    let Some(v) = text_param(p, "preserve", command)? else { return Ok(None) };
     let preserve = Preserve::from_id(v);
     preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
 }
@@ -5463,11 +5600,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
-    let show = str_param(p, "show").unwrap_or("all");
+    let show = text_param(p, "show", C)?.unwrap_or("all");
     if !matches!(show, "all" | "missing" | "modified" | "embedded") {
         return Err(bad(C, format!("show `{show}`: all, missing, modified or embedded")));
     }
-    let sort = str_param(p, "sort");
+    let sort = text_param(p, "sort", C)?;
     if let Some(x) = sort.filter(|x| !matches!(*x, "name" | "kind" | "status" | "size")) {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }

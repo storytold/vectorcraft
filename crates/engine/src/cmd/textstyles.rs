@@ -1392,7 +1392,9 @@ fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c:
             if tints_fit && swatch.is_some_and(|w| same(&w.paint) || same(&super::gradient::unplaced(&w.paint))) {
                 return Ok(());
             }
-            g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))
+            g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))?;
+            d.source_stops(&mut g.gradient);
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -1408,7 +1410,7 @@ fn style_color(d: &Document, color: &mut vectorcraft_color::Color, swatch: Optio
         if d.swatch(name).is_none() {
             return Err(bad(c, format!("no swatch `{name}`")));
         }
-        let base = d.global_color(name).ok_or_else(|| bad(c, format!("`{name}` is a process colour: tints apply to global and spot colours")))?;
+        let base = d.ink_color(name).ok_or_else(|| bad(c, format!("`{name}` is a process colour: tints apply to global and spot colours")))?;
         *color = base.tinted(tint);
     }
     Ok(())
@@ -1495,7 +1497,7 @@ fn new_from(s: &mut Session, p: &Value, kind: Kind, copied: Option<&StyleAttrs>)
         },
     };
     let d = &s.doc()?.doc;
-    let name = match str_param(p, "name") {
+    let name = match super::text_param(p, "name", &c)? {
         Some(n) => n.trim().to_string(),
         None => new_style_name(d, kind == Kind::Para),
     };

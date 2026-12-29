@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, switch_or, text_param};
 use crate::file_access::{self, AutomationRoots};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
@@ -257,6 +257,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Repeat",
         "Resize Repeater Grids by Changing the Copy Count",
         bool
+    ),
+    p!(
+        at "Repeater panel menu",
+        "repeaterCreateMode",
+        "General",
+        "Repeat",
+        "Repeater Create Mode",
+        choice(&[("largest", "Create in Largest Object"), ("first", "Create in First Selected"), ("all", "Create from All Selected")])
     ),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
@@ -623,6 +631,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("hideStatusBarSnapping", "User Interface", "", "Hide Snapping Controls in the Status Bar", bool),
+    p!("showStatusBarTimings", "User Interface", "", "Show Render Times in the Status Bar", bool),
     p!("hidePropertiesSnapOptions", "User Interface", "", "Hide Snap Options in the Properties Panel", bool),
     p!(at "Swatches panel menu", "swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
@@ -640,6 +649,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appTitleBar", "User Interface", "", "VectorCraft Title Bar on Every Desktop", bool),
     p!("uiScaling", "User Interface", "UI Scaling", "Scale", num(0.75, 2.0, "×")),
     p!("scaleCursorWithUi", "User Interface", "UI Scaling", "Scale Cursor Proportional to UI", bool),
+    p!(at "Isolation mode bar", "isolationDimOpacity", "User Interface", "Options", "Dim Others in Isolation Mode", num(0.0, 100.0, "%")),
     // `auto` or a language code the shell registers (`zh-hant`); the shell shows it as a dropdown.
     p!("interfaceLanguage", "User Interface", "Language", "Language", text),
     p!(
@@ -1238,8 +1248,11 @@ impl Session {
         }
     }
 
-    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    /// The hyphenation exceptions changed, and with them every text object's line breaks: type is measured
+    /// again, and Repeaters fill the letters where they are now, as after a change of the fonts
+    /// ([`super::fonts::fonts_changed`]).
     fn hyphenation_changed(&mut self) {
+        super::fonts::fonts_changed();
         for st in &mut self.docs {
             st.revision += 1;
         }
@@ -1588,7 +1601,7 @@ pub fn leave_out_hidden_export_folders(prefs: &mut serde_json::Map<String, Value
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
-    match str_param(p, "key") {
+    match text_param(p, "key", "prefs.get")? {
         Some(k) if spec(k).is_some() || PREF_GROUPS.contains(&k) => Ok(all[k].clone()),
         Some(k) => Err(bad("prefs.get", format!("unknown preference `{k}`"))),
         None => Ok(json!({ "prefs": all })),
@@ -1624,8 +1637,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Sets preferences and reports warnings for the given build.
 pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
-    let mut values = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(k) = str_param(p, "key") {
+    let mut values = match super::given(p, "values") {
+        None => serde_json::Map::new(),
+        Some(values) => values.as_object().cloned().ok_or_else(|| bad("prefs.set", "`values` must be an object"))?,
+    };
+    if let Some(k) = super::text_param(p, "key", "prefs.set")? {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
     }
     if values.is_empty() {
