@@ -133,8 +133,8 @@ pub(in crate::ai_editing) struct ShapedSymbols {
     /// Those with another one, such as a Warp, which follows the art's box but not a turn, a mirror or
     /// a stretch of it, and those that show one of these or of [`Self::sized`] at any depth.
     pub(super) upright: HashSet<String>,
-    /// Those with one of either kind whose art can't be baked on its own ([`bakes_apart`]), and those that
-    /// show one of them at any depth.
+    /// Those with one of either kind in an opacity mask, or whose art can't be baked on its own
+    /// ([`bakes_apart`]), and those that show one of them at any depth.
     pub(super) kept: HashSet<String>,
 }
 
@@ -150,15 +150,20 @@ impl ShapedSymbols {
                     shown_by.entry(symbol).or_default().push(&s.name);
                 }
             });
-            // The effects in opacity masks stay live in the definition, which leaves them to the instance.
-            let (mut shaped, mut sized) = (false, false);
+            let (mut shaped, mut sized, mut masked) = (false, false, false);
             walk_drawn(&s.art, true, false, false, &mut |n, in_blend| {
+                // The masks in a symbol's art are baked in its own space, type in them too, and an instance
+                // scales the result. The effects that the definition keeps live there are read back at their
+                // size, but another app can scale them with the instance.
+                if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+                    walk_drawn(&m.art, true, false, true, &mut |n, in_blend| masked |= shaping_effects(&with_drawn_rows(n, in_blend)).0);
+                }
                 if !is_type(n) {
                     let (any, with_lengths) = shaping_effects(&with_drawn_rows(n, in_blend));
                     (shaped, sized) = (shaped || any, sized || with_lengths);
                 }
             });
-            let into = match (shaped && !bakes_apart(&s.art, doc), sized) {
+            let into = match (masked || (shaped && !bakes_apart(&s.art, doc)), sized) {
                 (true, _) => &mut found.kept,
                 (false, true) => &mut found.sized,
                 (false, false) if shaped => &mut found.upright,

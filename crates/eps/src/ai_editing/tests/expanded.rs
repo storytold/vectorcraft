@@ -475,20 +475,26 @@ fn effects_in_a_sliced_symbols_art_have_their_size() {
     }
 }
 
-/// Art with an opacity mask that has effects can't be baked where it is placed, and the save says so.
+/// Art with an opacity mask that has effects can't be baked where it is placed, and the save says so, also
+/// when nothing but the mask has any.
 #[test]
 fn effects_that_keep_their_size_in_the_symbol_warn() {
-    let warned = |xf: Affine, large: bool| {
+    let warned = |xf: Affine, large: bool, only_mask: bool| {
         let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::translate((150.0, 120.0)) * xf);
         let mut mask = square(&mut doc, Rect::new(-9.0, -9.0, 9.0, 9.0), Color::WHITE);
         mask.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 1}))];
         let art = Arc::make_mut(&mut doc.symbols[0].art);
-        Arc::make_mut(&mut art.children_mut().unwrap()[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let masked = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        if only_mask {
+            masked.appearance.effects.clear();
+        }
         let doc = if large { on_large_canvas(doc) } else { doc };
         export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_SIZE_EFFECTS)
     };
-    for large in [false, true] {
-        assert!(warned(Affine::scale(4.0), large) && !warned(Affine::IDENTITY, large), "large canvas: {large}");
+    for (large, only_mask) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("large canvas: {large}, only the mask has an effect: {only_mask}");
+        assert!(warned(Affine::scale(4.0), large, only_mask) && !warned(Affine::IDENTITY, large, only_mask), "{what}");
     }
 
     // So with a symbol that has such a mask and shows one whose art has effects.
