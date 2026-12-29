@@ -629,9 +629,15 @@ impl Node {
                 self.visual(symbols).map(|b| b.inflate(o, o))
             }
             // The live geometry effects of a clipping path can move or grow the region it clips to
-            // past its plain shape ([`crate::hit::set_clip_region`]).
+            // past its plain shape ([`crate::hit::set_clip_region`]), and the letters of clipping type can
+            // stand out of its frame or away from its path.
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                craft_geom::union_opt(self.visual(symbols), split_clipping_path(children).and_then(|(c, _)| crate::hit::reshaped_clip_box(c)))
+                let region = split_clipping_path(children).and_then(|(clip, _)| {
+                    let past = clip.letters_past_bounds(symbols);
+                    let letters = (past > 0.0).then(|| clip.geometric(symbols)).flatten().map(|b| b.inflate(past, past));
+                    craft_geom::union_opt(crate::hit::reshaped_clip_box(clip), letters)
+                });
+                craft_geom::union_opt(self.visual(symbols), region)
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the

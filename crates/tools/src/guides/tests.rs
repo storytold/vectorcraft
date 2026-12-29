@@ -2518,6 +2518,24 @@ fn assert_effect_mask_angle(lines: [Overlay; 2], outline: bool) {
     );
 }
 
+/// Smart Guides mark an edge that a letter clips only where the letter covers it. Outline view marks all
+/// of it, into the hole.
+#[test]
+fn angle_guides_follow_the_letters_of_a_mask() {
+    vectorcraft_doc::hit::set_type_region(vectorcraft_effects::clip_outline);
+    let down = Vec2::new(0.0, 20.0);
+    let (doc, _, _, [hole, ink]) = doc_masked_by_a_letter(|hole, ink| craft_geom::shapes::line(hole, ink + down));
+    let (selection, paint) = (Selection::default(), paint());
+    for outline in [false, true] {
+        let context = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+        let tested = Point::new(200.0, 400.0);
+        let (_, lines) =
+            Targets::for_angle_guides(&context, &[]).parallel_edge(&context, tested, tested + (ink + down - hole)).expect("the edge shows");
+        let Overlay::Line { a, b, .. } = lines[1] else { panic!("{lines:?}") };
+        assert_eq!(a.x.max(b.x) > hole.x - 1.0, outline, "outline={outline}: {lines:?}");
+    }
+}
+
 #[test]
 fn angle_guides_effect_masks_follow_outline_mode() {
     let doc = effect_mask_angle_fixture();

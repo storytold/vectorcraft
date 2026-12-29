@@ -1128,6 +1128,20 @@ mod tests {
         }
     }
 
+    /// In the hole of a letter that clips art, the Blend tool picks the anchor of a path below the letter.
+    #[test]
+    fn blend_picks_an_anchor_through_the_hole_of_a_letter() {
+        vectorcraft_doc::hit::set_type_region(vectorcraft_effects::clip_outline);
+        let (mut d, group, _, [hole, ink]) = doc_masked_by_a_letter(craft_geom::shapes::line);
+        let below = d.alloc_id();
+        let path = craft_geom::shapes::line(hole, hole + craft_geom::Vec2::new(0.0, 60.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(below, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let c = cx(&d, &selection, &paint);
+        assert_eq!([hole, ink].map(|p| pick(&c, p)), [Some((below, Some(Start::Object(0)))), Some((group, Some(Start::Object(1))))]);
+    }
+
     #[test]
     fn blend_tool_rejects_key_anchors_outside_an_isolated_blends_outer_mask() {
         use craft_geom::{Rect, shapes::rectangle};
