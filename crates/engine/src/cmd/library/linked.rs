@@ -98,7 +98,7 @@ impl Libraries {
     }
 
     /// Whether library `id` is kept in a file that is gone.
-    fn file_gone(&self, id: &str) -> bool {
+    pub(super) fn file_gone(&self, id: &str) -> bool {
         // The folder is the app's own, as for [`Self::write_linked`].
         self.path(id).is_some_and(|path| crate::file_access::unconfined(|| matches!(std::path::Path::new(&path).try_exists(), Ok(false))))
     }

@@ -13907,9 +13907,9 @@ file made since the libraries were read is found and added too; a linked file th
 written from the library again by the next save of the graphic; placing the graphic linked writes only the file it places.
 When another window of the app saved the graphic since the library was read, its art from there is placed; when that
 window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
-counts as not saved and has no item any more, and the next try places the graphic. The first linked placement of a graphic
+counts as not saved and has no item any more, and the next try places the graphic if the library still has it. The first linked placement of a graphic
 saves its library with everything another window changed in it. A placement that fails leaves no new file. Any change of a library that would drop
-the link of a graphic another window added or changed is an error instead: the library is read again, and the next try works. Without a library folder (the web
+the link of a graphic another window added or changed is an error instead: the library is read again, and the next try works on what it has now. Without a library folder (the web
 app, sessions without a window), when the library's file is gone (another window deleted the library), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without

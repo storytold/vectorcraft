@@ -358,15 +358,15 @@ impl Libraries {
     /// [`Self::changed_in_file`], which with `whole` also reads the library again when anything else in its
     /// file is not as it is here.
     fn take_from_file(&mut self, at: &EditedItem, whole: bool) -> Result<Vec<EditedItem>> {
-        let Some(path) = self.path(&at.library) else { return Ok(vec![]) };
+        if self.path(&at.library).is_none() {
+            return Ok(vec![]);
+        }
         let Some(file) = self.read_again(&at.library) else {
-            return match std::path::Path::new(&path).try_exists() {
-                Ok(false) => Ok(vec![]),
-                _ => Err(EngineError::Other(
-                    "the library's file can't be read, and saving would write over it: save the document to a file of its own to keep your changes"
-                        .into(),
-                )),
-            };
+            if self.file_gone(&at.library) {
+                return Ok(vec![]);
+            }
+            let why = "the library's file can't be read, and saving would write over it: save the document to a file of its own to keep your changes";
+            return Err(EngineError::Other(why.into()));
         };
         let same = file.stored(&at.item) == self.stored(at);
         if same && (!whole || self.get(&at.library) == Some(&file)) {
