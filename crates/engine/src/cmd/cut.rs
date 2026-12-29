@@ -18,7 +18,7 @@ use super::draw2::{
 };
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
-use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param, str_param};
+use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -349,7 +349,7 @@ fn crop(pd: &PathData, rule: FillRule, rect: Rect) -> Cut {
 
 fn mirror_cut(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.mirrorCut";
-    let kind = str_param(p, "axis").unwrap_or("vertical");
+    let kind = super::text_param(p, "axis", C)?.unwrap_or("vertical");
     let at = || -> Result<Point> {
         match p.get("from") {
             Some(_) => point_req(p, "from", C),
@@ -372,7 +372,7 @@ fn mirror_cut(s: &mut Session, p: &Value) -> Result<Value> {
         "free" => Axis::through(point_req(p, "from", C)?, point_req(p, "to", C)?).ok_or_else(|| bad(C, "`from` and `to` must differ"))?,
         other => return Err(bad(C, format!("unknown axis `{other}` (vertical|horizontal|free)"))),
     };
-    let sign = keep_sign(&axis, str_param(p, "keep")).map_err(|e| bad(C, e))?;
+    let sign = keep_sign(&axis, super::text_param(p, "keep", C)?).map_err(|e| bad(C, e))?;
     // Joins both halves into one shape, so the pieces of an earlier cut are united too.
     run_cut(s, C, "Mirror & Cut", &|pd, rule| mirror(pd, rule, &axis, sign).map(Some), None)
 }

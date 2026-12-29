@@ -903,14 +903,14 @@ fn the_mask_of_an_image_is_not_copied_without_room() {
 }
 
 /// A 40 × 40 px image placed at (0, 0) at one point a pixel, with id `id`.
-fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     use vectorcraft_doc::{ImageObject, NodeId};
     let im = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
 }
 
 /// [`warp_test_image`] with its top right corner moved out.
-fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
     let mut image = (*warp_test_image(id)).clone();
     let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
     image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
