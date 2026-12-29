@@ -26,6 +26,76 @@ fn duplicating_every_frame_of_a_thread_threads_the_copies() {
     assert_eq!(threads(&s), [[a, b]]);
 }
 
+/// The session and frames of [`setup`] threaded, the second frame turned, with all the type filled
+/// with one pattern placed on the page by the returned transform.
+fn patterned_thread() -> (Session, u64, u64, craft_geom::Affine) {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let tile = craft_geom::Affine::translate((40.0, 70.0));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (id, xf) in [(a, craft_geom::Affine::IDENTITY), (b, craft_geom::Affine::translate((400.0, 20.0)) * craft_geom::rotate_deg(90.0))] {
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("not text") };
+        t.xf = xf;
+        for r in &mut t.runs {
+            r.style.fill = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: xf.inverse() * tile };
+        }
+        refresh_bounds(t);
+    }
+    (s, a, b, tile)
+}
+
+/// Every character of frame `id` has the pattern where `tile` places it on the page, in one run.
+fn assert_pattern_placed(s: &Session, id: u64, tile: craft_geom::Affine, what: &str) {
+    let t = text_of(&s.doc().unwrap().doc, NodeId(id)).unwrap();
+    assert_eq!(t.runs.len(), 1, "{what}: frame {id} has one style: {:?}", t.runs);
+    let vectorcraft_color::Paint::Pattern { xf, .. } = &t.runs[0].style.fill else { panic!("{what}: {:?}", t.runs[0].style.fill) };
+    for (got, want) in (t.xf * *xf).as_coeffs().into_iter().zip(tile.as_coeffs()) {
+        assert!((got - want).abs() < 1e-6, "{what}: frame {id} places the pattern by {:?}", t.xf * *xf);
+    }
+}
+
+/// Text that an edit moves between two frames in different spaces keeps its pattern where it is on
+/// the page, into the later frame and back.
+#[test]
+fn text_that_reflows_into_a_turned_frame_keeps_its_pattern_in_place() {
+    let (mut s, a, b, tile) = patterned_thread();
+    let (first, second) = (text(&s, a), text(&s, b));
+    let added = "NEW WORDS HERE AND SOME MORE OF THEM ";
+    s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": added})).unwrap();
+    assert!(text(&s, b).len() > second.len(), "text moves to the second frame");
+    for id in [a, b] {
+        assert_pattern_placed(&s, id, tile, "typed");
+    }
+    s.execute("text.editRange", &json!({"id": a, "start": 0, "end": added.len(), "insert": ""})).unwrap();
+    assert_eq!([text(&s, a), text(&s, b)], [first, second], "text moves back");
+    for id in [a, b] {
+        assert_pattern_placed(&s, id, tile, "deleted");
+    }
+}
+
+/// Releasing a frame and breaking a thread pour the story into frames in other spaces: its patterns
+/// stay where they are on the page, and its ruby stays on its characters.
+#[test]
+fn released_and_broken_threads_keep_patterns_and_ruby_in_place() {
+    for (command, released) in [("text.thread.releaseSelection", 0), ("text.thread.releaseSelection", 1), ("text.thread.break", 1)] {
+        let (mut s, a, b, tile) = patterned_thread();
+        let story = text(&s, a) + &text(&s, b);
+        let (stays, base) = ([b, a][released], text(&s, a).len());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "reading")];
+        s.execute("select.set", &json!({"ids": [[a, b][released]]})).unwrap();
+        let params = if command == "text.thread.break" { json!({"id": b, "port": "in"}) } else { json!({}) };
+        s.execute(command, &params).unwrap();
+        let what = format!("{command} of frame {released}");
+        assert!(threads(&s).is_empty(), "{what}");
+        assert_eq!(text(&s, stays), story, "{what}");
+        assert_pattern_placed(&s, stays, tile, &what);
+        let t = text_of(&s.doc().unwrap().doc, NodeId(stays)).unwrap();
+        assert_eq!(t.ruby, [vectorcraft_doc::RubySpan::new(base, base + 1, "reading")], "{what}");
+    }
+}
+
 /// Duplicate Artboard copies the frames of a thread on the artboard as a thread of their own.
 #[test]
 fn duplicating_an_artboard_threads_its_copied_frames() {

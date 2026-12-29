@@ -1643,6 +1643,17 @@ impl TextRange {
     }
 }
 
+/// The type objects among `ids` whose whole text `range` takes (None: each of them). A graph keeps a
+/// change of a label's characters for its kind of label only when the change takes all of them.
+pub(super) fn taken_whole(range: Option<TextRange>, d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let whole = |id: &NodeId| {
+        let (Some(r), Some(NodeKind::Text(t))) = (range, d.node(*id).map(|n| &n.kind)) else { return range.is_none() };
+        let len = vectorcraft_text::edit::runs_len(&t.runs);
+        len > 0 && r.bytes(t) == (0, len)
+    };
+    ids.iter().copied().filter(whole).collect()
+}
+
 /// Paragraphs of `t` an optional range touches (None: every paragraph).
 pub(crate) fn para_span(range: Option<TextRange>, t: &TextObject) -> Option<std::ops::Range<usize>> {
     range.map(|r| r.paras(t))
@@ -1785,6 +1796,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     let mut taken = super::textedit::FamilyTaken::default();
     // Attributes the characters already have are no undo step.
     edit_if_nodes_changed(s, "Character", &ids, |d| {
+        let mut protected = HashSet::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let size = size.map(|v| local_type_value(t, v, (0.1, 1296.0), false, C)).transpose()?;
@@ -1826,6 +1838,9 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(before) = before {
                 let kept = if protect { super::textedit::protect_missing_glyphs(&before, t) } else { Vec::new() };
                 taken.add(&before.runs, t, &kept);
+                if !kept.is_empty() {
+                    protected.insert(*id);
+                }
                 // All the text: every run, the one run of empty text included. Characters that kept their font aren't the
                 // command's.
                 let styled = match range {
@@ -1858,9 +1873,14 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         // Graph labels keep a change made to all of their text through the graph being drawn again (sizes as given,
         // not in a scaled label's own units).
         let mut labels_changed = false;
-        if range.is_none() {
-            let gives_character = font.is_some()
-                || style.is_some()
+        let whole = taken_whole(range, d, &ids);
+        // Labels with characters that kept their font leave the font of their kind alone.
+        let (own_font, whole): (Vec<NodeId>, Vec<NodeId>) = whole.into_iter().partition(|id| protected.contains(id));
+        for (labels, takes_font) in [(own_font, false), (whole, true)] {
+            if labels.is_empty() {
+                continue;
+            }
+            let gives_character = (takes_font && (font.is_some() || style.is_some()))
                 || size.is_some()
                 || leading.is_some()
                 || tracking.is_some()
@@ -1870,12 +1890,14 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
             let change = |st: &mut vectorcraft_doc::CharStyle| {
-                change_font(st, font.as_deref(), style.as_deref());
+                if takes_font {
+                    change_font(st, font.as_deref(), style.as_deref());
+                }
                 if let Some(v) = size {
                     st.size = v.clamp(0.1, 1296.0);
                 }
                 if let Some(l) = leading {
-                    st.leading = l;
+                    st.leading = l.map(|l| l.clamp(0.1, 5000.0));
                 }
                 if let Some(v) = tracking {
                     st.tracking = v.clamp(-1000.0, 10000.0);
@@ -1900,10 +1922,10 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             // A command that gives character attributes keeps the style even when they equal the labels' own.
-            labels_changed = if gives_character {
-                super::graph::capture_label_styles_given(d, &ids, &change)
+            labels_changed |= if gives_character {
+                super::graph::capture_label_styles_given(d, &labels, &change)
             } else {
-                super::graph::capture_label_styles(d, &ids, &change)
+                super::graph::capture_label_styles(d, &labels, &change)
             };
         }
         Ok(((), labels_changed))

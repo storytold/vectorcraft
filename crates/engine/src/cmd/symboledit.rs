@@ -800,6 +800,8 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        // A frame of the definition has the text space of its copy on the editing layer.
+        let spaces: Vec<_> = source.iter().map(|t| t.xf).collect();
         // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
@@ -811,7 +813,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
+                .zip(super::threads::fitted_slices(&targets, &fragment, &source, (&source, &spaces)))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });

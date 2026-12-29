@@ -569,9 +569,7 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
-        let moved = crate::cmd::threads::frames_in_other_spaces(&doc);
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
-        crate::cmd::threads::keep_paint_places(&mut doc, &moved);
     }
     type_outlined(doc, warnings)
 }
@@ -630,10 +628,8 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
-        let (source, moved) =
-            if imported { (ThreadSource::Import, crate::cmd::threads::frames_in_other_spaces(doc)) } else { (ThreadSource::Native, vec![]) };
+        let source = if imported { ThreadSource::Import } else { ThreadSource::Native };
         reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, source, |_, _, _| true);
-        crate::cmd::threads::keep_paint_places(doc, &moved);
     }
 }
 
@@ -941,23 +937,45 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
     }
 }
 
-/// The frames of `thread` whose text an edit changed or cleared, as `before` has them. None when the
-/// story reads as it did: a command that puts the text a story has back pours it through the frames
-/// from the first one.
+/// The frames of `thread` whose text an edit changed or cleared, as `before` has them. A frame that
+/// the edit bound to fonts for its new text ([`in_story_fonts`]) is left out. None when the story reads
+/// as it did, also in fewer frames than its thread had: a command that puts the text a story has back
+/// pours it through the frames from the first one.
 fn edited_frames<'a>(before: &'a Document, doc: &Document, thread: &[NodeId]) -> Vec<&'a TextObject> {
     let mut edited = vec![];
     for id in thread {
         let (Some(old), Some(new)) = (crate::cmd::threads::text_of(before, *id), crate::cmd::threads::text_of(doc, *id)) else { continue };
-        if !std::ptr::eq(old, new) && old.plain_text() != new.plain_text() {
+        if std::ptr::eq(old, new) || old.plain_text() == new.plain_text() {
+            continue;
+        }
+        let bound_again = !old.file_fonts_in_use().is_empty() && !new.file_fonts_in_use().is_empty();
+        if !bound_again {
             edited.push(old);
         }
     }
     if edited.is_empty() {
         return edited;
     }
-    let was: String = thread.iter().filter_map(|id| crate::cmd::threads::text_of(before, *id)).map(TextObject::plain_text).collect();
+    let was = |frames: &[NodeId]| -> String {
+        frames.iter().filter_map(|id| crate::cmd::threads::text_of(before, *id)).map(TextObject::plain_text).collect()
+    };
     let is: String = thread.iter().filter_map(|id| crate::cmd::threads::story_part(before, doc, *id)).map(TextObject::plain_text).collect();
-    if was == is { vec![] } else { edited }
+    // Released frames, and those after a break, are no longer in the thread that holds their story.
+    let whole = || before.text_threads.iter().find(|t| t.iter().any(|id| thread.contains(id)));
+    if was(thread) == is || whole().is_some_and(|t| was(t) == is) { vec![] } else { edited }
+}
+
+/// `next`, what the frame `was` of `doc` becomes when it takes the text of `texts`, frames of its
+/// thread. Bound to the fonts `doc` carries that draw that text, chosen as in
+/// [`reflow_edited_threads`].
+pub(crate) fn in_story_fonts(doc: &Document, texts: &[&TextObject], was: &TextObject, next: TextObject) -> TextObject {
+    let mut fonts = thread_file_fonts(doc, texts);
+    choose_thread_measuring_fonts(texts, &[], &mut fonts, ThreadSource::Edit, MAX_FILE_FONTS);
+    fonts.retain(|f| f.measure.is_some());
+    if fonts.is_empty() {
+        return next;
+    }
+    fitted_in_story_fonts(doc, was, next, &fonts).unwrap_or_else(|| was.clone())
 }
 
 /// While the story flows, name each chosen subset on the runs it measures. Clear all frame
