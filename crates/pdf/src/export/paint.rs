@@ -432,7 +432,24 @@ impl Exporter<'_> {
     /// document's colour spaces, so the file carries press values.
     fn col(&mut self, c: &Color) -> krilla::color::Color {
         let c = self.page_color(c);
-        color(&c)
+        color(&self.gray_ink(c))
+    }
+
+    /// Are grays written as black ink: is the art drawn in a file whose CMYK colors are DeviceCMYK
+    /// ([`ColorOut::device_cmyk`](crate::output::ColorOut::device_cmyk))? A RIP can convert the
+    /// profile that would tag them to four inks. Opacity mask art keeps its grays, which mask by
+    /// their brightness on screen.
+    fn grays_are_ink(&self) -> bool {
+        self.out.device_cmyk() && self.image_left_out.is_none()
+    }
+
+    /// `c`, as [`Self::page_color`] gives it, or its black ink when it is a gray that is written so
+    /// ([`Self::grays_are_ink`]).
+    pub(super) fn gray_ink(&self, c: Color) -> Color {
+        match c {
+            Color::Gray { k } if self.grays_are_ink() => Color::cmyk(0.0, 0.0, 0.0, k),
+            c => c,
+        }
     }
 
     /// Color `c` as [`Self::col`] writes it, before it becomes the PDF writer's color.
@@ -2268,7 +2285,12 @@ impl Exporter<'_> {
             None
         };
         let pixels = if self.convert { self.out.pixels() } else { None };
-        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels)?;
+        let grays = only_grays(&g.gradient);
+        if grays && self.grays_are_ink() {
+            share_noise(&mut raster.rgba);
+        }
+        let keeps_rgb = self.keeps_neutral_rgb() && !grays;
+        let image = crate::images::from_rgba_in(raster.rgba, raster.width.into(), raster.height.into(), self.interpolate, pixels, keeps_rgb)?;
         let size = Size::from_wh(bounds.width() as f32, bounds.height() as f32)?;
         if clip.is_some() {
             self.warn("contour gradients have hard raster edges in PDF 1.3");
@@ -2453,12 +2475,16 @@ impl Exporter<'_> {
             }
             _ => {
                 self.warn_gradient_knocks_out();
-                let rgba: Vec<u8> = match &field {
+                let mut rgba: Vec<u8> = match &field {
                     Some((field, _)) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
+                let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
+                if !freeform && grays && self.grays_are_ink() {
+                    share_noise(&mut rgba);
+                }
                 let pixels = if self.convert { self.out.pixels() } else { None };
-                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
+                crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels, self.keeps_neutral_rgb() && !grays)
             }
         }
     }
@@ -2515,6 +2541,19 @@ impl Exporter<'_> {
         }
         g
     }
+}
+
+/// Gives every channel of `rgba`, the pixels of a gradient between grays, the dither noise of the first. The
+/// noise differs in each, which would make an image of grays that are written as black ink an RGB one.
+fn share_noise(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        (px[1], px[2]) = (px[0], px[0]);
+    }
+}
+
+/// Are all the stops of `g` that draw something colors of the Gray model?
+fn only_grays(g: &vectorcraft_color::Gradient) -> bool {
+    g.stops.iter().zip(g.drawn_stops()).all(|(s, draws)| !draws || matches!(s.color, Color::Gray { .. }))
 }
 
 /// The quantized inks of a raster gradient's CMYK or gray colors, with a byte for each plate.

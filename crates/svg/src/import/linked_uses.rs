@@ -40,16 +40,17 @@ use super::files::{self, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT, identity, is
 use super::layers::INKSCAPE;
 use super::prepass::without_sheets;
 use super::{
-    DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, MAX_ELEMENT_DEPTH, MAX_STYLES, SVG_NS, Source, Texts, circles, depth, foreign_object, links, roxmltree,
+    DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, MAX_ELEMENT_DEPTH, SVG_NS, Source, Texts, circles, depth, foreign_object, links, roxmltree, styles_room,
 };
-use crate::{ImportOptions, SvgError, fnv1a, xml_escape};
-use loops::{Graph, MAX_LINKS, MAX_STEPS, Way};
+use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
+use loops::{Graph, MAX_STEPS, Way, most_links};
 
 /// The most files on the shortest way of links from the imported SVG to an element, that element's own
 /// included. Every `<use>` of an element shows the same copy, whichever way leads to it.
 const MAX_FILE_DEPTH: usize = 4;
 
-/// The files past the limits by themselves after which no other file is read: VectorCraft's own limit.
+/// The files past the limits by themselves after which no other file is read, for each chunk of the imported SVG:
+/// VectorCraft's own limit.
 const MAX_TOO_LARGE: usize = 8;
 
 /// The attributes whose value may link to a resource by `url(#id)`.
@@ -128,7 +129,7 @@ pub(super) struct Before {
 /// What `import` makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
 /// nothing of all that art, it looks for a subset that imports ([`most_that_fit`]), trying small art first.
 /// At the default object limit it first picks a subset by the safety limits alone, then checks candidates
-/// by importing them if needed.
+/// by importing them if needed. `max_nodes` is the object limit of one chunk ([`chunks`]).
 /// `None` when there is no art to copy, none of it fits, or the SVG can't be read.
 pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, import: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
     if opts.read.is_none() || !may_link_out(svg) {
@@ -168,7 +169,7 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
         art.joined(&flat, own).filter(|joined| fits(joined)).map(|joined| (art.before.clone(), joined))
     };
     let failed = if max_nodes >= super::MAX_NODES {
-        let kept = most_that_fit(linked.clone(), MAX_FITTINGS, |kept| candidate(kept).is_some());
+        let kept = most_that_fit(linked.clone(), chunks::count(MAX_FITTINGS), |kept| candidate(kept).is_some());
         if kept.is_empty() {
             return None;
         }
@@ -182,7 +183,7 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     // An SVG that doesn't import without the art doesn't import with some of it.
     candidate(&[]).and_then(|(before, joined)| import(before, &joined))?;
     let mut fitting = None;
-    most_that_fit(linked, MAX_IMPORTS, |kept| {
+    most_that_fit(linked, chunks::count(MAX_IMPORTS), |kept| {
         if kept != failed.as_slice()
             && let Some(imported) = candidate(kept).and_then(|(before, joined)| import(before, &joined))
         {
@@ -200,11 +201,11 @@ fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)> {
     imported(svg, opts, super::MAX_NODES, |before, joined| Some((joined.to_string(), before)))
 }
 
-/// The most times art is measured to find what fits: VectorCraft's own limit.
+/// The most times art is measured to find what fits, for each chunk of the imported SVG: VectorCraft's own limit.
 const MAX_FITTINGS: usize = 16;
 
-/// The most candidates checked when the search uses full imports, after one of the SVG without the art. Each
-/// import reads the files that the art's images link to again.
+/// The most candidates checked when the search uses full imports, after one of the SVG without the art, for each
+/// chunk of the imported SVG. Each import reads the files that the art's images link to again.
 const MAX_IMPORTS: usize = 8;
 
 /// Those of `all`, which don't fit together, that pass the given check: halves are added to those kept while they fit,
@@ -810,7 +811,7 @@ impl<'o> Art<'o> {
             uses: HashMap::new(),
             circular: HashSet::new(),
             spent: Cost::default(),
-            room: MAX_STYLES,
+            room: styles_room(),
             too_large: 0,
             stopped: false,
             kept: None,
@@ -881,8 +882,8 @@ impl<'o> Art<'o> {
         let left = Cost::limits().less(self.spent);
         let read = &self.before.read;
         self.stopped
-            || read.files >= MAX_NESTED_SVG_READS
-            || read.text > MAX_NESTED_SVG_TEXT
+            || read.files >= chunks::count(MAX_NESTED_SVG_READS)
+            || read.text > chunks::most(MAX_NESTED_SVG_TEXT)
             || [left.elements, left.bytes, left.tests, left.rule_tests].contains(&0)
     }
 
@@ -951,7 +952,9 @@ impl<'o> Art<'o> {
         let (bytes, _) = read(path)?;
         let size = if is_own { bytes.len().max(self.text.len()) } else { bytes.len() };
         self.before.read.text = self.before.read.text.saturating_add(size as u64);
-        if self.before.read.text > MAX_NESTED_SVG_TEXT || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
+        // The file is in memory, and its text and elements are kept beside it.
+        let fits = chunks::fits(self.before.read.text, MAX_NESTED_SVG_TEXT, 2 * size as u64);
+        if fits.is_err() || (!is_own && vectorcraft_doc::cmyk::image_format(&bytes).is_some()) {
             return None;
         }
         let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
@@ -960,8 +963,9 @@ impl<'o> Art<'o> {
         let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
             Ok(source) => source,
             Err(e) => {
-                self.too_large += usize::from(!matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_)));
-                self.stopped |= self.too_large == MAX_TOO_LARGE;
+                // One there isn't the memory for leaves the limits to the smaller ones after it.
+                self.too_large += usize::from(!matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_) | SvgError::NoMemory));
+                self.stopped |= self.too_large >= chunks::count(MAX_TOO_LARGE);
                 return None;
             }
         };
@@ -977,10 +981,11 @@ impl<'o> Art<'o> {
         };
         let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
         let more = made.saturating_sub(size) as u64;
+        let growth = made.max(text.len()).max(svg.len()).max(flat.len()).saturating_sub(size) as u64;
+        let peak = self.before.read.text.saturating_add(growth);
         self.before.read.text = self.before.read.text.saturating_add(more);
-        if self.before.read.text > MAX_NESTED_SVG_TEXT {
-            return None;
-        }
+        let checked = self.before.read.text.max(peak.min(chunks::most(MAX_NESTED_SVG_TEXT)));
+        chunks::fits(checked, MAX_NESTED_SVG_TEXT, growth).ok()?;
         let new: Vec<String> = warnings.into_iter().filter(|w| !self.before.warnings.contains(w)).collect();
         self.before.warnings.extend(new);
         self.before.unread.extend(&unread);
@@ -1255,7 +1260,7 @@ impl<'o> Art<'o> {
             Some(file) if file == place.0 => self.original(place, own).map(|n| n.id().get_usize()),
             _ => numbers.get(&place).copied(),
         };
-        let mut graph = Graph::new(count + written.len(), MAX_LINKS);
+        let mut graph = Graph::new(count + written.len(), most_links());
         let starts: Vec<usize> = if includes_own {
             own.add_to(&mut graph);
             for OwnLink { from, to, .. } in &own.links {
@@ -1283,7 +1288,7 @@ impl<'o> Art<'o> {
                 }
             }
         }
-        let circular = graph.leading_back(&starts, MAX_STEPS)?;
+        let circular = graph.leading_back(&starts, chunks::count(MAX_STEPS))?;
         let (own_uses, copied): (HashSet<usize>, HashSet<usize>) = circular.into_iter().partition(|n| *n < count);
         Some((own_uses, copied.into_iter().filter_map(|n| written.get(n - count).copied()).collect()))
     }
@@ -1579,6 +1584,71 @@ mod tests {
         let xml = super::super::parse(&copied).unwrap();
         let found: Vec<&str> = xml.descendants().filter(|n| n.has_tag_name("a")).filter_map(link_of).collect();
         assert_eq!(found, ["icons/sheet.svg#details", "icons/help.html", "https://example.com/x", "/top.html"]);
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svg_needs_memory_for_what_it_expands_to() {
+        use vectorcraft_doc::source::with_free;
+
+        let rects = "<rect/>".repeat(64);
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><style>rect{{fill:red}}</style>{rects}</svg>"#);
+        let packed = crate::compress(&svg);
+        let read = |path: &str| Some((packed.clone(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let fits = |free| {
+            chunks::with_at_least(2, || {
+                chunks::reading("<svg/>", || {
+                    with_free(Some(free), None, || {
+                        let mut art = Art::new("", &opts);
+                        art.before.read.text = MAX_NESTED_SVG_TEXT - packed.len() as u64;
+                        art.read("/art/sheet.svg", "sheet.svg".to_string(), false).is_some()
+                    })
+                })
+            })
+        };
+        assert!(fits(u64::MAX));
+        assert!(!fits(0));
+    }
+
+    /// A linked file whose entities there isn't the memory for is left out, and the files after it are read.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svg_without_the_memory_for_it_leaves_the_others_to_be_read() {
+        use vectorcraft_doc::source::with_free;
+
+        let (big, refs) = ("x".repeat(1 << 20), "&a;".repeat(20));
+        let large = format!(r#"<!DOCTYPE svg [<!ENTITY a "{big}">]><svg xmlns="{SVG_NS}" id="{refs}"/>"#);
+        let small = format!(r#"<svg xmlns="{SVG_NS}"><rect/></svg>"#);
+        let read = |path: &str| Some((if path.contains("large") { &large } else { &small }.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let mut art = Art::new("", &opts);
+        let mut reads = |name: &str| art.read(&format!("/art/{name}"), name.to_string(), false).is_some();
+        let both = || [reads("large.svg"), reads("small.svg")];
+        assert_eq!(with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", both))), [false, true]);
+        assert_eq!((art.too_large, art.stopped), (0, false));
+    }
+
+    /// A larger drawing may link to more files that are past the limits by themselves.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn files_past_the_limits_stop_the_reading_later_in_more_chunks() {
+        use vectorcraft_doc::source::with_free;
+
+        // Each group shows the one before it ten times: ten million rectangles.
+        let uses = |n: usize| format!(r##"<use href="#g{}"/>"##, n - 1).repeat(10);
+        let groups: String = (1..=7).map(|n| format!(r##"<g id="g{n}">{}</g>"##, uses(n))).collect();
+        let bomb = format!(r#"<svg xmlns="{SVG_NS}"><rect id="g0" width="9" height="9"/>{groups}</svg>"#);
+        let read = |path: &str| Some((bomb.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let after = |count: u64, files: usize| {
+            let mut art = Art::new("", &opts);
+            let mut all = || (0..files).filter(|n| art.read(&format!("/art/{n}.svg"), format!("{n}.svg"), false).is_some()).count();
+            assert_eq!(with_free(Some(u64::MAX), None, || chunks::with_at_least(count, || chunks::reading("<svg/>", &mut all))), 0);
+            (art.too_large, art.stopped)
+        };
+        assert_eq!([after(1, MAX_TOO_LARGE - 1), after(1, MAX_TOO_LARGE)], [(MAX_TOO_LARGE - 1, false), (MAX_TOO_LARGE, true)]);
+        assert_eq!([after(2, MAX_TOO_LARGE), after(2, 2 * MAX_TOO_LARGE)], [(MAX_TOO_LARGE, false), (2 * MAX_TOO_LARGE, true)]);
     }
 
     #[test]

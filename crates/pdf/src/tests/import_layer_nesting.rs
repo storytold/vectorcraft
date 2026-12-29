@@ -191,8 +191,8 @@ fn an_empty_tag_adds_no_layer_to_a_group_with_art() {
 }
 
 /// An empty tag of a top-level group opens that group's empty layer with its own print state, whatever the
-/// content round the tag does. One of a group listed under another adds no sublayer: it opens the top-level
-/// group's layer, when that group has none yet.
+/// content round the tag does. One of a group listed under another opens an empty sublayer in the layer of
+/// that group, which opens too when it has none yet.
 #[test]
 fn a_group_without_art_opens_with_its_own_states() {
     let notes = [("Child", ""), ("Notes", "/Usage << /Print << /PrintState /OFF >> >>")];
@@ -200,13 +200,137 @@ fn a_group_without_art_opens_with_its_own_states() {
     let expected = ["0 Page 1", "1 green", "0 Notes withheld", "0 Child"].map(String::from);
     assert_eq!(open(&file(&notes, "", &content, "")), (expected.to_vec(), false));
     let content = format!("{GREEN} /OC /G1 BDC EMC");
-    let expected = ["0 Page 1", "1 green", "0 Parent hidden"].map(String::from);
+    let expected = ["0 Page 1", "1 green", "0 Parent hidden", "1 Child"].map(String::from);
     assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, &format!("/OFF [{{0}}] {NESTED}"))), (expected.to_vec(), false));
-    let expected = ["0 Page 1", "1 green", "0 Parent"].map(String::from);
+    let expected = ["0 Page 1", "1 green", "0 Parent", "1 Child"].map(String::from);
     assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, NESTED)), (expected.to_vec(), false));
     let content = format!("/OC /G0 BDC {RED} EMC /OC /G1 BDC EMC");
-    let expected = ["0 Parent", "1 red"].map(String::from);
+    let expected = ["0 Parent", "1 red", "1 Child"].map(String::from);
     assert_eq!(open(&file(&PARENT_AND_CHILD, "", &content, NESTED)), (expected.to_vec(), false));
+}
+
+/// The empty sublayers of a layer are in the order the page marks their groups, among those with art. A
+/// group that isn't marked opens when an empty one is listed under it.
+#[test]
+fn empty_sublayers_open_in_the_order_the_page_marks_them() {
+    let opened = |groups: &[(&str, &str)], extra: &str, content: &str, config: &str| open(&file(groups, extra, content, config));
+    let siblings = [("Parent", ""), ("Low", ""), ("Mid", ""), ("High", "")];
+    let order = "/Order [{0} [{3} {2} {1}]]";
+    let content = format!("/OC /G0 BDC {RED} EMC /OC /G1 BDC {GREEN} EMC /OC /G2 BDC EMC /OC /G3 BDC {BLUE} EMC");
+    let between = ["0 Parent", "1 red", "1 Low", "2 green", "1 Mid", "1 High", "2 blue"].map(String::from);
+    assert_eq!(opened(&siblings, "", &content, order), (between.to_vec(), false));
+    let content = format!("{GREEN} /OC /G1 BDC EMC /OC /G2 BDC EMC /OC /G3 BDC EMC");
+    let all_empty = ["0 Page 1", "1 green", "0 Parent", "1 Low", "1 Mid", "1 High"].map(String::from);
+    assert_eq!(opened(&siblings, "", &content, order), (all_empty.to_vec(), false));
+
+    let deeper = [("Top", ""), ("Mid", ""), ("Low", "")];
+    let content = format!("{GREEN} /OC /G2 BDC EMC");
+    let unmarked = ["0 Page 1", "1 green", "0 Top", "1 Mid", "2 Low"].map(String::from);
+    assert_eq!(opened(&deeper, "", &content, "/Order [{0} [{1} [{2}]]]"), (unmarked.to_vec(), false));
+    // It goes where the first of those listed under it is marked.
+    let branch = [("Parent", ""), ("Branch", ""), ("One", ""), ("Two", ""), ("Other", "")];
+    let content = format!("/OC /G2 BDC EMC /OC /G4 BDC {BLUE} EMC /OC /G3 BDC EMC");
+    let first_mark = ["0 Parent", "1 Branch", "2 One", "2 Two", "1 Other", "2 blue"].map(String::from);
+    assert_eq!(opened(&branch, "", &content, "/Order [{0} [{4} {1} [{3} {2}]]]"), (first_mark.to_vec(), false));
+
+    // A group after it can have two layers there: one for its art in content that doesn't print is first.
+    let twice = [("Parent", ""), ("Empty", ""), ("Child", ""), ("Notes", "/Usage << /Print << /PrintState /OFF >> >>")];
+    let content = format!("/OC /G1 BDC EMC /OC /G3 BDC /OC /G2 BDC {BLUE} EMC EMC /OC /G2 BDC {RED} EMC");
+    let below_both = ["0 Parent", "1 Empty", "1 Child withheld", "2 blue", "1 Child", "2 red", "0 Notes withheld"].map(String::from);
+    assert_eq!(opened(&twice, "", &content, "/Order [{3} {0} [{2} {1}]]"), (below_both.to_vec(), false));
+
+    // The parent's layer is a copy, which prints.
+    let withheld = [("Parent", "/Usage << /Print << /PrintState /OFF >> >>"), ("Child", "")];
+    let any = "<< /Type /OCMD /OCGs [{0} {1}] >>";
+    let content = format!("/OC /M BDC {BLUE} EMC /OC /G1 BDC EMC");
+    let in_copy = ["0 Parent", "1 blue", "1 Child"].map(String::from);
+    assert_eq!(opened(&withheld, any, &content, NESTED), (in_copy.to_vec(), false));
+}
+
+#[test]
+fn an_empty_sublayer_precedes_art_moved_out_of_a_skipped_ancestor() {
+    let groups = [("Parent", ""), ("Empty", ""), ("Hidden", ""), ("Low", ""), ("Other", "")];
+    let content = format!("/OC /G1 BDC EMC /OC /G3 BDC {RED} EMC /OC /G4 BDC {BLUE} EMC");
+    let opened = open(&file(&groups, "", &content, "/OFF [{2}] /Order [{0} [{1} {2} [{3}] {4}]]"));
+    let expected = ["0 Parent", "1 Empty", "1 Low", "2 red", "1 Hidden hidden", "1 Other", "2 blue"].map(String::from);
+    assert_eq!(opened, (expected.to_vec(), false));
+}
+
+/// A sublayer that is empty on every page is below the one that a later page marks after it, also when that
+/// page marks a group of another layer between them.
+#[test]
+fn a_later_page_places_an_empty_sublayer_among_the_others() {
+    let [parent, low, high, other] = [0, 1, 2, 3].map(|i| first_extra(2) + i);
+    let resources = format!("/Properties << /Low {low} 0 R /High {high} 0 R /Other {other} 0 R >>");
+    let page = |content: &str| PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+    let pages = [
+        page(&format!("/OC /High BDC {BLUE} EMC /OC /Other BDC EMC")),
+        page(&format!("/OC /Low BDC EMC /OC /Other BDC EMC /OC /High BDC {RED} EMC")),
+    ];
+    let groups = ["Parent", "Low", "High", "Other"].map(|name| format!("<< /Type /OCG /Name ({name}) >>"));
+    let refs = format!("{parent} 0 R {low} 0 R {high} 0 R {other} 0 R");
+    let catalog = format!("/OCProperties << /OCGs [{refs}] /D << /Order [{other} 0 R {parent} 0 R [{high} 0 R {low} 0 R]] >> >> ");
+    let bytes = pdf_with_catalog(&pages, &groups.each_ref().map(String::as_str), &catalog, None);
+    let expected = ["0 Parent", "1 Low", "1 High", "2 blue", "2 red", "0 Other"].map(String::from);
+    assert_eq!(open(&bytes), (expected.to_vec(), false));
+}
+
+/// Content that shows because of a group that is on goes to the layer of that group, whichever group its
+/// membership dictionary names first, and also when only a visibility expression names one.
+#[test]
+fn a_membership_puts_shown_content_on_the_layer_of_a_group_that_is_on() {
+    const NO_PRINT: &str = "/Usage << /Print << /PrintState /OFF >> >>";
+    let groups = [("Off", ""), ("Notes", NO_PRINT)];
+    let content = format!("{GREEN} /OC /M BDC {BLUE} EMC");
+    let opened = |member: &str| open(&file(&groups, &format!("<< /Type /OCMD {member} >>"), &content, "/OFF [{0}]"));
+    let on_notes = ["0 Page 1", "1 green", "0 Notes withheld", "1 blue"].map(String::from);
+    for member in ["/OCGs [{0} {1}]", "/VE [/Or {0} {1}]", "/OCGs {0} /VE [/And [/Not {0}] {1}]", "/VE [/Not [/Not {1}]]"] {
+        assert_eq!(opened(member), (on_notes.to_vec(), false), "{member}");
+    }
+    // A part of the expression that is false doesn't show the content, though one of its groups is on.
+    let groups = [("Off", ""), ("Notes", NO_PRINT), ("Other", "")];
+    let member = "<< /Type /OCMD /VE [/Or [/And {2} {0}] {1}] >>";
+    assert_eq!(open(&file(&groups, member, &content, "/OFF [{0}]")), (on_notes.to_vec(), false));
+    // The content shows because the group is off, so it belongs to none that is on.
+    let on_the_page = ["0 Page 1", "1 green", "1 blue"].map(String::from);
+    assert_eq!(opened("/VE [/Not {0}]"), (on_the_page.to_vec(), false));
+}
+
+/// A valid visibility expression decides which group shows the content, whichever groups `/OCGs` names.
+/// Content that shows because a group is off stays on the layer round it.
+#[test]
+fn a_membership_puts_no_content_on_the_layer_of_a_group_that_does_not_show_it() {
+    let groups = [("A", ""), ("Off", ""), ("C", "")];
+    let content = format!("{GREEN} /OC /M BDC {BLUE} EMC");
+    let on = |layer: &str| vec!["0 Page 1".to_string(), "1 green".into(), format!("0 {layer}"), "1 blue".into()];
+    let on_the_page = ["0 Page 1", "1 green", "1 blue"].map(String::from).to_vec();
+    for (member, want) in [
+        ("/OCGs [{0}] /VE [/Or [/And {0} {1}] {2}]", on("C")),
+        ("/OCGs [{0}] /VE [/Not {1}]", on_the_page.clone()),
+        ("/VE [/Or [/Not {0}] [/Not {1}]]", on_the_page.clone()),
+        ("/OCGs [{0} {1}] /P /AnyOff", on_the_page.clone()),
+        ("/OCGs [{1} {0}] /P /AnyOff", on_the_page.clone()),
+        ("/OCGs [{1}] /P /AllOff", on_the_page),
+        // A `/Not` takes one operand, so the policy decides.
+        ("/OCGs [{0}] /VE [/Not {1} {2}]", on("A")),
+    ] {
+        let opened = open(&file(&groups, &format!("<< /Type /OCMD {member} >>"), &content, "/OFF [{1}]"));
+        assert_eq!(opened.0, want, "{member}");
+    }
+}
+
+/// A group that the catalog doesn't list is on, so content that shows because of it goes to its layer.
+#[test]
+fn a_membership_puts_content_on_the_layer_of_a_group_the_catalog_does_not_list() {
+    let [off, loose, listed, member] = [0, 1, 2, 3].map(|i| first_extra(1) + i);
+    let mut objects: Vec<String> = ["Off", "Loose", "Listed"].iter().map(|name| format!("<< /Type /OCG /Name ({name}) >>")).collect();
+    objects.push(format!("<< /Type /OCMD /OCGs [{off} 0 R {loose} 0 R {listed} 0 R] >>"));
+    let resources = format!("/Properties << /M {member} 0 R >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &format!("/OC /M BDC {BLUE} EMC")) };
+    let catalog = format!("/OCProperties << /OCGs [{off} 0 R {listed} 0 R] /D << /OFF [{off} 0 R] >> >> ");
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let opened = open(&pdf_with_catalog(&[page], &objects, &catalog, None));
+    assert_eq!(opened, (["0 Loose", "1 blue"].map(String::from).to_vec(), false));
 }
 
 /// Print states follow the content like the visibility. A lock only keeps a viewer's user from changing
