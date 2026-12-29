@@ -928,8 +928,9 @@ fn a_stroke_over_a_line_with_its_own_stroke_is_in_one_group_with_it() {
         ("/ca 0.5 /CA 0.5 /TK false", one, vec![]),
         ("/ca 0.5 /CA 1", vec![own_paint("H", HALF, 1.0); 2], vec![]),
     ] {
-        // The letter is about 17 points high, and the strokes reach 1.5 points past it.
-        for step in ["16", "19"] {
+        // The letter is about 17 points high in the file and about 16 in the font that stands in for the file's.
+        // The strokes reach 1.5 points past it on each side, so they overlap at both steps with either font.
+        for step in ["15", "18"] {
             let d = with_states(&format!("/G << {state} >>"), &content(step));
             assert_eq!(type_looks(&d), want, "{state}, {step} points apart");
             assert_eq!(knocked_out(&d), groups, "{state}, {step} points apart");
