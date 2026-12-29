@@ -2052,7 +2052,7 @@ impl Imported {
 }
 
 /// [`Clipboard::shared_definition_masks`] of a clipboard with these objects and definitions.
-fn shared_definition_masks(nodes: &[Node], symbols: &[Symbol], patterns: &[PatternDef], graph_designs: &[GraphDesign]) -> usize {
+pub(super) fn shared_definition_masks(nodes: &[Node], symbols: &[Symbol], patterns: &[PatternDef], graph_designs: &[GraphDesign]) -> usize {
     let art = symbols.iter().map(|s| &s.art).chain(patterns.iter().flat_map(|p| &p.art)).chain(graph_designs.iter().map(|g| &g.art));
     let all = crate::cmd::object::shared_mask_objects(nodes.iter().chain(art.map(|a| &**a)));
     all.saturating_sub(crate::cmd::object::shared_mask_objects(nodes))

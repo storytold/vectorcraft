@@ -1403,6 +1403,33 @@ mod tests {
         assert!(s.clipboard.check_added_masks(&d, true).is_err());
     }
 
+    /// A copy read back from another app's clipboard gives each object a mask of its own, and still counts
+    /// the masks that its pattern shared, in another document and in one that lost the pattern.
+    #[test]
+    fn a_copy_that_was_read_back_counts_the_masks_its_definitions_shared() {
+        let (mut s, ..) = masked_compound(1, 10);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 3);
+        let ids: Vec<u64> = add_paths_with_the_first_mask(&mut s, 3).into_iter().chain([painted]).collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (20, 30));
+        let bytes = s.clipboard.to_private_bounded(usize::MAX).unwrap();
+        let mut read = crate::cmd::clipboard::Clipboard::from_private(&bytes).unwrap();
+        assert_eq!((read.shared_mask_objects, read.shared_definition_masks), (20, 30));
+
+        // The counts of larger masks.
+        (read.shared_mask_objects, read.shared_definition_masks) = (100_000, 100_000);
+        let d = (*s.doc().unwrap().doc).clone();
+        assert!(read.check_paste_masks(s.doc().unwrap(), 2).is_ok(), "the document has the pattern");
+        let mut st = crate::DocState::new(d, None);
+        assert!(read.check_paste_masks(&st, 1).is_ok(), "another document");
+        assert!(read.check_paste_masks(&st, 2).is_err(), "another document, on two artboards");
+        st.uid = s.doc().unwrap().uid;
+        Arc::make_mut(&mut st.doc).patterns.clear();
+        assert!(read.check_paste_masks(&st, 1).is_ok(), "without the pattern");
+        assert!(read.check_paste_masks(&st, 2).is_err(), "without the pattern, on two artboards");
+    }
+
     /// A dynamic symbol whose instances have replacements gets no art whose masks its variants would copy
     /// past the limit.
     #[test]

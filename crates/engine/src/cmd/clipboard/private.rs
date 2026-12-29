@@ -71,6 +71,9 @@ struct Side {
     /// it.
     #[serde(default)]
     shared_mask_objects: usize,
+    /// Like `shared_mask_objects`, for the symbols, patterns and graph designs.
+    #[serde(default)]
+    shared_definition_masks: usize,
     /// A new document's in a copy from a version that did not write them.
     #[serde(default)]
     source_settings: SourceSettings,
@@ -169,6 +172,7 @@ impl Clipboard {
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
             shared_mask_objects: self.shared_mask_objects,
+            shared_definition_masks: self.shared_definition_masks,
             source_settings: self.source_settings.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
         };
@@ -263,6 +267,7 @@ impl Clipboard {
             rewrapped_designs,
             source_canvas: side.source_canvas,
             shared_mask_objects: side.shared_mask_objects,
+            shared_definition_masks: side.shared_definition_masks,
             source_settings,
             read_warnings,
             ..Clipboard::default()
@@ -354,6 +359,7 @@ mod tests {
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
             shared_mask_objects: 5,
+            shared_definition_masks: 7,
             source_settings: SourceSettings {
                 color_mode: vectorcraft_doc::ColorMode::Cmyk,
                 color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },

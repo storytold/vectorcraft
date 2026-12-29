@@ -799,7 +799,9 @@ impl Clipboard {
 
     /// How many more objects `d` holds with the symbols, patterns and graph designs added because objects
     /// in their art share opacity masks. `same_doc`: `d` is the document the objects came from, which gets
-    /// only the definitions it no longer has.
+    /// only the definitions it no longer has. Once the clipboard gives each object a mask of its own, the
+    /// share of each definition is not known: all of [`Self::shared_definition_masks`] counts when one is
+    /// added.
     fn added_definition_masks(&self, d: &Document, same_doc: bool) -> usize {
         if !same_doc || self.shared_definition_masks == 0 {
             return self.shared_definition_masks;
@@ -810,7 +812,13 @@ impl Clipboard {
         let symbols = self.symbols.iter().filter(|s| !symbols.contains(s.name.as_str())).map(|s| &s.art);
         let patterns = self.patterns.iter().filter(|p| !patterns.contains(p.name.as_str())).flat_map(|p| &p.art);
         let designs = self.graph_designs.iter().filter(|g| !designs.contains(g.name.as_str())).map(|g| &g.art);
-        let art = symbols.chain(patterns).chain(designs).map(|art| &**art);
+        let art: Vec<&Node> = symbols.chain(patterns).chain(designs).map(|art| &**art).collect();
+        if art.is_empty() {
+            return 0;
+        }
+        if resources::shared_definition_masks(&self.nodes, &self.symbols, &self.patterns, &self.graph_designs) < self.shared_definition_masks {
+            return self.shared_definition_masks;
+        }
         // A mask that the objects have too is copied again for the first definition that shares it.
         super::object::shared_mask_objects(self.nodes.iter().chain(art)).saturating_sub(super::object::shared_mask_objects(&self.nodes))
     }
