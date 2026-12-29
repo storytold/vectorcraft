@@ -1307,6 +1307,32 @@ fn a_saved_export_step_plays_without_values_of_the_wrong_type() {
     assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), live);
 }
 
+/// An EPS or PDF row of a saved step whose `flattener` has the wrong type is a file of its own, as when the
+/// step was recorded. Rows with the same value, from the row or from the format's settings, are one file.
+#[test]
+fn a_flattener_of_the_wrong_type_in_a_saved_step_still_tells_two_rows_apart() {
+    let mut s = session(1);
+    for format in ["eps", "pdf"] {
+        let plain = json!({"format": format});
+        let wrong = json!({"format": format, "flattener": 5});
+        let settings = json!({format: {"flattener": 5}});
+        let object = json!({format: {"flattener": {"balance": 0}}});
+        for (step, files) in [
+            (json!({"formats": [plain, wrong]}), 2),
+            (json!({"formats": [wrong, {"format": format, "flattener": "high"}]}), 2),
+            (json!({"formats": [plain, wrong], "settings": object}), 2),
+            (json!({"formats": [wrong, wrong]}), 1),
+            (json!({"formats": [plain, wrong], "settings": settings}), 1),
+        ] {
+            assert!(matches!(s.execute("document.exportForScreens", &step), Err(EngineError::BadParams { .. })), "{step}");
+            let expected = [format!("Artboard-1.{format}"), format!("Artboard-1-2.{format}")];
+            assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), expected[..files], "{step}");
+        }
+        let live = export(&mut s, json!({"formats": [plain, plain]}));
+        assert_eq!(names(&live), [format!("Artboard-1.{format}")]);
+    }
+}
+
 /// A null among the format settings of a saved export preset leaves the document's own settings of that
 /// format as they are.
 #[test]

@@ -8,13 +8,16 @@
 //!
 //! In the code of the commands that ships, the rule reports a `bool_or` with a literal key on `p` or
 //! `params`. It also reports a `str_param` with a literal key, and a `get` with a literal key on `p` or
-//! `params` that an `and_then(Value::as_…)` reads, when the result goes to a fallback (`unwrap_or`, `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without
-//! an error. It checks explicit `None` arms (including alternatives) and otherwise checks a wildcard
-//! arm. When a `None` arm with a guard returns an error, it goes on to the arms after it. The rule follows adapters such as `map` and
-//! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns
-//! an error. It also skips a key that the same function gives to another call with the params, such
-//! as `check_numbers(p, &["size"], C)`. A `p.get("size").is_some()` does not count as such a call, and
-//! neither does a call in a function declared inside that function.
+//! `params` that an `and_then(Value::as_…)` reads, when the result goes to a fallback (`unwrap_or`,
+//! `map_or`, `is_some`, `== Some(…)`) or to a `match` that accepts `None` without an error. It
+//! reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an
+//! alternative. It goes on to the arms after it when that arm has a guard and returns an error, or when
+//! the guard holds only for a param that was left out. The rule follows adapters such as `map` and
+//! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns an
+//! error. It also skips a key that the same function gives to another call with the params, such as
+//! `check_numbers(p, &["size"], C)`. These do not count as such a call: `p.get("size").is_some()`, a
+//! call in a function declared inside that function, and another `bool_or`, `str_param` or
+//! `and_then(Value::as_…)` read that does not lead to an error.
 
 use super::flow::{Callable, Span, arguments, callables, receiver, unborrowed};
 use super::loops::shipped;
@@ -33,11 +36,22 @@ const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
 const FALLBACKS: [&str; 9] =
     ["is_none", "is_none_or", "is_some", "is_some_and", "map_or", "map_or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
 
-/// A param read by a literal key: the literal with its quotes, and the end of the fallback that takes it.
+/// A param read by a literal key: the literal with its quotes, and what becomes of a value of another type.
 struct Read {
     at: usize,
     key: Span,
-    fallback: Option<usize>,
+    outcome: Outcome,
+}
+
+/// What the code after a read does with a value of another type.
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    /// A default replaces it. The fallback ends at the index.
+    Default(usize),
+    /// It is an error, or the read still gives the value itself (`p.get("size")`).
+    Kept,
+    /// It counts as left out, and no error or default follows directly (`if let`, `let axis = str_param(p, "axis");`).
+    Dropped,
 }
 
 /// Finds command params that take a default when given a value of the wrong type.
@@ -48,12 +62,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
     let reads: Vec<Read> = calls_at(m, 0, m.len()).into_iter().filter_map(|(at, name, method)| read(file, m, at, &name, method)).collect();
-    if reads.iter().all(|read| read.fallback.is_none()) {
+    if !reads.iter().any(|read| matches!(read.outcome, Outcome::Default(_))) {
         return vec![];
     }
     let all = callables(m);
     let mut hits = vec![];
-    for (read, end) in reads.iter().filter_map(|read| Some((read, read.fallback?))) {
+    for read in &reads {
+        let Outcome::Default(end) = read.outcome else { continue };
         if checked(file, m, &all, &reads, read) {
             continue;
         }
@@ -74,7 +89,7 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
         ("bool_or", false, [params, key, _]) if is_params(m, *params) => {
             let key = literal(m, *key)?;
             let end = matching(m, skip_ws(m, at + name.len()))?;
-            return Some(Read { at, key, fallback: Some(end) });
+            return Some(Read { at, key, outcome: Outcome::Default(end) });
         }
         ("get", true, [key]) => {
             let (from, to) = receiver(m, at);
@@ -87,7 +102,7 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
     };
     let key = literal(m, key)?;
     let end = matching(m, skip_turbofish(m, skip_ws(m, at + name.len())))? + 1;
-    Some(Read { at, key, fallback: fallback(file, m, (from, end), key, typed) })
+    Some(Read { at, key, outcome: outcome(file, m, (from, end), key, typed) })
 }
 
 /// Checks for a keyword before the call, including a call with a module path.
@@ -96,51 +111,60 @@ fn follows_keyword(m: &[u8], start: usize, keyword: &[u8]) -> bool {
     m[..path].trim_ascii_end().strip_suffix(keyword).is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)))
 }
 
-/// Finds a `match` arm that accepts `None` for the param `key` without an error, using a wildcard when there is
-/// no `None` arm.
-fn default_arm(file: &File, m: &[u8], (start, end): Span, key: Span) -> Option<usize> {
+/// What the `match` on the read in `start..end` of the param `key` does with a `None`: the outcome of the first
+/// arm that takes it. `None` when the read is not matched on, or no pattern has a `None` or a `_`.
+fn matched(file: &File, m: &[u8], (start, end): Span, key: Span) -> Option<Outcome> {
     if !follows_keyword(m, start, b"match") {
         return None;
     }
     let open = skip_ws(m, end);
     let close = matching(m, open).filter(|_| m[open] == b'{')?;
-    let mut wildcard = None;
-    let mut i = open + 1;
-    while i < close {
-        if matches!(m[i], b'(' | b'[' | b'{') {
-            i = matching(m, i)?;
-        } else if (m[i] == b'_' || m[i..].starts_with(b"None")) && !is_ident(m[i - 1]) {
-            let none = m[i] != b'_';
-            let next = skip_ws(m, i + if none { 4 } else { 1 });
-            let longer = none && (m[next] == b'|' || guard(m, (next, next + 1)).is_some());
-            let arrow = if longer { match_arm_arrow(m, next + 1, close)? } else { next };
-            if m[arrow..].starts_with(b"=>") {
-                let from = skip_ws(m, arrow + 2);
-                let to = block_arm_end(m, from).unwrap_or_else(|| arm_end(m, from).min(close));
-                let body = m[from..to].trim_ascii_end();
-                let last = if body.starts_with(b"{") && matching(body, 0) == body.len().checked_sub(1) {
-                    last_statement(&body[1..body.len() - 1])
-                } else {
-                    body
-                };
-                let hit = (!returns_err(last)).then_some((from + body.len()).saturating_sub(1));
-                // An arm with a guard can still pass a `None` on to the arms after it: when it returns an error, and
-                // when its default is only for a param that was left out (`None if p.get("axis").is_none()`).
-                let guarded = (next, arrow);
-                let passes_on = if hit.is_none() { guard(m, guarded).is_some() } else { needs_left_out(file, m, guarded, key) };
-                if none && !passes_on {
-                    return hit;
-                }
-                if !none {
-                    wildcard = hit;
-                }
-                i = to;
-                continue;
+    let mut arm = skip_ws(m, open + 1);
+    while arm < close {
+        let arrow = match_arm_arrow(m, arm, close)?;
+        let guard = guard(m, (arm, arrow));
+        let from = skip_ws(m, arrow + 2);
+        let to = block_arm_end(m, from).unwrap_or_else(|| arm_end(m, from).min(close));
+        if takes_none(m, (arm, guard.map_or(arrow, |condition| condition - 2))) {
+            let body = m[from..to].trim_ascii_end();
+            let last = if body.starts_with(b"{") && matching(body, 0) == body.len().checked_sub(1) {
+                last_statement(&body[1..body.len() - 1])
+            } else {
+                body
+            };
+            let refused = returns_err(last);
+            // An arm with a guard can still pass a `None` on to the arms after it: when it returns an error, and
+            // when its default is only for a param that was left out (`None if p.get("axis").is_none()`).
+            let passes_on = if refused { guard.is_some() } else { needs_left_out(file, m, (arm, arrow), key) };
+            if !passes_on {
+                return Some(if refused { Outcome::Kept } else { Outcome::Default((from + body.len()).saturating_sub(1)) });
             }
         }
-        i += 1;
+        arm = skip_ws(m, to);
+        if m.get(arm) == Some(&b',') {
+            arm = skip_ws(m, arm + 1);
+        }
     }
-    wildcard
+    None
+}
+
+/// Whether the pattern of a `match` arm, without its guard, has a `None` or a `_` outside brackets.
+fn takes_none(m: &[u8], (from, to): Span) -> bool {
+    let mut at = from;
+    while at < to {
+        if matches!(m[at], b'(' | b'[' | b'{')
+            && let Some(close) = matching(m, at)
+        {
+            at = close + 1;
+            continue;
+        }
+        let word = m[at..to].iter().take_while(|&&c| is_ident(c)).count();
+        if matches!(&m[at..at + word], b"None" | b"_") {
+            return true;
+        }
+        at += word.max(1);
+    }
+    false
 }
 
 /// Whether the guard between a pattern and its arrow holds only when the param `key` (the literal with its
@@ -233,32 +257,50 @@ fn literal(m: &[u8], (from, to): Span) -> Option<Span> {
     quoted.then_some((from, to))
 }
 
-/// The end of the fallback that takes the value of the param `key`, read in `start..end`, after the methods that
-/// pass on a `None`. `typed`: the value is already of the type that the command reads.
-fn fallback(file: &File, m: &[u8], (start, end): Span, key: Span, mut typed: bool) -> Option<usize> {
+/// What the code does with a value of another type for the param `key`, read in `start..end`, after the methods
+/// that pass on a `None`. `typed`: the read already gives a `None` for such a value.
+fn outcome(file: &File, m: &[u8], (start, end): Span, key: Span, mut typed: bool) -> Outcome {
     let mut at = end;
     loop {
         at = skip_ws(m, at);
+        // What the read gives when nothing below knows the code after it.
+        let unknown = if typed { Outcome::Dropped } else { Outcome::Kept };
         if typed && [&b"=="[..], b"!="].iter().any(|equals| m[at..].starts_with(equals)) {
-            return Some(at + 1);
+            return Outcome::Default(at + 1);
         }
         if m.get(at) != Some(&b'.') {
-            return default_arm(file, m, (start, at), key).filter(|_| typed);
+            return match matched(file, m, (start, at), key) {
+                Some(outcome) if typed => outcome,
+                None if typed && else_returns_err(m, at) => Outcome::Kept,
+                _ => unknown,
+            };
         }
         let name = skip_ws(m, at + 1);
         let to = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
         let open = skip_turbofish(m, skip_ws(m, to));
-        let close = matching(m, open).filter(|_| m[open] == b'(')?;
-        let method = std::str::from_utf8(&m[name..to]).ok()?;
+        let Some(close) = matching(m, open).filter(|_| m[open] == b'(') else { return unknown };
+        let Ok(method) = std::str::from_utf8(&m[name..to]) else { return unknown };
         if typed && FALLBACKS.contains(&method) {
-            return (method != "is_none" || !none_returns_error(m, (start, close + 1))).then_some(close);
+            let refused = method == "is_none" && none_returns_error(m, (start, close + 1));
+            return if refused { Outcome::Kept } else { Outcome::Default(close) };
+        }
+        if typed && matches!(method, "ok_or" | "ok_or_else") {
+            return Outcome::Kept;
         }
         if !ADAPTERS.contains(&method) {
-            return None;
+            return unknown;
         }
         typed |= method == "and_then" && reads_type(file.src[open + 1..close].trim_ascii());
         at = close + 1;
     }
+}
+
+/// Whether the `else` of a `let … else` at `at` ends with an error.
+fn else_returns_err(m: &[u8], at: usize) -> bool {
+    let open = skip_ws(m, at + "else".len());
+    m[at..].starts_with(b"else")
+        && m.get(open) == Some(&b'{')
+        && matching(m, open).is_some_and(|close| returns_err(last_statement(&m[open + 1..close])))
 }
 
 /// Whether the argument of an `and_then` is `Value::as_str` or another reader of one type.
@@ -299,7 +341,8 @@ fn is_params(m: &[u8], span: Span) -> bool {
 }
 
 /// Whether the function around `read` gives the same key to another call, which can refuse the value. A
-/// function declared in it does not count: nothing says that it runs.
+/// function declared in it does not count: nothing says that it runs. Another read counts only when a value of
+/// another type is an error there, or when it gives the value itself.
 fn checked(file: &File, m: &[u8], all: &[Callable], reads: &[Read], read: &Read) -> bool {
     let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
     let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
@@ -308,7 +351,9 @@ fn checked(file: &File, m: &[u8], all: &[Callable], reads: &[Read], read: &Read)
     let nested: Vec<Span> = all.iter().filter(|c| c.scope.is_none() && start < c.span.0 && c.span.1 <= end).map(|c| c.span).collect();
     (start..end).any(|at| {
         let given = m[at] == b'"' && file.src[at..].starts_with(key) && refusing(m, at);
-        given && !nested.iter().any(|&(from, to)| from <= at && at < to) && !reads.iter().any(|other| other.key.0 == at && other.fallback.is_some())
+        given
+            && !nested.iter().any(|&(from, to)| from <= at && at < to)
+            && !reads.iter().any(|other| other.key.0 == at && other.outcome != Outcome::Kept)
     })
 }
 
@@ -365,6 +410,15 @@ mod tests {
             "    match str_param(p, \"axis\") { None if p.get(\"mode\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"axis\") { None if !p.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"axis\") { None if p.get(\"axis\").is_none() || lenient => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            // The guard is on the wildcard arm.
+            "    match str_param(p, \"axis\") {\n        Some(axis) => Ok(axis),\n        _ if lenient => Ok(\"both\"),\n        _ => Err(bad(C, \"axis\")),\n    }",
+            "    match str_param(p, \"axis\") { Some(\"x\") => Ok(x), Some(\"\") | _ if lenient => Ok(y), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { Some(axis) => Ok(axis), _ if strict => Err(bad(C, \"axis\")), _ => Ok(\"both\") }",
+            // Another read that counts the value as left out too.
+            "    let _axis = str_param(p, \"axis\");\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if let Some(axis) = str_param(p, \"axis\") { note(axis); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let Some(axis) = str_param(p, \"axis\") else { return Ok(json!({})) };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let _size = p.get(\"size\").and_then(Value::as_f64);\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
             // A function declared in the command, which nothing calls.
             "    fn check(p: &Value) -> Result<()> {\n        text_param(p, \"axis\", C)?;\n        Ok(())\n    }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             // Asking whether the param was given does not refuse another type.
@@ -402,6 +456,16 @@ mod tests {
             "    match str_param(p, \"axis\") { None if p.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"axis\") { None if (a || b) && p.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(params, \"axis\") { None if params.get(\"axis\").is_none() && a => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            // A `None` or a `_` in the guard or the body of another arm.
+            "    match str_param(p, \"axis\") {\n        Some(axis) if hint == None => Ok(axis),\n        Some(axis) => Ok(axis),\n        None => Err(bad(C, \"axis\")),\n    }",
+            "    match str_param(p, \"axis\") { Some(axis) if matches!(hint, _ if a) || None == hint => Ok(axis), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { Some(axis) => hint == None, _ => return Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { Some(_) => Ok(x), _ if p.get(\"axis\").is_none() => Ok(y), _ => Err(bad(C, \"axis\")) }",
+            // Another read that gives an error for the value.
+            "    let axis = str_param(p, \"axis\").ok_or_else(|| bad(C, \"axis\"))?;\n    let named = str_param(p, \"axis\").is_some();",
+            "    let Some(axis) = str_param(p, \"axis\") else { return Err(bad(C, \"axis\")) };\n    let named = str_param(p, \"axis\").is_some();",
+            "    if str_param(p, \"axis\").is_none() { return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    match str_param(p, \"axis\") { Some(_) => note(), _ => return Err(bad(C, \"axis\")) }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    match str_param(p, \"axis\") { None | Some(\"\") => Err(bad(C, \"axis\")), _ => Ok(x) }",
             "    match str_param(p, \"axis\") { None | Some(\"\") if strict => Err(bad(C, \"axis\")), Some(_) => Ok(x), None => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"op\") {\n        Some(o) => run(o, match hint { None => 1, Some(n) => n }),\n        None => Err(bad(C, \"missing op\")),\n    }",
