@@ -1795,22 +1795,31 @@ impl Writer<'_> {
 
     /// The box of the brush art in `n`, measured as it is drawn and spread by the raster effects of the
     /// groups it is in. A symbol instance and a brushed object with raster effects of its own get the
-    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only the
-    /// clipping path counts ([`vectorcraft_brush::reach_within`]).
+    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only what
+    /// the clipping path paints past the clip counts ([`Node::clip_paint`]). Hidden art counts only
+    /// where the options keep it ([`crate::ExportOptions::hidden_layers`]).
     fn brush_box(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+        if !(n.visible || self.opts.hidden_layers) {
+            return None;
+        }
         let brushed = vectorcraft_brush::has_brush(n);
         let own_effects = has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_raster(i.effects()));
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
             return vectorcraft_render::painted_bounds_with(symbols, n);
         }
         let own = if brushed { vectorcraft_brush::expand(self.doc, n).and_then(|art| art.visual_bounds_with(symbols)) } else { None };
-        let members = match &n.kind {
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
-            NodeKind::Compound { .. } => &[],
-            NodeKind::Repeat(r) => r.repeated(),
-            _ => n.children().map_or(&[][..], |c| &c[..]),
-        };
-        let held = members.iter().fold(own, |b, c| craft_geom::union_opt(b, self.brush_box(symbols, c)))?;
+        let with = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box(symbols, c));
+        let held = if let Some(clip) = n.clipping_path() {
+            let paint = clip.clip_paint();
+            [paint.background, paint.stroke].iter().flatten().fold(own, with)
+        } else {
+            let members = match &n.kind {
+                NodeKind::Compound { .. } => &[],
+                NodeKind::Repeat(r) => r.repeated(),
+                _ => n.children().map_or(&[][..], |c| &c[..]),
+            };
+            members.iter().fold(own, |b, c| with(b, c))
+        }?;
         let line = 72.0 / self.doc.raster_ppi();
         Some(vectorcraft_effects::raster_effects(&n.appearance.effects).iter().fold(held, |b, f| f.spread(b, line)))
     }
