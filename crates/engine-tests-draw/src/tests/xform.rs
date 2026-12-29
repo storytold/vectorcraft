@@ -2009,7 +2009,8 @@ fn mesh_envelope(d: &mut vectorcraft_doc::Document, content: Node, surface: Rect
 
 /// An envelope that draws the art of a symbol instance past its own shape takes the warp's affine
 /// approximation at the center of that art, alone, in a group and in a repeat: the art goes where a
-/// live object of a plain path in the same place goes.
+/// live object of a plain path in the same place goes. A blend of two envelopes goes where a blend of
+/// two paths goes.
 #[test]
 fn distort_maps_an_envelope_about_the_symbol_art_it_draws() {
     let drawn_box = |s: &Session, id: NodeId| {
@@ -2020,21 +2021,38 @@ fn distort_maps_an_envelope_about_the_symbol_art_it_draws() {
         let made = s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
         NodeId(made.unwrap()["id"].as_u64().unwrap())
     };
-    for place in ["alone", "in a group", "in a repeat"] {
-        let mut s = symbol_session();
-        let path = add_node(&mut s, |d| {
-            let art = shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 60.0));
-            Node::path(d.alloc_id(), art, Appearance::default_art())
-        });
-        let plain = grid(&mut s, path);
-        // The envelope's surface is the 20 pt square of the instance, so the art is drawn unchanged.
-        let enveloped = add_node(&mut s, |d| {
-            let at = Vec2::new(-150.0, -280.0);
+    // Two of what `add` puts 30 pt to each side, in a blend.
+    let blend = |s: &mut Session, add: &dyn Fn(&mut Session, Vec2) -> NodeId| {
+        let ids = [-30.0, 30.0].map(|dx| add(s, Vec2::new(dx, 0.0)).0);
+        NodeId(s.execute("object.blend.make", &json!({ "ids": ids })).unwrap()["id"].as_u64().unwrap())
+    };
+    let add_path = |s: &mut Session, by: Vec2| {
+        add_node(s, |d| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 60.0) + by), Appearance::default_art()))
+    };
+    // The envelope's surface is the 20 pt square of the instance, so the art is drawn unchanged.
+    let add_envelope = |s: &mut Session, by: Vec2| {
+        add_node(s, |d| {
+            let at = Vec2::new(-150.0, -280.0) + by;
             let content = symbol_instance(d, "Art", at);
-            let n = mesh_envelope(d, content, Rect::new(-10.0, -10.0, 10.0, 10.0) + at);
-            if place == "in a group" { Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]) } else { n }
-        });
-        let enveloped = if place == "in a repeat" { grid(&mut s, enveloped) } else { enveloped };
+            mesh_envelope(d, content, Rect::new(-10.0, -10.0, 10.0, 10.0) + at)
+        })
+    };
+    for place in ["alone", "in a group", "in a repeat", "in a blend"] {
+        let mut s = symbol_session();
+        let [plain, enveloped] = if place == "in a blend" {
+            [blend(&mut s, &add_path), blend(&mut s, &add_envelope)]
+        } else {
+            let path = add_path(&mut s, Vec2::ZERO);
+            [grid(&mut s, path), add_envelope(&mut s, Vec2::ZERO)]
+        };
+        let enveloped = match place {
+            "in a group" => {
+                let made = s.execute("object.group", &json!({ "ids": [enveloped.0] })).unwrap();
+                NodeId(made["id"].as_u64().unwrap())
+            }
+            "in a repeat" => grid(&mut s, enveloped),
+            _ => enveloped,
+        };
         assert!(close(drawn_box(&s, enveloped), drawn_box(&s, plain)), "{place}: they start in the same place");
         for id in [plain, enveloped] {
             warp_about_art(&mut s, id);
