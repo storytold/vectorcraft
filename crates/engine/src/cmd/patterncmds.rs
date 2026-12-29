@@ -367,8 +367,10 @@ struct OverlapOptions {
 /// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
 /// an existing one with what's given replaced, its other options kept. A tile given is the
 /// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits. The ruler
-/// guides in `art` are left out. `sized`: the document whose symbols give the inline graphics and
-/// symbol instances in `art` their sizes, when not `d` ([`super::inline::symbols_sized`]).
+/// guides in `art` are left out, and the artwork of the Mockups in `art` is laid on their surfaces.
+/// Art with a Mockup that can't be laid is an error. `sized` is the document whose symbols give the
+/// inline graphics and symbol instances in `art` their sizes, when it differs from `d`
+/// ([`super::inline::symbols_sized`]).
 pub(crate) fn set_pattern(
     d: &mut Document,
     name: &str,
@@ -386,6 +388,7 @@ pub(crate) fn set_pattern(
     let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().filter(|n| !n.is_ruler_guide()).map(|n| Arc::new(d.reid(n))).collect());
     for n in art.iter_mut().flatten() {
         Document::drop_ruler_guides(n);
+        super::mockup::lay_stored(n)?;
         // Art from a client holds type without its layout, which the tile's size below needs.
         super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n);
     }

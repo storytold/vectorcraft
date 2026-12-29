@@ -1874,6 +1874,11 @@ undo step:
   and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
   pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error,
   and so is a distortion of an image that can't be used or a matched point of a blend that can't be read.
+- The artwork of a Mockup is laid on its surface when a patch inserts the Mockup, sends another surface or puts another
+  envelope in it, also in opacity-mask art. A patch lays every Mockup in the art of a symbol or pattern that it sends.
+  Artwork that would reach beyond the canvas is an error, except in the art of a symbol or pattern, which has no canvas.
+  Changing only the mesh is an error for a Mockup in a layer or in opacity-mask art, but mask art accepts a mesh
+  that already fits the surface. In symbol or pattern art, the patch replaces the mesh with one that fits the surface.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
