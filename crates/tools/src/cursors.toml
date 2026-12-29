@@ -908,7 +908,7 @@ id = "SmartPen"
 group = "Drawing and editing tools"
 shown_when = ["The Smart Pen Tool (Smart Pen add-on) away from paths, where a click starts a new path. Over a path, or while a path is drawn, the tool shows the Pen's and Direct Selection's cursors for what a click there does."]
 hotspot = "The nib's tip."
-look = "The Pen nib with a four-pointed sparkle badge."
+look = "The Pen nib with a solid five-pointed star badge, which must not read as PenAdd's plus."
 
 [[cursor]]
 id = "LineSegment"
