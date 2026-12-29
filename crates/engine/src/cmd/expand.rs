@@ -1238,7 +1238,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         }
         fill_inks = noting_inks(|| _ = with_dropped(|| expand_gradient_fills(s, to, &mut fill_effects))).1;
         let held = super::intertwine::refused_under(&s.doc()?.doc, &selected_roots(s)?);
-        let _ = with_dropped(|| expand_pattern_fills(s, &mut fill_effects));
+        let tile_inks = noting_inks(|| _ = with_dropped(|| expand_pattern_fills(s, &mut fill_effects))).1;
+        fill_inks = fill_inks.and(tile_inks);
         brought.extend(super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &held));
     }
     let fills_left = fill_effects.left;
@@ -1287,8 +1288,9 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     for note in &passes.warnings {
         append_warning(&mut reply, note);
     }
-    let inks = InkNotes { lost: stroke_inks.lost || fill_inks.lost, shifted: stroke_inks.shifted || fill_inks.shifted };
-    for note in inks.warnings() {
+    // Expand Appearance can have given the same warning.
+    let said = reply["warning"].as_str().unwrap_or_default().to_string();
+    for note in stroke_inks.and(fill_inks).warnings().filter(|note| !said.contains(note)) {
         append_warning(&mut reply, note);
     }
     own_paint::report_left(&mut reply, &left_live);

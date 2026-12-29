@@ -32,6 +32,7 @@ use super::compose::{
 };
 use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
+use super::gradient_inks::{InkNotes, in_one_set, noting_inks};
 use super::options::FlattenOptions;
 use super::place::{Fit, Places};
 use super::reach::{ClipReach, MAX_LINES, beside};
@@ -5359,6 +5360,7 @@ fn flatten_expanded_with(
     notes.note_live(&d, &applied.live, note_regions);
     notes.live_anywhere |= !applied.unoutlined_clipping_text.is_empty();
     notes.unoutlined_clipping_text = applied.unoutlined_clipping_text.iter().any(|id| live_art_shows(&d, *id, note_regions));
+    notes.spots |= applied.inks.lost;
     notes.nested = applied.nested;
     notes.nested_anywhere = applied.nested_anywhere;
     if o.no_transparency.is_some() {
@@ -6503,6 +6505,8 @@ pub struct Applied {
     pub painted_over: bool,
     /// Whether a limit on work or outlines removes text wrap options from the new art.
     pub wrap_dropped: bool,
+    /// What outlining the strokes with a gradient along or across them changed about its inks.
+    pub inks: InkNotes,
     /// What was done to art of the opened files that nested too deep, each once.
     pub(super) nested: Vec<String>,
     /// A file's art nested too deep, even if the file does not draw on the pages.
@@ -6513,11 +6517,17 @@ pub struct Applied {
 
 impl Applied {
     /// The warnings for the files that an outline option looks into, for the clipping type that it leaves as
-    /// type, and for the paint of a group around the outlines.
+    /// type, for the paint of a group around the outlines, and for the inks of outlined strokes.
     pub fn left_warnings(self) -> Vec<String> {
         let clipping_text = (!self.unoutlined_clipping_text.is_empty()).then(|| UNOUTLINED_CLIPPING_TEXT.to_owned());
         let painted_over = self.painted_over.then(|| PAINTED_OVER.to_owned());
-        self.nested.into_iter().chain(unread_warning(self.unread)).chain(clipping_text).chain(painted_over).collect()
+        self.nested
+            .into_iter()
+            .chain(unread_warning(self.unread))
+            .chain(clipping_text)
+            .chain(painted_over)
+            .chain(self.inks.warnings().map(str::to_owned))
+            .collect()
     }
 }
 
@@ -6932,7 +6942,8 @@ fn outline_kept(
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
+                let ((outlined, incomplete), inks) =
+                    noting_inks(|| noting_incomplete(o, || in_one_set(|| try_outline_strokes_with_retry(d, brushes, l))));
                 let outlined = match outlined {
                     // The outlines take the place of the shape and its geometry effects.
                     Ok((Some(_), _)) if incomplete && region_unpainted(d, l.id) => continue,
@@ -6942,6 +6953,7 @@ fn outline_kept(
                 match outlined {
                     Ok((Some(mut new), _)) => {
                         applied.wrap_dropped |= new.take_text_wrap(l);
+                        applied.inks = applied.inks.and(inks);
                         put(d, l.id, new, &mut root)?;
                     }
                     Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),

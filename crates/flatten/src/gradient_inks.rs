@@ -513,6 +513,7 @@ pub struct InkNotes {
 
 thread_local! {
     static NOTES: Cell<Option<InkNotes>> = const { Cell::new(None) };
+    static ONE_SET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` and gives with its result what the gradients expanded in it changed about their inks
@@ -532,7 +533,7 @@ pub fn noting_inks<T>(f: impl FnOnce() -> T) -> (T, InkNotes) {
 /// Adds `notes` to those of the innermost [`noting_inks`] around the call.
 pub fn note_inks(notes: InkNotes) {
     if let Some(noted) = NOTES.get() {
-        NOTES.set(Some(InkNotes { lost: noted.lost || notes.lost, shifted: noted.shifted || notes.shifted }));
+        NOTES.set(Some(noted.and(notes)));
     }
 }
 
@@ -541,7 +542,39 @@ pub fn note_unlinked(d: &Document, g: &Gradient) {
     note_inks(InkNotes { lost: links_to_plate(d, g), shifted: false });
 }
 
+/// Runs `f` with the strokes it outlines as art that isn't see-through where they are opaque: a gradient
+/// along or across a stroke becomes one set of meshes in the colors it shows ([`shown_colors`]), not parts
+/// that multiply. Flattening asks for it, since nothing flattens the outlines it leaves.
+pub fn in_one_set<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ONE_SET.set(self.0);
+        }
+    }
+    let _outer = Restore(ONE_SET.replace(true));
+    f()
+}
+
+/// Whether [`in_one_set`] is around the call.
+pub fn is_in_one_set() -> bool {
+    ONE_SET.get()
+}
+
+/// Gradient `g` in the colors that the canvas of `d` shows, two inks printed over each other included,
+/// without links to swatches.
+pub fn shown_colors(d: &Document, g: &Gradient) -> Gradient {
+    let mixed = shown_gradient(d, g);
+    let g = mixed.as_ref().unwrap_or(g);
+    on_planes(d, g, &doc_cms(d)).as_ref().unwrap_or(g).without_links()
+}
+
 impl InkNotes {
+    /// These notes and `other`.
+    pub fn and(self, other: InkNotes) -> InkNotes {
+        InkNotes { lost: self.lost || other.lost, shifted: self.shifted || other.shifted }
+    }
+
     /// The warnings, in order.
     pub fn warnings(self) -> impl Iterator<Item = &'static str> {
         [(self.lost, SPOTS_TO_PROCESS), (self.shifted, MIXES_SHIFTED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text)

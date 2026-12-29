@@ -15,7 +15,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy};
-use crate::gradient_inks::{InkLayers, InkNotes, InkParts, ink_layers, note_inks, note_unlinked, settle_links, stacked};
+use crate::gradient_inks::{InkLayers, InkNotes, InkParts, ink_layers, is_in_one_set, note_inks, note_unlinked, settle_links, shown_colors, stacked};
 use crate::wraps::note_dropped;
 
 /// Paint identity carried through a Pathfinder operation.
@@ -214,7 +214,7 @@ pub fn stroke_brush<'a>(
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
 /// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
-/// like the outline). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
+/// like the outline, with each spot ink in a part of its own unless [`crate::gradient_inks::in_one_set`]). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
 pub fn outlined_stroke(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
@@ -260,7 +260,8 @@ pub fn outlined_stroke(
             }
             made
         };
-        let art = match ink_layers(d, &g.gradient, InkParts::Apart) {
+        let layers = ink_layers(d, &g.gradient, InkParts::Apart);
+        let art = match layers.filter(|l| !is_in_one_set() || (l.layers.len() == 1 && l.opacity.is_none())) {
             Some(InkLayers { layers, opacity: None, shifted }) if layers.len() == 1 => {
                 note_inks(InkNotes { lost: false, shifted });
                 meshes(d, &layers[0])
@@ -277,7 +278,8 @@ pub fn outlined_stroke(
             }
             None => {
                 note_unlinked(d, &g.gradient);
-                meshes(d, &g.gradient.without_links())
+                let colors = if is_in_one_set() { shown_colors(d, &g.gradient) } else { g.gradient.without_links() };
+                meshes(d, &colors)
             }
         };
         let children = std::iter::once(clip).chain(art).map(Arc::new).collect();

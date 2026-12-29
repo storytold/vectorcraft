@@ -16263,7 +16263,9 @@ one of the same inks, the upper part adds its ink to that below, where the gradi
 hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
 look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of an ink that fades on screen in other colors, such as a Lab ink. Spot colors in a freeform gradient, in a gradient mixed around the hue
 wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
-the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. PDF/X-1a and EPS files flatten the
+the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
+Flatten Transparency and exports that flatten make one opaque set of meshes of such a stroke instead of parts that multiply: two inks, or an
+ink and process colors, become process colors there, with a warning. PDF/X-1a and EPS files flatten the
 multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like

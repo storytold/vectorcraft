@@ -5,6 +5,7 @@ use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
 use super::apply::{clear_transparency, expand_transparent_tile_images};
+use super::gradient_inks::in_one_set;
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PathData, PlacedDocument,
@@ -1185,7 +1186,7 @@ impl Scratch {
                     self.report(n, output, EngineError::Other(crate::outline::OUTLINE_TOO_COMPLEX.into()));
                     None
                 } else {
-                    match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                    match in_one_set(|| try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n)) {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {

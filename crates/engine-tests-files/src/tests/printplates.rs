@@ -1001,16 +1001,22 @@ fn an_expanded_gradient_prints_on_its_own_plates() {
     }
 }
 
+/// A selected line with a 120 pt stroke whose gradient of `stops` runs `along` or `across` it.
+fn gradient_stroke(s: &mut Session, mode: &str, stops: Value) -> u64 {
+    let id = run(s, "path.create", json!({"d": "M20 100H180"}))["id"].as_u64().unwrap();
+    run(s, "paint.setFill", json!({"none": true}));
+    run(s, "paint.setStroke", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    run(s, "stroke.set", json!({"weight": 120}));
+    run(s, "paint.editGradient", json!({"ids": [id], "stroke": true, "strokeMode": mode}));
+    id
+}
+
 /// So do the meshes of a gradient that runs along or across a stroke.
 #[test]
 fn an_outlined_stroke_gradient_prints_on_its_own_plates() {
     for mode in ["along", "across"] {
         let mut s = two_inks("rgb");
-        let id = run(&mut s, "path.create", json!({"d": "M20 100H180"}))["id"].as_u64().unwrap();
-        run(&mut s, "paint.setFill", json!({"none": true}));
-        run(&mut s, "paint.setStroke", json!({"gradient": {"kind": "linear", "stops": red_to(json!({"offset": 1, "swatch": "Blue Ink"}))}}));
-        run(&mut s, "stroke.set", json!({"weight": 120}));
-        run(&mut s, "paint.editGradient", json!({"ids": [id], "stroke": true, "strokeMode": mode}));
+        gradient_stroke(&mut s, mode, red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
         check_expanded(&mut s, mode, ("object.path.outlineStroke", json!({})), 6);
     }
 }
@@ -1045,6 +1051,61 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
         let (command, p) = if to == "along" { ("object.path.outlineStroke", json!({})) } else { ("object.expand", json!({"gradient": to})) };
         let reply = run(&mut s, command, p);
         assert!(reply["warning"].as_str().is_some_and(|w| w.contains(want)), "{gradient}: {reply}");
+    }
+    // Flatten Transparency outlines strokes too, and so does Expand Appearance with a brush that is missing.
+    for (command, p, want) in [
+        ("object.flattenTransparency", json!({"strokesToOutlines": true}), "became process colors"),
+        ("effect.expandAppearance", json!({}), "look a little different"),
+    ] {
+        let mut s = two_inks("rgb");
+        let id = gradient_stroke(&mut s, "along", red_to(process.clone()));
+        if command == "effect.expandAppearance" {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            for item in &mut doc.node_mut(NodeId(id)).unwrap().appearance.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = Some("Missing".into());
+                }
+            }
+        }
+        let reply = run(&mut s, command, p);
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains(want)), "{command}: {reply}");
+    }
+}
+
+/// Flatten Transparency leaves an opaque stroke with two inks along it as it is, and makes opaque meshes in
+/// its colors with Convert All Strokes to Outlines, as a PDF file without transparency does.
+#[test]
+fn a_flattened_gradient_stroke_becomes_opaque_meshes_in_its_colors() {
+    let drawn = |doc: &Document| {
+        let origin = doc.artboards[0].rect.origin();
+        Renderer::new().render_region(doc, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true)
+    };
+    for mode in ["rgb", "cmyk"] {
+        let mut s = two_inks(mode);
+        let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.flattenTransparency", json!({}));
+        assert!(matches!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind, NodeKind::Path { .. }), "{mode}: the opaque stroke stays");
+        let before = drawn(&s.doc().unwrap().doc);
+        let settings = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
+        let file = run(&mut s, "document.exportPdf", settings);
+        let file = vectorcraft_format::base64_decode(file["dataBase64"].as_str().unwrap()).unwrap();
+        let file = crate::cmd::fileio::page_document(&file, 0, &Default::default()).unwrap().0;
+        run(&mut s, "object.flattenTransparency", json!({"ids": [id], "strokesToOutlines": true}));
+        let flat = Document::clone(&s.doc().unwrap().doc);
+        for (what, doc) in [("the command", flat), ("the file", file)] {
+            for layer in &doc.layers {
+                layer.walk(&mut |n| {
+                    let plain = n.blend == vectorcraft_color::BlendMode::Normal && n.opacity >= 1.0 && n.extras().mask.is_none();
+                    assert!(plain && !matches!(n.kind, NodeKind::Image(_)), "{mode}, {what}: {n:?}");
+                });
+            }
+            let after = drawn(&doc);
+            for x in [30, 60, 99, 110, 140, 170] {
+                let (a, b) = (before.pixel(x, 100), after.pixel(x, 100));
+                let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(off <= 8, "{mode}, {what} at {x}: {b:?}, not {a:?}");
+            }
+        }
     }
 }
 
