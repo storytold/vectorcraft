@@ -1976,6 +1976,18 @@ fn ui_dock_moves_before_a_tab_with_an_uppercase_center_zone() {
     assert!(mates(&h.layout(), "stroke").windows(2).any(|tabs| tabs == ["swatches", "layers"]));
 }
 
+/// A center move with a null `before` puts the panel where the move without `before` puts it.
+#[test]
+fn ui_dock_treats_a_null_before_as_omitted_for_center_moves() {
+    let mut omitted = Harness::new();
+    let mut explicit_null = Harness::new();
+    let mut params = json!({"operation": "move", "panel": "swatches", "target": "layers", "zone": "center"});
+    omitted.app.run("ui.dock", params.clone()).unwrap();
+    params["before"] = Value::Null;
+    explicit_null.app.run("ui.dock", params).unwrap();
+    assert_eq!(explicit_null.layout(), omitted.layout());
+}
+
 /// A custom toolbar strip cannot reopen after its group shrinks to one tool.
 #[test]
 fn window_panel_float_refuses_a_custom_toolbar_strip_with_one_tool() {

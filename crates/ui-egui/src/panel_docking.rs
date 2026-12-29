@@ -927,7 +927,7 @@ fn move_zone(params: &Value) -> Result<&str, String> {
         None | Some(Value::Null) => "center",
         Some(zone) => zone.as_str().ok_or_else(|| format!("zone must be a string, not `{zone}`"))?,
     };
-    if params.get("before").is_some() && (zone.eq_ignore_ascii_case("center") || zone.eq_ignore_ascii_case("tab")) {
+    if zone.eq_ignore_ascii_case("tab") || (zone.eq_ignore_ascii_case("center") && params.get("before").is_some_and(|value| !value.is_null())) {
         return Ok("tab");
     }
     Ok(zone)
