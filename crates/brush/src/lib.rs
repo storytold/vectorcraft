@@ -2392,6 +2392,7 @@ fn stroke_pieces_at(
         if overprints && plate.replaces_ink() {
             for piece in &mut out {
                 mark_brush_overprints(piece);
+                use_overprinting_files(piece, plate);
             }
         } else if overprints {
             // Classify the generated paints while they still carry their source inks. Once
@@ -2432,7 +2433,7 @@ fn materialize_brush_symbols(
     }
     if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
         // Pattern overrides inherit the overprint of the paint they replace.
-        && (all || vectorcraft_doc::swatches::override_paints(n).any(|p| matches!(p, Paint::Pattern { .. })))
+        && (all || plate.repaints_with_pattern(n))
         && let Some(source) = plate.source_symbol_art(symbol)
     {
         let map = doc.symbol_slice_map(symbol, *xf);
@@ -2494,8 +2495,30 @@ fn brush_paint_items(n: &mut Node) -> impl Iterator<Item = &mut AppearanceItem> 
 }
 
 /// Make the art `n` of a stroke's brush ([`stroke_pieces`]) overprint as an overprinting stroke does:
-/// its fills and strokes in Normal mode, colorized images and type.
+/// its fills and strokes in Normal mode, colorized images and type. The art of a placed file is not in
+/// `n`: a plate has a copy of the file for it ([`vectorcraft_doc::BrushPlate::overprinting_file`]).
 pub fn mark_brush_overprints(n: &mut Node) {
+    mark_own_overprints(n);
+    for child in n.children_mut().into_iter().flatten() {
+        mark_brush_overprints(Arc::make_mut(child));
+    }
+}
+
+/// Place the copies whose art overprints ([`vectorcraft_doc::BrushPlate::overprinting_file`]) of the files
+/// placed in `n`, the art of an overprinting stroke's brush.
+fn use_overprinting_files(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
+    if let NodeKind::PlacedDocument(placed) = &mut n.kind
+        && let Some(copy) = plate.overprinting_file(&placed.key)
+    {
+        placed.key = copy.to_owned();
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        use_overprinting_files(Arc::make_mut(child), plate);
+    }
+}
+
+/// [`mark_brush_overprints`] for `n` alone, without the objects in it.
+pub fn mark_own_overprints(n: &mut Node) {
     for item in brush_paint_items(n) {
         if item.blend() == BlendMode::Normal {
             *item.overprint_mut() = true;
@@ -2509,9 +2532,6 @@ pub fn mark_brush_overprints(n: &mut Node) {
             run.style.overprint_fill = true;
             run.style.overprint_stroke = true;
         }
-    }
-    for child in n.children_mut().into_iter().flatten() {
-        mark_brush_overprints(Arc::make_mut(child));
     }
 }
 

@@ -12612,8 +12612,8 @@ mix into other inks than those of its points (cyan and gray, for example), the p
 A mesh inside an envelope is written as such pieces too, also when it is opaque. Inside a blend, a repeat, or an envelope
 with other objects, the pieces of a mesh of process colors name every process ink, with a warning if that knocks out an ink.
 A fill or stroke with a blend mode other than Normal blends and does not overprint. Gradients
-with colors that are written in RGB or Lab, gradients in grays alone in an RGB document, contour gradients, ones mixed
-around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that
+with colors that are written in RGB or Lab, gradients in grays alone in an RGB document (unless its colors are converted
+to a CMYK destination and written without profiles), contour gradients, ones mixed around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that
 ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as
 images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of
 an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
@@ -24102,7 +24102,9 @@ so see-through spot art stays on the plate of its ink. A preset with `preserveOv
 the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
 
 With Preserve Overprints, EPS export and composite PostScript printing apply a brush stroke's overprint to the
-paints and colorized images in its brush art. PostScript separations warn when
+paints and colorized images in its brush art. PostScript separations do too, also in the art of a placed file that the
+brush stamps; other placements of that file keep their own settings. They warn when symbols in such a file, or symbol
+instances with a pattern of their own, hold too many objects to overprint, and when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels
 for colorized brush tips and brush opacity masks when the same image also prints as artwork.
 

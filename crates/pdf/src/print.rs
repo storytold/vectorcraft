@@ -1225,6 +1225,13 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
         && let Some((copied, names)) = tiles::overprinting_tiles(&job.doc)
     {
         job.doc = Cow::Owned(copied);
+        if names.limited {
+            job.warnings.push(tiles::SYMBOLS_KNOCK_OUT.into());
+        }
+        let distortion = vectorcraft_effects::REPEATER_UNDISTORTED;
+        if names.undistorted && !job.warnings.iter().any(|w| w == distortion) {
+            job.warnings.push(distortion.into());
+        }
         overprinting_tiles = names;
     }
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
@@ -2250,5 +2257,44 @@ mod repeater_review_tests {
         shape.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
         *tiled.node_mut(NodeId(910)).unwrap() = shape;
         assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 1, "the pattern's Repeater prints undistorted");
+    }
+
+    #[test]
+    fn postscript_separations_warn_of_a_distorted_repeater_in_an_overprinting_tile() {
+        use craft_geom::{Affine, shapes};
+        use vectorcraft_doc::repeater::BoundaryDistortion;
+        use vectorcraft_doc::{Appearance, Effect, PatternDef, RepeatKind, RepeatSpec, Symbol};
+        use vectorcraft_effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut square = |size| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let (art, boundary) = (square(10.0), square(50.0));
+        doc.symbols.push(Symbol { name: "Square".into(), art, dynamic: false });
+        let instance = Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY }));
+        let mut spec = RepeatSpec::repeater(vec![instance], boundary);
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+        grid.distorted = true;
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true }];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        let repeater = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(spec)));
+        doc.patterns.push(PatternDef::new("Tile", vec![repeater]));
+        let mut look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), vectorcraft_color::Paint::None, 0.0);
+        look.fill_mut().unwrap().overprint = true;
+        let painted = Node::path(doc.alloc_id(), shapes::rectangle(doc.artboards[0].rect), look);
+        doc.insert(doc.default_layer(), 0, painted).unwrap();
+
+        let mut opts = PrintOptions { postscript: true, ..Default::default() };
+        opts.settings.output.mode = OutputMode::Separations;
+        let count_warning = |warnings: &[String]| warnings.iter().filter(|w| *w == REPEATER_UNDISTORTED).count();
+        with_repeater_allowance(0, || {
+            let job = Job::new(&doc, &opts.settings, true).unwrap();
+            assert!(matches!(job.doc.pattern("Tile").unwrap().art[0].kind, NodeKind::Repeat(_)));
+            assert_eq!(count_warning(&job.warnings), 0);
+
+            let plan = plan(&doc, &opts).unwrap();
+            let art = &plan.doc.pattern("Tile.overprint").unwrap().art[0];
+            assert!(matches!(art.kind, NodeKind::Group { .. }));
+            assert_eq!(count_warning(&plan.warnings), 1);
+        });
     }
 }

@@ -145,7 +145,7 @@ pub mod variables;
 pub mod xml_id;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// `skip_serializing_if` predicates: fields equal to their serde default are not written.
 pub(crate) mod skip;
@@ -269,12 +269,17 @@ pub struct BrushPlate {
     postscript: bool,
     /// Made by [`Self::drawn`].
     drawn: bool,
+    /// The keys of the copies of placed files whose art overprints, by those of the files
+    /// ([`Self::with_overprinting_files`]).
+    overprinting_files: Arc<BTreeMap<String, String>>,
 }
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
+    /// The names of the symbols that [`BrushPlate::repaints_with_pattern`] looks for.
+    pattern_repaints: OnceLock<BTreeSet<String>>,
 }
 
 impl BrushPlate {
@@ -289,8 +294,22 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols };
-        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, pattern_repaints: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false, overprinting_files: Arc::default() }
+    }
+
+    /// The same with `files`, the keys of copies of placed files whose fills, strokes and type are set to
+    /// overprint, by those of the files. An overprinting brush stamps the copies
+    /// ([`Self::overprinting_file`]).
+    #[must_use]
+    pub fn with_overprinting_files(self, files: BTreeMap<String, String>) -> Self {
+        Self { overprinting_files: Arc::new(files), ..self }
+    }
+
+    /// The key of the copy of the placed file under `key` whose art overprints
+    /// ([`Self::with_overprinting_files`]).
+    pub fn overprinting_file(&self, key: &str) -> Option<&str> {
+        self.overprinting_files.get(key).map(String::as_str)
     }
 
     /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
@@ -313,14 +332,23 @@ impl BrushPlate {
         !self.data.symbols.is_empty()
     }
 
+    /// Whether symbol instance `n`, or an instance at any depth in the art of its symbol, gives its
+    /// symbol's art a pattern. The pattern overprints where the paint it replaces does.
+    pub fn repaints_with_pattern(&self, n: &Node) -> bool {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
+        let symbols = || self.data.symbols.iter().map(|(name, art)| (name.as_str(), art.as_ref()));
+        swatches::overrides_with_pattern(n)
+            || self.data.pattern_repaints.get_or_init(|| swatches::symbols_repainted_with_patterns(symbols())).contains(symbol)
+    }
+
     /// Keep a converter for brush artwork drawn on PostScript plates.
     pub fn postscript(
         convert: impl Fn(&mut Node) + Send + Sync + 'static,
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols };
-        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, pattern_repaints: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false, overprinting_files: Arc::default() }
     }
 
     /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.
@@ -363,7 +391,9 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data) && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
+        Arc::ptr_eq(&self.data, &other.data)
+            && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
+            && self.overprinting_files == other.overprinting_files
     }
 }
 

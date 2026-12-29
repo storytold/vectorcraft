@@ -710,6 +710,13 @@ impl Exporter<'_> {
             && self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
     }
 
+    /// Do overprinting gradients of grays leave the inks below as they are? In a CMYK document they do, and
+    /// in an RGB one where solid grays do ([`Self::overprints_as_ink`]). Elsewhere black ink would show
+    /// lighter than the grays beside it.
+    fn gray_ramps_are_ink(&self) -> bool {
+        self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk || self.overprints_as_ink()
+    }
+
     /// Where inkless paint covers earlier art, use the same color as solid paper white.
     pub(super) fn inkless_cover(&mut self) -> Option<krilla::color::Color> {
         self.inkless_covers.then(|| self.solid(&Color::cmyk(0.0, 0.0, 0.0, 0.0), None, 1.0))
@@ -786,11 +793,14 @@ impl Exporter<'_> {
         // The spot stops left here have no tint. The slices between stops have no swatch link, so a stop
         // without ink is paper white.
         let spot = |s: &vectorcraft_color::GradientStop| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot);
-        let inkless: Vec<bool> = g.gradient.stops.iter().zip(&drawn).map(|(s, &draws)| !draws || spot(s)).collect();
+        let printed = g.gradient.stops.iter().zip(&drawn).filter(|&(s, &draws)| draws && !spot(s)).map(|(s, _)| s.color);
+        let whites = grays_and_whites(printed);
+        let inkless: Vec<bool> =
+            g.gradient.stops.iter().zip(&drawn).map(|(s, &draws)| !draws || spot(s) || (whites && !matches!(s.color, Color::Gray { .. }))).collect();
         let gray = g.gradient.stops.iter().zip(&inkless).all(|(s, &inkless)| inkless || matches!(s.color, Color::Gray { .. }));
-        // An RGB document writes a ramp in process inks when a drawn stop is stored in them.
-        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
-            || g.gradient.stops.iter().zip(&drawn).any(|(s, &draws)| draws && matches!(s.color, Color::Cmyk { .. }));
+        // An RGB document writes a ramp in process inks when a drawn stop is stored in them, and grays
+        // where solid ones are.
+        let cmyk = self.gray_ramps_are_ink() || g.gradient.stops.iter().zip(&drawn).any(|(s, &draws)| draws && matches!(s.color, Color::Cmyk { .. }));
         let mut g = if gray { g } else { self.in_process_inks(g, &drawn) };
         if gray {
             for (i, _) in inkless.iter().enumerate().filter(|(_, inkless)| **inkless) {
@@ -1156,10 +1166,10 @@ impl Exporter<'_> {
     /// has no colorant for keep the inks below. No stops for one that puts no ink down, which paints
     /// nothing. `None` for a gradient that knocks out, and, with a warning, for one that can't be
     /// written so: one with colors that are written in RGB or Lab, one in grays alone in an RGB
-    /// document, where black ink would show lighter than the grays, one whose colors between two
-    /// stops are not mixes of their inks, one drawn as one color, one in art that covers other art or
-    /// is in the group of an opacity ([`Self::art_knocks_out`]), and any in PDF/A, where the PDF writer
-    /// refuses the calculator function every DeviceN space has.
+    /// document where solid grays aren't black ink ([`Self::gray_ramps_are_ink`]), one whose colors
+    /// between two stops are not mixes of their inks, one drawn as one color, one in art that covers
+    /// other art or is in the group of an opacity ([`Self::art_knocks_out`]), and any in PDF/A, where
+    /// the PDF writer refuses the calculator function every DeviceN space has.
     fn overprinting_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
         if !self.keeps_inks_below() || g.stops.is_empty() || self.prints_spot(g) {
             return None;
@@ -1169,8 +1179,7 @@ impl Exporter<'_> {
             return None;
         }
         let shades = matches!(g.kind, GradientKind::Linear | GradientKind::Radial | GradientKind::Conic);
-        let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        let grays = !cmyk_doc
+        let grays = !self.gray_ramps_are_ink()
             && g.stops.iter().zip(g.drawn_stops()).filter(|(_, draws)| *draws).all(|(s, _)| {
                 matches!(self.page_color(&s.color), Color::Gray { .. })
                     || (matches!(s.color, Color::Rgb { .. } | Color::Lab { .. }) && vectorcraft_doc::overprint::is_white(&Paint::solid(s.color)))
@@ -2552,9 +2561,9 @@ impl Exporter<'_> {
         let shown = self.shown_gradient_paint(g);
         let freeform = g.gradient.kind == GradientKind::Freeform;
         let grays = if freeform && g.has_freeform_points() {
-            g.freeform_on(bounds).points.iter().all(|p| matches!(p.color, Color::Gray { .. }))
+            grays_and_whites(g.freeform_on(bounds).points.iter().map(|p| p.color))
         } else {
-            only_grays(&shown.gradient)
+            self.stops_are_grays(&shown.gradient, &shown.gradient.drawn_stops())
         };
         let shown = self.ink_gradient(&shown);
         // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
@@ -2580,7 +2589,8 @@ impl Exporter<'_> {
             for p in &mut points.points {
                 p.color = self.ink_color(&p.color);
             }
-            if overprints && (cmyk_doc || points.points.iter().any(|p| matches!(p.color, Color::Cmyk { .. }))) {
+            let gray_ink = grays && self.gray_ramps_are_ink();
+            if overprints && (cmyk_doc || gray_ink || points.points.iter().any(|p| matches!(p.color, Color::Cmyk { .. }))) {
                 for p in &mut points.points {
                     if let Some(color) = process_ink_color(p.color) {
                         p.color = color;
@@ -2677,11 +2687,22 @@ impl Exporter<'_> {
         process_image(samples, used, alpha, (width, height), interpolate)
     }
 
-    /// In a CMYK document or ramp with a drawn CMYK stop, gray uses black ink alone, and paper
-    /// white and undrawn stops use zero ink. Drawn stops that print a spot keep their colors.
+    /// [`grays_and_whites`] for the `drawn` stops of `g`. A stop linked to a spot swatch that prints none of
+    /// it ([`Self::printed_spot`]) adds no ink, whatever color it stores.
+    fn stops_are_grays(&self, g: &vectorcraft_color::Gradient, drawn: &[bool]) -> bool {
+        let spot = |s: &vectorcraft_color::GradientStop| s.swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot));
+        let inked = |s: &vectorcraft_color::GradientStop| !spot(s) || self.printed_spot(s, true).is_some();
+        grays_and_whites(g.stops.iter().zip(drawn).filter(|&(s, &draws)| draws && inked(s)).map(|(s, _)| s.color))
+    }
+
+    /// In a CMYK document, a ramp with a drawn CMYK stop, or one of grays that are written in ink
+    /// ([`Self::gray_ramps_are_ink`]), gray uses black ink alone, and paper white and undrawn stops use
+    /// zero ink. Drawn stops that print a spot keep their colors.
     fn in_process_inks<'g>(&self, mut g: Cow<'g, vectorcraft_color::GradientPaint>, drawn: &[bool]) -> Cow<'g, vectorcraft_color::GradientPaint> {
-        let has_cmyk = g.gradient.stops.iter().zip(drawn).any(|(s, &draws)| draws && matches!(s.color, Color::Cmyk { .. }));
-        if self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk && !has_cmyk {
+        let inks = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
+            || g.gradient.stops.iter().zip(drawn).any(|(s, &draws)| draws && matches!(s.color, Color::Cmyk { .. }))
+            || (self.gray_ramps_are_ink() && self.stops_are_grays(&g.gradient, drawn));
+        if !inks {
             return g;
         }
         for (i, &draws) in drawn.iter().enumerate() {
@@ -2713,6 +2734,20 @@ fn share_noise(rgba: &mut [u8]) {
 /// Are all the stops of `g` that draw something colors of the Gray model?
 fn only_grays(g: &vectorcraft_color::Gradient) -> bool {
     g.stops.iter().zip(g.drawn_stops()).all(|(s, draws)| !draws || matches!(s.color, Color::Gray { .. }))
+}
+
+/// Are `colors` of the Gray model, except exact whites in RGB or Lab beside them?
+fn grays_and_whites(colors: impl IntoIterator<Item = Color>) -> bool {
+    let mut gray = false;
+    let all = colors.into_iter().all(|c| match c {
+        Color::Gray { .. } => {
+            gray = true;
+            true
+        }
+        Color::Rgb { .. } | Color::Lab { .. } => vectorcraft_doc::overprint::is_white(&Paint::solid(c)),
+        Color::Cmyk { .. } => false,
+    });
+    all && gray
 }
 
 /// The quantized inks of a raster gradient's CMYK or gray colors, with a byte for each plate.

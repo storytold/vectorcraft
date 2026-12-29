@@ -1423,6 +1423,57 @@ fn gradient_images_of_grays_keep_only_black_when_converted_to_another_cmyk_profi
     }
 }
 
+/// In an RGB document, overprinting gradients of grays keep the inks below them where a solid gray does:
+/// with a CMYK destination, not where the file keeps RGB colors.
+#[test]
+fn gradients_of_grays_in_an_rgb_document_overprint_with_a_cmyk_destination() {
+    let (dark, light) = (Color::gray(0.9), Color::gray(0.25));
+    let mut points = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(dark, light) });
+    let placed = vec![FreeformPoint::new(Point::new(30.0, 30.0), dark), FreeformPoint::new(Point::new(70.0, 70.0), light)];
+    points.freeform = Some(Freeform { points: placed, ..Default::default() });
+    let pink = Color::rgb(1.0, 0.2, 0.6);
+    let mut to_spot = Gradient { dither: true, ..ramp(dark, pink) };
+    (to_spot.stops[1].swatch, to_spot.stops[1].tint) = (Some("Spot".into()), 0.0);
+    let cases = [
+        ("shading", paint(ramp(dark, light)), None),
+        ("dithered", paint(Gradient { dither: true, ..ramp(dark, light) }), None),
+        ("dithered to a spot without tint", paint(to_spot), None),
+        ("dithered to an RGB white", paint(Gradient { dither: true, ..ramp(dark, Color::WHITE) }), None),
+        ("points", Paint::Gradient(Box::new(points)), None),
+        ("seeded points", paint(Gradient { kind: GradientKind::Freeform, ..ramp(dark, light) }), None),
+        ("along a stroke", paint(ramp(dark, light)), Some(StrokeGradientMode::Along)),
+        ("along a stroke to an RGB white", paint(ramp(dark, Color::WHITE)), Some(StrokeGradientMode::Along)),
+    ];
+    for (case, gradient, along) in cases {
+        for to_cmyk in [true, false] {
+            let mut d = magenta(ColorMode::Rgb);
+            d.color_profiles.cmyk = Some(vectorcraft_color::cms::FOGRA52_CMYK.into());
+            d.swatches.push(Swatch { name: "Spot".into(), paint: Paint::solid(pink), global: true, spot: true });
+            if let Some(mode) = along {
+                let mut n = square(20.0, 60.0, Paint::None);
+                n.appearance = Appearance::basic(Paint::None, gradient.clone(), 8.0).into();
+                let stroke = n.appearance.stroke_mut().unwrap();
+                (stroke.gradient_mode, stroke.overprint) = (mode, true);
+                add(&mut d, n);
+            } else {
+                add_overprinting(&mut d, gradient.clone());
+            }
+            let mut o = options();
+            if to_cmyk {
+                o.settings = serde_json::from_value(serde_json::json!({
+                    "output": {"conversion": "destination", "destination": vectorcraft_color::cms::FOGRA51_CMYK}
+                }))
+                .unwrap();
+                o.settings.compression.compress_text = false;
+            }
+            let r = export_with_report(&d, &o).unwrap();
+            let pdf = text(&r);
+            assert_eq!(pdf.contains("[/DeviceN[/Black]/DeviceCMYK"), to_cmyk, "{case}, to CMYK {to_cmyk}: {pdf}");
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), usize::from(!to_cmyk), "{case}, to CMYK {to_cmyk}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// A stop at no tint of a spot swatch adds no black to a gray stroke ramp, whatever color it stores.
 #[test]
 fn a_gray_stroke_ramp_takes_no_black_from_a_spot_stop_without_tint() {

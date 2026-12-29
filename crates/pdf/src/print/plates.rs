@@ -713,7 +713,7 @@ pub(super) struct Separator<'a> {
     /// The plates are written as PostScript, which has no blending modes.
     postscript: bool,
     /// The copies of patterns that only overprinting fills and strokes use, and of the placed files in
-    /// their tiles, on PostScript plates ([`super::tiles::overprinting_tiles`]).
+    /// their tiles and in the art of overprinting brushes, on PostScript plates ([`super::tiles::overprinting_tiles`]).
     pub(super) overprinting_tiles: Arc<super::tiles::OverprintingTiles>,
 }
 
@@ -821,6 +821,7 @@ impl<'a> Separator<'a> {
                 discard_white,
                 symbols,
             )
+            .with_overprinting_files(self.overprinting_tiles.stamps.clone())
         } else {
             vectorcraft_doc::BrushPlate::with_source_symbols(move |piece| colors.node(&swatches, &plate, piece), Some(discard_white), symbols)
         };
@@ -1215,10 +1216,11 @@ impl<'a> Separator<'a> {
         let mut colorized = BTreeMap::new();
         // A file that prints nowhere keeps its own art, which every plate shares.
         let mut placed = mask_brushes.used_placed_art(source);
-        // The art of a brush names the copies of patterns once it is made, so the files that only their
-        // tiles show aren't found as used.
+        // The art of a brush names the copies of patterns and files once it is made, so those files aren't
+        // found as used, nor are the ones that only the tiles of such patterns show.
         let found: BTreeSet<String> = placed.iter().map(|(key, _)| key.clone()).collect();
-        let more = self.overprinting_tiles.files.iter().filter(|key| !found.contains(*key));
+        let stamps: BTreeSet<&String> = self.overprinting_tiles.stamps.values().collect();
+        let more = self.overprinting_tiles.files.iter().chain(stamps.iter().copied()).filter(|key| !found.contains(*key));
         placed.extend(more.filter_map(|key| Some((key.clone(), source.placed_art_of(key)?))));
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
@@ -1232,6 +1234,11 @@ impl<'a> Separator<'a> {
             let definitions = d.symbols.iter_mut().map(|s| &mut s.art).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
             for n in d.layers.iter_mut().chain(definitions).chain(placed.iter_mut().map(|(_, art)| art)) {
                 tree_blends_on_spot_ink(Arc::make_mut(n));
+            }
+            for (_, art) in placed.iter_mut().filter(|(key, _)| stamps.contains(key)) {
+                let art = Arc::make_mut(art);
+                vectorcraft_brush::mark_brush_overprints(art);
+                super::tiles::use_copies(art, &self.overprinting_tiles.patterns);
             }
         }
         let placed_count = placed.len();
