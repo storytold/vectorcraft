@@ -714,11 +714,12 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let roots = if ids.is_some() { checked_ids_param(s, p, "ids", C)? } else { vec![] };
         let d = &s.doc()?.doc;
         let mut paths = vec![];
+        let mut seen = HashSet::new();
         let editable = d.editable();
         for r in roots {
             if let Some(n) = d.node(r) {
                 n.walk(&mut |c| {
-                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && !paths.contains(&c.id) {
+                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && seen.insert(c.id) {
                         paths.push(c.id);
                     }
                 });
