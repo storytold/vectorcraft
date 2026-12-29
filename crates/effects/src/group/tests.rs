@@ -3096,6 +3096,287 @@ fn a_symbol_instances_own_effects_run_before_its_groups() {
     }
 }
 
+/// An effect of a group that reshapes paths reshapes what a symbol instance without effects of its own
+/// draws, also in a group in it and in an instance with that effect: a 100 pt square offset by 10 pt is
+/// 120 pt wide. A Transform effect moves the instance whole.
+#[test]
+fn a_groups_offset_reshapes_the_art_of_a_plain_symbol_instance() {
+    let outer = Node::group(NodeId(21), vec![Arc::new(instance_of(22, "s"))]);
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])), ("outer", outer)]);
+    let nested = || Node::group(NodeId(5), vec![Arc::new(instance_of(6, "s"))]);
+    let own = || with_effect(instance_of(6, "outer"), offset_10());
+    for (what, member, e, want) in [
+        ("a member", instance_of(6, "s"), offset_10(), 120.0),
+        ("in a member group", nested(), offset_10(), 120.0),
+        ("in a member group with a Transform effect", with_effect(nested(), scaled(200.0)), offset_10(), 220.0),
+        ("in another symbol", instance_of(6, "outer"), offset_10(), 120.0),
+        ("in an instance with the effect", own(), scaled(50.0), 60.0),
+    ] {
+        let art = drawn_group(&doc, vec![member], e);
+        let (paths, instances, effects) = paths_and_rest(&art);
+        let [path] = paths[..] else { panic!("{what}: one path, not {paths:?}") };
+        assert!((path.width() - want).abs() < 1e-6, "{what}: {path:?}");
+        assert_eq!((instances, effects), (0, 0), "{what}");
+    }
+    let (paths, instances, _) = paths_and_rest(&drawn_group(&doc, vec![instance_of(6, "s")], scaled(50.0)));
+    assert_eq!((paths.len(), instances), (0, 1), "a Transform effect keeps the instance");
+}
+
+/// Under an effect that reshapes paths, a symbol instance stays when no art is left to place it with, and
+/// when its symbol holds an object with a 3D effect, also in the symbol of an instance in it that has a
+/// Transform effect.
+#[test]
+fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
+    let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
+    assert!(crate::has_solid(&solid));
+    let moved = |symbol: &str| Node::group(NodeId(21), vec![Arc::new(with_effect(instance_of(7, symbol), scaled(50.0)))]);
+    let doc = doc_with_symbols(vec![
+        ("s", square_at_100()),
+        ("solid", Node::group(NodeId(20), vec![Arc::new(solid)])),
+        ("moved", moved("s")),
+        ("moved solid", moved("solid")),
+    ]);
+    let left = |symbol: &str| paths_and_rest(&drawn_group(&doc, vec![instance_of(6, symbol)], offset_10())).1;
+    assert_eq!((left("s"), left("solid")), (0, 1));
+    assert_eq!((left("moved"), left("moved solid")), (0, 1), "one symbol deeper");
+    assert_eq!(starting_with_placed_room(0, || left("s")), 1, "no room");
+}
+
+/// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
+/// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
+/// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
+/// hidden. Inside a drawing, which keeps what it finds, the answers are the same in any order.
+#[test]
+fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
+    let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
+    let doc = doc_with_symbols(vec![
+        ("itself", holding(vec![square_at_100(), instance_of(7, "itself")])),
+        ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
+        ("second", holding(vec![instance_of(7, "first")])),
+        ("masked", holding(vec![masked_by(square_at_100(), instance_of(7, "masked"), true)])),
+        ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
+        ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
+        ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
+        ("hidden", holding(vec![square_at_100(), Node { visible: false, ..instance_of(7, "hidden") }])),
+        ("s", square_at_100()),
+    ]);
+    let itself = [
+        ("itself", true),
+        ("first", true),
+        ("second", true),
+        ("masked", true),
+        ("typed", true),
+        ("around", false),
+        ("twice", false),
+        ("hidden", false),
+    ];
+    let found = |(name, _): (&'static str, bool)| (name, symbol_shows_itself(&doc, doc.symbols.iter().find(|s| s.name == name).unwrap()));
+    assert_eq!(itself.map(found), itself);
+    let mut backward = itself;
+    backward.reverse();
+    for order in [itself, backward] {
+        let _frame = DrawnFrame::enter().unwrap();
+        assert_eq!(order.map(found), order);
+        assert_eq!(order.map(found), order, "from what was kept");
+    }
+    let drawn = |symbol: &str| paths_and_rest(&drawn_group(&doc, vec![instance_of(6, symbol)], offset_10()));
+    for (symbol, itself) in itself {
+        let (paths, instances, _) = drawn(symbol);
+        assert_eq!(paths.is_empty(), itself, "{symbol}: {paths:?}");
+        assert!(paths.iter().all(|b| (b.width() - 120.0).abs() < 1e-6), "{symbol}: {paths:?}");
+        assert!(!itself || instances == 1, "{symbol}: {instances} instances");
+    }
+    assert_eq!(drawn("around").1, 1, "the instance in the drawn art stays");
+}
+
+/// The search of a symbol for objects with 3D effects goes through the instances with effects of their own
+/// in it, ends at symbols that show one another, and leaves out an instance without effects. Inside a
+/// drawing, which keeps what it finds, the answers are the same in any order.
+#[test]
+fn a_symbol_shows_the_three_d_objects_of_the_effects_instances_in_it() {
+    let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
+    let holding = |members: Vec<Node>| Node::group(NodeId(20), members.into_iter().map(Arc::new).collect());
+    let moved = |symbol: &str| with_effect(instance_of(7, symbol), scaled(50.0));
+    let doc = doc_with_symbols(vec![
+        ("solid", holding(vec![solid])),
+        ("plain", holding(vec![instance_of(7, "solid")])),
+        ("a", holding(vec![moved("b")])),
+        ("b", holding(vec![moved("a"), moved("solid")])),
+        ("c", holding(vec![moved("d")])),
+        ("d", holding(vec![moved("c"), moved("missing")])),
+    ]);
+    let wants = [("solid", true), ("plain", false), ("a", true), ("b", true), ("c", false), ("d", false)];
+    let found = |(symbol, _): (&'static str, bool)| {
+        let art = &doc.symbols.iter().find(|s| s.name == symbol).unwrap().art;
+        (symbol, symbol_holds_three_d(&doc, art))
+    };
+    assert_eq!(wants.map(found), wants);
+    let mut backward = wants;
+    backward.reverse();
+    for order in [wants, backward] {
+        let _frame = DrawnFrame::enter().unwrap();
+        assert_eq!(order.map(found), order);
+        assert_eq!(order.map(found), order, "from what was kept");
+    }
+}
+
+/// The effects listed after a stage add nothing to the instances that are reshaped: the members they run on
+/// are drawn already. The live objects in the art of a mask keep the instances without effects of their own,
+/// whatever effects are around the masked object.
+#[test]
+fn instances_in_masks_and_later_stages_stay_under_an_offset() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let live = with_effect(one_cell(instance_of(6, "s")), scaled(50.0));
+    {
+        let _later = crate::raster::LaterGroups::enter_listed(&[&offset_10()], 1);
+        assert!(!crate::reshape::ReshapedInstances::on());
+    }
+    let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+    let drawn = crate::reshape::outlined_mask_art(Some(&doc), &live, None);
+    assert_eq!(paths_and_rest(&drawn).1, 1, "the instance stays");
+    assert!(crate::reshape::ReshapedInstances::on());
+}
+
+/// The effects after a Transform effect that copies a group or an instance with its shadow reshape the
+/// plain instances in each copy, also when another Transform effect comes before the shadow: a 100 pt
+/// square is 120 pt wide in both copies.
+#[test]
+fn an_offset_after_copies_with_shadows_reshapes_the_plain_instances_in_them() {
+    let outer = Node::group(NodeId(21), vec![Arc::new(instance_of(22, "s"))]);
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])), ("outer", outer)]);
+    let moved = |copies: usize| effect("distort.transform", serde_json::json!({"moveH": 200, "copies": copies}));
+    let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+    for first in [vec![], vec![moved(0)]] {
+        let effects: Vec<Effect> = first.into_iter().chain([shadow(), moved(1), offset_10()]).collect();
+        let mut group = Node::group(NodeId(10), vec![Arc::new(instance_of(6, "s"))]);
+        group.appearance.effects = effects.clone();
+        let mut instance = instance_of(6, "outer");
+        instance.appearance.effects = effects.clone();
+        let art = [evaluate_container(Some(&doc), &group).unwrap(), crate::reshape::own_effects_art(Some(&doc), &instance).unwrap()];
+        for (what, art) in ["group", "instance"].into_iter().zip(art) {
+            let (paths, instances, _) = paths_and_rest(&art);
+            let widths: Vec<f64> = paths.iter().map(|b| b.width().round()).collect();
+            assert_eq!((widths, instances), (vec![120.0; 2], 0), "{what}, {} effects", effects.len());
+        }
+    }
+}
+
+/// Symbol instances in a symbol that stay instances, for a mask or a 3D effect, do not count toward the
+/// art that an instance of that symbol makes under an effect that reshapes paths.
+#[test]
+fn instances_that_stay_do_not_count_as_art() {
+    let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
+    let nodes = |nested: Node| {
+        let own = nested.count_with_masks() as u64;
+        let outer = Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(nested)]);
+        let doc = doc_with_symbols(vec![
+            ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
+            ("solid", Node::group(NodeId(20), vec![Arc::new(solid.clone())])),
+            ("moved solid", Node::group(NodeId(23), vec![Arc::new(with_effect(instance_of(24, "solid"), scaled(50.0)))])),
+            ("outer", outer),
+        ]);
+        let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+        crate::reshape::nested_art_nodes(&doc, &instance_of(6, "outer")) - own
+    };
+    // The group and the square of the outer symbol, and of the one inside it.
+    assert_eq!(nodes(instance_of(22, "s")), 4);
+    assert_eq!(nodes(instance_of(22, "solid")), 2);
+    assert_eq!(nodes(instance_of(22, "moved solid")), 2);
+    assert_eq!(nodes(masked_by(instance_of(22, "s"), image_node(90), true)), 2);
+}
+
+/// Under an effect that reshapes plain instances, an instance with effects of its own adds no art inside its
+/// own symbol, and a plain one of a symbol that shows itself adds none anywhere, as it stays an instance.
+#[test]
+fn recursive_instances_count_only_outside_their_own_symbols() {
+    for own in [true, false] {
+        let instance = |id, symbol| if own { with_effect(instance_of(id, symbol), scaled(50.0)) } else { instance_of(id, symbol) };
+        let a = Node::group(NodeId(20), vec![Arc::new(instance(21, "a")), Arc::new(instance(22, "b"))]);
+        let b = Node::group(NodeId(30), vec![Arc::new(instance(31, "a"))]);
+        let bridge = Node::group(NodeId(40), vec![Arc::new(instance(41, "b"))]);
+        let outer = Node::group(NodeId(50), vec![Arc::new(instance(51, "a")), Arc::new(instance(52, "bridge"))]);
+        let [in_a, in_b] = [&a, &b].map(|art| art.count_with_masks() as u64);
+        let other_nodes = (outer.count_with_masks() + bridge.count_with_masks()) as u64;
+        let doc = doc_with_symbols(vec![("a", a), ("b", b), ("bridge", bridge), ("outer", outer)]);
+        let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
+        let nodes = |symbol| crate::reshape::nested_art_nodes(&doc, &instance_of(6, symbol));
+        let (from_a, from_outer) = if own { (in_a + in_b, other_nodes + 2 * (in_a + in_b)) } else { (in_a, other_nodes) };
+        assert_eq!(nodes("a"), from_a, "own effects {own}: the instance of a stays inside a");
+        assert_eq!(nodes("outer"), from_outer, "own effects {own}: each branch counts the symbols that become art once");
+    }
+}
+
+/// The art made to find the places of images does not count toward the limit on placed art.
+#[test]
+fn a_probe_takes_no_room_for_placed_art() {
+    with_placed_room(5, || {
+        let made = probing_art(|| {
+            DrawnPlaced::take(5);
+            DrawnPlaced::has_room(1)
+        });
+        assert_eq!((made, DrawnPlaced::has_room(5), DrawnPlaced::has_room(6)), (false, true, false));
+    });
+}
+
+/// The art made to find the places of images leaves the work and effects of the enclosing evaluation alone.
+#[test]
+fn a_probe_returns_work_and_leaves_effects_complete() {
+    use vectorcraft_doc::live::{reserve_placement_work, with_placement_work};
+
+    let mut left = 5;
+    let made = crate::try_whole_effects(|| {
+        with_placement_work(&mut left, || {
+            let measured = probing_art(|| {
+                assert!(reserve_placement_work(|| 5));
+                assert!(!reserve_placement_work(|| 1));
+                crate::note_incomplete_effect();
+                3
+            });
+            assert!(reserve_placement_work(|| 5));
+            (measured, 0)
+        })
+    });
+    assert_eq!(made, Ok(Some((3, 0))));
+
+    let doc = Document::new(800.0, 800.0);
+    let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
+    let group = with_effect(Node::group(NodeId(20), vec![Arc::new(solid)]), offset_10());
+    with_placed_room(5, || {
+        let before = three_d::MembersArt::now();
+        let measured = probing_art(|| {
+            with_three_d_members_drawn(Some(&doc), &group, |_| ());
+            three_d::MembersArt::now()
+        });
+        assert!(measured != before, "the solid spends work inside the probe");
+        assert!(three_d::MembersArt::now() == before, "the probe returns the 3D work");
+    });
+}
+
+/// Measuring an instance requires room for its symbol's art, masks, and enclosing group.
+#[test]
+fn an_instance_probe_checks_room_without_spending_or_refusing_work() {
+    use vectorcraft_doc::live::{generation_refusals, reserve_placement_work, with_inner_placement_work};
+
+    let art = masked_by(square_at_100(), white_square(4), true);
+    let needed = art.count_with_masks() + 1;
+    let doc = doc_with_symbols(vec![("s", art)]);
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    for (remaining, fits) in [(needed - 1, false), (needed, true)] {
+        let mut left = remaining + 1;
+        let made = with_inner_placement_work(&mut left, || {
+            assert!(reserve_placement_work(|| 1));
+            let refusals = generation_refusals();
+            assert_eq!(placed_member_has_room(Some(&doc), &instance), fits);
+            assert_eq!(generation_refusals(), refusals);
+            assert!(reserve_placement_work(|| remaining));
+            ((), 0)
+        });
+        assert_eq!(made, Some(((), 0)));
+    }
+}
+
 /// An instance with effects of its own is drawn with the changes it makes to its dynamic symbol: the
 /// second square of the symbol is red in it.
 #[test]

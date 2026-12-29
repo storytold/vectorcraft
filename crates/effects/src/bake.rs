@@ -4294,8 +4294,10 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
         let keeps_type = crate::reshape::KeepsType::enter();
-        // Live objects and type place no images ([`crate::drawn_container`]).
-        let mut m = without_places(|| crate::reshape::evaluated(Some(d), n));
+        let mut placed = n.clone();
+        crate::member_images::place_type_members(Some(d), &mut placed);
+        // Live objects and the type left in `placed` place no images ([`crate::drawn_container`]).
+        let mut m = without_places(|| crate::reshape::evaluated(Some(d), &placed));
         drop(keeps_type);
         crate::group::drop_shaper_sources(&mut m);
         let mut kept = false;

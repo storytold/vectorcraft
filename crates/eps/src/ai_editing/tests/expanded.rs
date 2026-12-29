@@ -313,13 +313,26 @@ fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
     }
 }
 
-/// A Warp and a color adjustment of an instance leave an instance without effects of its own in its
-/// symbol's art as it is, on the canvas and in the file: its type stays type, without the warning.
+/// A Warp of an instance bends the type of an instance without effects of its own in its symbol's art, and
+/// the file has the outlines of that type, with the warning. A color adjustment leaves such an instance as
+/// it is, on the canvas and in the file: its type stays type, without the warning.
 #[test]
-fn type_of_a_nested_symbol_that_the_effects_around_it_do_not_reach_stays_type() {
+fn type_of_a_nested_symbol_is_outlined_only_by_an_effect_that_reaches_it() {
+    let plain = type_in_a_nested_symbol_with(vec![]);
+    let warped = type_in_a_nested_symbol_with(vec![old_warp()]);
+    let bent = drawn_apart(&warped, &plain);
+    assert_ne!(bent, 0, "the canvas bends the type");
+    let out = export_ai_editing(&warped, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "a Warp: {:?}", out.warnings);
+    let back = read_back(&warped);
+    let mut shown = vec![];
+    paths(&back.layers, &mut shown);
+    assert!(!shown.is_empty() && shown.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "a Warp: {shown:?}");
+    let off = drawn_apart(&back, &warped);
+    assert!(off * 10 < bent, "the file has the bent type: {off} pixels off, where the Warp changes {bent}");
+
     // Black in this adjustment is white.
     let white = fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
-    let plain = type_in_a_nested_symbol_with(vec![]);
     let fill = |doc: &Document| {
         let inner = doc.symbols.iter().find(|s| s.name == "Inner").unwrap();
         let mut all = vec![];
@@ -328,18 +341,16 @@ fn type_of_a_nested_symbol_that_the_effects_around_it_do_not_reach_stays_type() 
         t.runs[0].style.fill.clone()
     };
     let black = fill(&read_back(&plain));
-    for (what, effect) in [("a Warp", old_warp()), ("a color adjustment", white)] {
-        let doc = type_in_a_nested_symbol_with(vec![effect]);
-        assert_eq!(drawn_apart(&doc, &plain), 0, "{what}: the canvas draws the type without the effect");
-        let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
-        let back = read_back(&doc);
-        let mut shown = vec![];
-        paths(&back.layers, &mut shown);
-        let [one] = shown.as_slice() else { panic!("{what}: one object: {shown:?}") };
-        assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{what}: {one:?}");
-        assert_eq!(fill(&back), black, "{what}");
-    }
+    let doc = type_in_a_nested_symbol_with(vec![white]);
+    assert_eq!(drawn_apart(&doc, &plain), 0, "the canvas draws the type without the adjustment");
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "a color adjustment: {:?}", out.warnings);
+    let back = read_back(&doc);
+    let mut shown = vec![];
+    paths(&back.layers, &mut shown);
+    let [one] = shown.as_slice() else { panic!("one object: {shown:?}") };
+    assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{one:?}");
+    assert_eq!(fill(&back), black);
 }
 
 /// A color adjustment makes outlines of the type of an instance in a symbol's art or a pattern's tile,

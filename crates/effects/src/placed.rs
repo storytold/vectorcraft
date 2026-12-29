@@ -81,6 +81,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     }
     // The file's art is evaluated in the file's coordinates, so its symbols keep their own origin.
     let _origin = crate::live::Mounted::enter(Vec2::ZERO);
+    // The instances in it that nothing in the file reshapes become art below, for the effects around it.
+    let _instances = crate::reshape::ReshapedInstances::leave();
     let host = file.resources(doc);
     let symbols = host.symbol_boxes();
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));
