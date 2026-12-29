@@ -886,6 +886,11 @@ fn push_num_scaled(out: &mut String, v: f64, decimals: u8) -> bool {
     true
 }
 
+/// Increase stop precision until distinct neighboring positions round apart or reach the limit.
+fn stop_decimals<I: Iterator<Item = f64>>(positions: impl Fn() -> I, least: u8, limit: u8) -> u8 {
+    (least..limit).find(|&d| !positions().zip(positions().skip(1)).any(|(a, b)| a != b && fmt_num(a, d) == fmt_num(b, d))).unwrap_or(least.max(limit))
+}
+
 /// Format a number with at most `decimals` places, trimming trailing zeros.
 pub fn fmt_num(v: f64, decimals: u8) -> String {
     let mut s = String::new();

@@ -29,6 +29,7 @@ use craft_image_codecs::PngCompression;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
+use vectorcraft_doc::setup::Background;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, MaskId, Node, NodeId, NodeKind, OpacityMask,
@@ -483,6 +484,8 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
 pub(crate) enum Holds<'a> {
     /// All the object paints.
     Everything,
+    /// All the placed copies on a transparent background.
+    PlacedCopies,
     /// Its shadows and outer glows alone, under its art too.
     Shadows,
     /// What the effects add around this art, the object without them: the coverage of the art is
@@ -526,13 +529,19 @@ fn effect_image_with_cache(
     {
         return Some(effect_node(out, blob, size, region, scale));
     }
-    let look = out.raster_effects.clone();
+    let mut look = out.raster_effects.clone();
+    if matches!(holds, Holds::PlacedCopies) {
+        // Each copy already has the background and color model of its Rasterize effect.
+        look.background = Background::Transparent;
+        look.color_model = RasterColorModel::Document;
+    }
     // Anti-alias off: hard edges (the effects themselves stay smooth).
     let anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
     let ink_amounts = stored.inks && inks::holds_inks(out);
-    if matches!(holds, Holds::Everything)
+    let whole_object = matches!(holds, Holds::Everything | Holds::PlacedCopies);
+    if whole_object
         && let Some(found) = spots::Spots::for_plates(out, whole, spot_plates)
-        && let Some(images) = effect_images_in_spots(out, whole, &found, region, scale, anti_alias, ink_amounts)
+        && let Some(images) = effect_images_in_spots(out, whole, &found, (region, scale, anti_alias), &look, ink_amounts)
     {
         return Some(images);
     }
@@ -563,7 +572,7 @@ fn effect_image_with_cache(
         }
         let image = ink_node(out, &px.finished(&look), stored.png, region, scale)?;
         // The object that the image replaces keeps an opacity mask of its own.
-        return Some(if matches!(holds, Holds::Everything) { nest_masked(out, image) } else { image });
+        return Some(if whole_object { nest_masked(out, image) } else { image });
     }
     let mut img = render(out, whole.clone(), region, scale, how);
     if effects::render_allowance::refused() {
@@ -633,9 +642,8 @@ fn effect_images_in_spots(
     out: &mut Document,
     whole: &Node,
     found: &spots::Spots,
-    region: Rect,
-    scale: f64,
-    anti_alias: AntiAlias,
+    (region, scale, anti_alias): (Rect, f64, AntiAlias),
+    look: &vectorcraft_doc::RasterEffectsSettings,
     ink_amounts: bool,
 ) -> Option<Node> {
     // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
@@ -658,12 +666,12 @@ fn effect_images_in_spots(
         if effects::render_allowance::refused() {
             return None;
         }
-        let px = px.finished(&out.raster_effects);
+        let px = px.finished(look);
         let size = px.size();
         (spots::Process::Inks(px), size)
     } else {
         let mut px = raster((doc, art))?;
-        out.raster_effects.finish_pixels(&mut px.pixels);
+        look.finish_pixels(&mut px.pixels);
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
@@ -838,14 +846,20 @@ fn make_raster_image(
     cache: Option<&mut ShadowCache>,
     mut report: Option<&mut FlattenReport>,
 ) -> Option<Node> {
-    if !below && let Some(image) = rasterize_effect_image(d, n, stored.inks, report.as_deref_mut()) {
+    let mut placements_refused = false;
+    if !below && let Some(image) = rasterize_effect_image(d, n, stored.inks, report.as_deref_mut(), &mut placements_refused) {
         return Some(image);
+    }
+    // An expansion that has no room for the placements drops what is made here.
+    if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
+        return None;
     }
     let whole = effect_art(d, n, below, members);
     let scale = image_scale(d, n);
     if !below {
         let spot_plates = report.as_deref().map(|r| &r.spot_plates);
-        let image = effect_image_with_cache(d, &whole, Holds::Everything, scale, stored, None, spot_plates)?;
+        let holds = if placements_refused { Holds::PlacedCopies } else { Holds::Everything };
+        let image = effect_image_with_cache(d, &whole, holds, scale, stored, None, spot_plates)?;
         if let Some(report) = report {
             report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
         }
@@ -971,13 +985,34 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
 /// draws it: with copies, a group of the placements with the lowest first. A Rasterize effect right
 /// after such Transform effects makes its image of what they place. An empty group when `n`
 /// holds only guides and template layers, which no image shows. `None` otherwise, when
-/// those Transform effects flatten every placement, or when the image can't be made. With
-/// `ink_amounts`, images in the document's color model hold the inks of a CMYK document, a
-/// see-through one in a group with its opacity mask.
-fn rasterize_effect_image(d: &mut Document, n: &Node, ink_amounts: bool, mut report: Option<&mut FlattenReport>) -> Option<Node> {
+/// those Transform effects flatten every placement, when the image can't be made, or when the
+/// placements do not fit in the limit that `report` keeps ([`FlattenReport::placements_left`]), so that
+/// one image shows them all, or in that of an expansion around this. With `ink_amounts`, images in the
+/// document's color model hold the inks of a CMYK document, a see-through one in a group with its
+/// opacity mask.
+/// Sets `placements_refused` when the copies exceed the report's placement budget.
+fn rasterize_effect_image(
+    d: &mut Document,
+    n: &Node,
+    ink_amounts: bool,
+    mut report: Option<&mut FlattenReport>,
+    placements_refused: &mut bool,
+) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
     if draws_view_items_alone(d, &whole) {
         return Some(Node::group(d.alloc_id(), vec![]));
+    }
+    // The first placement takes the place of `n`.
+    let added = maps.as_ref().map_or(0, |maps| maps.len() - 1);
+    let room = report.as_ref().map_or(usize::MAX, |report| report.placements_left);
+    if added > room {
+        *placements_refused = true;
+        return None;
+    }
+    if !reserve_placement_work(|| added) {
+        return None;
     }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
@@ -987,19 +1022,44 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, ink_amounts: bool, mut rep
         "clippingMask": r.clipping_mask,
         "addAround": r.add_around,
     });
-    let make = |d: &mut Document, plates: Option<&BTreeSet<String>>| match rasterize_in_spots(d, &whole, &p, ink_amounts, plates) {
-        Some(image) => Some(image),
-        None => {
-            let image = super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", ink_amounts, false, false).ok()?.into_node(d);
-            // The object that the image replaces keeps an opacity mask of its own.
-            Some(nest_masked(d, image))
+    let placement_cost = |image: &Node| added.saturating_mul(image.count_with_masks());
+    let mut make = |d: &mut Document, plates: Option<&BTreeSet<String>>| {
+        let image = match rasterize_in_spots(d, &whole, &p, ink_amounts, plates) {
+            Some(image) => image,
+            None => {
+                let image =
+                    super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", ink_amounts, false, false).ok()?.into_node(d);
+                // The replacement can keep its own opacity mask.
+                nest_masked(d, image)
+            }
+        };
+        if placement_cost(&image) > room {
+            *placements_refused = true;
+            // These keys are fresh and have not entered the document art or cache.
+            for key in image_keys(&image) {
+                d.images.remove(&key);
+            }
+            return None;
         }
+        Some(image)
     };
     let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
     let mut image = match (report.as_deref_mut(), key) {
         (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
         (report, _) => make(d, report.map(|r| &r.spot_plates))?,
     };
+    // A shared raster can cost more than the remaining allowance.
+    let cost = placement_cost(&image);
+    if cost > room {
+        *placements_refused = true;
+        return None;
+    }
+    if !reserve_placement_work(|| cost.saturating_sub(added)) {
+        return None;
+    }
+    if let Some(report) = report.as_deref_mut() {
+        report.placements_left -= cost;
+    }
     let image = match maps.as_deref() {
         None => image,
         Some([map]) => {
@@ -1796,7 +1856,7 @@ fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Opt
         return None;
     }
     // Type whose rows blend with its painted frame is one image already ([`staged`]).
-    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.art_left) };
+    let baked = if report.keeps_live { None } else { effects::bake_art_for_export_within(out, art, &mut report.art_left) };
     let Some(baked) = baked else { return walk(out, art, report) };
     Some(walk(out, &baked, report).unwrap_or(baked))
 }
@@ -2796,6 +2856,158 @@ mod tests {
         let (art, r, maps) = super::rasterize_effect_art(&Document::new(100.0, 100.0), &n).unwrap();
         assert!(art.appearance.effects.is_empty() && r.add_around == 6.0 && maps.is_none());
         assert_eq!((placed(&n), placed(&art)), (2, 2));
+    }
+
+    /// The images that Transform effects place of all objects share a limit. An object whose placements do
+    /// not fit is one image that holds its copies, and takes nothing from those after it.
+    #[test]
+    fn placed_images_share_a_limit() {
+        use craft_geom::{Rect, shapes};
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.default_layer().unwrap();
+        for (i, copies) in [4, 6, 3].into_iter().enumerate() {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(900 + i as u64), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.appearance.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 20, "copies": copies}))];
+            d.insert(Some(layer), i, n).unwrap();
+        }
+        d.fix_next_id();
+        let images = |room: usize| {
+            let mut report = super::FlattenReport::new(super::Which::All, &d);
+            report.placements_left = room;
+            let flat = super::flatten(&d, &mut report).expect("the squares become images");
+            let squares: &[Arc<Node>] = flat.node(layer).unwrap().children().unwrap();
+            let found: Vec<_> = squares
+                .iter()
+                .map(|n| {
+                    let mut images = 0;
+                    n.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+                    (images, n.geometric_bounds().unwrap().width())
+                })
+                .collect();
+            (found, report.placements_left)
+        };
+        // Each placement after the first adds an object.
+        let (whole, left) = images(13);
+        assert_eq!((whole.iter().map(|(n, _)| *n).collect::<Vec<_>>(), left), (vec![5, 7, 4], 0));
+        let (short, left) = images(8);
+        assert_eq!((short.iter().map(|(n, _)| *n).collect::<Vec<_>>(), left), (vec![5, 1, 4], 1));
+        // The one image shows all the copies, with the 2 pt around them that `effect_region` adds.
+        assert_eq!((whole[1].1, short[1].1), (130.0, 134.0));
+    }
+
+    #[test]
+    fn placed_image_fallback_keeps_gaps_transparent() {
+        use craft_geom::{Point, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::setup::Background;
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        for background in ["transparent", "white"] {
+            let mut d = Document::new(120.0, 60.0);
+            d.raster_effects_ppi = 72.0;
+            d.raster_effects.background = Background::White;
+            d.raster_effects.clipping_mask = false;
+            d.raster_effects.color_model = super::RasterColorModel::Grayscale;
+            let square = shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0));
+            let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+            let params =
+                json!({"colorModel": super::RasterColorModel::Document.id(), "background": background, "clippingMask": false, "addAround": 4});
+            n.appearance.effects = vec![
+                Effect { id: "rasterize".into(), params, visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"moveH": 30, "copies": 2}), visible: true },
+            ];
+            let id = n.id;
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let mut report = super::FlattenReport::new(super::Which::All, &d);
+            report.placements_left = 1;
+            let flat = super::flatten(&d, &mut report).unwrap();
+            assert_eq!(flat.raster_effects, d.raster_effects);
+            assert_eq!(report.placements_left, 1);
+            let NodeKind::Image(im) = &flat.node(id).unwrap().kind else { panic!("expected one image of the copies") };
+            let pixels = image::load_from_memory(&flat.image_blob(im).unwrap().bytes).unwrap().to_rgba8();
+            let pixel_at = |x| {
+                let p = im.xf.inverse() * Point::new(x, 25.0);
+                pixels.get_pixel(p.x.floor() as u32, p.y.floor() as u32).0
+            };
+            assert_eq!(pixel_at(40.0)[3], 0, "gap with a {background} Rasterize background");
+            assert_eq!(pixel_at(55.0), [255, 0, 0, 255], "copy with a {background} Rasterize background");
+            if background == "white" {
+                assert_eq!(pixel_at(18.0), [255; 4], "white padding inside the Rasterize image");
+            } else {
+                assert_eq!(pixel_at(18.0)[3], 0, "transparent padding inside the Rasterize image");
+            }
+        }
+    }
+
+    #[test]
+    fn raster_preparation_drops_refused_clip_copies_in_an_opacity_mask() {
+        use craft_geom::{Rect, Shape, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, OpacityMask};
+
+        let mut d = Document::new(100.0, 100.0);
+        let area = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::default());
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": 50}), visible: true });
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 10.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        let mask = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), art.into()], clip: true });
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::default_art());
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        report.art_left = report.art_left.with_added_objects(10);
+        super::walk_mask(&mut d, &mut n, &mut report);
+        let written = &n.extras().mask.as_ref().unwrap().art;
+        let region = super::effects::clip_outline(written.clipping_path().unwrap()).unwrap().0.bounding_box();
+        assert_eq!(region, area);
+        assert!(!super::image_keys(written).is_empty());
+    }
+
+    #[test]
+    fn masked_raster_placements_fall_back_when_the_full_cost_does_not_fit() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, Node};
+
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::ellipse(Rect::new(10.0, 10.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        n.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({"background": "transparent"}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"moveH": 20, "copies": 4}), visible: true },
+        ];
+        let id = n.id;
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let flattened = |room| {
+            let mut report = super::FlattenReport::new(super::Which::All, &d);
+            report.placements_left = room;
+            let out = super::flatten(&d, &mut report).unwrap();
+            (out, report.placements_left)
+        };
+        let (full, left) = flattened(12);
+        assert_eq!(left, 0);
+        let full = full.node(id).unwrap();
+        assert_eq!(full.children().unwrap().len(), 5);
+        assert_eq!(super::image_keys(full).len(), 2);
+
+        let (short, left) = flattened(4);
+        assert_eq!(left, 4);
+        let written = short.node(id).unwrap();
+        let mut images = 0;
+        written.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+        assert_eq!(images, 1);
+        assert!(written.geometric_bounds().unwrap().width() >= full.geometric_bounds().unwrap().width());
+        assert_eq!(short.images.keys().cloned().collect::<std::collections::BTreeSet<_>>(), super::image_keys(written));
     }
 
     #[test]

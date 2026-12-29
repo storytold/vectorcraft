@@ -451,10 +451,11 @@ fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
         left = remaining;
         let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
         if corners.into_iter().all(|(x, y)| hole.winding(kurbo::Point::new(x, y)) != 0) {
-            if inside_parts.len() == MAX_PARTS {
-                return Ok(None);
-            }
             inside_parts.push((b, ()));
+            // As many as are read of an image are evidence enough: their rows tell.
+            if inside_parts.len() == MAX_PARTS {
+                break;
+            }
         }
     }
     let mut top_row_bottom = f64::INFINITY;

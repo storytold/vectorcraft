@@ -39,6 +39,12 @@ fn max_glyphs() -> usize {
     max
 }
 
+/// Can a kept font hold a glyph with this outline and advance? It holds a finite negative advance
+/// as 0, and the spacing of the line makes up for it.
+fn can_write(outline: &BezPath, advance: f64) -> bool {
+    vectorcraft_text::can_write_file_glyph(outline) && advance.is_finite() && (advance < 0.0 || vectorcraft_text::can_write_file_advance(advance))
+}
+
 /// Glyphs that the kept fonts don't have yet, checked together before any of them is gathered
 /// ([`FileFontGlyphs::fits_with`]). Fonts are told apart by family and style, since all programs of
 /// one family and style share a kept font.
@@ -100,7 +106,7 @@ impl FileFontGlyphs {
     /// the line it belongs to ([`Self::license_line`]).
     pub fn gather_or_match(&mut self, program: FileProgram, text: &str, outline: &BezPath, advance: f64) -> bool {
         let font = program.font;
-        let writes = || vectorcraft_text::can_write_file_glyph(outline);
+        let writes = || can_write(outline, advance);
         let mut chars = text.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             if !self.wants(font, ch) || !writes() {
@@ -182,8 +188,8 @@ impl FileFontGlyphs {
     /// Can the kept font of `family` and `style` draw `glyph` once it also has the glyphs in `new`?
     /// `font` is the index of that font, or `None` when it isn't made yet. A glyph that fits goes into
     /// `new` when the font has none for its character. It must be the same glyph as the one the font or
-    /// `new` has for its character. A new glyph needs an outline that can be written, and room beside
-    /// all of `new`.
+    /// `new` has for its character. A new glyph needs an outline and a width that can be written, and
+    /// room beside all of `new`.
     pub fn fits_with<'a>(&self, font: Option<usize>, (family, style): (&'a str, &'a str), glyph: FileGlyph, new: &mut NewGlyphs<'a>) -> bool {
         let FileGlyph { ch, outline, advance } = glyph;
         let gathered = font.and_then(|font| self.fonts.get(font));
@@ -194,7 +200,7 @@ impl FileFontGlyphs {
             Entry::Occupied(first) => return *first.get() == (outline, advance),
             Entry::Vacant(first) => first,
         };
-        if !vectorcraft_text::can_write_file_glyph(&outline) {
+        if !can_write(&outline, advance) {
             return false;
         }
         // A character of a ligature has its room already.
@@ -535,6 +541,28 @@ mod tests {
         TEST_MAX_GLYPHS.set(g.count + 2);
         assert_eq!(fits(&g, &[("F", 'a'), ("Other", 'a'), ("Other", 'b')]), [true, true, false]);
         TEST_MAX_GLYPHS.set(MAX_GLYPHS);
+    }
+
+    /// A glyph wider than the font can store, alone, as a ligature and among glyphs checked together.
+    #[test]
+    fn a_glyph_too_wide_for_the_font_is_not_gathered() {
+        let mut g = FileFontGlyphs::default();
+        let font = g.font("F", "Regular", FileFontInfo::default);
+        let program = FileProgram { font, fs_type: None };
+        for (text, ch, advance, fits) in [
+            ("ab", 'a', 32_767.0, true),
+            ("cd", 'c', 32_768.0, false),
+            ("ef", 'e', -100.0, true),
+            ("gh", 'g', f64::NEG_INFINITY, false),
+            ("ij", 'i', f64::NAN, false),
+        ] {
+            let glyph = FileGlyph { ch, outline: BezPath::new(), advance };
+            assert_eq!(g.fits_with(Some(font), ("F", "Regular"), glyph, &mut NewGlyphs::default()), fits, "{advance}");
+            assert_eq!(g.gather_or_match(program, text, &BezPath::new(), advance), fits, "{text} at {advance}");
+            assert_eq!(g.has_ligature(font, text), fits, "{text} at {advance}");
+            assert_eq!(g.gather_or_match(program, &ch.to_string(), &BezPath::new(), advance), fits, "{ch} at {advance}");
+            assert_eq!(g.fonts[font].chars.contains_key(&ch), fits, "{ch} at {advance}");
+        }
     }
 
     #[test]

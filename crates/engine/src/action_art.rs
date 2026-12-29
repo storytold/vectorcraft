@@ -173,6 +173,7 @@ impl Session {
         let Some(st) = self.active() else { return };
         let (doc, art) = (document_of(st), NewArt::made_in(st, &step.before, &HashSet::new()));
         if !art.is_empty()
+            && has_room_for_mark(command, params)
             && let Some(mark) = self.journal.mark((self.journal.len(), at), command, params)
         {
             add_mark(params, mark.clone());
@@ -256,6 +257,15 @@ pub(crate) fn next_ids(docs: &[DocState]) -> Vec<NextId> {
 /// The marks in the [`MADE_ART`] of a step with `params`.
 fn marks_of(params: &Value) -> impl Iterator<Item = &str> {
     params.get(MADE_ART).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Whether the recorded step `(command, params)` still plays with one more mark. A batch shares its marks with
+/// its steps, which have marks of their own. Without a mark, later steps keep the recorded ids of its art.
+fn has_room_for_mark(command: &str, params: &Value) -> bool {
+    let most = if command == "command.batch" { MAX_ART_MARKS } else { MAX_STEP_MARKS };
+    let own = marks_of(params).count() + 1;
+    let inner = batch_commands(command, params).iter().map(|step| marks_of(&step["params"]).count()).max();
+    own <= most && own + inner.unwrap_or(0) <= MAX_STEP_MARKS
 }
 
 fn batch_commands<'a>(command: &str, params: &'a Value) -> &'a [Value] {
@@ -377,6 +387,7 @@ pub(crate) fn link(journal: &Journal, steps: &mut [(usize, (String, Value))]) {
         let Some(doc) = doc else { continue };
         origins.link_step(doc, step, art);
         if let Some(entry) = art.filter(|entry| !entry.art.is_empty())
+            && has_room_for_mark(&step.0, &step.1)
             && let Some(mark) = journal.mark((*n, 0), &step.0, &step.1)
         {
             origins.add(entry.doc, &entry.art, &mark);

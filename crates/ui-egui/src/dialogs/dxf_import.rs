@@ -1141,7 +1141,7 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                     if let Some(refused) = preview_refusal {
                         return Err(refused);
                     }
-                    let file = file.again().map_err(|e| e.to_string())?;
+                    let file = file.again();
                     let conversions = (source.converted.as_ref().and_then(|c| c.held.clone()), xref_held);
                     let then: crate::opening::Then = Box::new(move |_| drop(conversions));
                     crate::opening::start_with_then(app, &source.name, file.into(), p, false, Some(then));

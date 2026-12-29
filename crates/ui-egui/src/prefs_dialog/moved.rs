@@ -18,8 +18,8 @@ use crate::custom_toolbars::icons;
 
 /// Sets preference `key` from its control, as `prefs.set` does, and has the host write the preferences file now, as OK
 /// in the Preferences window does.
-pub(crate) fn set(app: &mut VectorcraftApp, key: &str, on: bool) -> Result<Value, String> {
-    let set = app.run("prefs.set", json!({ "key": key, "value": on }))?;
+pub(crate) fn set(app: &mut VectorcraftApp, key: &str, value: impl Into<Value>) -> Result<Value, String> {
+    let set = app.run("prefs.set", json!({ "key": key, "value": value.into() }))?;
     super::snapshot(app);
     app.prefs_changed = true;
     Ok(set)

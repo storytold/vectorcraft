@@ -58,6 +58,8 @@ pub(super) struct Part {
     busy: bool,
     /// The fonts the last download failed for, and why.
     errors: Vec<(Font, String)>,
+    /// The fonts of the last download, each with the offer it was started for.
+    tried: Vec<(Font, Offer)>,
     /// Why the last download did not start.
     refusal: Option<String>,
     /// The fonts to download next, each as it was offered when it was chosen.
@@ -158,6 +160,11 @@ pub(crate) fn running(ui: &mut Ui, progress: Progress) -> bool {
     stop
 }
 
+/// The offer of `font` in `offers`.
+fn offer_in<'a>(offers: &'a [(Font, Offer)], font: &Font) -> Option<&'a Offer> {
+    offers.iter().find(|(f, _)| f == font).map(|(_, offer)| offer)
+}
+
 impl Part {
     /// Looks the fonts up again when the list version changes. The last offers stay until the lookup finishes.
     fn follow_list(&mut self, version: u64) {
@@ -173,7 +180,13 @@ impl Part {
     }
 
     fn offer(&self, font: &Font) -> Option<&Offer> {
-        self.offers.iter().find(|(f, _)| f == font).map(|(_, offer)| offer)
+        offer_in(&self.offers, font)
+    }
+
+    /// Drops the errors of fonts that are now offered from another file than the one that failed.
+    fn drop_old_errors(&mut self) {
+        let Self { errors, offers, tried, .. } = self;
+        errors.retain(|(font, _)| offer_in(offers, font).is_none_or(|now| offer_in(tried, font).is_some_and(|tried| tried.file == now.file)));
     }
 
     fn may_start(&self) -> bool {
@@ -367,7 +380,8 @@ fn start(app: &mut VectorcraftApp, state: &mut State, caller: Caller, mut wanted
         app.status("The fonts are available now, so nothing was downloaded");
         return Ok(!state.fonts.is_empty());
     }
-    state.download.job = Some(app.font_downloads.start(caller, state.download.access, wanted)?);
+    state.download.job = Some(app.font_downloads.start(caller, state.download.access, wanted.clone())?);
+    state.download.tried = wanted;
     state.download.errors.clear();
     Ok(true)
 }
@@ -429,6 +443,7 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
             if owns_job {
                 let part = &mut dialog.state.download;
                 (part.job, part.progress, part.errors) = (None, None, errors);
+                part.drop_old_errors();
             }
         }
     });
@@ -526,6 +541,7 @@ pub(super) fn follow(app: &mut VectorcraftApp) {
                     dialogs.with(|h| h.get::<MissingFontsDialog>().map(|d| d.state.fonts.iter().map(font_of).collect()).unwrap_or_default());
                 part.offers = fonts.into_iter().filter_map(|font| font_downloads::offer(&list, &font).map(|offer| (font, offer))).collect();
                 part.looked_up = true;
+                part.drop_old_errors();
             }
             Ok(None) => {}
             Err(e) => {

@@ -810,9 +810,23 @@ impl ActionStudio {
 
     /// Untick every entry's pause-this-type field, then apply the history limit to the entries it kept.
     pub fn clear_pause_types(&mut self) {
+        self.resume_entries(|_| true);
+    }
+
+    /// Untick the pause-this-type field of every entry with the command of entry `id`, then apply the
+    /// history limit once, oldest first. `false` when there is no entry `id`.
+    pub fn resume_type(&mut self, id: u64) -> bool {
+        let Some(command) = self.find_entry(id).map(|e| e.command.clone()) else { return false };
+        self.resume_entries(|e| e.command == command);
+        true
+    }
+
+    /// Untick the pause-this-type field of the entries that `resumes` picks, then apply the history
+    /// limit once if any was ticked.
+    fn resume_entries(&mut self, resumes: impl Fn(&LiveEntry) -> bool) {
         self.revision = new_revision();
         let mut resumed = false;
-        let mut clear = |e: &mut LiveEntry| resumed |= std::mem::take(&mut e.pause_type);
+        let mut clear = |e: &mut LiveEntry| resumed |= resumes(e) && std::mem::take(&mut e.pause_type);
         for node in &mut self.nodes {
             match node {
                 LiveNode::Entry(e) => clear(e),
@@ -1682,6 +1696,30 @@ mod tests {
         assert!(live.set_params(ids[2], serde_json::json!({ "data": "x".repeat(fill) })));
         assert_eq!(commands(&live), ["b", "c"]);
         assert!(live.bytes() <= ActionStudio::MAX_BYTES);
+    }
+
+    #[test]
+    fn resuming_a_type_removes_its_oldest_entries_before_a_newer_one_of_another_type() {
+        let mut live = recorded(&["a", "a", "a", "b", "c"]);
+        let ids: Vec<_> = live.nodes.iter().map(LiveNode::id).collect();
+        let group = live.group_onto(ids[1], ids[0]).expect("grouped");
+        assert_eq!(live.group_onto(ids[2], ids[0]), Some(group));
+        for id in [ids[0], ids[1], ids[2], ids[4]] {
+            assert!(live.set_pause_type(id, true));
+        }
+        assert!(live.set_params(ids[3], serde_json::json!({ "data": "" })));
+        let fill = ActionStudio::MAX_BYTES - live.bytes() - 1024;
+        assert!(live.set_params(ids[3], serde_json::json!({ "data": "x".repeat(fill) })));
+        assert_eq!(live.entry_count(), 5, "the list is within the limit");
+        // The name goes past the limit by more than one small entry. The group ends with its second removal.
+        assert!(live.rename(group, "n".repeat(8192)));
+        assert!(live.bytes() > ActionStudio::MAX_BYTES);
+
+        assert!(live.resume_type(ids[1]));
+        assert_eq!(live.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [ids[2], ids[3], ids[4]]);
+        assert!(live.bytes() <= ActionStudio::MAX_BYTES);
+        assert_eq!([live.type_paused("a"), live.type_paused("c")], [false, true]);
+        assert!(!live.resume_type(group), "a group has no command type");
     }
 
     #[test]
