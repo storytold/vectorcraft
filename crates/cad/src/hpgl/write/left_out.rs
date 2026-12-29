@@ -8,7 +8,8 @@ use std::sync::Arc;
 use craft_geom::{PathData, bez::has_length};
 use kurbo::PathSeg;
 use vectorcraft_brush::BrushLookup;
-use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
+use vectorcraft_doc::node::ClipPaint;
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, split_clipping_path};
 
 use super::{MAX_NEST, PlacedBoxes, adds_plot_art, paints, plots_nothing, top_stroke};
 
@@ -92,9 +93,10 @@ fn path_has_length(path: &PathData) -> bool {
     path.subpaths.iter().any(|s| (0..s.segment_count()).any(|i| has_length(&PathSeg::Cubic(s.segment(i)))))
 }
 
-/// Would a plot draw some of `n` if it lay on the plotted region? `seen`: what the search of the whole
-/// plot has found so far, and can still copy. A placed file with too many objects to be drawn draws
-/// nothing, wherever it lies.
+/// Would a plot draw some of `n` if it lay on the plotted region? A placed file counts as drawn, whatever
+/// it holds, except one with too many objects to be drawn, which draws nothing wherever it lies. `nest`:
+/// how many symbols are around `n`. `seen`: what the search of the whole plot has found so far, and can
+/// still copy.
 pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
     n.visible && shown_draws(doc, brushes, n, nest, seen)
 }
@@ -211,16 +213,75 @@ fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen:
     }
     match &n.kind {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-            (has_own_look(doc, brushes, n) && holds_art(doc, n) && !seen.only_oversized(doc, n))
-                || n.children().into_iter().flatten().any(|c| draws(doc, brushes, c, nest, seen))
+            (has_own_look(doc, brushes, n) && holds_art(doc, n) && !seen.only_oversized(doc, n)) || contents_draw(doc, brushes, n, nest, seen)
         }
         NodeKind::SymbolInstance { symbol, .. } => {
             (instance_has_own_look(doc, brushes, n) && !seen.only_oversized(doc, n))
                 || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))
         }
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            !seen.only_oversized(doc, n) && (has_own_look(doc, brushes, n) || live_draws(doc, brushes, n, nest, seen))
+        }
         NodeKind::Image(_) => true,
+        NodeKind::Text(_) => holds_art(doc, n) || n.type_path_shape().is_some_and(|frame| paints(doc, brushes, &frame)),
         _ => holds_art(doc, n) && !seen.only_oversized(doc, n),
     }
+}
+
+/// Would a plot draw some of the members of layer or group `n`? A clipping path counts by the parts of it
+/// that paint ([`Node::clip_paint`]).
+fn contents_draw(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
+    let Some(children) = n.children() else { return false };
+    let drawn = |c: &Node| draws(doc, brushes, c, nest, seen);
+    let Some((clip, mut rest)) = n.clips().then(|| split_clipping_path(children)).flatten() else {
+        return children.iter().any(|c| drawn(c));
+    };
+    if rest.any(|c| drawn(c)) {
+        return true;
+    }
+    let ClipPaint { background, fill, stroke } = clip.clip_paint();
+    [background, fill, stroke].iter().flatten().any(drawn)
+}
+
+/// Would a plot draw some of the art that live object `n` makes from the objects in it? The boundary of
+/// a Repeater draws nothing. `nest` does not count `n`: an envelope makes the art of the envelopes in it
+/// together with its own.
+fn live_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
+    let drawn = |sources: &[Arc<Node>]| sources.iter().any(|c| draws(doc, brushes, c, nest, seen));
+    match &n.kind {
+        NodeKind::Repeat(r) => {
+            let sources = r.drawn_art(Some(doc));
+            drawn(&sources) || (r.samples_colors() && sources.iter().any(|c| hidden_paint_can_show(c)))
+        }
+        NodeKind::Blend { children, .. } => drawn(children) || children.iter().any(|c| hidden_paint_can_show(c)),
+        _ => n.children().is_some_and(|c| drawn(c)),
+    }
+}
+
+/// Could `n` show paint in a blend step or in a copy that takes a sampled color? Count hidden or
+/// transparent art and assume a symbol instance has paint without checking its art.
+/// A painted key counts even if the blend's steps draw nothing. Compound path members share one look.
+fn hidden_paint_can_show(n: &Node) -> bool {
+    let compound = matches!(n.kind, NodeKind::Compound { .. });
+    !n.visible
+        || n.opacity <= 0.0
+        || matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || holds_paint(n)
+        || (!compound && n.children().into_iter().flatten().any(|c| hidden_paint_can_show(c)))
+}
+
+/// Has a fill or stroke of `n`, or of its characters or type path, a paint? A gradient mesh has one at each
+/// point.
+fn holds_paint(n: &Node) -> bool {
+    let painted = |a: &Appearance| a.items.iter().any(|i| !i.paint().is_none());
+    painted(&n.appearance)
+        || match &n.kind {
+            NodeKind::Text(t) => {
+                t.runs.iter().any(|r| !r.style.fill.is_none() || !r.style.stroke.is_none()) || t.type_path_appearance().is_some_and(painted)
+            }
+            NodeKind::Mesh(_) => true,
+            _ => false,
+        }
 }
 
 /// `nodes` with the envelopes in them that distort appearance bending each stroked path along its own
