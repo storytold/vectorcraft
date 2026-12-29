@@ -406,6 +406,57 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
         * Affine::translate(-o)
 }
 
+/// The places where the visible Transform effects of `n` draw it: the map that takes `n` to each, and
+/// what its strokes scale by there. A Transform with copies draws the original where it is and maps
+/// each copy once more than the one before; a later Transform does so with all that those before it
+/// draw, about the box round all of it, so there are as many places as the effects' copies multiply to.
+/// `None` when that is more than `most`, when another geometry effect of `n` shows, or when `n` isn't a
+/// path or compound path and an effect does more than move it.
+pub fn transform_places(n: &vectorcraft_doc::Node, most: usize) -> Option<Vec<(Affine, f64)>> {
+    let path = crate::reshape::leaf_geometry(n).map(|(path, _)| path);
+    let effects = &n.appearance.effects;
+    let mut places = vec![(Affine::IDENTITY, 1.0)];
+    for e in effects.iter().filter(|e| e.visible && crate::is_geometry(&e.id)) {
+        if e.id != "distort.transform" {
+            return None;
+        }
+        // The box round all that the effects so far draw, moved by `back`.
+        let drawn = |back: Affine| match &path {
+            Some(path) => places.iter().filter_map(|(at, _)| path.transformed(back * *at).bounds()).reduce(|a, b| a.union(b)),
+            // Where the reference point is makes no difference to a move.
+            None => Some(Rect::ZERO),
+        };
+        let bounds = drawn(Affine::IDENTITY)?;
+        let mut p = crate::raster::geometry_params(effects, e, None, n.id.0);
+        pin_reference(&e.id, &mut p, n.id.0, drawn);
+        let options = TransformOptions::of(&p);
+        let (map, copies) = transform_map(bounds, &p, n.id.0);
+        if places.len().saturating_mul(copies.saturating_add(1)) > most {
+            return None;
+        }
+        let mut steps = vec![];
+        if copies == 0 {
+            steps.push((map, crate::geometry::stroke_scale(transform_affine(bounds, &p, n.id.0), options)));
+        } else {
+            let mut at = Affine::IDENTITY;
+            steps.push((at, 1.0));
+            for _ in 0..copies {
+                at *= map;
+                steps.push((at, crate::geometry::stroke_scale(at, options)));
+            }
+        }
+        if path.is_none() && !steps.iter().all(|(map, scale)| map.with_translation(Vec2::ZERO) == Affine::IDENTITY && *scale == 1.0) {
+            return None;
+        }
+        let mut next = Vec::with_capacity(steps.len().saturating_mul(places.len()));
+        for (step, by) in steps {
+            next.extend(places.iter().map(|(at, scale)| (step * *at, scale * by)));
+        }
+        places = next;
+    }
+    Some(places)
+}
+
 /// How much the visible Transform effects in a list can grow an object, each by its largest copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransformGrowth {
