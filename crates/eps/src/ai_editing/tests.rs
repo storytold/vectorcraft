@@ -32581,6 +32581,71 @@ fn a_photo_shadow_takes_no_comparisons_on_pages_the_photo_does_not_reach() {
     assert!(!notes.iter().any(|n| n.contains("drawn look")), "{notes:?}");
 }
 
+/// Images and groups in an opacity mask take what their effects make from the budget on saving as often as
+/// opening draws them for ten artboards: with just enough all stay live, also when opening has no more than
+/// four times that, and with an anchor less one is written as its drawn look, with a warning.
+#[test]
+fn art_in_a_mask_takes_the_budget_for_effects_for_its_artboards() {
+    use crate::import::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+    use vectorcraft_effects::EffectWork;
+    let lines = 1_000_000;
+    let new_doc = || {
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 1..10 {
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+            doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+        }
+        // The box of the art is the first artboard's.
+        let below = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), SKY);
+        put(&mut doc, below);
+        doc
+    };
+    let made = |n: &Node| EffectWork::new(100_000, lines).work_out(n).unwrap().anchors();
+
+    // Opening draws each photo twice, and once more on each of the ten artboards.
+    let mut photos = new_doc();
+    let photo = arched_photo(&mut photos);
+    let photo_work = 3 * (1 + 11 / 4) * made(&photo);
+    let mut members = vec![photo];
+    members.extend((0..2).map(|_| arched_photo(&mut photos)));
+    let art = group(&mut photos, members, false);
+    let masked = masked_square(&mut photos, art);
+    put(&mut photos, masked);
+
+    // It draws the group, whose Transform moves its member's opacity mask, up to four times and once more
+    // on each artboard.
+    let mut moved = new_doc();
+    let dot = square(&mut moved, Rect::new(20.0, 20.0, 40.0, 40.0), SKY);
+    let member = masked_square(&mut moved, dot);
+    let other = square(&mut moved, Rect::new(20.0, 60.0, 60.0, 80.0), SKY);
+    let transform = fx("distort.transform", serde_json::json!({"moveH": 80.0}));
+    let art = with_effects(group(&mut moved, vec![member, other], false), &[transform]);
+    let group_work = (1 + 13 / 4) * made(&art);
+    let masked = masked_square(&mut moved, art);
+    put(&mut moved, masked);
+
+    for (doc, all, id, warning, count) in
+        [(photos, photo_work, "warp.arc", writer::WARPED_IMAGES, 3), (moved, group_work, "distort.transform", writer::MASK_COMPARISONS, 1)]
+    {
+        assert!(all > 0, "{id}");
+        for (anchors, live) in [(all, count), (all - 1, count - 1)] {
+            let before = SAVE_WORK_LIMIT.replace(EffectWork::new(anchors, lines));
+            let out = export_ai_editing(&doc, &opts());
+            SAVE_WORK_LIMIT.set(before);
+            let out = out.unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == warning), live < count, "{id}, {anchors} of {all}: {:?}", out.warnings);
+            let before = OPEN_WORK_LIMIT.replace(EffectWork::new(4 * anchors, 4 * lines));
+            let (back, notes) = crate::ai_alone(&out.program).unwrap();
+            OPEN_WORK_LIMIT.set(before);
+            let mut kept = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+                kept += usize::from(n.appearance.effects.iter().any(|e| e.id == id));
+            });
+            assert_eq!(kept, live, "{id}, {anchors} of {all}: {notes:?}");
+        }
+    }
+}
+
 /// A document of `envelopes` envelopes, which take one of the reader's checks each, and above them an
 /// embedded photo with each of `images`.
 fn envelopes_and_photos(envelopes: usize, images: Vec<Vec<vectorcraft_doc::Effect>>) -> Document {
