@@ -929,13 +929,50 @@ fn image_art(name: String, format: &'static Format, src: PlacedFile<'_>, p: &Val
     Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None })
 }
 
+/// The bytes that page `page` (1-based) of the PDF, `.ai` or `.ait` file `name` (`file`) is read from: the
+/// parts that the page needs of a file on disk, kept in `excerpt`, or all of the file, also when an earlier
+/// read left it in memory.
+fn page_bytes<'b>(
+    name: &str,
+    format: &Format,
+    file: FileSource<'b>,
+    page: usize,
+    opts: &LoadOptions,
+    excerpt: &'b mut Option<Arc<Vec<u8>>>,
+    cmd: &str,
+) -> Result<fileio::FileBytes<'b>> {
+    if matches!(file, FileSource::File(file) if file.is_held_whole()) {
+        return fileio::FileBytes::whole(file);
+    }
+    if let Some(parts) = fileio::page_to_place(name, format, file, page, opts, excerpt)? {
+        return fileio::FileBytes::whole(parts);
+    }
+    document::held(&fileio::file_name(name), file, cmd)
+}
+
+/// The bytes of the file on disk `file` named `name` that File › Place reads its page `page` (zero-based)
+/// from, for [`pdf_preview_document`]. A file whose parts can't be told apart is read whole once, and
+/// `file` holds it from then on.
+pub fn pdf_page_bytes(name: &str, file: &fileio::OpenFile, page: usize, opts: &LoadOptions) -> Result<Arc<Vec<u8>>> {
+    let format = fileio::detect(name, file.head())
+        .filter(|_| document::is_pdf(name, file.head()))
+        .ok_or_else(|| bad(PLACE, format!("`{}` is not a PDF", fileio::file_name(name))))?;
+    let page = page.checked_add(1).ok_or_else(|| bad(PLACE, "page must be a whole number from 1"))?;
+    let source = FileSource::File(file);
+    let mut excerpt = None;
+    let read = page_bytes(name, format, source, page, opts, &mut excerpt, PLACE);
+    // A file that changed while it was read is the error, whatever the reader made of it.
+    source.finish()?;
+    read.map(|bytes| match bytes {
+        fileio::FileBytes::Shared(bytes) => Arc::clone(bytes),
+        fileio::FileBytes::Borrowed(bytes) => Arc::new(bytes.to_vec()),
+    })
+}
+
 /// Page `page` of the PDF, `.ai` or `.ait` file `src`, embedded.
 fn pdf_page(name: String, format: &'static Format, src: PlacedFile<'_>, page: usize, mut opts: LoadOptions, cmd: &str) -> Result<Loaded> {
     let mut excerpt = None;
-    let file = match fileio::page_to_place(src.name, format, src.file, page, &opts, &mut excerpt)? {
-        Some(parts) => fileio::FileBytes::whole(parts)?,
-        None => document::held(&name, src.file, cmd)?,
-    };
+    let file = page_bytes(src.name, format, src.file, page, &opts, &mut excerpt, cmd)?;
     // Without `textAs`, `textAsDefault` decides the text of a PDF the reader opens that carries neither
     // an editor's copy of its art nor a VectorCraft document ([`LoadOptions::text_as_for`]); the file
     // read for that check is the one the page is read from.

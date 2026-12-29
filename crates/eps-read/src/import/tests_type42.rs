@@ -367,13 +367,18 @@ fn moves_past_the_range_of_tracking_start_type_of_their_own() {
         let far = gap(show);
         assert!((far - want).abs() < 0.05, "{show}: {far} {want}");
     }
-    let r = read("/Helvetica findfont 2 scalefont setfont 50 20 moveto { pop pop 30 0 rmoveto currentpoint 2 2 rectfill } (AB) kshow");
-    let kinds: Vec<bool> = all(&r.document)
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
-        .map(|n| matches!(n.kind, NodeKind::Text(_)))
-        .collect();
-    assert_eq!(kinds, [true, true, false]);
+    // Moves along the baseline, and off it.
+    for off in [0, 6] {
+        let r = read(&format!(
+            "/Helvetica findfont 2 scalefont setfont 50 20 moveto {{ pop pop 30 {off} rmoveto currentpoint 2 2 rectfill }} (AB) kshow"
+        ));
+        let kinds: Vec<bool> = all(&r.document)
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Path { .. }))
+            .map(|n| matches!(n.kind, NodeKind::Text(_)))
+            .collect();
+        assert_eq!(kinds, [true, true, false], "{off}");
+    }
     // The type keeps the color it was shown in, whatever the procedure sets.
     let set = "/Helvetica findfont 2 scalefont setfont 0 0 1 setrgbcolor 50 20 moveto";
     let fills = |show: &str| -> Vec<_> { texts(&read(&format!("{set} {show}"))).iter().map(|t| t.runs[0].style.fill.clone()).collect() };
