@@ -176,18 +176,20 @@ const MAX_JOINED_UNITS: usize = 800;
 pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) -> bool {
     let units = pieces.iter().fold(0usize, |sum, n| sum.saturating_add(wrap_outline_units(n)));
     let joins = || units <= MAX_JOINED_UNITS || pieces.iter().map(|n| wrap_members(n).len()).sum::<usize>() < 2;
-    units <= source_units.max(MAX_TAKEN_WRAP) && (!(wrap.invert || wrap.offset < 0.0) || joins())
+    units <= source_units.max(MAX_TAKEN_WRAP) && (!runs_inside(wrap) || joins())
+}
+
+/// Whether the pieces of `n` are few enough for type to run into, or inside, their joined area. A clipping
+/// path that clips to where its members overlap wraps type by that area, which is one piece.
+pub fn pieces_join(n: &Node) -> bool {
+    let overlap = n.is_clipping_path() && n.clips_by_overlap();
+    overlap || wrap_outline_units(n) <= MAX_JOINED_UNITS || wrap_members(n).len() < 2
 }
 
 /// Whether type runs into, or inside, the joined area of `source` as its options ask, and cannot do so
-/// with `art`, which has the same options and too many pieces to join. A clipping path that clips to where
-/// its members overlap wraps type by that area, which is one piece.
+/// with `art`, which has the same options and too many pieces to join ([`pieces_join`]).
 pub fn stops_joining(source: &Node, art: &Node) -> bool {
-    let joins = |n: &Node| {
-        let overlap = n.is_clipping_path() && n.clips_by_overlap();
-        overlap || wrap_outline_units(n) <= MAX_JOINED_UNITS || wrap_members(n).len() < 2
-    };
-    art.extras().wrap.is_some_and(runs_inside) && !joins(art) && joins(source)
+    art.extras().wrap.is_some_and(runs_inside) && !pieces_join(art) && pieces_join(source)
 }
 
 /// Whether type runs into the objects that have these options, or inside them.

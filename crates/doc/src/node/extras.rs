@@ -600,10 +600,17 @@ impl Node {
     /// changes when `from` has no text wrap. Returns whether the outline limit drops the options.
     #[must_use = "a command warns when the outline limit drops the options"]
     pub fn take_text_wrap(&mut self, from: &Node) -> bool {
+        self.take_text_wrap_sized(from, crate::text::wrap_outline_units)
+    }
+
+    /// [`Self::take_text_wrap`] with the size of this object's outline as `units` gives it, for an object
+    /// that still changes.
+    #[must_use = "a command warns when the outline limit drops the options"]
+    pub fn take_text_wrap_sized(&mut self, from: &Node, units: impl FnOnce(&Node) -> usize) -> bool {
         if from.extras().wrap.is_none() {
             return false;
         }
-        let size = crate::text::wrap_outline_units(self);
+        let size = units(self);
         let too_large = size > crate::text::MAX_TAKEN_WRAP && size > crate::text::wrap_outline_units(from);
         match from.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Mesh(_) => {
@@ -788,17 +795,29 @@ impl Node {
     /// outlines of the objects with the options are together over [`crate::text::MAX_TAKEN_WRAP`] and
     /// larger than that of `from`.
     pub fn replace_shared_text_wrap(&mut self, from: &Node) -> bool {
+        self.replace_shared_text_wrap_sized(from, Self::found_wrap_units)
+    }
+
+    /// [`Self::replace_shared_text_wrap`] with the size of the outlines of the objects with the options as
+    /// `units` gives it, for a group that still changes.
+    pub fn replace_shared_text_wrap_sized(&mut self, from: &Node, units: impl FnOnce(&Node) -> usize) -> bool {
         let Some(wrap) = from.extras().wrap else { return false };
         if self.extras().wrap.is_some() || self.found_text_wrap().is_none() {
             return false;
         }
-        let mut found = vec![];
-        self.found_wrap_objects(&mut found);
-        if !wrap_fits(shown_outline_units(found), crate::text::wrap_outline_units(from)) {
+        if !wrap_fits(units(self), crate::text::wrap_outline_units(from)) {
             return false;
         }
         self.set_found_text_wrap(wrap);
         true
+    }
+
+    /// The anchors and subpaths of the outlines of the objects whose options [`Self::found_text_wrap`]
+    /// finds.
+    pub fn found_wrap_units(&self) -> usize {
+        let mut found = vec![];
+        self.found_wrap_objects(&mut found);
+        shown_outline_units(found)
     }
 
     /// Put the objects whose options [`Self::found_text_wrap`] finds in `found`.
