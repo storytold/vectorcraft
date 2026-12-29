@@ -280,10 +280,7 @@ fn leads_to(file: &File, path: &str, at: usize, pos: usize) -> bool {
 
 /// The modules from the crate root to the inline `modules` of the file at `path`.
 pub(super) fn file_modules(path: &str, modules: &[String]) -> Vec<String> {
-    let below = path
-        .strip_prefix("src/")
-        .or_else(|| path.rsplit_once("/src/").or_else(|| path.rsplit_once("/tests/")).map(|(_, below)| below))
-        .unwrap_or(path);
+    let below = path.rsplit_once("/src/").or_else(|| path.rsplit_once("/tests/")).map_or(path, |(_, below)| below);
     let mut of_file: Vec<String> = below.trim_end_matches(".rs").split('/').map(str::to_owned).collect();
     if module_parent(path).is_none() {
         // A crate root: `lib.rs`, `main.rs`, `bin/names.rs`, `tests/names.rs`.

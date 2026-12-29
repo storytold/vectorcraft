@@ -1262,7 +1262,7 @@ pub(super) fn starts_itself(file: &File, t: &TestFn, span: Span) -> Option<bool>
 }
 
 /// What a guard for another test does.
-const STARTS_ANOTHER: &str = "starts another test in a process of its own, and nothing after that runs for this one";
+pub(super) const STARTS_ANOTHER: &str = "starts another test in a process of its own, and nothing after that runs for this one";
 
 /// The hit of `rule` for `t`, which [`starts_another`] test before `at`.
 pub(super) fn idle_hit(file: &File, t: &TestFn, at: usize, rule: Rule) -> Hit {
@@ -1284,10 +1284,8 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
         return false;
     }
     // The rest of the path is compared only where the place of the file gives its module.
-    let below = file.path.strip_prefix("src/").or_else(|| {
-        let (root, below) = file.path.split_once("/src/")?;
-        (!root.split('/').any(|part| matches!(part, "tests" | "benches" | "examples"))).then_some(below)
-    });
+    let below = file.path.split_once("/src/").filter(|(root, _)| !root.split('/').any(|part| matches!(part, "tests" | "benches" | "examples")));
+    let below = below.map(|(_, below)| below);
     if file.alternate_module
         || file.path.split('/').any(|part| part == "support")
         || below.is_none_or(|below| {
@@ -1303,7 +1301,8 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     {
         return true;
     }
-    path.rsplit("::").skip(named).zip(super::counted_rows::file_modules(file.path, &[]).iter().rev()).all(|(part, own)| part == own)
+    let mut own = super::counted_rows::file_modules(file.path, &[]).into_iter().rev();
+    path.rsplit("::").skip(named).all(|part| own.next().is_some_and(|own| own == part))
 }
 
 /// The paths of the tests that the `in_own_process` calls of `run` before `to` name with a literal.
@@ -1452,6 +1451,11 @@ mod tests {
             assert_eq!(check(file, &format!("current::{test}")), 0);
             assert_eq!(check(file, test), 0);
         }
+        // The path is longer than that of the test. The test of a crate root has no module.
+        for (file, path) in [("crates/x/src/lib.rs", "other"), ("crates/x/src/art/current.rs", "other::art::current")] {
+            assert_eq!(check(file, &format!("{path}::{test}")), 1, "{file}: {path}");
+        }
+        assert_eq!(check("crates/x/src/lib.rs", test), 0);
         for file in ["crates/x/src/bin/current.rs", "crates/x/src/support/current.rs"] {
             assert_eq!(check(file, &format!("other::{test}")), 0);
         }

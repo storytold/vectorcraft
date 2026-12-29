@@ -432,7 +432,6 @@ const COLOR_KEYS: &[Keep] = &[
     Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "draw_rows_in_print", why: "the rows show swatch colors" },
     Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "follow_new_profiles", why: "it tells the profiles of a drawing apart" },
     Keep { file: "crates/ui-egui/src/dialogs/dimension.rs", function: "printed_picker_color", why: "it keeps colors" },
-    Keep { file: "crates/ui-egui/src/dialogs/save_pdf.rs", function: "summary_key", why: "it keeps the warnings of a check" },
     Keep { file: "crates/ui-egui/src/dialogs/shapes.rs", function: "ArcPreviewPrefs::sync", why: "the picture is an arc with a fill and a stroke" },
     Keep { file: "crates/ui-egui/src/dock.rs", function: "BodyInputs::of", why: "the plug-ins are in the key" },
     Keep { file: "crates/ui-egui/src/font_studio/import_fonts.rs", function: "Sized::revision", why: "it draws a glyph of a font" },

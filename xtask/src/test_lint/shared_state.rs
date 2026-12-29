@@ -630,6 +630,7 @@ fn guarded(file: &File, t: &TestFn, since: usize, (from, to): Span) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared_process::STARTS_ANOTHER;
     use super::super::{Ctx, finish, lint_file, touches};
 
     fn found(path: &str, src: &str) -> Vec<(usize, String)> {
@@ -871,7 +872,7 @@ json!({\"command\": \"text.rescanFonts\"})
         ] {
             let found = told(path, "tests::other", body);
             assert_eq!(found.len(), 1, "{body}: {found:?}");
-            assert!(found[0].0 == line && found[0].1.starts_with("starts another test"), "{body}: {found:?}");
+            assert!(found[0].0 == line && found[0].1.starts_with(STARTS_ANOTHER), "{body}: {found:?}");
             let name = if path.ends_with("/fontlist.rs") { "tests::fontlist::t" } else { "tests::t" };
             assert_eq!(told(path, name, body), [], "its own name: {body}");
         }

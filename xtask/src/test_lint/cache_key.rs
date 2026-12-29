@@ -457,6 +457,7 @@ fn without_conversions(m: &[u8], (from, to): Span) -> Span {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared_process::STARTS_ANOTHER;
     use super::super::{Ctx, finish, lint_file, touches};
     use std::collections::BTreeSet;
 
@@ -584,7 +585,7 @@ mod tests {
         for uses in ["put(\"k\");", "put(\"k\");\nput(\"other\");", "let again = || put(\"k\");\nagain();"] {
             let found = told("a", uses);
             assert_eq!(found.len(), 1, "{uses}: {found:?}");
-            assert!(found[0].0 == "b" && found[0].1.starts_with("starts another test"), "{uses}: {found:?}");
+            assert!(found[0].0 == "b" && found[0].1.starts_with(STARTS_ANOTHER), "{uses}: {found:?}");
             assert_eq!(told("b", uses), [], "its own name: {uses}");
         }
         // The first call of `fill` is before the guard, which is above the function.
@@ -606,7 +607,7 @@ mod tests {
                 assert_eq!(pair(LOCKS, put, &format!("{helper}\nlet unused = || fill();")), 0);
                 let found = hits(&format!("{LOCKS}#[test]\nfn a() {{\n{put}\n}}\n#[test]\nfn b() {{\n{helper}\nfill();\n}}"));
                 assert_eq!(found.len(), 1);
-                assert!(found[0].test == "b" && found[0].note.starts_with("starts another test"));
+                assert!(found[0].test == "b" && found[0].note.starts_with(STARTS_ANOTHER));
             }
         }
     }
