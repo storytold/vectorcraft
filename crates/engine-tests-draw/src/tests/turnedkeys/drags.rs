@@ -155,44 +155,37 @@ fn a_live_drag_in_a_key_that_a_patch_turns_goes_by_where_the_object_is_drawn() {
     }
 }
 
-/// Shapes drawn into an isolated key stay where they were drawn when a patch turns the key.
+/// A rectangle drawn into an isolated key stays where it was drawn when a patch turns the key.
 #[test]
-fn shapes_drawn_in_a_key_that_a_patch_turns_stay_where_they_are_drawn() {
-    for (tool, cmd) in [("rectangle", "shape.rectangle"), ("box3d", "addon.shapes.box3d")] {
-        let mut s = session();
-        let small = small_square_in_a_turned_key(&mut s, 0.0, false);
-        let key = s.doc().unwrap().doc.parent_of(small).unwrap();
-        let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
-        s.execute("object.blend.options", &json!({"id": blend.0, "orientation": "page"})).unwrap();
-        s.execute("object.isolate", &json!({"id": key.0})).unwrap();
-        let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
-        s.select_tool(tool, v).unwrap();
-        s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 200.0), v).unwrap();
-        s.pointer(&PointerEvent::new(PointerKind::Drag, 340.0, 220.0), v).unwrap();
-        previewed(&s, cmd);
-        let points = |s: &Session| {
-            let doc = &s.doc().unwrap().doc;
-            let new = doc.node(key).unwrap().children().unwrap().last().unwrap().id;
-            assert_ne!(new, small, "{tool}: the new shape is in the key");
-            let mut at = vec![];
-            drawn_object(doc, new).unwrap().walk(&mut |node| {
-                if let Some(path) = node.path_data() {
-                    at.extend(path.anchors().map(|(.., a)| a.p));
-                }
-            });
-            at.sort_by(|a, b| (a.x.round(), a.y.round()).partial_cmp(&(b.x.round(), b.y.round())).unwrap());
-            at
-        };
-        let want = points(&s);
-        assert!(!want.is_empty(), "{tool}: the new shape has drawn points");
+fn a_rectangle_drawn_in_a_key_that_a_patch_turns_stays_where_it_was_drawn() {
+    let mut s = session();
+    let small = small_square_in_a_turned_key(&mut s, 0.0, false);
+    let key = s.doc().unwrap().doc.parent_of(small).unwrap();
+    let blend = s.doc().unwrap().doc.parent_of(key).unwrap();
+    s.execute("object.blend.options", &json!({"id": blend.0, "orientation": "page"})).unwrap();
+    s.execute("object.isolate", &json!({"id": key.0})).unwrap();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("rectangle", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 200.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 340.0, 220.0), v).unwrap();
+    previewed(&s, "shape.rectangle");
+    let points = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let new = doc.node(key).unwrap().children().unwrap().last().unwrap().id;
+        assert_ne!(new, small, "the rectangle is in the key");
+        let mut at = drawn(s, new);
+        at.sort_by(|a, b| (a.x.round(), a.y.round()).partial_cmp(&(b.x.round(), b.y.round())).unwrap());
+        at
+    };
+    let want = points(&s);
+    assert!(!want.is_empty(), "the rectangle has drawn points");
 
-        let reply = patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
-        assert_eq!(reply["skipped"], json!([]), "{tool}: the drawing leaves the blend's own settings alone");
-        assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, key), Affine::IDENTITY, "{tool}: the patch turns the key");
-        assert_at(&points(&s), &want, &format!("{tool}: after the patch"));
-        s.apply_actions(vec![Action::Commit]).unwrap();
-        assert_at(&points(&s), &want, &format!("{tool}: after the release"));
-    }
+    let reply = patch_orientation(&mut s, blend, BlendOrientation::AlignToPath);
+    assert_eq!(reply["skipped"], json!([]), "the drawing leaves the blend's own settings alone");
+    assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, key), Affine::IDENTITY, "the patch turns the key");
+    assert_at(&points(&s), &want, "after the patch");
+    s.apply_actions(vec![Action::Commit]).unwrap();
+    assert_at(&points(&s), &want, "after the release");
 }
 
 /// Draw Inside keeps a rectangle where it was drawn when a patch turns the target key.

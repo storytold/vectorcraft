@@ -1896,8 +1896,8 @@ also leaves out what the drag changed, and reports that as skipped, without a `k
 a mesh, or gives the points of a blend's spine other numbers, ends a tool's drag of those points without keeping the
 drag. One that only moves the path, mesh or blend as a whole does not end the drag. When a patch changes how a blend
 places or turns a key that holds what a tool is dragging or drawing, the preview on show is applied again where the
-canvas draws the object. The reply's `revision` is then older than the document's: read the document again before the
-next patch, or send that patch with `keep`. If the preview waits for release with Real-time Drawing and Editing off,
+canvas draws the object. The reply's `revision` can then be older than the document's: read the document again before
+the next patch, or send that patch with `keep`. If the preview waits for release with Real-time Drawing and Editing off,
 the reply's `revision` is the document's.
 
 On a large document, drill instead of dumping: `inspect_document {depth: 0}` (or `run_command document.inspect

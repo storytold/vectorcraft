@@ -2003,7 +2003,7 @@ impl Session {
 
     /// Runs a patch beneath the interaction in progress. If the patch changes where the tool's
     /// shown preview belongs, the preview runs again. The reply keeps the revision from before
-    /// that run, since the client's copy does not have what the run changed.
+    /// that run, so it can be older than the document's revision if the preview changes the document.
     fn patch_beneath(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         let shown = |s: &Self| {
             let st = s.active()?;
