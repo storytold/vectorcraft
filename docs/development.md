@@ -430,13 +430,17 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   message literals the scan finds, and the phrases a parameter schema's error builds at run time
   (`SCHEMA_PHRASES`), that one of them has no row for. The scan covers the crates in `MESSAGE_CRATES`, the
   effects and the crates whose errors the engine passes on included. It reads `Err("…")`, `Other(…)`,
-  `#[error(…)]` and `status(…)` messages, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
+  `#[error(…)]` and `status(…)` or `status_first(…)` messages, the texts of `io::Error::other(…)`, the tools' `Action::Status(…)` messages, messages given to an error enum's variant (`PsError::Limit(…)`, the reason
   in `EngineError::Disabled(id, …)`), to the engine's `bad(cmd, …)`, `err(…)` or `error(…)`, and to the PDF writer's
   `bad(…)` or `failed(…)`, and the messages a `.map_err(|e| …)` closure returns (from each `if` branch,
   `match` arm and statement of a block) or the handler a `.map_err(name)` names returns (a closure bound with `let name = |e| …;` or a
   function `fn name(…)`), and skips calls inside comments. A second scan (`i18n/tests/warnings.rs`) reads the warnings
-  that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)` or
-  `note(…)`, or returned by a function whose name ends in `warning`, `warnings`, `note` or `notes`. Two sentences written
+  that files and commands report: what is added to a list named `…warnings` or `…notes`, given to `warn(…)`,
+  `note(…)` or a function's `warning`, `note` or `notice` parameter, set in a `note` field, or returned by a function
+  whose name ends in `warning`, `warnings`, `note` or `notes`. It also reads the text that a function returns for an
+  error (`Err(too_large(n))`). The same scan reads the statuses that `apps/vectorcraft` and `apps/vectorcraft-web` set, and
+  the errors of the desktop app's clipboard, file and print services. The kinds of art that messages about `.ai` and EPS files list
+  (`UNREAD_KINDS`) need rows with the context `unread-kind`, and the report lists the missing ones. Two sentences written
   separately in the source are listed separately. A `@msgplural` row that contains both covers them
   (`VECTORCRAFT_I18N_DUMP_MESSAGES=messages.txt cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` lists them
   all). A missing row shows the English message. Other languages show messages in English until they add `@msg`

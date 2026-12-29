@@ -755,7 +755,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// document. A preview that Real-time Drawing off left unapplied is applied first, as the tool's own
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
-/// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
+/// reports it ([`Session::note_settled_preview_warnings`]). A dialog's live preview is canceled instead:
 /// only the dialog's OK keeps its values. So is a gesture with a plug-in's tool, which only its
 /// release keeps. Commands that ran on the preview, such as Copy, stay in the journal for their
 /// effects outside the document.
@@ -778,9 +778,7 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    s.note_settled_warning(w);
-                }
+                s.note_settled_preview_warnings(&v);
                 s.commit_interaction()
             }
             Err(_) => s.cancel_interaction(),

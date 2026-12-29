@@ -26343,7 +26343,8 @@ Overlapping shapes remain excluded from the text and genuine uncovered holes sta
 Area type inside such a group flows around the wrap objects above it in the group and above the group.
 When Auto Size changes the frame of that type, the type below the group is wrapped again. If that takes too much work
 for one edit, the type below keeps its shapes and the command's result has a `warning`, or a `previewWarning` beside
-the command's own `warning`.
+the command's own `warning`. When `warning` holds the warnings of an applied preview, `warningDetails` lists each one on
+its own.
 A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
 members there keep no text away. When a clip group clips to where the members of its clipping path overlap, as Make
 Clipping Mask does with a group on top, it is wrapped by that overlap: paths and compound paths count by their shapes,
@@ -27955,6 +27956,9 @@ font in that document, the font menus list the name once, and `warnings` of `doc
 installed font of that name is available again once the document's composite font is taken out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
+
+`text.replaceFont` and the commands that add from a library, such as `library.use`, join their warnings with `; ` in
+`warning`, and `warningDetails` lists them as separate strings.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
 name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the
@@ -33965,7 +33969,8 @@ Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards return an
 would delete the artboard the dialog opened on, and so does a running script's `vc.run` of one of them (a script
 that does not catch the error ends with it); close the dialog first.
 
-→ `{id, count, skipped: [family, or family and style…], fallback: [entry name…], artboards: [index…] (the artboards added), warning?}`.
+→ `{id, count, skipped: [family, or family and style…], fallback: [entry name…], artboards: [index…] (the artboards added), warning?, warningDetails?}`.
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings.
 `fallback` lists entries kept on the sheet whose font lacks a glyph needed by the sample. Create Font Sheet… opens a dialog
 (`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, `artboard` and `activeArtboard` (it lays the sheet out on the artboard that was active when it opened), with Preview, which starts
 off: switched on, it sets the whole sheet again after each change. OK is off while the sample text is empty. Plug-ins can't call the command, since the sheet lists the installed fonts as

@@ -1,5 +1,5 @@
 use super::super::{brush, plates};
-use super::art::{SymbolPdfs, element_name, join_and, sane};
+use super::art::{SymbolPdfs, element_name, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::{appearance_from_art_style, same_fitted_place};
@@ -2622,13 +2622,9 @@ impl<'a> Reader<'a> {
 
     /// An error that names everything in the data that isn't read, when there is any.
     fn check_supported(&mut self) -> Result<(), Unread> {
-        if !self.unknown.is_empty() {
-            let ops: Vec<String> = self.unknown.iter().map(|o| format!("`{o}`")).collect();
-            self.unsupported.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
-        }
-        if !self.unsupported.is_empty() {
-            let list: Vec<&str> = self.unsupported.iter().map(String::as_str).collect();
-            let error = format!("it has {}, which VectorCraft doesn't read from it yet", join_and(&list));
+        let ops: Vec<String> = self.unknown.iter().map(|op| format!("`{op}`")).collect();
+        if !self.unsupported.is_empty() || !ops.is_empty() {
+            let error = super::super::unread_error(self.unsupported.iter().chain(&ops));
             // The mode that the colors of the brushes' art count toward, as in [`Self::finish`].
             if let Some((lib, _)) = self.brush_library() {
                 self.count_brush_art_colors(&lib);

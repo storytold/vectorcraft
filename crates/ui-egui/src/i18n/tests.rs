@@ -436,6 +436,83 @@ fn messages_translate_in_every_complete_language() {
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
 }
 
+/// The messages on art that an `.ai` file holds and the reader leaves out show the kinds in their list, and the list
+/// itself, in the interface language. Operators stay as written. A kind without a row, and a list with an entry that is no
+/// kind, stay in English.
+#[test]
+fn unread_art_messages_translate_the_kinds() {
+    let rows = "@msg\tit has {_1}, which VectorCraft doesn't read from it yet\tEnthält {_1}.\n\
+                @msg\tthe file's layers weren't read ({why}): they hold the art of its page\tEbenen fehlen ({why})\n\
+                @msg\thidden layers have art this can't read ({kinds}), left out of them\tVerborgen: {kinds}\n\
+                @msg\tart VectorCraft can't read from the file yet is left out ({kinds})\tAusgelassen: {kinds}\n\
+                @msgplural\tart VectorCraft can't read from the file yet is left out ({kinds}, {n} more)|\
+                art VectorCraft can't read from the file yet is left out ({kinds}, {n} more)\t\
+                Ausgelassen: {kinds} + {n}|Ausgelassen: {kinds} + {n}\n\
+                unread-kind\topacity masks\tDeckkraftmasken\n\
+                unread-kind\topacity masks without readable art\tMasken ohne Grafik\n\
+                unread-kind\tplaced files\tPlatzierte Dateien\n\
+                unread-kind\twhole blends and masked objects with symbols that are left out\tAngleichungen und Masken\n\
+                unread-kind\toperators VectorCraft doesn't know ({ops})\tunbekannte Operatoren ({ops})\n\
+                unread-kind\tart in a part of the file that VectorCraft doesn't know (`{type}`)\tunbekannter Teil (`{type}`)\n\
+                variable-list-two\t{0}, {1}\t{0} und {1}\n\
+                variable-list-middle\t{0}, {1}\t{0}; {1}\n\
+                variable-list-end\t{0}, {1}\t{0} sowie {1}";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    for (english, shown) in [
+        ("it has placed files, which VectorCraft doesn't read from it yet", "Enthält Platzierte Dateien."),
+        ("it has symbols, which VectorCraft doesn't read from it yet", "Enthält symbols."),
+        (
+            "it has opacity masks without readable art and placed files, which VectorCraft doesn't read from it yet",
+            "Enthält Masken ohne Grafik und Platzierte Dateien.",
+        ),
+        (
+            "it has opacity masks, operators VectorCraft doesn't know (`Xx`, `y)`) and placed files, which VectorCraft doesn't read from it yet",
+            "Enthält Deckkraftmasken; unbekannte Operatoren (`Xx`, `y)`) sowie Platzierte Dateien.",
+        ),
+        (
+            "it has operators VectorCraft doesn't know (`x`)y`) and placed files, which VectorCraft doesn't read from it yet",
+            "Enthält unbekannte Operatoren (`x`)y`) und Platzierte Dateien.",
+        ),
+        (
+            "it has placed files and whole blends and masked objects with symbols that are left out, which VectorCraft doesn't read from it yet",
+            "Enthält Platzierte Dateien und Angleichungen und Masken.",
+        ),
+        (
+            "it has art in a part of the file that VectorCraft doesn't know (`ArtFrob`) and placed files, which VectorCraft doesn't read from it yet",
+            "Enthält unbekannter Teil (`ArtFrob`) und Platzierte Dateien.",
+        ),
+        ("it has placed files and new things, which VectorCraft doesn't read from it yet", "Enthält placed files and new things."),
+        ("hidden layers have art this can't read (`Xx`, placed files), left out of them", "Verborgen: `Xx` und Platzierte Dateien"),
+        ("hidden layers have art this can't read (`x`y`, placed files), left out of them", "Verborgen: `x`y` und Platzierte Dateien"),
+        (
+            "art VectorCraft can't read from the file yet is left out (opacity masks, placed files)",
+            "Ausgelassen: Deckkraftmasken und Platzierte Dateien",
+        ),
+        (
+            "art VectorCraft can't read from the file yet is left out (`Xx`, opacity masks, placed files, 2 more)",
+            "Ausgelassen: `Xx`; Deckkraftmasken; Platzierte Dateien + 2",
+        ),
+        (
+            "the file's layers weren't read (it has placed files, which VectorCraft doesn't read from it yet): they hold the art of its page",
+            "Ebenen fehlen (Enthält Platzierte Dateien.)",
+        ),
+    ] {
+        assert_eq!(message_in(&catalog, de, english), shown);
+        assert_eq!(message_in(&catalog, Lang::EN, english), english);
+    }
+    assert_eq!(unread_kinds(&catalog, de, "`x`)y`", false).as_deref(), Some("`x`)y`"));
+
+    // Without rows for the list, an English list keeps its form.
+    for list in ["opacity masks, symbols and placed files", "opacity masks, placed files", "placed files"] {
+        assert_eq!(unread_kinds(&catalog, Lang::EN, list, false).as_deref(), Some(list));
+    }
+    for list in ["", "opacity masksand symbols", "placed files, ", "`Xx", "operators VectorCraft doesn't know (Xx)"] {
+        assert_eq!(unread_kinds(&catalog, de, list, false), None, "{list:?}");
+    }
+}
+
 /// The warnings of what a library's text item does not keep show the names in their list, and the list
 /// itself, in the interface language. A name without a row and a list of another form stay in English.
 #[test]
@@ -985,14 +1062,26 @@ fn language_command_sets_the_preference() {
 }
 
 /// Every `tl!("…")` and `tl_later!("…")` literal and every literal given to `tr` ([`tr_literals_in`]) in the sources of
-/// this crate and of the dialogs' crate, each file read up to its first inline test module.
+/// this crate and of the dialogs' crate, each file read up to its first inline test module, and the browser app's
+/// ([`web_templates`]).
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
     let mut literals = std::collections::BTreeSet::new();
     for code in interface_sources() {
         literals.extend(tl_literals_in(&code));
         literals.extend(tr_literals_in(&code));
     }
+    literals.extend(web_templates());
     literals
+}
+
+/// The templates of the browser app's statuses that a plain row translates before a file's name goes in
+/// (`apps/vectorcraft-web/src/read_budget.rs`).
+fn web_templates() -> Vec<String> {
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/vectorcraft-web/src");
+    let files = rust_sources(vec![web]);
+    let calls =
+        |code: &str| calls_of(&without_comments(code), "translate").iter().filter_map(|args| literal_argument(args.first()?)).collect::<Vec<_>>();
+    files.iter().flat_map(|(_, code)| calls(code)).collect()
 }
 
 /// The catalog keys (`one|other`) of the English plural forms given to `trn` in the sources [`tl_literals`] reads.
@@ -1216,6 +1305,9 @@ struct SourceFn<'a> {
     public: bool,
     /// Position of its `label` parameter among a call's arguments (`self` not counted).
     label: Option<usize>,
+    /// Position, counted the same way, of a `warning`, `note` or `notice` parameter that takes text, in a function that
+    /// answers no question about it (does not return a `bool`).
+    warning: Option<usize>,
     /// Takes `self`: called as `.name(`, so a free function of the same name (`background::run`) is not it.
     method: bool,
     /// What stands between its parameters and its body: the return type, and a `where` clause.
@@ -1515,8 +1607,8 @@ fn source_fns(file: usize, text: &str) -> Vec<SourceFn<'_>> {
             rest = close.map_or("", |n| &rest[n + 1..]);
         }
         let Some(params) = rest.strip_prefix('(') else { continue };
-        let names: Vec<&str> =
-            arguments(params).into_iter().map(|p| p.split(':').next().unwrap_or("").trim().trim_start_matches("mut ").trim()).collect();
+        let taken = arguments(params);
+        let names: Vec<&str> = taken.iter().map(|p| p.split(':').next().unwrap_or("").trim().trim_start_matches("mut ").trim()).collect();
         let after_params = &params[top_level(params).1..];
         let (Some(open), semi) = (after_params.find('{'), after_params.find(';')) else { continue };
         if semi.is_some_and(|s| s < open) {
@@ -1527,7 +1619,13 @@ fn source_fns(file: usize, text: &str) -> Vec<SourceFn<'_>> {
         let skip = usize::from(names.first().is_some_and(|n| n.ends_with("self")));
         let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
         let label = names.iter().position(|n| *n == "label").map(|k| k - skip);
-        out.push(SourceFn { file, name, public: line.contains("pub"), label, method: skip == 1, returns: &after_params[..open], body });
+        let returns = &after_params[..open];
+        let is_warning = |(name, param): (&&str, &&str)| {
+            let text = ["String", "str"].iter().any(|t| holds_ascii_word(param, t)) && !param.contains("&mut ");
+            ["warning", "note", "notice"].contains(name) && text
+        };
+        let warning = names.iter().zip(&taken).position(is_warning).filter(|_| !holds_ascii_word(returns, "bool")).map(|k| k - skip);
+        out.push(SourceFn { file, name, public: line.contains("pub"), label, warning, method: skip == 1, returns, body });
     }
     out
 }
@@ -1539,7 +1637,11 @@ fn marker_args(text: &str) -> Vec<&str> {
 
 /// The argument at `g`'s `label` position at each call of `g` in `text`.
 fn call_args<'a>(text: &'a str, g: &SourceFn) -> Vec<&'a str> {
-    let Some(k) = g.label else { return vec![] };
+    g.label.map(|k| arguments_at(text, g, k)).unwrap_or_default()
+}
+
+/// The argument at position `k` of each call of `g` in `text`.
+fn arguments_at<'a>(text: &'a str, g: &SourceFn, k: usize) -> Vec<&'a str> {
     let call = format!("{}(", g.name);
     text.match_indices(&call)
         .filter(|(at, _)| !text[..*at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') && !text[..*at].ends_with("fn "))
@@ -1662,6 +1764,7 @@ fn dump_source_strings() {
         all.extend(plural_literals());
         all.extend(runtime_choice_names());
         all.extend(TEXT_ITEM_LOSSES.map(String::from));
+        all.extend(unread_kind_names().map(String::from));
         let text: String = all.iter().map(|s| format!("{}\n", s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t"))).collect();
         assert_eq!(text.lines().count(), all.len(), "the dump holds each string on one line");
         let names = runtime_choice_names();
@@ -2029,6 +2132,7 @@ fn untranslated_report() {
             |m: &String| has_message_row(&catalog, lang, m) || shapes.get(*code).is_some_and(|shapes| shapes.contains(&warnings::message_shape(m)));
         add(code, "messages", messages.iter().filter(|m| !has_row(m)).cloned().collect::<BTreeSet<_>>());
         add(code, "text item loss names", text_item_loss_gaps(&catalog, lang));
+        add(code, "unread art kinds", unread_kind_gaps(&catalog, lang));
         let meanings = vectorcraft_eps::POSTSCRIPT_ERRORS.iter().filter(|(_, m)| message(lang, m) == *m).map(|(_, m)| m.to_string());
         add(code, "PostScript error meanings", meanings.collect());
     }
@@ -2077,7 +2181,8 @@ fn untranslated_report() {
 /// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
 /// that arrives in command replies, the templates for a paste that dropped features, the warnings
 /// for settings a text item does not keep, the warnings that files and commands report
-/// ([`warnings::warning_literals`]), and the font messages ([`font_sentences`]). The Create Font window looks up
+/// ([`warnings::warning_literals`]), the messages of the desktop and browser apps ([`warnings::app_messages`]), and the
+/// font messages ([`font_sentences`]). The Create Font window looks up
 /// the first line of a font error by itself, so the error stands here without the detail on its second line.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
@@ -2093,6 +2198,7 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
     messages.extend(TEXT_ITEM_LOSS_WARNINGS.map(String::from));
     messages.extend(warnings::warning_literals());
+    messages.extend(warnings::app_messages());
     messages
 }
 
@@ -2207,6 +2313,48 @@ fn text_item_loss_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet
     TEXT_ITEM_LOSSES.into_iter().filter(|name| catalog.get(lang, TEXT_ITEM_LOSS_CONTEXT, name).is_none()).map(String::from).collect()
 }
 
+/// The names that [`unread_kinds`] translates.
+fn unread_kind_names() -> impl Iterator<Item = &'static str> {
+    UNREAD_KINDS.into_iter().chain([UNKNOWN_OPERATORS, UNKNOWN_PART])
+}
+
+/// The names of [`unread_kind_names`] whose context has no row in `lang`.
+fn unread_kind_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet<String> {
+    unread_kind_names().filter(|name| catalog.get(lang, UNREAD_KIND_CONTEXT, name).is_none()).map(String::from).collect()
+}
+
+/// The kinds of unread art without a contextual row appear in the report.
+#[test]
+fn untranslated_report_checks_unread_art_kinds() {
+    let rows = "unread-kind\tplaced files\tPlatzierte Dateien\n\tsymbols\tSymbole";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let gaps = unread_kind_gaps(&catalog, catalog.from_code("de").unwrap());
+    assert!(!gaps.contains("placed files"), "a translated kind is not listed");
+    assert!(gaps.contains("symbols"), "a kind translated in another context only is listed");
+    assert!(gaps.contains(UNKNOWN_OPERATORS), "the entry for operators is listed");
+    assert!(gaps.contains(UNKNOWN_PART), "the entry for a part of the file is listed");
+    assert_eq!(gaps.len(), UNREAD_KINDS.len() + 1, "every other name is listed: {gaps:?}");
+}
+
+/// Every kind of art that the `.ai` reader records as unread has an entry in [`UNREAD_KINDS`], so the interface
+/// translates it: the literals and constants at each place that records one.
+#[test]
+fn every_recorded_unread_kind_is_registered() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let records = ["unreadable(", "unread_object(", "unread_box(", "unsupported.insert(", "hidden_unread.insert(", "mark_unread("];
+    let files = rust_sources(vec![crates.join("eps-read/src/import")]);
+    let mut consts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (name, value) in files.iter().flat_map(|(_, code)| str_consts(code)) {
+        consts.entry(name).or_default().push(value);
+    }
+    let recorded: std::collections::BTreeSet<String> =
+        files.iter().flat_map(|(_, code)| marked_source_messages(code, &records, &[], &consts)).collect();
+    assert!(recorded.contains("placed files") && recorded.contains("very large images"), "the scan reads literals and constants: {recorded:?}");
+    let unregistered: Vec<_> = recorded.iter().filter(|kind| !UNREAD_KINDS.contains(&kind.as_str())).collect();
+    assert!(unregistered.is_empty(), "add these kinds to UNREAD_KINDS: {unregistered:?}");
+}
+
 /// The text item warnings and the setting names without a contextual row appear in the report.
 #[test]
 fn untranslated_report_checks_text_item_losses() {
@@ -2241,6 +2389,12 @@ fn untranslated_report_checks_every_message_crate() {
         ("import", "the image's size can't be read"),
         ("cut", "nothing to cut: the objects hold no paths (type, images, symbols and live art are left out)"),
         ("text-import", "not a Word document: its package has no main document part"),
+        ("addons", "bridges need a cut path without live effects"),
+        ("engine-base", "no active document"),
+        ("flatten", "a document keeps at most {COMPOSITE_FONTS_MAX} composite fonts"),
+        ("script", "the grants file would be too large"),
+        ("script", "has a font without a style"),
+        ("zip", "stopped before the archive was finished"),
     ];
     assert!(reported.contains(vectorcraft_tools::objects_on_path::CLICK_PATH), "the report skips the tools' statuses");
     for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
@@ -3130,17 +3284,35 @@ const MESSAGE_CRATES: &[&str] = &[
     "three-d",
     "freehand",
     "ui-dialogs",
+    "addons",
+    "engine-base",
+    "flatten",
+    "script",
+    "zip",
 ];
 
-/// Where a message literal starts: a status, an error value, a `thiserror` message.
-const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Other(", "Err(", "ok_or(", "ok_or_else(|| ", "#[error(", "Toast::own("];
+/// Where a message literal starts: a status, an error value, an `io::Error`'s text, a `thiserror` message.
+const MESSAGE_MARKERS: &[&str] = &[
+    ".status(",
+    ".status_first(",
+    "ui.status = ",
+    "status = ",
+    "Other(",
+    "Error::other(",
+    "Err(",
+    "ok_or(",
+    "ok_or_else(|| ",
+    "#[error(",
+    "Toast::own(",
+];
 
 /// Helpers that make an error from a message, by crate, with the number of arguments before the
 /// message: the engine's `bad(cmd, msg)` (`EngineError::BadParams`), `err(msg)` (`cmd/fileio`)
-/// and `error(msg)` (`cmd/dimension.rs`), the same `err(msg)` and `bad(cmd, msg)` in the importers, the script host's `fail(msg)` (`script/files.rs`,
-/// `script/dollar.rs`) and `value(msg)`, which gives the messages the script `File` object's own
-/// code throws (`script/files.rs`), `.over(limit)` for a limit a run passes (`script/mod.rs`) and
-/// `param(msg)` for `script.run`'s parameters (`cmd/scripts.rs`), the PDF writer's `bad(why)` (`forms.rs`) and `failed(why)` (`encrypt.rs`, `linearize.rs`), the
+/// and `error(msg)` (`cmd/dimension.rs`), the same `err(msg)` and `bad(cmd, msg)` in the importers and the crates split
+/// from the engine, the script host's `fail(msg)` (`files.rs`, `dollar.rs`), `error(msg)` for the messages the script
+/// `File` object's own code throws (`files.rs`), `bad(what)` for a dialog's description (`scriptui.rs`),
+/// `refused(msg, path)` for a file it does not open (`dom/save_options.rs`) and `.over(limit)` for a limit a run passes
+/// (`run.rs`), `param(msg)` for `script.run`'s parameters (`cmd/scripts.rs`), the PDF writer's `bad(why)` (`forms.rs`) and `failed(why)` (`encrypt.rs`, `linearize.rs`), the
 /// plug-in host's `bad(what)` (a parameter's spec and dialog keys), `wrong(what)` (a parameter's
 /// value), `out_err(at, msg)` (plug-in output), `in_range(x, lo, hi, at, what)` and
 /// `unit(x, at, what)` (a painted effect's numbers) and `.read_packed(packed, what, max)` (the block
@@ -3158,8 +3330,15 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("engine", "error(", 0),
     ("engine", "fail(", 0),
     ("engine", "value(", 0),
-    ("engine", ".over(", 0),
     ("engine", "param(", 0),
+    ("addons", "bad(", 1),
+    ("engine-base", "bad(", 1),
+    ("flatten", "bad(", 1),
+    ("script", ".over(", 0),
+    ("script", "bad(", 0),
+    ("script", "error(", 0),
+    ("script", "fail(", 0),
+    ("script", "refused(", 0),
     ("import", "err(", 0),
     ("text-import", "bad(", 1),
     ("pdf", "bad(", 0),
@@ -3191,7 +3370,8 @@ const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
 /// Messages that are signals, not text for people, the name of a plug-in export that an error
 /// message holds (`vc_manifest points outside memory`), the steps of the path to a script
 /// result's part that an error message holds (`vc.run: the result{place} is too large for a script`),
-/// labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`), a mark the engine reads and takes
+/// labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`), an error's code or message with the
+/// detail after it (`engine-base/src/error.rs`, `script/src/dom/save_options.rs`), a mark the engine reads and takes
 /// off again (`cmd/plugin.rs`), and a font error that gets the name it is about on the line after it, whose first line
 /// is translated by itself (`font_collection.rs`, `font_import/several.rs`).
 const NOT_MESSAGES: &[&str] = &[
@@ -3202,6 +3382,8 @@ const NOT_MESSAGES: &[&str] = &[
     ".{k}{place}",
     "{name}: {family}",
     "{file}{folder}",
+    "{code}: {0}",
+    "{message}: {path}",
     "{FOLDER_DENIAL_MARK}{reason}",
     "{error}{separator}{}",
     "{error}{separator}{name}",
@@ -3468,7 +3650,7 @@ fn handler_returns<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
     out
 }
 
-/// Where each value of a local that a `.status(name)` in `code` shows can start: the statement of
+/// Where each value of a local that a `.status(name)` or `.status_first(name)` in `code` shows can start: the statement of
 /// the nearest `let name = ` before that call in the same function whose block is still open at
 /// the call (`let line = format!("…");`, `let line = match place { … };`, up to its `;`), read as
 /// [`closure_returns`] reads a closure. A `let` in a block that a `}` closes before the call is
@@ -3477,7 +3659,7 @@ fn handler_returns<'a>(code: &'a str, name: &str) -> Vec<&'a str> {
 /// a brace in a comment is not seen. A local that no `.status(name)` shows is not read.
 fn status_locals(code: &str) -> Vec<&str> {
     let mut out = vec![];
-    for (at, m) in code.match_indices(".status(") {
+    for (at, m) in code.match_indices(".status(").chain(code.match_indices(".status_first(")) {
         let rest = &code[at + m.len()..];
         let name = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len())];
         if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || !rest[name.len()..].starts_with(')') {

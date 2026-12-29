@@ -1063,6 +1063,8 @@ impl VectorcraftApp {
         }
         parts.extend(font_warnings);
         self.ui.status = parts.join("; ");
+        // The status bar translates each part by itself, as it does a command's own warnings.
+        self.ui.status_command_warnings = (parts.len() > 1).then(|| (self.ui.status.clone(), parts));
         if self.ui.status.is_empty() {
             self.ui.replace_font_warning = None;
         } else if let Some(warning) = &mut self.ui.replace_font_warning {
