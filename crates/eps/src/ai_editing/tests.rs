@@ -18025,6 +18025,79 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
     assert!(!program(&type_with_appearances()).contains(" 1 Bg\n"));
 }
 
+/// Type whose own fills and strokes paint with one gradient, each at a place of its own, or whose
+/// gradient a Transform moves, is written as type and comes back with each gradient where the type has
+/// it: a fill and a stroke, over each other in either order, at the place of the type's box or by hand,
+/// two fills, a stroke inside the outline, gradients held by other settings that the data writes with
+/// the same stops, very short ones that run different ways, and a Transform that moves, or turns and
+/// scales about a corner, on the type or on its fill.
+#[test]
+fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves() {
+    let by_hand = |g: Gradient, from: (f64, f64), to: (f64, f64)| {
+        let geom = vectorcraft_color::GradientGeom { start: from.into(), end: to.into(), aspect: 1.0, focal: None };
+        gradient_paint(g, Some(geom), None)
+    };
+    let fill = |from, to| AppearanceItem::Fill(FillLayer::new(by_hand(sunset(), from, to)));
+    let stroke = |from, to| AppearanceItem::Stroke(StrokeLayer::new(by_hand(sunset(), from, to), 2.0));
+    let inside = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..StrokeLayer::new(by_hand(sunset(), (30.0, 60.0), (60.0, 60.0)), 2.0) };
+    let mixed = Gradient { method: vectorcraft_color::gradient::GradientMethod::Perceptual, ..glow() };
+    let moved = || fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "moveV": -3.0}));
+    let turned = || fx("distort.transform", serde_json::json!({"copies": 0, "rotate": 20.0, "scaleH": 80.0, "scaleV": 120.0, "reference": 0}));
+    let cases: Vec<(&str, Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>)> = vec![
+        ("a fill and a stroke", vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![]),
+        ("a fill and a stroke by hand", vec![fill((20.0, 60.0), (90.0, 60.0)), stroke((40.0, 50.0), (60.0, 70.0))], vec![]),
+        ("a stroke under a fill", vec![stroke((40.0, 50.0), (60.0, 70.0)), fill((20.0, 60.0), (90.0, 60.0))], vec![]),
+        ("two fills", vec![fill((20.0, 60.0), (90.0, 60.0)), fill((40.0, 50.0), (60.0, 70.0))], vec![]),
+        ("a stroke inside", vec![fill((20.0, 60.0), (90.0, 60.0)), AppearanceItem::Stroke(inside)], vec![]),
+        ("the same stops", vec![graded_fill(mixed.as_classic_curve()), graded_stroke(mixed, 2.0)], vec![]),
+        ("short ones", vec![fill((50.0, 50.0), (50.0012, 50.0)), stroke((50.0, 50.0), (50.00085, 50.00085))], vec![]),
+        ("a moved fill", vec![graded_fill(sunset())], vec![moved()]),
+        ("a moved fill and stroke", vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![moved()]),
+        ("a turned fill", vec![graded_fill(sunset())], vec![turned()]),
+        ("a turned stroke", vec![graded_stroke(sunset(), 2.0)], vec![turned()]),
+        ("a fill turned by its own effect", vec![with_effect(graded_fill(sunset()), turned())], vec![]),
+        ("moved after it is turned", vec![graded_fill(sunset())], vec![turned(), moved()]),
+    ];
+    for (what, items, effects) in cases {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Kept shapes");
+        n.appearance = Appearance { items, effects, contents_index: None }.into();
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(type_lines(&back), type_lines(&doc), "{what}");
+        let (got, want) = (&back.layers[0].children().unwrap()[0], &doc.layers[0].children().unwrap()[0]);
+        let ids = |n: &Node| {
+            let own = n.appearance.items.iter().flat_map(|i| i.effects().iter());
+            n.appearance.effects.iter().chain(own).map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(got), ids(want), "{what}");
+        assert_shared_places(got, want, what);
+    }
+}
+
+/// The gradients of `got`, type read back, start and end where those of `want` do, within a hundredth
+/// of a point.
+fn assert_shared_places(got: &Node, want: &Node, what: &str) {
+    let NodeKind::Text(t) = &want.kind else { panic!("{what}: type: {want:?}") };
+    let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    let places = |n: &Node| {
+        let gradients = n.appearance.items.iter().map(|i| match i.paint() {
+            Paint::Gradient(g) => (i.is_fill(), g.resolve(bounds)),
+            other => panic!("{what}: a gradient: {other:?}"),
+        });
+        gradients.collect::<Vec<_>>()
+    };
+    let (got, want) = (places(got), places(want));
+    assert_eq!(got.len(), want.len(), "{what}");
+    for ((filled, at), (fills, place)) in got.iter().zip(&want) {
+        assert_eq!(filled, fills, "{what}");
+        let apart = (at.start - place.start).hypot().max((at.end - place.end).hypot());
+        assert!(apart < 0.01, "{what}: {at:?} for {place:?}");
+    }
+}
+
 /// A `w` × `h` document with a pattern under each of `names`, a red square of 4 pt in a tile of
 /// 10 pt, that no swatch names.
 fn tiled_document(w: f64, h: f64, names: &[&str]) -> Document {
@@ -19869,10 +19942,10 @@ fn type_with_an_effect_keeps_its_variable() {
 
 /// Type is still written as its outlines, with the warning, where its appearance is one the reader
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
-/// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
-/// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
-/// lies at two places or is moved by an effect, a Warp, on the object or on a fill or a stroke,
-/// without a map version, beside a shadow or a brush that varies at random or on type too faint to
+/// repeats, one along a stroke, one on a fill and a hidden stroke, one that a Transform copies or moves
+/// at random, one that it turns on a stroke inside the outline, a hidden one placed by hand, a pattern
+/// that isn't in the document, can't be written as a pattern or placed, lies at two places or is moved
+/// by an effect, a Warp, on the object or on a fill or a stroke, without a map version, beside a shadow or a brush that varies at random or on type too faint to
 /// compare, a Scatter or Pattern brush, a brush that isn't in the document, an Art brush too thin to
 /// compare, that scales its art proportionately, hidden by another stroke, with an effect or at settings
 /// of the stroke's own, a Calligraphic brush at settings of the stroke's own, on a stroke with a
@@ -19980,13 +20053,9 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![graded_fill(repeated)], vec![]);
             put(doc, n);
         }),
-        ("one gradient on a fill and a stroke", |doc| {
-            let n = with(doc, vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![]);
-            put(doc, n);
-        }),
-        ("two gradients that are written with the same stops on a fill and a stroke", |doc| {
-            let mixed = Gradient { method: vectorcraft_color::gradient::GradientMethod::Perceptual, ..glow() };
-            let n = with(doc, vec![graded_fill(mixed.as_classic_curve()), graded_stroke(mixed, 2.0)], vec![]);
+        ("one gradient on a fill and a hidden stroke", |doc| {
+            let hidden = StrokeLayer { visible: false, ..StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0) };
+            let n = with(doc, vec![graded_fill(sunset()), AppearanceItem::Stroke(hidden)], vec![]);
             put(doc, n);
         }),
         ("a very short gradient on a fill and back on a stroke", |doc| {
@@ -19999,19 +20068,21 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, items, vec![]);
             put(doc, n);
         }),
-        ("a very short gradient on a fill and one that runs another way on a stroke", |doc| {
-            let short = |x: f64, y: f64| {
-                let end = craft_geom::Point::new(50.0 + x, 50.0 + y);
-                let geom = vectorcraft_color::GradientGeom { start: (50.0, 50.0).into(), end, aspect: 1.0, focal: None };
-                gradient_paint(sunset(), Some(geom), None)
-            };
-            let (fill, stroke) = (FillLayer::new(short(0.0012, 0.0)), StrokeLayer::new(short(0.00085, 0.00085), 2.0));
-            let n = with(doc, vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], vec![]);
+        ("a gradient that a Transform copies", |doc| {
+            let copied = fx("distort.transform", serde_json::json!({"copies": 1, "moveH": 5.0}));
+            let n = with(doc, vec![graded_fill(sunset())], vec![copied]);
             put(doc, n);
         }),
-        ("a gradient that a Transform moves", |doc| {
-            let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0}));
-            let n = with(doc, vec![graded_fill(sunset())], vec![moved]);
+        ("a gradient on a stroke that a Transform moves at random", |doc| {
+            let moved = fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "random": true}));
+            let n = with(doc, vec![graded_stroke(sunset(), 2.0)], vec![moved]);
+            put(doc, n);
+        }),
+        ("a gradient on a stroke inside the outline that a Transform turns", |doc| {
+            let turned = fx("distort.transform", serde_json::json!({"copies": 0, "rotate": 30.0}));
+            let mut s = StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0);
+            s.align = vectorcraft_doc::StrokeAlign::Inside;
+            let n = with(doc, vec![AppearanceItem::Stroke(s)], vec![turned]);
             put(doc, n);
         }),
         ("a pattern the document doesn't have", |doc| {

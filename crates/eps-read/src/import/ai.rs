@@ -34,6 +34,7 @@ pub(crate) mod plates;
 mod read;
 mod style;
 mod type_paint;
+mod type_places;
 
 use std::io::Read as _;
 
@@ -129,6 +130,8 @@ pub use style::{
     MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, path_row_takes, pathfinder_command, pathfinder_precision,
     pathfinder_removes_unpainted, warp_number,
 };
+pub use type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_fit, gradient_rows_need_lookup, type_gradient_places};
+
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;
 #[cfg(any(test, feature = "work-count"))]

@@ -17572,8 +17572,10 @@ fn a_graphic_style_with_a_gradient_stroke_comes_in() {
 }
 
 /// Type takes a gradient stroke of its art style where its drawn look has the gradient, linked to its
-/// swatch, and a hidden one, which the look doesn't have, fitted to the type. When the look has the
-/// gradient at two places, a fill has it too or an effect of the style moves it, the stroke's place
+/// swatch, and a hidden one, which the look doesn't have, fitted to the type. A fill with the gradient
+/// too and the stroke take its two places in their order, and the gradient is taken back to where it was
+/// before a Transform of the style. When the look has the gradient at two places for the stroke alone or
+/// at one for it and a fill, or a Free Distort of the style moves it, the stroke's place
 /// isn't known, and a look without it draws a stroke that shows another way: the type takes no style
 /// and the look stays. So it does when the look has the gradient of a fill at two places and no
 /// effect of the style makes copies.
@@ -17607,7 +17609,7 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
         slot.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()
     };
     // `under`: the paint of a fill under the stroke, when it has one.
-    let read_stroke_at = |opacity: u8, shown: u8, effect: &str, under: Option<&str>, look: &str| {
+    let read_stroke_at = |width: u8, opacity: u8, shown: u8, effect: &str, under: Option<&str>, look: &str| {
         let under = under.map_or(String::new(), |paint| {
             format!(
                 "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
@@ -17616,7 +17618,7 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
         });
         let mut stroke = format!(
             "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
-             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j {width} w 10 M []0 d\n0 XR\n1 0 Xd\n\
              1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n"
         );
         // A stroke's opacity is in a filter beside it.
@@ -17634,7 +17636,7 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
         );
         read_type(edge, look)
     };
-    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| read_stroke_at(1, shown, effect, under, look);
+    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| read_stroke_at(2, 1, shown, effect, under, look);
     let read = |effect: &str, look: &str| read_stroke(1, effect, None, look);
     let one = |paints: Vec<Paint>, what: &str| match paints.as_slice() {
         [Paint::Gradient(g)] => (g.swatch.clone(), g.geom),
@@ -17653,7 +17655,7 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
     }
     let red = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
     assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link.clone(), None));
-    assert_eq!(one(read_stroke_at(0, 1, "", None, &red), "a stroke at 0% opacity"), (sky_link, None));
+    assert_eq!(one(read_stroke_at(2, 0, 1, "", None, &red), "a stroke at 0% opacity"), (sky_link, None));
     let otherwise = read("", &red);
     assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
     let undrawn = read("", &format!("{red}{}", on_hidden_lines(&format!("0 Ae\nu\n{}U\n", graded(20.0)))));
@@ -17664,14 +17666,25 @@ fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
     assert!(clear.is_empty(), "the gradient only on a path at 0% opacity: {clear:?}");
     let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
     assert!(apart.is_empty(), "at two places: {apart:?}");
-    let effect = read(&moved(1), &graded(20.0));
-    assert!(effect.is_empty(), "moved by an effect: {effect:?}");
+    let (link, before) = one(read(&moved(1), &graded(20.0)), "moved by an effect");
+    assert_eq!(link.as_deref(), Some("Sky"));
+    assert!(before.is_some_and(|p| (p.start.x - 15.0).abs() < 1e-6 && (p.end.x - 25.0).abs() < 1e-6), "{before:?}");
+    let hairline = read_stroke_at(0, 1, 1, &moved(1), None, &graded(20.0));
+    assert_eq!(one(hairline, "a hairline moved by an effect"), (link, before));
+    let bent = read(&moved(1).replace("(Adobe Transform)", "(Adobe Free Distort)"), &graded(20.0));
+    assert!(bent.is_empty(), "moved by a Free Distort: {bent:?}");
     // Over a solid fill the stroke is still read; the one place of a gradient that a fill has too may
     // be the fill's.
     let over_blue = read_stroke(1, "", Some("0 0 0 0 0 0 1 Xa\n"), &graded(20.0));
     assert!(matches!(over_blue.as_slice(), [Paint::Solid { .. }, Paint::Gradient(g)] if g.geom == place), "{over_blue:?}");
     let shared = read_stroke(1, "", Some("1 (Sky) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &graded(20.0));
     assert!(shared.is_empty(), "the fill's gradient too: {shared:?}");
+    // With one place for each of them over each other, the first is the fill's.
+    let two = format!("{}{}", graded(20.0), graded(20.0).replace("1 (Sky) 20 ", "1 (Sky) 23 "));
+    let both = read_stroke(1, "", Some("1 (Sky) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &two);
+    let [Paint::Gradient(fill), Paint::Gradient(stroke)] = both.as_slice() else { panic!("{both:?}") };
+    let starts = [fill, stroke].map(|g| g.geom.map(|p| p.start.x.round()));
+    assert_eq!(starts, [Some(20.0), Some(23.0)]);
     // A fill with a gradient of its own is placed as the look has it too, unless that is at two places.
     let sun = |x: f64| graded(x).replace("(Sky)", "(Sun)");
     let over_sun = |look: &str| read_stroke(1, "", Some("1 (Sun) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &format!("{look}{}", graded(20.0)));
