@@ -2878,14 +2878,12 @@ fn outline_selection(s: &mut Session, stays: StaysStroked) -> Result<Value> {
 pub(super) fn stroke_ink_notes(d: &Document, roots: &[NodeId]) -> InkNotes {
     let mut inks = InkNotes::default();
     for root in roots.iter().filter_map(|id| d.node(*id)) {
-        root.walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-                let strokes = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None });
-                strokes
-                    .filter(|st| outlinable(st))
-                    .filter_map(|st| st.path_gradient())
-                    .for_each(|g| inks.add(d, &g.gradient, Expanded::StrokeMeshes));
+        each_leaf(root, &mut |n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                return;
             }
+            let strokes = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None });
+            strokes.filter(|st| outlinable(st)).filter_map(|st| st.path_gradient()).for_each(|g| inks.add(d, &g.gradient, Expanded::StrokeMeshes));
         });
     }
     inks

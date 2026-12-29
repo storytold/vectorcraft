@@ -1087,7 +1087,10 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
                 let drawn = doc.leaf_with_open_fills_hidden(n);
                 if drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some()) && !only_shapes(doc, n) {
                     contour = contour || drawn.appearance.items.iter().any(holds);
-                    drawn.appearance.items.iter().filter_map(gradient_fill).for_each(|(_, g)| inks.add(doc, &g.gradient, art));
+                    // A clipping path keeps its fills, and so does a path whose gradient needs too many runs.
+                    if !n.is_clipping_path() && gradient_expands(doc, &drawn) {
+                        drawn.appearance.items.iter().filter_map(gradient_fill).for_each(|(_, g)| inks.add(doc, &g.gradient, art));
+                    }
                 }
             });
         }
