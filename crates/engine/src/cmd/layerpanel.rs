@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
             has_doc,
             flatten
         ),
