@@ -211,8 +211,8 @@ pub(super) enum DraftKind {
         settings: Option<ArtSettings>,
         /// Whether the colorization was read. True for the older form.
         color_read: bool,
-        /// Whether the other settings were read: `settings` holds them, or the older form's numbers
-        /// are [`OLD_ART_DEFAULTS`], and no other field has more ([`fields_plain`]).
+        /// True when `settings` holds the other settings or the older form uses [`OLD_ART_DEFAULTS`],
+        /// the remaining art slots are empty, and the other fields are plain.
         all_read: bool,
     },
     /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%), its
@@ -1294,6 +1294,11 @@ fn fields_plain(fields: &[&str], slots: usize) -> bool {
     fields.len() < slots + 4 || (fields.len() == slots + 4 && fields.get(slots + 1).and_then(|f| numbers(f)).is_some_and(|f| f == [0.0, 0.0]))
 }
 
+/// Checks that only the first art slot is used and the other fields are plain.
+fn art_fields_read(fields: &[&str], slots: usize, tiles: &[Option<String>]) -> bool {
+    fields_plain(fields, slots) && tiles.iter().skip(1).all(Option::is_none)
+}
+
 /// The brush named `name` of kind `kind` from its parameters `params`.
 pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<BrushDraft, BrushError> {
     let kind = match kind {
@@ -1365,7 +1370,7 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     } else {
                         return Err(BrushError::Values);
                     };
-                    DraftKind::Art { brush, art: art()?, settings, color_read, all_read: all_read && fields_plain(&fields, slots) }
+                    DraftKind::Art { brush, art: art()?, settings, color_read, all_read: all_read && art_fields_read(&fields, slots, &tiles) }
                 }
                 _ => {
                     let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };

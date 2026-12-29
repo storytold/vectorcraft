@@ -27071,7 +27071,7 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
 fn an_art_brush_with_settings_that_arent_read_is_noted() {
     let notes = |params: &str| {
         let r = read_ok(&format!("{}{}{}", brush_art("Post art", 4.0), plugin_object(ART_BRUSH, "Ribbon", params), layer("")));
-        r.warnings.into_iter().filter(|w| w.starts_with("Art brushes")).collect::<Vec<_>>()
+        r.warnings.into_iter().filter(|w| w.contains("Art brushes")).collect::<Vec<_>>()
     };
     let newer = |art: &str, numbers: &str| notes(&format!("2 / {art}/ / / / / 0 0/ 0 1 /  {numbers}"));
     let older = |numbers: &str| notes(&format!("2 / Post art/ / / / / 0 1 /  {numbers}"));
@@ -27095,6 +27095,7 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
     for numbers in ["1 1 1 0 1 0 0 0 1 1 0 0 0 0 1", "1 0 2 0 1 1 1 0 1 1 0 1 1 1 1", "1 1 1 0 1 0 0 0 1 1 0 0 3 1 1"] {
         assert!(newer("Post art", numbers).is_empty(), "{numbers}");
     }
+    assert_eq!(notes("2 / Post art/ Post art/ / / / 0 0/ 0 1 /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"), noted, "a second art slot");
     let with_field = |extra: &str| notes(&format!("2 / Post art/ / / / / {extra} /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"));
     for extra in ["3 2/ 0 1", "0 x/ 0 1", "0/ 0 1", "0 0/ 0 1 / 3"] {
         assert_eq!(with_field(extra), noted, "{extra}: a field that isn't known");
@@ -27106,6 +27107,35 @@ fn an_art_brush_with_settings_that_arent_read_is_noted() {
     assert!(older("1 1 1 0 1 0 0 0").is_empty(), "the older form at the default settings");
     let default = vectorcraft_brush::ArtBrush::default();
     assert_eq!((default.colorization, default.width), (vectorcraft_brush::Colorization::Tints, 100.0));
+}
+
+/// Keeps the Art brush width and reports only the unread colorization.
+#[test]
+fn an_art_brush_keeps_its_width_with_unread_colorization() {
+    let params = "2 / Post art/ / / / / 0 0/ 0 1 /  1 4 2 0 1 0 0 0 1 1 0 0 0 0 1";
+    let r = read_ok(&format!("{}{}{}", brush_art("Post art", 4.0), plugin_object(ART_BRUSH, "Ribbon", params), layer("")));
+    let notes: Vec<_> = r.warnings.into_iter().filter(|w| w.contains("Art brushes")).collect();
+    assert_eq!(notes, [brush::colors_unread_note(1)]);
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert_eq!(ribbon.width, 200.0);
+}
+
+/// Counts unread settings once per kept Art brush in a single note.
+#[test]
+fn unread_art_brush_settings_are_counted_for_kept_brushes() {
+    let object = |name, numbers| plugin_object(ART_BRUSH, name, &format!("2 / Post art/ / / / / 0 0/ 0 1 /  {numbers}"));
+    let objects = [
+        object("Ribbon", "1 1 1 0.5 1 0 0 0 1 1 0 0 0 0 1"),
+        object("Stripe", "1 1 1 0 2 0 0 0 1 1 0 0 0 0 1"),
+        // The first Ribbon is kept, so this object's unread colorization is skipped.
+        object("Ribbon", "1 4 1 0.5 1 0 0 0 1 1 0 0 0 0 1"),
+        object("Band", "1 1 1 0 1 0 0 0 1 1 0 0 0 0 1"),
+    ]
+    .concat();
+    let r = read_ok(&format!("{}{objects}{}", brush_art("Post art", 4.0), layer("")));
+    let notes: Vec<_> = r.warnings.into_iter().filter(|w| w.contains("Art brushes")).collect();
+    assert_eq!(notes, [brush::art_settings_unread_note(2)]);
 }
 
 /// A Pattern brush needs only its first 3 numbers, its scale the third (as a percentage), so the
