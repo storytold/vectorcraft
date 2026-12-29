@@ -3863,6 +3863,9 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
             let mut own = ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects().iter()));
             effects |= own.any(|e| e.visible);
         }
+        // Kept for every use of the symbol, so the Crop Marks of a type path count wherever this is
+        // measured, also under a `MarkedFramesLeftOut`.
+        effects |= n.extras().perspective.is_none() && matches!(&n.kind, NodeKind::Text(t) if t.has_marked_type_path());
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
             scales_art_strokes |= crate::symbol_overrides::scales_art_strokes(n);
@@ -4686,6 +4689,29 @@ mod tests {
             assert!(n.appearance.effects.is_empty());
             symbol(&mut d, "Framed", vec![n]);
             assert_eq!(d.symbol_boxes().has_effects("Framed"), !perspective, "perspective: {perspective}");
+        }
+    }
+
+    /// The Crop Marks of an unpainted type frame in a symbol's art count as the art's effect wherever the
+    /// symbol is first measured, also where such frames are left out. Hidden ones do not.
+    #[test]
+    fn the_crop_marks_of_a_type_frame_count_wherever_the_symbol_is_measured() {
+        for visible in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", Default::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+            let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+            look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: Default::default(), visible });
+            t.type_path_paint = Some(Box::new(look));
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            symbol(&mut d, "Framed", vec![text]);
+            assert_eq!(d.symbol_boxes().has_effects("Framed"), visible, "visible: {visible}");
+            let boxes = d.symbol_boxes();
+            {
+                let _frames = crate::marks::MarkedFramesLeftOut::enter();
+                assert_eq!(boxes.has_effects("Framed"), visible, "visible: {visible}, measured where frames are left out");
+            }
+            assert_eq!(boxes.has_effects("Framed"), visible, "visible: {visible}, measured before");
         }
     }
 

@@ -1140,6 +1140,7 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+        assert_eq!([image.size, again.size], [[40.0, 30.0]; 2], "v{version}: the size before the turn");
         let ImageFile::Stored(again) = &again.file else { panic!("v{version}: {:?}", again.file) };
         assert!(std::sync::Arc::ptr_eq(joined, again), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
