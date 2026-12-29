@@ -701,6 +701,57 @@ fn freeform_commands_refuse_a_number_or_boolean_given_as_text() {
     assert_eq!(points(&s, id).lines[0].len(), 3);
 }
 
+/// Out-of-range numbers and missing or malformed points are refused without changing the gradient or
+/// undo history. A saved step still uses the nearest end and the first two coordinates.
+#[test]
+fn freeform_commands_refuse_a_number_outside_its_range() {
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}));
+    let (before, undo) = (points(&s, id), s.doc().unwrap().history.undo.len());
+    for (cmd, p, expected) in [
+        ("paint.freeform.setPoint", json!({"index": 0, "opacity": -0.1}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": 100.5}), "`spread` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150], "opacity": 101}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({}), "missing `at` [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": null}), "`at` must be [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": -1}), "`t` must be from 0 to 1, not -1"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(error.contains(expected), "{cmd} {p}: {error}");
+        assert_eq!((points(&s, id), s.doc().unwrap().history.undo.len()), (before.clone(), undo), "{cmd} {p}");
+    }
+    // Both ends of the percentage.
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0, "spread": 100}));
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (0.0, 1.0));
+
+    s.replay("paint.freeform.setPoint", &json!({"index": 0, "opacity": 250, "spread": -3, "at": [150, 160, 0]})).unwrap();
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (1.0, 0.0));
+    assert!(close(p.at, Point::new(150.0, 160.0)), "{:?}", p.at);
+    let i = s.replay("paint.freeform.splitLine", &json!({"line": 0, "segment": 0, "t": 1.5})).unwrap()["index"].as_u64().unwrap() as usize;
+    let f = points(&s, id);
+    assert!(close(f.points[i].at, f.points[1].at), "the split is at the segment's end");
+}
+
+#[test]
+fn set_fill_refuses_a_freeform_point_with_opacity_above_100() {
+    let (mut s, id) = freeform_rect();
+    let before = node(&s, id).appearance.fill_paint();
+    let p = json!({
+        "gradient": {
+            "kind": "freeform",
+            "freeform": {"points": [{"at": [150, 150], "color": "#ff0000", "opacity": 150}]}
+        }
+    });
+    let error = s.execute("paint.setFill", &p).unwrap_err().to_string();
+    assert!(error.contains("freeform point 0: `opacity` must be from 0 to 1, or a percentage up to 100, not 150"), "{error}");
+    assert_eq!(node(&s, id).appearance.fill_paint(), before);
+}
+
 #[test]
 fn point_commands_need_a_freeform_gradient() {
     let mut s = session();
