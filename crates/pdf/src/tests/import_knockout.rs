@@ -202,10 +202,10 @@ fn separate_soft_masks_over_other_art_of_a_knockout_group_are_noted() {
     }
 }
 
-/// The import warns of a masked group of see-through objects that stays in a form that blends too, whether
-/// the objects have one opacity or two. A form with no mask stays round an opaque group and round one that
-/// blends, also inside one more form. Round a see-through group in Normal mode it does not, and that group
-/// hides the art below. There is no warning for art that is only between the objects of the group.
+/// The import warns of a masked group that stays in a form that blends. A form with no mask stays round an
+/// opaque group and round one that blends, also inside one more form. Round a see-through group in Normal
+/// mode it does not, with or without a mask of its own, whether the objects have one opacity or two, and that
+/// group hides the art below. There is no warning for art that is only between the objects of the group.
 #[test]
 fn a_masked_group_that_stays_in_a_blended_form_over_other_art_of_a_knockout_group_is_noted() {
     let even = "/H gs 0 0 1 rg 10 40 20 20 re f 1 0 0 rg 50 40 30 20 re f";
@@ -213,22 +213,25 @@ fn a_masked_group_that_stays_in_a_blended_form_over_other_art_of_a_knockout_grou
     let opaque = "0 0 1 rg 10 40 20 20 re f 1 0 0 rg 50 40 30 20 re f";
     let (even_run, uneven_run, opaque_run) = (format!("/B gs {even}"), format!("/B gs {uneven}"), format!("/B gs {opaque}"));
     let blended = "/B gs /M gs /X2 Do";
+    // The color of the blue square where the group does not stay in the form.
+    let (quarter, half) = ([191, 191, 255], [128, 128, 255]);
     let cases = [
-        ("/S gs /M gs", even_run.as_str(), "", true),
-        ("/S gs /M gs", uneven_run.as_str(), "", true),
-        ("/M gs", opaque_run.as_str(), "", true),
-        ("/M gs", blended, even, true),
-        ("/M gs", even_run.as_str(), "", false),
-        ("/M gs", uneven_run.as_str(), "", false),
+        // The masks of the form and of the objects are one on each object.
+        ("/S gs /M gs", even_run.as_str(), "", Some(quarter)),
+        ("/S gs /M gs", uneven_run.as_str(), "", Some(quarter)),
+        ("/M gs", opaque_run.as_str(), "", None),
+        ("/M gs", blended, even, None),
+        ("/M gs", even_run.as_str(), "", Some(half)),
+        ("/M gs", uneven_run.as_str(), "", Some(half)),
     ];
-    for (state, outer, inner, stays) in cases {
+    for (state, outer, inner, blue) in cases {
         for (other, over) in [(UNDER, true), (BESIDE, false)] {
             let r = page_with("", true, &format!("{other} {state} /X1 Do"), &[("", 100, outer), ("", 100, inner)]);
-            assert_eq!(masks_apart(&r), stays && over, "{other} {state} {outer}: {:?}", r.warnings);
-            if !stays {
+            assert_eq!(masks_apart(&r), blue.is_none() && over, "{other} {state} {outer}: {:?}", r.warnings);
+            if let Some(blue) = blue {
                 // Right of x = 60 the mask hides the group.
                 let beside = if over { GREEN } else { WHITE };
-                assert_colors(&r.document, &[(5, beside), (20, [128, 128, 255]), (40, beside), (70, WHITE), (85, beside)]);
+                assert_colors(&r.document, &[(5, beside), (20, blue), (40, beside), (70, WHITE), (85, beside)]);
             }
         }
     }
