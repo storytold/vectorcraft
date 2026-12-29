@@ -6516,10 +6516,16 @@ pub fn keep_pieces_told(n: &mut Node) {
 /// fills and strokes reserve the shapes that they paint, together at most the finished art, and one more
 /// group for each of them. Each stage ([`EffectStages`]) reserves at most twice the finished art: a
 /// Transform effect the original, the copies it keeps and one that it discards. Art without a stage has the
-/// room of one. `doc` has the symbols of the art.
+/// room of one. When Pathfinder combines art that still needs to be made, the room is the larger of
+/// the copy limit and the room for one stage (three times `finished` plus the item count, with saturation).
+/// `doc` has the symbols of the art.
 fn effect_work_room(doc: Option<&Document>, n: &Node, finished: usize) -> usize {
-    let stages = EffectStages { doc, symbols: HashMap::new(), depth: 0 }.of(n).max(1);
-    finished.saturating_mul(stages.saturating_mul(2).saturating_add(1)).saturating_add(n.appearance.items.len())
+    let stages = EffectStages { doc, symbols: HashMap::new(), depth: 0, symbol_depth: 0 }.of(n).max(1);
+    let items = n.appearance.items.len();
+    if stages == usize::MAX {
+        return crate::distort::max_copy_objects().max(finished.saturating_mul(3).saturating_add(items));
+    }
+    finished.saturating_mul(stages.saturating_mul(2).saturating_add(1)).saturating_add(items)
 }
 
 /// Counts the stages that one after another make art of the same part of an object.
@@ -6530,13 +6536,18 @@ struct EffectStages<'a> {
     symbols: HashMap<&'a str, usize>,
     /// How many objects are around the one being counted.
     depth: usize,
+    /// How many symbols the object being counted is in.
+    symbol_depth: usize,
 }
 
 impl EffectStages<'_> {
-    /// The visible effects of `n` and of its fills and strokes, but for those that copies carry as they are
-    /// ([`crate::raster::on_copies`]), one for a live object or symbol instance, which places art, and the
-    /// most stages in one of its members, its opacity mask or the symbols it shows. Art nested deeper than
-    /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`], which does not draw, has none.
+    /// The visible effects of `n` and of its fills and strokes that draw, but for those that copies carry as
+    /// they are ([`crate::raster::on_copies`]), one for a live object or symbol instance, which places art,
+    /// and the most stages in one of its members, its opacity mask or the symbols it shows. A hidden root
+    /// counts. Hidden children count only in a Blend, whose steps can show them. Art nested deeper than
+    /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`] has no stages. When Pathfinder combines art that still
+    /// needs to be made, this returns `usize::MAX` so [`effect_work_room`] uses the larger of the copy
+    /// limit and the room for one stage.
     fn of(&mut self, n: &Node) -> usize {
         if self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return 0;
@@ -6544,10 +6555,11 @@ impl EffectStages<'_> {
         self.depth += 1;
         let making = |effects: &[Effect]| effects.iter().filter(|e| e.visible && !crate::raster::on_copies(e)).count();
         let places = matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n);
-        let items: usize = n.appearance.items.iter().map(|item| making(item.effects())).sum();
+        let items: usize = n.appearance.items.iter().filter(|item| crate::draws(item)).map(|item| making(item.effects())).sum();
         let own = making(&n.appearance.effects) + items + usize::from(places);
         let mut within = n.extras().mask.as_ref().map_or(0, |mask| self.of(&mask.art));
-        for c in n.children().into_iter().flatten() {
+        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        for c in n.children().into_iter().flatten().filter(|c| c.visible || blend) {
             within = within.max(self.of(c));
         }
         match &n.kind {
@@ -6560,6 +6572,9 @@ impl EffectStages<'_> {
             _ => {}
         }
         self.depth -= 1;
+        if crate::group::has_pathfinder(n) && (within > 0 || self.symbol_depth > 0) {
+            return usize::MAX;
+        }
         own.saturating_add(within)
     }
 
@@ -6570,7 +6585,9 @@ impl EffectStages<'_> {
         }
         let Some(symbol) = self.doc.and_then(|doc| doc.symbol(name)) else { return 0 };
         self.symbols.insert(&symbol.name, 0);
+        self.symbol_depth += 1;
         let stages = self.of(&symbol.art);
+        self.symbol_depth -= 1;
         self.symbols.insert(&symbol.name, stages);
         stages
     }
@@ -16837,6 +16854,16 @@ mod row_effect_transfer_tests {
             let room = effect_work_room(Some(&doc), &n, 10);
             assert_eq!(room, 10 * (2 * stages + 1), "{what}");
         }
+
+        // Combining the shapes of the members makes less art than the members hold.
+        let united = |member: Node| with(Node::group(NodeId(9), vec![Arc::new(member)]), &["pathfinder.add"]);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "United".into(), art: Arc::new(united(square(10))), dynamic: false });
+        let shows_united = Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
+        let hidden = Node { visible: false, ..united(moved(10)) };
+        let plain = Node::group(NodeId(12), vec![Arc::new(hidden)]);
+        let rooms = [united(square(10)), united(moved(10)), shows_united, plain].map(|n| effect_work_room(Some(&doc), &n, 10));
+        let copy_limit = crate::distort::max_copy_objects();
+        assert_eq!(rooms, [30, copy_limit, copy_limit, 30], "existing shapes, shapes to make, shapes in a symbol, and hidden shapes");
     }
 
     /// Does print take the art of live object `n` with its own effects?
@@ -16985,16 +17012,26 @@ mod row_effect_transfer_tests {
     /// Many fills on many shapes are refused before any of their art is made when it is far past the limit.
     #[test]
     fn many_fills_past_the_limit_are_refused_before_they_paint() {
-        let source = Arc::new(marked_group_with_many_fills(true));
-        let paint = |mut left: usize| {
-            let mut painted = Arc::clone(&source);
+        let mut source = Arc::new(marked_group_with_many_fills(true));
+        let paint = |source: &Arc<Node>, mut left: usize| {
+            let mut painted = Arc::clone(source);
             crate::group::SHAPES_PAINTED.with(|n| n.set(0));
             let fits = paint_groups_of_shared_ids(None, &mut painted, &mut left);
-            (fits, painted == source, crate::group::SHAPES_PAINTED.with(Cell::get))
+            (fits, painted == *source, crate::group::SHAPES_PAINTED.with(Cell::get))
         };
-        let (fits, unchanged, shapes) = paint(10_000);
+        let (fits, unchanged, shapes) = paint(&source, 10_000);
         assert!(fits && !unchanged && shapes >= 20 * 40, "each fill paints each shape: {shapes}");
-        assert_eq!(paint(100), (false, true, 0), "refused, unchanged, and nothing painted");
+        assert_eq!(paint(&source, 100), (false, true, 0), "refused, unchanged, and nothing painted");
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut moved = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        let mut hidden = Node::group(NodeId(51), vec![Arc::new(moved)]);
+        hidden.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        hidden.visible = false;
+
+        Arc::make_mut(&mut source).children_mut().unwrap().push(Arc::new(hidden));
+        assert_eq!(paint(&source, 100), (false, true, 0), "refused before painting with a hidden Pathfinder group");
     }
 
     /// The type in the copies of a repeat in mask art keeps its marked frame while a group with a fill
