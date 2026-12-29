@@ -1504,6 +1504,16 @@ pub(crate) fn note_undecoded(key: &crate::images::ImageKey, why: Undecoded) {
     }
 }
 
+/// [`note_undecoded`] for an image whose inks [`decode_inks`] failed to read: one there was no room
+/// for is also among those left out for want of memory for their inks
+/// ([`DecodeFailures::no_memory_for_inks`]).
+pub(crate) fn note_undecoded_inks(key: &crate::images::ImageKey, why: Undecoded) {
+    if why == Undecoded::NoRoom {
+        INKS_REFUSED.set(decode_failures());
+    }
+    note_undecoded(key, why);
+}
+
 /// Count the image with content key `content` as one there was no room for ([`Undecoded::NoRoom`]):
 /// there isn't enough memory for its inks or its own plates, so it isn't drawn.
 pub(crate) fn refuse_inks(content: &Arc<str>) {

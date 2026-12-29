@@ -108,12 +108,13 @@ pub(crate) fn blob_pixmap_with(
                     return None;
                 }
             };
+            let note = if parts.is_some() { paint::note_undecoded_inks } else { paint::note_undecoded };
             let pm = match shown {
                 Some(pm) => pm,
                 None => match parts.unwrap_or_else(|| paint::decode_pixmap_or_why(&blob.bytes)) {
                     Ok(pm) => pm,
                     Err(why) => {
-                        paint::note_undecoded(&key, why);
+                        note(&key, why);
                         return None;
                     }
                 },

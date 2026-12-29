@@ -954,7 +954,7 @@ fn part_inks(key: &ImageKey, blob: &ImageBlob, want: &ImageKey) -> Option<Result
         None => match crate::paint::decode_inks(&blob.bytes, None)? {
             Ok(inks) => images::store().insert(full, Arc::new(inks)),
             Err(why) => {
-                crate::paint::note_undecoded(want, why);
+                crate::paint::note_undecoded_inks(want, why);
                 return Some(Err(TooLarge));
             }
         },

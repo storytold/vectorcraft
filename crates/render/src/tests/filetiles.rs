@@ -959,6 +959,23 @@ fn the_inks_of_a_cmyk_image_past_the_limit_are_found_for_its_pixels() {
     });
 }
 
+/// Without room to read the inks of a CMYK image past the limit in parts, its pixels and its inks are
+/// reported as left out for want of memory for its inks.
+#[test]
+fn inks_past_the_limit_without_room_are_reported_as_lacking_memory() {
+    let blob = ImageBlob::cmyk_tiff(&ink_pattern(34)).unwrap();
+    let (key, _, _) = blobs::blob_key(&blob);
+    let pixels = || assert!(blobs::blob_pixmap(&blob, false).is_none());
+    let inks = || assert!(ink::sized_key_inks(&key, Some(&blob), (100, 100), &key).is_err());
+    for draw in [&pixels as &dyn Fn(), &inks] {
+        let before = decode_failures();
+        with_allowance(ALLOWANCE, || paint::with_decode_room(1_000, draw));
+        let failed = DecodeFailures::since(before);
+        assert_eq!(decode_failures() - before, 1, "counted once");
+        assert!(failed.no_room_for(&blob) && failed.no_memory_for_inks());
+    }
+}
+
 #[test]
 fn a_darkened_cmyk_copy_matches_the_darkened_whole_image() {
     let side = 400;
