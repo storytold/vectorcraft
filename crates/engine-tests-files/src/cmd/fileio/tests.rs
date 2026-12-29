@@ -716,11 +716,9 @@ fn an_export_of_one_format_refuses_another() {
 
 /// `document.exportDxf` writes a DWG file for `dwg`, and in a saved step for `dws` too, which it
 /// took as `dwg` when the step was recorded.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
 fn a_dxf_export_writes_dwg_when_asked() {
-    if !vectorcraft_cad::dwg::DECODES {
-        return;
-    }
     vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(100.0, 100.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
