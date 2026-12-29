@@ -2422,9 +2422,10 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
 /// The keys of the files reached from drawn layers, symbols, patterns, brush art and other placed files.
 /// Includes enabled opacity masks when `masks` is true.
 fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
-    // The root of a definition or mask and a member of a blend can draw while hidden.
-    fn placed_in(n: &Node, root: bool, masks: bool, keys: &mut Vec<String>) {
-        if !n.visible && !root || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    // The root of a definition or mask can draw while hidden (`root`). So can everything in the keys of a
+    // blend (`stepped`): the steps show what the groups in the keys hold.
+    fn placed_in(n: &Node, root: bool, stepped: bool, masks: bool, keys: &mut Vec<String>) {
+        if !(n.visible || root || stepped) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
             return;
         }
         if let NodeKind::PlacedDocument(p) = &n.kind {
@@ -2434,24 +2435,24 @@ fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
             && masks
             && !m.disabled
         {
-            placed_in(&m.art, true, masks, keys);
+            placed_in(&m.art, true, false, masks, keys);
         }
-        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        let stepped = stepped || matches!(n.kind, NodeKind::Blend { .. });
         for c in n.children().into_iter().flatten() {
-            placed_in(c, blend || root && !n.visible, masks, keys);
+            placed_in(c, root && !n.visible, stepped, masks, keys);
         }
     }
     let mut left = vec![];
     for n in d.layers.iter().chain(d.patterns.iter().flat_map(|p| &p.art)) {
-        placed_in(n, false, masks, &mut left);
+        placed_in(n, false, false, masks, &mut left);
     }
     for s in &d.symbols {
-        placed_in(&s.art, true, masks, &mut left);
+        placed_in(&s.art, true, false, masks, &mut left);
     }
     let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
     for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
         for art in brush.art() {
-            placed_in(art, true, masks, &mut left);
+            placed_in(art, true, false, masks, &mut left);
         }
     }
     let mut found = BTreeSet::new();
@@ -2459,7 +2460,7 @@ fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
         if found.insert(key.clone())
             && let Some(art) = d.placed_file_art(&key)
         {
-            placed_in(&art, true, masks, &mut left);
+            placed_in(&art, true, false, masks, &mut left);
         }
     }
     found
@@ -3324,6 +3325,45 @@ mod tests {
         assert!(!draws(&d, false), "a format without masks draws none");
         d.node_mut(masked_id).unwrap().extras_mut().mask.as_mut().unwrap().disabled = true;
         assert!(!draws(&d, true));
+    }
+
+    /// The steps of a blend show a placed file that is hidden in a group of the blend's keys, so the file
+    /// gets its images. An opacity mask in the keys draws only what it shows, and without the blend the
+    /// file does not draw.
+    #[test]
+    fn a_file_hidden_in_the_groups_of_blend_keys_draws_in_the_steps() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Document, Node, OpacityMask};
+
+        let key = "engine-file-hidden-in-blend-keys";
+        let (mut d, mut placed) = placing(key, 66, Document::new(100.0, 100.0), vec![]);
+        d.node_mut(placed.id).unwrap().visible = false;
+        placed.visible = false;
+        let mut group_of = |placed: &Node, in_mask: bool| {
+            let member = Node { id: d.alloc_id(), ..placed.clone() };
+            let group = |d: &mut Document, member: Node| Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            if !in_mask {
+                return group(&mut d, member);
+            }
+            let mask = group(&mut d, member);
+            let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            group(&mut d, masked)
+        };
+        let [plain, masked] = [false, true].map(|in_mask| [group_of(&placed, in_mask), group_of(&placed, in_mask)]);
+        for (keys, blended, draws) in [(&plain, true, true), (&plain, false, false), (&masked, true, false)] {
+            let mut doc = d.clone();
+            let children: Vec<_> = keys.iter().cloned().map(Arc::new).collect();
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
+            let id = doc.alloc_id();
+            let art = if blended { Node::new(id, NodeKind::Blend { children, spec }) } else { Node::group(id, children) };
+            doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+            let found = super::drawn_files(&doc.with_placed_art(), true).contains(key);
+            assert_eq!(found, draws, "in a blend: {blended}, in a mask: {}", std::ptr::eq(keys, &masked));
+        }
     }
 
     #[test]
