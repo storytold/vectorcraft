@@ -3878,7 +3878,7 @@ mod tests {
             ("blend along a spine", NodeKind::Blend { children: vec![], spec: Box::new(spine) }, 3),
             ("warp", envelope(arc), 0),
             ("mesh envelope", envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 4),
-            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None }), 3),
+            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None, axes: None }), 3),
         ] {
             assert_eq!(held_points(&Node::new(NodeId(1), kind)), points, "{what}");
         }
