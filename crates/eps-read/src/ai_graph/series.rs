@@ -494,7 +494,9 @@ mod tests {
             (None, by_hand().remove(0).stroke_style, true, "%_0 0 1 Xa\n"),
         ] {
             let paint = SeriesPaint { fill, stroke: Some(blue.clone()), stroke_style, ..SeriesPaint::default() };
-            let doc = painted_in_records(g.clone(), vec![paint, by_hand().remove(1)]);
+            // An empty stroke is left out of the records too, so the second series has none.
+            let second = SeriesPaint { stroke: None, ..by_hand().remove(1) };
+            let doc = painted_in_records(g.clone(), vec![paint, second]);
             assert_eq!(made(&doc).paint_left_out, left_out);
             let styles = customizations("filled lines with a widthless stroke", &doc);
             assert!(styles.starts_with(&format!("%_0 Gl\n{band}")));
