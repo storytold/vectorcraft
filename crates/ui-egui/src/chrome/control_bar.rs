@@ -314,8 +314,9 @@ pub(super) struct SnapChecks {
     snap_to_glyph: bool,
     /// The Snap Moved Objects by Nearest Point preference.
     snap_moved_nearest: bool,
-    /// The Snap to Tangent preference.
+    /// Whether Smart Guides snap to the painted edges of strokes.
     snap_to_stroke_edges: bool,
+    /// The Snap to Tangent preference.
     snap_tangent: bool,
     /// The Snap Moved Objects Tangent to Paths preference.
     snap_moved_tangent: bool,

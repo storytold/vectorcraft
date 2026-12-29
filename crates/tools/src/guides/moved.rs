@@ -375,6 +375,30 @@ fn nearer(onto: Option<Contact>, under: Option<Contact>) -> (Option<Contact>, Op
     }
 }
 
+/// The new position of moved art and the guide artwork for that contact.
+pub(crate) struct LandedArt {
+    pub(crate) shift: Vec2,
+    pub(crate) guides: Vec<Overlay>,
+    anchor: AnchorContact,
+}
+
+enum AnchorContact {
+    TargetPoint,
+    Path(Point),
+    None,
+}
+
+impl LandedArt {
+    /// An exact anchor contact holds the move even when its guide label is hidden.
+    pub(crate) fn holds_anchor(&self, targets: &Targets, tol: f64, rulers: Option<&Targets>) -> bool {
+        match self.anchor {
+            AnchorContact::TargetPoint => true,
+            AnchorContact::Path(q) => targets.has_point_near(q, 1e-6) || targets.is_crossing_or_midpoint(q, tol, rulers),
+            AnchorContact::None => false,
+        }
+    }
+}
+
 impl Targets {
     /// The shift that lands the nearest anchor or edge of `art`, carried by `d`, on these targets or
     /// makes its outline tangent to them, as the search's [`Landing`] asks, and its guides. `r` is the
@@ -398,18 +422,18 @@ impl Targets {
         reach: f64,
         rulers: Option<&Targets>,
         search: &mut Search,
-    ) -> Option<(Vec2, Vec<Overlay>)> {
+    ) -> Option<LandedArt> {
         if reach < 0.0 {
             return None;
         }
         let near = Nearby::of(self, art.bounds? + d, reach)?;
-        if let Some(landed) = self.anchor_landing(art, &near, d, reach, search) {
-            return Some(landed);
+        if let Some((shift, guides)) = self.anchor_landing(art, &near, d, reach, search) {
+            return Some(LandedArt { shift, guides, anchor: AnchorContact::TargetPoint });
         }
         if search.landing.tangent
-            && let Some(touch) = self.touch_moved(&art.outline, &near.segments, d, None, reach, search)
+            && let Some((shift, guides)) = self.touch_moved(&art.outline, &near.segments, d, None, reach, search)
         {
-            return Some(touch);
+            return Some(LandedArt { shift, guides, anchor: AnchorContact::None });
         }
         if !search.landing.nearest {
             return None;
@@ -424,7 +448,9 @@ impl Targets {
         let tol = search.tol;
         if let Some(c) = onto {
             let p = c.point + d;
-            return self.snap_held_onto_path(p, r, tol, rulers).map(|(q, ov)| (q - p, ov));
+            return self
+                .snap_held_onto_path(p, r, tol, rulers)
+                .map(|(q, guides)| LandedArt { shift: q - p, guides, anchor: AnchorContact::Path(q) });
         }
         let c = under?;
         let mut way = c.point - c.on;
@@ -443,7 +469,7 @@ impl Targets {
             }
         }
         ov.extend(self.label(c.point, c.kind.label()));
-        Some((way, ov))
+        Some(LandedArt { shift: way, guides: ov, anchor: AnchorContact::None })
     }
 
     /// The shift of at most `reach` that lands the nearest anchor or corner of `art`, carried by `d`, on an
@@ -478,7 +504,7 @@ impl Targets {
     /// meets an anchor or corner, else until its outline is tangent to a path, else until an anchor or
     /// corner meets a path or an edge meets an anchor or corner, whichever is nearer. Returns the slide
     /// and the guides where they meet.
-    pub(crate) fn snap_moved_art_along(&self, art: &MovedArt, d: Vec2, u: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+    pub(crate) fn snap_moved_art_along(&self, art: &MovedArt, d: Vec2, u: Vec2, reach: f64, search: &mut Search) -> Option<LandedArt> {
         if reach < 0.0 {
             return None;
         }
@@ -487,12 +513,13 @@ impl Targets {
         if search.landing.nearest
             && let Some((way, q, kind)) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), on_line)
         {
-            return Some((u * way.dot(u), self.label(q, kind.label()).into_iter().collect()));
+            let guides = self.label(q, kind.label()).into_iter().collect();
+            return Some(LandedArt { shift: u * way.dot(u), guides, anchor: AnchorContact::TargetPoint });
         }
         if search.landing.tangent
-            && let Some(touch) = self.touch_moved(&art.outline, &near.segments, d, Some(u), reach, search)
+            && let Some((shift, guides)) = self.touch_moved(&art.outline, &near.segments, d, Some(u), reach, search)
         {
-            return Some(touch);
+            return Some(LandedArt { shift, guides, anchor: AnchorContact::None });
         }
         if !search.landing.nearest {
             return None;
@@ -504,12 +531,13 @@ impl Targets {
         };
         let onto = contact(&art.points, &near.segments, -d, reach, search.pass(WORK), meet);
         let under = contact(&near.points, &art.segments, d, reach, search.pass(WORK), meet);
-        let (way, at, text) = match nearer(onto, under) {
-            (Some(c), _) => (c.on - c.point, c.on + d, Kind::Edge.label()),
-            (None, Some(c)) => (c.point - c.on, c.point, c.kind.label()),
+        let (way, at, text, anchor) = match nearer(onto, under) {
+            (Some(c), _) => (c.on - c.point, c.on + d, Kind::Edge.label(), AnchorContact::Path(c.on + d)),
+            (None, Some(c)) => (c.point - c.on, c.point, c.kind.label(), AnchorContact::None),
             (None, None) => return None,
         };
-        Some((u * way.dot(u), self.label(at, text).into_iter().collect()))
+        let guides = self.label(at, text).into_iter().collect();
+        Some(LandedArt { shift: u * way.dot(u), guides, anchor })
     }
 }
 

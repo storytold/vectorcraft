@@ -14,6 +14,8 @@ const MAX_EXPANSION: usize = 32_768;
 const MAX_PROFILE_CURVES: usize = 8;
 const MAX_BOUNDARY_INPUT: usize = 128;
 const MAX_BOUNDARY_WORK: usize = 32_768;
+// One long open stroke can need two fitted offsets plus the join on each side.
+const MAX_LARGE_BOUNDARY_INPUT: usize = 256;
 const MAX_TARGET_SEGMENTS: usize = 512;
 
 #[derive(Clone, Default)]
@@ -39,6 +41,7 @@ struct Work {
     expansion: usize,
     profile_curves: usize,
     boundary: usize,
+    large_boundary_available: bool,
 }
 
 fn spend(left: &mut usize, cost: usize) -> bool {
@@ -121,7 +124,12 @@ impl StrokeTargets {
         }
         nearby.sort_unstable_by(order);
         let mut out = StrokeOutlines::default();
-        let mut work = Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK };
+        let mut work = Work {
+            expansion: MAX_EXPANSION,
+            profile_curves: MAX_PROFILE_CURVES,
+            boundary: MAX_BOUNDARY_WORK,
+            large_boundary_available: true,
+        };
         for (_, _, candidate) in nearby {
             if out.segments.len() == MAX_TARGET_SEGMENTS || work.expansion == 0 || work.boundary == 0 {
                 break;
@@ -215,7 +223,7 @@ impl StrokeOutlines {
             self.expansions += 1;
         }
         let band = line_outline(&line, stroke, width, OUTLINE_TOL);
-        let Some(outline) = boundary(path, *rule, &line, &band, stroke.align, work) else { return };
+        let Some(outline) = boundary(path, *rule, &line, &band, stroke, work) else { return };
         let room = MAX_TARGET_SEGMENTS - self.segments.len();
         if outline.subpaths.len() > room || outline.subpaths.iter().map(|p| p.anchors.len() + 2).sum::<usize>() > room {
             return;
@@ -281,6 +289,7 @@ fn eligible(s: &StrokeLayer) -> bool {
     s.visible
         && s.opacity > 0.0
         && !s.paint.is_none()
+        && s.paint.contour_outset() == 0.0
         && s.width > 0.0
         && s.width <= 4096.0
         && s.miter_limit.is_finite()
@@ -327,16 +336,25 @@ fn charge_outline(line: &BezPath, stroke: &StrokeLayer, work: &mut Work) -> bool
     spend(&mut work.expansion, samples)
 }
 
-fn boundary(path: &PathData, rule: FillRule, line: &BezPath, band: &BezPath, align: StrokeAlign, work: &mut Work) -> Option<PathData> {
-    let aligned = align != StrokeAlign::Center && is_closed(line);
+fn boundary(path: &PathData, rule: FillRule, line: &BezPath, band: &BezPath, stroke: &StrokeLayer, work: &mut Work) -> Option<PathData> {
+    let closed = is_closed(line);
+    let aligned = stroke.align != StrokeAlign::Center && closed;
     let n = band.elements().len() + if aligned { line.elements().len() } else { 0 };
-    if n > MAX_BOUNDARY_INPUT || !spend(&mut work.boundary, n * n) || !bounded(band) {
+    if n > MAX_LARGE_BOUNDARY_INPUT || !bounded(band) {
+        return None;
+    }
+    if n > MAX_BOUNDARY_INPUT {
+        let one_open_subpath = !closed && line.elements().iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count() == 1;
+        if !one_open_subpath || stroke.profile.is_some() || !std::mem::take(&mut work.large_boundary_available) {
+            return None;
+        }
+    } else if !spend(&mut work.boundary, n * n) {
         return None;
     }
     let band = PathData::from_bezpath(band);
     let inputs = [(&band, FillRule::NonZero), (path, rule)];
     craft_pathops::try_boolean_n(&inputs[..if aligned { 2 } else { 1 }], |inside| {
-        inside.contains(&0) && (!aligned || (align == StrokeAlign::Inside) == inside.contains(&1))
+        inside.contains(&0) && (!aligned || (stroke.align == StrokeAlign::Inside) == inside.contains(&1))
     })
     .ok()
 }
@@ -347,7 +365,7 @@ mod tests {
     use crate::ToolContext;
     use crate::guides::{DrawSnap, Targets};
     use crate::testutil::{cx, doc_with_rect, paint};
-    use vectorcraft_doc::{Appearance, Selection, WidthProfile};
+    use vectorcraft_doc::{Appearance, Document, Selection, WidthProfile};
 
     #[test]
     fn stroke_preparation_is_charged_before_sampling_and_expansion() {
@@ -371,7 +389,7 @@ mod tests {
         let mut appearance = Appearance::default_art();
         appearance.stroke_mut().unwrap().profile = Some(WidthProfile::default());
         let stroke = appearance.stroke().unwrap();
-        let mut spent = Work { expansion: MAX_EXPANSION, profile_curves: 1, boundary: MAX_BOUNDARY_WORK };
+        let mut spent = Work { expansion: MAX_EXPANSION, profile_curves: 1, boundary: MAX_BOUNDARY_WORK, large_boundary_available: true };
         assert!(!charge_outline(&line, stroke, &mut spent));
         assert_eq!(spent.profile_curves, 1);
         assert_eq!(spent.expansion, MAX_EXPANSION - line.elements().len() - 2 * 512);
@@ -381,18 +399,62 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_path_with_thirty_two_curves_can_spend_the_local_expansion_budget() {
+    fn a_plain_path_with_thirty_two_curves_snaps_to_its_painted_edge() {
         let mut line = BezPath::new();
-        line.move_to((0.0, 0.0));
+        line.move_to((20.0, 100.0));
         for i in 0..32 {
-            let x = 10.0 * i as f64;
-            line.curve_to((x + 2.0, 0.0), (x + 8.0, 8.0), (x + 10.0, 0.0));
+            let x = 20.0 + 10.0 * f64::from(i);
+            line.curve_to((x + 2.0, 100.0), (x + 8.0, 108.0), (x + 10.0, 100.0));
         }
         let appearance = Appearance::default_art();
         let stroke = appearance.stroke().unwrap();
-        let mut work = Work { expansion: MAX_EXPANSION, profile_curves: MAX_PROFILE_CURVES, boundary: MAX_BOUNDARY_WORK };
+        let mut work = Work {
+            expansion: MAX_EXPANSION,
+            profile_curves: MAX_PROFILE_CURVES,
+            boundary: MAX_BOUNDARY_WORK,
+            large_boundary_available: true,
+        };
         assert!(charge_outline(&line, stroke, &mut work));
         assert_eq!(work.expansion, MAX_EXPANSION - line.elements().len() - 32 * 512);
+        let band_size = line_outline(&line, stroke, stroke.width, OUTLINE_TOL).elements().len();
+        assert!(band_size > MAX_BOUNDARY_INPUT && band_size <= MAX_LARGE_BOUNDARY_INPUT, "{band_size} outline elements");
+
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), 0, Node::path(id, PathData::from_bezpath(&line), appearance)).unwrap();
+        // Aim just outside the first butt cap, away from the stroke centerline.
+        let probe = Point::new(19.95, 100.32);
+        let targets = StrokeTargets::gather((&doc).into(), &[], None);
+        let snapped = targets.nearest(probe, 0.12).expect("the 32-curve path has a painted edge");
+        assert!(snapped.distance(Point::new(20.0, 100.32)) < OUTLINE_TOL, "{snapped:?}");
+    }
+
+    #[test]
+    fn a_contour_stroke_with_paint_outside_its_outline_is_not_a_target() {
+        use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+        let (mut doc, rect) = doc_with_rect();
+        let probe = Point::new(95.5, 137.0);
+        for direction in [ContourDirection::Inward, ContourDirection::Outward] {
+            let mut gradient = GradientPaint::new(Gradient::new(
+                GradientKind::Contour,
+                vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+            ));
+            gradient.contour = Some(ContourGradient { direction, ..ContourGradient::default() });
+            let stroke = doc.node_mut(rect).unwrap().appearance.stroke_mut().unwrap();
+            stroke.width = 10.0;
+            stroke.paint = Paint::Gradient(Box::new(gradient));
+            let targets = StrokeTargets::gather((&doc).into(), &[], None);
+            let outlines = targets.outlines_near(probe, 1.0);
+            if direction == ContourDirection::Outward {
+                assert_eq!(outlines.visits, 0, "outward paint must be refused before spending the budget");
+                assert!(outlines.nearest_on_segment(probe, 1.0).is_none());
+            } else {
+                let (snapped, _) = outlines.nearest_on_segment(probe, 1.0).expect("inward contour paint keeps its outline");
+                assert!(snapped.distance(Point::new(95.0, 137.0)) < OUTLINE_TOL, "{snapped:?}");
+            }
+        }
     }
 
     #[test]

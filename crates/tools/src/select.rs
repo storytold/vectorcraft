@@ -483,7 +483,8 @@ impl MoveSnap {
             pixel_edges: if cx.glyph_bounds && cx.snaps_to_pixel(PixelOp::Moving) { measured(cx.edges_measure()) } else { edges },
             targets: guides.then(|| {
                 let targets = for_move(cx, &cx.selection.objects).with_slices(cx, &[]);
-                let targets = if cx.snaps_to_pixel(PixelOp::Moving) { targets } else { targets.with_stroke_edges(cx, &cx.selection.objects) };
+                let targets =
+                    if cx.snaps_to_pixel(PixelOp::Moving) { targets } else { targets.with_drag_stroke_edges(cx, &cx.selection.objects) };
                 ShownTargets::new(targets)
             }),
             points: points(&cx.selection.objects),
@@ -638,7 +639,7 @@ impl MoveSnap {
         start: Point,
         d: Vec2,
         (to, guides, axes, held): (Vec2, &[Overlay], [bool; 2], Held),
-    ) -> Option<(Vec2, Vec<Overlay>)> {
+    ) -> Option<(Vec2, Vec<Overlay>, bool)> {
         let ((art, landing), t, b) = (self.landing_art(cx, held)?, targets?, self.edges?);
         let mut search = Search::new(cx.snap_tol(), landing);
         let by_edge = (held, self.grip) == (Held::Path, Grip::Edge);
@@ -650,8 +651,8 @@ impl MoveSnap {
             && let Some(met) = t.moved_art_touching(art, to, &mut search)
         {
             return Some(match t.snap_moved_anchor(art, d, reach, &mut search) {
-                Some((way, ov)) => (d + way, ov),
-                None => (to, with_touch(guides.to_vec(), met)),
+                Some((way, ov)) => (d + way, ov, true),
+                None => (to, with_touch(guides.to_vec(), met), false),
             });
         }
         if landing.tangent && by_edge {
@@ -660,23 +661,26 @@ impl MoveSnap {
             if axes == [true; 2]
                 && let Some(met) = t.moved_art_touching(art, d + adj, &mut search)
             {
-                return Some((d + adj, with_touch(ov, met)));
+                return Some((d + adj, with_touch(ov, met), false));
             }
         }
-        if let Some((way, ov)) = t.snap_moved_art(art, d, b + d, reach, rulers, &mut search) {
-            return Some((d + way, ov));
+        let protects_anchor = cx.snaps_to_stroke_edges();
+        if let Some(landed) = t.snap_moved_art(art, d, b + d, reach, rulers, &mut search) {
+            let exact = protects_anchor && landed.holds_anchor(t, cx.snap_tol(), rulers);
+            return Some((d + landed.shift, landed.guides, exact));
         }
         let free = match axes {
             [true, false] => Vec2::new(0.0, 1.0),
             [false, true] => Vec2::new(1.0, 0.0),
             _ => return None,
         };
-        let (way, met) = t.snap_moved_art_along(art, to, free, cx.snap_tol(), &mut search)?;
-        let landed = to + way;
+        let contact = t.snap_moved_art_along(art, to, free, cx.snap_tol(), &mut search)?;
+        let exact = protects_anchor && contact.holds_anchor(t, cx.snap_tol(), rulers);
+        let landed = to + contact.shift;
         // The guides reach to where the selection ends up, unless it would line up elsewhere from there.
         let (again, ov, ..) = self.line_up(cx, targets, rulers, start, landed);
         let ov = if (again - landed).hypot() <= 1e-9 { ov } else { guides.to_vec() };
-        Some((landed, with_touch(ov, met)))
+        Some((landed, with_touch(ov, contact.guides), exact))
     }
 
     /// The move (`copy`: the copy) by `d` of the selection grabbed at `start`, snapped, and its
@@ -713,16 +717,18 @@ impl MoveSnap {
             let (held, angled_ruler);
             (d, guides, taken, held, angled_ruler) = self.line_up(cx, targets, rulers, start, d);
             let mut coupled = held == Held::Path || angled_ruler;
-            if let Some((landed, ov)) = self.land_art(cx, targets, rulers, start, unsnapped, (d, &guides, taken, held)) {
+            let mut exact = held == Held::Exact;
+            if let Some((landed, ov, exact_landing)) = self.land_art(cx, targets, rulers, start, unsnapped, (d, &guides, taken, held)) {
                 d = landed;
                 guides = ov;
                 taken = [true; 2];
                 coupled = true;
+                exact |= exact_landing;
             }
-            // Preserve anchors and crossings. For other contacts, compare the correction
+            // Preserve exact point landings. For other contacts, compare the correction
             // from the same unsnapped position, including a zero-travel alignment.
             if !copy
-                && held != Held::Exact
+                && !exact
                 && cx.snaps_to_stroke_edges()
                 && !cx.snaps_to_pixel(PixelOp::Moving)
                 && let (Some(t), Some(b)) = (targets, self.edges)
@@ -855,10 +861,10 @@ impl MoveSnap {
                 let snapped = lined_up || d != unsnapped || held == Held::Exact;
                 let mut search = Search::new(cx.snap_tol(), landing);
                 let reach = search.reach(snapped.then(|| (d - unsnapped).hypot()));
-                if let Some((way, met)) = t.snap_moved_art_along(art, unsnapped, u, reach, &mut search) {
+                if let Some(contact) = t.snap_moved_art_along(art, unsnapped, u, reach, &mut search) {
                     held_target = true;
-                    d = unsnapped + way;
-                    guides = met;
+                    d = unsnapped + contact.shift;
+                    guides = contact.guides;
                 }
             }
         }

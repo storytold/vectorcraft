@@ -1786,9 +1786,18 @@ impl Targets {
         (q, guides, held.contains(&true))
     }
 
-    pub(crate) fn with_stroke_edges(mut self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+    pub(crate) fn with_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_edges_in(cx, exclude, visible(cx))
+    }
+
+    /// Moves keep these targets through autoscroll, including strokes outside the starting view.
+    pub(crate) fn with_drag_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_edges_in(cx, exclude, None)
+    }
+
+    fn with_stroke_edges_in(mut self, cx: &ToolContext, exclude: &[NodeId], area: Option<Rect>) -> Self {
         if cx.snaps_to_stroke_edges() {
-            self.stroke_edges = StrokeTargets::gather(cx.snap_art(), exclude, visible(cx));
+            self.stroke_edges = StrokeTargets::gather(cx.snap_art(), exclude, area);
         }
         self
     }
@@ -1820,7 +1829,7 @@ impl Targets {
             return None;
         }
         if let Some(rulers) = rulers {
-            let (adj, mut guides, _, _) = rulers.snap_moved_to_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken);
+            let (adj, mut guides, ..) = rulers.snap_move_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken, taken);
             if adj == Vec2::ZERO || segment.nearest(contact + adj, 1e-6).distance_sq <= 1e-12 {
                 guides.extend(self.label(contact + adj, "stroke edge"));
                 return Some((shift + adj, guides));
@@ -1886,7 +1895,7 @@ impl Targets {
             return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2]);
         }
         if let Some(q) = self.on_ruler_line(p, tol) {
-            let (out, ov, held) = self.snap_line_up(p, tol, &[], &[]);
+            let (out, ov, held) = self.snap_line_up(p, tol, &[], &[], [false; 2]);
             if held.contains(&true) {
                 return (out, ov, [true; 2]);
             }
@@ -1905,13 +1914,20 @@ impl Targets {
                 None => (q, vec![construction(q)], [construction_target || !own_construction; 2]),
             };
         }
-        self.snap_line_up(p, tol, &self.xs, &self.ys)
+        self.snap_line_up(p, tol, &self.xs, &self.ys, [false; 2])
     }
 
     /// `p` lined up with the nearest of the lines `xs` (upright) and `ys` (level) and the
     /// vertical and horizontal ruler guides running past it, each axis within `tol`: where it
     /// goes, the guides showing it, and whether it lined up on each axis (x, y).
-    fn snap_line_up(&self, p: Point, tol: f64, xs: &[(f64, Point, Kind)], ys: &[(f64, Point, Kind)]) -> (Point, Vec<Overlay>, [bool; 2]) {
+    fn snap_line_up(
+        &self,
+        p: Point,
+        tol: f64,
+        xs: &[(f64, Point, Kind)],
+        ys: &[(f64, Point, Kind)],
+        occupied: [bool; 2],
+    ) -> (Point, Vec<Overlay>, [bool; 2]) {
         let mut out = p;
         let mut ov = vec![];
         // The targets' lines along one axis and the ruler guides running past `p`, the nearest
@@ -1926,12 +1942,16 @@ impl Targets {
                 .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()))
         };
         let mut aligned = [false; 2];
-        if let Some((x, from, _)) = nearest(xs, true, p.x) {
+        if !occupied[0]
+            && let Some((x, from, _)) = nearest(xs, true, p.x)
+        {
             out.x = x;
             aligned[0] = true;
             ov.extend(self.line(from, Point::new(x, p.y)));
         }
-        if let Some((y, from, _)) = nearest(ys, false, p.y) {
+        if !occupied[1]
+            && let Some((y, from, _)) = nearest(ys, false, p.y)
+        {
             out.y = y;
             aligned[1] = true;
             ov.extend(self.line(from, Point::new(p.x, y)));
@@ -2760,9 +2780,23 @@ impl Targets {
         tol: f64,
         taken: [bool; 2],
     ) -> (Vec2, Vec<Overlay>, bool, [bool; 2], bool) {
-        let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[]);
-        // The grabbed point near an angled ruler guide lands on it.
+        self.snap_move_rulers(p, r, tol, taken, [false; 2])
+    }
+
+    /// Ordinary bounds alignment leaves the grabbed point free to take a ruler. A painted
+    /// contact already holds the point on its occupied axes as well as the bounds.
+    fn snap_move_rulers(
+        &self,
+        p: Point,
+        r: Option<Rect>,
+        tol: f64,
+        taken: [bool; 2],
+        occupied: [bool; 2],
+    ) -> (Vec2, Vec<Overlay>, bool, [bool; 2], bool) {
+        let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[], occupied);
+        // An angled ruler would couple the axes, so use one only while both are free.
         if !held.contains(&true)
+            && !occupied.contains(&true)
             && let Some(q) = self.on_ruler_line(p, tol)
         {
             return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, [true; 2], true);
