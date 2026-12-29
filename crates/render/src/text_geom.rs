@@ -471,6 +471,6 @@ mod tests {
         let points: Vec<Vec<_>> = boundary.subpaths.iter().map(|part| part.anchors.iter().map(|a| (a.p.x, a.p.y)).collect()).collect();
         assert_eq!(points.len(), 7, "the outside of two contours, the third contour, two points and three lines: {points:?}");
         assert_eq!(points[2..], [vec![dot], vec![inner], segment.to_vec(), horizontal.to_vec(), diagonal.to_vec()]);
-        assert!(boundary.subpaths.iter().all(|part| part.closed));
+        assert_eq!(boundary.subpaths.iter().filter(|part| part.closed).count(), 7, "every contour is closed");
     }
 }
