@@ -1493,7 +1493,7 @@ impl RecoveryJob {
     /// [`Self::write`] once `turn` gives the turn to write; its error writes nothing.
     fn write_in(&self, turn: impl FnOnce() -> std::result::Result<MutexGuard<'static, ()>, String>) -> std::result::Result<Value, String> {
         let store = self.store.as_ref();
-        let doc = self.save.doc();
+        let doc = &*super::links::with_previews_apart(self.save.doc());
         // A linked image keeps its preview, as a save writes it (the images in the stored brushes'
         // art counted too).
         let linked = super::links::with_brush_art(doc).linked_only_images();

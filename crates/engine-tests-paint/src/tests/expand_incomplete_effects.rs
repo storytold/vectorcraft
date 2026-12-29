@@ -307,6 +307,21 @@ fn outline_stroke_refuses_an_incomplete_effect() {
     }
 }
 
+/// So do they for a compound shape with a stroke whose member has such an effect: the area would lack it.
+#[test]
+fn outline_stroke_refuses_an_incomplete_effect_of_a_compound_shapes_member() {
+    let mut s = session();
+    let members = [rect(&mut s, 20), rect(&mut s, 30)];
+    select(&mut s, &members);
+    let shape = id_of(&s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    add_effect(&mut s, members[0], missing_plugin());
+    select(&mut s, &[shape]);
+    for command in ["object.path.outlineStroke", "object.expand"] {
+        refuses(&mut s, command, json!({}), "Outline Stroke: a geometry effect could not be applied in full", "member's effect");
+    }
+}
+
 /// An envelope with Distort Appearance on bakes its content's effects when it expands.
 #[test]
 fn expanding_an_envelope_refuses_an_incomplete_effect_of_its_content() {

@@ -284,6 +284,9 @@
 //! keeps any value set from outside ([`unchecked_row`]), and `dropped-range`, a number field whose range message or
 //! unread text the code drops ([`dropped_range`]).
 //!
+//! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
+//! so the command runs with its default and gives no error ([`ignored_type`]).
+//!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
 //!
@@ -375,6 +378,7 @@ mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod idle_frame;
+mod ignored_type;
 mod inexact_turn;
 mod last_by_name;
 mod link_time;
@@ -553,6 +557,7 @@ pub enum Rule {
     CopiedFile,
     ThreadSpawn,
     DroppedRefusal,
+    IgnoredType,
     RandomSource,
     UncheckedRow,
     DroppedRange,
@@ -647,6 +652,7 @@ impl Rule {
         Rule::CopiedFile,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::IgnoredType,
         Rule::RandomSource,
         Rule::UncheckedRow,
         Rule::DroppedRange,
@@ -741,6 +747,7 @@ impl Rule {
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::IgnoredType => "ignored-type",
             Rule::RandomSource => "random-source",
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
@@ -950,6 +957,9 @@ impl Rule {
             }
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
+            Rule::IgnoredType => {
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
             }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
@@ -3780,6 +3790,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));

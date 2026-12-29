@@ -209,7 +209,7 @@ fn first_tab(last: &Map<String, Value>, assets: bool, artboard_tool: bool) -> &'
 /// selected (the rows the Artboards panel highlights) are the ones chosen instead.
 pub fn open(app: &mut VectorcraftApp) {
     let (n, assets) = active_doc(app).map(|doc| (doc.artboards.len(), doc.assets.iter().map(|a| a.id).collect::<Vec<_>>())).unwrap_or_default();
-    let saved = app.session().screen_export_settings().into_owned();
+    let saved = app.session().screen_export_settings();
     let last = app.session().prefs.last_screen_export.clone();
     let get = |k: &str| saved.get(k).filter(|v| !v.is_null());
     let flag = |k: &str, default: bool| get(k).and_then(Value::as_bool).unwrap_or(default);
