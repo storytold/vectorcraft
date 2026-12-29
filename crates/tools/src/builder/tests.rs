@@ -3052,6 +3052,8 @@ fn bucket_options_set_the_highlight() {
     t.set_option("color", &json!("light blue"));
     t.set_option("width", &json!("wide"));
     assert_eq!(highlight(&mut t), Some(([0x4f, 0x80, 0xff], 9.0)));
+    t.set_option("color", &json!("#ff000080"));
+    assert_eq!(t.options()["color"], "#4f80ff");
     t.set_option("width", &json!(100));
     assert_eq!(t.options()["width"], json!(LP_BUCKET_WIDTH_RANGE.1));
     t.set_option("width", &json!(0));
@@ -4823,6 +4825,8 @@ fn live_paint_selection_options_set_the_highlight() {
     t.set_option("width", &json!("wide"));
     assert_eq!(highlight(&mut t), ([0x4f, 0x80, 0xff], 9.0));
     t.set_option("color", &json!("nope"));
+    assert_eq!(t.options()["color"], "#4f80ff");
+    t.set_option("color", &json!("#ff000080"));
     assert_eq!(t.options()["color"], "#4f80ff");
     // The width stays within its range.
     t.set_option("width", &json!(100));

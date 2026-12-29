@@ -22776,8 +22776,17 @@ mod tests {
         assert_ne!(src, checked);
         let hits = lint_file(path, src, &ctx());
         assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::HexAlpha, 3)]);
-        assert!(counts_unchanged(&hits[0]));
-        assert!(lint_file(path, &checked, &ctx()).is_empty());
+        let repo = TempRepo::new("hex-alpha");
+        std::fs::create_dir_all(repo.join("crates/ui-dialogs/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (base, lines, case) in [(&checked[..], vec![3], "the base checked the color"), (src, vec![], "the base already had the hit")] {
+            std::fs::write(repo.join(path), base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{case}");
+        }
     }
 
     #[test]

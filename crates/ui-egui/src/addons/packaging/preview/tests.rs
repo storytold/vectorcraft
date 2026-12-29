@@ -161,6 +161,11 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
     let doc = &app.session.active().expect("a document").doc;
     assert_eq!(inside_color(doc, &Settings::default().inside), Some([255; 4]));
     assert_eq!(inside_color(doc, "#ffffff"), Some([0, 0, 255, 255]));
+    app.run("swatch.new", json!({"name": "#ff000080", "color": "#0000ff"})).unwrap();
+    app.run("ui.foldPreview", json!({"inside": "#ff000080"})).unwrap();
+    assert_eq!(app.ui.fold_preview.inside, "#ff000080");
+    let doc = &app.session.active().expect("a document").doc;
+    assert_eq!(inside_color(doc, "#ff000080"), Some([0, 0, 255, 255]));
     app.run("ui.foldPreview", json!({"inside": ""})).unwrap();
     assert_eq!(app.ui.fold_preview.inside, "");
 }

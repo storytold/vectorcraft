@@ -858,7 +858,7 @@ The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui
 
 The lint fails on a hit of `hex-alpha`, which reads the code that ships in the engine's commands (`crates/engine/src/cmd`), `crates/addons`, `crates/plugins`, `crates/script`, `crates/tools`, `crates/ui-dialogs` and `crates/ui-egui`. It reports a `Color::from_hex` or a `Srgba::from_hex` of the text of a JSON value (`v.as_str()`, `Value::String(s)`), of a dialog field (`fields.text("color")`, `FieldValue::Text(s)`) or of a param from `str_param`, `text_param`, `trimmed_param` or `opt_text`. Indexed reads like `params["color"].as_str()` count when they start with `p`, `params` or `args`. It follows the text through locals, closures and the parameters of functions in the file. A text passes when the function asks `hex_with_alpha` about the same local or the same input and key. A parameter passes when every caller checks its text. A call that only asks `.is_none()` passes too. `Srgba::from_hex` keeps the alpha, but document colors have no alpha, so the rule also reports it. Allow a color that is only shown. For text that another function checked or that the app supplies, write `// test-lint: allow hex-alpha <reason>` above the line.
 
-The rule does not read what the code does with the result of `hex_with_alpha`. It does not read what a closure in `map` returns.
+The rule follows no method parameters because it reads only calls to functions and named closures. It does not read what the code does with the result of `hex_with_alpha`. It does not read what a closure in `map` returns.
 
 A hit on an unchanged line also fails the lint when the base did not have it, for example after a change that takes the check away.
 

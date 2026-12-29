@@ -11,9 +11,10 @@
 //! - the text of a dialog field: `fields.text("color")` or a `FieldValue::Text(s)` pattern, or
 //! - a param that a reader of [`PARAMS`] gives.
 //!
-//! It follows the text through locals, closures and the parameters of the functions of the file. A text passes when the
-//! function asks `hex_with_alpha` about the same local or the same input and key. A parameter passes when every caller
-//! checks its text. The check uses the local's name, so one `s` can cover another `s` in the same function.
+//! It follows the text through locals, closures and the parameters of functions in the file. It follows no method
+//! parameters because it reads only calls to functions and named closures. A text passes when the function asks
+//! `hex_with_alpha` about the same local or the same input and key. A parameter passes when every caller checks its text.
+//! The check uses the local's name, so one `s` can cover another `s` in the same function.
 //! `Color::from_hex(s).is_none()` passes too. Indexed reads count when they start with `p`, `params` or `args`.
 //! The rule skips the app's own indexed answers and cannot trace text across files or through struct fields.
 //! The rule does not read what the code does with the result of `hex_with_alpha`.
@@ -41,8 +42,20 @@ const READERS: [&str; 7] = [
 const PARAMS: [&str; 4] = ["opt_text", "str_param", "text_param", "trimmed_param"];
 
 /// The methods that take the `Option` of `Value::as_str`. `String::as_str` gives a text that has none of them.
-const OPTIONS: [&str; 10] =
-    ["and_then", "filter", "is_some_and", "map", "map_or", "ok_or", "ok_or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+const OPTIONS: [&str; 12] = [
+    "and_then",
+    "expect",
+    "filter",
+    "is_some_and",
+    "map",
+    "map_or",
+    "ok_or",
+    "ok_or_else",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+];
 
 /// The patterns that take the text of a JSON value or of a dialog field.
 const PATTERNS: [&[u8]; 2] = [b"Value::String", b"FieldValue::Text"];
@@ -50,6 +63,8 @@ const PATTERNS: [&[u8]; 2] = [b"Value::String", b"FieldValue::Text"];
 /// How many locals and parameters a text is followed through.
 const STEPS: usize = 6;
 
+/// The color reads in the shipped code of `file` that lose an alpha part from outside. `module_cfgs` are
+/// the predicates that its module inherits.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !READERS.iter().any(|start| file.path.starts_with(start)) || !contains(&file.m, b"from_hex") {
         return vec![];
@@ -317,6 +332,8 @@ mod tests {
     fn a_hex_color_from_outside_is_reported() {
         for body in [
             "Color::from_hex(p.get(\"color\")?.as_str()?)",
+            "Color::from_hex(p.as_str().unwrap())",
+            "Color::from_hex(p.as_str().expect(\"a color\"))",
             "Color::from_hex(params[\"color\"].as_str()?)",
             "Color::from_hex(args[\"palette\"] [\"color\"].as_str()?)",
             "vectorcraft_color::Color::from_hex(p.get(\"color\").and_then(Value::as_str).unwrap_or_default())",
