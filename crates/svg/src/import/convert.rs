@@ -408,7 +408,7 @@ pub(super) fn drawn_ellipse(p: &usvg::tiny_skia_path::Path) -> Option<PathData> 
 }
 
 /// The warning for a clip path that another one in it does not cut.
-pub(super) const CLIP_NOT_CUT: &str = "clip paths that cross each other too often to combine: some art shows that they clip away";
+pub(super) const CLIP_NOT_CUT: &str = "clip paths that cannot be combined: some art shows that they clip away";
 
 const MAX_CLIP_DEPTH: usize = 16;
 

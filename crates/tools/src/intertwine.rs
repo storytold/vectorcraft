@@ -110,6 +110,8 @@ fn unclipped(mut n: Node) -> Node {
     n
 }
 
+/// The area `parts` cover together. A part that crosses itself too often to resolve is left out, and
+/// there is no area when the parts cross each other too often.
 fn unite(parts: Vec<PathData>) -> Option<PathData> {
     let parts: Vec<PathData> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     match parts.len() {

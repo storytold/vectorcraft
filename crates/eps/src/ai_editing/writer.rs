@@ -116,6 +116,7 @@ pub(super) const TYPE: &str = "threaded type in opacity masks and pattern tiles 
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
+pub(super) const NOT_CUT: &str = "art and clipping objects that cannot be cut to each other are left out of the editing data for other apps";
 pub(super) const CLIP_PAINT: &str = "the fills and strokes of clipping paths that a plain fill and line can't draw are written as paths of their own inside the clipping (fills under the clipped art, strokes over it) in the editing data for other apps";
 pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
@@ -3318,12 +3319,15 @@ impl<'a> Writer<'a> {
         self.end_group("U", Xy::of(first));
     }
 
-    /// `path` (filled by `rule`) cut to the region the art is cut to, as a non-zero path.
-    fn cut(&self, path: &PathData, rule: FillRule) -> PathData {
-        match &self.clip {
-            Some(clip) => craft_pathops::boolean(path, rule, clip, FillRule::NonZero, BoolOp::Intersect),
-            None => craft_pathops::boolean(path, rule, path, rule, BoolOp::Intersect),
-        }
+    /// `path` (filled by `rule`) cut to the region the art is cut to, as a non-zero path. Empty, with a
+    /// warning, when the two cannot be combined.
+    fn cut(&mut self, path: &PathData, rule: FillRule) -> PathData {
+        let (clip, clip_rule) = self.clip.as_ref().map_or((path, rule), |clip| (clip, FillRule::NonZero));
+        let cut = craft_pathops::try_boolean(path, rule, clip, clip_rule, BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION);
+        cut.unwrap_or_else(|_| {
+            self.warn(NOT_CUT);
+            PathData::default()
+        })
     }
 
     // ---------- paths ----------

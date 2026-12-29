@@ -362,6 +362,20 @@ fn base_fill_paint(d: &Document, n: &Node) -> (Paint, Color) {
     }
 }
 
+/// The part of `outer` around `inner`, a path inset from it, and the rule that fills it. Outlines that
+/// cannot be combined are both kept in one even-odd path, which leaves the inside of `inner` empty.
+/// Empty for two equal outlines, as an outline too complex to inset gives.
+fn band_between(outer: &PathData, inner: &PathData) -> (PathData, FillRule) {
+    if outer == inner {
+        return (PathData::default(), FillRule::NonZero);
+    }
+    let band = craft_pathops::try_boolean(outer, FillRule::NonZero, inner, FillRule::NonZero, BoolOp::Difference, craft_pathops::DEFAULT_PRECISION);
+    band.map_or_else(
+        |_| (PathData::new(outer.subpaths.iter().chain(&inner.subpaths).cloned().collect()), FillRule::EvenOdd),
+        |band| (band, FillRule::NonZero),
+    )
+}
+
 /// Build the shaded bevel nodes (clipped facet rings + flat cap + stroke overlay) for `path`.
 fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint: &Paint, base_color: Color, opts: &VectorBevel) -> Vec<Arc<Node>> {
     let profile = profile_points(opts.profile, opts.steps);
@@ -409,11 +423,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let (d0, d1) = if opts.outside { (t0 * opts.size, t1 * opts.size) } else { (-t0 * opts.size, -t1 * opts.size) };
         let r0 = craft_pathops::offset_path(outline, d0, opts.join, 4.0);
         let r1 = craft_pathops::offset_path(outline, d1, opts.join, 4.0);
-        let band = if opts.outside {
-            craft_pathops::boolean(&r1, FillRule::NonZero, &r0, FillRule::NonZero, BoolOp::Difference)
-        } else {
-            craft_pathops::boolean(&r0, FillRule::NonZero, &r1, FillRule::NonZero, BoolOp::Difference)
-        };
+        let (band, band_rule) = if opts.outside { band_between(&r1, &r0) } else { band_between(&r0, &r1) };
         if band.subpaths.is_empty() {
             continue;
         }
@@ -422,7 +432,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let slope = ((h1 - h0) / dt) * (opts.depth / 100.0) * if opts.outside { -1.0 } else { 1.0 };
         if slope.abs() < 1e-9 {
             // Flat plateau band: keep the object's original fill paint verbatim (CMYK/spot safe).
-            out.push(Arc::new(solid_paint_node(NodeId(0), band, FillRule::NonZero, flat_paint.clone())));
+            out.push(Arc::new(solid_paint_node(NodeId(0), band, band_rule, flat_paint.clone())));
             continue;
         }
         let band_lo = t0 * opts.size;
@@ -430,7 +440,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let mut facets = Vec::new();
 
         // Fill the band with the flat paint as a safety backdrop against hairline anti-aliasing gaps.
-        facets.push(Arc::new(solid_paint_node(NodeId(0), band.clone(), FillRule::NonZero, flat_paint.clone())));
+        facets.push(Arc::new(solid_paint_node(NodeId(0), band.clone(), band_rule, flat_paint.clone())));
 
         for poly in &polys {
             let m = poly.verts.len();
@@ -465,7 +475,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
             }
         }
 
-        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: band_rule, live: None, clipping: true, guide: false });
         clip_node.appearance = Appearance::default().into();
         let mut group_children = Vec::with_capacity(facets.len() + 1);
         group_children.push(Arc::new(clip_node));
@@ -982,6 +992,28 @@ mod tests {
             Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
         n.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params, visible: true });
         n
+    }
+
+    /// A band whose two outlines cross too often to combine keeps both of them, filled even-odd.
+    #[test]
+    fn a_band_between_outlines_too_complex_to_combine_keeps_both() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = |across: bool| {
+            let bar = |i: u32| {
+                let at = f64::from(i) * 0.5;
+                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+            };
+            PathData::new((0..1100).flat_map(bar).collect())
+        };
+        let (across, down) = (bars(true), bars(false));
+        let (band, rule) = band_between(&across, &down);
+        assert_eq!((band.subpaths.len(), rule), (across.subpaths.len() + down.subpaths.len(), FillRule::EvenOdd));
+        assert!(band_between(&band, &band).0.is_empty(), "nothing lies between equal outlines");
+
+        let square = |by: f64| shapes::rectangle(Rect::new(by, by, 100.0 - by, 100.0 - by));
+        let (band, rule) = band_between(&square(0.0), &square(10.0));
+        assert_eq!(rule, FillRule::NonZero);
+        assert!((craft_pathops::area(&band, rule) - 3600.0).abs() < 1e-6, "100 x 100 without 80 x 80");
     }
 
     #[test]
