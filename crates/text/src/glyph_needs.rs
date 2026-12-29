@@ -88,6 +88,10 @@ impl GlyphNeeds {
             probe.para = text.para.clone();
             probe.paras = text.paras.clone();
             probe.vertical = text.vertical;
+            // A later frame of a thread goes on with the paragraph and the list numbers before it.
+            probe.first_para_continues = text.first_para_continues;
+            probe.first_para_lead = text.first_para_lead;
+            probe.set_list_counts(text.list_counts());
             probe.runs = text.runs.iter().filter(|run| !run.text.is_empty()).cloned().collect();
             for run in probe.runs.iter_mut().filter(|run| matches(run)) {
                 run.style.file_font_id = Some(face.id());
@@ -105,7 +109,11 @@ impl GlyphNeeds {
             let separate = text.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
             probe.keep_source_spacing(None, separate);
             let laid = crate::layout(FontDb::global(), &probe);
-            !laid.glyphs.iter().any(|glyph| glyph.font_id == face.id() && components.contains(&glyph.gid) && !hidden(glyph.byte))
+            // The glyphs of a list marker have the place of the first character typed after it.
+            !laid.glyphs.iter().enumerate().any(|(i, glyph)| {
+                let part = glyph.font_id == face.id() && components.contains(&glyph.gid);
+                part && (laid.marker_of(i).is_some() || !hidden(glyph.byte))
+            })
         })
     }
 
@@ -218,6 +226,34 @@ mod tests {
         let st = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
         let text = TextObject::point(kurbo::Point::ORIGIN, "fi\u{200B}a", st);
         assert!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]));
+    }
+
+    /// A list number stands at the first character of its paragraph. When that character shows nothing,
+    /// the number still needs glyphs that show.
+    #[test]
+    fn a_list_number_before_a_hidden_character_needs_glyphs_that_show() {
+        use crate::{FileFontInfo, FileGlyph, FileLigature, build_merged_file_font};
+        use kurbo::Shape;
+        use vectorcraft_doc::text::{NumberStyle, ParaList};
+
+        let outline = kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1);
+        let name = ("Ligature Number", "Regular");
+        let info = FileFontInfo { family: name.0.into(), style: name.1.into(), ..Default::default() };
+        let glyphs = [' ', 'i'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 600.0 });
+        let ligatures = ["fi", "12"].map(|s| FileLigature { text: s.into(), outline: outline.clone(), advance: 850.0 });
+        let bytes = build_merged_file_font(&info, &[], &glyphs, &ligatures).unwrap();
+        let face = FontDb::global().keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+        let st = CharStyle { font_family: name.0.into(), font_style: name.1.into(), ..Default::default() };
+        let mut text = TextObject::point(kurbo::Point::ORIGIN, "\u{200B}fi", st);
+        assert!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]), "no list");
+        text.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+        // The font has 1 only as a part of the ligature 12. A frame that starts inside a paragraph
+        // shows no number.
+        for (before, continues, drawn) in [(0, false, false), (11, false, true), (0, true, true)] {
+            text.list_count = before;
+            text.first_para_continues = continues;
+            assert_eq!(needs(&text.runs).drawn_by(&face, name.0, name.1, &[&text]), drawn, "after number {before}, {continues}");
+        }
     }
 
     /// An accent in a color of its own is drawn apart from its letter.
