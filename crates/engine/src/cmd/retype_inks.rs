@@ -586,13 +586,18 @@ fn read_in(
     let search = touching::Search { db: s.db, d: s.d, pieces: &others, fitted: &fitted, script: s.script, tolerance: s.tolerance };
     let (apart, cut) = touching::read_with_near(&search, &mut cuts, Some(&mut near), || faces)?;
     limited |= cut;
+    let parts_in_area: Vec<bool> = others.iter().map(|pc| is_centered_in(pc, s.area)).collect();
     // Letters outside the area stay until [`settled`] has judged their group by them.
     let separated = touching::separated(others, apart, None);
     // The letters cut from a part keep the glyphs of one font for the type, and of every font for the list.
     let (from, every) = (separated.from.clone(), separated.matches.clone());
     let (pieces, split_letters) = separated.renumbered(&mut found, &mut rescued);
     let votes = if votes.is_empty() { face_votes(&found) } else { votes };
-    let (kept, hidden) = settled(s, &pieces, &found)?;
+    // A letter is listed when its middle and that of the part it was cut from lie in the area. The letters
+    // around those only tell whether the group is lettering ([`in_area`]).
+    let listed: Vec<bool> =
+        pieces.iter().zip(&from).map(|(pc, from)| is_centered_in(pc, s.area) && parts_in_area.get(*from) == Some(&true)).collect();
+    let (kept, hidden) = settled(s, &pieces, &found, &listed)?;
     // The indexes hold the comparisons kept back for them.
     let left = indexes.iter().map(RetypeIndex::near_work_left).fold(near.work, u64::saturating_add);
     let used = given.saturating_sub(left);
@@ -600,8 +605,7 @@ fn read_in(
     // A group starts a line, and so does the letter after one that is left out.
     let (mut last, mut barrier) = (None, true);
     for (i, ((((mut pc, from), every), parts), kept)) in pieces.into_iter().zip(from).zip(every).zip(found).zip(kept).enumerate() {
-        // The letters around those in the area only tell whether the group is lettering ([`in_area`]).
-        if !kept || !is_centered_in(&pc, s.area) {
+        if !kept || listed.get(i) != Some(&true) {
             barrier = true;
             continue;
         }
@@ -779,7 +783,9 @@ type Group = (Option<NodeId>, Option<usize>);
 /// least half of what is left of it matches glyphs, including a letter or digit whose whole path
 /// has multiple contours or bends away from its hull. A dotted i counts here, and a solid counter
 /// on its own does not.
-fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>]) -> Result<(Vec<bool>, HashSet<usize>)> {
+///
+/// `listed` tells which of `others` the result can hold. What lies in any other stays.
+fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed: &[bool]) -> Result<(Vec<bool>, HashSet<usize>)> {
     let is_read = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| !is_combining_mark(m.ch)));
     let first_read = |i: usize| s.read.get(i).copied().unwrap_or(false);
     let (first, places) = (Places::new(s.first), Places::new(others));
@@ -818,8 +824,7 @@ fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>]) -> Resu
     for (pc, kept) in others.iter().zip(&mut kept) {
         *kept &= groups.get(&(pc.image, pc.other)).is_some_and(|(all, read, lettering)| *lettering && 2 * read >= *all);
     }
-    // A letter around the area is not listed, so what lies in it stays.
-    let listed = |i: usize| kept.get(i) == Some(&true) && others.get(i).is_some_and(|pc| is_centered_in(pc, s.area));
-    let hidden = inside.into_iter().filter(|(_, i)| listed(*i)).map(|(k, _)| k).collect();
+    let is_listed = |i: usize| kept.get(i) == Some(&true) && listed.get(i) == Some(&true);
+    let hidden = inside.into_iter().filter(|(_, i)| is_listed(*i)).map(|(k, _)| k).collect();
     Ok((kept, hidden))
 }

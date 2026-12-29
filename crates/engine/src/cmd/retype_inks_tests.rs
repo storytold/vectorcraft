@@ -382,7 +382,8 @@ fn reading_gives_letters_in_the_area_room_before_earlier_context() {
     assert_eq!(read.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&straight, &later]);
 }
 
-/// The d and the o join in one part outside the area. They tell that the I is a letter and are not listed.
+/// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter
+/// and are not listed, also when the area reaches past the middle of the d.
 #[test]
 fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_lettering() {
     let mut s = session();
@@ -391,22 +392,27 @@ fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_letteri
     assert!(inks::is_solid_shape(&straight));
     let off = straight.bounding_box().x1 + 4.0 - joined.bounding_box().x0;
     let joined = Affine::translate((off, 0.0)) * joined;
-    let area = straight.bounding_box().inflate(2.0, 2.0);
-    assert!(!area.contains(joined.bounding_box().center()));
+    let around = joined.bounding_box();
+    let narrow = straight.bounding_box().inflate(2.0, 2.0);
+    // The middle of the d is about a quarter of the way through the part.
+    let past_the_d = Rect { x1: around.x0 + 0.4 * around.width(), ..narrow };
     let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
     let d = &s.doc().unwrap().doc;
     let n = d.node(NodeId(img)).unwrap();
     let db = FontDb::global();
-    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
     let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
-    let read = |paths: Vec<BezPath>| {
+    let read = |area: Rect, paths: Vec<BezPath>| {
+        let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
         let pieces = inks::pieces_of(n, None, 0, paths.into_iter(), &Appearance::default());
         inks::read(&search, pieces, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap()
     };
-    assert_eq!(read(vec![straight.clone()]).from.len(), 0, "an I alone shows no lettering");
-    let both = read(vec![straight.clone(), joined]);
-    assert_eq!(both.from, [0]);
-    assert_eq!(both.pieces[0].path, straight);
+    assert_eq!(read(narrow, vec![straight.clone()]).from.len(), 0, "an I alone shows no lettering");
+    for area in [narrow, past_the_d] {
+        assert!(!area.contains(around.center()));
+        let both = read(area, vec![straight.clone(), joined.clone()]);
+        assert_eq!(both.from, [0], "{area:?}");
+        assert_eq!(both.pieces[0].path, straight);
+    }
 }
 
 /// The letters in the area come first, so that a limit drops those around them before it drops any of them.
