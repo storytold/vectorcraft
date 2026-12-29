@@ -11,6 +11,7 @@
 //! Selection a round handle at the end of the text's line sets the tracking of all of the text
 //! ([`TrackingDrag`], `text.setStyle`). Each drag is one undo step, and Escape cancels it.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use craft_geom::{ArcPath, BezPath, PathData, Point, SubPath, Vec2};
@@ -83,15 +84,15 @@ impl FitTextTool {
 
 /// The one text object of the selection.
 fn selected_text<'a>(cx: &ToolContext<'a>) -> Option<(NodeId, &'a TextObject)> {
-    let mut found = vec![];
+    let mut found = HashSet::new();
     for id in &cx.selection.objects {
         cx.doc.node(*id)?.walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Text(_)) && !found.contains(&n.id) {
-                found.push(n.id);
+            if matches!(n.kind, NodeKind::Text(_)) {
+                found.insert(n.id);
             }
         });
     }
-    let &[id] = found.as_slice() else { return None };
+    let id = found.iter().copied().next().filter(|_| found.len() == 1)?;
     let NodeKind::Text(t) = &cx.doc.node(id)?.kind else { return None };
     Some((id, t))
 }

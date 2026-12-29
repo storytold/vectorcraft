@@ -981,15 +981,21 @@ pub(super) struct DrawnRuns {
 }
 
 /// The members of `n` as the file draws them: in place of the clipping path of a clip group or clipping
-/// layer, the parts that it paints ([`Node::clip_paint`]), if any.
+/// layer, the parts that it paints ([`Node::clip_paint`]), if any. Those parts alone when its outline
+/// encloses no area, which hides what it clips.
 pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     let clip = n.clipping_path_index();
+    let shows = |clip: &Arc<Node>| {
+        let outline = vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
+        outline.is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(&path, rule))
+    };
+    let hides = n.children().is_some_and(|members| members.len() > 1) && n.clipping_path().is_some_and(|clip| !shows(clip));
     let mut members = vec![];
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         if Some(i) == clip {
             let paint = c.clip_paint();
             members.extend([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new));
-        } else {
+        } else if !hides {
             members.push(c.clone());
         }
     }

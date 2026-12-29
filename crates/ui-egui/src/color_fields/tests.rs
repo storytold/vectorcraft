@@ -212,6 +212,80 @@ fn a_library_swatch_from_the_picker_keeps_its_values() {
     assert_eq!(params(&panel)["replaceColor"], color_json(&Color::cmyk(0.5, 0.0, 1.0, 0.0)));
 }
 
+/// Opens the Color Picker of the Replace color, runs `edit`, and picks "Ink" where the picker listed it when it opened.
+/// Returns the Replace color that OK sets, and the color that "Ink" had.
+fn pick_listed_ink(edit: impl FnOnce(&mut VectorcraftApp)) -> (Value, Value) {
+    use crate::dialogs::color_picker;
+
+    let mut panel = window(app());
+    (0..2).for_each(|_| panel.click("Pick Replace Color"));
+    let id = color_picker::open_picker(&panel.app()).expect("the second click opens the Color Picker");
+    let (at, color) = {
+        let app = panel.app();
+        let swatches = &app.color_dialogs.pickers[0].view[0].2;
+        let at = swatches.iter().position(|swatch| swatch.name == "Ink").expect("the view lists Ink");
+        (at, color_json(&swatches[at].paint.color().unwrap()))
+    };
+    edit(&mut panel.app());
+    let dialogs = panel.app().dialogs().unwrap();
+    dialogs.with(|host| host.set_json_field(panel.ctx(), id, "swatch", json!([0, at]))).unwrap();
+    assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+    panel.frame();
+    (params(&panel)["replaceColor"].clone(), color)
+}
+
+/// A swatch that the open Color Picker lists follows its edits and renames. Once it is deleted, its pick is the color that
+/// the picker shows, also when a new swatch has its name, until undo brings it back.
+#[test]
+fn a_swatch_listed_in_the_picker_is_linked_while_it_exists() {
+    let edit = |params: Value| ("swatch.edit", params);
+    let delete = || ("swatch.delete", json!({"name": "Ink"}));
+    let reuse = || ("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true}));
+    let rename = || edit(json!({"name": "Ink", "newName": "Deep"}));
+    let undo = || ("edit.undo", json!({}));
+    for (edits, link) in [
+        (vec![edit(json!({"name": "Ink", "color": "#00ff00"}))], Some("Ink")),
+        (vec![rename()], Some("Deep")),
+        (vec![rename(), reuse()], Some("Deep")),
+        (vec![delete()], None),
+        (vec![delete(), reuse()], None),
+        (vec![delete(), reuse(), rename()], None),
+        (vec![delete(), reuse(), undo(), undo()], Some("Ink")),
+    ] {
+        let names: Vec<&str> = edits.iter().map(|(command, _)| *command).collect();
+        let (picked, color) = pick_listed_ink(|app| {
+            for (command, params) in &edits {
+                app.run(command, params.clone()).unwrap();
+            }
+        });
+        assert_eq!(picked, link.map_or(color, |name| json!({"swatch": name})), "{names:?}");
+    }
+}
+
+/// After more swatch edits than the session keeps notices of, a swatch that the open Color Picker lists gives its color
+/// alone, and a new swatch of its name is not taken for it.
+#[test]
+fn a_swatch_listed_in_the_picker_loses_its_link_when_notices_are_lost() {
+    use vectorcraft_color::Swatch;
+
+    let (picked, color) = pick_listed_ink(|app| {
+        let others = |index| Swatch { name: format!("Other {index}"), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+        let add = app.session.edit("Add Swatches", |doc, _| {
+            doc.swatches.extend((0..4096).map(others));
+            Ok(())
+        });
+        add.unwrap();
+        // The notice of the first swatch deleted, "Ink", is the one that is dropped.
+        let delete = app.session.edit("Delete Swatches", |doc, _| {
+            doc.swatches.retain(|swatch| swatch.name != "Ink" && !swatch.name.starts_with("Other "));
+            Ok(())
+        });
+        delete.unwrap();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+    });
+    assert_eq!(picked, color);
+}
+
 /// A tolerance above 100 that was set in an RGB document applies as 100 in a CMYK document and is kept.
 #[test]
 fn a_tolerance_of_an_rgb_document_applies_as_100_in_cmyk() {

@@ -32,10 +32,11 @@ pub(crate) const MAX_RETURNS: usize = 32;
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         if let Some(n) = st.doc.node(*id) {
             n.walk(&mut |c| {
-                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && !out.contains(&c.id) {
+                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && seen.insert(c.id) {
                     out.push(c.id);
                 }
             });

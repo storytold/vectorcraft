@@ -127,6 +127,11 @@ pub struct FlattenOptions {
     /// with [`Self::keeps_images`]. Not a preset option.
     #[serde(skip)]
     pub separates_images: bool,
+    /// The file converts the CMYK images that carry the document's CMYK profile and keeps the ink
+    /// amounts of the ones without a profile, such as a rasterized area. Only used with
+    /// [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub converts_profiled_images: bool,
     /// The file writes images with more than the second number of pixels per inch at the first. Only
     /// used with [`Self::keeps_images`]. Not a preset option.
     #[serde(skip)]
@@ -240,6 +245,7 @@ impl FlattenOptions {
             process_images: false,
             keeps_images: false,
             separates_images: false,
+            converts_profiled_images: false,
             downsamples_images: None,
             process_mixes: false,
             discards_overprints: false,

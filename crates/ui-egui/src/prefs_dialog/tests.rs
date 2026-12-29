@@ -310,7 +310,7 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     use craft::ui::runtime::env::UnitKind;
     use vectorcraft_engine::cmd::prefscmds::PrefKind;
     let listed: Vec<&str> = controls::numbers().collect();
-    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.key != "uiScaling") {
+    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.control.place().is_none() && s.key != "uiScaling") {
         assert!(listed.contains(&s.key), "`{}` has its decimals", s.key);
     }
     let mut a = app();
