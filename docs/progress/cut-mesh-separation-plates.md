@@ -8,10 +8,12 @@ A flattener preset keeps the spot inks of pieces under transparent art on their 
 
 These pieces are separated by the color they show, with a warning about the inks they leave out:
 
-- Pieces that a 3D effect shades, and pieces under the translucent fill of a symbol instance when black overprints.
+- Pieces that a 3D effect shades.
 - Pieces in the image of a raster effect that does not keep spot inks, such as Gaussian Blur in linear light.
 - Pieces that a flattener preset mixes with transparent art in an RGB document, and flattened pieces that mix Registration with another color.
 - The pieces of a mesh in in-RIP separations and in EPS export.
+
+The fill of a symbol instance does not color a gradient mesh in the symbol, so the pieces of that mesh keep their inks.
 
 Two spot inks of the same color need more pieces than the composite page does. Offset Path with a negative offset insets each piece, so it leaves gaps between them on the plates.
 

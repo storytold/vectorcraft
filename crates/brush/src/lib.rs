@@ -1292,7 +1292,7 @@ fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
 /// `doc` holds them.
 fn scope_brush(doc: &Document, brush: &mut Brush, key: &str) {
     for art in brush.art_mut() {
-        vectorcraft_doc::placed_document::rename_with_brushes(art, key);
+        vectorcraft_doc::placed_document::rename_with_brushes(art, doc, key);
         doc.relink_mounted_brush_art(key, art);
     }
 }
@@ -1468,6 +1468,8 @@ pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
 struct FileBrush {
     /// The placement key of the file.
     key: String,
+    /// What the names of the file's resources start with in the document that shows it.
+    prefix: String,
     /// The name in the file's library.
     name: String,
     /// The name its random variation starts from ([`SEED_NAMES`]).
@@ -1503,6 +1505,7 @@ fn file_brushes(
             missing.extend(pending);
             continue;
         };
+        let prefix = doc.shown_prefix(&key, None);
         let mut seen = pending.clone();
         while let Some(name) = pending.pop_first() {
             let Some(brush) = stored_brush(&source, &name) else {
@@ -1516,7 +1519,7 @@ fn file_brushes(
                     pending.extend(used.filter(|name| seen.insert((*name).clone())).cloned());
                 });
             }
-            found.push(FileBrush { key: key.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
+            found.push(FileBrush { key: key.clone(), prefix: prefix.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
         }
     }
     (found, missing)
@@ -1659,7 +1662,7 @@ fn join_brushes(
             let file = &found[i];
             let mut brush = Brush { name: given[i].clone(), kind: file.brush.kind.clone() };
             for art in brush.art_mut() {
-                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.key, names.get(&file.key).unwrap_or(&same_names));
+                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.prefix, names.get(&file.key).unwrap_or(&same_names));
             }
             brush
         })

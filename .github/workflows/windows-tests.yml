@@ -60,3 +60,5 @@ jobs:
       archive-command: cargo xtask ci archive
       shard-archives: true
       packages: ""
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
