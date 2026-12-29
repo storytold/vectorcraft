@@ -233,11 +233,8 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     if path == region.path && rule == region.rule {
         return;
     }
-    let Some(bounds) = path.bounds().filter(|_| region.finite && is_finite(&path)) else { return };
-    // The bounds of `l` as an operation takes it, which closes an open contour: handles at its ends can
-    // bend the closing segment out of `bounds`.
-    let closed = path.subpaths.iter().map(|sp| SubPath { closed: true, ..sp.clone() }).collect();
-    let reach = PathData::new(closed).bounds().unwrap_or(bounds);
+    // An operation closes an open contour with a straight line, which stays within these bounds.
+    let Some(reach) = path.bounds().filter(|_| region.finite && is_finite(&path)) else { return };
     let within = region.bounds.filter(|b| b.overlaps(reach));
     if region.upright && within.is_some_and(|b| b.contains_rect(reach)) {
         return;
@@ -260,9 +257,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
             if sp.closed && sp.area().abs() > CLIP_PRECISION * CLIP_PRECISION {
                 return false;
             }
-            let mut sp = sp.clone();
-            sp.closed = true;
-            po::try_area(&PathData::single(sp), rule).is_ok_and(|a| a <= 0.0)
+            po::try_area(&PathData::single(sp.closed_for_fill()), rule).is_ok_and(|a| a <= 0.0)
         };
         let (drawn, areas): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.into_iter().partition(|sp| (paint.lines && !sp.closed) || flat(sp));
         if !areas.is_empty() {
@@ -297,7 +292,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
         paint.crossings.set(work);
     }
     let shown = PathData::new(shown);
-    let kept = |b: Rect| [b.x0 - bounds.x0, b.y0 - bounds.y0, b.x1 - bounds.x1, b.y1 - bounds.y1].iter().all(|d| d.abs() <= CLIP_PRECISION);
+    let kept = |b: Rect| [b.x0 - reach.x0, b.y0 - reach.y0, b.x1 - reach.x1, b.y1 - reach.y1].iter().all(|d| d.abs() <= CLIP_PRECISION);
     if !shown.bounds().is_some_and(kept) {
         l.pin_gradients();
     }

@@ -30511,7 +30511,7 @@ a flare into a plain group of its parts. The document saves a flare's settings. 
 ```
 
 The Shape Builder tool's options are its Shape Builder Tool Options (dialog `shapeBuilderOptions`):
-`openFilledAsClosed` (on: a filled open path bounds a region as if an invisible edge closed it; a path counts as
+`openFilledAsClosed` (on: a filled open path bounds a region as if an invisible straight edge closed it; a path counts as
 filled when any of its fill rows is shown, painted and above 0% opacity, whichever row is on top; off: it cuts regions
 as an unfilled path does), `pickColorFrom` (`swatches`, the default: a merged shape fills with the current fill, and
 the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the current fill through the document's color

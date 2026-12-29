@@ -6195,8 +6195,7 @@ fn filled_path_overlaps(path: &PathData, rule: FillRule, margin: f64, paint: &[(
         return true;
     }
     // Close the contours as a fill does, and allow for antialiasing and outline precision.
-    let mut boundary = path.clone();
-    boundary.subpaths.iter_mut().for_each(|s| s.closed = true);
+    let boundary = PathData::new(path.subpaths.iter().map(|s| s.closed_for_fill()).collect());
     let mut band = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0 * (margin + 0.01));
     band.join = LineJoin::Round;
     effects::stroke::written_region(&boundary, FillRule::NonZero, &band).is_none_or(|band| overlaps(&band, FillRule::NonZero))
@@ -7339,6 +7338,20 @@ mod tests {
     use vectorcraft_doc::{PatternDef, Symbol};
 
     use super::*;
+
+    /// The boundary of a filled open path runs straight between its ends: clip paint on the curve that
+    /// the handles past the ends would make of that line is off it, and clip paint on the line is not.
+    #[test]
+    fn end_handles_do_not_bend_the_boundary_of_a_filled_open_path() {
+        let corner = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)].map(Point::from);
+        let mut path = PathData::single(craft_geom::SubPath::polyline(&corner, false));
+        path.subpaths[0].anchors[0].h_in = Point::new(-80.0, 90.0);
+        path.subpaths[0].anchors[2].h_out = Point::new(10.0, 190.0);
+        let paint = |x: f64, y: f64| [(shapes::rectangle(Rect::new(x - 5.0, y - 5.0, x + 5.0, y + 5.0)), FillRule::NonZero)];
+        // The middle of the curve is at (-13.75, 117.5).
+        assert!(!filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint(-13.75, 117.5)));
+        assert!(filled_path_overlaps(&path, FillRule::NonZero, 0.5, &paint(50.0, 50.0)));
+    }
 
     /// The flat art does not take the place of an image that stays. When the other objects have no place
     /// in common, the image flattens with them.

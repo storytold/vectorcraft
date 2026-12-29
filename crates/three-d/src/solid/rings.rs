@@ -143,10 +143,9 @@ pub(super) fn meets(sampled: &[Vec<Point>], closed: &PathData) -> bool {
 }
 
 /// `path` as the boolean should take it: each open subpath closed by a straight line, as [`sample`]
-/// and the renderer's fill close it (the boolean would close it along the end anchors' handles).
-/// Borrowed when nothing needs changing: every subpath closed, a single anchor (which the boolean
-/// skips), or open with no handle on the closing side of either end anchor (which the boolean
-/// already closes straight).
+/// and the renderer's fill close it. Borrowed when nothing needs changing: every subpath closed, a
+/// single anchor (which the boolean skips), or open with no handle on the closing side of either end
+/// anchor.
 pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData> {
     // The closing segment (last anchor to first) as the boolean will draw it once closed; the
     // length test comes first, so a subpath of fewer than two anchors never reaches the index.
@@ -154,17 +153,7 @@ pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData>
     if path.subpaths.iter().all(straight) {
         return std::borrow::Cow::Borrowed(path);
     }
-    let mut path = path.clone();
-    for sp in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        if let Some(last) = sp.anchors.last_mut() {
-            last.h_out = last.p;
-        }
-        if let Some(first) = sp.anchors.first_mut() {
-            first.h_in = first.p;
-        }
-        sp.closed = true;
-    }
-    std::borrow::Cow::Owned(path)
+    std::borrow::Cow::Owned(PathData::new(path.subpaths.iter().map(craft_geom::SubPath::closed_for_fill).collect()))
 }
 
 /// The boolean's rings turned so the filled side is on each one's left. Its holes already run

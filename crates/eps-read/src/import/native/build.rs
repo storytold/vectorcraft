@@ -5081,7 +5081,7 @@ fn draws_frame(part: &Node, frame: &Node, within: f64, work: &mut FrameWork) -> 
     let mut painted = part.appearance.items.iter().filter(|i| !i.paint().is_none()).peekable();
     // A fill paints a subpath as closed whether or not the path closes it.
     let stroked = |n: &Node| n.appearance.items.iter().any(|i| !i.is_fill() && !i.paint().is_none());
-    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| craft_geom::SubPath { closed: true, ..s.clone() }).collect());
+    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| s.closed_for_fill()).collect());
     let (shut_a, shut_b);
     let a = if stroked(part) {
         a

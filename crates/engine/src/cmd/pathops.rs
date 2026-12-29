@@ -307,7 +307,7 @@ fn fills_nothing(path: &PathData, rule: FillRule) -> bool {
     po::try_area(path, rule).map_or_else(|e| e == po::PathOpsError::NonFinite, |area| area <= 0.0)
 }
 
-/// Closes the open subpaths of `path`, a filled operand of Divide, so they keep their implicit closing edge:
+/// Closes the open subpaths of `path`, a filled operand of Divide, so they keep the straight line that closes their fill:
 /// those that fill an area under `rule`, such as one that crosses itself and whose signed area is zero, and
 /// those that are too complex to measure. One that fills nothing, such as a line or an evenodd contour traced
 /// twice, stays an open cutter. If every subpath is open and their measured fill area is zero, they all
@@ -317,7 +317,9 @@ fn close_filled(path: &mut PathData, rule: FillRule) {
         return;
     }
     for sub in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        sub.closed = !subpath_without_area(sub, rule);
+        if !subpath_without_area(sub, rule) {
+            *sub = sub.closed_for_fill();
+        }
     }
 }
 
@@ -3835,6 +3837,18 @@ mod unite_tests {
         close_filled(&mut path, rule);
         assert_eq!([path.subpaths[0].closed, path.subpaths[1].closed], [true, true]);
         assert_eq!(po::try_area(&path, rule), Ok(0.0));
+    }
+
+    /// Divide closes a filled open path with a straight line, whatever handles its end anchors have.
+    #[test]
+    fn end_handles_of_a_filled_open_path_do_not_bend_its_closing_edge() {
+        let mut path = PathData::single(SubPath::polyline(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from), false));
+        path.subpaths[0].anchors[0].h_in = Point::new(-10.0, 10.0);
+        path.subpaths[0].anchors[2].h_out = Point::new(0.0, 20.0);
+        close_filled(&mut path, FillRule::NonZero);
+        let closed = &path.subpaths[0];
+        assert!(closed.closed && closed.segment_is_line(2), "{closed:?}");
+        assert!((po::area(&path, FillRule::NonZero) - 50.0).abs() < 1e-9);
     }
 
     #[test]
