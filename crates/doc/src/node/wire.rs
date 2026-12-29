@@ -179,6 +179,13 @@ impl Serialize for Node {
 /// ([`craft_geom::path::MAX_READ_ANCHORS`]); this one bounds the objects themselves.
 pub const MAX_READ_NODES: usize = if cfg!(target_arch = "wasm32") { 512 << 10 } else { 4 << 20 };
 
+/// The most objects and path anchors a document may have to be saved as a native file. The web app
+/// reads every file as one chunk, so it has the limits of one: [`MAX_READ_NODES`] and
+/// [`craft_geom::path::MAX_READ_ANCHORS`]. On the desktop they are `None`: a longer file may hold more,
+/// and what a save writes takes enough bytes to stay within the limits for its length ([`Chunks`]).
+pub const SAVE_LIMITS: Option<(usize, usize)> =
+    if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)) } else { None };
+
 /// How many times the free memory is checked while as many objects as one chunk may hold are read, past
 /// the first chunk's.
 const MEMORY_CHECKS: usize = 8;
