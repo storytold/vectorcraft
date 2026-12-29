@@ -296,7 +296,8 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// Refuses a drawing that the free memory has no room for, without reading its bytes.
+/// Refuses a drawing over 512 MiB that the free memory has no room for, without reading its bytes. It lets
+/// one through that may have a kept conversion: one of a drawing of the same length.
 pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
     let len = source.len();
     if needs_more_memory(len) {
@@ -389,14 +390,15 @@ fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted,
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
 }
 
-/// How craft-dwg's message starts when the converter ran out of memory.
-const WORKER_NO_MEMORY: &str = "there is not enough memory for ";
+/// What a message of craft-dwg holds when the converter ran out of memory: its own words, and those of its
+/// DWG reader for a part of the drawing.
+const WORKER_NO_MEMORY: [&str; 2] = ["there is not enough memory for ", "failed to allocate "];
 
 /// Why a DWG drawing was not converted.
 fn refusal(e: &StreamError) -> String {
     match e {
         StreamError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => NO_MEMORY.into(),
-        StreamError::Failed(why) if why.starts_with(WORKER_NO_MEMORY) => NO_MEMORY.into(),
+        StreamError::Failed(why) if WORKER_NO_MEMORY.iter().any(|words| why.contains(words)) => NO_MEMORY.into(),
         StreamError::Io(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => NO_DISK.into(),
         e => worded(&e.to_string()),
     }
@@ -581,6 +583,8 @@ mod tests {
             let failed = StreamError::Failed(format!("there is not enough memory for {what}; nothing else is affected"));
             assert_eq!(refusal(&failed), NO_MEMORY, "{what}");
         }
+        let part = "DWG: failed to allocate 4096 bytes for a section: memory allocation failed";
+        assert_eq!(refusal(&StreamError::Failed(part.into())), NO_MEMORY);
         let stopped = "the DWG worker stopped while reading this file; nothing else is affected";
         assert_eq!(refusal(&StreamError::Failed(stopped.into())), stopped);
         assert_eq!(refusal(&StreamError::Io(std::io::ErrorKind::StorageFull.into())), NO_DISK);

@@ -47,8 +47,9 @@ impl From<String> for ReadError {
 }
 
 /// A metafile and the readers of `craft_metafile`: those that take a slice for a file in memory, and
-/// those that take one record at a time for a file on disk. The outer error is a failed read, or no memory
-/// for what the file holds.
+/// those that take one record at a time for a file on disk. The outer error of a method that parses is a
+/// failed read, or no memory for what the file holds; the inner one is a file that is damaged or of another
+/// format.
 pub(crate) enum Metafile<'a> {
     Memory(&'a [u8], Limits),
     Disk(PartReader<Seekable<'a>>),

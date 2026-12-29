@@ -24022,10 +24022,9 @@ picture" once for all such images.
 An import of an EMF, WMF, PICT or CGM file makes up to 1,048,576 objects for each 4 MB of the file, and reads up to
 16,777,216 pixels of brush tiles into patterns for each 4 MB. It leaves out the objects past the limit with a warning,
 and fills with a tile's average color past the limit of pixels. In the web app these limits hold for the whole file. The
-readers of these formats also have limits on what they read, such as the number of records, and a warning says when a
-file reached one. These limits hold for each 4 MB too, and for the whole file in the web app and where the free memory
-can't be read. A file
-that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
+readers of these formats also have limits on what they read of one file, such as the number of records, and a warning
+says when a file reached one. These limits hold for each 4 MB too, and for the whole file in the web app and where the
+free memory can't be read. The limits on one record or one image are the same for a file of any size. A file that passes the limits of one 4 MB part and needs more memory than is free is refused with an error. `file.place` holds
 a file of up to 64 MB in memory and reads a larger one from disk in parts. It reads a PICT file whole if its first
 bytes look like a FreeHand drawing. These limits are VectorCraft's own.
 

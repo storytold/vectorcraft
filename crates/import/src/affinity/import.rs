@@ -1,5 +1,5 @@
 use vectorcraft_affinity::Limits;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Source, SourceError};
 
 use super::portion::{CHUNK_BYTES, MemoryCheck, Portion};
 use super::{Builder, Document, Result, err, raster_doc};
@@ -53,11 +53,17 @@ fn import_in_chunks(
             }
             Ok(Imported { doc: b.doc, warnings, preview_only: false })
         }
+        Err(native) if out_of_memory(&native) => Err(SourceError::Memory.into()),
         Err(native) => {
             let (doc, w) = preview(name, &ranges, &portion.reason(&native))?;
             Ok(Imported { doc, warnings: vec![w], preview_only: true })
         }
     }
+}
+
+/// Whether the reader stopped because an allocation failed, which it reports as a limit.
+fn out_of_memory(native: &vectorcraft_affinity::Error) -> bool {
+    matches!(native, vectorcraft_affinity::Error::Limit("not enough memory for the document stream"))
 }
 
 /// The embedded preview, for files whose native document can't be read for the reason `native`.
@@ -121,7 +127,7 @@ mod tests {
 
     #[test]
     fn low_memory_while_reading_is_an_error_even_with_a_preview() {
-        use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
@@ -132,6 +138,13 @@ mod tests {
             import_in_chunks("art.af", source, Limits::default(), CHUNK_BYTES, |_| Some(MemoryCheck::due()))
         });
         assert_eq!(result.err().unwrap().to_string(), SourceError::Memory.to_string());
+    }
+
+    #[test]
+    fn a_failed_allocation_of_the_reader_is_not_a_limit_of_the_file() {
+        use vectorcraft_affinity::Error;
+        assert!(out_of_memory(&Error::Limit("not enough memory for the document stream")));
+        assert!(!out_of_memory(&Error::Limit("too many layers")));
     }
 }
 
@@ -157,7 +170,8 @@ mod chunk_tests {
                 // State 2 is a tile of 0xFF.
                 bitmap.push((tag(&[b'S', b't', b'a', c]), F::U8s(vec![2])));
             }
-            F::Def(10 + i, vec![tag(b"Rstr")], vec![(tag(b"Bitm"), F::Obj(tag(b"DyBm"), bitmap))])
+            let name = (tag(b"Desc"), F::Str("Flat".into()));
+            F::Def(10 + i, vec![tag(b"Rstr")], vec![name, (tag(b"Bitm"), F::Obj(tag(b"DyBm"), bitmap))])
         };
         let children = F::Shared((0..count).map(layer).collect());
         let spread = F::Def(1, vec![tag(b"Sprd")], vec![(tag(b"SprB"), F::F64s(vec![0.0, 0.0, 100.0, 100.0])), (tag(b"Chld"), children)]);
@@ -213,8 +227,9 @@ mod chunk_tests {
     #[test]
     fn the_counts_of_a_document_are_limited_for_each_chunk() {
         type With = fn(usize) -> Limits;
-        let limits: [(&str, With); 5] = [
-            ("names", |max_record_name_bytes| Limits { max_record_name_bytes, ..Limits::default() }),
+        let limits: [(&str, With); 6] = [
+            ("layer names", |max_layer_name_chars| Limits { max_layer_name_chars, ..Limits::default() }),
+            ("entry names", |max_record_name_bytes| Limits { max_record_name_bytes, ..Limits::default() }),
             ("objects", |max_objects| Limits { max_objects, ..Limits::default() }),
             ("values", |max_values| Limits { max_values, ..Limits::default() }),
             ("layers", |max_layers| Limits { max_layers, ..Limits::default() }),
