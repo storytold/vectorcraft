@@ -41,8 +41,8 @@ mod char_sheets;
 mod para_sheets;
 mod sheets;
 
-use char_sheets::CharSheets;
 pub(in crate::ai_editing) use char_sheets::{CHARACTER_STYLES, in_styles};
+use char_sheets::{CharSheets, MAX_WEIGHT};
 pub(in crate::ai_editing) use para_sheets::PARAGRAPH_STYLES;
 use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
@@ -450,18 +450,8 @@ pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
     if held { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
 }
 
-/// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before
-/// it is written, as wide once it is read back? Type that no stroke paints is read back without its
-/// stroke weight where it turns a stroke of its styles off, so the change gives its characters 1 pt
-/// in the space it is read back in ([`read_space`]), while the canvas gives them their own weight, or
-/// 1 pt without one, in the type's space. A stroke without a weight that is painted gets 1 pt in
-/// both.
-pub(super) fn keeps_given_stroke(t: &TextObject, xf: Affine) -> bool {
-    let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
-    let kept = |width: f64| (width * a.hypot(b) - 1.0).abs() < 1e-9 && (width * c.hypot(d) - 1.0).abs() < 1e-9;
-    let given = |s: &CharStyle| if s.stroke_width == 0.0 { Some(1.0) } else { s.stroke.is_none().then_some(s.stroke_width) };
-    t.runs.iter().filter(|r| !r.text.is_empty()).filter_map(|r| given(&r.style)).all(kept)
-}
+/// The least stroke weight, in units of the text document, that its eight decimals hold.
+const MIN_WEIGHT: f64 = 1e-7;
 
 /// The reader takes a length of type this long, or longer, as 0.
 const MAX_LENGTH: f64 = 1e5;
@@ -483,7 +473,7 @@ fn within_reader(t: &TextObject, scale: f64) -> bool {
             && length(s.baseline_shift)
             && factor(s.h_scale)
             && factor(s.v_scale)
-            && (s.stroke.is_none() || (s.stroke_width.is_finite() && s.stroke_width >= 0.0 && s.stroke_width / scale < 1e4))
+            && (s.stroke.is_none() || (s.stroke_width.is_finite() && s.stroke_width >= 0.0 && s.stroke_width / scale < MAX_WEIGHT))
     };
     let para_ok = |p: &ParaStyle| [p.left_indent, p.right_indent, p.first_line_indent, p.space_before, p.space_after].into_iter().all(length);
     let max = vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS;
@@ -1812,6 +1802,7 @@ pub(in crate::ai_editing) struct TextMark {
     at: (usize, usize, usize, usize, usize, usize),
     values: usize,
     lost: bool,
+    lost_unpainted_weight: bool,
     /// How many threads had a story ([`TextDoc::plans`]).
     planned: usize,
     /// How many threads were looked at ([`TextDoc::looked`]).
@@ -1850,6 +1841,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// tab stops ([`MAX_DOC_TABS`]), or story options ([`without_options`]), or wrote a story with
     /// more tab stops than the reader keeps ([`crate::import::MAX_STORY_TABS`]).
     lost: bool,
+    /// A written story has type without a stroke whose weight exceeds the text format's limit.
+    lost_unpainted_weight: bool,
     /// The tab stops of the stories written.
     tab_stops: usize,
     /// The bytes of the stories written, each counted once for each text object that names it.
@@ -1960,6 +1953,34 @@ impl TextDoc {
     /// document's own?
     pub(in crate::ai_editing) fn is_empty(&self) -> bool {
         self.stories.is_empty() && !self.para_sheets.any() && !self.char_sheets.any()
+    }
+
+    /// Checks whether a stroke a dynamic symbol instance gives type `t` keeps its width after export
+    /// and import. The definition places the type with `xf`. On the canvas the change uses the run's
+    /// weight, or 1 pt if it has none. On import it uses 1 pt in the space of [`read_space`] wherever
+    /// the run has no weight or loses its weight, including where it turns off an inherited stroke.
+    pub(super) fn keeps_given_stroke(&self, t: &TextObject, xf: Affine) -> bool {
+        let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
+        let mut placed = t.clone();
+        placed.transform(xf);
+        let (scale, held) = (story_scale(&placed), !placed_paints(t) && holds_type(&placed, false));
+        let (x, y) = (a.hypot(b), c.hypot(d));
+        let mut para = 0;
+        let last = t.runs.iter().rposition(|r| !r.text.is_empty());
+        t.runs.iter().enumerate().all(|(at, r)| {
+            let s = &r.style;
+            let width = if s.stroke_width == 0.0 { 1.0 } else { s.stroke_width };
+            let keeps_default = (width * x - 1.0).abs() < 1e-9 && (width * y - 1.0).abs() < 1e-9;
+            let holds_weight = held && (MIN_WEIGHT..MAX_WEIGHT).contains(&(s.stroke_width / scale));
+            let place = self.char_sheets.sheets.place(s.style_name.as_deref());
+            // The story writes a final paragraph terminator in the last nonempty run.
+            let tail = (last == Some(at) && r.text.ends_with(['\r', '\n'])).then_some("\r");
+            r.text.split_inclusive(['\r', '\n']).chain(tail).all(|line| {
+                let sheet = self.para_sheets.place(t.para_at(para));
+                para += usize::from(line.ends_with(['\r', '\n']));
+                keeps_default || (s.stroke_width != 0.0 && !s.stroke.is_none()) || (holds_weight && !self.char_sheets.inherits_stroke(place, sheet))
+            })
+        })
     }
 
     /// Has type `t`, a story of its own, attributes the text document leaves out ([`loses`]), or
@@ -2365,6 +2386,7 @@ impl TextDoc {
             text.push_str(&piece);
             let east_asian = has_east_asian(&r.text);
             for (i, (n, sheet)) in self.paragraph_stretches(t, &piece, &mut para).into_iter().enumerate() {
+                self.lost_unpainted_weight |= r.style.stroke.is_none() && r.style.stroke_width / scale >= MAX_WEIGHT;
                 let features = self.char_features(&r.style, east_asian, scale);
                 let run = self.char_sheets.run(r.style.style_name.as_deref(), features, sheet);
                 match char_runs.last_mut() {
@@ -2380,6 +2402,7 @@ impl TextDoc {
             text.push('\r');
             let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
             self.lost |= held_kerning(&style).is_some();
+            self.lost_unpainted_weight |= style.stroke.is_none() && style.stroke_width / scale >= MAX_WEIGHT;
             let features = self.char_features(&style, false, scale);
             let sheet = self.para_sheets.place(t.para_at(0));
             char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features, sheet), 1));
@@ -2605,8 +2628,14 @@ impl TextDoc {
             return None;
         }
         let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
+        let lost_unpainted_weight = self.lost_unpainted_weight;
         let story = self.story(whole, &frames, scale, drop);
-        self.fits(mark, drop).then_some(story)
+        if self.fits(mark, drop) {
+            Some(story)
+        } else {
+            self.lost_unpainted_weight = lost_unpainted_weight;
+            None
+        }
     }
 
     /// Where the frames, stories and fonts written so far end, the bytes of the document they make
@@ -2758,6 +2787,7 @@ impl TextDoc {
             at: self.mark(),
             values: self.doc_values,
             lost: self.lost,
+            lost_unpainted_weight: self.lost_unpainted_weight,
             planned: self.plans.len(),
             looked: self.looked.len(),
             options: self.options,
@@ -2797,6 +2827,7 @@ impl TextDoc {
         self.stories.truncate(stories);
         self.fonts.truncate(fonts);
         (self.doc_bytes, self.text_bytes, self.doc_values, self.lost) = (bytes, text, m.values, m.lost);
+        self.lost_unpainted_weight = m.lost_unpainted_weight;
         // Stories that lost their options for one taken out have them again.
         (self.options, self.options_dropped) = (m.options, m.options_dropped);
         self.kept.retain(|i| *i < stories);
@@ -2807,6 +2838,11 @@ impl TextDoc {
     /// Whether the stories lose the attributes they can do without to make room for another.
     pub(in crate::ai_editing) fn options_dropped(&self) -> bool {
         self.options_dropped
+    }
+
+    /// Returns whether a written story omits a weight past the limit on type without a stroke.
+    pub(super) fn lost_unpainted_weight(&self) -> bool {
+        self.lost_unpainted_weight
     }
 
     /// Story `i` as the section holds it: without the attributes it can do without when the stories

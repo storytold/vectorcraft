@@ -6,18 +6,18 @@
 //! without copies, and the anchors it then holds are its own art, which has no limit. An object whose
 //! copies don't fit keeps that form.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::PathData;
+use craft_geom::{PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::live::{
     gradient_lines, is_drawn_live, own_anchors, paint_lines, path_gradient_boxes, replaces_instance, unpainted_lines, with_copy_room_of,
     without_copies,
 };
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
 use super::{
     ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES,
@@ -266,6 +266,21 @@ fn without_replaced(n: &Node, instances: &HashSet<NodeId>) -> Option<Node> {
     out
 }
 
+/// The lines of the gradient of `row`, a fill or stroke of a group whose bounds `bounds` gives, on each
+/// shape it paints. A gradient without a place of its own that has no length across those bounds, such as
+/// a horizontal one over a vertical line, is written as a color and has none.
+fn shape_lines(row: &AppearanceItem, bounds: impl FnOnce() -> Option<Rect>) -> usize {
+    let lines = gradient_lines(row.paint(), None);
+    if lines == 0 || !matches!(row.paint(), Paint::Gradient(g) if g.geom.is_none()) {
+        return lines;
+    }
+    let fit = bounds().map(|bounds| match row {
+        AppearanceItem::Fill(_) => bounds,
+        AppearanceItem::Stroke(s) => s.paint_bounds(bounds),
+    });
+    if fit.is_some_and(|fit| gradient_lines(row.paint(), Some((fit, fit))) == 0) { 0 } else { lines }
+}
+
 /// The anchors that `n`, art of `doc`, holds after a writer evaluates the live objects left in it,
 /// such as those in its opacity masks: a placed document holds none before. The text of its type and the
 /// lines of its gradients count as anchors ([`own_anchors`]). A gradient mesh stays one. Each fill and
@@ -331,19 +346,20 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         if *total <= most && group_paint {
             // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
             // that cross the shape.
+            let bounds = LazyCell::new(|| without_copies(|| clip_bounds(Some(doc), art)));
             let mut geometry = None;
             for row in art.appearance.items.iter().filter(|i| draws(i)) {
                 let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
-                    let (bounds, members) = geometry.get_or_insert_with(|| {
+                    let members = geometry.get_or_insert_with(|| {
                         let counted = without_replaced(art, instances);
-                        without_copies(|| (clip_bounds(Some(doc), art), member_shapes(Some(doc), counted.as_ref().unwrap_or(art))))
+                        without_copies(|| member_shapes(Some(doc), counted.as_ref().unwrap_or(art)))
                     });
                     members.iter().filter(|(path, _)| path.anchor_count() > 0).fold(0usize, |sum, (path, _)| {
                         let place = path_gradient_boxes(row, &path.to_bezpath(), *bounds);
                         sum.saturating_add(gradient_lines(row.paint(), Some(place)))
                     })
                 } else {
-                    gradient_lines(row.paint(), None).saturating_mul(shapes)
+                    shape_lines(row, || *bounds).saturating_mul(shapes)
                 };
                 *total = total.saturating_add(shape).saturating_add(lines);
                 if *total > most {

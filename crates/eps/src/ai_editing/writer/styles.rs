@@ -4743,11 +4743,12 @@ impl Writer<'_> {
     /// change their outlines ([`Self::member_styles`]).
     /// The look's group, the object itself and in a copy of art the style's name are counted first
     /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
-    /// after writing: without room for the objects, the name or all the image's pixels, nothing is
+    /// after writing: without room for the objects or all the image's pixels, nothing is
     /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
     /// nor as written with a brush on its stroke. A stack with a gradient fill ([`graded_stack`]) without
-    /// room for the objects or the name is written as its drawn look instead, which may fit
-    /// ([`Styling::Cut`]), and so are live art and a group that holds type, without the style. So too
+    /// room for the objects is written as its drawn look instead, which may fit
+    /// ([`Styling::Cut`]), and so are live art and a group that holds type, without the style, and in a
+    /// copy of art any object without room for the name or for the text of its type. So too
     /// when some of the look's art, of
     /// the object or of its opacity mask's art is left out for a limit after that, live art, `live`
     /// itself or a member of a group ([`Self::member_lost`]), isn't
@@ -4775,14 +4776,21 @@ impl Writer<'_> {
         let around = self.around_look(n, orig);
         let in_look = std::mem::replace(&mut self.copied, around);
         let copied = self.object_image_written(orig);
-        let charges = self.charges();
+        let (charges, refused) = (self.charges(), self.refused_anchors);
         let room = self.take_art(1 + own, long_text(name.len()).saturating_add(text));
         self.copied = in_look;
         if !room {
-            // One object, such as a mesh, may still fit without its look, and so may a group of type.
+            // One object, such as a mesh, may still fit without its look, and so may a group of type. In a
+            // copy of art, so may any object that has no room for its style's name or its type's text: its
+            // drawn look has neither.
+            let texts_short = self.missing_anchors != charges.missing_anchors;
             let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
-            if !graded_stack(orig) && live.is_none() && !typed_group {
+            if !texts_short && !graded_stack(orig) && live.is_none() && !typed_group {
                 return Styling::NoRoom;
+            }
+            if texts_short {
+                // No path was made for them.
+                self.refused_anchors = refused;
             }
             self.replaced_since(charges);
             self.cut_on_path(charges);
@@ -5275,10 +5283,11 @@ struct StyleMark {
 enum Styling {
     /// Written with its style.
     Written,
-    /// Left out: no room for its look's group, the object and in a copy of art the style's name
-    /// ([`Writer::take_art`]), or for the pixels of all its copies ([`Writer::payload_bytes`]).
+    /// Left out: no room for its look's group and the object ([`Writer::take_art`]), or for the pixels
+    /// of all its copies ([`Writer::payload_bytes`]).
     NoRoom,
-    /// Taken out again, as some of its look, of the object or of its opacity mask had no room, or the
+    /// Not written, as a copy of art had no room for the style's name or the text of its type, or taken
+    /// out again, as some of its look, of the object or of its opacity mask had no room, or the
     /// object itself or a member of the group isn't written as itself, or not written, as a stack with a
     /// gradient fill had none for its look's group and the object: it is written without its style, a
     /// stack as its drawn look; a frame of a thread is left out ([`Writer::styled_frame`]).
