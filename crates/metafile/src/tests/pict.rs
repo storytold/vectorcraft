@@ -555,6 +555,26 @@ fn a_picture_that_never_ends_stops_at_the_opcode_limit() {
     assert!(p.warnings.iter().any(|w| w.contains("limit on what one file may hold")), "{:?}", p.warnings);
 }
 
+/// When free memory is known, each 4 MiB chunk gets its own opcode budget.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_opcodes_of_a_picture_are_limited_for_each_chunk() {
+    use crate::import::PICT_TRUNCATED;
+    use vectorcraft_doc::source::with_free;
+
+    let mut b = v2([0, 0, 50, 50], &[(0x31, rect(0, 0, 10, 10))]);
+    b.truncate(b.len() - 2);
+    b.resize(b.len() + 2 * ((1 << 22) + 1), 0);
+    b.extend(be(&[0x31, 20, 20, 30, 30, 0xFF]));
+
+    let p = with_free(None, None, || import_pict(&b)).unwrap();
+    assert_eq!(paths(&p.document).len(), 1);
+    assert!(p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
+    let p = with_free(Some(u64::MAX), None, || import_pict(&b)).unwrap();
+    assert_eq!(paths(&p.document).len(), 2);
+    assert!(!p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
+}
+
 /// Regions share one budget of inversion points per picture: past it, a region is left out.
 #[test]
 fn regions_past_the_picture_budget_are_left_out() {
