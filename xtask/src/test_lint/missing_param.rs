@@ -17,7 +17,8 @@ use super::command_params::{Params, after, literal, parameter};
 use super::command_specs::{Code, Spec, declares};
 use super::flow::{Callable, arguments, callables};
 use super::{
-    calls_at, closure_body_start, contains, enclosing_block, is_ident, mask, matching, norm, parallel, skip_ws, statement_end, use_leaves, words,
+    calls_at, closure_body_start, contains, enclosing_block, enclosing_open, is_ident, mask, matching, norm, parallel, skip_ws, statement_end,
+    use_leaves, words,
 };
 
 const ENGINE_SRC: &str = "crates/engine/src";
@@ -139,11 +140,21 @@ fn keys(src: &str, m: &[u8], all: &[Callable], index: usize) -> BTreeSet<String>
         let args = arguments(m, at);
         let [params, key, ..] = args[..] else { continue };
         let is_asked = after(m, at).is_some_and(|next| m.get(next) == Some(&b'?'));
-        if is_asked && always_runs(m, &all[index], at, true) && parameter(m, all, params) == Some((index, 1)) {
+        if is_asked && always_runs(m, &all[index], at, true) && !in_skipping_macro(m, open, at) && parameter(m, all, params) == Some((index, 1)) {
             found.extend(literal(src.as_bytes(), m, key));
         }
     }
     found
+}
+
+/// Whether a macro around the read can skip its arguments.
+fn in_skipping_macro(m: &[u8], body: usize, at: usize) -> bool {
+    std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open > body).any(|open| {
+        let Some(head) = m[..open].trim_ascii_end().strip_suffix(b"!") else { return false };
+        let head = head.trim_ascii_end();
+        let len = head.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
+        !matches!(&head[head.len() - len..], b"" | b"json" | b"format" | b"vec")
+    })
 }
 
 /// Whether the call at `at` runs in the body, before a return that can skip it.
@@ -266,6 +277,7 @@ pub fn create(s: &mut Session, params: &Value) -> Result<Value> {
         let of_create = |keys: &str| vec![format!("`graph.create` fails without {keys}")];
         assert_eq!(notes(r#"s.execute("graph.create", &json!({"type": "pie"})).unwrap();"#), of_create("`x` and `y`"));
         assert_eq!(notes(r#"s.execute("graph.create", &json!({"x": 1, "width": 4})).expect("made");"#), of_create("`y`"));
+        assert_eq!(notes(r#"assert!(s.execute("graph.create", &json!({"x": 1})).unwrap().is_object());"#), of_create("`y`"));
         assert_eq!(notes("let p = json!({\"y\": 1});\ns.execute(\"graph.create\", &p).unwrap();"), of_create("`x`"));
         assert_eq!(
             notes(r#"s.execute("graph.point", &json!({})).unwrap();"#),
@@ -323,6 +335,18 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 }
 "#;
         assert_eq!(asking(src, &["create"].into()), [("create".to_owned(), BTreeSet::from(["y".to_owned()]))]);
+    }
+
+    #[test]
+    fn a_read_counts_only_in_macros_that_evaluate_their_arguments() {
+        let src = r#"
+fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    assert!(s.is_ready(), "{}", str_req(p, "details", C)?);
+    assert![s.is_ready(), "{}", json!((str_req(p, "nested", C)?))];
+    Ok(serde_json::json! (vec![format!("{}", str_req(p, "name", C)?)]))
+}
+"#;
+        assert_eq!(asking(src, &["create"].into()), [("create".to_owned(), BTreeSet::from(["name".to_owned()]))]);
     }
 
     #[test]

@@ -110,7 +110,8 @@ fn annotation(m: &[u8], from: usize, to: usize) -> Option<usize> {
 fn in_trait_impl(m: &[u8], at: usize) -> bool {
     let Some(open) = enclosing_open(m, at) else { return false };
     let start = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1);
-    [b"impl".as_slice(), b"for".as_slice()].iter().all(|word| !words(m, word, start, open).is_empty())
+    !words(m, b"impl", start, open).is_empty()
+        && words(m, b"for", start, open).into_iter().any(|at| m.get(skip_ws(m, at + "for".len())) != Some(&b'<'))
 }
 
 #[cfg(test)]
@@ -133,6 +134,7 @@ mod tests {
             "fn read<T: Fn(u8) -> u8>(&self, (a, b): (u8, u8), c: TYPE) {}\n",
             "trait Reads {\n    fn read(&mut self, a: TYPE);\n}\n",
             "impl Shape {\n    pub const fn read(a: TYPE) {}\n}\n",
+            "impl<T> Builder<T> where T: for <'a> Fn(&'a str) {\n    fn read(a: TYPE) {}\n}\n",
             "struct Shape {\n    pub(crate) a: TYPE,\n}\n",
             "struct Shape(u8, TYPE);\n",
             "enum Shape {\n    Empty,\n    Full { a: TYPE },\n}\n",
@@ -155,6 +157,7 @@ mod tests {
         for src in [
             "type Shape = TYPE;\n",
             "impl Reads for Shape {\n    const NONE: TYPE = None;\n    fn read(a: TYPE) -> TYPE {\n        a\n    }\n}\n",
+            "impl<T: for<'a> Fn(&'a str)> Reads for Builder<T> {\n    fn read(a: TYPE) -> TYPE { a }\n}\n",
             "#[allow(clippy::type_complexity)]\nfn read() -> TYPE {\n    None\n}\n",
             "#![allow(clippy::type_complexity)]\nfn read() -> TYPE {\n    None\n}\n",
             "// fn read() -> TYPE {}\nconst TEXT: &str = \"fn read() -> TYPE {}\";\n",
