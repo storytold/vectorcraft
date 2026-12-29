@@ -1301,7 +1301,9 @@ fn rotation_steps_set_their_preferences_and_check_the_step_in_use() {
         [(TICK_STEP, "Angle Tick Step", "rotationTickStep", "5°"), (SHIFT_STEP, "Shift Step While Rotating", "rotationShiftStep", "45°")]
     {
         let rows = command_rows(submenu_nodes(items, label).unwrap_or_else(|| panic!("no {label}")));
-        assert_eq!(rows.len(), 7, "{label}: six ready steps and the row that asks for another");
+        assert_eq!(rows.len(), super::smart_guides::STEP_CHOICES.len() + 1, "{label}: the ready steps and the row that asks for another");
+        let ready: Vec<f64> = rows.iter().filter_map(|(_, _, p)| p["angle"].as_f64()).collect();
+        assert_eq!(ready, [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 90.0], "{label}");
         assert!(rows.iter().all(|(_, id, _)| *id == command), "{label}");
         let shown = |app: &VectorcraftApp| -> Vec<String> {
             rows.iter().filter(|(_, id, p)| checked(app, id, p) == Some(true)).map(|(label, ..)| label.to_string()).collect()

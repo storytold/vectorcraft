@@ -1176,6 +1176,14 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(Value::String(t)) => crate::toolbar::open_options(app, t),
             Some(_) => Err("`tool` must be a string".into()),
         },
+        "tool.settings" => match p.get("tool") {
+            None | Some(Value::Null) => {
+                let tool = app.session.tool_id().to_string();
+                crate::toolbar::open_settings(app, &tool)
+            }
+            Some(Value::String(t)) => crate::toolbar::open_settings(app, t),
+            Some(_) => Err("`tool` must be a string".into()),
+        },
         _ => return None,
     };
     Some(r)

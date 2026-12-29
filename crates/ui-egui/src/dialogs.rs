@@ -427,6 +427,7 @@ pub(crate) mod screen_formats {
 pub mod script_check;
 pub mod script_run;
 pub use vectorcraft_ui_dialogs::script_window;
+pub mod selection_tool_settings;
 pub mod select_by_path_options {
     pub use vectorcraft_ui_dialogs::select_by_path_options::*;
 

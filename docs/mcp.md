@@ -30057,6 +30057,16 @@ and goes on from there as drawn. The straight part starts no earlier than the sh
 drawn just before it stays. One sharp turn alone, a step of two right angles and a zigzag longer than the stretch stay
 as drawn. These are VectorCraft's own values. `path.freehand` itself fits the points it is given.
 
+`tool.settings {tool?}` opens the settings of a tool, or of the active tool without `tool`, in the desktop app and
+returns `{dialog}`. It does what the last row of the menu that a right click on the tool's button opens does. For
+`selection` this is Selection Tool Settings (dialog `selectionToolSettings`), whose fields are the preferences
+`marqueeSelection`, `objectSelectionByPathOnly`, `typeSelectionByPathOnly`, `selectInsideUnfilledShapes`,
+`selectBlendsAndEnvelopesByArt`, `doubleClickToIsolate`, `rotationAngleTicks` and `rotationTickStep`. OK saves the
+changed ones with no undo step. For `rotate` it is the Rotate dialog, which has `rotationAngleTicks` and
+`rotationTickStep` below its options. OK saves these two outside the rotation's undo step, and `object.rotate` does not
+take them. With nothing selected the dialog's other fields are dimmed and OK rotates nothing. A tool with no settings
+returns the error `the {tool} tool has no settings`.
+
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
 desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. While the Home screen
 covers the active document, the tools whose options act on the document or its view return the error `the Home screen

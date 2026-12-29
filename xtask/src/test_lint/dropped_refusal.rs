@@ -24,7 +24,7 @@ use super::unknown_command::{drops_error, in_app, statement};
 use super::{File, Hit, Rule, calls_at, contains, literals_in};
 
 /// The commands of the app that open a dialog and whose ids do not start with `ui.`.
-const OPENERS: &[&str] = &["edit.preferences", "effect.dialog", "file.documentSetup", "plugin.dialog", "tool.options"];
+const OPENERS: &[&str] = &["edit.preferences", "effect.dialog", "file.documentSetup", "plugin.dialog", "tool.options", "tool.settings"];
 
 /// The functions of the panels that return why a live edit is refused.
 const LIVE_EDITS: &[&str] = &["edit_stop", "try_edit_point", "try_live_run", "try_set_stops"];
