@@ -109,7 +109,7 @@ pub fn has_bars(t: &TextObject) -> bool {
 /// with its underline and strikethrough bars. The bars follow a baseline shift and run under
 /// trailing spaces, so they can stand outside the layout bounds: they come from the cached ink
 /// ([`TextObject::ink`]), and type that has bars and no cached ink is laid out.
-fn laid_box(t: &TextObject) -> Rect {
+pub fn laid_box(t: &TextObject) -> Rect {
     let db = FontDb::global();
     if !has_bars(t) {
         return t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds);

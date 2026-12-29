@@ -207,8 +207,8 @@ pub use type_combine::{combined_type_outline, combined_type_pieces};
 pub use type_overlap::glyphs_overlap;
 pub use type_paths::{TypeOnOnePath, TypePaths, outlines_as_one_path, pieces_of_rows};
 pub use type_reach::{
-    ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, past_box, placed_type_reach,
-    stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
+    ProjectedBounds, blend_instance_reach, blend_type_reach, clipping_type, clipping_type_in, glyphs_box, has_bars, laid_box, past_box,
+    placed_type_reach, stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
 };
 pub use type_room::{draws_type_live, fits_letters, most_letters_room, outlines_type, with_letters_room, with_letters_room_of};
 pub use util::flag;

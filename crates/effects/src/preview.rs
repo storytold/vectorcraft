@@ -300,8 +300,12 @@ fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
     {
         // The fills' and characters' strokes and those in inline graphics paint around the glyphs, as
         // in `Node::visual_bounds_with`.
-        let o = if m.preview { n.appearance.outset().max(t.char_paint_outset()).max(drawn.symbols.inline_outset_in(t, a)) } else { 0.0 };
-        return Some(r.inflate(o, o));
+        if !m.preview {
+            return Some(r);
+        }
+        let o = n.appearance.outset().max(t.char_fill_paint_outset()).max(drawn.symbols.inline_outset_in(t, a));
+        let chars = t.char_stroke_outsets_in(a);
+        return Some(r.inflate(o.max(chars.x), o.max(chars.y)));
     }
     None
 }

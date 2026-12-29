@@ -1000,10 +1000,10 @@ pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
 
 /// The visible glyphs of an already laid-out path frame, including the text and its strokes.
 pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, laid: &vectorcraft_text::TextLayout) -> Option<Rect> {
-    let o = node.appearance.outset().max(text.char_stroke_outset());
+    let (own, chars) = (node.appearance.outset(), text.char_stroke_outsets());
     Some(laid.bounds)
         .filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite())
-        .map(|b| text.xf.transform_rect_bbox(b).inflate(o, o))
+        .map(|b| text.xf.transform_rect_bbox(b).inflate(own.max(chars.x), own.max(chars.y)))
         .filter(|b| !b.is_zero_area() && b.is_finite())
 }
 

@@ -3291,7 +3291,7 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
-/// are excluded.
+/// and the strokes that a clip group cuts off ([`painted_past_clip`]) are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
 }
@@ -3326,6 +3326,7 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
+            _ if c.clips() => (painted_past_clip(c), false),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
         let art_turned = turned.map(|turned| turned || turns);
@@ -3351,6 +3352,13 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
     o
 }
 
+/// The member of clip group or clipping layer `n` whose strokes can paint past the clip: its clipping
+/// path when that paints ([`Node::strokes_past_clip`]), as [`Node::visual_bounds`] measures `n`. The
+/// clip cuts off the strokes of the other members.
+fn painted_past_clip(n: &Node) -> &[Arc<Node>] {
+    n.clipping_path().filter(|clip| clip.strokes_past_clip()).map_or(&[], std::slice::from_ref)
+}
+
 /// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
 /// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
 fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
@@ -3369,7 +3377,9 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
             } else {
                 0.0
             };
-            t.char_paint_outset().max(plane).max(path).max(inline)
+            // The copies of a grid lie as their source does. Other live objects can turn the letters.
+            let chars = if turned == Some(false) { t.char_paint_outset() } else { t.char_paint_outset_turned() };
+            chars.max(plane).max(path).max(inline)
         }
         (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
             let Some(art) = s.art(symbol) else { return 0.0 };
@@ -3416,6 +3426,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
+        _ if art.clips() => painted_past_clip(art).iter().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
         _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
     }
 }

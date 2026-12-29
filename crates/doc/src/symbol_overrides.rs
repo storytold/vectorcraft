@@ -565,7 +565,7 @@ pub(crate) fn parts_widened_by_paint(
 /// strokes them with a solid paint.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TypeReach {
-    /// [`crate::TextObject::char_paint_outset`].
+    /// [`crate::TextObject::char_paint_outset_turned`].
     outset: f64,
     /// [`crate::TextObject::char_paint_radius`].
     radius: f64,
@@ -585,7 +585,7 @@ impl TypeReach {
             let mut n = n.clone();
             stroked.apply(&mut n, None, None);
             if let NodeKind::Text(t) = &n.kind {
-                most.outset = most.outset.max(t.char_paint_outset());
+                most.outset = most.outset.max(t.char_paint_outset_turned());
                 most.radius = most.radius.max(t.char_paint_radius(n.projection().as_ref()));
                 most.stretch = most.stretch.max(crate::image_quad::max_stretch(t.xf));
             }

@@ -792,6 +792,9 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     if items.peek().is_none() {
         return Some(b);
     }
+    if let Some(rows) = type_rows_bounds(symbols, n, b) {
+        return craft_geom::union_opt(Some(b), rows);
+    }
     let own;
     let ran = match ran {
         Some(r) => r,
@@ -808,6 +811,43 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
             })
             .fold(b, |acc, r| acc.union(r)),
     )
+}
+
+/// The box of what the own fills and strokes of type `n` that have raster effects paint with those
+/// effects. Each one paints the letters and bars of the type, so its effects start from the box of the
+/// laid-out glyphs, bars and lines grown by that fill or stroke, and not from the type's frame or path
+/// or the strokes of its characters. The outlines are made only for a stroke or a contour fill that is
+/// measured by them. The effects of a brushed stroke start from `art`, the box of the type's art, which
+/// holds that of the brush. `Some(None)` when nothing in the type draws. `None` for any other object.
+fn type_rows_bounds(symbols: &SymbolBoxes, n: &Node, art: Rect) -> Option<Option<Rect>> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let t = symbols.document().inline_resolved(t);
+    if t.ink() == Some(None) {
+        return Some(None);
+    }
+    let letters = t.xf.transform_rect_bbox(effects::laid_box(&t));
+    let brushed = vectorcraft_brush::has_brush(n);
+    let outline = std::cell::LazyCell::new(|| {
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, &t);
+        let mut paths = effects::whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, &t), &n.appearance.items);
+        paths.apply_affine(t.xf);
+        paths.into_stroke()
+    });
+    let rows = n.appearance.items.iter().filter(|i| paints(i)).filter_map(|item| {
+        let raster = item_raster(n, item);
+        if raster.is_empty() {
+            return None;
+        }
+        let painted = if brushed && !item.is_fill() {
+            art.union(letters)
+        } else {
+            let row = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
+            row.stroked_bounds_by(letters, || BezPath::clone(&outline), |s| s.bounds_on(&outline, letters))
+        };
+        Some(spread(symbols, &raster, painted))
+    });
+    Some(rows.reduce(|a, b| a.union(b)))
 }
 
 /// The area in which an inverted Vector Halftone of an object fills blank paper with dots
@@ -6165,6 +6205,8 @@ mod tests {
         let mut doc = Document::new(200.0, 200.0);
         let mut lettering = stroked_type(1, "I");
         lettering.appearance.items.push(shadowed_fill());
+        let NodeKind::Text(t) = &mut lettering.kind else { panic!("type") };
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
         doc.symbols.push(vectorcraft_doc::Symbol { name: "Letter".into(), dynamic: false, art: Arc::new(lettering.clone()) });
         let symbols = doc.symbol_boxes();
         let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
@@ -6173,9 +6215,41 @@ mod tests {
         for (what, member) in [("type", lettering), ("symbol instance", instance)] {
             let [(_, envelope), ..] = live_holders(&member);
             let (drawn, culled) = reaches(&symbols, &envelope);
-            assert!(drawn >= 20.0 - 1e-6, "{what}: the shadow of 20 is measured: {drawn}");
+            // The shadow of 20 falls from the letters of the fill, and the type's box already holds the
+            // 4 pt that their stroke paints around them.
+            assert!(drawn >= 16.0 - 1e-6 && drawn < 20.0 - 1e-6, "{what}: the shadow of 20 counts from the letters: {drawn}");
             assert!(culled >= spikes.max(drawn) - 1e-6, "{what}: culling leaves {culled} for spikes of {spikes} and paint {drawn} past the type");
         }
+    }
+
+    /// A shadow on type's own fill falls from the letters, not from the painted frame around them or the
+    /// strokes of the characters: it widens the drawn box only on the sides where it passes them.
+    #[test]
+    fn the_shadow_of_a_fill_of_type_is_measured_from_the_letters_and_not_from_their_frame() {
+        let _fonts = fonts_steady();
+        let doc = Document::new(400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let frame = Rect::new(20.0, 20.0, 320.0, 320.0);
+        let drawn = |x: Option<f64>| {
+            let mut n = plain_type(1, "I");
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.xf = Affine::IDENTITY;
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            t.type_path_paint = Some(Box::new(Appearance::basic(black, vectorcraft_color::Paint::None, 0.0)));
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+            n.appearance.items.push(fill_with(x.map(shadow).into_iter().collect()));
+            drawn_bounds(&symbols, &n).unwrap()
+        };
+        let (plain, near_shadow, far_shadow) = with_fonts_unchanged(|| (drawn(None), drawn(Some(20.0)), drawn(Some(300.0))));
+        assert!(near(plain, frame), "the painted frame holds the letters: {plain:?}");
+        // The letters start at the top left corner of the frame, and the shadow is measured on all sides.
+        assert!(near_shadow.x0 < frame.x0 - 10.0, "the shadow passes the left side: {near_shadow:?}");
+        assert!((near_shadow.x1 - frame.x1).abs() < 1e-6, "the shadow ends inside the right side: {near_shadow:?}");
+        assert!((near_shadow.y1 - frame.y1).abs() < 1e-6, "the shadow ends inside the bottom: {near_shadow:?}");
+        // From the letters, which end less than 100 pt into the frame.
+        let past = far_shadow.x1 - frame.x1;
+        assert!(past > 1.0 && past < 100.0, "a shadow of 300 pt passes the right side by {past}");
     }
 
     /// The effects of separate objects in a symbol's art each reach from their own object: a
