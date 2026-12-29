@@ -2935,6 +2935,18 @@ mod tests {
         (d, n)
     }
 
+    /// [`placed_square`] as an ellipse in a CMYK document. Its image has see-through corners, so it gets a mask.
+    fn placed_ellipse() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use craft_geom::{Rect, shapes};
+
+        let (mut d, mut n) = placed_square();
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        n.appearance.effects[0].params = json!({"background": "transparent"});
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+        *path = shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0));
+        (d, n)
+    }
+
     /// An image that cannot be made places no copies, so they take nothing from an expansion's limit.
     #[test]
     fn copies_of_an_image_that_cannot_be_made_take_nothing_from_the_limit() {
@@ -2955,9 +2967,7 @@ mod tests {
     /// The copies of an image that another object has already had made are refused like those of the first.
     #[test]
     fn copies_of_a_shared_image_are_refused_past_the_limit() {
-        let (mut d, mut n) = placed_square();
-        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        n.appearance.effects[0].params = json!({"background": "transparent"});
+        let (mut d, n) = placed_ellipse();
         let mut report = super::FlattenReport::new(super::Which::All, &d);
         let mut place = |report: &mut super::FlattenReport, left: &mut usize, refused: &mut bool| {
             let make = || (super::rasterize_effect_image(&mut d, &n, true, Some(report), refused), 0);
@@ -2999,9 +3009,7 @@ mod tests {
     #[test]
     fn copies_that_fit_without_their_masks_are_refused() {
         let placed_within = |room: usize| {
-            let (mut d, mut n) = placed_square();
-            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-            n.appearance.effects[0].params = json!({"background": "transparent"});
+            let (mut d, n) = placed_ellipse();
             let mut left = room;
             let make = || (super::rasterize_effect_image(&mut d, &n, true, None, &mut false), 0);
             vectorcraft_doc::live::with_placement_work(&mut left, make).and_then(|(image, _)| image)

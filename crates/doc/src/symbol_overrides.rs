@@ -646,7 +646,7 @@ pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
 /// The objects of symbol art `art` that `overrides` show or hide by their opacity, by path and in the
 /// order of the paths: each one at 0% opacity in the art that gets more, with `true`, and each one with
 /// more that gets 0%, with `false`.
-pub(crate) fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<(Vec<u32>, bool)> {
+pub fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<(Vec<u32>, bool)> {
     // The last override of an object counts, and a tint changes no opacity ([`SymbolOverride::apply`]).
     let set = overrides.iter().filter(|o| o.tint.is_none());
     let last: BTreeMap<&[u32], f32> = set.filter_map(|o| Some((o.path.as_slice(), o.opacity.filter(|v| v.is_finite())?))).collect();

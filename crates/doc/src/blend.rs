@@ -8335,13 +8335,23 @@ pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
 /// How many of the steps ([`blend_steps`]) between each pair of keys are nearer the first key in shape,
 /// and how many are not. The type of a step and what it copies come from that key ([`Lerp::at_eased`]).
 pub fn blend_steps_by_key(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<[usize; 2]> {
+    blend_steps_by_side(keys, spec).into_iter().map(|sides| sides.map(|[first, last]| first + last)).collect()
+}
+
+/// [`blend_steps_by_key`], with the steps nearer each key in shape as those nearer the first key in color
+/// and those that are not. The effects of a step come from the key nearer in color.
+pub fn blend_steps_by_side(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<[[usize; 2]; 2]> {
     let rail = Rail::new(keys, spec);
     let steps = StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ()).0;
-    let by_key = |n: usize| {
-        let first = (1..=n).filter(|&j| step_position(spec, rail.is_some(), j, n).0 < 0.5).count();
-        [first, n - first]
+    let by_side = |n: usize| {
+        let mut sides = [[0; 2]; 2];
+        for j in 1..=n {
+            let (t, tc) = step_position(spec, rail.is_some(), j, n);
+            sides[usize::from(t >= 0.5)][usize::from(tc >= 0.5)] += 1;
+        }
+        sides
     };
-    steps.into_iter().map(by_key).collect()
+    steps.into_iter().map(by_side).collect()
 }
 
 /// The steps a blend makes ([`blend_steps`]), with what counting them prepared, so drawing them

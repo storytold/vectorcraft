@@ -12,6 +12,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{
     AppearanceItem, CharStyle, Digits, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, VariantLookup,
 };
+use vectorcraft_render::effects::MeasuredClips;
 use vectorcraft_text::TextLayout;
 
 use super::fileio::HiddenArtwork;
@@ -818,12 +819,14 @@ struct WithoutClipCopies {
     d: Document,
     /// The symbols of `d` by name, found once for all the objects.
     symbols: vectorcraft_doc::SymbolIndex,
+    /// What the clipping paths of the objects lose.
+    clips: MeasuredClips,
 }
 
 impl WithoutClipCopies {
-    fn new(d: Document) -> Self {
+    fn new((d, clips): (Document, MeasuredClips)) -> Self {
         let symbols = d.symbol_boxes().index();
-        Self { d, symbols }
+        Self { d, symbols, clips }
     }
 }
 
@@ -866,6 +869,9 @@ struct Printed<'a> {
     boxes: vectorcraft_doc::SymbolBoxes<'a>,
     /// [`Self::without_clip_copies`], once an object is measured.
     measured: std::cell::OnceCell<Option<WithoutClipCopies>>,
+    /// Whether a group or layer around the object walked paints its shape, with the copies that the clipping
+    /// paths in it make.
+    paints_around: bool,
     /// The brushes of `d` that the strokes walked so far draw with.
     brushes: Rc<vectorcraft_brush::BrushLookup>,
     /// Whether the walk is among the objects of the document, not in art drawn for one.
@@ -1113,6 +1119,7 @@ impl<'a> Printed<'a> {
             layers,
             boxes,
             measured: std::cell::OnceCell::new(),
+            paints_around: false,
             brushes: Rc::default(),
             own: true,
             fonts: BTreeSet::new(),
@@ -1220,6 +1227,7 @@ impl<'a> Printed<'a> {
         let knockout = self.knockout;
         let in_effect = self.in_effect;
         let overprints = self.skip_overprints;
+        let paints_around = self.paints_around;
         let around = std::mem::replace(&mut self.around, Around { in_effect, skip_overprints: overprints });
         if overprints.is_some() && (!draws_art_as_is(n) || (self.separations && vectorcraft_brush::has_brush(n))) {
             self.skip_overprints = None;
@@ -1236,7 +1244,18 @@ impl<'a> Printed<'a> {
         self.knockout = knockout;
         self.in_effect = in_effect;
         self.skip_overprints = overprints;
+        self.paints_around = paints_around;
         self.around = around;
+    }
+
+    /// Walks `art` of a resource or an opacity mask, which no group or layer around the object that shows it
+    /// paints the shapes of. Findings go to that object.
+    fn resource_art(&mut self, art: &Node, force_root: bool) {
+        let own = std::mem::replace(&mut self.own, false);
+        let paints_around = std::mem::replace(&mut self.paints_around, false);
+        self.node_contents(art, None, force_root);
+        self.paints_around = paints_around;
+        self.own = own;
     }
 
     fn children(&mut self, children: &[Arc<Node>], areas: Option<&PrintAreas<'_>>) {
@@ -1410,10 +1429,7 @@ impl<'a> Printed<'a> {
                 if self.overridden.insert((symbol.clone(), overrides, self.state()))
                     && let Some(s) = self.boxes.symbol(symbol)
                 {
-                    let art = vectorcraft_doc::symbol_overrides::instance_art(&s.art, n);
-                    let own = std::mem::replace(&mut self.own, false);
-                    self.node_contents(&art, None, true);
-                    self.own = own;
+                    self.resource_art(&vectorcraft_doc::symbol_overrides::instance_art(&s.art, n), true);
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
@@ -1455,6 +1471,9 @@ impl<'a> Printed<'a> {
                 let offset = print_move(n);
                 self.enter_drawn(n, moved, offset);
                 self.enter_container(n, offset, children, *clip);
+                // Of what a clipping path clips, a group or layer paints nothing.
+                let paints_clip = self.paints_around || n.appearance.items.iter().any(vectorcraft_render::effects::draws);
+                self.paints_around = paints_clip && !*clip;
                 let shifted = translated_areas(areas, offset);
                 let areas = shifted.as_ref().or(areas);
                 // Exports crop the members of a painted group one by one unless an image holds them all.
@@ -1485,9 +1504,11 @@ impl<'a> Printed<'a> {
                         Some(c) => self.clip_fonts(c),
                         None => {
                             // The walk measures the clipping path too.
+                            self.paints_around = paints_clip;
                             let mask = self.measured_clip(n, mask);
                             self.template_clip_fonts(&mask, false, areas);
                             self.node(&mask, areas);
+                            self.paints_around = false;
                         }
                     }
                     self.children(&rest, areas);
@@ -1536,11 +1557,12 @@ impl<'a> Printed<'a> {
         let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         let mut inner = Printed::new(&read.doc);
         // The copies that the clipping paths of the file make were counted with those around it.
-        let fits = self.without_clip_copies().map(|_| {
+        let fits = self.without_clip_copies().map(|fits| {
             let art = std::slice::from_ref(&read.art);
-            WithoutClipCopies::new(vectorcraft_render::effects::layers_without_clip_copies(&read.doc, art))
+            WithoutClipCopies::new((fits.clips.layers(&read.doc, art), fits.clips))
         });
         inner.measured = fits.into();
+        inner.paints_around = self.paints_around;
         inner.fallbacks = Some(PrintedFallbacks::default());
         inner.mask_only = true;
         inner.knockout = self.knockout;
@@ -1654,11 +1676,9 @@ impl<'a> Printed<'a> {
         areas: Option<&PrintAreas<'_>>,
     ) {
         if let Some(m) = mask {
-            let own = std::mem::replace(&mut self.own, false);
             let overprints = self.skip_overprints.take();
-            self.node_contents(m, None, true);
+            self.resource_art(m, true);
             self.skip_overprints = overprints;
-            self.own = own;
         }
         let in_effect = self.in_effect;
         if !paint.is_empty() {
@@ -1733,11 +1753,9 @@ impl<'a> Printed<'a> {
             if self.patterns.insert((name.to_string(), self.state()))
                 && let Some(p) = d.pattern(name)
             {
-                let own = std::mem::replace(&mut self.own, false);
                 for art in &p.art {
-                    self.node_contents(art, None, false);
+                    self.resource_art(art, false);
                 }
-                self.own = own;
             }
         }
         // The symbols on the faces of 3D effects. The PDF writer omits none of their images.
@@ -1882,9 +1900,7 @@ impl<'a> Printed<'a> {
         if self.symbols.insert((name.to_string(), self.state()))
             && let Some(s) = self.boxes.symbol(name)
         {
-            let own = std::mem::replace(&mut self.own, false);
-            self.node_contents(&s.art, None, true);
-            self.own = own;
+            self.resource_art(&s.art, true);
         }
     }
 
@@ -1922,7 +1938,8 @@ impl<'a> Printed<'a> {
     /// The clip of the opacity mask of `n`, moved by `shift`, when it clips: the box its art paints.
     fn mask_clip(&self, n: &Node, shift: Vec2) -> Option<Clip> {
         let m = n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip)?;
-        let b = self.painted_bounds(&m.art);
+        // No group or layer around `n` paints the shapes in its mask.
+        let b = self.bounds_painted_in(false, &m.art);
         Some(Clip::new(ClipShape::Rect(b), shift))
     }
 
@@ -2079,7 +2096,8 @@ impl<'a> Printed<'a> {
         if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &art.kind {
             let depth = clips.len();
             let path = vectorcraft_doc::clipping_path_in(children).filter(|_| *clip).and_then(|i| children.get(i));
-            clips.extend(path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(art, path)), look.shift)));
+            // The art came from `measured_art`, so its clipping paths have lost the copies that do not fit.
+            clips.extend(path.map(|path| Clip::new(ClipShape::Path(path.clone()), look.shift)));
             for c in children {
                 self.find_drawn(c, look, true, false, clips, found);
             }
@@ -2139,14 +2157,11 @@ impl<'a> Printed<'a> {
     }
 
     /// `clip`, the clipping path of `holder`, without its copies when those of the document do not fit
-    /// ([`Self::without_clip_copies`]). A painted path keeps its copies, as they print.
+    /// ([`Self::without_clip_copies`]). A painted path keeps those that print ([`MeasuredClips`]).
     fn measured_clip(&self, holder: &Node, clip: &Arc<Node>) -> Arc<Node> {
-        use vectorcraft_render::effects::{clip_or_holder_paints, clip_without_copies};
-
-        match self.without_clip_copies() {
-            Some(_) if !clip_or_holder_paints(holder, clip) => Arc::new(clip_without_copies(clip)),
-            _ => clip.clone(),
-        }
+        let painted = self.paints_around || holder.appearance.items.iter().any(vectorcraft_render::effects::draws);
+        let measured = self.without_clip_copies().and_then(|fits| fits.clips.clip(painted, clip));
+        measured.map_or_else(|| clip.clone(), Arc::new)
     }
 
     /// The document to measure objects in when the copies that its clipping paths make do not fit in the
@@ -2169,7 +2184,7 @@ impl<'a> Printed<'a> {
 
     /// The art and resources to evaluate after omitting over-limit clipping path copies.
     fn measured_art(&self, n: &Node) -> (Option<Node>, &Document) {
-        let changed = self.without_clip_copies().and_then(|_| vectorcraft_render::effects::clips_without_copies(n));
+        let changed = self.without_clip_copies().and_then(|fits| fits.clips.art(self.paints_around, n));
         (changed, self.measured_doc())
     }
 
@@ -2181,10 +2196,15 @@ impl<'a> Printed<'a> {
     /// Where `n` paints, its effects applied as far as the output applies them
     /// ([`vectorcraft_render::bounds_within_limit`]).
     fn painted_bounds(&self, n: &Node) -> Option<Rect> {
+        self.bounds_painted_in(self.paints_around, n)
+    }
+
+    /// [`Self::painted_bounds`] of `n`. `painted`: whether a group or layer around it paints its shape.
+    fn bounds_painted_in(&self, painted: bool, n: &Node) -> Option<Rect> {
         use vectorcraft_render::{bounds_within_limit, painted_bounds_with};
 
         let Some(fits) = self.without_clip_copies() else { return bounds_within_limit(&self.boxes.unmeasured(), n, painted_bounds_with) };
-        let changed = vectorcraft_render::effects::clips_without_copies(n);
+        let changed = fits.clips.art(painted, n);
         bounds_within_limit(&fits.d.symbol_boxes_by(&fits.symbols), changed.as_ref().unwrap_or(n), painted_bounds_with)
     }
 
@@ -3444,7 +3464,8 @@ mod tests {
             group.appearance = holder.into();
             group.set_clips(true);
             let mut walk = Printed::new(&d);
-            let fits = WithoutClipCopies::new(vectorcraft_render::effects::layers_without_clip_copies(&d, &d.layers));
+            let clips = MeasuredClips::default();
+            let fits = WithoutClipCopies::new((clips.layers(&d, &d.layers), clips));
             walk.measured = Some(fits).into();
             let clip = walk.own_paint_clip(&group).unwrap().width();
             assert!((clip - width).abs() < 1e-6, "{clip}, not {width}");
@@ -3453,6 +3474,17 @@ mod tests {
                 let painted = walk.painted_bounds(&group).unwrap().width();
                 assert!((painted - width).abs() < 1.0, "{painted}, not {width}");
             }
+            // A group further out that paints the shape of the path keeps the copies of any.
+            walk.paints_around = true;
+            let clip = walk.own_paint_clip(&group).unwrap().width();
+            assert!((clip - 60.0).abs() < 1e-6, "{clip} in a painted group");
+            // It does not paint the shapes in an opacity mask.
+            let mut masked = Node::path(NodeId(703), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), fill.clone());
+            let paints = !group.appearance.items.is_empty();
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+            let clip = walk.mask_clip(&masked, Vec2::ZERO).unwrap();
+            let ClipShape::Rect(Some(mask)) = &clip.shape.0 else { panic!("expected a box") };
+            assert!(paints || (mask.width() - width).abs() < 1.0, "{} in a mask, not {width}", mask.width());
         }
     }
 
@@ -3485,7 +3517,7 @@ mod tests {
             let mut walk = Printed::new(&d);
             walk.pages = &pages;
             if over_limit {
-                let _ = walk.measured.get_or_init(|| Some(WithoutClipCopies::new(d.clone())));
+                let _ = walk.measured.get_or_init(|| Some(WithoutClipCopies::new((d.clone(), MeasuredClips::default()))));
             }
             if matches!(n.kind, NodeKind::Repeat(_)) {
                 walk.enter_live(n);

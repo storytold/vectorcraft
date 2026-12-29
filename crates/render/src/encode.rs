@@ -347,7 +347,8 @@ pub fn sized_document(doc: &Document) -> Cow<'_, Document> {
 /// ([`crate::effects::sized_clip_copies_pass_limit`]). Measuring the clip groups would make them again for
 /// each one. The clip groups and clipping layers with such a path are open there, so that the size holds all
 /// that an output draws with the copies or without them. The path itself is hidden, but one that paints, or
-/// whose shape its holder or a group or layer around that paints, keeps its place and its copies. A picked
+/// whose shape its holder or a group or layer around that paints, keeps its place and its copies. Below an
+/// effect that places art by its box they keep clipping ([`crate::effects::open_copied_clips`]). A picked
 /// path without paint or a retained path that clips by overlap is measured by its clipping outline. The
 /// outlines of the picked paths without paint share that limit: after the first, one whose copies do not fit
 /// in it is measured without them, unless a group or layer paints its shape. `None` when the copies fit.
@@ -369,7 +370,7 @@ pub fn opened_for_size(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&No
 /// Whether a clipping path that makes copies clips something that `art` shows, in the symbols and placed
 /// files of `doc` that it shows too, those of its opacity masks aside. Hidden objects, guides and template
 /// layers count only where they are measured ([`fx::keeps_undrawn`]), and hidden objects in a blend, whose
-/// steps can show them.
+/// steps can show them. The original shapes that a Shaper group keeps are not measured.
 pub fn shows_copied_clip(doc: &Document, art: Vec<Arc<Node>>) -> bool {
     if art.is_empty() {
         return false;
@@ -396,7 +397,7 @@ pub fn shows_copied_clip(doc: &Document, art: Vec<Arc<Node>>) -> bool {
         }
         let blended = blended || matches!(n.kind, NodeKind::Blend { .. });
         let all = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || fx::keeps_undrawn(&n);
-        let members = n.children().into_iter().flatten();
+        let members = n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some()));
         let measured = members.filter(|c| all || (c.visible || blended) && !c.is_guide() && !c.is_template());
         pending.extend(measured.map(|c| (c.clone(), blended)));
         match &n.kind {
@@ -431,23 +432,18 @@ fn without_opened_sizes<T>(measure: impl FnOnce() -> T) -> T {
     measured
 }
 
-/// [`opened_for_size`] of a document whose copies do not fit. The outlines of the picked paths without paint
-/// hold the copies that fit in `room` objects together. The first one holds them however many it makes, so
-/// the crop of a clipping path alone is that of its copies.
+/// [`opened_for_size`] of a document whose copies do not fit. The outlines of the picked paths without paint,
+/// and of those below an effect that places art by its box, hold the copies that fit in `room` objects
+/// together. The first one holds them however many it makes, so the crop of a clipping path alone is that of
+/// its copies.
 fn with_clips_opened(doc: &Document, layers: &[Arc<Node>], picked: &dyn Fn(&Node) -> bool, room: usize) -> Document {
-    use crate::effects::{clip_copies, clip_paints, clip_region, clip_without_copies, drawn_clip};
+    use crate::effects::{ClipRoom, clip_paints, clip_region, clip_without_copies, drawn_clip};
 
-    // What the outlines so far leave of `room`, `None` before the first.
-    let left = Cell::new(None::<usize>);
-    crate::effects::layers_with_open_clips(doc, layers, &|painted, clip| {
+    let room = ClipRoom::new(room);
+    crate::effects::layers_with_open_clips(doc, layers, &room, &|painted, clip| {
         let region = picked(clip) && !(clip.visible && clip_paints(clip));
-        if region {
-            let copies = clip_copies(clip);
-            let after = left.get().map_or(Some(room.saturating_sub(copies)), |left| left.checked_sub(copies));
-            if after.is_some() {
-                left.set(after);
-                return clip_region(clip);
-            }
+        if region && let Some(outline) = room.region(clip) {
+            return outline;
         }
         // An output draws what the path or a group around it paints with the copies, so the size holds them.
         if let Some(drawn) = drawn_clip(painted, clip) {

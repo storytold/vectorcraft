@@ -2030,8 +2030,9 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
     if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    // A native file has no page the size of its art: only its PDF copy can have one.
-    if let Some(w) = opened_clips.filter(|_| !writes_native(f))
+    // A native file has no page the size of its art: only its PDF copy can have one. EPS gives this warning
+    // itself, and not for a drawing without art.
+    if let Some(w) = opened_clips.filter(|_| !writes_native(f) && f.id != "eps")
         && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());

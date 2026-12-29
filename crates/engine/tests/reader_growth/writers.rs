@@ -515,9 +515,10 @@ fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
         assert_eq!(warned, expected, "{params}");
     }
 
-    // An EPS file saved from art that paints nothing has the page of the artboard.
+    // An EPS file saved from art that shows nothing has the page of the artboard. A path without paint would
+    // still count toward the size.
     let mut blank = d.clone();
-    blank.node_mut(member).unwrap().appearance = Appearance::default().into();
+    blank.node_mut(member).unwrap().visible = false;
     let mut unpainted = Session::new();
     unpainted.add_document(blank, None);
     let params = json!({"format": "eps", "useArtboards": false});

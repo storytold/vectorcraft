@@ -14884,13 +14884,22 @@ it and the objects in it have, and so are the later objects whose copies count t
 paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The clipping
 paths in placed files share a limit of the same size and count at each place that shows the file. When their copies do
 not fit, those clipping paths clip without the copies. The count includes Repeat instances within clipping paths and
-the copies that each step of a blend draws of the keys beside it, and counts each written pattern tile once per
-document that defines it. The limit also applies to the symbols and pattern tiles that placed files draw. When the
-copies in a whole document's clipping paths exceed the limit, export warnings use measurements without those copies,
-except those that a clipping path or its group or layer paints, and editing data for other apps in AI and PDF files
-omits them. This case adds editing data for other apps to the PDF only when the PDF keeps editing data. The
-document stored in the PDF keeps its effects. Page and crop sizing opens copying clips when their copies exceed the
-size limit, so those sizes can be larger than the art that shows. The replies of `document.export`, `document.exportPdf`,
+the copies that each step of a blend draws of the nearer key, and counts each written pattern tile once per
+document that defines it. An instance of a symbol counts the art that its overrides show, and with 9-slice scaling an
+object once in each cell that draws it. The count can be higher than what is written for hidden and fully transparent
+objects in a blend key, which count once in the key; for a blend step whose shape and color are nearer to different
+keys, which counts the effects that make more copies; for a pattern whose place an instance's fill override takes; and
+for a symbol whose art is fully transparent as a whole. It can be lower for a blend spaced by distance or smooth color
+in a symbol instance, placed file or blend key that is drawn larger or smaller, because its steps count at the blend's
+own size. The objects that the export makes still have their limit then. The limit also applies to the symbols and
+pattern tiles that placed files draw. When the copies in a whole document's clipping paths exceed the limit, export
+warnings use measurements without those copies, except those that a clipping path or its group or layer paints,
+and editing data for other apps in AI and PDF files omits them. This case adds editing data for other apps to the PDF
+only when the PDF keeps editing data. The document stored in the PDF keeps its effects.
+Page and crop sizing opens copying clips when their copies exceed the size limit, so those sizes can be larger than
+the art that shows. Below an effect that turns, scales or bends art by its box, such as Transform about a center,
+a clip group keeps clipping by the outline of its path while those outlines fit in the limit, so that the art stays in place. Past that, and in blends, envelopes and Repeats, sizes are approximate.
+The replies of `document.export`, `document.exportPdf`,
 `document.exportEps`, `document.exportSelection`, `document.exportForScreens`, `document.exportForWeb`, `assets.export`,
 `css.selection` and `css.export` warn when they use approximate bounds, as do `document.save`, `file.saveAs`
 and `file.saveCopy` when sizing output from the art. Top-level template layers and pattern tiles are left out of this

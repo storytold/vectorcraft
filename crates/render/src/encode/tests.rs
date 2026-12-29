@@ -1943,6 +1943,96 @@ fn the_picked_paths_of_a_size_with_open_clips_share_the_room_for_copies() {
     }
 }
 
+/// Below an effect that places art by its box, a group whose clipping path makes copies is measured where it
+/// draws while the outlines have room: showing all its members would move the art.
+#[test]
+fn sizes_below_an_effect_placed_by_its_box_keep_the_clip_of_copies() {
+    let fx = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let clipped = |id: u64| {
+        let mut clip = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 10, "copies": 1})));
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(NodeId(id + 2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), black);
+        let mut n = Node::group(NodeId(id), vec![Arc::new(clip), Arc::new(art)]);
+        n.set_clips(true);
+        n
+    };
+    let half = || fx("distort.transform", serde_json::json!({"scaleH": 50}));
+    let warp = || fx("warp.arc", serde_json::json!({"bend": 50}));
+    let with = |mut n: Node, effect| {
+        n.appearance.effects.push(effect);
+        n
+    };
+    let doc = |n: Node| {
+        let mut d = Document::new(200.0, 200.0);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        d
+    };
+    let around = || Node::group(NodeId(710), vec![Arc::new(clipped(700))]);
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut shown = doc(with(instance, half()));
+    shown.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clipped(700)) });
+    let size = |d: &Document| shown_art_bounds(d).unwrap();
+    let cases = [
+        ("the group", doc(with(clipped(700), half()))),
+        ("a group around it", doc(with(around(), half()))),
+        ("a warp", doc(with(around(), warp()))),
+        ("an instance", shown),
+    ];
+    for (what, d) in cases {
+        let (want, got) = (size(&d), size(&with_clips_opened(&d, &d.layers, &|_| false, 100)));
+        let far = [want.x0 - got.x0, want.y0 - got.y0, want.x1 - got.x1, want.y1 - got.y1].into_iter().fold(0.0, |far: f64, by| far.max(by.abs()));
+        assert!(far < 1e-6, "{what}: {got:?}, not {want:?}");
+    }
+
+    // An effect that only moves the art does not need its box, so the group opens.
+    let moved = doc(with(clipped(700), fx("distort.transform", serde_json::json!({"moveH": 30}))));
+    assert_eq!(size(&with_clips_opened(&moved, &moved.layers, &|_| false, 100)).width().round(), 100.0);
+    // Two outlines of two squares share the room for copies.
+    let mut two = doc(with(clipped(700), half()));
+    two.insert(Some(two.layers[0].id), 1, with(clipped(720), half())).unwrap();
+    for (room, clips) in [(4, [true, true]), (3, [true, false])] {
+        let opened = with_clips_opened(&two, &two.layers, &|_| false, room);
+        assert_eq!([700, 720].map(|id| opened.node(NodeId(id)).unwrap().clips()), clips, "room for {room}");
+    }
+    // Measuring the same group again takes no more of it.
+    let room = crate::effects::ClipRoom::new(4);
+    for id in [700, 700, 720] {
+        let clip = two.node(NodeId(id)).unwrap().clipping_path().unwrap();
+        assert_eq!(room.region(clip).unwrap().geometric_bounds(), Some(Rect::new(0.0, 0.0, 20.0, 10.0)), "{id}");
+    }
+    // The art of a symbol shows when it is hidden itself.
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut root = doc(with(instance, half()));
+    let art = Arc::new(Node { visible: false, ..clipped(700) });
+    root.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Hidden".into(), art });
+    assert!(with_clips_opened(&root, &root.layers, &|_| false, 100).symbols[0].art.clips());
+    // One that is hidden takes none of it, nor does one in a symbol that nothing shows.
+    let mut hidden = doc(Node { visible: false, ..with(clipped(700), half()) });
+    hidden.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Unused".into(), art: Arc::new(with(clipped(740), half())) });
+    hidden.insert(Some(hidden.layers[0].id), 1, with(clipped(720), half())).unwrap();
+    let opened = with_clips_opened(&hidden, &hidden.layers, &|_| false, 2);
+    assert_eq!([700, 720].map(|id| opened.node(NodeId(id)).unwrap().clips()), [false, true]);
+    assert!(!opened.symbols[0].art.clips());
+}
+
+/// The original shapes that a Shaper group keeps are not drawn, so a clipping path in them that makes copies
+/// makes no size approximate.
+#[test]
+fn copied_clips_in_the_original_shapes_of_a_shaper_group_are_not_shown() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = square(701);
+    let params = serde_json::json!({"moveH": 10, "copies": 1});
+    clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut source = Node::group(NodeId(700), vec![Arc::new(clip), Arc::new(square(702))]);
+    source.set_clips(true);
+    let mut group = Node::group(NodeId(703), vec![Arc::new(source), Arc::new(square(704))]);
+    let d = Document::new(200.0, 200.0);
+    assert!(shows_copied_clip(&d, vec![Arc::new(group.clone())]));
+    group.extras_mut().shaper = Some(Box::default());
+    assert!(!shows_copied_clip(&d, vec![Arc::new(group)]));
+}
+
 #[test]
 fn art_bounds_end_at_a_clipping_layers_clip() {
     let mut d = Document::new(40.0, 30.0);

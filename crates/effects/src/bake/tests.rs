@@ -9035,10 +9035,9 @@ fn clipping_path_copies_count_in_blend_steps() {
     let mut plain_clip = Node::group(NodeId(750), vec![Arc::new(square(751)), Arc::new(square(752))]);
     plain_clip.set_clips(true);
     let shown = doc_with(blend(key(740, clip_group(745)), plain_clip));
-    // Keys that do not pair count in each step as the one with the most copies, hidden or not.
-    let copies = 4 + 5 * 4;
-    assert!(!sized_over(&shown, copies));
-    assert!(sized_over(&shown, copies - 1));
+    // Steps that copy the nearer key keep its hidden clip group hidden. Only the keys count.
+    assert!(!sized_over(&shown, 4));
+    assert!(sized_over(&shown, 3));
 }
 
 /// A tile is not drawn when the object that it paints lies at the last level that draws, so it counts only
@@ -9215,7 +9214,8 @@ fn a_repeat_with_one_instance_leaves_the_other_repeats_in_clipping_paths() {
         n
     };
     let mut d = doc_with(clipped(700, 50, 1));
-    assert!(!open_copied_clips(&mut Arc::new(clipped(740, 0, 1)), &|_, clip| clip_without_copies(clip)), "one instance is no copy");
+    let one = open_copied_clips(&mut Arc::new(clipped(740, 0, 1)), false, &ClipRoom::new(100), &|_, clip| clip_without_copies(clip));
+    assert!(!one, "one instance is no copy");
     d.insert(Some(d.layers[0].id), 1, clipped(720, 0, 4)).unwrap();
     // The Transform copies of an object beside or in a Repeat are baked, which counts them.
     let mut beside = clipped(760, 0, 1);
@@ -9249,9 +9249,10 @@ fn a_repeat_with_one_instance_leaves_the_other_repeats_in_clipping_paths() {
     assert!(past(&blended, 55));
 }
 
-/// Each step of a blend counts the copies it draws of the two keys beside it, without the opacity mask of a
-/// key: those in a placed file, once for each member that the file pairs with, in an ordinary clip group and
-/// in a blend in a clipping path, and the instances of Repeats.
+/// Each step of a blend counts the copies it draws of the nearer of the two keys beside it, without the
+/// opacity mask of a key: those in a placed file, once for each member that the file pairs with, in an
+/// ordinary clip group and in a blend in a clipping path, and the instances of Repeats. Of three steps, one
+/// is nearer the first key and two take after the last.
 #[test]
 fn blend_steps_count_the_clip_copies_of_their_keys() {
     let blended = |id, first: Node, last: Node| {
@@ -9273,15 +9274,16 @@ fn blend_steps_count_the_clip_copies_of_their_keys() {
     limits(&|limit| written_clip_copies_over(&d, limit), 5 * 16);
     limits(&|limit| clip_copies_over(&d, limit), 5 * 16);
 
-    // The file pairs with each of three squares, so each step draws it three times.
+    // The file pairs with each of three squares, so the step nearer to it draws it three times.
     let one = Node::group(NodeId(721), vec![Arc::new(first)]);
     let three = Node::group(NodeId(722), (723..726).map(|id| Arc::new(copied_square(id, 0))).collect());
     shared.insert(Some(shared.layers[0].id), 1, blended(727, one, three)).unwrap();
-    limits(&|limit| written_clip_copies_over(&shared, limit), (1 + 3 * 3) * 16);
-    limits(&|limit| clip_copies_over(&shared, limit), (1 + 3 * 3) * 16);
+    limits(&|limit| written_clip_copies_over(&shared, limit), (1 + 3) * 16);
+    limits(&|limit| clip_copies_over(&shared, limit), (1 + 3) * 16);
 
     let key = Node { id: NodeId(730), ..clipped_by_copies(15) };
-    limits(&|limit| clip_copies_over(&doc_with(blended(731, key.clone(), copied_square(732, 0))), limit), 4 * 16);
+    limits(&|limit| clip_copies_over(&doc_with(blended(731, key.clone(), copied_square(732, 0))), limit), 2 * 16);
+    limits(&|limit| clip_copies_over(&doc_with(blended(731, copied_square(732, 0), key.clone())), limit), 3 * 16);
     let masked = masked_square(733, key, false);
     limits(&|limit| clip_copies_over(&doc_with(blended(734, masked.clone(), copied_square(735, 0))), limit), 16);
     // A member without a partner grows out of a point, without its mask too.
@@ -9292,19 +9294,19 @@ fn blend_steps_count_the_clip_copies_of_their_keys() {
 
     let mut clipped = clipped_by_copies(0);
     clipped.children_mut().unwrap()[0] = Arc::new(blended(740, copied_square(741, 15), copied_square(742, 0)));
-    // The blend, 16 objects in the first key and in each step, and the other key.
-    limits(&|limit| clip_copies_over(&doc_with(clipped.clone()), limit), 1 + 4 * 16 + 1);
-    // Each step draws the copies of the pair and those of the member without a partner: with the three groups
-    // around them, 35 objects. The keys are 18 and 20.
+    // The blend, 16 objects in the first key and in the step nearer to it, and one in the other key and steps.
+    limits(&|limit| clip_copies_over(&doc_with(clipped.clone()), limit), 1 + 2 * 16 + 3);
+    // Each step draws three groups around a square of the pair and the copies of the member without a partner,
+    // 20 objects, and the one nearer the first key 15 copies more. The keys are 18 and 20.
     let one = group(770, vec![group(771, vec![copied_square(772, 15)])]);
     let two = group(773, vec![group(774, vec![copied_square(775, 0)]), group(776, vec![copied_square(777, 15)])]);
     clipped.children_mut().unwrap()[0] = Arc::new(blended(778, one, two));
-    limits(&|limit| clip_copies_over(&doc_with(clipped.clone()), limit), 1 + 18 + 20 + 3 * 35);
-    // The steps can show a hidden member of a key. It counts in the key as well.
+    limits(&|limit| clip_copies_over(&doc_with(clipped.clone()), limit), 1 + 18 + 20 + 35 + 2 * 20);
+    // The step nearer to a hidden member of a key shows it. It counts in the key as well.
     let hidden = Node { visible: false, ..copied_square(780, 15) };
     let blend = blended(781, group(782, vec![hidden]), group(783, vec![copied_square(784, 0)]));
     clipped.children_mut().unwrap()[0] = Arc::new(blend);
-    limits(&|limit| clip_copies_over(&doc_with(clipped.clone()), limit), 1 + 17 + 2 + 3 * 17);
+    limits(&|limit| clip_copies_over(&doc_with(clipped.clone()), limit), 1 + 17 + 2 + 17 + 2 * 2);
 
     let mut row = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(copied_square(751, 0))], 0.0, 0.0);
     let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a Grid") };
@@ -9318,7 +9320,175 @@ fn blend_steps_count_the_clip_copies_of_their_keys() {
         made::LIMIT.set(before);
         past
     };
-    limits(&repeats, 4 * 8);
+    limits(&repeats, 2 * 8);
+}
+
+/// The effects of a step come from the key nearer in color, which need not be the one nearer in shape. The
+/// step then counts the effects that make more copies.
+#[test]
+fn blend_steps_count_the_clip_copies_of_the_key_nearer_in_color() {
+    let square = |id, copies: usize| {
+        let mut n = copied_square(id, 0);
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 1, "copies": copies})));
+        Arc::new(n)
+    };
+    let keys = vec![square(701, 3), square(702, 0)];
+    for (color_shift, sides, steps) in [(0.0, [[1, 0], [0, 2]], 4 + 1 + 1), (100.0, [[1, 0], [2, 0]], 4 + 4 + 4)] {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), color_shift, ..Default::default() };
+        assert_eq!(vectorcraft_doc::blend::blend_steps_by_side(&keys, &spec), [sides], "shift {color_shift}");
+        let mut clipped = clipped_by_copies(0);
+        let blend = NodeKind::Blend { children: keys.clone(), spec: Box::new(spec) };
+        clipped.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(703), blend));
+        let d = doc_with(clipped);
+        // The blend, its keys and the steps.
+        let copies = 1 + 4 + 1 + steps;
+        assert!(!clip_copies_over(&d, copies), "shift {color_shift}");
+        assert!(clip_copies_over(&d, copies - 1), "shift {color_shift}");
+    }
+}
+
+/// A step takes the only fill of its keys whole, with the copies that the fill makes, whichever key has it. A
+/// stroke grows into the steps from the last key alone.
+#[test]
+fn blend_steps_count_the_clip_copies_of_a_fill_or_stroke_that_one_key_has() {
+    let bare = |id| Node { appearance: Appearance::default().into(), ..copied_square(id, 0) };
+    let stroked = |id| {
+        let mut n = copied_square(id, 3);
+        let effects = n.appearance.items[0].effects().to_vec();
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.effects = effects;
+        n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+        n
+    };
+    // Of three steps, one is nearer the first key.
+    let cases = [
+        ("fill first", copied_square(701, 3), bare(702), 3 * 4),
+        ("fill last", bare(701), copied_square(702, 3), 3 * 4),
+        ("stroke first", stroked(701), bare(702), 4 + 2),
+        ("stroke last", bare(701), stroked(702), 3 * 4),
+    ];
+    for (what, first, last, steps) in cases {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        let mut clipped = clipped_by_copies(0);
+        let blend = NodeKind::Blend { children: vec![Arc::new(first), Arc::new(last)], spec: Box::new(spec) };
+        clipped.children_mut().unwrap()[0] = Arc::new(Node::new(NodeId(703), blend));
+        let d = doc_with(clipped);
+        let copies = 1 + 4 + 1 + steps;
+        assert!(!clip_copies_over(&d, copies), "{what}");
+        assert!(clip_copies_over(&d, copies - 1), "{what}");
+    }
+}
+
+/// An instance counts the copies in the art that it shows: not in an object that its overrides take to 0%
+/// opacity, and in one that they bring back. A clipping path beside it keeps its Repeat within the limit.
+#[test]
+fn symbol_overrides_decide_which_clip_copies_count() {
+    let clipped = |id: u64, opacity: f32| {
+        let mut row = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(copied_square(id + 1, 0))], 0.0, 0.0);
+        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a Grid") };
+        (*rows, *cols) = (1, 4);
+        let art = Node::path(NodeId(id + 3), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), Appearance::default_art());
+        let mut n = Node::group(NodeId(id), vec![Arc::new(Node::new(NodeId(id + 2), NodeKind::Repeat(row))), Arc::new(art)]);
+        n.set_clips(true);
+        n.opacity = opacity;
+        n
+    };
+    // Four instances of the Repeat and its square.
+    const ROW: usize = 8;
+    for (opacity, over, shown) in [(1.0, None, ROW), (1.0, Some(0.0), 0), (0.0, None, 0), (0.0, Some(1.0), ROW)] {
+        let mut shows = instance(600, "Switched", Affine::IDENTITY);
+        if over.is_some() {
+            shows.extras_mut().symbol_overrides =
+                vec![vectorcraft_doc::symbol_overrides::SymbolOverride { path: vec![0], opacity: over, ..Default::default() }];
+        }
+        let mut d = doc_with(shows);
+        add_symbol(&mut d, "Switched", Node::group(NodeId(650), vec![Arc::new(clipped(700, opacity)), Arc::new(copied_square(710, 0))]));
+        d.insert(Some(d.layers[0].id), 1, clipped(720, 1.0)).unwrap();
+        for (limit, width) in [(ROW + shown, 40.0), (ROW + shown - 1, 10.0)] {
+            let (out, _, _) = baked_within(&d, limit);
+            let region = clipped_region(out.node(NodeId(720)).unwrap()).width();
+            assert!((region - width).abs() < 1e-6, "{opacity} with {over:?} in {limit}: {region}, not {width}");
+        }
+    }
+}
+
+/// An object that the guides of 9-slice scaling draw in several cells counts the copies in its mask once in
+/// each, and once where the instance is not resized.
+#[test]
+fn nine_slice_cells_count_the_clip_copies_that_they_draw() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let solid = masked_square(710, clipped_by_copies(15), false);
+    let mut art = solid.clone();
+    art.appearance.set_fill(gradient.clone());
+    let wide = |id, scale: f64| instance(id, "Wide", Affine::new([scale, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    // An override can give an object the gradient that the cells draw one by one.
+    let mut overridden = wide(600, 3.0);
+    let filled = vectorcraft_doc::symbol_overrides::SymbolOverride { fill: Some(gradient), ..Default::default() };
+    overridden.extras_mut().symbol_overrides = vec![filled];
+    let cases = [(wide(600, 1.0), &art, 1), (wide(600, 3.0), &art, 9), (wide(600, 3.0), &solid, 1), (overridden, &solid, 9)];
+    for (i, (shows, art, cells)) in cases.into_iter().enumerate() {
+        let mut d = doc_with(shows);
+        add_symbol(&mut d, "Wide", art.clone());
+        d.set_symbol_nine_slice("Wide", Some(Default::default()));
+        assert!(!clip_copies_over(&d, cells * 16), "case {i}: {cells} cells fit");
+        assert!(clip_copies_over(&d, cells * 16 - 1), "case {i}: {cells} cells pass a lower limit");
+    }
+
+    // An instance in the center cell of another is resized with it, and can lose its own center.
+    let outer = |ids_and_scales: &[(u64, f64)]| {
+        let mut d = doc_with(Node::group(NodeId(600), vec![]));
+        for &(id, scale) in ids_and_scales {
+            let n = instance(id, "Outer", Affine::new([scale, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        }
+        add_symbol(&mut d, "Wide", art.clone());
+        let inner = instance(720, "Wide", Affine::new([1.0, 0.0, 0.0, 1.0, 45.0, 45.0]));
+        let square = Node::path(NodeId(721), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        add_symbol(&mut d, "Outer", Node::group(NodeId(722), vec![Arc::new(square), Arc::new(inner)]));
+        for name in ["Wide", "Outer"] {
+            d.set_symbol_nine_slice(name, Some(Default::default()));
+        }
+        (0..1000).find(|&limit| !clip_copies_over(&d, limit)).unwrap()
+    };
+    let (small, large) = (outer(&[(601, 0.6)]), outer(&[(601, 3.0)]));
+    assert_eq!((small, large), (6 * 16, 9 * 16));
+    for both in [[(601, 0.6), (602, 3.0)], [(601, 3.0), (602, 0.6)]] {
+        assert_eq!(outer(&both), small + large);
+    }
+}
+
+/// Where the copies do not fit, a painted clipping path is measured with those of its effects, and with one
+/// instance of its Repeat only when the export keeps one.
+#[test]
+fn painted_clips_are_measured_with_the_copies_that_an_export_keeps() {
+    let mut row = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(copied_square(701, 0))], 0.0, 0.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a Grid") };
+    (*rows, *cols) = (1, 4);
+    let mut repeated = Node::group(NodeId(703), vec![Arc::new(Node::new(NodeId(702), NodeKind::Repeat(row))), Arc::new(copied_square(704, 0))]);
+    repeated.set_clips(true);
+    // The fill of the group paints the shape of its Repeat.
+    repeated.appearance = Appearance::default_art().into();
+    let mut d = doc_with(repeated.clone());
+    d.insert(Some(d.layers[0].id), 1, Node { id: NodeId(720), ..clipped_by_copies(15) }).unwrap();
+    // An export writes nothing of a group at 0% opacity, so its Repeat takes no room.
+    d.insert(Some(d.layers[0].id), 2, Node { id: NodeId(730), opacity: 0.0, ..repeated }).unwrap();
+    // The Repeat makes 8 objects and the effect 16.
+    for (limit, widths) in [(8, [40.0, 25.0]), (7, [10.0, 25.0])] {
+        let before = made::LIMIT.replace(limit);
+        let measured = measured_layers_without_clip_copies(&d, &d.layers, HiddenClips::LeftOut);
+        made::LIMIT.set(before);
+        let (measured, clips) = measured.unwrap();
+        for (id, width) in [703, 720].into_iter().zip(widths) {
+            let region = clipped_region(measured.node(NodeId(id)).unwrap()).width();
+            assert!((region - width).abs() < 1e-6, "{id} in {limit}: {region}, not {width}");
+            let n = d.node(NodeId(id)).unwrap();
+            let alone = clips.art(false, n);
+            let region = clipped_region(alone.as_ref().unwrap_or(n)).width();
+            assert!((region - width).abs() < 1e-6, "{id} alone in {limit}: {region}, not {width}");
+        }
+    }
 }
 
 /// A tile used in two layers of which the export writes different art counts once, with the masks that only
@@ -9426,7 +9596,7 @@ fn copying_clips_open_without_changing_inline_graphics() {
         Arc::new(Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), Appearance::default_art()));
     let mut d = doc_with(clipped.clone());
     add_symbol(&mut d, "Clipped", clipped);
-    let opened = layers_with_open_clips(&d, &d.layers, &|_, clip| clip_without_copies(clip));
+    let opened = layers_with_open_clips(&d, &d.layers, &ClipRoom::new(100), &|_, clip| clip_without_copies(clip));
     let group = opened.node(NodeId(700)).unwrap();
     assert!(!group.clips() && !opened.symbols[0].art.clips());
     assert_eq!(group.geometric_bounds().unwrap().width(), 100.0);
@@ -9440,11 +9610,11 @@ fn copying_clips_open_without_changing_inline_graphics() {
 fn opened_clips_tell_whether_a_group_around_them_paints_their_shape() {
     let opened = |d: &Document| {
         let told = std::cell::RefCell::new(vec![]);
-        let open = |painted, clip: &Node| {
+        let open = |painted, clip: &Arc<Node>| {
             told.borrow_mut().push(painted);
             clip_without_copies(clip)
         };
-        layers_with_open_clips(d, &d.layers, &open);
+        layers_with_open_clips(d, &d.layers, &ClipRoom::new(100), &open);
         told.into_inner()
     };
     let group = |id, look: &Appearance, members: Vec<Node>| {
@@ -9466,6 +9636,21 @@ fn opened_clips_tell_whether_a_group_around_them_paints_their_shape() {
         let file = (Document::new(100.0, 100.0), clipped.clone());
         let placed = placed_in(&mut d, "clip-in-painted-group", 710, Affine::IDENTITY, file);
         d.insert(Some(d.layers[0].id), 1, group(725, look, vec![placed])).unwrap();
+        assert_eq!(opened(&d), [painted]);
+
+        // The group is in a placed file that nothing around it paints, and holds another file.
+        let mut d = doc_with(Node::group(NodeId(600), vec![]));
+        let mut outer = Document::new(100.0, 100.0);
+        let file = (Document::new(100.0, 100.0), clipped.clone());
+        let inner = placed_in(&mut outer, "inner-clip", 711, Affine::IDENTITY, file);
+        // Mounting the outer file reads the inner one again, under this name.
+        let NodeKind::PlacedDocument(p) = &inner.kind else { panic!("a placed document") };
+        let mounted = PlacedDocument { key: "placed:holds-painted-group/inner-clip".into(), ..(**p).clone() };
+        let art = Node::group(NodeId(0), vec![Arc::new(clipped.clone())]);
+        let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&mounted, outer.images["inner-clip"].bytes.clone(), read);
+        let placed = placed_in(&mut d, "holds-painted-group", 710, Affine::IDENTITY, (outer, group(726, look, vec![inner])));
+        d.insert(Some(d.layers[0].id), 1, placed).unwrap();
         assert_eq!(opened(&d), [painted]);
     }
 }
