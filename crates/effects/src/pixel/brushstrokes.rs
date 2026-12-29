@@ -7,20 +7,17 @@
 //! and leaves flat color as it is. Dark Strokes, Ink Outlines and Sumi-e then stretch the
 //! object's tones, so a share of it becomes black and a share as light as its hues allow. Spatter
 //! and Sprayed Strokes move whole cells by noise.
-//!
-//! [`Smear`] is the older stroke, an average along a segment, that the Artistic and Sketch filters
-//! paint with.
 
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use craft_geom::{Point, Vec2};
 
-use super::pixelate::{Place, cell, rand, value_noise};
+use super::pixelate::{Place, value_noise};
 use super::sketch::{finest, speck};
 use super::sketch_relief::{paint, start};
 use super::strokegrid::{AROUND, Grid, brightest, byte, toned};
 use super::texture::smooth_noise;
-use super::{PixelSpace, gaussian, pick, to16};
+use super::{PixelSpace, pick};
 
 const SALT_SPATTER: u64 = 176;
 const SALT_SPRAYED: u64 = 184;
@@ -65,25 +62,9 @@ pub(super) const RIGHT: Vec2 = Vec2::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2);
 /// Along a left diagonal stroke, falling to the right.
 pub(super) const LEFT: Vec2 = Vec2::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2);
 
-/// The most samples a stroke averages, whatever its length.
-const MAX_SAMPLES: usize = 16;
-
-/// The share of its length by which a stroke is shifted along itself at random, at most.
-const JITTER: f64 = 0.25;
-
-/// How soft (points, the σ) the tones are that decide which strokes a pixel gets.
-pub(super) const TONE_SOFTNESS: f64 = 1.0;
-
 /// A pixel at 72 ppi (points): how far the neighbours of the Sobel operator and of sampling
 /// between pixels add to a filter's reach.
 pub(super) const MARGIN: f64 = 1.0;
-
-/// How far (document units) strokes `len` long reach: half their length, their random shift,
-/// three times the upper bound on the prefilter sigma, and a margin for interpolation.
-pub(super) fn stroke_reach(len: f64) -> f64 {
-    let len = if len.is_finite() { len.max(0.0) } else { 0.0 };
-    (0.5 + JITTER + 1.5 / (MAX_SAMPLES - 1) as f64) * len + MARGIN
-}
 
 /// The widest a [`Grid`] cell gets where it holds more than one pixel, on its diagonal (points).
 const CELL: f64 = 2.0;
@@ -167,142 +148,15 @@ pub(super) fn spray_reach(radius: f64) -> f64 {
     along.hypot(across) + CELL
 }
 
-/// Returns the prefilter's standard deviation in pixels for samples `gap` pixels apart.
-/// It is zero through one pixel and approaches half the gap as the gap grows.
-pub(super) fn smear_prefilter_sigma(gap: f64) -> f64 {
-    if gap > 1.0 { 0.5 * (gap - 1.0).sqrt() * (gap + 1.0).sqrt() } else { 0.0 }
-}
-
-/// The object's colors averaged along strokes `len` long using up to [`MAX_SAMPLES`] samples.
-/// The prefilter starts at zero when samples are one pixel apart and grows with their spacing.
-pub(super) struct Smear<'a> {
-    /// Premultiplied colours (0..1).
-    src: Vec<[f32; 4]>,
-    w: usize,
-    h: usize,
-    place: &'a Place,
-    pub(super) len: f64,
-    n: usize,
-}
-
-impl<'a> Smear<'a> {
-    pub(super) fn new(px: &[[u8; 4]], w: usize, h: usize, place: &'a Place, len: f64) -> Self {
-        let len = if len.is_finite() { len.max(0.0) } else { 0.0 };
-        let span = len / place.px;
-        let n = if span.is_finite() { (span.ceil() as usize).saturating_add(1).clamp(1, MAX_SAMPLES) } else { MAX_SAMPLES };
-        let gap = if n > 1 { span / (n - 1) as f64 } else { 0.0 };
-        let src = if gap > 1.0 {
-            let mut wide = to16(px);
-            gaussian(&mut wide, w, smear_prefilter_sigma(gap));
-            wide.iter().map(|p| p.map(|v| f32::from(v) / 65535.0)).collect()
-        } else {
-            // Match to16 followed by normalization, without the intermediate raster.
-            px.iter().map(|p| p.map(|v| f32::from(u16::from(v) * 257) / 65535.0)).collect()
-        };
-        Self { src, w, h, place, len, n }
-    }
-
-    /// The premultiplied colour (0..1) averaged along the stroke through `centre` (relative to the
-    /// object's centre) along `dir`.
-    fn at(&self, centre: Point, dir: Vec2) -> [f32; 4] {
-        let half = dir * (0.5 * self.len);
-        let (a, b) = (self.place.to_px * (centre - half), self.place.to_px * (centre + half));
-        if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) {
-            return [0.0; 4];
-        }
-        // Pixel centres at whole coordinates.
-        let (mut x, mut y, step) = match self.n {
-            0 | 1 => (0.5 * (a.x + b.x) - 0.5, 0.5 * (a.y + b.y) - 0.5, (0.0, 0.0)),
-            n => (a.x - 0.5, a.y - 0.5, ((b.x - a.x) / (n - 1) as f64, (b.y - a.y) / (n - 1) as f64)),
-        };
-        let mut acc = [0.0f32; 4];
-        for _ in 0..self.n {
-            self.add(&mut acc, x, y);
-            x += step.0;
-            y += step.1;
-        }
-        acc.map(|v| v / self.n.max(1) as f32)
-    }
-
-    /// Add the colour at (`x`, `y`) (pixel centres at whole coordinates), interpolated between the
-    /// four pixels around it, to `acc`; transparent outside.
-    fn add(&self, acc: &mut [f32; 4], x: f64, y: f64) {
-        let (x0, y0) = (x.floor(), y.floor());
-        if !(x0 >= -1.0 && y0 >= -1.0 && x0 < self.w as f64 && y0 < self.h as f64) {
-            return;
-        }
-        let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
-        let (i, j) = (x0 as isize, y0 as isize);
-        // Inside the raster: the four pixels as two pairs.
-        if i >= 0 && j >= 0 && (i as usize) + 1 < self.w && (j as usize) + 1 < self.h {
-            let at = j as usize * self.w + i as usize;
-            if let (Some([p00, p10]), Some([p01, p11])) = (self.src.get(at..at + 2), self.src.get(at + self.w..at + self.w + 2)) {
-                let (k00, k10, k01, k11) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
-                for (c, a) in acc.iter_mut().enumerate() {
-                    *a += p00[c] * k00 + p10[c] * k10 + p01[c] * k01 + p11[c] * k11;
-                }
-            }
-            return;
-        }
-        for (row, wy) in [(j, 1.0 - fy), (j + 1, fy)] {
-            let Some(row) = usize::try_from(row).ok().filter(|r| *r < self.h) else { continue };
-            for (col, wx) in [(i, 1.0 - fx), (i + 1, fx)] {
-                let Some(col) = usize::try_from(col).ok().filter(|c| *c < self.w) else { continue };
-                if let Some(p) = self.src.get(row * self.w + col) {
-                    let k = wx * wy;
-                    for (a, v) in acc.iter_mut().zip(p) {
-                        *a += v * k;
-                    }
-                }
-            }
-        }
-    }
-
-    /// The stroke of pattern `salt` through `q` along `dir`, its rows `width` apart.
-    pub(super) fn stroke(&self, salt: u64, q: Point, dir: Vec2, width: f64) -> [f32; 4] {
-        self.at(q + dir * stroke_shift(salt, q, dir, self.len, width), dir)
-    }
-}
-
 /// `q`'s coordinates along `dir` (unit) and across it.
 fn frame(q: Point, dir: Vec2) -> (f64, f64) {
     (q.x * dir.x + q.y * dir.y, q.y * dir.x - q.x * dir.y)
-}
-
-/// How far along `dir` the stroke through `q` is shifted: strokes `len` long lie in rows `width`
-/// apart across `dir`, each row starting at random, each stroke shifted by up to [`JITTER`] ×
-/// `len`.
-pub(super) fn stroke_shift(salt: u64, q: Point, dir: Vec2, len: f64, width: f64) -> f64 {
-    if !(len > 0.0 && width > 0.0) {
-        return 0.0;
-    }
-    let (u, v) = frame(q, dir);
-    let Some(row) = cell(v / width) else { return 0.0 };
-    let Some(col) = cell(u / len + rand(salt, row, 0, 0)) else { return 0.0 };
-    (2.0 * rand(salt, col, row, 1) - 1.0) * JITTER * len
 }
 
 /// Smooth noise in [-1, 1) streaked along `dir`: blobs `along` long and `across` wide.
 pub(super) fn streak(salt: u64, q: Point, dir: Vec2, along: f64, across: f64) -> f64 {
     let (u, v) = frame(q, dir);
     2.0 * value_noise(salt, u / along.max(1e-3), v / across.max(1e-3)) - 1.0
-}
-
-/// The straight colour and coverage of premultiplied `pm` (0..1).
-pub(super) fn unpremultiply(pm: [f32; 4]) -> ([f32; 3], f32) {
-    let a = pm[3].clamp(0.0, 1.0);
-    if a > 1e-6 { ([pm[0], pm[1], pm[2]].map(|v| (v / a).clamp(0.0, 1.0)), a) } else { ([0.0; 3], 0.0) }
-}
-
-/// `a` + (`b` − `a`) × `t`, channel by channel.
-pub(super) fn mix<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
-    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
-}
-
-/// A smooth step from 0 at `t` ≤ 0 to 1 at `t` ≥ 1.
-pub(super) fn ramp(t: f64) -> f64 {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// The cells two away from a cell: a stroke two cells wide stands out against them.

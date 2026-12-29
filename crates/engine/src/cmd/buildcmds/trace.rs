@@ -9,7 +9,7 @@ pub(crate) use vectorcraft_flatten::art::is_trace_group;
 
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
-    Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
+    Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, switch_or, tr,
 };
 use crate::cmd::edit::check_named_editable;
 use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped};
@@ -1413,7 +1413,7 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
     let params_json = serde_json::to_value(&params).map_err(|e| EngineError::Other(e.to_string()))?;
     // The preset's name if the parameters are exactly that preset's or its enhanced version's (a
     // saved preset's under its saved name), else "Custom".
-    let named = str_param(p, "preset").unwrap_or("Default");
+    let named = crate::cmd::text_param(p, "preset", c)?.unwrap_or("Default");
     let is = |b: Option<tr::TraceParams>| b.and_then(|b| serde_json::to_value(&b).ok()).as_ref() == Some(&params_json);
     let saved = s.trace_preset(named).filter(|q| tr::preset(named).is_none() && is(Some(q.params.clone()))).map(|q| q.name.clone());
     let preset_label = match saved {
@@ -1871,7 +1871,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     let group_by_color = expand && by_color_param(c, p)?;
     // A saved preset's settings join the journal entry, so a replay traces as this run did after
     // the preset is changed, renamed or deleted.
-    let named = str_param(p, "preset").unwrap_or("Default");
+    let named = crate::cmd::text_param(p, "preset", c)?.unwrap_or("Default");
     if let Some(q) = s.trace_preset(named).filter(|_| tr::preset(named).is_none()) {
         let recorded = serde_json::to_value(&q.params).map_err(|e| EngineError::Other(e.to_string()))?;
         s.note_journal("savedPreset", recorded);

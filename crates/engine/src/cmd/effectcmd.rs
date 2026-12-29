@@ -1285,6 +1285,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                             m.insert(vectorcraft_render::effects::addons::halftone::ink_keys(ink).1, json!(true));
                         }
                     }
+                    effects::edit_settled(&e.id, m, &mut new);
                     effects::pick_reference(&e.id, m, &mut new);
                     m.extend(new);
                 }
@@ -1814,7 +1815,11 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
     fn draws(d: &Document, n: &Node) -> bool {
         // Art at 0% opacity counts: it is there with the setting off too.
         let mut left = effects::MAX_LOOKED_AT;
-        effects::art_draws(d, n, true, &mut left, &mut |_, _, _| None) || adds_art(d, n, &mut Default::default())
+        let mut unmarked = Cow::Borrowed(n);
+        if effects::has_crop_marks(n) {
+            unmarked.to_mut().appearance.effects.retain(|e| !(e.visible && e.id == effects::CROP_MARKS));
+        }
+        effects::art_draws(d, &unmarked, true, &mut left, &mut |_, _, _| None) || adds_art(d, n, &mut Default::default())
     }
     /// Has an object that draws in `n`, or in a pattern that paints `n`, Crop Marks, or it or `n` a
     /// plug-in effect that paints its own pieces? Both draw without a fill. `seen`: the symbols and
