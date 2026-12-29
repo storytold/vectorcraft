@@ -673,20 +673,24 @@ fn a_repeat_of_too_many_shadows_stays_live_with_a_warning() {
     assert!(written.warnings.iter().any(|w| w.contains("raster effects")), "{:?}", written.warnings);
 }
 
-/// The group that takes the place of a linked blend keeps its URL and the alt text of its slice.
+/// The group that takes the place of a linked blend keeps its URL, the alt text of its slice and its
+/// Text Wrap Options.
 #[test]
-fn a_linked_blend_keeps_its_url_and_alt_text_as_a_group() {
+fn a_linked_blend_keeps_its_url_alt_text_and_text_wrap_as_a_group() {
     let mut d = Document::new(200.0, 200.0);
     let (mut blend, _) = live_object(&mut d, "blend", &[shadow()]);
     let slice = vectorcraft_doc::SliceOptions { alt: "Three squares".into(), ..Default::default() };
     blend.edit_attrs(|a| a.url = "https://example.com/squares".into());
     blend.extras_mut().slice = Some(Box::new(slice.clone()));
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    blend.extras_mut().wrap = Some(wrap);
     add(&mut d, blend);
     let flat = crate::flatten_raster_effects(&d).unwrap();
     let made = &flat.layers[0].children().unwrap()[0];
     assert!(matches!(made.kind, NodeKind::Group { .. }));
     assert_eq!(made.extras().attrs.as_ref().map(|a| a.url.as_str()), Some("https://example.com/squares"));
     assert_eq!(made.extras().slice.as_deref(), Some(&slice));
+    assert_eq!(made.extras().wrap, Some(wrap));
 }
 
 /// A grid of 33 by 33 dots with two fills makes an image for each fill, however many blurs a fill has:

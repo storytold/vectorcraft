@@ -1732,6 +1732,26 @@ fn live_members_need(n: &Node, which: Which) -> bool {
     draws_members(n) && n.children().is_some_and(|ch| ch.iter().any(|c| (blend || c.visible) && needs_shown(c, which)))
 }
 
+/// The warning for an SVG that [`holds_member_effects`].
+pub(crate) const MEMBER_EFFECTS_LOST: &str =
+    "raster effects on the members of some blends, repeats, Intertwine groups or envelopes were not made into images and can be missing";
+
+/// Does `doc`, prepared by [`flatten_pixel_effects_for`] with the same `filters`, still show a live
+/// object whose members have raster effects that need images ([`live_object_group`])?
+pub(crate) fn holds_member_effects(doc: &Document, filters: bool) -> bool {
+    fn holds(n: &Node, which: Which) -> bool {
+        // A clipping path only gives a region: what it paints is apart from it by now.
+        let clip = usize::from(n.clipping_path().is_some());
+        needs_shown(n, which)
+            && (live_members_need(n, which)
+                || (which.writes_masks() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds(&m.art, which)))
+                || (is_container(n) && n.children_over_clipping_path().skip(clip).any(|c| c.visible && holds(c, which))))
+    }
+    let which = Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters };
+    let shown = |nodes: &[Arc<Node>]| nodes.iter().any(|n| n.visible && holds(n, which));
+    shown(&doc.layers) || doc.symbols.iter().any(|s| holds(&s.art, which)) || doc.patterns.iter().any(|p| shown(&p.art))
+}
+
 /// Is `n` a blend, an envelope, a repeat or an Intertwine group, which draws the art it makes of its
 /// members with their raster effects?
 fn draws_members(n: &Node) -> bool {
@@ -2090,6 +2110,7 @@ fn live_object_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -
     reserve_images(out, &unmasked, which, &report.spot_plates, &mut images)?;
     report.live_images = images;
     group.stand_in_for(n);
+    group.extras_mut().wrap = n.extras().wrap;
     if !matches!(n.kind, NodeKind::Blend { .. }) {
         // It stays one element of a knockout group around it.
         group.knockout = Knockout::Off;
@@ -2519,10 +2540,12 @@ fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     for root in art {
         collect(root, false, &mut names);
     }
+    // Reversed: the first symbol of a name stays in the map.
+    let art_of: HashMap<&str, &Node> = d.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
     let mut pending: Vec<String> = names.iter().cloned().collect();
     while let Some(name) = pending.pop() {
-        let Some(symbol) = d.symbols.iter().find(|s| s.name == name) else { continue };
-        vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |n| {
+        let Some(&art) = art_of.get(name.as_str()) else { continue };
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && names.insert(symbol.clone())
             {

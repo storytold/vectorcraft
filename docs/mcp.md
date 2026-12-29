@@ -21889,10 +21889,12 @@ fills or strokes carry effects is written as one piece per fill and stroke, so o
 A blend, a repeat, an Intertwine group or an envelope whose members have such effects is written as a group of the
 objects it draws, each with images of its own effects. SVG export does the same for the effects it writes as images.
 In one export, the live objects converted this way can make up to 4,004 images with 64,000,000 pixels in all, and one
-live object can make up to 8,009 objects. A live object is written without the raster effects of its members, and PDF
-export gives the warning that raster effects are left out, when:
+live object can make up to 8,009 objects. A live object is written without the raster effects of its members, and the
+PDF or SVG export gives a warning about them, when:
 
 - it is past those limits;
+- it is a blend between different spot colors, or holds one, in a print job with separations;
+- it is in a placed file, in a page or artboard that does not start at the origin of that file;
 - it is in a symbol whose instances recolor its art or change parts of it;
 - it is in a symbol's art with a live effect of its own that reshapes it, or in a group there with such an effect or with
   a fill or stroke;

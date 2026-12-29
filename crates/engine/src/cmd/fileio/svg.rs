@@ -465,7 +465,66 @@ fn encode_flattening(
     }
     let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
     enc.warnings.extend(uncut.map(str::to_owned));
+    let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts);
+    enc.warnings.extend(members.map(str::to_owned));
     Ok(enc)
+}
+
+/// The warning for raster effects that prepared `doc` still has on the members of live objects, in the
+/// art over `regions` that an SVG with options `opts` writes ([`warning_art`]). An empty region list
+/// means the whole document.
+fn member_effects_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Option<&'static str> {
+    use crate::cmd::rasterfx::{MEMBER_EFFECTS_LOST, holds_member_effects};
+    use vectorcraft_render::effects::stroke::without_lobe_fallback;
+
+    let filters = opts.profile != vectorcraft_svg::Profile::Tiny12;
+    // Checked first: the written art is a copy.
+    if !holds_member_effects(doc, filters) {
+        return None;
+    }
+    // Finding the art over the regions draws again, which reports nothing of its own.
+    let written = without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| warning_art(doc, regions, opts)));
+    holds_member_effects(&written, filters).then_some(MEMBER_EFFECTS_LOST)
+}
+
+/// An SVG warns about the Rasterize effect of a live object's members that it leaves out, when the
+/// live object is in the art of the chosen artboard.
+#[cfg(test)]
+#[test]
+fn svg_warns_of_member_effects_only_when_it_writes_their_object() {
+    use crate::cmd::rasterfx::MEMBER_EFFECTS_LOST;
+    use craft_geom::{Affine, Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Symbol};
+    use vectorcraft_render::effects::new_effect;
+
+    let mut base = Document::new(100.0, 100.0);
+    base.raster_effects_ppi = 72.0;
+    let mut second = base.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    base.artboards.push(second);
+    let mut appearance = Appearance::default_art();
+    appearance.effects.push(new_effect("rasterize", &json!({})).unwrap());
+
+    // Preparation keeps a blend spaced by distance live in a symbol.
+    for (spacing, kept) in [(BlendSpacing::Steps(1), false), (BlendSpacing::Distance(10.0), true)] {
+        let mut doc = base.clone();
+        let mut key = |x: f64| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), appearance.clone()));
+        let children = vec![key(710.0), key(760.0)];
+        let blend = NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..Default::default() }) };
+        let art = Arc::new(Node::new(doc.alloc_id(), blend));
+        doc.symbols.push(Symbol { name: "Blend".into(), art, dynamic: false });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: Affine::IDENTITY });
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+        for profile in ["svg11", "tiny12"] {
+            for artboard in [0, 1] {
+                let out = encode(&doc, &json!({"profile": profile, "artboard": artboard}), false, LinkBase::default()).unwrap();
+                let warned = out.warnings.iter().any(|w| w == MEMBER_EFFECTS_LOST);
+                assert_eq!(warned, kept && artboard == 1, "kept {kept}, {profile}, artboard {artboard}: {:?}", out.warnings);
+            }
+        }
+    }
 }
 
 /// The warning for white strokes left in halftone dots since the count was `before`, in the art of
