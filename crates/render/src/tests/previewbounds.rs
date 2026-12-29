@@ -1176,21 +1176,48 @@ fn an_image_holds_the_region_of_a_reshaped_clipping_path() {
     }
 }
 
+/// A clipping layer with Minus Back draws the effect's result without its clip. An image on white ends
+/// at the front square, not at the region 200 pt to the right that a Transform effect moves the clipping
+/// path to.
+#[test]
+fn an_image_leaves_out_the_reshaped_clip_of_a_layer_with_a_pathfinder_effect() {
+    let mut d = doc();
+    let moved = effect("distort.transform", json!({"moveH": 200, "copies": 0}));
+    let members = vec![with(square(&mut d, 100.0, 100.0, 20.0), &[moved]), square(&mut d, 80.0, 80.0, 80.0)];
+    let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+    *layer.children_mut().unwrap() = members.into_iter().map(Arc::new).collect();
+    layer.set_clips(true);
+    let layer = with(layer, &[effect("pathfinder.minusBack", json!({}))]);
+    let outer = with(group(&mut d, vec![layer]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "Minus Back");
+    assert!(near(measured, Rect::new(80.0, 80.0, 160.0, 160.0), 1e-6), "{measured:?}");
+}
+
 /// The dots of a Vector Halftone with 2 pt cells reach up to 4 pt past a square when Clip to Art is off.
-/// An image on white of a group around the square, or around an instance of it, has that room.
+/// An image on white of a group around the square, or around an instance of it, has that room. Clip to Art
+/// has no outline for the dots of an effect on an instance itself, so that image has the room as well.
 #[test]
 fn an_image_holds_the_dots_of_an_unclipped_halftone() {
-    for (clip, room) in [(true, 0.0), (false, 4.0)] {
-        for placed in [false, true] {
-            let mut d = doc();
-            let halftone = effect(effects::addons::halftone::HALFTONE, json!({"frequency": 36, "clip": clip}));
-            let dots = with(square(&mut d, 100.0, 100.0, 20.0), &[halftone]);
-            let n = if placed { instance(&mut d, dots, Affine::IDENTITY) } else { dots };
-            let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-            let what = format!("clip {clip}, an instance {placed}");
-            let measured = assert_measured_as_painted(d, outer, 1e-6, &what);
-            assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 120.0).inflate(room, room), 1e-6), "{what}: {measured:?}");
-        }
+    for (holder, clip, room) in [
+        ("a square", true, 0.0),
+        ("a square", false, 4.0),
+        ("an instance of a halftoned square", true, 0.0),
+        ("an instance of a halftoned square", false, 4.0),
+        ("a halftoned instance", true, 4.0),
+        ("a halftoned instance", false, 4.0),
+    ] {
+        let mut d = doc();
+        let halftone = effect(effects::addons::halftone::HALFTONE, json!({"frequency": 36, "clip": clip}));
+        let plain = square(&mut d, 100.0, 100.0, 20.0);
+        let n = match holder {
+            "a square" => with(plain, &[halftone]),
+            "a halftoned instance" => with(instance(&mut d, plain, Affine::IDENTITY), &[halftone]),
+            _ => instance(&mut d, with(plain, &[halftone]), Affine::IDENTITY),
+        };
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        let what = format!("{holder}, clip {clip}");
+        let measured = assert_measured_as_painted(d, outer, 1e-6, &what);
+        assert!(near(measured, Rect::new(100.0, 100.0, 120.0, 120.0).inflate(room, room), 1e-6), "{what}: {measured:?}");
     }
 }
 

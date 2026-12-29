@@ -2500,10 +2500,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.in_symbol_art.get()
             && let Some(b) = self.leaf_reach(n)
         {
-            return Some(with_dot_reach(n, b));
+            return Some(with_dot_reach(self.symbols.document(), n, b));
         }
         if let Some((solids, around)) = self.solids_of(n) {
-            return Some(with_dot_reach(n, self.grown_extent(self.raster_extent(&solids)?, &around)));
+            return Some(with_dot_reach(self.symbols.document(), n, self.grown_extent(self.raster_extent(&solids)?, &around)));
         }
         // The copies of a live object that carry its raster effects are measured with them in its art.
         if vectorcraft_doc::live::is_live(n)
@@ -2518,7 +2518,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
             _ => Cow::Borrowed(ran.as_deref().unwrap_or(n).appearance.effects.as_slice()),
         };
-        Some(with_dot_reach(n, self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0))))
+        let b = self.grown_extent(self.image_extent(n)?, &raster_effects_of(&own, n.id.0));
+        Some(with_dot_reach(self.symbols.document(), n, b))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box

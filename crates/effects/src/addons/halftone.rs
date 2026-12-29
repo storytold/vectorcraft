@@ -1833,16 +1833,61 @@ pub fn split(n: &Node) -> (Node, Node) {
     (object, g)
 }
 
-/// How far the dots of `n`'s halftone can reach past the art ([`Halftone::dot_reach`]).
+/// How far the dots of `n`'s halftone can reach past the art by its settings ([`Halftone::dot_reach`]).
+/// Dots of art without an outline can reach farther ([`drawn_reach`]).
 pub fn reach(n: &Node) -> f64 {
     Halftone::of(n).map_or(0.0, |h| h.dot_reach())
 }
 
-/// `b`, the box of the art that `n`'s halftone samples, with the room its dots can take past it
-/// ([`Halftone::dot_reach`]). `b` as it is for an object without a halftone, and when the halftone
-/// makes no dots over it ([`Halftone::plan`]).
-pub fn with_dot_reach(n: &Node, b: Rect) -> Rect {
-    let reach = Halftone::of(n).filter(|h| !h.clip && h.plan(b).is_some()).map_or(0.0, |h| h.dot_reach());
+/// How far the dots of `n`'s halftone, drawn in `doc`, can reach past the art: 0 only when Clip to Art
+/// has an outline to clip them to ([`art_outline`]).
+pub fn drawn_reach(doc: &Document, n: &Node) -> f64 {
+    Halftone::of(n).filter(|h| !h.clip || lacks_outline(doc, n, h)).map_or(0.0, |h| h.unclipped_dot_reach())
+}
+
+/// At least [`drawn_reach`], without working out the outline of the art.
+pub fn most_reach(n: &Node) -> f64 {
+    Halftone::of(n).filter(|h| !h.clip || !outline::holds_area(n)).map_or(0.0, |h| h.unclipped_dot_reach())
+}
+
+/// Does the art that `h`, the halftone of `n`, samples have no outline to clip dots to, as a symbol
+/// instance has none? The white strokes, which are drawn beside the dots, do not count, except brushed
+/// ones. False when the art is nothing but white strokes, which make no dots.
+fn lacks_outline(doc: &Document, n: &Node, h: &Halftone) -> bool {
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+
+    if outline::holds_area(n) {
+        return false;
+    }
+    let rules = Rules {
+        below: true,
+        fills_clips: h.invert,
+        dot_reach: 0.0,
+        shadows: false,
+        whole: &|s| s.brush.is_none(),
+        brush_reach: &|_, _| 0.0,
+        symbol_brush_reach: |_, _, _, _, _| 0.0,
+    };
+    // Measures a brushed path as a solid stroke because pattern brushes ignore dashes.
+    let solid_brush = |path: &PathData, stroke: &StrokeLayer, _: &mut usize| {
+        stroke.brush.as_ref()?;
+        let stroke = StrokeLayer { brush: None, dash: None, ..stroke.clone() };
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        Some(vec![Node::path(NodeId(0), path.clone(), appearance)])
+    };
+    let measure = || {
+        let Unstroked { art, shape, .. } = without_white_strokes(doc, vec![split(n).0], &rules);
+        !art.is_empty() && art_outline(doc, shape.as_ref().unwrap_or(&art), &solid_brush).is_none()
+    };
+    crate::measuring_effects(|| crate::stroke::without_lobe_fallback(measure))
+}
+
+/// `b`, the box of the art that `n`'s halftone samples in `doc`, with the room its dots can take past it
+/// ([`drawn_reach`]). `b` as it is for an object without a halftone, and when the halftone makes no dots
+/// over it ([`Halftone::plan`]).
+pub fn with_dot_reach(doc: &Document, n: &Node, b: Rect) -> Rect {
+    let makes_dots = Halftone::of(n).is_some_and(|h| h.plan(b).is_some());
+    let reach = if makes_dots { drawn_reach(doc, n) } else { 0.0 };
     b.inflate(reach, reach)
 }
 
@@ -1905,6 +1950,27 @@ mod tests {
         let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         n.appearance.effects.push(Effect { id: HALFTONE.into(), params, visible: true });
         n
+    }
+
+    #[test]
+    fn a_brushed_line_in_a_dash_gap_keeps_halftone_reach_clipped() {
+        use vectorcraft_doc::{AppearanceItem, Dash, NodeKind, StrokeLayer};
+
+        let doc = Document::new(100.0, 100.0);
+        let halftone = Effect { id: HALFTONE.into(), params: json!({"clip": true}), visible: true };
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects.push(halftone.clone());
+        assert_eq!(drawn_reach(&doc, &instance), 2.0 * Halftone::of(&instance).unwrap().cell());
+
+        instance.appearance.effects.clear();
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        stroke.brush = Some("Pattern".into());
+        stroke.dash = Some(Dash { pattern: vec![5.0, 50.0], offset: 10.0, ..Dash::default() });
+        let path = shapes::line(Point::new(0.0, 20.0), Point::new(20.0, 20.0));
+        let line = Node::path(NodeId(2), path, Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() });
+        let mut group = Node::group(NodeId(3), vec![Arc::new(instance), Arc::new(line)]);
+        group.appearance.effects.push(halftone);
+        assert_eq!(drawn_reach(&doc, &group), 0.0);
     }
 
     #[test]

@@ -562,6 +562,20 @@ pub(super) fn keep_bare(path: &mut PathData, bare: &[bool]) {
     path.subpaths.retain(|_| bare.next() == Some(&true));
 }
 
+/// Does `n` show an object whose shape gives [`art_outline`] an area: a filled path that encloses one, a
+/// compound path, type or an image, itself or in its plain groups and layers? False says nothing about
+/// the outline.
+pub(super) fn holds_area(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => n.appearance.has_drawn_fill() && path.subpaths.iter().any(|sp| !is_flat(sp)),
+        NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) => true,
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            is_plain_container(n) && children.iter().any(|c| c.visible && holds_area(c))
+        }
+        _ => false,
+    }
+}
+
 /// Does any subpath of `path` enclose an area, once closed?
 fn has_area(path: &BezPath) -> bool {
     PathData::from_bezpath(path).subpaths.iter().any(|sp| !is_flat(sp))

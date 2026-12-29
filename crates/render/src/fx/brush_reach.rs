@@ -16,7 +16,7 @@ use vectorcraft_doc::{Document, Effect, StrokeLayer, SymbolOverride, TextKind, T
 use vectorcraft_text::TextLayout;
 
 use super::bounds::{
-    any_shown_symbol, apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
+    any_shown_symbol, apply, dots_reach, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art,
     painted_reach, paints, places, ran, rasterize_stage, repeat_brush_room, shown_symbol_art_holds, spread, staged_reach, stages_art,
     symbol_art_holds, symbol_counts_images, with_own_raster_reach, with_raster_reach,
 };
@@ -838,7 +838,7 @@ impl Measure<'_, '_> {
             return self.object(&art);
         }
         if effects::addons::halftone::has_halftone(n) {
-            let reach = effects::addons::halftone::reach(n);
+            let reach = dots_reach(self.symbols, n);
             return self.object(&effects::addons::halftone::split(n).0).map(|b| b.inflate(reach, reach));
         }
         if effects::has_revolve(n) || effects::has_solid(n) {
