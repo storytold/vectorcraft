@@ -56,8 +56,8 @@ pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
-    EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
-    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices,
+    DrawsMappedSymbols, EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap,
+    PAINTED_EFFECTS, SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices, set_draws_mapped_symbols,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
@@ -152,9 +152,9 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, MeshCorner,
-    MeshInks, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
-    normalize_profile_start, stroke_width_in_range, with_mesh_inks,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, CutMesh, Dash, Effect, FillLayer, LineCap, LineJoin,
+    MeshCorner, MeshInks, MeshSource, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer,
+    WidthProfile, miter_limit_in_range, normalize_profile_start, recolor_with_mesh_sources, stroke_width_in_range, with_mesh_inks, with_mesh_sources,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -661,6 +661,10 @@ pub struct Document {
     /// ([`Document::keep_inline_sizes_of`]), never saved.
     #[serde(skip)]
     kept_inline_sizes: inline::KeptInlineSizes,
+    /// The boxes that the symbols' 9-slice guides cut in a copy for output
+    /// ([`Document::keep_slice_boxes_of`]), never saved.
+    #[serde(skip)]
+    kept_slice_boxes: symbol_nine_slice::KeptSliceBoxes,
     /// Art kept elsewhere in the document's data (the art of the stored brushes, which
     /// `vectorcraft-brush` reads from [`Self::unknown`]) while it is set here, each root with the
     /// `owner` the Links panel names for it, so the stored-art lookups ([`StoredRoot::Mounted`])

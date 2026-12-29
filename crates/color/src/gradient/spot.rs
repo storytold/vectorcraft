@@ -233,7 +233,7 @@ fn mixes_from_sources(a: &GradientStop, b: &GradientStop) -> bool {
 }
 
 /// Does stop `s` print a tint of an ink with a [`GradientStop::tint_source`]?
-fn prints_source(s: &GradientStop) -> bool {
+pub(super) fn prints_source(s: &GradientStop) -> bool {
     s.tint_source().is_some() && !is_paper(&s.color)
 }
 

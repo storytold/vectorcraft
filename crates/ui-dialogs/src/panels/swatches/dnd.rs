@@ -2,7 +2,7 @@
 
 use super::{Document, Swatch, SwatchIndex};
 use std::sync::Weak;
-use vectorcraft_color::SwatchGroup;
+use vectorcraft_color::{Color, SwatchGroup};
 use vectorcraft_engine::{DocState, HistoryEntry};
 
 /// A row dragged from the list as it was when the drag started: its swatch or its colour group.
@@ -62,6 +62,9 @@ pub struct HeldRows {
     /// For each row, whether the document undoing the newest step gives back (that step's
     /// document) holds it unchanged.
     pub back: Vec<bool>,
+    /// The solid color that the grabbed swatch gave art when the drag started: a tint of its base's color, and for a
+    /// Lab spot color that the document shows in CMYK that CMYK color. `None` for the other rows.
+    pub shown: Option<Color>,
 }
 
 impl PartialEq for HeldRows {
@@ -72,6 +75,7 @@ impl PartialEq for HeldRows {
             && self.steps == other.steps
             && self.rows == other.rows
             && self.back == other.back
+            && self.shown == other.shown
     }
 }
 
