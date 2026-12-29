@@ -2064,12 +2064,19 @@ pub(super) mod tests {
             ..Default::default()
         };
         let mut renderer = vectorcraft_render::Renderer::new();
-        for path in [read, other] {
+        for path in [read, other.clone()] {
             state.path = Some(path);
             let preview = preview_image(&mut renderer, 1.0, &state).expect("the art has a preview");
             let [width, height] = preview.size;
             let color = preview.pixels[(height / 2) * width + width / 2];
             assert!(color.r() > 180 && color.g() < 50 && color.b() < 50, "path {:?}: {color:?}", state.path);
         }
+        state.read_path = None;
+        state.path = Some(other);
+        let preview = preview_image(&mut renderer, 1.0, &state).expect("the art has a preview without a read path");
+        assert!(
+            !preview.pixels.iter().any(|color| color.r() < 50 && color.g() < 50 && color.b() > 180),
+            "the preview must not use the blue picture beside the other path"
+        );
     }
 }

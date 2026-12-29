@@ -251,12 +251,23 @@ pub fn fields_of(params: &[Param], json: &Map<String, Value>) -> DialogFields {
     fields
 }
 
-/// The non-null values that [`fields_of`] leaves out, plus text matching a flag option on its own radio row.
-/// [`json_of`] would write that text as a boolean. Other values carried through by [`fields_of`] stay in the fields.
+/// The non-null values that [`fields_of`] leaves out, text matching a flag radio option that [`json_of`] would
+/// write as a boolean, and arrays on choice, radio, check box or integer rows.
 pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<String, Value> {
     let read = fields_of(params, json);
-    let is_flag_text = |key: &str, value: &Value| value.as_str().is_some_and(|id| is_flag_id(params.iter().find(|p| p.key == key), id));
-    let is_unread = |key: &str, value: &Value| !value.is_null() && (!read.contains(key) || is_flag_text(key, value));
+    let is_unread = |key: &str, value: &Value| {
+        let row = || params.iter().find(|p| p.key == key);
+        match value {
+            Value::Null => false,
+            _ if !read.contains(key) => true,
+            Value::String(id) => is_flag_id(row(), id),
+            Value::Array(_) => matches!(
+                row().map(|p| &p.kind),
+                Some(ParamKind::Choice { .. } | ParamKind::Radio { .. } | ParamKind::Bool { .. } | ParamKind::Int { .. })
+            ),
+            _ => false,
+        }
+    };
     json.iter().filter(|(key, value)| is_unread(key, value)).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
@@ -645,7 +656,7 @@ mod plugin_field_tests {
         assert_eq!(Value::Object(json_of(&params, &fields_of(&params, &json))), json!({"size": 3, "relative": false, "other": "x"}));
     }
 
-    /// [`unread_of`] reports a value the row drops or converts. A non-flag radio row carries flag-like text through.
+    /// [`unread_of`] reports a flag's text or array. A non-flag radio row carries flag-like text and booleans through.
     #[test]
     fn unread_values_are_those_of_another_type_than_their_row_takes() {
         let flag = || ParamKind::radio(vec![("true".into(), Label::from("On")), ("false".into(), Label::from("Off"))], None);
@@ -655,9 +666,14 @@ mod plugin_field_tests {
         let rows = [("size", range()), ("depth", range()), ("width", range()), ("lossless", flag()), ("relative", flag()), ("preserve", preserve)];
         let params = rows.map(|(key, kind)| Param::new(key, key, kind));
         let json = json!({"size": "bad", "depth": null, "width": 3, "lossless": "false", "relative": false, "preserve": "false", "other": "x"});
-        let Value::Object(json) = json else { panic!("an object") };
+        let Value::Object(mut json) = json else { panic!("an object") };
         assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false"}));
         assert_eq!(json_of(&params, &fields_of(&params, &json))["preserve"], "false");
+
+        json.insert("relative".into(), json!([1, 0, 0]));
+        json.insert("preserve".into(), json!(false));
+        assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false", "relative": [1, 0, 0]}));
+        assert_eq!(fields_of(&params, &json).get("preserve"), Some(&FieldValue::Bool(false)));
     }
 
     #[test]

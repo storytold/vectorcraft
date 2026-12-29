@@ -247,6 +247,45 @@ mod tests {
         assert_eq!((&changed["dxfPreset"], &changed["version"], &changed["includeImages"]), (&json!("custom"), &json!("2000"), &json!(true)));
     }
 
+    /// An option of a drawing that its row can't read stays while another option changes, although the preset sets it.
+    /// Another preset replaces it.
+    #[test]
+    fn a_drawing_option_of_the_wrong_type_stays_until_a_preset_is_picked() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"dxf": {"dxfPreset": "custom", "includeHatches": [1, 0, 0]}}));
+        show_settings(&mut panel, "dxf", &[]);
+        panel.click_role("Include Placed Images", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["dxf"]["includeHatches"], json!([1, 0, 0]));
+        panel.click_role("Preset", Role::COMBO_BOX);
+        panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["dxf"]["includeHatches"], false);
+    }
+
+    /// A preset replaces a scale and a unit of another type, and a cleared scale is 1 in the same unit.
+    #[test]
+    fn a_drawing_preset_resets_scale_and_unit_and_clearing_scale_keeps_unit() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"dxf": {"dxfPreset": "custom", "scale": "5mm", "unit": 5}}));
+        show_settings(&mut panel, "dxf", &[]);
+        panel.click_role("Preset", Role::COMBO_BOX);
+        panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
+        panel.frame();
+        let cnc = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&cnc["scale"], &cnc["unit"]), (&json!(1), &json!("Millimeters")));
+
+        set(&panel, "settings", json!({"dxf": {"dxfPreset": "custom", "scale": 5, "unit": "Inches"}}));
+        panel.frame();
+        panel.click_role("Scale", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let cleared = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&cleared["scale"], &cleared["unit"]), (&json!(1), &json!("Inches")));
+    }
+
     /// Settings a script saved with a preset alone open on the options of that preset, and a saved scale is the drawing's.
     #[test]
     fn saved_settings_of_a_drawing_open_on_their_preset_and_scale() {

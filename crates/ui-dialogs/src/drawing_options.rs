@@ -20,7 +20,7 @@ use vectorcraft_engine::cmd::fileio::dxf::preset_options;
 use super::form;
 
 /// The preset field of a drawing (the `dxfPreset` param).
-const DXF_PRESET: &str = "dxfPreset";
+pub(crate) const DXF_PRESET: &str = "dxfPreset";
 
 /// The Binary DXF field (the `binary` param), which DWG Options leave out.
 pub const DXF_BINARY: &str = "binary";
