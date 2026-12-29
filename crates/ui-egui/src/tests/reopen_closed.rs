@@ -318,7 +318,7 @@ fn closing_a_document_clears_asset_thumbnails() {
         let asset = &state.doc.assets[0];
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        let out = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
             paint_thumb(&painter, (state.uid, state.revision), &state.doc, asset, rect);
@@ -328,6 +328,7 @@ fn closing_a_document_clears_asset_thumbnails() {
                 .iter()
                 .any(|shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if out.textures_delta.set.iter().any(|(id, _)| *id == mesh.texture_id)))
         );
+        out.textures_delta.clear();
     };
     for name in ["A", "B"] {
         new_doc(&mut app, name);
