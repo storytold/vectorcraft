@@ -137,6 +137,50 @@ mod tests {
         assert_eq!(settings["pens"], pens);
     }
 
+    /// A value of another type than its row takes stays while other options change, so the export refuses it. A change
+    /// of its own row replaces it.
+    #[test]
+    fn an_option_of_the_wrong_type_stays_until_its_own_row_changes() {
+        let mut panel = export_panel();
+        panel.app().run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+        set(&panel, "settings", json!({"hpgl": {"curveTolerance": "bad"}}));
+        show_settings(&mut panel, "hpgl", &[]);
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"].clone();
+        assert_eq!((&settings["hpgl"]["insideFirst"], &settings["hpgl"]["curveTolerance"]), (&json!(true), &json!("bad")));
+        let params = json!({"formats": [{"format": "hpgl"}], "settings": settings});
+        let refusal = panel.app().run("document.exportForScreens", params).unwrap_err().to_string();
+        assert!(refusal.contains("`curveTolerance`"), "{refusal}");
+
+        // The row shows blank, so its default is an edit too.
+        panel.click_role("Curve Tolerance", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(&crate::tests::regional_text("0.1"));
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let hpgl = fields(&panel)["settings"]["hpgl"].clone();
+        assert_eq!((&hpgl["insideFirst"], hpgl["curveTolerance"].as_f64()), (&json!(true), Some(0.1)));
+    }
+
+    /// The Scale row of a drawing keeps a scale and a unit of another type when it is shown and when another option
+    /// changes.
+    #[test]
+    fn a_drawing_scale_of_the_wrong_type_stays_when_another_option_changes() {
+        let mut panel = export_panel();
+        set(&panel, "settings", json!({"dxf": {"scale": "5mm", "unit": 5}}));
+        show_settings(&mut panel, "dxf", &[]);
+        let scale = |panel: &Panel| {
+            let dxf = fields(panel)["settings"]["dxf"].clone();
+            [dxf["scale"].clone(), dxf["unit"].clone()]
+        };
+        assert_eq!(scale(&panel), [json!("5mm"), json!(5)]);
+        panel.click_role("Include Placed Images", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["settings"]["dxf"]["includeImages"], true);
+        assert_eq!(scale(&panel), [json!("5mm"), json!(5)]);
+    }
+
     /// The preset of a drawing sets its options, and an option changed shows Custom, as DXF Options do.
     #[test]
     fn the_preset_of_a_drawing_sets_its_format_settings() {

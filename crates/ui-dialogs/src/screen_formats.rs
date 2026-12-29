@@ -626,6 +626,11 @@ pub(crate) fn settings(
         _ => png_options::raster_params(id, true, None),
     };
     let mut given = form::fields_of(&params, &mine);
+    // A value its row can't read shows blank and stays until the row is edited, for the export to refuse.
+    let unread = form::unread_of(&params, &mine);
+    for key in unread.keys() {
+        given.set_mixed(key.as_str());
+    }
     if drawing {
         drawing_options::settle_dxf(&mut given);
         if drawing_options::needs_color_note(&given) {
@@ -689,6 +694,9 @@ pub(crate) fn settings(
                     {
                         *value = color.clone();
                     }
+                }
+                for (key, value) in &unread {
+                    next.entry(key.clone()).or_insert_with(|| value.clone());
                 }
                 changed = Some(next);
             }

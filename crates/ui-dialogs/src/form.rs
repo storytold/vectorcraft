@@ -243,6 +243,13 @@ pub fn fields_of(params: &[Param], json: &Map<String, Value>) -> DialogFields {
     fields
 }
 
+/// The values of `json` that [`fields_of`] leaves out, as their rows in `params` take values of another type. A
+/// `null` stands for no value and isn't one of them.
+pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<String, Value> {
+    let read = fields_of(params, json);
+    json.iter().filter(|(key, value)| !value.is_null() && !read.contains(key)).map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
 /// Shows `body` in a `Stack` as rows of a custom dialog row that edit `fields`. The stack may run its body more than
 /// once in a pass: every run edits a copy of the values as they stand here, and the copy of the run that is not a
 /// measuring run replaces them after the stack.
@@ -626,6 +633,14 @@ mod plugin_field_tests {
         let params = [Param::new("size", "Size", ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear)), Param::new("relative", "Mode", flag)];
         let Value::Object(json) = json!({"size": 3, "relative": false, "other": "x", "__effect": "e", "preview": true}) else { panic!("an object") };
         assert_eq!(Value::Object(json_of(&params, &fields_of(&params, &json))), json!({"size": 3, "relative": false, "other": "x"}));
+    }
+
+    /// [`unread_of`] gives the values of another type than their row takes, without those that read and a `null`.
+    #[test]
+    fn unread_values_are_those_of_another_type_than_their_row_takes() {
+        let params = ["size", "depth", "width"].map(|key| Param::new(key, key, ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear)));
+        let Value::Object(json) = json!({"size": "bad", "depth": null, "width": 3, "other": "x"}) else { panic!("an object") };
+        assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad"}));
     }
 
     #[test]
