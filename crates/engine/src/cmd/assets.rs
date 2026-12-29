@@ -699,6 +699,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         return Ok(json!({ "assets": [] }));
     }
     let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let crops = OutputCrops::of(d, &nodes);
     let rows: Vec<Value> = d
         .assets

@@ -941,6 +941,25 @@ fn a_canvas_at_rest_is_told_when_the_pause_of_a_file_it_shows_ends() {
     }
 }
 
+/// A bitmap that shows a file whose read is paused is made again after a pause, also when no pause that
+/// began before is left, as when the bitmap stays because its own file can't be parsed.
+#[test]
+fn a_bitmap_with_a_paused_file_waits_for_a_pause_of_its_own_when_none_is_left() {
+    let _serial = serial();
+    placed_document::end_pauses();
+    placed_document::end_due_pauses();
+    assert_eq!(placed_document::next_pause_end(), None);
+
+    placed_document::wait_with_bitmap("waits-kept-bitmap");
+    assert!(placed_document::next_pause_end().is_some(), "a pause begins");
+    let from = placed_document::generation();
+    placed_document::end_pauses();
+    placed_document::end_due_pauses();
+    let told = placed_document::made_between(from, placed_document::generation()).expect("what was made");
+    assert!(told.contains("waits-kept-bitmap"), "the canvas is told to redraw");
+    assert_eq!(placed_document::next_pause_end(), None, "told once");
+}
+
 /// A bitmap keeps showing the preview during a failed read's pause and shows the file's art
 /// after a successful retry at the same zoom.
 #[test]

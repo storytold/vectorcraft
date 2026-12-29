@@ -7982,6 +7982,20 @@ pub(crate) mod tests {
         assert!(!may_read("/art/resources-denied.vectorcraft"));
     }
 
+    /// Only a caller that may read the path of a missing file is told that it could not be read.
+    #[test]
+    fn a_caller_without_access_to_a_missing_file_is_not_told_of_it() {
+        set_read_check(test_read_check);
+        let p = PlacedDocument { link: LinkInfo::new("/art/missing-access.vectorcraft"), ..placed("missing-access") };
+        assert!(!could_not_be_read(&p), "nothing has tried it");
+        note_unreadable(&p.key, &p.link.path);
+        assert!(could_not_be_read(&p));
+        TEST_READ_ALLOWED.set(false);
+        assert!(!could_not_be_read(&p), "without access");
+        TEST_READ_ALLOWED.set(true);
+        assert!(could_not_be_read(&p), "with access again");
+    }
+
     #[test]
     fn placement_index_does_not_keep_document_roots_or_mounted_reads_alive() {
         let host = Document::new(100.0, 100.0);

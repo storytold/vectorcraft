@@ -426,6 +426,7 @@ pub fn with_png_export_warnings<R>(
 ) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
@@ -2457,13 +2458,21 @@ pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> Flatten
     (flat, report.svg_previews, lost, report.blends_lost)
 }
 
+/// Whether the layers of `doc`, or the symbols and pattern tiles of it and of its placed files, hold
+/// raster effects that `which` turns into images ([`needs`]).
+fn document_needs(doc: &Document, which: Which) -> bool {
+    let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
+    let definitions = |d: &Document| d.symbols.iter().any(|s| needs_shown(&s.art, which)) || d.patterns.iter().any(|p| any(&p.art));
+    any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted))
+}
+
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let which = report.which;
-    let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
+    if !document_needs(doc, which) {
         return None;
     }
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
@@ -2721,7 +2730,7 @@ mod tests {
     }
 
     /// The Rasterize image of a symbol in a placed file is made before the Transform effect after it and
-    /// turned with it, also when no art of the document itself has such effects.
+    /// turned with it, also when the document itself has no such object or no raster effect at all.
     #[test]
     fn a_placed_files_symbol_is_an_image_before_its_transform_turns_it() {
         use std::sync::Arc;
@@ -2755,23 +2764,26 @@ mod tests {
         d.images.insert(p.key.clone(), blob);
         let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
         d.insert(Some(d.layers[0].id), 0, placed).unwrap();
-        // Its shadow is the one raster effect of the document itself, and no Transform effect moves it.
+        // No Transform effect moves the shadow.
+        let mut with_shadow = d.clone();
         let mut shadowed = square(5);
-        shadowed.id = d.alloc_id();
+        shadowed.id = with_shadow.alloc_id();
         shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({})));
-        d.insert(Some(d.layers[0].id), 0, shadowed).unwrap();
+        with_shadow.insert(Some(with_shadow.layers[0].id), 0, shadowed).unwrap();
 
-        let flat = super::flatten_raster_effects(&d).unwrap();
-        let mut turned = vec![];
-        for symbol in &flat.symbols {
-            symbol.art.walk(&mut |n| {
-                if let NodeKind::Image(im) = &n.kind {
-                    let [a, b, ..] = im.xf.as_coeffs();
-                    turned.push(b.abs() > 0.5 && a.abs() < 1e-6);
-                }
-            });
+        for (case, d) in [("no raster effect of its own", d), ("a shadow of its own", with_shadow)] {
+            let flat = super::flatten_raster_effects(&d).expect(case);
+            let mut turned = vec![];
+            for symbol in &flat.symbols {
+                symbol.art.walk(&mut |n| {
+                    if let NodeKind::Image(im) = &n.kind {
+                        let [a, b, ..] = im.xf.as_coeffs();
+                        turned.push(b.abs() > 0.5 && a.abs() < 1e-6);
+                    }
+                });
+            }
+            assert_eq!(turned, [true], "{case}: one image, placed by the turn");
         }
-        assert_eq!(turned, [true], "one image, placed by the turn");
     }
 
     /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.

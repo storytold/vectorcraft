@@ -675,13 +675,16 @@ fn wait_for_file(host: String, key: &NestedKey) {
 
 /// Have `host` drawn again once the first of the pauses begun so far ends, when its bitmap, made with
 /// `inputs`, shows a file whose read is paused: the bitmap is out of date then ([`pauses_ended`]), and is
-/// made again. The pauses that end within [`PAUSES_TOGETHER`] of the first count as one.
+/// made again. The pauses that end within [`PAUSES_TOGETHER`] of the first count as one. When none is
+/// left, a pause begins here: a bitmap that stays because its own file can't be parsed, or may not be
+/// read, begins none itself ([`Bitmaps::keep_drawn`]).
 fn wait_for_pauses(host: &str, inputs: Option<Inputs>) {
-    if inputs.is_none_or(|inputs| inputs.ended_pauses.is_none()) {
-        return;
-    }
+    let Some(shown) = inputs.and_then(|inputs| inputs.ended_pauses) else { return };
     let mut nested = lock(&NESTED);
-    let NestedReads { pauses, waiting, .. } = &mut *nested;
+    let NestedReads { pauses, waiting, ended, .. } = &mut *nested;
+    if pauses.is_empty() && shown == *ended {
+        pauses.push_back(crate::clock::now().saturating_add(NESTED_READS_PAUSE));
+    }
     let Some(first) = pauses.front().copied() else { return };
     let together = first.saturating_add(PAUSES_TOGETHER);
     let end = pauses.iter().copied().take_while(|end| *end <= together).last().unwrap_or(first);
@@ -837,6 +840,13 @@ pub(crate) fn end_pauses() {
     });
     nested.pauses.iter_mut().for_each(|end| *end = 0);
     nested.waiting.values_mut().for_each(|end| *end = 0);
+}
+
+/// [`wait_for_pauses`] for a bitmap of `host` made now that shows a file whose read is paused.
+#[cfg(test)]
+pub(crate) fn wait_with_bitmap(host: &str) {
+    let ended_pauses = Some(pauses_ended());
+    wait_for_pauses(host, Some(Inputs { ended_pauses, ..Inputs::default() }));
 }
 
 /// Have a canvas frame that draws `depth` placed documents deep ask for `p`'s file (`blob`) for an
