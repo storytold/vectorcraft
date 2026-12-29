@@ -1939,23 +1939,22 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         };
         let line = self.agg(t.line);
         self.acc.feature(feature, line);
-        self.acc.directive(name, d.value, t.line, d.form, self.file);
+        let value = d.value.text;
+        self.acc.directive(name, value, t.line, d.form, self.file);
         // In the order a run looks: the text of the line, an engine line's place, then the value.
         let place = if matches!(name, "targetengine" | "engine") { self.engine_line_problem() } else { None };
-        let code = match directives::run_value(d.raw) {
-            Some((value, quote)) => place.or_else(|| directives::refused(name, value, quote).then_some(report::REFUSED_DIRECTIVE)),
-            None => Some(report::REFUSED_DIRECTIVE),
-        };
+        let refused = Some(report::REFUSED_DIRECTIVE);
+        let code = if d.value.unreadable() { refused } else { place.or_else(|| refused.filter(|_| d.value.refused(name))) };
         if let Some(code) = code {
             self.acc.problem(code, Some(t.line), self.file, Some(t.text.trim()));
         }
         self.code_seen |= name == "include";
         match name {
-            "target" => self.acc.target(d.value, t.line, self.file),
+            "target" => self.acc.target(value, t.line, self.file),
             "include" if self.includes.len() < self.acc.limits.entries => {
-                self.includes.push(IncludeRef { value: d.value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
+                self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
-            "includepath" => self.paths = directives::include_paths(d.value).into(),
+            "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
         }
     }

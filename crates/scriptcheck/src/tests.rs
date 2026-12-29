@@ -309,14 +309,7 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
     assert_eq!((r.targets[1].app.as_str(), r.targets[1].instance.as_deref(), r.targets[1].version.as_deref()), ("second", None, None));
     let includes: Vec<_> = r.includes.iter().map(|i| (i.value.as_str(), i.line, i.status)).collect();
     assert_eq!(includes, [("lib/a.jsxinc", 3, IncludeStatus::NotRead)]);
-    assert_eq!(
-        problems(&r),
-        [
-            ("refusedDirective", Some(3), Some("#include 'lib/a.jsxinc'; // helpers")),
-            ("unknownDirective", Some(8), Some("#pragma")),
-            ("unknownDirective", Some(9), Some("#!")),
-        ]
-    );
+    assert_eq!(problems(&r), [("unknownDirective", Some(8), Some("#pragma")), ("unknownDirective", Some(9), Some("#!"))]);
     assert_eq!(r.needs, [Need::Language], "VectorCraft runs #targetengine");
 }
 
@@ -328,15 +321,15 @@ fn directive_values_a_run_does_not_take_are_problems() {
         "#targetengine 9a",
         "#targetengine a b",
         "#targetengine größe",
-        "#targetengine session;",
-        "//@targetengine session // the shared one",
+        "#targetengine session//the shared one",
         "#targetengine \"a\"b\"",
+        "//@targetengine 'a'; b // c",
         "#targetengine \"a\u{1}b\"",
         "#targetengine \"\"",
         "#engine 9a",
         "#engine \"my lib\"",
         "#engine \\u0061",
-        "#engine library;",
+        "#engine ;",
         "#strict",
         "#strict maybe",
         "#include",
@@ -355,16 +348,48 @@ fn directive_values_a_run_does_not_take_are_problems() {
         "#targetengine _a1",
         "#targetengine 'my lib;'",
         "#targetengine \"größe\"",
+        "#targetengine session;",
+        "//@targetengine session // the shared one",
         "#engine größe",
         "//@engine \"$lib\"",
+        "#engine 'library' ; /* shared */ /* by all */; // runs",
         "#strict 'OFF'",
+        "#strict on;// checks",
         "#includepath",
         "#target acme; // the app",
         &format!("#targetengine {fits}"),
         &format!("#target {}", "a".repeat(4096)),
+        &format!("#target \"{}\"; // the app", "a".repeat(4096)),
     ] {
         assert_eq!(problems(&report(&format!("{line}\nvar a = 1;\n"))), [], "{line}");
     }
+}
+
+#[test]
+fn a_directive_value_ends_at_its_quote_or_before_the_comment_after_it() {
+    for (rest, want) in [
+        ("'a.jsxinc';", "a.jsxinc"),
+        ("\"a // b;.jsxinc\" // c", "a // b;.jsxinc"),
+        ("'a.jsxinc' and 'more'", "a.jsxinc"),
+        ("a.jsxinc ; // c", "a.jsxinc"),
+        ("a.jsxinc; ;  ", "a.jsxinc"),
+        ("a.jsxinc;/* c */", "a.jsxinc"),
+        ("a.jsxinc /* c */; /* d */ // e", "a.jsxinc"),
+        ("a.jsxinc /* c *//* d */// e", "a.jsxinc"),
+        ("a /* // c */ b.jsxinc // d", "a /* // c */ b.jsxinc"),
+        ("a.jsxinc /* c // d", "a.jsxinc /* c // d"),
+        ("my lib//a.jsxinc", "my lib//a.jsxinc"),
+        ("//host/a.jsxinc", "//host/a.jsxinc"),
+    ] {
+        let r = report(&format!("#include {rest}\n"));
+        let includes: Vec<_> = r.includes.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(includes, [want], "{rest}");
+        assert_eq!(problems(&r), [], "{rest}");
+    }
+    let r = report("#script Release /* beta */ Candidate // label\n#target // b\n");
+    let values: Vec<_> = r.directives.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(values, ["Release /* beta */ Candidate", "// b"]);
+    assert_eq!(problems(&r), []);
 }
 
 #[test]
@@ -3683,6 +3708,25 @@ fn files_that_include_each_other_are_cycles_wherever_they_were_found() {
         ]
     );
     assert_eq!(m.asked, ["a.jsxinc", "b.jsxinc"], "each file is read once");
+}
+
+/// The folders are those a run looks in: without the comment after them, and with quotes inside the
+/// value kept.
+#[test]
+fn an_include_path_line_names_folders_as_a_run_reads_them() {
+    let mut m = mem(&[("lib/a.jsxinc", "1;\n")]);
+    let r = check("main.jsx", b"#includepath \"'none';lib\"; // folders\n#include a.jsxinc; // a\n", Some(&mut m), &Limits::default());
+    assert_eq!(includes(&r), [("a.jsxinc", 2, None, IncludeStatus::Checked, Some("lib/a.jsxinc"))]);
+    assert_eq!(m.asked, ["a.jsxinc", "'none'/a.jsxinc", "lib/a.jsxinc"]);
+}
+
+#[test]
+fn an_empty_include_name_does_not_probe_the_include_path() {
+    let mut m = mem(&[]);
+    let r = check("main.jsx", b"#includepath lib\n#include\n", Some(&mut m), &Limits::default());
+    assert!(m.asked.is_empty(), "{:?}", m.asked);
+    assert_eq!(includes(&r), [("", 2, None, IncludeStatus::Missing, None)]);
+    assert_eq!(problems(&r), [("refusedDirective", Some(2), Some("#include"))]);
 }
 
 #[test]
