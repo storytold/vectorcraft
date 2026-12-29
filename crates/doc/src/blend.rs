@@ -2479,6 +2479,11 @@ const ANCHOR_STATION_TOL: f64 = 1e-5;
 /// and lose that anchor.
 const STATION_MERGE: f64 = 2.0 * ANCHOR_STATION_TOL * (1.0 - 1e-12);
 
+/// Refined stations dedup at the FULL merge width, not [`STATION_MERGE`]: two stations closer
+/// than twice the snap tolerance can both land within the snap radius of one anchor, which would
+/// make `align_anchors` emit a duplicate. Clustering keeps the inward margin; refinement must not.
+const REFINE_DEDUP: f64 = 2.0 * ANCHOR_STATION_TOL;
+
 /// The fractions along two open contours where both need an anchor: the union of their own, clustered
 /// so a cluster never holds two anchors of the same key; `None` where either contour has no length
 /// or no safe station list exists.
@@ -2638,13 +2643,13 @@ fn refine_stations(a: &SubPath, b: &SubPath, mut stations: Vec<f64>) -> Vec<f64>
         }
         added.retain(|&m| m > ANCHOR_STATION_TOL && m < 1.0 - ANCHOR_STATION_TOL);
         added.sort_by(f64::total_cmp);
-        added.dedup_by(|x, y| (*x - *y).abs() <= STATION_MERGE);
+        added.dedup_by(|x, y| (*x - *y).abs() <= REFINE_DEDUP);
         if added.is_empty() || stations.len() + added.len() > limit {
             break;
         }
         stations.extend(added);
         stations.sort_by(f64::total_cmp);
-        stations.dedup_by(|x, y| (*x - *y).abs() <= STATION_MERGE);
+        stations.dedup_by(|x, y| (*x - *y).abs() <= REFINE_DEDUP);
     }
     stations
 }
