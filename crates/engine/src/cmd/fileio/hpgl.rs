@@ -4,7 +4,7 @@
 
 use craft_geom::Rect;
 use serde_json::Value;
-use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MAX_PENS, TOLERANCE_RANGE};
+use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MANY_COLORS, MAX_PENS, TOLERANCE_RANGE};
 use vectorcraft_cad::hpgl::{HpglOptions, Origin, ReadError, Version};
 use vectorcraft_doc::Document;
 
@@ -97,6 +97,11 @@ fn parse(p: &Value) -> Result<HpglOptions> {
     Ok(o)
 }
 
+/// Check the HP-GL options in `p` alone, without a document ([`check`] checks the artboards too).
+pub(super) fn check_options(p: &Value) -> Result<()> {
+    parse(p).map(drop)
+}
+
 /// A `#rrggbb` color.
 fn hex(v: &Value) -> Option<[u8; 3]> {
     let s = v.as_str()?.strip_prefix('#').filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
@@ -118,20 +123,23 @@ pub fn check(doc: &Document, p: &Value) -> std::result::Result<(), String> {
 /// uses: pen 1's color first, as `#rrggbb` colors. Empty when nothing is plotted; an error when
 /// the options or the artboard choice are refused.
 pub fn automatic_pens(doc: &Document, p: &Value) -> std::result::Result<Vec<String>, String> {
-    let run = || -> Result<Vec<[u8; 3]>> {
-        let mut q = p.clone();
-        if let Some(o) = q.as_object_mut() {
-            o.remove("pens");
-        }
-        // The order the paths are drawn in doesn't change which pen a color gets.
-        let opts = HpglOptions { sort: false, inside_first: false, ..parse(&q)? };
-        with_plotted(doc, &q, |doc, regions| {
-            let plots = vectorcraft_cad::hpgl::export_regions(doc, &opts, &regions).map_err(|e| bad(C, e))?;
-            Ok(plots.first().map(|o| o.pens.clone()).unwrap_or_default())
-        })
-    };
-    let pens = run().map_err(|e| e.to_string())?;
-    Ok(pens.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect())
+    used_pens(doc, p).map(|(pens, _)| pens).map_err(|e| e.to_string())
+}
+
+/// [`automatic_pens`], and whether the art has more colors than a plot has pens.
+pub(super) fn used_pens(doc: &Document, p: &Value) -> Result<(Vec<String>, bool)> {
+    let mut q = p.clone();
+    if let Some(o) = q.as_object_mut() {
+        o.remove("pens");
+    }
+    // The order the paths are drawn in doesn't change which pen a color gets.
+    let opts = HpglOptions { sort: false, inside_first: false, ..parse(&q)? };
+    with_plotted(doc, &q, |doc, regions| {
+        let plots = vectorcraft_cad::hpgl::export_regions(doc, &opts, &regions).map_err(|e| bad(C, e))?;
+        let many = plots.iter().any(|plot| plot.warnings.iter().any(|w| w == MANY_COLORS));
+        let pens = plots.first().map(|plot| plot.pens.as_slice()).unwrap_or_default();
+        Ok((pens.iter().map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")).collect(), many))
+    })
 }
 
 /// Run `f` on the document an export of `doc` with `p` plots and the regions of its plots: with

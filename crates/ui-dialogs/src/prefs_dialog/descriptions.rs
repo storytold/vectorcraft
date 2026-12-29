@@ -47,7 +47,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
-        "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
+        "Includes strokes and visible effects such as shadows, glows and blurs when measuring objects for size, position and alignment. Text measured by glyph bounds excludes raster effects.",
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
@@ -289,6 +289,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "cmdDragScalesHandles",
         "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
+    ),
+    (
+        "arrowKeysMoveHandles",
+        "The arrow keys move direction handles picked with the Direct Selection or Shared Points tool by the Keyboard Increment. Shift moves ten times as far and Cmd/Ctrl moves a tenth as far. With this preference off, with no handle picked, or with Alt/Option held, the arrow keys work on the selection.",
     ),
     (
         "altDragKeepsCopy",

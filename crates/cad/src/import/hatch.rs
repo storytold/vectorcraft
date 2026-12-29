@@ -62,9 +62,21 @@ impl Budget {
         Self { pieces: chunks.count(MAX_TOTAL_PIECES), work: chunks.count(MAX_TOTAL_WORK), stopped: None }
     }
 
+    /// How many dashes and dots the hatches of a drawing read in `chunks` made so far.
+    pub fn pieces_made(&self, chunks: Chunks) -> usize {
+        chunks.count(MAX_TOTAL_PIECES).saturating_sub(self.pieces)
+    }
+
     /// Whether the hatches made more dashes so far than one chunk of a drawing may.
     pub fn past_one_chunk(&self, chunks: Chunks) -> bool {
-        chunks.count(MAX_TOTAL_PIECES).saturating_sub(self.pieces) > MAX_TOTAL_PIECES
+        self.pieces_made(chunks) > MAX_TOTAL_PIECES
+    }
+
+    /// Leaves what one chunk has left after the pieces and the work that a drawing read in `chunks` took.
+    pub fn keep_to_one_chunk(&mut self, chunks: Chunks) {
+        let work_done = chunks.count(MAX_TOTAL_WORK).saturating_sub(self.work);
+        self.pieces = MAX_TOTAL_PIECES.saturating_sub(self.pieces_made(chunks));
+        self.work = MAX_TOTAL_WORK.saturating_sub(work_done);
     }
 
     fn piece(&mut self, pieces: &mut usize) -> Result<(), NoPattern> {

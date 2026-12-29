@@ -318,6 +318,10 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Arrow Keys Move Selected Handles: on, an arrow key nudges the
+    /// direction handles picked with Direct Selection or Shared Points. Off (the default), it
+    /// moves the selected anchors or objects.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
     /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
     /// default), Alt at the release of the button decides between a copy and a move.
@@ -1289,6 +1293,7 @@ impl Default for Prefs {
             reshape_keeps_handle_angles: false,
             reshape_bends_near_pointer: false,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
             reflect_drag_draws_axis: false,
             anchor_size: 3,

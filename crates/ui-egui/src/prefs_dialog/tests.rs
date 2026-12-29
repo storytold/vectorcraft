@@ -2842,6 +2842,48 @@ fn apply_a_folder_automation_typed(person_tabs: bool) {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A folder that automation gave stays confined while the person leaves it alone. Once the person picks a folder in the
+/// row, also the same one, the row is theirs until automation sets it again.
+#[test]
+fn a_folder_the_person_picks_after_automation_gave_it_is_theirs() {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let base = temp_folder("given-then-picked");
+    let [root, given, other] = ["root", "given", "other"].map(|name| base.join(name));
+    for dir in [&root, &given, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let (given, other) = (text(&given), text(&other));
+    let key = "templatesFolder";
+    for picks in [vec![], vec![given.as_str()], vec![other.as_str(), given.as_str()]] {
+        let (a, picker) = with_picker("File Handling");
+        let mut a = a.with_automation_roots(AutomationRoots::new(&[&root], &[&root]).unwrap());
+        let before = a.session.prefs.to_json()[key].clone();
+        let give = |a: &mut VectorcraftApp| {
+            a.ui.answering_control = true;
+            set_field(a, key, json!(given)).unwrap();
+            a.ui.answering_control = false;
+        };
+        give(&mut a);
+        let (browse, _) = folder_row(&mut a, key, "Templates Folder");
+        for pick in picks.iter().copied() {
+            act(&mut a, browse, egui::accesskit::Action::Click);
+            picker.answer(&[pick]);
+            settled_tree(&mut a);
+        }
+        assert_eq!(field(&a, key), json!(given), "{picks:?}");
+        let (apply, _) = the_control(&mut a, "Apply", egui::accesskit::Role::Button);
+        act(&mut a, apply, egui::accesskit::Action::Click);
+        let saved = a.session.prefs.to_json()[key].clone();
+        assert_eq!(saved, if picks.is_empty() { before } else { json!(given) }, "{picks:?}");
+
+        give(&mut a);
+        assert!(a.prefs.as_ref().unwrap().given_folders[key].contains(&given), "{picks:?}: automation set the row again");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
 #[test]
 fn restoring_the_saved_folder_skips_prefs_set() {

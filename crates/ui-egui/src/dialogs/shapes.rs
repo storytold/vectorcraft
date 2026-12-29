@@ -236,7 +236,6 @@ fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_o
             "length": size("length", 100.0),
             "angle": size("angle", 0.0),
             "fillLine": flag("fillLine", false),
-            "join": flag("join", false),
         }),
         "spiral" => json!({
             "radius": 50.0,
@@ -252,7 +251,6 @@ fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_o
             "baseAlong": kept("baseAlong", json!("x")),
             "slope": kept("slope", json!(50)),
             "fillArc": flag("fillArc", false),
-            "join": flag("join", false),
         }),
         // The grids: the tool's stored options (Default Size, Reference Point, divider counts and skews, switches).
         "rectangularGrid" | "polarGrid" => {
@@ -266,6 +264,10 @@ fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_o
     };
     let mut values = object(values).unwrap_or_default();
     values.retain(|_, value| !value.is_null());
+    // A click's dialog has no row for the switch, and OK would set the tool's back to the value kept here.
+    if tool_options && matches!(kind, "lineSegment" | "arc") {
+        values.insert("join".into(), json!(flag("join", false)));
+    }
     values
 }
 
@@ -1189,6 +1191,25 @@ mod tests {
         app.run("prefs.set", json!({"key": "constrainAngle", "value": 270})).unwrap();
         settle(&mut app, &mut fx);
         assert!(!announces(&fx), "the same line is not announced");
+    }
+
+    /// A click's Line Segment and Arc dialogs have no Join to Open Path Ends switch: OK leaves the option as it
+    /// was set while the dialog was open. Tool Options have it.
+    #[test]
+    fn a_click_dialog_leaves_the_join_option_alone() {
+        for kind in ["lineSegment", "arc"] {
+            let (mut app, mut fx) = shown();
+            app.run("tool.select", json!({"tool": kind})).unwrap();
+            super::super::open_tool_dialog(&mut app, kind, json!({"x": 40.0, "y": 60.0}));
+            assert_eq!(open_fields(&app, kind).bool("join"), None, "{kind}");
+            app.run("tool.setOption", json!({"key": "join", "value": true})).unwrap();
+            press_ok(&mut app, &mut fx, kind);
+            assert!(!is_open(&app, kind), "{kind}");
+            assert_eq!(drawn(&app), 1, "{kind}: OK drew it");
+            assert_eq!(app.session.tool_options_of(kind)["join"], json!(true), "{kind}");
+            open_options(&mut app, kind).unwrap();
+            assert_eq!(open_fields(&app, kind).bool("join"), Some(true), "{kind}");
+        }
     }
 
     /// The Rounded Rectangle click dialog opens on General › Corner Radius, and OK makes the radius

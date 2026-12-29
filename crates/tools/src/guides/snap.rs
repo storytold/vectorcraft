@@ -199,7 +199,7 @@ impl PointSnap {
     }
 
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
-    /// guide objects while they are hidden (the ruler guides also while locked).
+    /// guide objects while they are hidden.
     fn shown(&self, cx: &ToolContext) -> Option<(&Targets, f64)> {
         if !cx.smart_guides && !cx.snap_to_point {
             return None;
@@ -766,7 +766,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 12],
+    view: [bool; 11],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -790,7 +790,6 @@ impl SnapKey {
                 cx.snap_to_grid,
                 cx.snap_to_grid && cx.force_snap_to_grid,
                 cx.grid_overrides_snap_targets(),
-                cx.guides,
                 cx.guides_visible,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
@@ -814,7 +813,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 12],
+    view: [bool; 11],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -1099,10 +1098,10 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
 }
 
 /// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, also to the
-/// visible object under the pointer when it is locked, else to the ruler guides (shown, with Lock
-/// Guides off; one locked on its own counts) and, with Smart Guides on, to the path segments of the
-/// same objects and the middles of the sides of their boxes. An anchor, a corner or a centre in
-/// reach wins, then a crossing, then the middle of a segment or side, then a path.
+/// visible object under the pointer when it is locked, else to the ruler guides (shown, locked or
+/// not) and, with Smart Guides on, to the path segments of the same objects and the middles of the
+/// sides of their boxes. An anchor, a corner or a centre in reach wins, then a crossing, then the
+/// middle of a segment or side, then a path.
 pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, true, cx.smart_guides, |t| t.with_rulers(cx))
 }

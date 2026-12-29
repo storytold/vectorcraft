@@ -47,6 +47,7 @@ pub mod control;
 pub mod corners;
 pub mod curvature_circle_options;
 pub mod doc_windows;
+pub mod drawing_options;
 pub mod duotone;
 pub mod edit_selection;
 pub mod edit_views;

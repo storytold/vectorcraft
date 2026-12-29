@@ -146,6 +146,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "reshapeKeepsHandleAngles",
                     "reshapeBendsNearPointer",
                     "cmdDragScalesHandles",
+                    "arrowKeysMoveHandles",
                     "altDragKeepsCopy",
                     "reflectDragDrawsAxis",
                     "selectSameTintPercent",

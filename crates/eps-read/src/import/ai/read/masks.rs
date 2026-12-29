@@ -278,7 +278,7 @@ impl Reader<'_> {
     fn mask_type_paint(&mut self, mask: &mut Node) -> Result<TypePaint, String> {
         let mut paint = self.type_paint_of(mask)?;
         if matches!(mask.kind, NodeKind::Text(_)) {
-            let gs = GState { hidden: !mask.visible, locked: mask.locked, ..self.gs.clone() };
+            let gs = GState { hidden: !mask.visible, locked: mask.locked, lock_origin: self.lock_origins.origin(mask.id), ..self.gs.clone() };
             let hidden = self.hidden_ids.contains(&mask.id);
             let own = self.own_states.get(&mask.id).copied();
             self.take_type_paint(Some(mask), None, &mut paint, &gs, hidden)?;
@@ -535,6 +535,23 @@ mod tests {
         let shared = mask();
         assert_eq!(copy_weight(&group(vec![masked(1, &shared), masked(2, &shared)]), 1), 9);
         assert_eq!(copy_weight(&group(vec![masked(1, &mask()), masked(2, &mask())]), 1), 9);
+    }
+
+    /// The names copied with text in opacity-mask art contribute to its copy weight.
+    #[test]
+    fn names_in_the_text_of_an_opacity_mask_count_toward_its_copy_weight() {
+        let mask = |postscript: &str, name: &str| {
+            let style = vectorcraft_doc::CharStyle { font_postscript: Some(postscript.into()), ..Default::default() };
+            let text = TextObject::point(kurbo::Point::ZERO, "A", style);
+            let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+            n.name = Some(name.into());
+            let mut masked = Node::path(NodeId(1), PathData::default(), Default::default());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+            masked
+        };
+        let plain = copy_weight(&mask("Font", "Text"), 1);
+        assert!(copy_weight(&mask(&"FamilyFace".repeat(20), "Text"), 1) > plain);
+        assert!(copy_weight(&mask("Font", &"Text in a mask ".repeat(20)), 1) > plain);
     }
 
     /// A gradient mesh counts with its points, in the art and in its opacity masks' art.
