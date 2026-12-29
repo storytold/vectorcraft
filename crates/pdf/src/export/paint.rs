@@ -2400,10 +2400,15 @@ impl Exporter<'_> {
     ) -> Option<krilla::image::Image> {
         use vectorcraft_color::cms::Model;
         let shown = self.shown_gradient_paint(g);
+        let freeform = g.gradient.kind == GradientKind::Freeform;
+        let grays = if freeform && g.has_freeform_points() {
+            g.freeform_on(bounds).points.iter().all(|p| matches!(p.color, Color::Gray { .. }))
+        } else {
+            only_grays(&shown.gradient)
+        };
         let shown = self.ink_gradient(&shown);
         // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
         let own = if self.plain_rgb { Cow::Borrowed(&*shown) } else { self.ink_gradient(g) };
-        let freeform = g.gradient.kind == GradientKind::Freeform;
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         let spot_knocks_out = spot && self.keeps_inks_below();
         let overprints = !spot_knocks_out && self.image_keeps_inks_below();
@@ -2463,7 +2468,7 @@ impl Exporter<'_> {
                     inks.extend([q(c), q(m), q(y), q(k)]);
                     alpha.push(q(a));
                 }
-                self.ink_image(inks, alpha, (cols, rows), colors)
+                self.ink_image(inks, alpha, (cols, rows), (colors, grays))
             }
             (_, Some((pixels, colors))) => {
                 let (mut inks, mut alpha) = (Vec::new(), Vec::new());
@@ -2471,7 +2476,7 @@ impl Exporter<'_> {
                     inks.extend([c, m, y, k]);
                     alpha.push(a);
                 }
-                self.ink_image(inks, alpha, (cols, rows), &colors)
+                self.ink_image(inks, alpha, (cols, rows), (&colors, grays))
             }
             _ => {
                 self.warn_gradient_knocks_out();
@@ -2493,10 +2498,14 @@ impl Exporter<'_> {
     /// ([`crate::images::from_inks`]), as the Output settings convert them. Drawn where it overprints
     /// it uses the destination inks put down by its visible pixels and its drawn stop or point
     /// `colors` treated as opaque ([`process_image`]). An inkless image that covers earlier art
-    /// sets every plate. In PDF/A or when converted to RGB it knocks out, with a warning.
-    fn ink_image(&mut self, inks: Vec<u8>, alpha: Vec<u8>, (cols, rows): (u16, u16), colors: &[u8]) -> Option<krilla::image::Image> {
+    /// sets every plate. In PDF/A or when converted to RGB it knocks out, with a warning. With `grays`,
+    /// the gradient has colors of the Gray model only: its black ink stays as it is in another CMYK
+    /// profile, as that of a gray fill does.
+    fn ink_image(&mut self, inks: Vec<u8>, alpha: Vec<u8>, (cols, rows): (u16, u16), (colors, grays): (&[u8], bool)) -> Option<krilla::image::Image> {
         let (out, interpolate) = (self.out.clone(), self.interpolate);
+        let black_alone = grays && inks.as_chunks::<4>().0.iter().all(|[c, m, y, _]| [*c, *m, *y] == [0; 3]);
         let convert = if self.convert { out.cmyk_pixels() } else { None };
+        let convert = convert.filter(|pixels| !(black_alone && pixels.keeps_inks()));
         let (width, height) = (u32::from(cols), u32::from(rows));
         if !self.image_keeps_inks_below() {
             if convert.is_some_and(|pixels| !pixels.keeps_inks()) || printed_inks(&inks, &alpha).contains(&false) {

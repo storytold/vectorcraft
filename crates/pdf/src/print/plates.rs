@@ -704,9 +704,9 @@ pub(super) struct Separator<'a> {
     pub image_warning: std::cell::Cell<Option<&'static str>>,
     /// The plates are written as PostScript, which has no blending modes.
     postscript: bool,
-    /// The patterns that only overprinting fills and strokes use, on PostScript plates
-    /// ([`super::tiles::overprinting_tiles`]).
-    pub overprinting_tiles: BTreeSet<String>,
+    /// The copies of patterns that only overprinting fills and strokes use, and of the placed files in
+    /// their tiles, on PostScript plates ([`super::tiles::overprinting_tiles`]).
+    pub(super) overprinting_tiles: Arc<super::tiles::OverprintingTiles>,
 }
 
 /// Finds the colorized images that separations hide on every plate they print.
@@ -787,7 +787,7 @@ impl<'a> Separator<'a> {
             cmyk_images,
             image_warning: Default::default(),
             postscript,
-            overprinting_tiles: BTreeSet::new(),
+            overprinting_tiles: Default::default(),
         }
     }
 
@@ -802,8 +802,10 @@ impl<'a> Separator<'a> {
         let spot = spot_plate(&plate);
         let made = if self.postscript {
             let policy = discard_white.clone();
+            let tiles = self.overprinting_tiles.clone();
             vectorcraft_doc::BrushPlate::postscript(
                 move |piece| {
+                    super::tiles::use_copies(piece, &tiles.patterns);
                     let separator = Separator::with_colors(&swatches, colors.clone(), true);
                     separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false, false, false);
                     separator.node(&plate, piece);
@@ -1205,6 +1207,11 @@ impl<'a> Separator<'a> {
         let mut colorized = BTreeMap::new();
         // A file that prints nowhere keeps its own art, which every plate shares.
         let mut placed = mask_brushes.used_placed_art(source);
+        // The art of a brush names the copies of patterns once it is made, so the files that only their
+        // tiles show aren't found as used.
+        let found: BTreeSet<String> = placed.iter().map(|(key, _)| key.clone()).collect();
+        let more = self.overprinting_tiles.files.iter().filter(|key| !found.contains(*key));
+        placed.extend(more.filter_map(|key| Some((key.clone(), source.placed_art_of(key)?))));
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
@@ -1226,21 +1233,21 @@ impl<'a> Separator<'a> {
         }
         // The definitions after those of the source are the copies that isolating objects draw.
         let (symbol_count, pattern_count) = (source.symbols.len(), source.patterns.len());
-        // The symbol the art is of, the art, the pattern it is of, and whether an object that
-        // isolates blending draws it.
-        let overprinted: BTreeSet<usize> =
-            (0..).zip(d.patterns.iter()).filter(|(_, p)| self.overprinting_tiles.contains(&p.name)).map(|(i, _)| i).collect();
+        let copies: BTreeSet<&str> = self.overprinting_tiles.patterns.values().map(String::as_str).collect();
+        let files = &self.overprinting_tiles.files;
+        // The symbol the art is of, the art, whether it is of a pattern and whether only overprinting
+        // patterns draw it, and whether an object that isolates blending draws it.
         let nodes = d
             .layers
             .iter_mut()
-            .map(|n| (None, n, None, false))
-            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, None, i >= symbol_count)))
+            .map(|n| (None, n, (false, false), false))
+            .chain(d.symbols.iter_mut().enumerate().map(|(i, s)| (Some(s.name.as_str()), &mut s.art, (false, false), i >= symbol_count)))
             .chain(d.patterns.iter_mut().enumerate().flat_map(|(i, p)| {
-                let copy = i >= pattern_count;
-                p.art.iter_mut().map(move |n| (None, n, Some(i), copy))
+                let (copy, overprints) = (i >= pattern_count, copies.contains(p.name.as_str()));
+                p.art.iter_mut().map(move |n| (None, n, (true, overprints), copy))
             }))
-            .chain(placed.iter_mut().enumerate().map(|(i, (_, n))| (None, n, None, i >= placed_count)));
-        for (symbol, n, tile, inside) in nodes {
+            .chain(placed.iter_mut().enumerate().map(|(i, (key, n))| (None, n, (false, files.contains(key)), i >= placed_count)));
+        for (symbol, n, (tile, overprinted), inside) in nodes {
             keep_mask_pixels(n, &mut masks);
             if keep_stamp_symbols && let Some(name) = symbol {
                 brush_symbols.entry(name.to_owned()).or_insert_with(|| {
@@ -1251,8 +1258,8 @@ impl<'a> Separator<'a> {
             }
             keep_brush_paints(Arc::make_mut(n), false);
             self.colors.mesh_pieces(source, plate, Arc::make_mut(n), &mut None);
-            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile.is_some(), inside);
-            if tile.is_some_and(|i| overprinted.contains(&i)) {
+            self.clear_inkless_overprints(plate, Arc::make_mut(n), &discard_white, &defer_stroke, tile, inside);
+            if overprinted {
                 self.mark_inkless_tile_art(plate, Arc::make_mut(n), &discard_white, &defer_stroke);
             }
             if !self.postscript {
@@ -1645,6 +1652,13 @@ pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<N
         return vec![];
     }
     MaskBrushes::new(doc).used_placed_art(doc)
+}
+
+/// Add the names that the art of the brushes of `doc` and of the files placed in it uses to `taken`.
+pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) {
+    for art in MaskBrushes::new(doc).art() {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| reserve_node_names(n, taken));
+    }
 }
 
 impl MaskBrushes {
@@ -2077,7 +2091,8 @@ fn visit_definition_names<'a>(node: &'a Node, mut visit: impl FnMut(&'a str)) {
     }
 }
 
-fn private_key(source: &str, role: &str, taken: impl Fn(&str) -> bool) -> String {
+/// A name for a copy of `source` that serves as `role`, which `taken` says nothing else has.
+pub(super) fn private_key(source: &str, role: &str, taken: impl Fn(&str) -> bool) -> String {
     let base = format!("{}.{role}", source.replace('%', "%25").replace('\0', "%00"));
     if !taken(&base) {
         return base;

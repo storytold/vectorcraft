@@ -5,22 +5,43 @@
 //! modes: there the art of the tiles that has none of the plate's ink is marked
 //! ([`super::plates::Separator`]), and the writer cuts it out of the tile instead of painting it
 //! white. The same pattern without overprint knocks out, so overprinting uses get their own copy.
+//!
+//! The art of a brush is made while a plate is drawn, and its patterns overprint where the stroke
+//! does. It gets the names of the copies then ([`use_copies`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef, StrokeLayer};
 
 /// The most objects drawn for the symbol instances in the tiles. An instance past it keeps knocking
 /// out the art below.
 const MAX_INSTANCE_ART: usize = 100_000;
 
-/// `doc` with copies of the patterns that overprinting fills and strokes paint with, and the names of
-/// the copies; `None` when no fill or stroke overprints with a pattern.
-pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, BTreeSet<String>)> {
-    let roots = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-    if !roots().any(uses_overprinting_pattern) {
+/// The copies that [`overprinting_tiles`] made.
+#[derive(Default)]
+pub(super) struct OverprintingTiles {
+    /// The names of the patterns' copies, by those of the patterns.
+    pub(super) patterns: BTreeMap<String, String>,
+    /// The keys of the copies of placed files that the tiles show.
+    pub(super) files: BTreeSet<String>,
+}
+
+/// `doc` with copies of the patterns that overprinting fills and strokes paint with, those in placed
+/// files and in the art of brushes included, and of the placed files in their tiles; `None` when no
+/// fill or stroke overprints with a pattern.
+pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, OverprintingTiles)> {
+    if doc.patterns.is_empty() {
+        return None;
+    }
+    let placed = super::plates::used_placed_art_with_brushes(doc);
+    let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    let roots: Vec<Arc<Node>> = art.chain(placed.iter().map(|(_, art)| art)).cloned().collect();
+    let mut brushed = false;
+    roots.iter().for_each(|root| root.walk(&mut |n| brushed |= brushed_strokes(n).next().is_some()));
+    if !brushed && !roots.iter().any(uses_overprinting_pattern) {
         return None;
     }
     let mut symbols = BTreeMap::new();
@@ -28,11 +49,29 @@ pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, BTreeSet<S
         symbols.entry(s.name.as_str()).or_insert_with(|| (&*s.art, s.art.count()));
     }
     // A copy doesn't take the name of a missing pattern that some art uses.
-    let mut taken: BTreeSet<String> = doc.patterns.iter().map(|p| p.name.clone()).collect();
-    for root in roots() {
+    let mut taken: BTreeSet<String> = doc.patterns.iter().map(|p| p.name.clone()).chain(doc.images.keys().cloned()).collect();
+    for root in &roots {
         vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| super::plates::reserve_node_names(n, &mut taken));
     }
-    let mut copies = Copies { doc, symbols, names: BTreeMap::new(), taken, pending: vec![], left: MAX_INSTANCE_ART };
+    if brushed {
+        super::plates::reserve_brush_names(doc, &mut taken);
+    }
+    let mut copies = Copies {
+        doc,
+        symbols,
+        names: BTreeMap::new(),
+        taken,
+        pending: vec![],
+        left: MAX_INSTANCE_ART,
+        stamps_left: MAX_INSTANCE_ART,
+        files: BTreeMap::new(),
+        pending_files: vec![],
+        brushes: BrushLookup::default(),
+        stamped: BTreeSet::new(),
+    };
+    for root in &roots {
+        root.walk(&mut |n| brushed_strokes(n).for_each(|st| copies.brush(st, st.overprint)));
+    }
     let mut d = doc.clone();
     let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
     for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
@@ -40,13 +79,48 @@ pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, BTreeSet<S
             copies.node(Arc::make_mut(n), false, 0);
         }
     }
-    while let Some(mut tile) = copies.pending.pop() {
-        for n in &mut tile.art {
-            copies.node(Arc::make_mut(n), true, 0);
-        }
-        d.patterns.push(tile);
+    if placed.iter().any(|(_, art)| uses_overprinting_pattern(art)) {
+        // Updating a child clears its parents' baked art, so store their prepared art too.
+        d.change_placed_art(placed, |_, art| {
+            if uses_overprinting_pattern(art) {
+                copies.node(Arc::make_mut(art), false, 0);
+            }
+        });
     }
-    Some((d, copies.names.into_values().collect()))
+    loop {
+        if let Some(mut tile) = copies.pending.pop() {
+            for n in &mut tile.art {
+                copies.node(Arc::make_mut(n), true, 0);
+            }
+            d.patterns.push(tile);
+        } else if let Some((key, copy, mut art)) = copies.pending_files.pop() {
+            copies.node(Arc::make_mut(&mut art), true, 0);
+            d.copy_placed_art(&key, &copy, art);
+        } else {
+            break;
+        }
+    }
+    let made = OverprintingTiles { patterns: copies.names, files: copies.files.into_values().collect() };
+    (!made.patterns.is_empty()).then_some((d, made))
+}
+
+/// Name the copies `names` ([`overprinting_tiles`]) in the overprinting patterns of `n`'s subtree, art
+/// that a brush made for a plate.
+pub(super) fn use_copies(n: &mut Node, names: &BTreeMap<String, String>) {
+    if names.is_empty() {
+        return;
+    }
+    each_paint(n, &mut |p, overprint| {
+        if overprint
+            && let Paint::Pattern { pattern, .. } = p
+            && let Some(copy) = names.get(pattern)
+        {
+            pattern.clone_from(copy);
+        }
+    });
+    for c in n.children_mut().into_iter().flatten() {
+        use_copies(Arc::make_mut(c), names);
+    }
 }
 
 /// The rows of `n` and, for type on a path, those of its path.
@@ -58,15 +132,48 @@ fn rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     n.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items))
 }
 
-fn uses_overprinting_pattern(n: &Arc<Node>) -> bool {
-    let pattern = |overprint: bool, p: &Paint| overprint && matches!(p, Paint::Pattern { .. });
-    let characters = match &n.kind {
+/// The strokes of `n` that name a brush.
+fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
+    rows(n).filter_map(|i| match i {
+        AppearanceItem::Stroke(st) if st.brush.is_some() => Some(st),
+        _ => None,
+    })
+}
+
+/// Call `f` with each paint of `n` itself, its characters included, and whether it overprints.
+fn each_paint(n: &mut Node, f: &mut impl FnMut(&mut Paint, bool)) {
+    let frame = match &mut n.kind {
         NodeKind::Text(t) => {
-            t.runs.iter().any(|r| pattern(r.style.overprint_fill, &r.style.fill) || pattern(r.style.overprint_stroke, &r.style.stroke))
+            for r in &mut t.runs {
+                f(&mut r.style.fill, r.style.overprint_fill);
+                f(&mut r.style.stroke, r.style.overprint_stroke);
+            }
+            t.type_path_paint.as_deref_mut()
         }
-        _ => false,
+        _ => None,
     };
-    characters || rows(n).any(|i| pattern(i.overprint(), i.paint())) || n.children().is_some_and(|c| c.iter().any(uses_overprinting_pattern))
+    for i in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
+        let overprint = i.overprint();
+        f(i.paint_mut(), overprint);
+    }
+}
+
+/// The patterns that the fills, strokes and characters of `n` itself paint with, and whether they
+/// overprint.
+fn patterns(n: &Node) -> impl Iterator<Item = (&str, bool)> {
+    let runs = match &n.kind {
+        NodeKind::Text(t) => t.runs.as_slice(),
+        _ => &[],
+    };
+    let characters = runs.iter().flat_map(|r| [(&r.style.fill, r.style.overprint_fill), (&r.style.stroke, r.style.overprint_stroke)]);
+    characters.chain(rows(n).map(|i| (i.paint(), i.overprint()))).filter_map(|(p, overprint)| match p {
+        Paint::Pattern { pattern, .. } => Some((pattern.as_str(), overprint)),
+        _ => None,
+    })
+}
+
+fn uses_overprinting_pattern(n: &Arc<Node>) -> bool {
+    patterns(n).any(|(_, overprint)| overprint) || n.children().is_some_and(|c| c.iter().any(uses_overprinting_pattern))
 }
 
 struct Copies<'a> {
@@ -81,6 +188,15 @@ struct Copies<'a> {
     pending: Vec<PatternDef>,
     /// Objects that the symbol instances in the tiles may still draw.
     left: usize,
+    /// Objects that may still be looked at for the symbol instances in the art of brushes.
+    stamps_left: usize,
+    /// The key of the copy of each placed file used so far.
+    files: BTreeMap<String, String>,
+    /// The keys of those files and copies whose art hasn't been looked at yet, and that art.
+    pending_files: Vec<(String, String, Arc<Node>)>,
+    brushes: BrushLookup,
+    /// The brushes looked at: the placed file each is from, its name, and whether its strokes overprint.
+    stamped: BTreeSet<(Option<Arc<str>>, Option<String>, bool)>,
 }
 
 impl Copies<'_> {
@@ -98,19 +214,20 @@ impl Copies<'_> {
             }
             return self.members(n, all, depth + 1);
         }
-        let frame = match &mut n.kind {
-            NodeKind::Text(t) => {
-                for r in &mut t.runs {
-                    self.paint(&mut r.style.fill, r.style.overprint_fill || all);
-                    self.paint(&mut r.style.stroke, r.style.overprint_stroke || all);
-                }
-                t.type_path_paint.as_deref_mut()
+        if all && let NodeKind::PlacedDocument(placed) = &mut n.kind {
+            // The file's other placements knock out.
+            self.file(&mut placed.key);
+        }
+        each_paint(n, &mut |p, overprint| {
+            if (overprint || all)
+                && let Paint::Pattern { pattern, .. } = p
+                && let Some(copy) = self.copy(pattern)
+            {
+                *pattern = copy;
             }
-            _ => None,
-        };
-        for i in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
-            let overprint = i.overprint() || all;
-            self.paint(i.paint_mut(), overprint);
+        });
+        if all {
+            brushed_strokes(n).for_each(|st| self.brush(st, true));
         }
         self.members(n, all, depth);
     }
@@ -121,24 +238,57 @@ impl Copies<'_> {
         }
     }
 
-    fn paint(&mut self, p: &mut Paint, overprint: bool) {
-        if overprint && let Paint::Pattern { pattern, .. } = p {
-            self.copy(pattern);
+    /// Point `key` at the copy of the placed file under it. A file that wasn't read keeps its key.
+    fn file(&mut self, key: &mut String) {
+        if let Some(copy) = self.files.get(key) {
+            key.clone_from(copy);
+        } else if let Some(art) = self.doc.placed_art_of(key) {
+            let copy = super::plates::private_key(key, "overprint", |name| self.taken.contains(name));
+            self.taken.insert(copy.clone());
+            self.files.insert(key.clone(), copy.clone());
+            self.pending_files.push((std::mem::replace(key, copy.clone()), copy, art));
         }
     }
 
-    /// Point `name` at the copy of that pattern. A missing pattern stays missing.
-    fn copy(&mut self, name: &mut String) {
+    /// The name of the copy of pattern `name`, `None` for a missing pattern.
+    fn copy(&mut self, name: &str) -> Option<String> {
         if let Some(copy) = self.names.get(name) {
-            name.clone_from(copy);
-            return;
+            return Some(copy.clone());
         }
-        let Some(def) = self.doc.pattern(name) else { return };
+        let def = self.doc.pattern(name)?;
         let base = format!("{name}.overprint");
         let copy = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}.{i}"))).find(|n| !self.taken.contains(n)).unwrap_or(base);
         self.taken.insert(copy.clone());
-        self.names.insert(std::mem::replace(name, copy.clone()), copy.clone());
-        self.pending.push(PatternDef { name: copy, ..def.clone() });
+        self.names.insert(name.to_owned(), copy.clone());
+        self.pending.push(PatternDef { name: copy.clone(), ..def.clone() });
+        Some(copy)
+    }
+
+    /// Make the copies that the art of the brush of `st` uses ([`use_copies`]). `all`: the stroke
+    /// overprints or is in a tile that does, so all the patterns in that art overprint.
+    fn brush(&mut self, st: &StrokeLayer, all: bool) {
+        if self.stamped.insert((st.brush_placement.clone(), st.brush.clone(), all))
+            && let Some(brush) = self.brushes.stroke(self.doc, st)
+        {
+            std::mem::swap(&mut self.left, &mut self.stamps_left);
+            brush.art().into_iter().for_each(|art| self.stamp(art, all, 0));
+            std::mem::swap(&mut self.left, &mut self.stamps_left);
+        }
+    }
+
+    /// [`Self::brush`] for the art `n` of a brush.
+    fn stamp(&mut self, n: &Node, all: bool, depth: usize) {
+        if all && let Some(art) = self.symbol(n, depth) {
+            return self.stamp(&art, all, depth + 1);
+        }
+        for (name, overprint) in patterns(n) {
+            if overprint || all {
+                self.copy(name);
+            }
+        }
+        for c in n.children().into_iter().flatten() {
+            self.stamp(c, all, depth);
+        }
     }
 
     /// The art that instance `n` of a symbol draws, `None` for other objects and past the limits on

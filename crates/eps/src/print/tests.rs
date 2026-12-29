@@ -2412,6 +2412,134 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The share of the pixels in columns 60 to 140 of row `y` that ink `ink`'s plate of `d` covers.
+fn inked(d: &Document, ink: &str, level: Level, y: u32) -> f64 {
+    let (_, printed) = plate_of(d, ink, level);
+    (60..140).filter(|&x| printed.over_white(x, y)[0] < 32).count() as f64 / 80.0
+}
+
+/// A magenta square of 40 points, as the only art of pattern `name`.
+fn magenta_pattern(name: &str) -> vectorcraft_doc::PatternDef {
+    let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    vectorcraft_doc::PatternDef::new(name, vec![std::sync::Arc::new(square)])
+}
+
+/// An overprinting magenta pattern in a placed file, and a placed file in the tiles of one, keep the
+/// page's cyan below them. Without overprint they knock it out.
+#[test]
+fn an_overprinting_pattern_keeps_the_ink_below_in_placed_files() {
+    use std::sync::Arc;
+    use vectorcraft_doc::placed_document::{PageBox, PlacedDocument, prime};
+    use vectorcraft_doc::{LinkInfo, PatternDef};
+
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let filled = |name: &str, overprint: bool| {
+        let mut n = overprinting(pattern(name), Paint::None);
+        n.appearance.items.iter_mut().for_each(|it| *it.overprint_mut() = overprint);
+        n
+    };
+    let place = |d: &mut Document, key: &str, linked: Document, art: Node| {
+        let frame = linked.artboards[0].rect;
+        let placed = PlacedDocument {
+            link: LinkInfo::new("tiles.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&placed, blob.bytes.clone(), (linked, art, frame));
+        d.images.insert(key.into(), blob);
+        Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+    };
+    let cyan = || Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    for overprint in [true, false] {
+        let mut in_file = over(cyan(), &[]);
+        let mut linked = Document::new(200.0, 100.0);
+        linked.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        linked.patterns.push(magenta_pattern("Art"));
+        let node = place(&mut in_file, &format!("file-with-a-pattern-{overprint}"), linked, filled("Art", overprint));
+        in_file.insert(in_file.default_layer(), usize::MAX, node).unwrap();
+
+        let mut in_tile = over(cyan(), &[filled("Placed", overprint)]);
+        let mut linked = Document::new(40.0, 40.0);
+        linked.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let square = Node::group(NodeId(0), magenta_pattern("Art").art);
+        let node = place(&mut in_tile, &format!("file-in-a-tile-{overprint}"), linked, square);
+        let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        in_tile.patterns.push(PatternDef { tile, ..PatternDef::new("Placed", vec![Arc::new(node)]) });
+
+        for (case, d) in [("in a file", &in_file), ("file in a tile", &in_tile)] {
+            for level in [Level::Three, Level::Two] {
+                let (below, own) = (inked(d, "Cyan", level, 50), inked(d, "Magenta", level, 50));
+                assert!(if overprint { below > 0.9 } else { below < 0.1 }, "{case}, overprint {overprint}, {level:?}: {below} of the cyan");
+                assert!(own > 0.9, "{case}, overprint {overprint}, {level:?}: {own} of the magenta");
+            }
+        }
+    }
+}
+
+/// A magenta pattern in the art of a brush keeps the page's cyan below it when the stroke overprints,
+/// when the pattern itself does in the art, and in the tiles of an overprinting pattern. Without
+/// overprint it knocks the cyan out.
+#[test]
+fn an_overprinting_pattern_in_the_art_of_a_brush_keeps_the_ink_below() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter, store};
+    use vectorcraft_doc::{PatternDef, Symbol};
+
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let art = |area: Rect, overprint: bool| {
+        let look = Appearance::basic(pattern("Art"), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(0), shapes::rectangle(area), look);
+        n.appearance.items.iter_mut().for_each(|it| *it.overprint_mut() = overprint);
+        n
+    };
+    let brush = |kind: BrushKind| Brush { name: "Stamp".into(), kind };
+    let ribbon = |overprint: bool| {
+        let art = art(Rect::new(0.0, 0.0, 30.0, 16.0), overprint);
+        brush(BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }))
+    };
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let stamp = || brush(BrushKind::Scatter(Scatter { art: instance.clone(), colorization: Colorization::None, ..Default::default() }));
+    let line = |overprint: bool| {
+        let mut look = Appearance::basic(Paint::None, black(), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Stamp".into()), overprint);
+        Node::path(NodeId(0), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look)
+    };
+    // The brush, the object on the page, the art of the pattern Outer, and whether the cyan stays.
+    let cases = [
+        ("the stroke", ribbon(false), line(true), None, true),
+        ("the art", ribbon(true), line(false), None, true),
+        ("a symbol in the art", stamp(), line(true), None, true),
+        ("a tile", ribbon(false), overprinting(pattern("Outer"), Paint::None), Some(line(false)), true),
+        ("nothing", ribbon(false), line(false), None, false),
+        ("nothing, with a symbol", stamp(), line(false), None, false),
+    ];
+    for (case, brush, object, outer, keeps) in cases {
+        let mut d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[object]);
+        store(&mut d, &[brush]);
+        let square = art(Rect::new(-10.0, -10.0, 10.0, 10.0), false);
+        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+        d.patterns.push(magenta_pattern("Art"));
+        if let Some(outer) = outer {
+            let tile = Rect::new(0.0, 0.0, 200.0, 100.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Outer", vec![Arc::new(outer)]) });
+        }
+        for level in [Level::Three, Level::Two] {
+            let (below, own) = (inked(&d, "Cyan", level, 50), inked(&d, "Magenta", level, 50));
+            assert!(if keeps { below > 0.9 } else { below < 0.1 }, "{case} overprints, {level:?}: {below} of the cyan");
+            assert!(own > 0.9, "{case} overprints, {level:?}: {own} of the magenta");
+        }
+    }
+}
+
 /// A magenta brushed stroke in the tiles of an overprinting pattern keeps the page's cyan below it. Over
 /// a cyan square of its tile, which can't be cut to it, it covers that cyan.
 #[test]
