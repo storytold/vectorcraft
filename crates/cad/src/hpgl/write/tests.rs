@@ -958,6 +958,23 @@ fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
     }
 }
 
+/// A placed file whose art is a clip group around a file with too many objects still plots the stroke of
+/// the clipping path.
+#[test]
+fn a_stroked_clipping_path_around_a_placed_file_with_too_many_objects_is_plotted() {
+    let d = doc_with(|d| {
+        let large = placed_lines(d, "too many", 20.0, 1_100);
+        let mut file = Document::new(10.0, 10.0);
+        let clip = stroked(&mut file, rect(60.0, 5.0, 90.0, 25.0), Color::BLACK);
+        let mut group = Node::group(file.alloc_id(), vec![Arc::new(clip), Arc::new(large)]);
+        group.set_clips(true);
+        vec![place_in_box(d, "frame", -35.0, file, vec![group])]
+    });
+    let out = plot(&d, &opts(&d));
+    assert!(!out.empty, "{}", text(&out));
+    assert!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), "{:?}", out.warnings);
+}
+
 /// A placed file with too many objects gives no warning where no plot would show it: hidden or at 0%
 /// opacity in a visible group, in a symbol without an instance, or in one with only a hidden instance.
 #[test]

@@ -136,12 +136,15 @@ impl PlacedBoxes {
     }
 
     /// Is `n` a placed file with too many objects to be drawn, or does it show nothing but such files: in a
-    /// group, a live object, a symbol or another placed file? A clipping path does not count.
+    /// group, a live object, a symbol or another placed file? A clipping path counts only when it paints.
+    /// Hidden members of a live object count, because it can draw them, and an instance with overrides can
+    /// show other art than its symbol.
     pub(super) fn only_oversized(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
         if !self.any {
             return false;
         }
         match &n.kind {
+            NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => false,
             NodeKind::PlacedDocument(p) => self.never_fits(symbols.document(), p) || self.file_art(symbols, p).is_some_and(|art| art.only_oversized),
             NodeKind::SymbolInstance { symbol, .. } => {
                 let known = self.oversized_symbols.borrow().get(symbol).copied();
@@ -153,7 +156,12 @@ impl PlacedBoxes {
                 })
             }
             _ => {
-                let mut visible = members(n).filter(|c| !skips_plot_paint(c, false)).peekable();
+                let plain = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+                let clip = n.clipping_path_index().and_then(|i| n.children()?.get(i));
+                if clip.is_some_and(|clip| clip.paints_as_clip()) {
+                    return false;
+                }
+                let mut visible = members(n).filter(|c| !plain || !skips_plot_paint(c, false)).peekable();
                 visible.peek().is_some() && visible.all(|c| self.only_oversized(symbols, c))
             }
         }
