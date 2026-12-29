@@ -1972,6 +1972,32 @@ pub fn unique_name(lib: &[Brush], base: &str) -> String {
 
 // ---------- geometry ----------
 
+thread_local! {
+    static PLACEMENT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Maximum magnification used to refine brush geometry.
+const MAX_PLACEMENT_SCALE: f64 = 256.0;
+
+/// Stretch of a placed stroke, rounded up in sixteenths of an octave for caching.
+pub fn placement_scale(transform: craft_geom::Affine) -> f64 {
+    let stretch = vectorcraft_doc::image_quad::max_stretch(transform).clamp(1.0, MAX_PLACEMENT_SCALE);
+    ((stretch.log2() * 16.0).ceil() / 16.0).exp2().clamp(1.0, MAX_PLACEMENT_SCALE)
+}
+
+/// Refine calligraphic and bristle outlines at `scale`, measured from the stroke's space to its output.
+pub fn with_placement_scale<R>(scale: f64, generate: impl FnOnce() -> R) -> R {
+    struct Restore(f64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_SCALE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(PLACEMENT_SCALE.replace(if scale.is_finite() { scale.clamp(1.0, MAX_PLACEMENT_SCALE) } else { 1.0 }));
+    generate()
+}
+
 /// Flattening tolerance for brush geometry, relative to its size.
 fn tolerance(scale: f64) -> f64 {
     (0.02 * scale).clamp(0.01, 0.25)
@@ -2308,8 +2334,8 @@ fn stroke_pieces_at(
         })
     };
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed()),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed()))),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get()),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), PLACEMENT_SCALE.get()),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
