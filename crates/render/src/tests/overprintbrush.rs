@@ -208,8 +208,9 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
     let letter = |fill: Paint| TextRun::new("H", style(fill));
     let plain = |id: u64, fill: Paint| filled(id, Rect::new(0.0, 0.0, 60.0, 60.0), fill);
     let wide = |id: u64, fill: Paint| filled(id, Rect::new(-50.0, -50.0, 150.0, 150.0), fill);
+    // In blue, which has no yellow: only the art itself shows on the Yellow plate.
     let shadow = || {
-        let params = serde_json::json!({"x": 5, "y": 5, "blur": 0, "opacity": 75});
+        let params = serde_json::json!({"x": 5, "y": 5, "blur": 0, "opacity": 75, "color": "#0000ff"});
         Effect { id: "stylize.dropShadow".into(), params, visible: true }
     };
     // What draws an object, or a group around it, apart from what is below.
