@@ -150,9 +150,9 @@ fn plane_param(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Plane> {
 /// The plane that `plane` of `p` names, or the active one, which objects outside perspective attach to.
 /// `None` when that is no plane.
 fn fallback_plane(g: &PerspectiveGrid, p: &Value, cmd: &str) -> Result<Option<Plane>> {
-    let plane = match crate::cmd::given(p, "plane") {
+    let plane = match p.get("plane") {
+        None | Some(Value::Null) => g.plane,
         Some(v) => v.as_str().and_then(Plane::parse).ok_or_else(|| bad(cmd, "plane must be left|right|ground"))?,
-        None => g.plane,
     };
     Ok(Some(plane).filter(|plane| *plane != Plane::None))
 }
