@@ -11,8 +11,8 @@ use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SHOWN_ART_LEFT_OUT,
-    SHOWN_NOT_ON_PAGE, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through,
+    Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SHOWN_NOT_ON_PAGE, SlotInfo,
+    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, fill_slots, hidden_art_note, left_out_art_note, letters, see_through,
     text_objects, words,
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
@@ -981,9 +981,7 @@ pub(super) fn build_weighing(
         notes.push(format!("{as_outlines} {PAGE_TYPE_AS_OUTLINES}"));
     }
     notes.extend(shown_art_note(&doc, left_out_kinds)?);
-    if !hidden_unread.is_empty() {
-        notes.push(format!("{ART_LEFT_OUT} ({}), left out of them", few(hidden_unread)));
-    }
+    notes.extend(hidden_art_note(hidden_unread));
     match frame {
         Some(frame) => {
             let documents = placed_pages.iter().map(|p| p.id).chain(placed_eps.iter().map(|p| p.id)).collect();
@@ -2468,7 +2466,7 @@ fn shown_art_note(doc: &Document, kinds: Option<BTreeSet<String>>) -> Result<Opt
     if !hold_art(&doc.layers) {
         return Err(ai::unread_error(kinds.iter()));
     }
-    Ok(Some(format!("{SHOWN_ART_LEFT_OUT} ({})", few(kinds))))
+    Ok(Some(left_out_art_note(kinds)))
 }
 
 /// The outlines of the lines in `lines` that `page` draws in the text objects with the nodes `taken`.

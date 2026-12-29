@@ -959,7 +959,7 @@ impl ArtboardNotes {
     }
 
     /// The notes, each naming its artboards as `doc` does, with the number of one whose name another artboard has too.
-    fn texts(self, doc: &Document) -> impl Iterator<Item = String> {
+    fn board_notes(self, doc: &Document) -> impl Iterator<Item = String> {
         self.0.into_iter().map(|(text, boards)| {
             let shared = |name: &str| doc.artboards.iter().filter(|a| a.name.trim() == name).count() > 1;
             let name = |b: &usize| match doc.artboards.get(*b).map(|a| a.name.trim()).filter(|n| !n.is_empty()) {
@@ -968,10 +968,10 @@ impl ArtboardNotes {
                 None => (b + 1).to_string(),
             };
             let names = boards.iter().take(Self::NAMED).map(name).collect::<Vec<_>>().join(", ");
-            match boards.len() {
-                1 => format!("in the file of artboard {names}: {text}"),
-                n if n <= Self::NAMED => format!("in the files of artboards {names}: {text}"),
-                n => format!("in the files of artboards {names} and {} more: {text}", n - Self::NAMED),
+            match (boards.len(), boards.len().saturating_sub(Self::NAMED)) {
+                (1, _) => format!("in the file of artboard {names}: {text}"),
+                (_, 0) => format!("in the files of artboards {names}: {text}"),
+                (_, n) => format!("in the files of artboards {names} and {n} more: {text}"),
             }
         })
     }
@@ -1568,8 +1568,8 @@ impl SaveJob {
                 let name = self.doc.artboards.get(b).map_or("", |a| a.name.as_str());
                 enc.warnings.extend(previews.into_iter().map(|w| format!("the file of artboard {} “{name}”: {w}", b + 1)));
             }
-            enc.warnings.extend(lost.texts(&self.doc));
-            enc.setting_notes.extend(settings.texts(&self.doc));
+            enc.warnings.extend(lost.board_notes(&self.doc));
+            enc.setting_notes.extend(settings.board_notes(&self.doc));
             Ok(enc)
         });
         let mut enc = encoded?;

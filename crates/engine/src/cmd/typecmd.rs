@@ -552,46 +552,51 @@ pub(crate) fn with_bounds(s: &Session, id: Option<NodeId>, mut result: Value) ->
 /// (as [`with_overflow`] finds it): the text past the end of their frames doesn't print. It names
 /// the first 20 ids and counts the rest; `None` when `ids` is empty.
 pub(crate) fn overflow_warning(ids: &[NodeId]) -> Option<String> {
-    overflow_note(ids, "doesn't print")
+    let (n, (list, more)) = (ids.len(), id_list(ids));
+    Some(match (n, more) {
+        (0, _) => return None,
+        (1, _) => format!("{n} text object doesn't fit its frame: the text past the end of the frame doesn't print (id {list})"),
+        (_, 0) => format!("{n} text objects don't fit their frames: the text past the end of each frame doesn't print (ids {list})"),
+        _ => format!("{n} text objects don't fit their frames: the text past the end of each frame doesn't print (ids {list} and {more} more)"),
+    })
 }
 
 /// [`overflow_warning`] as an export that draws type gives it: the text past the end of the frames
 /// isn't drawn in the export.
 pub(crate) fn export_overflow_warning(ids: &[NodeId]) -> Option<String> {
-    overflow_note(ids, "isn't drawn in the export")
+    let (n, (list, more)) = (ids.len(), id_list(ids));
+    Some(match (n, more) {
+        (0, _) => return None,
+        (1, _) => format!("{n} text object doesn't fit its frame: the text past the end of the frame isn't drawn in the export (id {list})"),
+        (_, 0) => format!("{n} text objects don't fit their frames: the text past the end of each frame isn't drawn in the export (ids {list})"),
+        _ => format!(
+            "{n} text objects don't fit their frames: the text past the end of each frame isn't drawn in the export (ids {list} and {more} more)"
+        ),
+    })
 }
 
 /// The warning of an export that crops to artboards about `ids`, type whose glyphs run over the
 /// edge of an artboard it is drawn on (#3784): the part past the edge isn't drawn. It names the
 /// first 20 ids and counts the rest; `None` when `ids` is empty.
 pub(crate) fn export_edge_warning(ids: &[NodeId]) -> Option<String> {
-    let list = id_list(ids);
-    match ids {
-        [] => None,
-        [_] => Some(format!("1 text object runs over the edge of its artboard: the part past the edge isn't drawn in the export (id {list})")),
-        _ => Some(format!(
-            "{} text objects run over the edges of their artboards: the parts past the edges aren't drawn in the export (ids {list})",
-            ids.len()
-        )),
-    }
+    let (n, (list, more)) = (ids.len(), id_list(ids));
+    Some(match (n, more) {
+        (0, _) => return None,
+        (1, _) => format!("{n} text object runs over the edge of its artboard: the part past the edge isn't drawn in the export (id {list})"),
+        (_, 0) => {
+            format!("{n} text objects run over the edges of their artboards: the parts past the edges aren't drawn in the export (ids {list})")
+        }
+        _ => format!(
+            "{n} text objects run over the edges of their artboards: the parts past the edges aren't drawn in the export (ids {list} and {more} more)"
+        ),
+    })
 }
 
-/// The first 20 of `ids`, with a count of the rest.
-fn id_list(ids: &[NodeId]) -> String {
+/// The first 20 of `ids`, and how many more there are.
+fn id_list(ids: &[NodeId]) -> (String, usize) {
     const NAMED: usize = 20;
     let (named, rest) = ids.split_at(ids.len().min(NAMED));
-    let list = named.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
-    if rest.is_empty() { list } else { format!("{list} and {} more", rest.len()) }
-}
-
-/// [`overflow_warning`], saying that the text past the end of the frames `left_out`.
-fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
-    let list = id_list(ids);
-    match ids {
-        [] => None,
-        [_] => Some(format!("1 text object doesn't fit its frame: the text past the end of the frame {left_out} (id {list})")),
-        _ => Some(format!("{} text objects don't fit their frames: the text past the end of each frame {left_out} (ids {list})", ids.len())),
-    }
+    (named.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", "), rest.len())
 }
 
 /// Whether Create Outlines can convert the text in the selected roots.

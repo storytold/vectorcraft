@@ -184,8 +184,7 @@ impl Turns {
             }
         }
         if !told.is_empty() {
-            let note = format!("{PAINTED_IN_TURNS} {}", names(&told, slots, ocgs));
-            b.warn(&note);
+            b.warn(&turns_warning(&told, slots, ocgs));
         }
         art.into_iter().map(|(g, art)| (g, in_runs(art, runs.get(&g).map_or(&[], Vec::as_slice)))).collect()
     }
@@ -453,9 +452,9 @@ fn in_runs(art: Vec<Arc<Node>>, lens: &[usize]) -> VecDeque<Vec<Arc<Node>>> {
     runs
 }
 
-/// The names of the layers `told`, from the bottom, as the warning gives them. Both the names and how many
-/// there are come from the file, so the list is cut short.
-fn names(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
+/// The warning that names the layers `told`, from the bottom. Both the names and how many there are come from
+/// the file, so the list is cut short.
+fn turns_warning(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
     let pages: HashMap<NodeId, &str> =
         slots.iter().filter_map(|s| if let Slot::Page(l) = s { Some((l.id, l.name.as_deref()?)) } else { None }).collect();
     let name = |leaf: &Leaf| match leaf {
@@ -463,11 +462,11 @@ fn names(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
         Leaf::Group(g) => ocgs.list.get(*g).map(|o| o.name.as_str()),
     };
     let all: Vec<&str> = told.values().filter_map(name).collect();
-    let more = all.len().saturating_sub(MAX_NAMED);
+    let n = all.len().saturating_sub(MAX_NAMED);
     // test-lint: allow silent-cut the text ends with how many more names there are
     let shown: Vec<String> = all.iter().take(MAX_NAMED).map(|n| format!("`{}`", n.chars().take(MAX_NAME).collect::<String>())).collect();
-    let shown = shown.join(", ");
-    if more > 0 { format!("{shown} and {more} more") } else { shown }
+    let names = shown.join(", ");
+    if n > 0 { format!("{PAINTED_IN_TURNS} {names} and {n} more") } else { format!("{PAINTED_IN_TURNS} {names}") }
 }
 
 #[cfg(test)]
@@ -537,8 +536,8 @@ mod tests {
         ocgs.list.extend([long.as_str(), "B", "C", "D", "E", "F"].map(ocg));
         let told = |n: usize| (0..n).map(|g| (g, Leaf::Group(g))).collect::<BTreeMap<_, _>>();
         let cut = "é".repeat(40);
-        assert_eq!(names(&told(4), &[], &ocgs), format!("`{cut}`, `B`, `C`, `D`"));
-        assert_eq!(names(&told(6), &[], &ocgs), format!("`{cut}`, `B`, `C`, `D` and 2 more"));
+        assert_eq!(turns_warning(&told(4), &[], &ocgs), format!("{PAINTED_IN_TURNS} `{cut}`, `B`, `C`, `D`"));
+        assert_eq!(turns_warning(&told(6), &[], &ocgs), format!("{PAINTED_IN_TURNS} `{cut}`, `B`, `C`, `D` and 2 more"));
     }
 
     /// Objects next to each other take two comparisons each at most, however many there are, and a limit
