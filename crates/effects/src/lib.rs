@@ -97,9 +97,9 @@ pub use bake::{
     UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within, bake_container_appearance,
     bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within, bake_document_placing_symbols,
     bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance, blend_steps_left_out,
-    blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_patterns, draws_members, evaluating_before_raster,
-    expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
-    group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
+    blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_definitions, drawn_patterns, draws_members,
+    evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
+    fresh_ids_with, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, list_face_readers, needs_bake, needs_reshaping,
     paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
     replay_raster_staging_losses, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
@@ -230,7 +230,7 @@ pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, level_range, number_range,
     plugin_effects, raster_px_range, texture_surface_range,
 };
-pub use distort::transform_translation;
+pub use distort::{transform_places, transform_translation};
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,

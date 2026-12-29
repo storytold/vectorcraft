@@ -680,6 +680,11 @@ impl ColorsShown {
     }
 }
 
+/// Whether the preview of a file shows the same colors in the color settings `a` and `b`.
+pub(crate) fn previews_alike(a: &cms::Cms, b: &cms::Cms) -> bool {
+    ColorsShown::of(a) == ColorsShown::of(b)
+}
+
 /// A file read for placing.
 #[derive(Clone)]
 struct Remembered {

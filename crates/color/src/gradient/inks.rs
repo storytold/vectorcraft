@@ -12,10 +12,10 @@ impl Gradient {
     /// and unlinked, and no midpoint is off center.
     pub fn with_ink_curves(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Gradient {
         let mut drawn = self.in_inks(&inks).unwrap_or_else(|| {
-            let black = self.with_black_midpoints();
-            black.as_ref().unwrap_or(self).as_classic_curve()
+            let inked = self.with_ink_midpoints();
+            inked.as_ref().unwrap_or(self).as_classic_curve()
         });
-        // A gradient of grays alone mixes as black ink already, and shows in that ink.
+        // A gradient of grays or of CMYK colors alone mixes as inks already, and shows in them.
         for s in &mut drawn.stops {
             let [c, m, y, k] = inks(&s.color);
             s.color = Color::cmyk(c, m, y, k);
