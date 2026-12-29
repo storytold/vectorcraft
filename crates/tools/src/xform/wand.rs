@@ -7,7 +7,7 @@
 //! `meshPoints` option, which a solid fill colour recolours), and selecting touched type objects
 //! whole; Shift adds, Alt subtracts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::Point;
 #[cfg(test)]
@@ -163,12 +163,9 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // type on a path), respecting clipping masks, visibility, locks, and isolation (#15512).
     let touched = has_text.then(|| loop_touched(cx, poly));
     if let Some(ids) = &touched {
+        let mut taken: HashSet<NodeId> = hits.iter().map(|(h, _)| *h).collect();
         for &id in ids {
-            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
-                && editable(id)
-                && cx.doc.is_visible(id)
-                && !hits.iter().any(|(h, _)| *h == id)
-            {
+            if cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) && editable(id) && cx.doc.is_visible(id) && taken.insert(id) {
                 hits.push((id, BTreeSet::new()));
             }
         }

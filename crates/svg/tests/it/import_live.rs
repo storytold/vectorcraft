@@ -1861,6 +1861,71 @@ fn filters_follow_only_the_art_that_is_drawn() {
     }
 }
 
+/// A blur beside opaque art changes the filter of a Feather on their group only when the file draws
+/// something blurred: not a path whose gradient is clear all over, nor art that a clipping path without
+/// an area hides. Translucent art hidden like that doesn't change the filter of an Inner Glow.
+#[test]
+fn a_blur_that_draws_nothing_leaves_the_feather_and_the_glow_alone() {
+    use vectorcraft_doc::NodeId;
+    let fx = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let blur = || fx("blur.gaussian", json!({"radius": 8.0}));
+    let filter = |primitives: &str| fx("svg.filter", json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+    let area = Rect::new(50.0, 20.0, 150.0, 100.0);
+    let shape = |id: u64, area: Rect, fill: Paint| Node::path(NodeId(id), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0));
+    let black = || Paint::solid(Color::BLACK);
+    let on_path = |fill: Paint, effect: Effect| {
+        let mut n = shape(100, area, fill);
+        n.appearance.effects.push(effect);
+        n
+    };
+    let on_fill = |fill: Paint| {
+        let mut n = shape(100, area, fill);
+        n.appearance.items[0].effects_mut().push(blur());
+        n
+    };
+    let brushed = || {
+        let mut n = shape(100, area, Paint::None);
+        n.appearance = Shared::new(Appearance::basic(Paint::None, even_gradient(0.0), 2.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+        n.appearance.effects.push(blur());
+        n
+    };
+    let clipped = |clip: Rect, opacity: f32| {
+        let mut clip = shape(101, clip, Paint::None);
+        clip.set_clipping_path(true);
+        let mut member = on_path(black(), blur());
+        member.appearance.fill_mut().unwrap().opacity = opacity;
+        Node::new(NodeId(98), NodeKind::Group { children: vec![clip.into(), member.into()], clip: true })
+    };
+    let line = Rect::new(50.0, 20.0, 50.0, 100.0);
+    // Whether the Feather sees a blur.
+    for (what, n, soft) in [
+        ("a blurred path", on_path(black(), blur()), true),
+        ("a blurred path with a clear gradient", on_path(even_gradient(0.0), blur()), false),
+        ("a blurred path without paint", on_path(Paint::None, blur()), false),
+        ("a blurred fill", on_fill(black()), true),
+        ("a blurred fill with a clear gradient", on_fill(even_gradient(0.0)), false),
+        ("blurred brush art of a stroke with a clear gradient", brushed(), true),
+        ("a filter that paints a clear path", on_path(even_gradient(0.0), filter(r#"<feFlood/><feGaussianBlur stdDeviation="4"/>"#)), true),
+        ("a filter that only blurs a clear path", on_path(even_gradient(0.0), filter(r#"<feGaussianBlur stdDeviation="4 8"/>"#)), false),
+        ("blurred art in a clipping path", clipped(area, 1.0), true),
+        ("blurred art in a clipping path without an area", clipped(line, 1.0), false),
+        ("translucent art in a clipping path without an area", clipped(line, 0.5), false),
+    ] {
+        let written = |effect: Effect| {
+            let mut d = shared_art();
+            let mut group = Node::group(NodeId(99), vec![shape(102, area, black()).into(), n.clone().into()]);
+            group.appearance.effects.push(effect);
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            export(&d, &ExportOptions::default())
+        };
+        let feather = written(fx("stylize.feather", json!({"radius": 8.0})));
+        assert_eq!(feather.contains(r#"result="shape""#), !soft, "{what}: {feather}");
+        let glow = written(fx("stylize.innerGlow", json!({"blur": 8.0})));
+        assert_eq!(glow_gains(&glow), Vec::<&str>::new(), "{what}: {glow}");
+    }
+}
+
 /// An inline graphic and characters past the end of their type's frame aren't drawn: a blur in the
 /// graphic or in the pattern of the characters changes nothing of the Feather on the type.
 #[test]
