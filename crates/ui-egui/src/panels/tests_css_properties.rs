@@ -49,6 +49,26 @@ fn copy_and_export_go_through_the_ui_commands() {
     assert!(log[1].1.starts_with(b"\x89PNG"));
 }
 
+#[test]
+fn invalid_copy_scopes_and_export_paths_are_refused_before_output() {
+    let (mut app, log) = app();
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.clipboard_out = Some("previous clipboard text".into());
+    for scope in [json!(null), json!(5), json!("page")] {
+        let p = json!({ "scope": scope });
+        let expected = app.session.execute("css.export", &p).unwrap_err().to_string();
+        assert_eq!(app.run("css.copy", p).unwrap_err(), expected.replace("css.export", "css.copy"));
+        assert_eq!(app.clipboard_out.as_deref(), Some("previous clipboard text"));
+    }
+    for path in [json!(null), json!(5)] {
+        let p = json!({ "path": path });
+        let expected = app.session.execute("css.export", &p).unwrap_err().to_string();
+        assert_eq!(app.run("css.exportFile", p).unwrap_err(), expected);
+        assert!(picker.requests().is_empty() && crate::tests::picks::open_dialogs(&app).is_empty());
+        assert!(log.lock().unwrap().is_empty());
+    }
+}
+
 /// Copied CSS reports what `css.selection` and `css.generate` warn about and the objects they leave
 /// out: in the reply, and the warnings also in the status bar.
 #[test]

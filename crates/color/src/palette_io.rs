@@ -192,7 +192,8 @@ pub struct WrittenLibrary {
     pub limited: Vec<String>,
 }
 
-/// [`write()`], and which swatches the file does not show in full.
+/// Like [`write()`], also reporting the names of any gradient swatches whose stops were cut to
+/// fit the CSS stop limit.
 pub fn write_noting(lib: &SwatchLibrary, format: PaletteFormat) -> Result<WrittenLibrary, String> {
     let mut limited = Vec::new();
     let bytes = write_bytes(lib, format, &mut limited)?;

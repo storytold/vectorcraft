@@ -248,6 +248,7 @@ fn library_commands_refuse_params_of_the_wrong_form() {
         ("swatch.library.save", json!({"user": "true"}), "`user` must be true or false"),
         ("swatch.library.save", json!({"path": 5}), "`path` must be a string"),
         ("swatch.library.save", json!({"format": 5}), "`format` must be a string"),
+        ("swatch.library.save", json!({"format": ""}), "unknown format ``"),
         ("swatch.library.save", json!({"name": 5}), "`name` must be a string"),
         ("swatch.library.save", json!({"names": "Grays"}), "`names` must be a list of names"),
         ("swatch.library.load", json!({"path": 5, "data": data}), "`path` must be a string"),
@@ -2574,6 +2575,7 @@ fn swatch_exchange_files_save_with_models_kinds_and_groups() {
     let path = dir.join("out.ase").to_string_lossy().to_string();
     assert_eq!(run(&mut s, "swatch.library.save", json!({ "path": path }))["format"], "ase");
     assert!(std::fs::read(&path).unwrap().starts_with(b"ASEF"));
+    assert_eq!(run(&mut s, "swatch.library.save", json!({ "path": dir.join("out") }))["format"], "vcswatches");
     let e = s.execute("swatch.library.save", &json!({"format": "aco"})).unwrap_err().to_string();
     assert!(e.contains("vcswatches, gpl, ase or css"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
@@ -2721,6 +2723,14 @@ fn css_libraries_hold_a_long_spot_gradient_to_the_stop_limit() {
             assert!(middle.iter().all(|v| (v - 127.5).abs() < 5.0), "{spread:?} at {percent}%: {middle:?}");
         }
     }
+
+    // Leave a span that needs opacity stops after the spot mixes have filled the budget.
+    let mut translucent = gradient.clone();
+    for stop in &mut translucent.stops {
+        stop.offset *= 0.5;
+    }
+    translucent.stops.push(GradientStop { opacity: 0.1, ..GradientStop::new(1.0, Color::BLACK) });
+    assert_eq!(css(&mut s, translucent).matches('%').count(), MAX_SPREAD_STOPS);
 
     // A gradient with more stops of its own than the limit gets no more than those.
     let own = MAX_SPREAD_STOPS + 1;

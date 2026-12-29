@@ -470,8 +470,11 @@ fn css_warns_when_the_runs_of_a_conic_gradient_lose_stops() {
         assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
         let star = Node::path(d.alloc_id(), shapes::polygon(Point::new(50.0, 50.0), 30.0, 5, 0.0), Appearance::basic(paint, Paint::None, 0.0));
         let star = add(&mut d, star);
-        let sheet = css_rules(&d, &[star], &CssOptions { rasterize: true, ..CssOptions::default() });
+        let opts = CssOptions { rasterize: true, ..CssOptions::default() };
+        let sheet = css_rules(&d, &[star], &opts);
         assert_eq!((losses(&sheet), sheet.rules[0].image.as_deref()), (0, Some("path.png")), "{:?}", sheet.warnings);
+        let sheet = css_rules(&d, &[id, star], &opts);
+        assert_eq!(losses(&sheet), usize::from(warned), "{:?}", sheet.warnings);
     }
 }
 

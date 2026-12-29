@@ -356,6 +356,13 @@ fn a_css_library_without_some_stops_shows_the_warning() {
     confirm_save(&mut app, &fields("file"));
     save_to_tmp(&mut app, &picker);
     assert_eq!(app.ui.status, format!("Saved /tmp/Kit.css with 1 note: {warning}"));
+
+    app.services.write = Some(Box::new(|_, _| Err("disk full".into())));
+    app.run("ui.saveSwatchLibrary", json!({})).unwrap();
+    confirm_save(&mut app, &fields("file"));
+    save_to_tmp(&mut app, &picker);
+    assert!(app.told.0.iter().any(|(message, detail)| message.starts_with("Can't save") && detail.contains("disk full")), "{:?}", app.told.0);
+    assert!(app.ui.status.ends_with("disk full"), "{}", app.ui.status);
     let _ = std::fs::remove_dir_all(dir);
 }
 

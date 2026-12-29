@@ -960,7 +960,8 @@ fn stop_limit_warning(names: &[String]) -> Option<String> {
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.save";
     let path = text_param(p, "path", C)?;
-    let format = match text_param(p, "format", C)?.or_else(|| path.map(|p| p.rsplit_once('.').map_or("", |(_, e)| e))).filter(|f| !f.is_empty()) {
+    let ext = path.and_then(|p| std::path::Path::new(p).extension()?.to_str()).filter(|f| !f.is_empty());
+    let format = match text_param(p, "format", C)?.or(ext) {
         Some(f) => PaletteFormat::parse(f).ok_or_else(|| bad(C, format!("unknown format `{f}` (vcswatches, gpl, ase or css)")))?,
         None => PaletteFormat::Native,
     };
