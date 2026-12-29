@@ -1205,6 +1205,7 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,

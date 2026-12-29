@@ -11081,6 +11081,7 @@ file-filter	Applications	應用程式
 	Anchor Points, Handles, and Bounding Box Display	錨點、控制把手與邊框顯示
 	Anchor Size	錨點大小
 	Angle Ticks While Rotating	旋轉時的角度刻度
+	Ctrl Locks the Rotation Line to an Axis	按住 Ctrl 將旋轉線鎖定到軸
 	Angle Ticks for Type on a Path	路徑文字的角度刻度
 	Anti-Aliased Artwork	消除鋸齒的圖稿
 	Applies at next launch.	將在下次啟動時生效。

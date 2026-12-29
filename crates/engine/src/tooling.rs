@@ -1167,6 +1167,7 @@ impl Session {
             drawing_spacing_guides: self.prefs.drawing_spacing_guides,
             distance_guides: self.prefs.distance_guides,
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
+            rotation_ctrl_axis_lock: self.prefs.rotation_ctrl_axis_lock,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
             snap_moved_nearest: self.prefs.snap_moved_nearest,

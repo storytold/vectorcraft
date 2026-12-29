@@ -400,6 +400,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
     ),
     (
+        "rotationCtrlAxisLock",
+        "While you rotate art or guides by dragging, hold Ctrl to lock the line from the pivot to the pointer to the nearest horizontal or vertical axis. With this off, Ctrl does not change rotation.",
+    ),
+    (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
     ),

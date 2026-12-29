@@ -1146,7 +1146,7 @@ mod tests {
         s.add(id);
         let p = paint();
         let mut c = cx(&d, &s, &p);
-        (c.smart_guides, c.snap_to_point) = (false, false);
+        (c.smart_guides, c.snap_to_point, c.rotation_ctrl_axis_lock) = (true, false, true);
         let ctrl = Mods { ctrl: true, ..Default::default() };
         let mut t = TransformTool::new(TransformKind::Rotate);
         // First click sets the pivot at (100, 150); the second press is level to its right.
@@ -1179,6 +1179,29 @@ mod tests {
         let a = t.pointer(&c, &ev(PointerKind::Drag, q.x, q.y));
         assert!((matrix(&a[0]) * Point::new(250.0, 150.0)).distance(q) < 1e-6, "{a:?}");
         let up = t.pointer(&c, &ev(PointerKind::Up, q.x, q.y));
+        assert_eq!(up.last(), Some(&Action::Commit));
+    }
+
+    /// With the preference off, Ctrl does not lock the rotation line and the turn stays free.
+    #[test]
+    fn ctrl_does_not_lock_rotation_when_the_preference_is_off() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut c = cx(&d, &s, &p);
+        (c.smart_guides, c.snap_to_point, c.rotation_ctrl_axis_lock) = (false, false, false);
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 150.0));
+        t.pointer(&c, &ev(PointerKind::Up, 100.0, 150.0));
+        t.pointer(&c, &ev(PointerKind::Down, 250.0, 150.0));
+        let q = Point::new(100.0 + 150.0 * 10.0_f64.to_radians().cos(), 150.0 + 150.0 * 10.0_f64.to_radians().sin());
+        let a = t.pointer(&c, &ev(PointerKind::Drag, q.x, q.y).with_mods(ctrl));
+        let m = matrix(&a[1]);
+        // Free rotation follows the pointer (as before this feature), not the horizontal axis.
+        assert!((m * Point::new(250.0, 150.0)).distance(q) < 1e-6, "{m:?}");
+        let up = t.pointer(&c, &ev(PointerKind::Up, q.x, q.y).with_mods(ctrl));
         assert_eq!(up.last(), Some(&Action::Commit));
     }
 

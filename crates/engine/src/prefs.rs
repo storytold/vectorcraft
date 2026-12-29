@@ -452,6 +452,10 @@ pub struct Prefs {
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    /// Smart Guides › Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl while rotating locks the line from the pivot to the pointer to the nearest
+    /// horizontal or vertical direction. Off by default.
+    pub rotation_ctrl_axis_lock: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
@@ -1367,6 +1371,7 @@ impl Default for Prefs {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
