@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::{self, ImagePolicies};
-use vectorcraft_engine::cmd::links::{EmbedLinks, EmbedRead, EmbedShown, RelinkRead, UpdateJob, UpdateRead};
+use vectorcraft_engine::cmd::links::{EmbedLinks, EmbedRead, EmbedShown, RelinkLinks, RelinkRead, UpdateJob, UpdateRead};
 use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::cmd::{check_paste, reading_saved_step};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
@@ -48,7 +48,8 @@ enum Read {
     Place(Box<PlaceRead>, Insertion),
     Queue(QueueRead, bool),
     Embed(Box<EmbedRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
-    Relink(Box<RelinkRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
+    /// What was read, and what runs then, which gets the objects relinked since ([`Pending::links`]).
+    Relink(Box<RelinkRead>, Box<dyn FnOnce(&mut VectorcraftApp, BTreeSet<u64>) + Send>),
     Update(Box<UpdateRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
     Paste(Box<Paste>),
     Answered(Box<AnsweredPaste>),
@@ -213,6 +214,9 @@ pub struct Pending {
     relink: bool,
     /// Whether it is the files Update Link reads again ([`update`]).
     update: bool,
+    /// The links that the objects of a [`relink`] had when it was given, or were given since by the
+    /// relinks started before it.
+    links: Option<RelinkLinks>,
     /// Whether Color Settings' policies can change the colors of those images.
     converts: bool,
     /// The number of the paste's chain ([`Placing::chains`]).
@@ -587,8 +591,9 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
 /// placed files are read off the UI thread ([`available`]), the files they point objects at are read and
 /// decoded there first ([`vectorcraft_engine::Session::prepare_relink`]). `run` then runs in the document
 /// they were given in, with the params for the objects that are left of each call, `None` for a call
-/// without any ([`vectorcraft_engine::Session::relink_left`]), and the ids whose recorded links changed.
-/// The status bar shows a deferred error. `on_cancel` runs instead of `run` when the read is canceled.
+/// without any ([`vectorcraft_engine::Session::relink_left`]), and the ids whose links changed since `links`
+/// was recorded, or during the read. An object linked to another file during the read keeps that link,
+/// unless a relink started before this one gave it. The status bar shows a deferred error. `on_cancel` runs instead of `run` when the read is canceled.
 /// An error when the commands ran at once and failed.
 pub(crate) fn relink(
     app: &mut VectorcraftApp,
@@ -607,10 +612,16 @@ pub(crate) fn relink(
     let name = job.name();
     let label = format!("Relinking {name}");
     let calls = job.calls().to_vec();
+    let mut given = job.links().clone();
+    // What `links` says was relinked before now stays so, whatever the relinks started before this one do.
+    let before = links.as_ref().map_or_else(BTreeSet::new, |links| {
+        app.session.watch_links(&mut given, links);
+        app.session.links_lost(links)
+    });
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
-        let run = move |app: &mut VectorcraftApp| {
-            let lost = links.as_ref().map_or_else(Default::default, |links| app.session.links_lost(links));
+        let run = move |app: &mut VectorcraftApp, mut lost: BTreeSet<u64>| {
+            lost.extend(before);
             let left: Vec<Option<Value>> = calls.iter().map(|call| app.session.relink_left(call, &lost)).collect();
             if let Err(e) = run(app, left, &lost) {
                 app.status(e);
@@ -620,18 +631,24 @@ pub(crate) fn relink(
     };
     spawn_labeled(app, name, label, false, None, read)?;
     if let Some(started) = app.placing.pending.last_mut() {
-        (started.relink, started.on_cancel) = (true, on_cancel);
+        (started.relink, started.links, started.on_cancel) = (true, Some(given), on_cancel);
     }
     Ok(())
 }
 
-/// [`relink`] for one `links.relink` with `p`. Nothing runs when none of its objects is left.
+/// [`relink`] for one `links.relink` with `p`. When none of its objects is left, the status bar says that
+/// nothing was relinked.
 pub(crate) fn relink_one(
     app: &mut VectorcraftApp,
     p: Value,
     run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    relink(app, vec![p], None, None, |app, left, _| left.into_iter().flatten().next().map_or(Ok(()), |p| run(app, p)))
+    relink(app, vec![p], None, None, |app, left, _| {
+        let Some(p) = left.into_iter().flatten().next() else {
+            return Err("Nothing was relinked: the objects were deleted or linked to other files while the file was read".into());
+        };
+        run(app, p)
+    })
 }
 
 /// Runs `run`, which runs `links.update` with `p`, the command's params. Where placed files are read
@@ -821,6 +838,7 @@ fn spawn_labeled(
         embed: false,
         relink: false,
         update: false,
+        links: None,
         converts: false,
         chain,
         done,
@@ -1165,9 +1183,20 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         }
         Ok(Read::Relink(read, run)) => {
             app.sync_views();
+            let since = |links: Option<&RelinkLinks>| links.map_or_else(BTreeSet::new, |links| app.session.relinked_since(links));
+            let relinked = since(p.links.as_ref());
+            // The relinks given after this one replace the links it makes.
+            let later: Vec<_> = app.placing.pending.iter().map(|next| since(next.links.as_ref().filter(|_| next.doc == p.doc))).collect();
             app.session.hand_in_relink(Some(*read));
-            run(app);
+            run(app, relinked);
             app.session.hand_in_relink(None);
+            if app.session.active().is_some_and(|st| st.uid == p.doc) {
+                for (next, relinked) in app.placing.pending.iter_mut().zip(&later).filter(|(next, _)| next.doc == p.doc) {
+                    if let Some(links) = &mut next.links {
+                        app.session.follow_links(links, relinked);
+                    }
+                }
+            }
             return;
         }
         Ok(Read::Update(read, run)) => {
@@ -1517,6 +1546,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         embed: false,
         relink: false,
         update: false,
+        links: None,
         converts: false,
         chain: Some(chain),
         done: channel().1,

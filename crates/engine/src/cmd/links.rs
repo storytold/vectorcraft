@@ -60,7 +60,7 @@ use super::{
 mod relink_files;
 mod update_files;
 
-pub use relink_files::{RelinkCall, RelinkJob, RelinkRead};
+pub use relink_files::{RelinkCall, RelinkJob, RelinkLinks, RelinkRead};
 use relink_files::{RelinkFailure, RelinkFile, RelinkTarget};
 use update_files::{FilePlaces, FileToUpdate, Updated};
 pub use update_files::{UpdateJob, UpdateRead};
