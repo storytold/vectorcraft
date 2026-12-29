@@ -358,6 +358,49 @@ fn expand_keeps_fills_whose_bands_or_tiles_in_all_copies_exceed_the_object_limit
     }
 }
 
+/// Expand counts the bands of a gradient in every place of its Rasterize image: a path with two such fills
+/// stays when they pass the limit together, even if each fits.
+#[test]
+fn expand_keeps_two_rasterized_fills_whose_placed_bands_exceed_the_object_limit() {
+    use vectorcraft_flatten::expand::draws_pieces;
+    use vectorcraft_render::effects::PlacedImage;
+
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let rasterize = Effect { id: "rasterize".into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 50, "copies": 2, "patterns": true}), visible: true };
+    let fill = AppearanceItem::Fill(FillLayer { effects: vec![rasterize, transform], ..FillLayer::new(paint) });
+    let limit = 100;
+    for (fills, cap, stays) in [(1, limit, false), (2, 2 * limit, false), (2, limit, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let look = Appearance { items: vec![fill.clone(); fills], ..Default::default() };
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        let result = with_max_generated(cap, || {
+            assert!(draws_pieces(&n));
+            assert_eq!(PlacedImage::item_indices(&n), (0..fills).collect::<Vec<_>>());
+            s.execute("object.expand", &json!({"object": false, "steps": 20}))
+        });
+        let state = s.doc().unwrap();
+        if stays {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("a geometry effect could not be applied in full"), "{err}");
+            assert_eq!(state.doc.node(n.id), Some(&n));
+        } else {
+            assert!(!result.unwrap()["warning"].is_string());
+            assert_ne!(state.doc.node(n.id), Some(&n));
+            let count: usize = state.selection.objects.iter().map(|&id| state.doc.node(id).unwrap().count_with_masks()).sum();
+            assert_eq!(count > limit, fills == 2, "{fills} fills expand into {count} objects");
+        }
+    }
+}
+
 /// Expand also leaves the strokes and gradient fills of a path whose Crop Marks are past the object limit,
 /// alone or in a group with them. The path after it, whose effects fit, still expands.
 #[test]

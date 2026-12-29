@@ -3361,6 +3361,48 @@ fn a_random_fill_stays_put_in_each_copy_beside_an_expanded_gradient() {
     }
 }
 
+/// The random Transform effect of a Repeater's boundary in an opacity mask keeps its values, with Random
+/// off, when the copies of a gradient fill expand.
+#[test]
+fn a_mask_with_a_random_repeater_boundary_keeps_its_shape_when_gradient_copies_expand() {
+    use std::sync::Arc;
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{Appearance, OpacityMask, RepeatKind, RepeatSpec};
+    use vectorcraft_render::effects::{is_id_seeded, new_effect};
+
+    let copies = new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
+    let (mut s, id) = image_object(Painted::Gradient, &[], &[copies]);
+    s.edit("Opacity Mask", |d, _| {
+        let mut white_path = |rect| {
+            let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(rect), white))
+        };
+        let tile = white_path(Rect::new(65.0, 68.0, 89.0, 92.0));
+        let boundary = white_path(Rect::new(65.0, 68.0, 190.0, 105.0));
+        let mut spec = RepeatSpec::repeater(vec![tile], boundary);
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+        grid.distorted = true;
+        let effect = new_effect("distort.transform", &json!({"moveV": 24, "random": true})).unwrap();
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let art = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let mask = OpacityMask { linked: false, ..OpacityMask::new(art, true) };
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+        Ok(())
+    })
+    .unwrap();
+
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+    assert_eq!(live_fills(&s), 0);
+    let expanded = selected(&s);
+    let mask = expanded.extras().mask.as_ref().unwrap();
+    let NodeKind::Repeat(spec) = &mask.art.kind else { panic!("expected a Repeater mask") };
+    let RepeatKind::Repeater(grid) = &spec.kind else { panic!("expected a Repeater") };
+    assert!(!is_id_seeded(&grid.boundary_distortion.as_ref().unwrap().effects[0]));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels differ");
+}
+
 /// A path in a knockout group is one element of it also after its gradient fill expands: a partly
 /// transparent stroke above the fill still shows the fill under it.
 #[test]

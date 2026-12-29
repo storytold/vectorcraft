@@ -7,6 +7,7 @@ use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
+use vectorcraft_doc::random_transform::{is_random_here, settle_own};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
@@ -147,7 +148,8 @@ pub fn expand_drawn(
         let images = PlacedImage::item_indices(l);
         if images.is_empty() { expand_pieces(d, l, budget, &mut expand) } else { expand_beside_images(d, l, budget, &images, picked, &mut expand) }
     };
-    if count > limit {
+    // The finished art also counts every placement of an expanded image.
+    if count > limit || art.as_ref().is_some_and(|art| art.count_with_masks() > limit) {
         vectorcraft_render::effects::note_incomplete_effect();
         return None;
     }
@@ -238,20 +240,25 @@ pub(crate) fn drawn_pieces(d: &mut Document, l: &Node) -> Option<Node> {
 /// Gives the Transform effects with Random on in `n`, the objects in it and their opacity masks the values
 /// that they take by the ids, with Random off.
 pub(crate) fn settle_random(n: &mut Node) {
-    if seeded_here(n) {
-        vectorcraft_doc::random_transform::settle_own(n);
-    }
+    settle_own(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && has_seeded(&mask.art)
+        && has_random(&mask.art)
     {
         settle_random(Arc::make_mut(&mut mask.art));
     }
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return;
     }
-    for c in n.children_mut().into_iter().flatten().filter(|c| has_seeded(c)) {
+    for c in n.children_mut().into_iter().flatten().filter(|c| has_random(c)) {
         settle_random(Arc::make_mut(c));
     }
+}
+
+/// Checks the branches that settling visits before it copies shared art.
+fn has_random(n: &Node) -> bool {
+    is_random_here(n)
+        || n.extras().mask.as_ref().is_some_and(|mask| has_random(&mask.art))
+        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().into_iter().flatten().any(|c| has_random(c)))
 }
 
 /// Path `l`, which its effects make into separate objects, as the art the canvas draws
