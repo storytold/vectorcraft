@@ -3191,11 +3191,7 @@ fn soft_effects_keep_their_fade_with_every_preset() {
             let place = Point::new(x, 90.5);
             let before = pixel(&picture(&s), place);
             assert!(before[1] > 100 && before[1] < 240, "{what}: {before:?} is part of the fade");
-            // The image of a blur or a Feather alone has nothing to flatten over white.
-            if s.execute("object.flattenTransparency", &json!({"preset": preset, "preserveAlpha": preserve_alpha})).is_err() {
-                assert!(expanded && ["blur.gaussian", "stylize.feather"].contains(&effect), "{what}: nothing flattened");
-                continue;
-            }
+            run(&mut s, "object.flattenTransparency", json!({"preset": preset, "preserveAlpha": preserve_alpha}));
             let after = pixel(&picture(&s), place);
             assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 6), "{what}: {after:?}, not {before:?}");
         }
