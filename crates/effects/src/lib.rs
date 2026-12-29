@@ -100,9 +100,10 @@ pub use bake::{
     blends_left_out_since, builds_faces, copied_size, drawn_container_before_raster, drawn_patterns, draws_members, evaluating_before_raster,
     expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
     group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
-    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake, needs_reshaping,
-    preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces,
-    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
+    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, list_face_readers, needs_bake, needs_reshaping,
+    paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
+    replay_raster_staging_losses, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
+    try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
@@ -152,6 +153,7 @@ pub use raster::{
 pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
+pub use reshape::inline_graphics_held;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
     art_stage_maps, canvas_art, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects,
@@ -175,8 +177,8 @@ pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,
     MeshGraphics, MeshPaint, RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, ROTATE, ROTATE_SURFACES,
     ROTATION_PRESETS, RenderSettings, SHADING_COLORS, SOLIDS, SolidMesh, THREE_D_TYPES, WireStrokes, classic_extrude_options, classic_shading,
-    extrude_options, graphic_bounds, graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_three_d, mapped_graphics,
-    mesh_graphics_art, mesh_graphics_read, missing_symbol, render_settings, rendered, renders_image, renders_wireframe, solid_art,
+    extrude_options, graphic_bounds, graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_solid_effect, is_three_d,
+    mapped_graphics, mesh_graphics_art, mesh_graphics_read, missing_symbol, render_settings, rendered, renders_image, renders_wireframe, solid_art,
     solid_art_draft_in, solid_art_drawn_in, solid_art_in, takes_graphics, three_d_meshes, three_d_meshes_in, three_d_meshes_of, three_d_meshes_of_in,
     three_d_meshes_to_export, three_d_params_as, three_d_wireframe_in, three_d_wireframe_with, validate_solid, validate_solid_in, validate_three_d,
     validate_three_d_at, validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,

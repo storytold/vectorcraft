@@ -451,10 +451,12 @@ impl MoveSnap {
     /// [`Self::new`] for the slices `ids` dragged by the Slice Selection tool, which snap by the box
     /// around their rectangles, an object slice's being its object's geometric bounds, where the
     /// object is stored: `object.slice.move` moves it there. Neither those slices nor the objects of
-    /// the object slices among them are targets. The tool makes no copies, so none are gathered.
+    /// the object slices among them, with the crop marks that move along, are targets. The tool makes
+    /// no copies, so none are gathered.
     pub(crate) fn of_slices(cx: &ToolContext, ids: &[NodeId]) -> Self {
         // What moves, for Spacing Guides. A user slice's id names no object.
-        let moving = Selection { objects: ids.to_vec(), ..Default::default() };
+        let moved: Vec<NodeId> = ids.iter().map(|id| cx.doc.slice_group(*id).unwrap_or(*id)).collect();
+        let moving = Selection { objects: moved.clone(), ..Default::default() };
         let cx = &ToolContext { selection: &moving, ..*cx };
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let objects: Vec<NodeId> = ids.iter().copied().filter(|id| cx.doc.slice(*id).is_none()).collect();
@@ -462,8 +464,8 @@ impl MoveSnap {
         let bounds = ids.iter().filter_map(|id| Some(cx.doc.slice(*id)?.rect)).chain(art).reduce(|a, b| a.union(b));
         Self {
             edges: bounds.filter(|_| guides),
-            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, ids).with_slices(cx, ids))),
-            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, ids).map(ShownTargets::new) },
+            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, &moved).with_slices(cx, ids))),
+            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, &moved).map(ShownTargets::new) },
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             ..Self::grid_only(bounds, bounds.filter(|_| guides))
         }

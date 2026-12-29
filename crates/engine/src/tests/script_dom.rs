@@ -6,6 +6,35 @@ use crate::*;
 
 include!("support/script_dom.rs");
 
+#[test]
+fn releasing_a_crop_marks_groups_slice_checks_the_sliced_object() {
+    let (mut s, art, _) = doc();
+    s.execute("object.slice.make", &json!({"ids": [art.0]})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [art.0], "effect": "cropMarks", "item": null})).unwrap();
+    let out = s.execute("effect.expandAppearance", &json!({"ids": [art.0]})).unwrap();
+    let group = NodeId(out["ids"][0].as_u64().unwrap());
+    let sliced = s.doc().unwrap().doc.node(group).unwrap().sliced().unwrap().id;
+    assert_ne!(group, sliced);
+
+    let release = "app.activeDocument.groupItems[0].sliced = false;";
+    for (visible, locked) in [(false, false), (true, true), (true, false)] {
+        s.edit("Set slice protection", |d, _| {
+            let n = d.node_mut(sliced).unwrap();
+            n.visible = visible;
+            n.locked = locked;
+            Ok(())
+        })
+        .unwrap();
+        if visible && !locked {
+            run(&mut s, release).unwrap();
+        } else {
+            let e = failure(&mut s, release);
+            assert!(e.contains("Cannot edit") && e.contains(&format!(" {}: it, or a layer or group it is in, is hidden or locked", sliced.0)), "{e}");
+        }
+        assert_eq!(s.doc().unwrap().doc.node(group).unwrap().sliced().is_some(), !visible || locked);
+    }
+}
+
 /// Each anchor `controlBounds` visits counts toward the data a run passes, so reading the bounds of
 /// a large path again and again ends the run where reading its geometric bounds does not.
 #[test]

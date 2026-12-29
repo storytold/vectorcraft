@@ -1809,6 +1809,55 @@ mod expansion_tests {
         }
     }
 
+    /// The copies of a Repeat or blend inside another Repeat keep its own stroke where Outline Stroke
+    /// reads it in the faces of a 3D effect around it, though the document does not hold the copies.
+    /// Without a 3D effect the stroke does not draw, and no group has it.
+    #[test]
+    fn a_nested_repeat_keeps_an_own_stroke_that_shapes_the_faces_of_a_3d_effect() {
+        let color = |r: f32, g: f32, b: f32| Paint::solid(Color::rgb(r, g, b));
+        for blended in [false, true] {
+            for (on_group, on_repeat) in [(false, false), (true, false), (false, true)] {
+                let mut doc = Document::new(400.0, 400.0);
+                let look = Appearance::basic(color(0.0, 0.0, 1.0), Paint::None, 0.0);
+                let square = Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look));
+                let grid =
+                    |doc: &mut Document, source: Arc<Node>| Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![source], 2.0, 2.0)));
+                let mut inner = grid(&mut doc, square.clone());
+                if blended {
+                    let mut key = Node::clone(&square);
+                    key.id = doc.alloc_id();
+                    key.transform(Affine::translate((60.0, 0.0)), vectorcraft_doc::Scaling::default());
+                    let spec =
+                        Box::new(vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(1), ..Default::default() });
+                    inner = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(inner), Arc::new(key)], spec });
+                }
+                inner.appearance = Appearance::basic(Paint::None, color(1.0, 0.0, 0.0), 6.0).into();
+                inner.appearance.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+                let extrude = vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true };
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+                if on_group {
+                    group.appearance.effects.push(extrude.clone());
+                }
+                let mut art = grid(&mut doc, Arc::new(group));
+                if on_repeat {
+                    art.appearance.effects.push(extrude);
+                }
+                RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+                assert!(!holds_repeat(&art));
+                let (mut outlining, mut stroked) = (0, 0);
+                art.walk(&mut |n| {
+                    if matches!(n.kind, NodeKind::Group { .. }) && n.appearance.effects.iter().any(|e| e.id == "path.outlineStroke") {
+                        outlining += 1;
+                        stroked += usize::from(n.appearance.stroke().is_some_and(|s| s.paint == color(1.0, 0.0, 0.0)));
+                    }
+                });
+                let what = format!("blend: {blended}, 3D on the group: {on_group}, on the Repeat: {on_repeat}");
+                assert!(outlining > 1, "{what}: {outlining} copies");
+                assert_eq!(stroked, if on_group || on_repeat { outlining } else { 0 }, "{what}");
+            }
+        }
+    }
+
     /// An envelope around a nested Repeat becomes a group with Knockout Group Off, as its parts never
     /// knock each other out. One with a Repeat in its opacity mask only stays live and keeps On.
     #[test]

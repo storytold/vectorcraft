@@ -44,6 +44,7 @@ pub(crate) mod effectcmd;
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub mod expand;
+mod faces;
 pub(crate) mod fileinfo;
 pub mod fileio;
 pub mod findfiles;

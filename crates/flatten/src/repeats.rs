@@ -49,11 +49,12 @@ fn past_expansion_limit(label: &str) -> EngineError {
 }
 
 /// Live object `n`, its knockout settled ([`crate::envelope::settle_knockouts`]), as the group that
-/// `expanded` holds, with `n`'s own look. Each copy in it gets its own ids, and what the copy records
-/// by id (the objects on a path, a connector's ends) names them.
-fn nested_group(d: &mut Document, n: &Node, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
+/// `expanded` holds, with `n`'s own look; `solid` is as for [`crate::envelope::keep_own_look`]. Each copy
+/// in it gets its own ids, and what the copy records by id (the objects on a path, a connector's ends)
+/// names them.
+fn nested_group(d: &mut Document, n: &Node, solid: bool, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
     let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-    crate::envelope::keep_own_look(d, n, &mut group, false);
+    crate::envelope::keep_own_look(d, n, &mut group, false, solid);
     for copy in group.children_mut().into_iter().flatten() {
         *copy = Arc::new(d.reid_with_connectors(copy));
     }
@@ -169,7 +170,7 @@ impl<'a> RepeatExpansion<'a> {
         tracked: &mut HashMap<NodeId, Vec<NodeId>>,
     ) -> Result<Node> {
         let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
-        crate::envelope::keep_own_look(d, n, &mut group, false);
+        crate::envelope::keep_own_look(d, n, &mut group, false, false);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
@@ -223,11 +224,11 @@ impl<'a> RepeatExpansion<'a> {
         match &art.kind {
             NodeKind::Repeat(_) => {
                 let placed = vectorcraft_doc::live::expanded_repeat_group_charged(art, d, &mut self.copies_left);
-                *art = nested_group(d, art, placed, label)?;
+                *art = nested_group(d, art, solid, placed, label)?;
             }
             NodeKind::Blend { children, .. } if holds(children) => {
                 let placed = vectorcraft_doc::live::expanded_group_charged(art, Default::default(), &mut self.copies_left);
-                *art = nested_group(d, art, placed, label)?;
+                *art = nested_group(d, art, solid, placed, label)?;
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;

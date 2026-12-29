@@ -1,0 +1,176 @@
+//! The paths and type that Expand, Create Outlines and Outline Stroke leave as they are because their
+//! outlines would change the faces that a 3D effect on an object around them builds.
+
+use std::collections::{BTreeSet, HashSet};
+
+use serde_json::Value;
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_flatten::expand::only_shapes;
+use vectorcraft_render::effects;
+
+use super::effectcmd::{FacesAround, held_by_faces};
+use super::expand::report_left_because;
+use super::pathops::outlinable;
+use super::{EngineError, Result};
+
+/// The warning of Create Outlines and Outline Stroke for objects that they left as they are, and their error
+/// when they left them all.
+const FACES_STAY: &str = "Some objects were left as they are because replacing them would change what a 3D effect around them draws \
+     (expand the appearance of the object with that effect first)";
+
+/// The paths and type found so far that stay as they are to keep the faces of the 3D effects around them.
+#[derive(Default)]
+pub(super) struct KeptFaces {
+    around: FacesAround,
+    kept: BTreeSet<NodeId>,
+}
+
+impl KeptFaces {
+    /// Notes `n` when `keeps`, and returns that.
+    fn note(&mut self, n: &Node, keeps: bool) -> bool {
+        if keeps {
+            self.kept.insert(n.id);
+        }
+        keeps
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+    }
+
+    /// Is there a 3D effect around object `id` of `d` that builds faces?
+    fn any_around(&mut self, d: &Document, id: NodeId) -> bool {
+        self.around.hold(d, id, false, || true)
+    }
+
+    /// Does path `l` have more than one fill or stroke that paints, and a 3D effect around object `at` that builds
+    /// its solids from them together? The art of one of them, apart from the others, would get a solid of its own.
+    /// `at` is `l`, or the object of `d` whose art holds `l`. The fills and strokes of a path in a compound shape
+    /// ([`only_shapes`]) give no solid.
+    pub(super) fn splits_solid(&mut self, d: &Document, l: &Node, at: NodeId) -> bool {
+        let splits = !only_shapes(d, l) && self.around.hold(d, at, true, || effects::paints_twice(d, l));
+        self.note(l, splits)
+    }
+
+    /// Does path `l` keep its strokes: because of [`Self::splits_solid`], or because the 3D effect draws a brushed
+    /// stroke of it as a plain one? The outlines of that stroke are the art of its brush. `false` for a path
+    /// without strokes to outline.
+    pub(super) fn keeps_strokes(&mut self, d: &Document, l: &Node, at: NodeId) -> bool {
+        let stroked = l.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
+        if !stroked {
+            return false;
+        }
+        let hides_brush = !only_shapes(d, l) && self.around.hold(d, at, false, || effects::paints_with_a_brush(l));
+        self.note(l, hides_brush) || self.splits_solid(d, l, at)
+    }
+
+    /// Does type `n` stay type? It does where its outlines would give a 3D effect around object `at` more fills and
+    /// strokes or split its solids. `at` as for [`Self::splits_solid`].
+    pub(super) fn keeps_type(&mut self, d: &Document, n: &Node, at: NodeId) -> bool {
+        let (below, above) = n.appearance.split_contents();
+        let keeps = self.around.hold(d, at, false, || effects::paints_type_in_more_than_one_look(n))
+            || (below.iter().any(effects::paints) && above.iter().any(effects::paints) && self.around.hold(d, at, true, || true));
+        self.note(n, keeps)
+    }
+
+    /// The `result` of a command that left the noted objects as they are. They are listed in its reply with a
+    /// warning, and are the reason for its error when that is `nothing`, the one for having nothing to change.
+    pub(super) fn report(&self, result: Result<Value>, nothing: &str) -> Result<Value> {
+        if self.is_empty() {
+            return result;
+        }
+        match result {
+            Ok(mut reply) => {
+                let kept: Vec<NodeId> = self.kept.iter().copied().collect();
+                report_left_because(&mut reply, &kept, FACES_STAY);
+                Ok(reply)
+            }
+            Err(EngineError::Other(message)) if message == nothing => Err(EngineError::Other(FACES_STAY.into())),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// What Expand leaves as it is in the selection to keep the faces of the 3D effects around it.
+#[derive(Default)]
+pub(super) struct Unexpanded {
+    /// The objects that stay whole.
+    pub(super) whole: HashSet<NodeId>,
+    /// Those of them in a group that stays: blends, Repeats, Intertwine groups and placed documents outside such a
+    /// group expand before Expand Appearance.
+    pub(super) live: HashSet<NodeId>,
+    /// The paths that keep their fills.
+    pub(super) fills: HashSet<NodeId>,
+    /// The paths that keep their strokes.
+    pub(super) strokes: HashSet<NodeId>,
+}
+
+impl Unexpanded {
+    /// Those in the objects `roots` of `d`. `baked` tells whether Expand takes its Expand Appearance step, which
+    /// leaves objects with everything in them ([`held_by_faces`]).
+    pub(super) fn under(d: &Document, roots: &[NodeId], faces: &mut KeptFaces, baked: impl FnOnce() -> bool) -> Self {
+        let mut stays = Self::default();
+        for n in roots.iter().filter_map(|id| d.node(*id)) {
+            if faces.any_around(d, n.id) {
+                stays.add(d, n, None, faces);
+            }
+        }
+        if roots.iter().any(|id| faces.any_around(d, *id)) && baked() {
+            for n in held_by_faces(d, roots).iter().filter_map(|id| d.node(*id)) {
+                n.walk(&mut |c| _ = stays.whole.insert(c.id));
+                if matches!(n.kind, NodeKind::Group { .. }) {
+                    n.walk(&mut |c| _ = stays.live.insert(c.id));
+                }
+            }
+        }
+        stays
+    }
+
+    /// Those in `art`, which takes the place of object `at` of `d`. `None` when no 3D effect is around `at`.
+    pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, faces: &mut KeptFaces) -> Option<Self> {
+        faces.any_around(d, at).then(|| {
+            let mut stays = Self::default();
+            stays.add(d, art, Some(at), faces);
+            stays
+        })
+    }
+
+    fn add(&mut self, d: &Document, n: &Node, at: Option<NodeId>, faces: &mut KeptFaces) {
+        // Expand Appearance makes art of an object with a 3D effect and of what it holds.
+        if n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id)) {
+            return;
+        }
+        // Hidden members of the art give no faces. Those of the document are checked where they are.
+        if at.is_some() && !n.visible {
+            return;
+        }
+        let place = at.unwrap_or(n.id);
+        match &n.kind {
+            NodeKind::Text(_) => {
+                if faces.keeps_type(d, n, place) {
+                    self.whole.insert(n.id);
+                }
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => self.add_path(d, n, place, faces),
+            _ => {
+                if n.is_compound_shape() {
+                    self.add_path(d, n, place, faces);
+                }
+                for c in n.children().into_iter().flatten() {
+                    self.add(d, c, at, faces);
+                }
+            }
+        }
+    }
+
+    fn add_path(&mut self, d: &Document, l: &Node, at: NodeId, faces: &mut KeptFaces) {
+        let strokes = faces.keeps_strokes(d, l, at);
+        if strokes {
+            self.strokes.insert(l.id);
+        }
+        // The fills of a compound shape expand once its strokes are outlined, which makes it a path.
+        if faces.splits_solid(d, l, at) || (strokes && l.is_compound_shape()) {
+            self.fills.insert(l.id);
+        }
+    }
+}

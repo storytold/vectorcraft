@@ -228,12 +228,15 @@ pub(super) fn report_left(reply: &mut Value, left: &[NodeId]) {
     report_left_because(reply, left, LEFT_LIVE);
 }
 
-/// List `left`, the objects that a command left as they are, in its `reply`, with `reason` as the warning.
+/// List `left`, the objects that a command left as they are, in its `reply`, after those listed there for another
+/// reason, with `reason` as the warning.
 pub(in crate::cmd) fn report_left_because(reply: &mut Value, left: &[NodeId], reason: &str) {
     if left.is_empty() {
         return;
     }
-    reply["leftLive"] = json!(left.iter().map(|id| id.0).collect::<Vec<_>>());
+    let mut listed = reply["leftLive"].as_array().cloned().unwrap_or_default();
+    listed.extend(left.iter().map(|id| json!(id.0)));
+    reply["leftLive"] = Value::Array(listed);
     // A reply with one warning can come without the list.
     if reply["warningDetails"].is_null()
         && let Some(warning) = reply["warning"].as_str()
@@ -258,5 +261,8 @@ mod tests {
         let mut reply = json!({"warning": "One warning; with punctuation"});
         report_left(&mut reply, &[NodeId(7)]);
         assert_eq!(reply["warningDetails"], json!(["One warning; with punctuation", LEFT_LIVE]));
+        report_left_because(&mut reply, &[NodeId(9)], "Another reason");
+        assert_eq!(reply["leftLive"], json!([7, 9]));
+        assert_eq!(reply["warningDetails"], json!(["One warning; with punctuation", LEFT_LIVE, "Another reason"]));
     }
 }

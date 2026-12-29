@@ -12846,6 +12846,23 @@ it draws the object without the solid; exports and `assets.add3D` read the file 
 read, an export writes its preview without the solid. An image, alone or in a group, is refused with "trace it first
 with Object › Image Trace › Make", a placed document whose file can't be read with its file's name, and the command changes nothing. On a group, an opacity mask on a member, or on a group inside
 it, masks that member's solids ([three-d.md](three-d.md#groups)).
+Outline Stroke and plug-in effects on a group, symbol instance or live object read its own strokes and fills when a 3D
+effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
+any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
+effects, the effects of its fills and strokes, and the art of its brushes. They draw all characters of type in its own fills
+and strokes, or else in those of its first painted characters. Expand Appearance leaves an object with any of these, and
+type that it would outline in more than one fill or stroke, as it is, with a warning, or an error when nothing else expands,
+because its expanded art would make other faces or an image, from which a 3D effect builds nothing. It also leaves an object
+that would become a separate object for each of two or more fills and strokes, when the 3D effect is not Rotate or Rotate
+(Classic): the other 3D effects leave out the lower fills of a path (Revolve draws one fill or stroke of it) and draw the
+walls of its fill under its strokes, and separate objects each get a solid of their own. `object.expand` leaves the same
+objects, with everything in them, for the same reasons. In a group with any 3D effect it also leaves the brushed strokes of a
+path, and type without effects whose outlines would have other fills or strokes than the faces draw. When the 3D effect is not
+Rotate or Rotate (Classic), it also leaves type with fills or strokes of its own both below and above its characters, and the
+gradient fills, pattern fills and strokes of a path that paints with more than one fill or stroke.
+`type.createOutlines` leaves the same type, and `object.path.outlineStroke` the same strokes: `leftLive` lists the IDs of
+the objects and `warning` gives the reason, which is the error when nothing else is outlined. Expand the
+object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
 `cap` (true solid, false hollow), `bevel` (`none`, `classic`, `rounded`, `cove`, `step`, `ogee`), `bevelWidth`
@@ -15777,8 +15794,10 @@ of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.e
 and `object.flattenTransparency` where it outlines strokes or type or takes objects apart, make the paths too, but replace the
 objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
 Hidden effects of the group stay on it, hidden.
-Paint that reaches only objects that stay is left as it is. Type and live shapes in an envelope that stays are left
-editable; Expand still expands the blends, repeats, symbol instances and effects in it, which it does first.
+Paint that reaches only objects that stay is left as it is. An envelope that stays keeps everything in it as it was. The
+exception is an envelope that a step before replaced: Expand Appearance made art of its effects, or of those of a group
+around it, or a blend, repeat, symbol instance or placed document that held it became art. Expand has then already made
+art of the blends, repeats, symbol instances and effects in it.
 When a compound shape, or a group around it, is selected, `object.path.outlineStroke`, `object.expand` and
 `object.flattenTransparency` leave the strokes of its members: the compound shape does not draw them, and outlines would
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example
@@ -16180,7 +16199,8 @@ holds symbol instances that `object` expands, or when a group whose own fills an
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
 only their art or that group holds it, which Fill and Stroke reach only with `object` on;
 `strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
-expands only with `stroke` on, since that makes the shape a path), and `object.mesh.create` on a gradient-filled object colours the
+expands only with `stroke` on, since that makes the shape a path; the objects, type, fills and strokes that `object.expand`
+leaves to keep the faces of a 3D effect around the selection do not count), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -23374,6 +23394,12 @@ or of a layer that holds one, covers the symbol's art.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
+`effect.expandAppearance` turns a sliced object with Crop Marks into a group of the object and its marks. The slice
+stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
+that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
+second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group. This
+holds while the group has just the object and its marks, and the marks are unfilled lines in a group with the name
+`Trim Marks` (VectorCraft's own rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
 `object.slice.fromGuides` (the grid the ruler guides cut the artboards into), `object.slice.fromSelection`,
 `object.slice.duplicate {dx?, dy?}`, `object.slice.combine`, `object.slice.divide {rows? | rowHeight?, columns? |
