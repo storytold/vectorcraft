@@ -28,7 +28,7 @@ use super::fileio::{self, create_dir, extension, read_file, write_file, write_ne
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_linked_paints, map_swatch_links, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
@@ -1520,7 +1520,13 @@ pub fn shown_patterns(d: &vectorcraft_doc::Document, src: &vectorcraft_doc::Docu
     }
     let mut out = src.clone();
     out.spot_use_lab = d.spot_use_lab;
-    (map_swatch_links(&mut out, &mut labs.follow()) > 0).then_some(out)
+    let mut follow = labs.follow();
+    let recolored = map_linked_paints(&mut out, &mut |p| {
+        let mut shown = matches!(p, Paint::Solid { .. } | Paint::Gradient(_)).then(|| p.clone())?;
+        shown.map_links_keeping_mixes(&mut follow);
+        (shown != *p).then_some(shown)
+    });
+    (recolored > 0).then_some(out)
 }
 
 /// Paint `p` with each link to a swatch that `links` names changed to the name it maps to.

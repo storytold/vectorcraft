@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::swatch::InkColor;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, Swatch, SwatchGroup, tint_percent};
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::swatches::{LinkFn, PaintFn, color_name, map_node_paints, map_node_solid_paints, node_colors, visit_node_paints};
+use vectorcraft_doc::swatches::{LinkFn, PaintFn, color_name, map_node_paints, node_colors, visit_node_paints};
 use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 
 use super::graph::{follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
@@ -908,7 +908,15 @@ fn default_paints(pd: &mut vectorcraft_tools::PaintDefaults) -> impl Iterator<It
     [&mut pd.fill, &mut pd.stroke].into_iter().chain(template)
 }
 
-/// Apply a swatch-link rewrite to the document ([`Document::map_solid_paints`]) and to the art of
+/// Apply a swatch-link rewrite ([`Paint::map_links`]) to the paints that [`map_linked_paints`] takes.
+pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
+    map_linked_paints(d, &mut |p| {
+        let mut p = matches!(p, Paint::Solid { .. } | Paint::Gradient(_)).then(|| p.clone())?;
+        p.map_links(f).then_some(p)
+    })
+}
+
+/// Apply a rewrite of colors to the paints of the document ([`Document::map_paints`]) and to the art of
 /// the brushes in its library, which is stored again only when a brush's paint changed. A Hue Shift
 /// key that was the color of a recolored paint takes the paint's new color. The legend labels in a
 /// pie's wedges take the contrast a redraw gives them where a wedge turned dark or light
@@ -916,12 +924,12 @@ fn default_paints(pd: &mut vectorcraft_tools::PaintDefaults) -> impl Iterator<It
 /// Stored entries are stored again as they were read, except that a brush whose paint changed is
 /// merged into its entry ([`merge_stored`]), so fields the brush definition does not read are kept
 /// at every level.
-pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
-    let n = recolor_with_wedge_labels(d, |d| d.map_solid_paints(f));
+pub(super) fn map_linked_paints(d: &mut Document, f: &mut PaintFn) -> usize {
+    let n = recolor_with_wedge_labels(d, |d| d.map_paints(f));
     let mode = d.color_mode;
     n + edit_brush_library(d, &mut |b| {
         let shades: Vec<_> = b.art().into_iter().map(wedge_shades).collect();
-        let in_brush = map_brush_links(b, f);
+        let in_brush = map_brush_paints(b, f);
         if in_brush > 0 {
             b.art_mut().into_iter().zip(&shades).for_each(|(art, was)| follow_wedge_shades(art, was, mode));
         }
@@ -929,16 +937,16 @@ pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
     })
 }
 
-/// [`map_swatch_links`] for the art of brush `b` and its Hue Shift key, without the legend labels
+/// [`map_linked_paints`] for the art of brush `b` and its Hue Shift key, without the legend labels
 /// of pies in it.
-fn map_brush_links(b: &mut vectorcraft_brush::Brush, f: &mut LinkFn) -> usize {
+fn map_brush_paints(b: &mut vectorcraft_brush::Brush, f: &mut PaintFn) -> usize {
     use vectorcraft_brush::{BrushKind, Colorization};
     let key = match b.kind.colorization() {
         Colorization::HueShift { key } => Some(key),
         _ => None,
     };
     let before = key.map(|_| art_paint_colors(b.art()));
-    let in_brush = b.art_mut().into_iter().map(|art| map_node_solid_paints(art, &mut *f)).sum::<usize>();
+    let in_brush = b.art_mut().into_iter().map(|art| map_node_paints(art, &mut *f)).sum::<usize>();
     let (Some(key), Some(before)) = (key, before) else { return in_brush };
     // Colors are compared by hex value, as `art_colors` (Brush Options' key colors) lists them.
     let same = |a: &Color, b: &Color| a.to_hex() == b.to_hex();
