@@ -797,9 +797,6 @@ pub struct UiState {
     pub toolbar_advanced: bool,
     #[serde(default = "yes")]
     pub task_bar: bool,
-    /// Anchor the Contextual Task Bar to selected characters while editing text.
-    #[serde(default)]
-    pub task_bar_follows_text_selection: bool,
     /// Where the Contextual Task Bar was dragged or pinned, and the document it was moved in. Not
     /// saved: the bar starts under the selection at every launch.
     #[serde(skip)]
@@ -1948,7 +1945,6 @@ impl Default for UiState {
             toolbar_compact: false,
             toolbar_advanced: false,
             task_bar: true,
-            task_bar_follows_text_selection: false,
             task_bar_place: Default::default(),
             task_bar_hidden_actions: Default::default(),
             quick_pen_bar: true,

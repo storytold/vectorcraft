@@ -728,37 +728,39 @@ fn reset_preferences_resets_the_ui_only_rows() {
 #[test]
 fn follow_selected_text_can_be_enabled_and_reset() {
     let mut a = app();
-    assert!(!a.ui.task_bar_follows_text_selection);
+    let setting = |a: &mut VectorcraftApp| a.run("prefs.get", json!({"key": "taskBarFollowsText"})).unwrap();
+    assert_eq!(setting(&mut a), json!(false));
     let enable = |a: &mut VectorcraftApp| {
         open(a, Some("User Interface"));
-        set_field(a, "__taskBarFollowsText", json!(true)).unwrap();
+        set_field(a, "taskBarFollowsText", json!(true)).unwrap();
         confirm(a).unwrap();
-        assert!(a.ui.task_bar_follows_text_selection);
+        assert_eq!(setting(a), json!(true));
     };
 
     enable(&mut a);
     open(&mut a, Some("User Interface"));
     reset_section(&mut a, "User Interface");
-    assert_eq!(field(&a, "__taskBarFollowsText"), json!(false));
-    assert!(a.ui.task_bar_follows_text_selection, "section reset applies on OK");
+    assert_eq!(field(&a, "taskBarFollowsText"), json!(false));
+    assert_eq!(setting(&mut a), json!(true), "section reset applies on OK");
     confirm(&mut a).unwrap();
-    assert!(!a.ui.task_bar_follows_text_selection);
+    assert_eq!(setting(&mut a), json!(false));
 
-    enable(&mut a);
+    a.run("prefs.set", json!({"key": "taskBarFollowsText", "value": true})).unwrap();
+    assert_eq!(setting(&mut a), json!(true));
     open(&mut a, Some("User Interface"));
     reset_preferences(&mut a, PromptChoice::Proceed);
-    assert_eq!(field(&a, "__taskBarFollowsText"), json!(false));
+    assert_eq!(field(&a, "taskBarFollowsText"), json!(false));
     confirm(&mut a).unwrap();
-    assert!(!a.ui.task_bar_follows_text_selection);
+    assert_eq!(setting(&mut a), json!(false));
 
     enable(&mut a);
-    a.run("prefs.reset", json!({"category": "Type"})).unwrap();
-    assert!(a.ui.task_bar_follows_text_selection, "other categories keep the setting");
-    open(&mut a, Some("User Interface"));
     a.run("prefs.reset", json!({"category": "General"})).unwrap();
-    assert_eq!(field(&a, "__taskBarFollowsText"), json!(false));
+    assert_eq!(setting(&mut a), json!(true), "other categories keep the setting");
+    open(&mut a, Some("User Interface"));
+    a.run("prefs.reset", json!({"category": "User Interface"})).unwrap();
+    assert_eq!(field(&a, "taskBarFollowsText"), json!(false));
     confirm(&mut a).unwrap();
-    assert!(!a.ui.task_bar_follows_text_selection);
+    assert_eq!(setting(&mut a), json!(false));
 }
 
 /// A page's own reset also resets the UI-only row of that page, and only that one.

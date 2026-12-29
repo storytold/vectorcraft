@@ -207,7 +207,7 @@ pub struct CanvasCache {
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
     /// Where the Contextual Task Bar hung on the last pass, with the document's uid: a live font preview holds it
     /// there, as the preview changes the selection's bounds under the open list ([`canvas::task_bar::offered`]).
-    pub task_bar_anchor: Option<(u64, Vec<craft_geom::Point>)>,
+    pub task_bar_anchor: Option<(u64, Arc<[Point]>)>,
     /// Selection descriptions and announcements, kept with each open document.
     pub(crate) selection_descriptions: HashMap<u64, canvas::SelectionDescription>,
     /// The last live canvas's document, so returning to a visited tab announces its selection.
@@ -655,7 +655,7 @@ pub struct TaskBarTextAnchorCache {
     pub(crate) key: (u64, u64, NodeId, u64),
     // A weak reference distinguishes a restored revision without keeping the old document alive.
     pub(crate) snapshot: std::sync::Weak<vectorcraft_doc::Document>,
-    pub(crate) bounds: Option<((usize, usize, usize), Option<craft_geom::Rect>)>,
+    pub(crate) points: Option<((usize, usize, usize), Option<Arc<[Point]>>)>,
     pub(crate) fallback_layout: Option<(vectorcraft_doc::TextObject, std::sync::Arc<vectorcraft_text::TextLayout>)>,
 }
 

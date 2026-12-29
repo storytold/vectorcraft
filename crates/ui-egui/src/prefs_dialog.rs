@@ -47,7 +47,6 @@ pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__smartGuides", "Smart Guides", "Smart Guides (View → Smart Guides)"),
     ("__snapToGrid", "Guides & Grid", "Snap to Grid"),
     ("__taskBar", "General", "Enable Contextual Task Bar"),
-    ("__taskBarFollowsText", "General", "Follow Selected Text"),
 ];
 
 /// The pages a search finds by the names on them, each with those names in English and in `lang`: the drawing-related
@@ -481,7 +480,6 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     draft.set("__smartGuides", &app.ui.view.smart_guides);
     draft.set("__snapToGrid", &app.ui.view.snap_to_grid);
     draft.set("__taskBar", &app.ui.task_bar);
-    draft.set("__taskBarFollowsText", &app.ui.task_bar_follows_text_selection);
     if let Some(agents) = agent_settings(app) {
         draft.set(model::AGENTS_KEY, &agents);
     }
@@ -918,14 +916,13 @@ pub(crate) fn save_switch(app: &mut VectorcraftApp, key: &str, on: bool) -> Resu
 
 /// The default of each UI-only row ([`UI_FIELDS`]), by key. Enable Contextual Task Bar takes the value the current
 /// workspace was saved with, so a reset leaves the workspace as it was saved.
-fn default_ui_fields(ui: &crate::UiState) -> [(&'static str, bool); 4] {
+fn default_ui_fields(ui: &crate::UiState) -> [(&'static str, bool); 3] {
     let first = crate::UiState::default();
     let task_bar = crate::workspaces::saved_task_bar(ui);
     [
         ("__smartGuides", first.view.smart_guides),
         ("__snapToGrid", first.view.snap_to_grid),
         ("__taskBar", task_bar),
-        ("__taskBarFollowsText", first.task_bar_follows_text_selection),
     ]
 }
 
@@ -956,7 +953,6 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
             "__smartGuides" => app.ui.view.smart_guides = value,
             "__snapToGrid" => app.ui.view.snap_to_grid = value,
             "__taskBar" => app.ui.task_bar = value,
-            "__taskBarFollowsText" => app.ui.task_bar_follows_text_selection = value,
             _ => continue,
         }
         // The window shows the reset row, so OK keeps it.

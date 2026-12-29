@@ -36,7 +36,7 @@ const fn section(title: &'static str, keys: &'static [&'static str]) -> Section 
 }
 
 /// The window's preference pages in the order of the categories, each setting on exactly one of them. Rows that are
-/// not preferences: `__smartGuides`, `__snapToGrid`, `__taskBar` and `__taskBarFollowsText` (the UI-only rows), `prefsFile`,
+/// not preferences: `__smartGuides`, `__snapToGrid` and `__taskBar` (the UI-only rows), `prefsFile`,
 /// `resetWarningDialogs`, `scriptAccess`, `editOriginal`, `transparencyGridPreview`, `renderThreadsAutomatic` and the
 /// rows that open an options dialog (`open…Options`).
 pub const PREF_PLACEMENT: &[Page] = &[
@@ -292,8 +292,8 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "uiToolIcons",
                     "toolIconSize",
                     "__taskBar",
-                    "__taskBarFollowsText",
                     "taskBarPaintPopover",
+                    "taskBarFollowsText",
                     "hideStatusBarSnapping",
                     "showStatusBarTimings",
                     "hidePropertiesSnapOptions",

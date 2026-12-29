@@ -6,7 +6,6 @@
 pub const DESCRIPTIONS: &[(&str, &str)] = &[
     // General
     ("__taskBar", "Shows a bar of commands for the selection or tool on the canvas; it hides while you drag and in Presentation Mode."),
-    ("__taskBarFollowsText", "When enabled, the Contextual Task Bar follows selected characters while editing text. Off by default."),
     ("keyboardIncrement", "How far an arrow key moves the selection; with Shift, it moves ten times as far."),
     ("constrainAngle", "The angle of the axes that arrow keys move along and that Shift holds drawing and moving to."),
     ("cornerRadius", "The corner radius the Rounded Rectangle tool draws with; changing the radius while drawing changes this value too."),
@@ -498,6 +497,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "taskBarPaintPopover",
         "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
     ),
+    ("taskBarFollowsText", "The Contextual Task Bar follows selected characters while editing text. Off by default."),
     (
         "hideStatusBarSnapping",
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",

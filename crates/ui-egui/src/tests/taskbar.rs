@@ -553,8 +553,8 @@ fn opt_in_task_bar_tracks_selected_text_range_across_lines() {
     select(&mut app, &[id]);
     app.session.select_tool("type", Default::default()).unwrap();
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
-    assert!(!app.ui.task_bar_follows_text_selection, "the opt-in is off by default");
-    app.ui.task_bar_follows_text_selection = true;
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarFollowsText"})).unwrap(), json!(false), "the opt-in is off by default");
+    app.run("prefs.set", json!({"key": "taskBarFollowsText", "value": true})).unwrap();
     let first = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
     let selection_before = app.session.active().unwrap().selection.clone();
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 6, "caret": 10}));
@@ -579,7 +579,7 @@ fn opt_in_task_bar_tracks_a_soft_return_at_the_forward_caret() {
     let id = app.run("text.create", json!({"x": 60, "y": 80, "text": text, "size": 20})).unwrap()["id"].as_u64().unwrap();
     select(&mut app, &[id]);
     app.session.select_tool("type", Default::default()).unwrap();
-    app.ui.task_bar_follows_text_selection = true;
+    app.run("prefs.set", json!({"key": "taskBarFollowsText", "value": true})).unwrap();
 
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
     let first_line = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
@@ -596,7 +596,7 @@ fn opt_in_task_bar_uses_line_identity_with_tight_explicit_leading() {
     app.run("text.setStyle", json!({"ids": [id], "leading": 2})).unwrap();
     select(&mut app, &[id]);
     app.session.select_tool("type", Default::default()).unwrap();
-    app.ui.task_bar_follows_text_selection = true;
+    app.run("prefs.set", json!({"key": "taskBarFollowsText", "value": true})).unwrap();
 
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
     let first_line = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
@@ -610,7 +610,7 @@ fn opt_in_task_bar_keeps_a_curved_path_selection_whole_as_the_caret_moves() {
     let mut app = app();
     let id = path_type(&mut app, true);
     app.session.select_tool("typeOnPath", Default::default()).unwrap();
-    app.ui.task_bar_follows_text_selection = true;
+    app.run("prefs.set", json!({"key": "taskBarFollowsText", "value": true})).unwrap();
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 0}));
     let at_start = on_canvas(&mut app, |rig| rig.target(BAR).unwrap().rect);
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 5}));
