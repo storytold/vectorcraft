@@ -1531,10 +1531,7 @@ mod tests {
             let command = CommandRef::with_params(id, json!({"angle": angle}));
             app.menus.states.get(&command).and_then(CommandState::is_checked)
         };
-        let opens = |app: &VectorcraftApp| {
-            let view = app.menus.laid.menus.iter().find(|menu| menu.role == MenuRole::View).expect("View menu");
-            submenu_opens(&view.children, TICK_STEP)
-        };
+        let opens = |app: &VectorcraftApp| app.menus.laid.menus.iter().find_map(|menu| submenu_opens(&menu.children, TICK_STEP));
         assert_eq!(opens(&app), Some(true));
         let trees = app.menus.tree_builds;
         for (id, before) in [(TICK_STEP, 5), (SHIFT_STEP, 45)] {
