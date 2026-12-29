@@ -240,6 +240,8 @@ struct Blanks<'a> {
     /// That art and its map to the document, by the object's address. `None` for an object that is
     /// looked at as a whole.
     marked: HashMap<*const Node, Option<Rc<(Node, Affine)>>>,
+    /// The extents of the objects with Crop Marks inside them, by address ([`Self::marked_extent`]).
+    extents: HashMap<*const Node, Option<Rect>>,
     /// Whether the art of the symbols looked at holds Crop Marks, by their names.
     marked_symbols: HashMap<String, bool>,
 }
@@ -247,7 +249,7 @@ struct Blanks<'a> {
 impl<'a> Blanks<'a> {
     fn new(doc: &'a Document) -> Self {
         let left = vectorcraft_effects::MAX_LOOKED_AT;
-        Self { doc, measure: Measure::new(doc), left, depth: 0, marked: HashMap::new(), marked_symbols: HashMap::new() }
+        Self { doc, measure: Measure::new(doc), left, depth: 0, marked: HashMap::new(), extents: HashMap::new(), marked_symbols: HashMap::new() }
     }
 
     /// Does no art draw in `r`? [`has_art`] can count art there that draws nothing, such as fully
@@ -388,8 +390,8 @@ impl<'a> Blanks<'a> {
         let (marked, from_cache) = match self.marked.get(&std::ptr::from_ref(n)) {
             Some(kept) => (kept.clone()?, true),
             None => {
-                let made = if self.holds_marks(unmarked) {
-                    if self.marked_extent_misses(unmarked, r) {
+                let made = if self.extents.contains_key(&std::ptr::from_ref(n)) || self.holds_marks(unmarked) {
+                    if self.marked_extent_misses(n, unmarked, r) {
                         return Some(false);
                     }
                     self.marked_art(unmarked).map(Rc::new)
@@ -408,7 +410,7 @@ impl<'a> Blanks<'a> {
         // The box of `r` in the coordinates of turned or skewed art is larger than `r`.
         let [a, b, c, d, ..] = placed.as_coeffs();
         let upright = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-        if !upright && from_cache && self.marked_extent_misses(unmarked, r) {
+        if !upright && from_cache && self.marked_extent_misses(n, unmarked, r) {
             return Some(false);
         }
         self.depth += 1;
@@ -418,10 +420,19 @@ impl<'a> Blanks<'a> {
         Some(draws || ((self.effects_draw(n) || self.effects_draw(art)) && self.reaches(n, r) && self.art_draws(unmarked)))
     }
 
-    /// Whether the known extent of the art and its Crop Marks misses `r`.
-    fn marked_extent_misses(&self, n: &Node, r: Rect) -> bool {
-        let mut left = vectorcraft_effects::MAX_LOOKED_AT;
-        self.marked_extent(n, 0, &mut left).is_some_and(|b| !overlaps(b, r))
+    /// Whether the known extent of the art of `n` and its Crop Marks misses `r`. `unmarked` is as in
+    /// [`Self::marked_art_draws`]. The extent is measured once for all the artboards.
+    fn marked_extent_misses(&mut self, n: &Node, unmarked: &Node, r: Rect) -> bool {
+        let extent = match self.extents.get(&std::ptr::from_ref(n)) {
+            Some(&extent) => extent,
+            None => {
+                let mut left = vectorcraft_effects::MAX_LOOKED_AT;
+                let extent = self.marked_extent(unmarked, 0, &mut left);
+                self.extents.insert(n, extent);
+                extent
+            }
+        };
+        extent.is_some_and(|b| !overlaps(b, r))
     }
 
     /// A conservative box for art and Crop Marks that can be bounded without expanding the artwork.
@@ -478,9 +489,11 @@ impl<'a> Blanks<'a> {
     fn apart<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
         let measured = self.measure.measured.take();
         let marked = std::mem::take(&mut self.marked);
+        let extents = std::mem::take(&mut self.extents);
         let found = look(self);
         self.measure.measured.replace(measured);
         self.marked = marked;
+        self.extents = extents;
         found
     }
 

@@ -1473,8 +1473,10 @@ fn named_on(s: &mut Session, inside: (f64, f64), outside: craft_geom::Rect) -> [
 #[test]
 fn the_type_of_brushes_beneath_kept_effects_is_named_near_the_brushes() {
     let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 10, "blur": 0}), 0);
+    let bevel = ("stylize.vectorBevel", json!({}), 0);
     let cases = [
-        ("path", vec![shadow.clone()]),
+        ("path", vec![shadow.clone(), bevel.clone()]),
+        ("compound path", vec![bevel.clone()]),
         ("symbol", vec![shadow.clone()]),
         ("repeat", vec![shadow.clone()]),
         (
@@ -1483,7 +1485,7 @@ fn the_type_of_brushes_beneath_kept_effects_is_named_near_the_brushes() {
                 shadow,
                 ("adjust.brightnessContrast", json!({"brightness": 10}), 0),
                 ("addon.color.halftone", json!({"frequency": 20}), 0),
-                ("stylize.vectorBevel", json!({}), 0),
+                bevel,
                 ("blur.radial", json!({}), 1),
                 ("pixelate.crystallize", json!({"cellSize": 10}), 1),
             ],
@@ -1497,6 +1499,11 @@ fn the_type_of_brushes_beneath_kept_effects_is_named_near_the_brushes() {
             let mut id = brushed_art(&mut s, kind);
             if kind == "group" {
                 id = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+            } else if kind == "compound path" {
+                let beside = s.execute("shape.rectangle", &json!({"x": 250, "y": 60, "width": 20, "height": 60})).unwrap()["id"].clone();
+                let made = s.execute("object.compoundPath.make", &json!({"ids": [id.0, beside]})).unwrap();
+                s.execute("brush.apply", &json!({"name": "Words", "ids": [made["id"]]})).unwrap();
+                id = NodeId(made["id"].as_u64().unwrap());
             }
             s.edit("Add an effect", |d, _| {
                 let effect = vectorcraft_doc::Effect { id: effect.into(), params, visible: true };
@@ -1511,7 +1518,8 @@ fn the_type_of_brushes_beneath_kept_effects_is_named_near_the_brushes() {
 }
 
 /// The brushes in a placed file draw along the paths of the file where the document places them, also
-/// when the document scales the file, and with a shadow of the placed file.
+/// when the document scales the file, and with a shadow of the placed file. A clipping path inside the
+/// brushed rectangle of the file leaves the type out of every page.
 #[test]
 fn the_type_of_brushes_in_a_placed_file_is_named_where_it_shows() {
     let mut src = Session::new();
@@ -1521,7 +1529,7 @@ fn the_type_of_brushes_in_a_placed_file_is_named_where_it_shows() {
     let folder = crate::tests_links::Folder::new("brushes-of-a-placed-file");
     let path = folder.file("brushed.vectorcraft");
     crate::tests_links::save(&mut src, &path);
-    for (scale, shadow) in [(1.0, false), (2.0, false), (1.0, true)] {
+    for (scale, shadow, clipped) in [(1.0, false, false), (2.0, false, false), (1.0, true, false), (1.0, false, true)] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
         let id = NodeId(s.execute("file.place", &json!({"path": path, "at": [150, 100]})).unwrap()["ids"][0].as_u64().unwrap());
@@ -1540,7 +1548,13 @@ fn the_type_of_brushes_in_a_placed_file_is_named_where_it_shows() {
         .unwrap();
         // The center of the rectangle in the file, 300 by 200 pt.
         let inside = (placed.x0 + placed.width() * 140.0 / 300.0, placed.y0 + placed.height() * 90.0 / 200.0);
-        assert_eq!(named_on(&mut s, inside, placed), [0, 1], "scaled by {scale}, with a shadow: {shadow}");
+        if clipped {
+            let clip = json!({"x": inside.0 - 20.0, "y": inside.1 - 10.0, "width": 40, "height": 20});
+            let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].clone();
+            s.execute("object.clippingMask.make", &json!({"ids": [id.0, clip]})).unwrap();
+        }
+        let named = named_on(&mut s, inside, placed);
+        assert_eq!(named, [0, usize::from(!clipped)], "scaled by {scale}, with a shadow: {shadow}, clipped: {clipped}");
     }
 }
 

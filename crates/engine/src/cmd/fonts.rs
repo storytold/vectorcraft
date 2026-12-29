@@ -1645,11 +1645,10 @@ impl<'a> Printed<'a> {
     }
 
     /// Adds the art of the brushes in `n` where the output draws them, when `n` draws its art again in
-    /// place or around it ([`vectorcraft_render::beneath_effects`]), when it is a group or layer whose
-    /// Vector Bevel or 3D effect keeps brushes ([`vectorcraft_render::kept_brush_art`]), and when it is a
-    /// placed document, whose brushes follow their paths in the coordinates of the file. The walk of `n`
-    /// itself then leaves the brushes out. With other effects, and where nothing says which art shows,
-    /// that walk counts them.
+    /// place or around it ([`vectorcraft_render::beneath_effects`]), when its Vector Bevel or 3D effect
+    /// keeps brushes ([`Printed::kept_brushes`]), and when it is a placed document, whose brushes follow
+    /// their paths in the coordinates of the file. The walk of `n` itself then leaves the brushes out.
+    /// With other effects, and where nothing says which art shows, that walk counts them.
     fn brushes_beneath_effects(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         let Some(areas) = areas else { return };
         let affected = n.appearance.effects.iter().any(|e| e.visible);
@@ -1689,11 +1688,16 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// The art of group or layer `n` whose Vector Bevel or 3D effect keeps the brushes on strokes. `None`
-    /// for a compound shape, and when the output writes hidden objects in `n`.
+    /// The art of group or layer `n` whose Vector Bevel or 3D effect keeps the brushes on strokes, or of
+    /// path or compound path `n` with a Vector Bevel. `None` for a compound shape, and when the output
+    /// writes hidden objects in `n`.
     fn kept_brushes(&self, n: &Node) -> Option<Node> {
-        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        if !container || n.is_compound_shape() || self.with_written_art_visible(n).is_some() {
+        let keeps = match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.is_compound_shape(),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => vectorcraft_render::effects::has_vector_bevel(n),
+            _ => false,
+        };
+        if !keeps || self.with_written_art_visible(n).is_some() {
             return None;
         }
         let mut left = self.live_left.get();
