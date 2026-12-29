@@ -5210,11 +5210,9 @@ fn a_story_id_another_object_has_too_binds_neither() {
     assert!(r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
 }
 
-/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
-/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
-/// type binds the group, so showing it shows the type; a text variable still binds the type.
-#[test]
-fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+/// A file opened without a page with hidden (`1 Xw`), locked (`1 A`) type that keeps the drawn look of its
+/// style, at `opacity`. The visibility variable "v_shown" and the text variable "v_text" are bound to the type.
+fn hidden_styled_type_with_variables(opacity: f64) -> (Document, Vec<String>) {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
     let declare = |name: &str, t: &str| {
         let uid = "/XMLUIDREF : (type_x5F_1) ;";
@@ -5226,12 +5224,35 @@ fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
     let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
     let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
-    // The look at half opacity; the type hidden (`1 Xw`) and locked (`1 A`), with its XML id.
-    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{drawing}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let look = format!("0 Ae\nu\n{copy}{drawing}\nU\n0 {opacity} 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
     let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
     let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Unlisted) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
     let art = native_with_text(&(library + &layer("Art", true, &styled)), &doc);
-    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    crate::ai_alone(&private(&art)).unwrap()
+}
+
+/// Hidden, locked type whose opaque drawn look stays beside it is bound to a visibility variable with that
+/// look, so showing it shows both; a text variable binds the type alone.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_opaque_look_beside_it_too() {
+    let (d, notes) = hidden_styled_type_with_variables(1.0);
+    let a = d.layers[0].children().unwrap();
+    let [look, text] = a.as_slice() else { panic!("the look and the type: {a:#?} {notes:?}") };
+    assert!(matches!((&look.kind, &text.kind), (NodeKind::Group { .. }, NodeKind::Text(_))), "{a:#?}");
+    assert_eq!([look, text].map(|n| (n.visible, n.locked)), [(false, true); 2], "{notes:?}");
+    let mut both = vec![look.id, text.id];
+    both.sort_unstable();
+    assert_eq!(d.variables.objects_of("v_shown"), both, "{notes:?}");
+    assert_eq!(d.variables.objects_of("v_text"), [text.id], "{notes:?}");
+}
+
+/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
+/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
+/// type binds the group, so showing it shows the type; a text variable still binds the type.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+    let (d, notes) = hidden_styled_type_with_variables(0.5);
     let a = d.layers[0].children().unwrap();
     let [group] = a.as_slice() else { panic!("one group of the look and the type: {a:#?} {notes:?}") };
     assert!(matches!(group.kind, NodeKind::Group { .. }) && !group.visible && group.locked, "{group:#?}");
@@ -7706,6 +7727,64 @@ fn the_type_of_a_symbol_left_out_takes_none_of_the_room_for_gradients() {
     assert!(!warned);
     assert_eq!(read(size), (Some(size), false), "room for one gradient");
     assert_eq!(read(size - 1), (None, true), "no room for it");
+}
+
+/// Type that is made for a symbol before the symbol is left out, for other type in it or for an instance of
+/// a symbol that is left out, gives the room of its gradients back to the symbols after it and to the layers.
+#[test]
+fn type_made_for_a_symbol_that_is_then_left_out_gives_back_its_room_for_gradients() {
+    use vectorcraft_color::Paint;
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n40 0 0 40 0 0 Xm\n0 BB\n\
+        0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let style = "/1 8.0 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let point = |height: u32, x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 {height} {x} {y} ] >> >> >>");
+    // No type is made from the matrix of the first frame, which is flat.
+    let frames = [point(0, 5.0, 12.0), point(1, 12.0, 24.0), point(1, 12.0, 36.0), point(1, 5.0, 12.0), point(1, 8200.0, 8180.0)];
+    let stories = [
+        story("Flat\\r", &[0], "/0 0", "/1 8.0"),
+        story("Tag\\r", &[1], "/0 0", style),
+        story("Mark\\r", &[2], "/0 0", style),
+        story("Good\\r", &[3], "/0 0", style),
+        story("Notes\\r", &[4], "/0 0", style),
+    ];
+    let doc = document_of(&frames, &stories);
+    let square_of = || symbol_square(-2.0, -2.0, 2.0, 2.0);
+    let (flat, tags) = (text_object(0), text_object(1) + &text_object(2));
+    let good = symbol_def("Good", &(square_of() + &text_object(3)), 5);
+    let layers = layer("Art", true, &square(10, 80)) + &layer("Spare", false, &text_object(4));
+    for (what, left_out) in [
+        ("with type that isn't made", symbol_def("Bad", &(square_of() + &tags + &flat), 5)),
+        (
+            "with an instance of a symbol left out",
+            symbol_def("Bad", &(square_of() + &flat), 5) + &symbol_def("Outer", &(square_of() + &tags + &placed_symbol("Bad", 0, 0)), 5),
+        ),
+    ] {
+        let defs = format!("%AI5_Begin_NonPrinting\n{left_out}{good}%AI5_End_NonPrinting--\n");
+        let file = eps(&page_square(10, 80), &native_with_text(&format!("{sky}{styles}{defs}{layers}"), &doc));
+        // The bytes of the gradients of the symbol's type and of the layers' type, where they have one.
+        let read = |room: usize| {
+            let r = crate::import::with_type_paint_limit(room, || import(&file)).unwrap();
+            assert_eq!(names(&r.document), ["Art", "Spare"], "{what}: {:?}", r.warnings);
+            assert_eq!(symbol_names(&r.document), ["Good"], "{what}: {:?}", r.warnings);
+            let mut texts = vec![];
+            symbol_texts(&r.document.symbols[0].art, &mut texts);
+            texts.extend(text_of(&r.document.layers[1]).into_iter().cloned());
+            assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Good", "Notes"], "{what}: {:?}", r.warnings);
+            let size = |t: &vectorcraft_doc::TextObject| match &t.runs[0].style.fill {
+                Paint::Gradient(g) => Some(crate::import::ai::gradient_size(g)),
+                _ => None,
+            };
+            let warned = r.warnings.iter().any(|w| w == crate::import::TYPE_PAINTS_LEFT_OUT);
+            ([size(&texts[0]), size(&texts[1])], warned)
+        };
+        let (sizes, warned) = read(1 << 20);
+        let [Some(size), Some(other)] = sizes else { panic!("{what}: a gradient with room for each: {sizes:?}") };
+        assert!(!warned, "{what}");
+        assert_eq!(read(size + other), (sizes, false), "{what}: room for the two gradients that come in");
+        assert_eq!(read(size + other - 1), ([Some(size), None], true), "{what}: room for the first alone");
+    }
 }
 
 /// Whether the pattern of type's art style places is told at the type's size on the page: a matrix

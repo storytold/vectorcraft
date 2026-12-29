@@ -4028,6 +4028,38 @@ mod tests {
     use super::*;
     use std::rc::Rc;
 
+    /// An instance in the drawn art of a live envelope and one in the saved look of an object in an opacity
+    /// mask stay as large as one on a layer does when the symbols are drawn ten times as large.
+    #[test]
+    fn instances_in_drawn_envelopes_and_masked_looks_stay_as_large_when_their_symbols_grow() {
+        fn placed(n: &Node) -> Vec<Affine> {
+            let mut found = vec![];
+            n.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                    found.push(*xf);
+                }
+            });
+            found
+        }
+        let at = Affine::translate((30.0, 40.0));
+        let dot = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: at });
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(-2.0, -2.0, 2.0, 2.0)), Appearance::default());
+        doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(square), dynamic: false });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(dot(901)));
+        let mut reader = Reader::new(&[]);
+        reader.envelopes_drawn.push((NodeId(902), Node::group(NodeId(903), vec![Arc::new(dot(904))])));
+        reader.masked_looks.insert(NodeId(905), Node::group(NodeId(906), vec![Arc::new(dot(907))]));
+        reader.scale_symbols(&mut doc, 10.0);
+        let size = doc.symbols[0].art.geometric_bounds().expect("a box");
+        assert!((size.width() - 40.0).abs() < 1e-9, "the symbol is ten times as large: {size:?}");
+        let on_layer = placed(&doc.layers[0]);
+        let [xf] = on_layer.as_slice() else { panic!("one instance on the layer: {on_layer:?}") };
+        assert!((*xf * Point::new(20.0, 20.0) - at * Point::new(2.0, 2.0)).hypot() < 1e-9, "drawn where it was: {xf:?}");
+        assert_eq!(placed(&reader.envelopes_drawn[0].1), [*xf]);
+        assert_eq!(placed(&reader.masked_looks[&NodeId(905)]), [*xf]);
+    }
+
     /// A visible group holds the wrap objects shown in it, at any depth, as type flows around them there.
     #[test]
     fn a_group_holds_the_wrap_objects_shown_in_it() {

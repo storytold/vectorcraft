@@ -131,6 +131,7 @@ pub use style::{
 };
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;
+pub(crate) use type_paint::PaintRoom;
 #[cfg(any(test, feature = "work-count"))]
 pub use type_paint::with_type_paint_limit;
 pub use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};

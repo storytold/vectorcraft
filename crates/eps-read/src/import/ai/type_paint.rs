@@ -69,6 +69,15 @@ impl NewNames {
     }
 }
 
+/// The state of a file's room for the paints of its type at one time ([`TypePaint::paint_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintRoom {
+    /// The bytes left.
+    left: usize,
+    /// A run had gone without its paint for want of room.
+    left_out: bool,
+}
+
 /// What the art styles that paint a file's type are read with, and the room left for their copies.
 #[derive(Debug)]
 pub(crate) struct FilePaints {
@@ -100,11 +109,21 @@ impl FilePaints {
     /// What `f` makes, with the copies of the paints it takes not counted once it returns: `f` makes type
     /// that is measured and dropped. The copies of `f` are held to the room that is left.
     fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
-        let (room, left_out) = (self.room.load(Relaxed), self.left_out.load(Relaxed));
+        let before = self.paint_room();
         let out = f();
-        self.room.store(room, Relaxed);
-        self.left_out.store(left_out, Relaxed);
+        self.set_paint_room(before);
         out
+    }
+
+    /// What is left of the room, and whether a run went without its paint.
+    fn paint_room(&self) -> PaintRoom {
+        PaintRoom { left: self.room.load(Relaxed), left_out: self.left_out.load(Relaxed) }
+    }
+
+    /// Puts the room back to `room`, which [`Self::paint_room`] gave before type that is dropped was made.
+    fn set_paint_room(&self, room: PaintRoom) {
+        self.room.store(room.left, Relaxed);
+        self.left_out.store(room.left_out, Relaxed);
     }
 
     /// Spends `size` bytes of the room, when that many are left. Whether they were.
@@ -177,6 +196,16 @@ impl TypePaint {
     /// ([`FilePaints::measured`]).
     pub(crate) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
         self.file.measured(f)
+    }
+
+    /// The room that the file's paints have now.
+    pub(crate) fn paint_room(&self) -> PaintRoom {
+        self.file.paint_room()
+    }
+
+    /// Puts the file's room back to `room`, where the type made since is dropped.
+    pub(crate) fn set_paint_room(&self, room: PaintRoom) {
+        self.file.set_paint_room(room);
     }
 
     /// Has a run of the file gone without its paint for want of room ([`MAX_TYPE_PAINT`])?

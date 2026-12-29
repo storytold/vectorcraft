@@ -39,7 +39,7 @@ use vectorcraft_doc::{
     TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 
-use super::ai::{MAX_AI_ART_COORD, TypePaint};
+use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
 
 pub mod mojikumi;
 mod names;
@@ -1068,6 +1068,18 @@ impl Texts {
         match self.paints.values().next() {
             Some(paint) => paint.measured(f),
             None => f(),
+        }
+    }
+
+    /// The room that the file has now for the paints of its type. `None` without such paints.
+    pub(super) fn paint_room(&self) -> Option<PaintRoom> {
+        self.paints.values().next().map(|paint| paint.paint_room())
+    }
+
+    /// Puts that room back to `room` ([`Self::paint_room`]), where the type made since is dropped.
+    pub(super) fn set_paint_room(&self, room: Option<PaintRoom>) {
+        if let (Some(paint), Some(room)) = (self.paints.values().next(), room) {
+            paint.set_paint_room(room);
         }
     }
 

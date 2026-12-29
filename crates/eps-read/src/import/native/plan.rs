@@ -6,6 +6,7 @@ mod stacked;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use super::ai::PaintRoom;
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, box_with_line, covered, extent, join_pieces,
@@ -127,6 +128,18 @@ impl<'a> StoryReads<'a> {
         match self.texts {
             Some(texts) => texts.measured(f),
             None => f(),
+        }
+    }
+
+    /// The room that the file has now for the paints of its type ([`Texts::paint_room`]).
+    pub(super) fn paint_room(&self) -> Option<PaintRoom> {
+        self.texts?.paint_room()
+    }
+
+    /// Puts that room back to `room`, where the type made since is dropped ([`Texts::set_paint_room`]).
+    pub(super) fn set_paint_room(&self, room: Option<PaintRoom>) {
+        if let Some(texts) = self.texts {
+            texts.set_paint_room(room);
         }
     }
 

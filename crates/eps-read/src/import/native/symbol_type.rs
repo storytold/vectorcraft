@@ -477,15 +477,17 @@ fn slot_boxes(
     Ok(Some(boxes))
 }
 
-/// Adds the ids of the text slots in `n` that show with `look`.
-fn shown_slot_ids(n: &Node, look: &Look, ids: &mut HashSet<NodeId>) {
+/// Adds the ids of the text slots in `n` that show with `look`, each with whether `look` gives a paint to
+/// it or to an object around it. `painted` says whether it gives one to an object around `n`.
+fn shown_slot_ids(n: &Node, look: &Look, painted: bool, ids: &mut HashMap<NodeId, bool>) {
     if !look.shows(n) {
         return;
     }
+    let painted = painted || look.gives_paint(n.id);
     if ai::slot_of(n.name.as_deref()).is_some() {
-        ids.insert(n.id);
+        ids.insert(n.id, painted);
     } else if !matches!(n.kind, NodeKind::Compound { .. }) {
-        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, look, ids));
+        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, look, painted, ids));
     }
 }
 
@@ -525,12 +527,12 @@ fn painted_slots(art: &Node, looks: &HashSet<Look>) -> HashMap<NodeId, SlotPaint
     let mut self_painted = HashSet::new();
     self_painted_slots(art, &mut self_painted);
     for look in looks {
-        let mut ids = HashSet::new();
-        shown_slot_ids(art, look, &mut ids);
-        for id in ids {
+        let mut ids = HashMap::new();
+        shown_slot_ids(art, look, false, &mut ids);
+        for (id, painted) in ids {
             let paints = look.paints(id);
             if paints != [Some(false); 2] {
-                slots.entry(id).or_default().add(paints, !look.adds_paint() && self_painted.contains(&id));
+                slots.entry(id).or_default().add(paints, !painted && self_painted.contains(&id));
             }
         }
     }
@@ -596,9 +598,9 @@ fn leave_out(
             unmeasured.insert(symbol.name.clone());
             continue;
         }
-        let mut ids = HashSet::new();
-        shown_slot_ids(&symbol.art, &Look::default(), &mut ids);
-        infos.retain(|i| ids.contains(&i.id));
+        let mut ids = HashMap::new();
+        shown_slot_ids(&symbol.art, &Look::default(), false, &mut ids);
+        infos.retain(|i| ids.contains_key(&i.id));
         match slot_boxes(infos, read, source.space, charged.contains(&symbol.name), budget, &mut |t| fonts.bind(t, images))? {
             Some(boxes) => box_slots(&mut symbol.art, &boxes),
             None => _ = unmeasured.insert(symbol.name.clone()),
@@ -798,9 +800,18 @@ pub(super) fn take_symbol_type(
     let place = !shown.is_empty() || !hidden.is_empty();
     let mut budget = MAX_TEXT;
     let outlined = if source.outlined { showing_type(doc, &source.waiting, read, source.space.frames) } else { BTreeSet::new() };
+    let room = read.paint_room();
     let Plan { made: mut planned, unmade, charged } =
         plan_symbol_type(&doc.symbols, read, source.space, &outlined, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
     let left = with_users(doc, unmade);
+    if !left.is_empty() && read.paint_room() != room {
+        // The type of the symbols left out may have taken paints from that of the others, which is made
+        // again without it. The stories were counted against the limit above.
+        planned.clear();
+        read.set_paint_room(room);
+        let mut counted = MAX_TEXT;
+        planned = plan_symbol_type(&doc.symbols, read, source.space, &left, &mut counted, &mut |t| fonts.bind(t, &mut doc.images))?.made;
+    }
     planned.retain(|p| doc.symbols.get(p.at).is_some_and(|s| !left.contains(&s.name)));
     planned.iter().for_each(|p| read.notes.merge(&p.notes));
     let (regions, made, filled) = fill_symbol_type(doc, planned, source.names, &source.waiting, place, notes)?;
@@ -1524,7 +1535,7 @@ mod tests {
     }
 
     /// The type of a slot has the paints of its characters alone, unless a group around it or an instance
-    /// paints it.
+    /// paints it. An instance that paints other type or a group beside it leaves it as it is.
     #[test]
     fn a_slots_type_has_its_characters_paints_unless_something_else_paints_it() {
         use vectorcraft_color::{Color, Paint};
@@ -1535,12 +1546,16 @@ mod tests {
         let unfilled = SymbolOverride { fill: Some(Paint::None), ..on_type };
         let stroked = SymbolOverride { stroke: Some(black()), ..unfilled.clone() };
         let group_filled = SymbolOverride { fill: Some(black()), ..SymbolOverride::default() };
+        let other_filled = |at: u32| SymbolOverride { path: vec![at], ..group_filled.clone() };
+        let (other_type, other_group) = (other_filled(1), other_filled(2));
         // Whether the type is painted whatever its characters have, by their fills and by their strokes.
         for (what, painted_group, overrides, want) in [
             ("no change", false, vec![], (false, true, true)),
             ("a painted group", true, vec![], (true, false, false)),
             ("an instance that fills the type", false, vec![filled], (true, false, false)),
-            ("an instance that fills the group", false, vec![group_filled], (true, false, false)),
+            ("an instance that fills the group", false, vec![group_filled.clone()], (true, false, false)),
+            ("an instance that fills other type", false, vec![other_type], (false, true, true)),
+            ("an instance that fills a group beside the type", false, vec![other_group], (false, true, true)),
             ("an instance that takes the fill", false, vec![unfilled], (false, false, true)),
             ("an instance with a stroke for the fill", false, vec![stroked], (true, false, false)),
         ] {
@@ -1548,7 +1563,10 @@ mod tests {
             let mut slot = Node::group(doc.alloc_id(), vec![]);
             slot.name = Some("\u{0}text0:0".into());
             let id = slot.id;
-            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(slot)]);
+            let mut other = Node::group(doc.alloc_id(), vec![]);
+            other.name = Some("\u{0}text1:0".into());
+            let beside = Node::group(doc.alloc_id(), vec![]);
+            let mut art = Node::group(doc.alloc_id(), [slot, other, beside].map(Arc::new).to_vec());
             if painted_group {
                 art.appearance = Appearance::basic(black(), Paint::None, 1.0).into();
             }
