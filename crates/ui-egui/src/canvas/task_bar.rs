@@ -241,7 +241,7 @@ fn text_bounds_on_page<const N: usize>(
             let first = page(points.next()?)?;
             points.try_fold(Rect::from_points(first, first), |bounds, point| Some(bounds.union_pt(page(point)?)))
         })
-        .reduce(Rect::union)
+        .reduce(|a, b| a.union(b))
 }
 
 /// Prefer the layout shared with the Type tool. Keep one fallback for later ranges in the same cache scope.
