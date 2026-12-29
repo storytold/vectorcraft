@@ -777,23 +777,30 @@ fn printing_warns_once_of_a_color_that_a_picture_found_later_does_not_take() {
 /// is printed.
 #[test]
 fn printing_does_not_warn_of_the_color_of_a_hidden_picture() {
-    let dir = vectorcraft_testkit::TempDir::new("freehand-print-hidden");
     let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
-    let mut s = open_colored(&dir, &red, false);
-    let ids = linked_ids(&s);
-    assert_eq!(ids.len(), 2);
-    write_gray_with_alpha(&dir.join("logo.png"));
-    for visible in [true, false] {
-        s.edit("Hide", |d, _| {
-            d.node_mut(vectorcraft_doc::NodeId(ids[0])).unwrap().extras_mut().colorize = None;
-            d.node_mut(vectorcraft_doc::NodeId(ids[1])).unwrap().visible = visible;
-            Ok(())
-        })
-        .unwrap();
-        let r = s.execute("print.preview", &json!({})).unwrap();
-        assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "visible {visible}: {r}");
-        let r = s.execute("file.print", &json!({"format": "pdf"})).unwrap();
-        assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "visible {visible}: {r}");
+    for distorted in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-print-hidden");
+        let mut s = open_colored(&dir, &red, false);
+        let ids = linked_ids(&s);
+        assert_eq!(ids.len(), 2);
+        if distorted {
+            s.execute("select.set", &json!({"ids": [ids[1]]})).unwrap();
+            s.execute("object.distort", &json!({"corners": [[50, 100], [80, 105], [90, 160], [45, 150]]})).unwrap();
+        }
+        write_gray_with_alpha(&dir.join("logo.png"));
+        for visible in [true, false] {
+            let case = format!("distorted {distorted}, visible {visible}");
+            s.edit("Hide", |d, _| {
+                d.node_mut(vectorcraft_doc::NodeId(ids[0])).unwrap().extras_mut().colorize = None;
+                d.node_mut(vectorcraft_doc::NodeId(ids[1])).unwrap().visible = visible;
+                Ok(())
+            })
+            .unwrap();
+            let r = s.execute("print.preview", &json!({})).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "{case}: {r}");
+            let r = s.execute("file.print", &json!({"format": "pdf"})).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "{case}: {r}");
+        }
     }
 }
 

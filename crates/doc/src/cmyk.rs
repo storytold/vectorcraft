@@ -2366,7 +2366,10 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
 pub fn extra_samples_tiff_image(bytes: &[u8], most: u64) -> Result<Option<crate::decode::DecodedImage>, TooLarge> {
     let Some(samples) = read_extra_samples(bytes, most, 4, false).transpose()? else { return Ok(None) };
     if samples.color == 1 {
-        return Ok(samples.gray()?.map(|gray| (gray, tiff_icc_profile(bytes))));
+        let gray = samples.gray()?;
+        // The samples go before the profile is read.
+        drop(samples);
+        return Ok(gray.map(|gray| (gray, tiff_icc_profile(bytes))));
     }
     let cms = std::cell::LazyCell::new(|| crate::source_icc::cmyk_source(tiff_icc_profile(bytes).as_deref()));
     let pixels = extra_pixels(&samples, |c| cms.cmyk_to_srgb(c, false), false).transpose()?;
