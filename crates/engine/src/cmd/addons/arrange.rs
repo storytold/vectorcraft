@@ -779,7 +779,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     let Some(n) = d.node(id) else { return Ok(None) };
     let moved = |xf: Affine| {
         let mut n = n.clone();
-        n.transform(xf, sc);
+        n.transform(xf, sc.for_edit());
         n
     };
     // The angle the object's box ends at after `xf`, as `Node::transform` sets it (a layer keeps its own).
