@@ -349,6 +349,19 @@ impl Session {
         }
     }
 
+    /// Keep the active row's original position when a preview edit that moved it is dropped.
+    pub(crate) fn remember_preview_appearance_remap(&mut self, before: Option<ActiveItem>) {
+        let after = self.active_appearance_item.clone();
+        if before.is_some()
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+        {
+            match &mut it.active_appearance_item {
+                Some(row) if row.after == before => row.after = after,
+                row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
+            }
+        }
+    }
+
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, baseline: &std::sync::Arc<Document>, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
@@ -372,16 +385,7 @@ impl Session {
                 Some(i) => a.index = i,
                 None => self.active_appearance_item = None,
             }
-            // A command run during a preview is dropped when the preview is canceled or replaced, so the row goes back.
-            let after = self.active_appearance_item.clone();
-            if before.is_some()
-                && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-            {
-                match &mut it.active_appearance_item {
-                    Some(row) if row.after == before => row.after = after,
-                    row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
-                }
-            }
+            self.remember_preview_appearance_remap(before);
         }
         if changed && let Some(st) = self.active_mut() {
             if let Some(it) = st.interaction.as_mut() {
