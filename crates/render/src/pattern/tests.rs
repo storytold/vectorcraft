@@ -1802,11 +1802,11 @@ fn shared_instance(id: u64) -> Node {
     Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Shared".into(), xf: Affine::IDENTITY })
 }
 
-/// Ten patterns show one symbol of 100 squares, and ten more are filled with one pattern of 100
-/// squares. The checks of whether the view and Low-quality 3D can change their tiles look once at the
-/// art they share.
+/// Ten instances show one symbol of 100 squares, and ten squares are filled with one pattern of 100
+/// squares. The check of whether the view can change them looks once at the art they share. The check
+/// for Low-quality 3D looks once at the art of the pattern.
 #[test]
-fn art_that_many_patterns_show_is_looked_at_once() {
+fn art_that_many_objects_show_is_looked_at_once() {
     let mut d = doc_with_pattern(TileType::Grid);
     add_shared_symbol(&mut d);
     let squares = (0..100).map(|i| Arc::new(filled_square(1300 + i, Paint::solid(Color::BLACK)))).collect();

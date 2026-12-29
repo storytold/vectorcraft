@@ -571,7 +571,7 @@ fn view_can_change(symbols: &SymbolBoxes, art: &[Arc<Node>]) -> bool {
     own_view_can_change(art, &mut |shown| {
         let found = vectorcraft_doc::search_shown(shown, kept, |(kind, name), shows| {
             let art = match kind {
-                ArtKind::Symbol => doc.symbol(name).map(|s| std::slice::from_ref(&s.art)),
+                ArtKind::Symbol => symbols.symbol(name).map(|s| std::slice::from_ref(&s.art)),
                 ArtKind::Pattern => doc.pattern(name).map(|p| p.art.as_slice()),
             };
             let mut show = |shown| {
