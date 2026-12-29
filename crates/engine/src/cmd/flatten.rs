@@ -20,7 +20,7 @@ pub(crate) use vectorcraft_flatten::{
     flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in, holds_graphics, in_clipping_path, is_live_group,
     live_instance_warning, mask_drops_on, needs_graphics_art, outline_text_in_place, painted_clipping_piece, painted_piece_holder,
     placed_art_shows_transparency, raster_scale, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art, shows_faces,
-    symbol_art_shows_transparency, with_three_d_art,
+    symbol_art_shows_transparency, with_three_d_art, without_clear_art,
 };
 pub use vectorcraft_flatten::{FlattenOptions, FlattenReport, FlattenerPreset, Highlight, OverWhite, Overprints, PRESET_EXTS, PRESET_FORMAT, report};
 #[cfg(feature = "craft-objects")]

@@ -5,6 +5,7 @@ use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
 use super::apply::{clear_transparency, expand_transparent_tile_images};
+use super::clear_art::draws_nothing;
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PathData, PlacedDocument,
@@ -195,7 +196,7 @@ fn keep_in_mask(n: &Node, bounds: &mut Vec<Rect>, painted: impl FnOnce(&Node) ->
 /// Whether `n` has visible effects that do more than change colors or move the whole art, so that
 /// where one member of `n` is does not tell where it shows. The copies of a Transform count: a copy
 /// of a clipping path can show art that the original hides.
-fn effects_mix_members(n: &Node) -> bool {
+pub(super) fn effects_mix_members(n: &Node) -> bool {
     let moves = |e: &Effect| effects::transform_translation(e).is_some_and(|(_, copies)| copies == 0);
     n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && i.effects().iter().any(changes_reach))
         || n.appearance.effects.iter().any(|e| changes_reach(e) && !moves(e))
@@ -2590,7 +2591,7 @@ fn clear_nonpainting_row_effects(n: &mut Node, keep_clips: bool) {
 
 /// Whether `n` uses the shapes of members that do not show: a compound shape does, and a Shaper Group
 /// holds its original shapes at 0% opacity.
-fn uses_hidden_members(n: &Node) -> bool {
+pub(super) fn uses_hidden_members(n: &Node) -> bool {
     n.is_compound_shape() || n.extras().shaper.is_some()
 }
 
@@ -3180,14 +3181,13 @@ pub fn clipped_away(d: &Document, n: &Node) -> bool {
 }
 
 /// Whether object `id` of `d`, or a group or layer around it, is at 0% opacity and removes no art below
-/// it. A member of a knockout group, or of a page that is one, removes the art below it at any opacity,
-/// unless its opacity and mask define its knockout shape ([`Node::knockout_shape`]).
+/// it ([`draws_nothing`]).
 pub(super) fn draws_nothing_at_opacity(d: &Document, id: NodeId) -> bool {
     let mut in_knockout = d.page_knockout;
     d.ancestry(id).into_iter().flatten().filter_map(|id| d.node(id)).any(|n| {
-        let removes = in_knockout && !n.knockout_shape;
+        let nothing = draws_nothing(n, in_knockout);
         in_knockout = n.knocks_out(in_knockout);
-        n.opacity <= 0.0 && !removes
+        nothing
     })
 }
 

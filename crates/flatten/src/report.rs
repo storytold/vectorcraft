@@ -11,6 +11,7 @@ use super::apply::{
     group_flattened_layers, holds_visible_objects, knocks_out_nothing, needs_selected_repeat_placement, normalize_own_transparency, opaque,
     paints_its_art, place_selected_repeat_sources, plan, plan_placed_sources, stroked,
 };
+use super::clear_art::{drawn_root, without_clear_art};
 use super::files::Files;
 use super::options::FlattenOptions;
 use super::{
@@ -194,15 +195,22 @@ pub struct LayerGroup {
 
 /// What a report on the whole of `doc` with `o` flattens, as EPS and print output do → the objects, the
 /// groups of [`group_layer_looks`] among them, and the document that holds them: `doc` without its
-/// template layers, with the fills hidden by Don't Fill Open Paths removed before grouping, and
-/// with the art of layers in those groups.
+/// template layers and the art that draws nothing ([`without_clear_art`]), with the fills hidden by Don't
+/// Fill Open Paths removed before grouping, and with the art of layers in those groups.
 pub fn whole_document<'a>(doc: &'a Document, o: &FlattenOptions) -> (Targets, HashMap<NodeId, LayerGroup>, Cow<'a, Document>) {
     let mut art = doc.without_template_layers();
+    let drawn = match without_clear_art(&art) {
+        Cow::Owned(drawn) => Some(drawn),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(drawn) = drawn {
+        art = Cow::Owned(drawn);
+    }
     // The template layers in `art` are hidden, so they keep no clipping layer from flattening.
     let mut targets = document_targets(&art);
     if matches!(art, Cow::Owned(_)) {
-        // A layer, group, live object or symbol instance whose art is all in template layers
-        // has nothing left to flatten.
+        // A layer, group, live object or symbol instance whose art is all in template layers, or a
+        // sublayer at 0% opacity, has nothing left to flatten.
         let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
         let (mut held, mut left) = (HashMap::new(), HashMap::new());
         targets.roots.retain(|&id| {
@@ -236,8 +244,8 @@ pub fn document_targets(d: &Document) -> Targets {
     flattenable(d, roots)
 }
 
-/// `roots` of `d` without the hidden and locked ones, and without clipping paths, which stay where
-/// they clip, unless what one paints is flattened with all of its layer.
+/// `roots` of `d` without the hidden and locked ones and guides, and without clipping paths, which stay
+/// where they clip, unless what one paints is flattened with all of its layer.
 pub fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
     let editable = d.editable();
     let targets: HashSet<NodeId> = roots.iter().copied().filter(|id| d.is_visible(*id) && editable(*id)).collect();
@@ -246,7 +254,9 @@ pub fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
     let mut out = Targets { roots: vec![], clip_layers: vec![] };
     for id in roots.into_iter().filter(|id| targets.contains(id)) {
         let Some(holder) = clipped_by(id) else {
-            out.roots.push(id);
+            if !d.node(id).is_some_and(Node::is_guide) {
+                out.roots.push(id);
+            }
             continue;
         };
         if all_art_targeted(holder, &targets) {
@@ -736,7 +746,7 @@ fn report_with_plan(
 ) -> Result<FlattenReport> {
     let (r, fallback) = with_lobe_fallback(|| -> Result<FlattenReport> {
         let mut plan = make_plan()?;
-        let r = report_plan(doc, &plan);
+        let r = report_plan(doc, &plan, o.in_layers);
         if (o.text_to_outlines || o.strokes_to_outlines) && plan.work.iter().any(|k| k.changes) {
             let mut d = doc.clone();
             if o.in_layers {
@@ -751,8 +761,9 @@ fn report_with_plan(
     Ok(r)
 }
 
-/// What `plan` does to `doc`.
-fn report_plan(doc: &Document, plan: &Plan) -> FlattenReport {
+/// What `plan` does to `doc`, without the art in its objects that draws nothing ([`drawn_root`] with
+/// `keeps_wraps`).
+fn report_plan(doc: &Document, plan: &Plan, keeps_wraps: bool) -> FlattenReport {
     let mut r = FlattenReport { transparent: plan.transparent.clone(), ..Default::default() };
     // Every object under `id` (but a compound path's own pieces), visible ones only.
     fn visit(n: &Node, f: &mut dyn FnMut(&Node)) {
@@ -778,8 +789,8 @@ fn report_plan(doc: &Document, plan: &Plan) -> FlattenReport {
     for f in &plan.flat {
         r.affected.extend(&f.roots);
         r.vector += f.regions.len();
-        for root in f.roots.iter().filter_map(|id| doc.node(*id)) {
-            visit(root, &mut |n| {
+        for root in f.roots.iter().filter_map(|id| drawn_root(doc, *id, keeps_wraps)) {
+            visit(&root, &mut |n| {
                 // Flattened art is outlined throughout and its patterns become part of the image.
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     // As a clipping path it only clips, by its box.

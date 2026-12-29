@@ -26,6 +26,7 @@ use super::analysis::{
     outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach,
     region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
+use super::clear_art::{drawn_root, without_clear_art};
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
     grown_clip, painted_outline, smooth_region,
@@ -438,7 +439,9 @@ fn plan_noting(
     if !kept_colorize.is_empty() {
         // Transparency outside the objects being flattened counts too; the images kept are not.
         let source = FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() };
-        let painters = super::options::Painters::of(src, o.converts_process, &o.converted_spots, &|n| source.shows_transparency(src, n));
+        let drawn = without_clear_art(src);
+        let transparent = |n: &Node| source.shows_transparency(&drawn, n);
+        let painters = super::options::Painters::of(&drawn, o.converts_process, &o.converted_spots, &transparent);
         let mut shared = vec![];
         for id in kept_colorize.keys() {
             vectorcraft_doc::cancel::check()?;
@@ -717,7 +720,8 @@ fn plan_keeping(
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
-    let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
+    // Art that draws nothing is no transparency, so an object that holds no other stays as it is.
+    let tmp = isolated_doc(src, roots.iter().filter_map(|id| drawn_root(src, *id, o.in_layers)).collect());
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();
     // Effects and envelopes replace the placed documents in them with their files' art, whose
@@ -4046,15 +4050,20 @@ pub(super) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
     Ok(expand_tiles_noting(doc, o)?.map(|expanded| expanded.doc))
 }
 
-/// [`expand_transparent_tile_images`], with the groups that hold the tiles.
+/// [`expand_transparent_tile_images`], with the groups that hold the tiles. The art that draws nothing is
+/// left out ([`without_clear_art`]), so it takes none of the copies that one layer can make.
 pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<ExpandedTiles>> {
     if !has_transparent_tile_images(doc, o) {
+        return Ok(None);
+    }
+    let drawn = without_clear_art(doc);
+    if matches!(&drawn, Cow::Owned(d) if !has_transparent_tile_images(d, o)) {
         return Ok(None);
     }
     let empty = BTreeSet::new();
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
-    let mut d = doc.clone();
+    let mut d = drawn.into_owned();
     // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency flattens its
     // art, on a knockout page (`draws_unseen`).
     let draws = |l: &Node| l.visible && (l.opacity > 0.0 || (o.no_transparency.is_some() && d.page_knockout));
@@ -5292,6 +5301,10 @@ fn flatten_expanded_with(
     // Template layers are not written, but regions made from one and the objects around it would be.
     // The symbol boxes that place other art stay, since the flattened document is written.
     let doc = &*doc.without_template_layers_for_output();
+    // Art that draws nothing leaves the art below it as it is, and the file does without it.
+    let drawn = without_clear_art(doc);
+    let left_out = matches!(&drawn, Cow::Owned(_));
+    let doc = &*drawn;
     let mut changed_art = FlattenedArt::default();
     changed_art.add_objects(doc, tiles, o);
     let note_flattened = |notes: &mut OutputNotes, changed: FlattenedArt| {
@@ -5311,15 +5324,15 @@ fn flatten_expanded_with(
         || brush_art_shows_transparency(doc, o);
     if !needs_flatten {
         note_flattened(notes, changed_art);
-        return Ok(None);
+        return Ok(left_out.then(|| doc.clone()));
     }
     let mut d = doc.clone();
-    let changed = normalize_layer_transparency(&mut d, o);
+    let changed = normalize_layer_transparency(&mut d, o) || left_out;
     let mut roots = vec![];
     // The art of a layer at 0% opacity does not draw, so it covers nothing.
     for l in d.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
         let members = l.children_over_clipping_path().skip(usize::from(l.clipping_path().is_some()));
-        roots.extend(members.filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
+        roots.extend(members.filter(|c| c.visible && !c.is_guide()).map(|c| c.id));
     }
     // The clipping path of a layer is not among those objects, and flat art in a layer above can cover
     // what it paints, so that paint moves into a group with the art it clips.
@@ -5351,7 +5364,7 @@ fn flatten_expanded_with(
             }
             return Ok(Some(d));
         }
-        return Ok(None);
+        return Ok(left_out.then(|| doc.clone()));
     }
     let mut applied = Applied { pages: note_regions.map(<[Rect]>::to_vec), ..Applied::default() };
     apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut applied)?;
@@ -5403,10 +5416,10 @@ fn draws_unseen(l: &Node, page_knockout: bool) -> bool {
     l.visible && !l.is_template() && l.opacity <= 0.0 && !page_knockout
 }
 
-/// Take the art of `l`, a layer that [`draws_unseen`], out of it, with its transparency, fills, strokes and
-/// clipping. A file without transparency can't hold that art, and flattened with the art below, it would
-/// make flat art of that too. Ruler guides and hidden objects stay.
-fn leave_out_unseen_art(l: &mut Node) {
+/// Take the art of `l`, a layer that [`draws_unseen`] or a sublayer at 0% opacity, out of it, with its
+/// transparency, fills, strokes and clipping. A file without transparency can't hold that art, and
+/// flattened with the art below, it would make flat art of that too. Ruler guides and hidden objects stay.
+pub(super) fn leave_out_unseen_art(l: &mut Node) {
     if let Some(children) = l.children_mut() {
         children.retain(|c| c.is_ruler_guide() || !c.visible);
     }

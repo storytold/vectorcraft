@@ -395,6 +395,21 @@ fn a_layer_at_no_opacity_expands_its_pattern_tile_images_only_on_a_knockout_page
     assert_eq!([expanded(false, false), expanded(true, false)], [None, None], "with transparency");
 }
 
+/// An object at 0% opacity with colorized tile images in its pattern fill does not expand, so it uses none of
+/// the copies its layer can make. On a page with Knockout Group on, its tiles remove the art below them.
+#[test]
+fn an_object_at_no_opacity_expands_its_pattern_tile_images_only_on_a_knockout_page() {
+    let expanded = |knockout: bool| {
+        let mut s = colorized_pattern_over_blue();
+        let square = pattern_square(&s);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(square).unwrap().opacity = 0.0;
+        d.page_knockout = knockout;
+        vectorcraft_flatten::expand_tiles_noting(d, &Default::default()).unwrap().map(|expanded| images(&expanded.doc).0)
+    };
+    assert_eq!([expanded(false), expanded(true)], [None, Some(25)]);
+}
+
 #[test]
 fn flattening_skips_pattern_tile_images_on_hidden_and_template_layers() {
     for template in [false, true] {

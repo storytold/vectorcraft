@@ -1073,7 +1073,8 @@ pub(crate) fn contour_warnings_over(
 /// [`contour_warnings_over`] for the flattener, whose lowest resolution is `ppi` and which leaves out
 /// the layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
 /// beside a region can turn a gradient that reaches the region into an
-/// image, and `prepare` gets that art too ([`with_overlapping_art`]). Without a contour gradient in the
+/// image, and `prepare` gets that art too ([`with_overlapping_art`]), but not for art in the layers that
+/// draws nothing. Without a contour gradient in the
 /// art that reaches the regions there is no note. With one, a gradient beside the regions that art over
 /// them overlaps can give the note.
 pub(crate) fn flattened_contour_warnings_over(
@@ -1086,7 +1087,8 @@ pub(crate) fn flattened_contour_warnings_over(
     if !regions.is_empty() && !holds_contour(&raster_art_over_any(doc, regions), hidden) {
         return vec![];
     }
-    contour_warnings_over(doc, &with_overlapping_art(doc, regions, ppi, omits_clear), hidden, prepare)
+    let areas = with_overlapping_art(&crate::cmd::flatten::without_clear_art(doc), regions, ppi, omits_clear);
+    contour_warnings_over(doc, &areas, hidden, prepare)
 }
 
 /// Whether the art of `doc`, a symbol or pattern that it uses, or a brush can hold a contour gradient.

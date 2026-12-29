@@ -389,7 +389,7 @@ impl FlattenOptions {
 
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
-    /// keys. Hidden objects and everything inside them are left out, and so are images inside a
+    /// keys. Hidden objects, those at 0% opacity and everything inside them are left out, and so are images inside a
     /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
     /// layer, the groups and layers around `root` included: those stay transparency, which knocks
     /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
@@ -405,6 +405,9 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
+            if a.opacity <= 0.0 {
+                return;
+            }
             knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
@@ -423,7 +426,7 @@ impl FlattenOptions {
         pixels: &mut HashMap<String, Option<(u32, u32)>>,
         out: &mut HashMap<NodeId, String>,
     ) {
-        if !n.visible {
+        if !n.visible || n.opacity <= 0.0 {
             return;
         }
         if let NodeKind::Image(im) = &n.kind
@@ -592,7 +595,8 @@ impl<'a> Painters<'a> {
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
-        for layer in &d.layers {
+        // A layer at 0% opacity prints nothing, but on a knockout page it removes the art below it.
+        for layer in d.layers.iter().filter(|l| l.opacity > 0.0 || d.page_knockout) {
             out.add(layer, transparent, None);
         }
         out.columns = tiers(&out.art, |r| (r.x0, r.x1 - r.x0));
