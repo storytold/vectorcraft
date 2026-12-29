@@ -15755,9 +15755,12 @@ selected or its effects reshape its members, those objects stay live: `leftLive`
 reason, which is the error when nothing else changes (VectorCraft's own rule).
 The commands that replace chosen objects do the same for each group or layer around one, selected or not:
 `symbol.breakLink`, `links.embed` for placed documents, `object.blend.expand`, `object.repeat.expand`, and
-`object.path.outlineStroke` and Expand's `stroke` for paths with strokes. When an effect reshapes the members of the group,
-those objects stay as they are: `leftLive` lists their IDs and `warning` (`warnings` of `links.embed`) gives the
-reason, which is the error when nothing else changes. `symbol.delete`, `links.embed` in stored art such as a symbol's,
+`object.path.outlineStroke` and Expand's `stroke` for paths with strokes. The fills and strokes can't become paths when an
+effect reshapes the members of the group, when one of them has a Transform effect with random values, in a graph,
+Shaper or plug-in group, in a blend, in a dynamic symbol being edited while its instances have appearance changes, or when
+the paths would be more objects than a command can make. The objects then stay as they are: `leftLive` lists their IDs
+and `warning` (`warnings` of `links.embed`) gives the reason, which is the error when nothing else changes. In the stored art
+of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.embed` in stored art such as a symbol's,
 and `object.flattenTransparency` where it outlines strokes or takes objects apart, make the paths too, but replace the
 objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
 Hidden effects of the group stay on it, hidden.

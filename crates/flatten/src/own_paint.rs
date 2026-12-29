@@ -12,7 +12,7 @@
 //! The commands that replace chosen objects (Break Link, Outline Stroke, Blend and Repeat › Expand,
 //! Flatten Transparency) prepare the groups around those objects in the same way ([`before_targets`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::live::{self, is_live};
@@ -397,14 +397,36 @@ fn edited_layer_with_overrides(d: &Document) -> Option<NodeId> {
 
 /// Prepare `d` for a command that replaces the objects `ids` on its layers with art of other shapes: each group
 /// or layer whose own fills and strokes reach one of them gets that paint as art among its members, at most
-/// `limit` objects in all. Returns those of `ids` that would still change what the paint around them draws, for
-/// the command to leave as they are.
+/// `limit` objects in all. Returns those of `ids` that would still change what the paint around them draws.
 pub fn before_targets(d: &mut Document, ids: &[NodeId], mut limit: usize) -> Result<HashSet<NodeId>> {
     before_targets_with_budget(d, ids, &mut limit)
 }
 
 /// [`before_targets`] with the objects added by paint taken from `left`.
 pub fn before_targets_with_budget(d: &mut Document, ids: &[NodeId], left: &mut usize) -> Result<HashSet<NodeId>> {
+    prepare_targets(d, ids, left, false)
+}
+
+/// [`before_targets`] for a command that leaves the objects returned as they are. The paint that reaches only
+/// those stays too.
+pub fn before_leaving(d: &mut Document, ids: &[NodeId], mut limit: usize) -> Result<HashSet<NodeId>> {
+    prepare_targets(d, ids, &mut limit, true)
+}
+
+/// The objects that have to stay in `roots` of `d` once those in `painted` are put in their places.
+fn kept_with(d: &Document, roots: &[NodeId], painted: &[(NodeId, Node)], change: Change<'_>) -> HashSet<NodeId> {
+    let painted: HashMap<NodeId, &Node> = painted.iter().map(|(id, n)| (*id, n)).collect();
+    let mut kept = HashSet::new();
+    for id in roots {
+        if let Some(n) = painted.get(id).copied().or_else(|| d.node(*id)) {
+            add_kept(n, PaintScope::of(d, *id), change, &mut kept);
+        }
+    }
+    kept
+}
+
+/// [`before_targets_with_budget`], and with `leaves` [`before_leaving`].
+fn prepare_targets(d: &mut Document, ids: &[NodeId], left: &mut usize, leaves: bool) -> Result<HashSet<NodeId>> {
     let paths = d.index_paths(ids.iter().copied());
     let (mut around, mut to_paint, mut seen) = (vec![], vec![], HashSet::new());
     for (id, blended) in ids.iter().filter_map(|id| outer_painted(d, paths.get(id)?)) {
@@ -415,9 +437,8 @@ pub fn before_targets_with_budget(d: &mut Document, ids: &[NodeId], left: &mut u
             }
         }
     }
-    let mut kept = HashSet::new();
     if around.is_empty() {
-        return Ok(kept);
+        return Ok(HashSet::new());
     }
     // Groups on this layer keep their paint available for instance overrides.
     if let Some(layer) = edited_layer_with_overrides(d) {
@@ -426,19 +447,21 @@ pub fn before_targets_with_budget(d: &mut Document, ids: &[NodeId], left: &mut u
     let targets: HashSet<NodeId> = ids.iter().copied().collect();
     let replaced = |n: &Node| targets.contains(&n.id);
     let change = Change::only(&replaced);
-    let painted = roots_with_painted(d, &to_paint, *left, change);
+    let mut painted = roots_with_painted(d, &to_paint, *left, change);
+    if leaves && !painted.is_empty() {
+        let stays = kept_with(d, &around, &painted, change);
+        if !stays.is_empty() {
+            let changes = |n: &Node| targets.contains(&n.id) && !stays.contains(&n.id);
+            painted = roots_with_painted(d, &to_paint, *left, Change::only(&changes));
+        }
+    }
     let counts: Vec<_> = painted.iter().map(|(id, _)| (*id, d.node(*id).map_or(0, Node::count_with_masks))).collect();
     put_painted(d, painted)?;
     for (id, before) in counts {
         let after = d.node(id).map_or(0, Node::count_with_masks);
         *left = left.saturating_sub(after.saturating_sub(before));
     }
-    for id in &around {
-        if let Some(n) = d.node(*id) {
-            add_kept(n, PaintScope::of(d, *id), change, &mut kept);
-        }
-    }
-    Ok(kept)
+    Ok(kept_with(d, &around, &[], change))
 }
 
 /// [`before_targets`] for the objects that `replaced` picks in `n`, a root of stored art, such as that of a
@@ -478,8 +501,8 @@ fn before_stored_in(d: &mut Document, n: &mut Node, targets: &HashSet<NodeId>, c
 }
 
 /// [`before_targets`] for those of the objects `ids` that are in stored art or in opacity masks. The paint in
-/// a symbol that is dynamic or has variants stays, as those refer to the objects in it. Returns whether a
-/// group still paints one of the objects.
+/// a dynamic symbol stays, as its instances and variants refer to the objects in it. Returns whether a group
+/// still paints one of the objects.
 pub fn before_stored_targets(d: &mut Document, ids: &[NodeId], limit: usize) -> bool {
     let targets: HashSet<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_none()).collect();
     if targets.is_empty() {
@@ -490,7 +513,7 @@ pub fn before_stored_targets(d: &mut Document, ids: &[NodeId], limit: usize) -> 
     let mut over = false;
     for (i, mut root) in holding {
         let symbol = i.checked_sub(symbols).and_then(|i| d.symbols.get(i));
-        let convert = symbol.is_none_or(|sym| !sym.dynamic && d.symbol_family(&sym.name).len() == 1);
+        let convert = symbol.is_none_or(|sym| !sym.dynamic);
         over |= before_stored_in(d, Arc::make_mut(&mut root), &targets, convert, limit);
         if let Some(place) = d.art_roots_mut().nth(i) {
             *place = root;
@@ -644,6 +667,25 @@ mod tests {
         live::with_generation_budget(evaluation_cost + added, || {
             assert!(painted_art(&d, &group, PaintScope::default()).is_some());
         });
+    }
+
+    /// Without room for the paths of the group's stroke, the stroke stays and the instance is returned.
+    #[test]
+    fn paint_past_the_object_limit_stays_with_the_object_it_reaches() {
+        let paint = Paint::solid(Color::rgb8(0, 0, 0));
+        let square = Node::path(NodeId(11), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let dot = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut group = Node::group(NodeId(10), vec![Arc::new(square), Arc::new(dot)]);
+        group.appearance = Appearance::basic(Paint::None, paint, 1.0).into();
+        for (limit, kept) in [(0, vec![NodeId(12)]), (1_024, vec![])] {
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group.clone()).unwrap();
+            d.fix_next_id();
+            let stays: Vec<NodeId> = before_targets(&mut d, &[NodeId(12)], limit).unwrap().into_iter().collect();
+            assert_eq!(stays, kept, "limit {limit}");
+            assert_eq!(d.node(NodeId(10)).unwrap().appearance.stroke().is_some(), limit == 0, "limit {limit}: the group's stroke");
+        }
     }
 
     #[test]

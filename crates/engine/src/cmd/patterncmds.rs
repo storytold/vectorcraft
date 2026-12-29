@@ -203,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, in a clipping path (where a symbol instance adds nothing to the region), or in a group whose own fill or stroke would paint their art and can't become paths, kept linked. Where the own fills and strokes of a group around a repeat would paint other shapes, they become paths among its members first; where they can't (an effect reshapes the members), the repeat stays, and the command fails when all of them do → {ids, linkedSampledSymbols?, leftLive?: [the repeats that stay], warning?: copies stayed linked, repeats stayed, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, in a clipping path (where a symbol instance adds nothing to the region), or in a group whose own fill or stroke would paint their art and can't become paths, kept linked. Where the own fills and strokes of a group around a repeat would paint other shapes, they become paths among its members first; where they can't (such as under an effect that reshapes the members), the repeat stays, and the command fails when all of them do → {ids, linkedSampledSymbols?, leftLive?: [the repeats that stay], warning?: copies stayed linked, repeats stayed, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
             has_repeat,
             repeat_expand
         ),
@@ -1428,7 +1428,7 @@ fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
     type Expanded = (Vec<NodeId>, Vec<NodeId>, Vec<NodeId>);
     let reps = repeat_targets(s, p, "object.repeat.expand")?;
     let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Expanded> {
-        let (reps, left) = before_expanding(d, reps)?;
+        let (reps, left) = before_expanding(d, &reps)?;
         let mut work = RepeatExpansion::new(placed);
         for r in &reps {
             work.replace(d, *r, false)?;

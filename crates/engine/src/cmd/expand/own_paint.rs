@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::max_generated;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_flatten::own_paint::{
-    PaintScope, changes_shapes, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled,
+    PaintScope, before_leaving, changes_shapes, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled,
 };
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 
@@ -173,33 +173,33 @@ pub(in crate::cmd) const LEFT_AS_THEY_ARE: &str = "Some objects were left as the
      around them draws (expand the appearance of that group first)";
 
 /// Prepare `d` for replacing the symbol instances `ids` with their art
-/// ([`vectorcraft_flatten::own_paint::before_targets`]), take those that have to stay out of `ids`, and return
-/// them. An error when all of them have to stay. An instance of a symbol that `d` lacks is not replaced.
+/// ([`before_leaving`]), take those that have to stay out of `ids`, and return them. An error when no other
+/// instance can be replaced, as one of a symbol that `d` lacks can't.
 pub(in crate::cmd) fn before_breaking(d: &mut Document, ids: &mut Vec<NodeId>) -> Result<Vec<NodeId>> {
     let names: HashSet<&str> = d.symbols.iter().map(|sym| sym.name.as_str()).collect();
     let held = |n: &Node| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol.as_str()));
     let replaced: Vec<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(held)).collect();
-    let kept = vectorcraft_flatten::own_paint::before_targets(d, &replaced, max_generated())?;
-    take_kept(ids, &kept)
+    let kept = before_leaving(d, &replaced, max_generated())?;
+    let (rest, left) = without_kept(ids, &replaced, &kept)?;
+    *ids = rest;
+    Ok(left)
 }
 
-/// Take the objects in `kept` out of `ids` and return them. An error when none is left in `ids`.
-fn take_kept(ids: &mut Vec<NodeId>, kept: &HashSet<NodeId>) -> Result<Vec<NodeId>> {
-    let (left, rest): (Vec<NodeId>, Vec<NodeId>) = ids.iter().partition(|id| kept.contains(*id));
-    *ids = rest;
-    if ids.is_empty() && !left.is_empty() {
+/// The objects `ids` without those in `kept`, and those. An error when `kept` holds all of `replaced`, the ones of
+/// `ids` that the command can replace.
+fn without_kept(ids: &[NodeId], replaced: &[NodeId], kept: &HashSet<NodeId>) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+    if !kept.is_empty() && replaced.iter().all(|id| kept.contains(id)) {
         return Err(EngineError::Other(LEFT_AS_THEY_ARE.into()));
     }
-    Ok(left)
+    Ok(ids.iter().partition(|id| !kept.contains(*id)))
 }
 
 /// [`before_breaking`] for the live objects `ids`, which become groups: returns those to expand, and those that
 /// have to stay. Only the ones that draw other shapes as a group ([`changes_shapes`]) count.
-pub(in crate::cmd) fn before_expanding(d: &mut Document, mut ids: Vec<NodeId>) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+pub(in crate::cmd) fn before_expanding(d: &mut Document, ids: &[NodeId]) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
     let changed: Vec<NodeId> = ids.iter().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect();
-    let kept = vectorcraft_flatten::own_paint::before_targets(d, &changed, max_generated())?;
-    let left = take_kept(&mut ids, &kept)?;
-    Ok((ids, left))
+    let kept = before_leaving(d, &changed, max_generated())?;
+    without_kept(ids, ids, &kept)
 }
 
 /// List `left`, the objects that stayed live, in Expand's `reply`, with the reason.

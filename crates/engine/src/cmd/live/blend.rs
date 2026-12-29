@@ -920,7 +920,7 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
     let (ids, left) = s.edit("Expand Blend", |d, sel| {
-        let (ids, left) = before_expanding(d, blends)?;
+        let (ids, left) = before_expanding(d, &blends)?;
         for b in &ids {
             expand_blend(d, *b)?;
         }

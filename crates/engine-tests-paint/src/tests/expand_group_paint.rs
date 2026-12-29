@@ -430,7 +430,9 @@ fn flattening_type_with_a_graphic_in_a_painted_group_keeps_its_look() {
     let mut s = holding(vec![painted_group(100, vec![Arc::new(text)])], &[100]);
     let before = render(&s);
     run(&mut s, "object.flattenTransparency", json!({"textToOutlines": true}));
-    assert!(!matches!(node(&s, NodeId(100)).children().unwrap()[0].kind, NodeKind::Text(_)), "the type is outlined");
+    let mut live_type = 0;
+    node(&s, NodeId(100)).walk(&mut |n| live_type += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(live_type, 0, "the type is outlined");
     let changed = differing(&before, &render(&s), 32);
     assert!(changed < 100, "{changed} pixels changed");
 }
@@ -461,6 +463,14 @@ fn breaking_a_link_in_a_reshaped_painted_group_leaves_the_instance() {
     assert!(s.execute("symbol.breakLink", &json!({})).is_err());
     assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
 
+    // An instance of a symbol that the document lacks can't be broken either.
+    let missing = Node::new(NodeId(104), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY });
+    let mut s = holding(vec![group.clone(), missing], &[102, 104]);
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let error = s.execute("symbol.breakLink", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("fill or stroke of a group"), "{error}");
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed beside a missing symbol");
+
     let mut s = holding(art(), &[102, 103]);
     let reply = command_keeps_look(&mut s, "symbol.breakLink", json!({}), "two instances");
     assert_eq!((&reply["leftLive"], reply["warning"].is_string()), (&json!([102]), true), "{reply}");
@@ -471,6 +481,46 @@ fn breaking_a_link_in_a_reshaped_painted_group_leaves_the_instance() {
     let reply = run(&mut s, "symbol.delete", json!({"name": "Dot"}));
     assert_eq!(live_objects(&s), (0, 0));
     assert_eq!(reply["warning"], json!(PAINTED_OVER));
+}
+
+/// A Shaper group makes its members again from its shapes, and the steps of a blend are made of the paint of its
+/// keys, so the stroke of such a group stays its own.
+#[test]
+fn breaking_a_link_in_a_shaper_group_or_a_blend_key_leaves_the_instance() {
+    let group = || painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    let mut shaper = group();
+    shaper.extras_mut().shaper = Some(Box::default());
+    let keys = blend(105, vec![Arc::new(group()), square(106, 20.0, 140.0)]);
+    for (what, holder) in [("Shaper group", shaper), ("blend key", keys)] {
+        let mut s = holding(vec![holder], &[102]);
+        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        let error = s.execute("symbol.breakLink", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("fill or stroke of a group"), "{what}: {error}");
+        assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "{what}: nothing changed");
+    }
+}
+
+/// An object that stays because of the group next to it leaves the paint of the groups further out alone.
+#[test]
+fn a_group_around_an_object_that_stays_keeps_its_own_stroke() {
+    let stroked = |id, x, y| {
+        let mut path = Node::clone(&square(id, x, y));
+        path.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 128, 0)), 10.0).into();
+        Arc::new(path)
+    };
+    for (command, member, beside) in [
+        ("symbol.breakLink", dot(102, 100.0, 20.0), dot(104, 100.0, 150.0)),
+        ("object.path.outlineStroke", stroked(102, 100.0, 20.0), stroked(104, 100.0, 150.0)),
+    ] {
+        let mut inner = painted_group(103, vec![member]);
+        inner.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(inner)]);
+        let mut s = holding(vec![group, Node::clone(&beside)], &[102, 104]);
+        let before = node(&s, NodeId(100));
+        let reply = command_keeps_look(&mut s, command, json!({}), "beside another object");
+        assert_eq!(reply["leftLive"], json!([102]), "{command}: {reply}");
+        assert!(node(&s, NodeId(100)) == before, "{command}: the outer group stays as it is");
+    }
 }
 
 /// A key's Offset Path shapes what the live object draws, and the group's stroke goes around that.
