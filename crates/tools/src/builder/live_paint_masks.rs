@@ -39,7 +39,7 @@ pub fn shown_face_at<'a>(group: &'a Node, masks: &AncestorClips, p: Point) -> Op
 /// the face at `p` in the view `opt`. Returns `Ok(false)` where the masks around the object whose place
 /// the group takes hide `p`. Elsewhere it returns `Ok(true)` also when the paths enclose nothing or a path
 /// cannot be cut to a mask in its object. The caller still has to look for the face in the group it makes.
-/// Returns an error when the visibility map exceeds its limits.
+/// Returns an error when the visibility map exceeds its limits, also where the paths enclose nothing.
 pub fn made_face_shows(doc: &Document, roots: &[NodeId], p: Point, opt: HitOptions) -> Result<bool, po::TooManyPieces> {
     MadeFaces::new(doc, roots, opt).shows(p)
 }
@@ -155,7 +155,8 @@ impl MadeFaces {
         let (mut counted, mut enclosed) = (vec![], false);
         for s in &self.sources {
             let whole = shown.get(s.root) != Some(&false);
-            let holds = closed_part_holds(&s.path, s.rule, p);
+            // A hole of the path is a face as well.
+            let holds = s.path.subpaths.iter().any(|sp| closed_part_holds(&PathData::single(sp.clone()), FillRule::NonZero, p));
             enclosed |= whole && holds;
             counted.push(match (whole, holds) {
                 (true, _) => Counted::Whole,
@@ -545,6 +546,26 @@ mod tests {
         assert_eq!(faces.shows(Point::new(50.0, 30.0)), Ok(true), "asked again");
         faces.uncut = true;
         assert_eq!(faces.shows(Point::new(150.0, 30.0)), Ok(true), "the command reports a path that was not cut");
+    }
+
+    /// The hole of a ring does not show where a mask hides it, also when the mask shows the ring around it.
+    #[test]
+    fn a_masked_ring_does_not_show_its_hole() {
+        let mut d = Document::new(500.0, 500.0);
+        let ring = |outer: Rect, hole: Rect| {
+            let (mut path, mut hole) = (shapes::rectangle(outer), shapes::rectangle(hole));
+            hole.subpaths.iter_mut().for_each(SubPath::reverse);
+            path.subpaths.extend(hole.subpaths);
+            path
+        };
+        let path = ring(Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(30.0, 30.0, 70.0, 70.0));
+        let node = Node::path(d.alloc_id(), path, Appearance::default());
+        let mut roots = vec![node.id];
+        clipped(&mut d, node, ring(Rect::new(-10.0, -10.0, 110.0, 110.0), Rect::new(40.0, 40.0, 60.0, 60.0)));
+        roots.extend(lines(&mut d, &[[200.0, 0.0, 200.0, 50.0]], None));
+        let mut faces = MadeFaces::new(&d, &roots, HitOptions::default());
+        assert_eq!(faces.shows_face(Point::new(50.0, 50.0)), Ok(false), "the mask hides the middle of the hole");
+        assert_eq!(faces.shows_face(Point::new(35.0, 50.0)), Ok(true), "the mask shows the side of the hole");
     }
 
     /// Separate parts of a mask can each spend a piece of the same map budget on one segment.
