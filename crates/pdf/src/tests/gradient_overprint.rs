@@ -1281,8 +1281,15 @@ fn rgb_gradients_over_other_brush_art_cover_its_spot_inks() {
     }
 }
 
+/// `n` with the Crop Marks effect, whose marks are drawn in Registration.
+fn marked(mut n: Node) -> Node {
+    let effect = vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true };
+    n.appearance.effects.push(effect);
+    n
+}
+
 /// The spot inks of the covered art are found in its solid colors, gradients, patterns and effects. Registration
-/// prints every spot ink. Art that the gradient does not reach over adds none.
+/// prints every spot ink, also in Crop Marks. Art that the gradient does not reach over adds none.
 #[test]
 fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, append};
@@ -1328,6 +1335,7 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
         ("a clipping group at 0% opacity", vec![clear_clip], vec![]),
         ("a symbol instance at 0% opacity", vec![clear_symbol], vec![]),
         ("Registration", vec![square(0.0, 10.0, registration)], vec![both]),
+        ("Crop Marks", vec![marked(square(2.0, 2.0, Paint::solid(YELLOW)))], vec![both]),
         ("no spot ink below", vec![square(0.0, 10.0, Paint::solid(YELLOW)), square(20.0, 10.0, full("Under"))], vec![]),
         ("0% of the ink", vec![square(0.0, 10.0, Paint::Solid { color: NONE, swatch: Some("Under".into()), tint: 0.0 })], vec![]),
     ] {
@@ -1366,16 +1374,27 @@ fn a_covering_gradient_names_only_the_inks_that_groups_of_covered_objects_draw()
         Arc::new(key)
     };
     let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
-    let steps = Node::new(NodeId(0), NodeKind::Blend { children: vec![hidden_key(0.0), hidden_key(6.0)], spec });
+    let steps = Node::new(NodeId(0), NodeKind::Blend { children: vec![hidden_key(0.0), hidden_key(6.0)], spec: spec.clone() });
+    // The steps near the first key take its pattern and mix the opacities of both keys.
+    let mut clear_fill = square(0.0, 2.0, pattern_paint("Dots"));
+    clear_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+    let alone = clear_fill.clone();
+    let opaque_key = Arc::new(square(6.0, 2.0, Paint::solid(YELLOW)));
+    let faded = Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(clear_fill), opaque_key], spec });
     let covered = "/Cyan/Magenta/Yellow/Black/Under";
     for (case, art, inks) in [
         ("the members of a compound path", ring, vec![]),
         ("a group as the clipping path", clipped(Arc::new(Node::group(NodeId(0), vec![under()]))), vec![]),
         ("a filled clipping path", clipped(under()), vec![covered]),
+        ("a clipping path with Crop Marks alone", clipped(Arc::new(marked(square(0.0, 8.0, Paint::None)))), vec![covered]),
         ("the hidden keys of a blend", steps, vec![covered]),
+        ("a fill at 0% opacity in a key of a blend", faded, vec![covered]),
+        ("a fill at 0% opacity in no blend", alone, vec![]),
     ] {
         let mut d = art_over(vec![square(0.0, 10.0, pattern_paint("Tile"))], square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under"]);
         d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        d.patterns
+            .push(PatternDef { tile: Rect::new(0.0, 0.0, 2.0, 2.0), ..PatternDef::new("Dots", vec![Arc::new(square(0.0, 1.0, full("Under")))]) });
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");
         assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
@@ -1600,6 +1619,74 @@ fn a_covering_gradient_of_an_ink_named_for_a_plate_prints_in_process_colors_in_a
         let pdf = String::from_utf8_lossy(&printed.bytes);
         assert!(pdf.contains("/ShadingType 2"), "{name}: {pdf}");
         assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{name}: {pdf}");
+    }
+}
+
+/// A flat color in place of a gradient or mesh piece that covers other brush art sets every process plate. As
+/// DeviceCMYK it would leave the cyan below it, since the art overprints with `/OPM 1`.
+#[test]
+fn flat_colors_of_covering_gradients_and_meshes_set_every_process_plate() {
+    let half = Color::Cmyk { c: 0.0, m: 0.5, y: 0.0, k: 0.0 };
+    let named = Paint::Solid { color: half, swatch: Some("Magenta".into()), tint: 0.5 };
+    // A composite print job shows the color of a spot ink named for a process ink.
+    let d = spot_over_cyan("Magenta", two_patches(&named, &named, 0.5));
+    let settings = serde_json::from_value(serde_json::json!({"output": {"mode": "composite"}})).unwrap();
+    let printed = crate::print(&d, &crate::PrintOptions { settings, uncompressed: true, ..Default::default() }).unwrap().bytes;
+
+    let one_stop = Gradient { stops: vec![GradientStop::new(0.0, YELLOW)], ..ramp(NONE, NONE) };
+    let exported = export_with_report(&spot_over_cyan("Ink", square(0.0, 10.0, paint(one_stop))), &options()).unwrap().bytes;
+    for (case, bytes, flat) in [("a mesh in a composite print job", printed, "0 0.5 0 0 k"), ("a gradient of one stop", exported, "0 0 1 0 k")] {
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{case}: {pdf}");
+        assert!(!pdf.contains(flat), "{case}: {pdf}");
+    }
+}
+
+/// The pieces of a mesh that is written in process colors without its spot ink set the plate of a covered spot
+/// ink too.
+#[test]
+fn the_process_pieces_of_a_covering_spot_mesh_cover_the_spot_inks_below() {
+    let top = two_patches(&full("Magenta"), &full("Magenta"), 0.5);
+    let d = art_over(vec![square(0.0, 10.0, full("Under"))], top, &["Magenta", "Under"]);
+    let settings = serde_json::from_value(serde_json::json!({"output": {"mode": "composite"}})).unwrap();
+    let printed = crate::print(&d, &crate::PrintOptions { settings, uncompressed: true, ..Default::default() }).unwrap();
+    let pdf = String::from_utf8_lossy(&printed.bytes);
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black/Under"]), "{pdf}");
+}
+
+/// Where the spot inks of a mesh fit in no DeviceN space with its process inks, every piece of it is in
+/// process colors, also one whose own spot ink would fit.
+#[test]
+fn the_pieces_of_a_mesh_with_too_many_spot_inks_are_all_in_process_colors() {
+    let colors = [CYAN, MAGENTA, YELLOW, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 }, Color::Cmyk { c: 1.0, m: 1.0, y: 0.0, k: 0.0 }];
+    let inks: Vec<Swatch> =
+        colors.into_iter().enumerate().map(|(i, c)| Swatch { name: format!("Ink {i}"), paint: Paint::solid(c), global: true, spot: true }).collect();
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 10.0));
+    let mut mesh = GradientMesh::for_path_painted(&path, 1, 9, &Paint::solid(CYAN), MeshAppearance::Flat, 0.0).unwrap();
+    for r in 0..2 {
+        for c in 0..10 {
+            // Every second patch has one ink in all its corners, and the ones between them mix two.
+            let ink = c / 2;
+            let at = mesh.idx(r, c);
+            mesh.points[at].opacity = 0.5;
+            mesh.points[at].set_paint(&Paint::Solid { color: colors[ink], swatch: Some(inks[ink].name.clone()), tint: 1.0 });
+        }
+    }
+    let mut pdf14 = options();
+    pdf14.settings.compatibility = crate::Compatibility::Pdf14;
+    for covers in [true, false] {
+        let mut art = vec![Arc::new(Node::new(NodeId(0), NodeKind::Mesh(mesh.clone())))];
+        if covers {
+            art.insert(0, Arc::new(square(0.0, 10.0, Paint::solid(CYAN))));
+        }
+        let mut d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+        d.swatches.extend(inks.iter().cloned());
+        let r = export_with_report(&d, &pdf14).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "covers: {covers}: {pdf}");
+        assert!(!pdf.contains("/Separation"), "covers: {covers}: {pdf}");
+        let warned = r.warnings.iter().filter(|w| w.contains("can't share a DeviceN color space")).count();
+        assert_eq!(warned, 1, "covers: {covers}: {:?}", r.warnings);
     }
 }
 
