@@ -11031,8 +11031,9 @@ already walks Image Trace. Short agent entry points:
   For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
   Each group takes the text wrap options of the object it replaces, unless its outline has more than 20,000 anchors and
-  subpaths and is larger than the object's, or type below would take too much work to wrap around it. The reply then has the
-  Text Wrap warning in `warning` and `warningDetails`. These limits are VectorCraft's own.
+  subpaths and is larger than the object's, or type below would take too much work to wrap around it. A negative offset and an
+  inverted wrap also need pieces with at most 800 anchors and subpaths together. The reply has the Text Wrap warning in
+  `warning` and `warningDetails` when a group goes without the options. These limits are VectorCraft's own.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a

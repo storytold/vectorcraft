@@ -2425,27 +2425,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn expanding_meshes_past_the_limit_expands_none_of_them() {
-        let mut s = Session::new();
-        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
-        let (a, b) = (mesh(&mut s, 10.0), mesh(&mut s, 100.0));
-        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
-        let (before_objects, _) = saved_size(&d);
-        let both = need(&d, &[a, b]);
-        assert!(need(&d, &[a]).objects > 2, "the shaded mesh is cut into several pieces");
-        for short in [MeshBudget { objects: both.objects - 1, ..both }, MeshBudget { anchors: both.anchors - 1, ..both }] {
-            let err = expand_meshes(&mut d, &[a, b], short).err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(err.contains(TOO_MANY_MESH_PIECES), "{err}");
-            for id in [a, b] {
-                assert!(d.node(id).is_some_and(is_mesh), "the first mesh, which fits, stays a mesh too");
-            }
-        }
-        assert_eq!(expand_meshes(&mut d, &[a, b], both).ok(), Some(2), "exactly enough");
-        assert_eq!(saved_size(&d).0 - before_objects, both.objects, "only the new pieces use the budget");
-        assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
-    }
-
     /// Expand Gradient Mesh with Global Edit on expands the other members too. When wrapping the area type
     /// below around all the pieces is too much work, the expanded members lose their text wrap with a warning.
     #[test]
@@ -2480,6 +2459,27 @@ mod tests {
             }
             assert_eq!(reply["warning"].is_string(), !kept, "{limit}: {reply}");
         }
+    }
+
+    #[test]
+    fn expanding_meshes_past_the_limit_expands_none_of_them() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let (a, b) = (mesh(&mut s, 10.0), mesh(&mut s, 100.0));
+        let mut d = s.doc().map(|st| (*st.doc).clone()).unwrap_or_else(|e| panic!("{e}"));
+        let (before_objects, _) = saved_size(&d);
+        let both = need(&d, &[a, b]);
+        assert!(need(&d, &[a]).objects > 2, "the shaded mesh is cut into several pieces");
+        for short in [MeshBudget { objects: both.objects - 1, ..both }, MeshBudget { anchors: both.anchors - 1, ..both }] {
+            let err = expand_meshes(&mut d, &[a, b], short).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains(TOO_MANY_MESH_PIECES), "{err}");
+            for id in [a, b] {
+                assert!(d.node(id).is_some_and(is_mesh), "the first mesh, which fits, stays a mesh too");
+            }
+        }
+        assert_eq!(expand_meshes(&mut d, &[a, b], both).ok(), Some(2), "exactly enough");
+        assert_eq!(saved_size(&d).0 - before_objects, both.objects, "only the new pieces use the budget");
+        assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
     }
 
     #[test]
