@@ -3328,10 +3328,15 @@ impl Writer<'_> {
     }
 
     /// The mask over `region` ([`Self::region_attrs`]) that hides what is under the black
-    /// `silhouettes` of the pieces of a mesh-warped image. Returns its id.
+    /// `silhouettes` of the pieces of a mesh-warped image, black in any document. Returns its id.
     fn silhouette_mask(&mut self, silhouettes: &[&Node], region: &str) -> String {
         let anonymous = std::mem::replace(&mut self.anonymous, true);
+        // As in an opacity mask, their black is not drawn in inks.
+        let in_mask = std::mem::replace(&mut self.canvas_space.in_mask, true);
+        let mask_images = self.canvas_space.mask_images;
         let art: Vec<String> = silhouettes.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
+        self.canvas_space.mask_images = mask_images;
+        self.canvas_space.in_mask = in_mask;
         self.anonymous = anonymous;
         let mid = self.fresh_id("knockout");
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
@@ -3636,6 +3641,18 @@ impl Writer<'_> {
     }
 
     pub(super) fn node_body(&mut self, n: &Node) {
+        let in_mask = self.canvas_space.in_mask;
+        // A knockout group can write the editing layer's children directly.
+        self.canvas_space.in_mask = in_mask
+            || self
+                .doc
+                .mask_edit
+                .is_some_and(|edit| n.id == edit.layer || (self.knockout && self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer))));
+        self.write_node_body(n);
+        self.canvas_space.in_mask = in_mask;
+    }
+
+    fn write_node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.

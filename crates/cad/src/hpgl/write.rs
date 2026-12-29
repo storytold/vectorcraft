@@ -45,6 +45,7 @@ use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
 use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
+use vectorcraft_doc::inks::shown_rgb8;
 use vectorcraft_doc::node::ClipPaint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
 use vectorcraft_effects::ArtAllowance;
@@ -820,6 +821,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let skips = !n.is_layer() && !self.unmeasured(n);
+        self.note_clipped_layer(n);
         // An object whose box is off the region, or that the clipping masks around it hide there, may
         // still draw on it. It gives the warnings about its own look only once something in it is
         // plotted, or for raster effects such as shadows, when they can paint on the region from art
@@ -888,6 +890,20 @@ impl<'a> Walk<'a> {
                 self.off_boards = self.holds_art_off_boards(n, b);
                 self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
             }
+        }
+    }
+
+    /// Note layer `n` as a clip group is noted when it has a clipping mask and its box is off the plotted
+    /// region: the art under the mask counts as one with the layer. The layer is still walked, as its
+    /// clipping path can plot.
+    fn note_clipped_layer(&mut self, n: &Node) {
+        if !n.is_layer() || !n.clips() || !self.notes_off() || self.unmeasured(n) {
+            return;
+        }
+        if let Some(b) = self.reach(n)
+            && !self.lies_on(n, b, self.region)
+        {
+            self.note_off(n, b);
         }
     }
 
@@ -1284,7 +1300,7 @@ impl<'a> Walk<'a> {
             // patches are shading, not lines. A mesh whose every point is at 0% opacity shows
             // nothing.
             NodeKind::Mesh(m) => {
-                let shown: Vec<[u8; 3]> = m.points.iter().filter(|p| p.opacity > 0.0).map(|p| rgb8(&p.color)).collect();
+                let shown: Vec<[u8; 3]> = m.points.iter().filter(|p| p.opacity > 0.0).map(|p| shown_rgb8(self.doc, &p.color)).collect();
                 if !shown.is_empty() {
                     self.draw(average(shown.into_iter()), &m.outline().to_bezpath(), true);
                 }
@@ -1589,9 +1605,11 @@ impl<'a> Walk<'a> {
     fn flat(&self, p: &Paint) -> [u8; 3] {
         match p {
             Paint::None => [0; 3],
-            Paint::Solid { color, .. } => rgb8(color),
-            Paint::Gradient(g) => average(g.gradient.stops.iter().map(|s| rgb8(&s.color))),
-            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern).and_then(|def| def.first_solid()).map_or([128; 3], |c| rgb8(&c)),
+            Paint::Solid { color, .. } => shown_rgb8(self.doc, color),
+            Paint::Gradient(g) => average(g.gradient.stops.iter().map(|s| shown_rgb8(self.doc, &s.color))),
+            Paint::Pattern { pattern, .. } => {
+                self.doc.pattern(pattern).and_then(|def| def.first_solid()).map_or([128; 3], |c| shown_rgb8(self.doc, &c))
+            }
         }
     }
 
@@ -1948,11 +1966,6 @@ fn holds_instance_of(n: &Node, names: &HashSet<String>, symbols: &SymbolBoxes, p
         NodeKind::PlacedDocument(p) => placed.shows_instance_of(symbols, p, names),
         _ => n.children().into_iter().flatten().any(|c| holds_instance_of(c, names, symbols, placed)),
     }
-}
-
-fn rgb8(c: &vectorcraft_color::Color) -> [u8; 3] {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    [r, g, b]
 }
 
 /// The average of `colors` (black without any).

@@ -22,6 +22,16 @@ pub fn color_is_finite(c: &Color) -> bool {
     }
 }
 
+/// The color `v` gives: a color object with a `model`, as documents and brushes store one, with its
+/// components unscaled, or another form that [`color_value`] reads. `None` for any other value, and for a
+/// component too large to store ([`color_is_finite`]).
+pub fn stored_color_value(v: &Value) -> Option<Color> {
+    if v.get("model").is_some() {
+        return serde_json::from_value(v.clone()).ok().filter(color_is_finite);
+    }
+    color_value(v)
+}
+
 /// The color `v` gives, as [`color_value`] reads it, with its components unchecked.
 fn given_color(v: &Value) -> Option<Color> {
     match v {
@@ -57,4 +67,23 @@ pub fn hex_with_alpha(s: &str) -> bool {
     let s = s.trim();
     let h = s.strip_prefix('#').unwrap_or(s);
     matches!(h.len(), 4 | 8) && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_stored_color_is_read_unscaled_and_any_other_form_as_a_param_is() {
+        // A stored CMYK color gives its components from 0 to 1; a param gives them in percent when one is above 1.
+        let stored = Color::cmyk(0.5, 0.0, 1.0, 0.25);
+        assert_eq!(stored_color_value(&serde_json::to_value(stored).unwrap()), Some(stored));
+        assert_eq!(stored_color_value(&json!({"c": 50, "m": 0, "y": 100, "k": 25})), Some(stored));
+        assert_eq!(stored_color_value(&json!("#ff0000")), Some(Color::rgb(1.0, 0.0, 0.0)));
+        for v in [json!({"model": "gray", "k": 1e300}), json!({"model": "rgb"}), json!("red-ish"), json!(5), json!(null)] {
+            assert_eq!(stored_color_value(&v), None, "{v}");
+        }
+    }
 }
