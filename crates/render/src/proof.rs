@@ -46,7 +46,7 @@ use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
-use vectorcraft_doc::placed_document::{PlacedInputs, PlacedSources, reads_revision};
+use vectorcraft_doc::placed_document::{PlacedInputs, PlacedScan, PlacedSources, reads_revision};
 use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
@@ -104,6 +104,8 @@ pub struct PlacedPlates {
     /// A number for each file placed in the document that was not read in full
     /// ([`vectorcraft_doc::placed_document::PlacedSwatches::unread`]).
     pub unread: Vec<u64>,
+    /// How the scan of each file of [`Self::unread`] ended, in the same order.
+    pub unread_scans: Vec<PlacedScan>,
     /// A number for each file that was read, those placed in other files included
     /// ([`vectorcraft_doc::placed_document::PlacedSwatches::read`]).
     pub read: Vec<u64>,
@@ -114,7 +116,15 @@ pub struct PlacedPlates {
 impl PlacedPlates {
     /// The document's own plates, with no placed file looked in.
     fn own(doc: &Document, complete: bool, reads: u64) -> Self {
-        Self { plates: plates(doc), complete, unread: Vec::new(), read: Vec::new(), reads, sources: PlacedSources::default() }
+        Self {
+            plates: plates(doc),
+            complete,
+            unread: Vec::new(),
+            unread_scans: Vec::new(),
+            read: Vec::new(),
+            reads,
+            sources: PlacedSources::default(),
+        }
     }
 
     /// Whether every preview-only source had its full bytes available at the end of the scan.
@@ -160,12 +170,20 @@ pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
         joined.swatches.extend(found.swatches);
         plates(&joined)
     };
-    PlacedPlates { plates, complete: found.complete, unread: found.unread, read: found.read, reads, sources: found.sources }
+    PlacedPlates {
+        plates,
+        complete: found.complete,
+        unread: found.unread,
+        unread_scans: found.unread_scans,
+        read: found.read,
+        reads,
+        sources: found.sources,
+    }
 }
 
 /// Read the `files` placed in `doc` that [`PlacedPlates::unread`] names, with the files placed in them.
-/// Call `each` after scanning each named file with its number and whether it and its nested files were read in full.
-pub fn read_placed_files(doc: &Document, files: &[u64], each: &mut dyn FnMut(u64, bool)) {
+/// Call `each` after scanning each named file with its number and how the scan of it and its nested files ended.
+pub fn read_placed_files(doc: &Document, files: &[u64], each: &mut dyn FnMut(u64, PlacedScan)) {
     vectorcraft_brush::with_placed_brushes(doc).read_placed_files(files, each);
 }
 
