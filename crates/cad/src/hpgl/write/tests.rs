@@ -2428,6 +2428,257 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
     }
 }
 
+/// An object just off the artboard whose own shadow can fall on it gives the warning about raster
+/// effects, though nothing is plotted and nothing around it has effects: a path, a stroke, a member of
+/// a group, symbol art and a clipping path. One farther off gives none, and neither does a shadow that
+/// a clipping mask cuts.
+#[test]
+fn an_object_s_own_shadow_warns_only_when_it_can_fall_on_the_artboard() {
+    let shadow = |x: f64| vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({ "x": x, "y": 0.0, "blur": 0.0 }),
+        visible: true,
+    };
+    // A line that ends at `x`, left of the artboard, with a shadow 10 pt to the right.
+    let shadowed = |d: &mut Document, x: f64| {
+        let mut n = stroked(d, line((x - 20.0, 50.0), (x, 50.0)), Color::BLACK);
+        n.appearance.effects.push(shadow(10.0));
+        n
+    };
+    // Type in a frame that ends at `x`. The stroke of the frame has a shadow 10 pt to the right.
+    let framed_type = |x: f64| {
+        let mut frame = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        frame.effects.push(shadow(10.0));
+        let mut area = TextObject::point(Point::ZERO, "O", CharStyle { size: 8.0, ..CharStyle::default() });
+        area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x - 40.0, 30.0, x, 60.0)) };
+        area.type_path_paint = Some(Box::new(frame));
+        Node::new(vectorcraft_doc::NodeId(900), NodeKind::Text(Box::new(area)))
+    };
+    // A square right of the artboard with a fill and a stroke. Its fill has a shadow to the left, or its
+    // stroke. It is a clipping path or an object of its own.
+    let square = |fill: bool, clips: bool| {
+        let mut d = doc_with(|d| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
+            let mut n = Node::path(d.alloc_id(), rect(205.0, 0.0, 300.0, 100.0), look);
+            n.appearance.items.iter_mut().filter(|i| i.is_fill() == fill).for_each(|i| i.effects_mut().push(shadow(-20.0)));
+            vec![n]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(clips);
+        d
+    };
+    for (what, d, warned) in [
+        ("a line near the artboard", doc_with(|d| vec![shadowed(d, -8.0)]), true),
+        ("a line whose shadow ends short of it", doc_with(|d| vec![shadowed(d, -18.0)]), false),
+        (
+            "a line whose stroke has the shadow",
+            doc_with(|d| {
+                let mut n = stroked(d, line((-28.0, 50.0), (-8.0, 50.0)), Color::BLACK);
+                n.appearance.stroke_mut().unwrap().effects.push(shadow(10.0));
+                vec![n]
+            }),
+            true,
+        ),
+        (
+            "a line in a group in a group",
+            doc_with(|d| {
+                let inner = Node::group(d.alloc_id(), vec![Arc::new(shadowed(d, -8.0))]);
+                vec![Node::group(d.alloc_id(), vec![Arc::new(inner)])]
+            }),
+            true,
+        ),
+        (
+            "a group with a line near the artboard and a shadow farther off",
+            doc_with(|d| {
+                let near = stroked(d, line((-28.0, 50.0), (-8.0, 50.0)), Color::BLACK);
+                vec![Node::group(d.alloc_id(), vec![Arc::new(near), Arc::new(shadowed(d, -60.0))])]
+            }),
+            false,
+        ),
+        ("symbol art near the artboard", symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -8.0), |_| {}), true),
+        ("symbol art farther off", symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -60.0), |_| {}), false),
+        ("symbol art of type whose frame has the shadow", symbol_doc(framed_type(-8.0), |_| {}), true),
+        ("symbol art of type whose frame has the shadow farther off", symbol_doc(framed_type(-160.0), |_| {}), false),
+        (
+            "an instance near the artboard",
+            symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -18.0), |n| n.appearance.effects.push(shadow(10.0))),
+            true,
+        ),
+        ("a square whose fill has a shadow", square(true, false), true),
+        ("a clipping path whose fill has a shadow", square(true, true), false),
+        ("a clipping path whose stroke has a shadow", square(false, true), true),
+        (
+            "a clip group whose clipping path is its top member",
+            doc_with(|d| {
+                let art = stroked(d, line((250.0, 50.0), (400.0, 50.0)), Color::BLACK);
+                let mut clip = stroked(d, rect(205.0, 0.0, 300.0, 100.0), Color::BLACK);
+                clip.appearance.effects.push(shadow(-20.0));
+                clip.set_clipping_path(true);
+                vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(clip)], clip: true })]
+            }),
+            true,
+        ),
+    ] {
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
+        assert_warnings(&out, if warned { &[RASTER_FX] } else { &[] }, what);
+    }
+}
+
+/// A group or layer with fills and strokes of its own plots the outline of each member once, as a path
+/// with those fills and strokes does: in the color of the top stroke, closed where it has a fill. A
+/// row whose own effect moves its outline is drawn as well.
+#[test]
+fn the_fills_and_strokes_of_a_group_plot_each_outline_once() {
+    let (red, green, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 255, 0), Color::rgb8(0, 0, 255));
+    let mut open = BezPath::new();
+    open.move_to((10.0, 10.0));
+    open.line_to((20.0, 30.0));
+    open.line_to((10.0, 30.0));
+    // The two squares lie on one another, and each is an outline of its own.
+    let paths = [PathData::from_bezpath(&open), rect(40.0, 10.0, 60.0, 30.0), rect(40.0, 10.0, 60.0, 30.0)];
+    let both = Appearance::basic(Paint::solid(blue), Paint::solid(red), 1.0);
+    let mut strokes = Appearance::basic(Paint::None, Paint::solid(red), 3.0);
+    let mut upper = strokes.items.iter().find(|i| !i.is_fill()).unwrap().clone();
+    if let AppearanceItem::Stroke(s) = &mut upper {
+        s.paint = Paint::solid(green);
+        s.width = 1.0;
+    }
+    strokes.items.push(upper);
+    for (look, pen, open_ends) in [(both.clone(), [255, 0, 0], false), (strokes, [0, 255, 0], true)] {
+        let alone = doc_with(|d| paths.iter().map(|p| Node::path(d.alloc_id(), p.clone(), look.clone())).collect());
+        let bare = |d: &mut Document| paths.iter().map(|p| Node::path(d.alloc_id(), p.clone(), Appearance::default())).collect::<Vec<_>>();
+        let grouped = doc_with(|d| {
+            let members = bare(d).into_iter().map(Arc::new).collect();
+            let mut group = Node::group(d.alloc_id(), members);
+            group.appearance = look.clone().into();
+            vec![group]
+        });
+        let mut layered = doc_with(bare);
+        Arc::make_mut(&mut layered.layers[0]).appearance = look.clone().into();
+        for (what, d) in [("paths", alone), ("a group", grouped), ("a layer", layered)] {
+            let out = plot(&d, &opts(&d));
+            let lines = polylines_of(&text(&out));
+            assert_eq!(out.pens, [pen], "{what}");
+            let [first, second, third] = lines.as_slice() else { panic!("{what}: {lines:?}") };
+            assert_eq!(first.first() != first.last(), open_ends, "{what}: {first:?}");
+            assert_eq!(second.first(), second.last(), "{what}");
+            assert_eq!(second, third, "{what}");
+        }
+    }
+
+    let mut mixed = doc_with(|d| {
+        let mut path = paths[0].clone();
+        path.subpaths.extend(paths[1].subpaths.iter().cloned());
+        let member = Node::path(d.alloc_id(), path, Appearance::default());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        group.appearance = both.clone().into();
+        vec![group]
+    });
+    mixed.setup.dont_fill_open_paths = true;
+    let out = plot(&mixed, &opts(&mixed));
+    let lines = polylines_of(&text(&out));
+    assert_eq!(out.pens, [[255, 0, 0]]);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.first() != line.last()).count(), 1, "{lines:?}");
+
+    // A fill and two strokes, the upper of which moves its outline: the lower one draws for the fill.
+    let mut stacked = both.clone();
+    let mut upper = stacked.items.iter().find(|i| !i.is_fill()).unwrap().clone();
+    let params = serde_json::json!({ "moveH": 5.0 });
+    upper.effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    stacked.items.push(upper);
+    let mut moved = both.clone();
+    let mut blurred = both;
+    for (look, effect, params) in [
+        (&mut moved, "distort.transform", serde_json::json!({ "moveH": 5.0 })),
+        (&mut blurred, "blur.gaussian", serde_json::json!({ "radius": 2.0 })),
+    ] {
+        let fill = look.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+    }
+    for (look, drawn, warned) in [(stacked, 2, false), (moved, 2, false), (blurred, 1, true)] {
+        let d = doc_with(|d| {
+            let member = Node::path(d.alloc_id(), rect(40.0, 10.0, 60.0, 30.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            group.appearance = look.into();
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(polylines_of(&text(&out)).len(), drawn, "{}", text(&out));
+        assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), warned, "{:?}", out.warnings);
+    }
+}
+
+/// Round Corners on the upper of two strokes changes the outline of a square member and leaves a line
+/// and a member of two lines as they are: the lower stroke draws the square alone.
+#[test]
+fn an_effect_that_changes_one_member_leaves_the_outlines_of_the_others_drawn_once() {
+    let mut two = line((10.0, 60.0), (90.0, 60.0));
+    two.subpaths.extend(line((10.0, 70.0), (90.0, 70.0)).subpaths);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 1.0);
+    let mut upper = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 255, 0)), 1.0);
+    let params = serde_json::json!({ "radius": 5.0 });
+    upper.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "stylize.roundCorners".into(), params, visible: true });
+    look.items.extend(upper.items.into_iter().filter(|i| !i.is_fill()));
+    let d = doc_with(|d| {
+        let members = [rect(10.0, 10.0, 40.0, 40.0), line((10.0, 50.0), (90.0, 50.0)), two];
+        let members = members.map(|p| Arc::new(Node::path(d.alloc_id(), p, Appearance::default())));
+        let mut group = Node::group(d.alloc_id(), members.to_vec());
+        group.appearance = look.into();
+        vec![group]
+    });
+    let out = plot(&d, &opts(&d));
+    let lines = polylines_of(&text(&out));
+    assert_eq!(out.pens, [[255, 0, 0], [0, 255, 0]]);
+    // The first pen draws the square, and the second the rounded square and the three lines.
+    assert_eq!(lines.iter().map(|l| l.len() == 2).collect::<Vec<_>>(), [false, false, true, true, true], "{lines:?}");
+}
+
+/// Two equal strokes of a clip group that holds only its clipping path draw the outline of that path once.
+#[test]
+fn equal_strokes_of_a_group_that_holds_only_its_clipping_path_draw_once() {
+    for strokes in [1, 2] {
+        let d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            group.set_clips(true);
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.items.iter().find(|i| !i.is_fill()).unwrap();
+            group.appearance.items.extend(std::iter::repeat_n(stroke.clone(), strokes));
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(polylines_of(&text(&out)).len(), 1, "{strokes} strokes: {}", text(&out));
+    }
+}
+
+/// The comparison of outlines stops after 100 different ones: two equal strokes left after that are both
+/// drawn, with a warning.
+#[test]
+fn the_outline_comparison_limit_warns_when_two_pieces_are_left() {
+    for (count, warned, drawn) in [(102, true, 102), (3, false, 2)] {
+        let d = doc_with(|d| {
+            let member = Node::path(d.alloc_id(), rect(10.0, 10.0, 20.0, 20.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
+            let stroke = look.items.iter().find(|i| !i.is_fill()).unwrap();
+            // The two matching strokes sit below the moved strokes, which are compared first.
+            for i in 0..count {
+                let mut stroke = stroke.clone();
+                if i >= 2 {
+                    let params = serde_json::json!({ "moveH": i });
+                    stroke.effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+                }
+                group.appearance.items.push(stroke);
+            }
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == OUTLINE_WORK), warned, "{count} strokes: {:?}", out.warnings);
+        assert_eq!(polylines_of(&text(&out)).len(), drawn, "{count} strokes");
+    }
+}
+
 /// Measuring the shadows in nested instances that each change their art copies the art of up to 100,000
 /// objects. Past that, the art is measured as the symbols have it.
 #[test]

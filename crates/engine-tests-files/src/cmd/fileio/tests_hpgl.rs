@@ -913,6 +913,214 @@ fn a_plot_of_the_arts_bounds_leaves_out_repeats_of_art_it_does_not_plot() {
     }
 }
 
+/// Clip groups, clipping layers, blends, envelopes and intertwined objects of art that a plot draws
+/// nothing of stay out of the bounds, on a layer and in symbols. A document of one alone has none.
+/// Those that hold painted art are measured.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_clipped_and_live_art_it_does_not_plot() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{BlendSpec, Document, EnvelopeKind, LayerColor, Node};
+
+    let far = Rect::new(300.0, 300.0, 320.0, 320.0);
+    let near = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let art = |d: &mut Document, painted: bool| {
+        if painted {
+            return vec![plot_rect(d, far, true)];
+        }
+        vec![plot_image(d, 300.0, 300.0), plot_rect(d, far, false), plot_clear_rect(d, far)]
+    };
+    let clipped = |d: &mut Document, painted: bool| {
+        let mut members = vec![plot_rect(d, Rect::new(290.0, 290.0, 400.0, 400.0), false)];
+        members.extend(art(d, painted));
+        members
+    };
+    let mesh = |d: &mut Document, x: f64, painted: bool| {
+        let at = |u: f64, v: f64| craft_geom::Point::new(x + 20.0 * u, 300.0 + 20.0 * v);
+        let opacity = if painted { 1.0 } else { 0.0 };
+        let mesh = vectorcraft_doc::live::GradientMesh::from_grid(&[0.0, 1.0], &[0.0, 1.0], &at, &|_, _, _| (Color::BLACK, opacity));
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Mesh(mesh)))
+    };
+    let clipping_layer = |d: &mut Document, painted: bool| {
+        let mut layer = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1));
+        *layer.children_mut().unwrap() = clipped(d, painted);
+        layer.set_clips(true);
+        layer
+    };
+    let make = |d: &mut Document, kind: &str, painted: bool| {
+        let kind = match kind {
+            "clipping layer" => return clipping_layer(d, painted),
+            "blend of meshes" => {
+                NodeKind::Blend { children: vec![mesh(d, 300.0, painted), mesh(d, 340.0, painted)], spec: Box::new(BlendSpec::default()) }
+            }
+            "clip group" => NodeKind::Group { children: clipped(d, painted), clip: true },
+            "blend" => {
+                let far_key = Rect::new(340.0, 300.0, 360.0, 320.0);
+                let keys = if painted {
+                    vec![plot_rect(d, far, true), plot_rect(d, far_key, true)]
+                } else {
+                    vec![plot_clear_rect(d, far), plot_clear_rect(d, far_key)]
+                };
+                NodeKind::Blend { children: keys, spec: Box::new(BlendSpec::default()) }
+            }
+            "envelope" => {
+                let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                let options = vectorcraft_doc::live::EnvelopeOptions::NEW;
+                let content = art(d, painted);
+                NodeKind::Envelope { content, kind: Box::new(warp), fidelity: 100.0, editing: false, options, frame: Default::default() }
+            }
+            _ => NodeKind::Intertwine { children: art(d, painted) },
+        };
+        Node::new(d.alloc_id(), kind)
+    };
+    let check = |d: &Document, painted: bool, what: &str| {
+        let b = super::export_art_bounds(d, "hpgl").expect("the square is plotted");
+        if painted {
+            assert!(b.x1 > 300.0 && b.y1 > 300.0, "{what}: {b:?}");
+        } else {
+            let off = [(b.x0, near.x0), (b.y0, near.y0), (b.x1, near.x1), (b.y1, near.y1)].map(|(a, e)| (a - e).abs());
+            assert!(off.into_iter().fold(0.0, f64::max) < 1e-6, "{what}: {b:?}");
+        }
+    };
+    for painted in [false, true] {
+        for kind in ["clip group", "clipping layer", "blend", "blend of meshes", "envelope", "intertwined objects"] {
+            let mut d = Document::new(400.0, 400.0);
+            let alone = make(&mut d, kind, painted);
+            plot_on_layer(&mut d, alone);
+            assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), painted, "{kind} alone, painted: {painted}");
+            for place in ["layer", "static symbol", "dynamic symbol"] {
+                let mut d = Document::new(400.0, 400.0);
+                let square = plot_rect(&mut d, near, true);
+                let n = Arc::new(make(&mut d, kind, painted));
+                let holder = if place == "layer" {
+                    Node::group(d.alloc_id(), vec![square, n])
+                } else {
+                    plot_symbol(&mut d, "Holder", vec![square, n], place == "dynamic symbol");
+                    plot_instance(&mut d, "Holder", Affine::IDENTITY)
+                };
+                plot_on_layer(&mut d, holder);
+                check(&d, painted, &format!("{kind} in a {place}, painted: {painted}"));
+            }
+        }
+        for sublayer in [false, true] {
+            let what = format!("a clipping layer, painted: {painted}, sublayer: {sublayer}");
+            let mut d = Document::new(400.0, 400.0);
+            let layer = clipping_layer(&mut d, painted);
+            if sublayer {
+                plot_on_layer(&mut d, layer);
+            } else {
+                d.layers.push(Arc::new(layer));
+            }
+            assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), painted, "{what}, alone");
+            let square = plot_rect(&mut d, near, true);
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(square);
+            check(&d, painted, &what);
+        }
+    }
+}
+
+/// An instance of a dynamic symbol that gives an unpainted path in a clip group a stroke is measured with
+/// the clip group. One that changes nothing is measured without it.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_a_clip_group_an_instance_paints_in() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Document, Node, SymbolOverride};
+
+    for painted in [true, false] {
+        let mut d = Document::new(400.0, 400.0);
+        let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+        let clip = plot_rect(&mut d, Rect::new(290.0, 290.0, 400.0, 400.0), false);
+        let path = plot_rect(&mut d, Rect::new(300.0, 300.0, 320.0, 320.0), false);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, path], clip: true });
+        plot_symbol(&mut d, "Holder", vec![square, Arc::new(group)], true);
+        let mut instance = plot_instance(&mut d, "Holder", Affine::IDENTITY);
+        if painted {
+            let stroke = Some(Paint::solid(Color::BLACK));
+            instance.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1, 1], stroke, ..Default::default() });
+        }
+        plot_on_layer(&mut d, instance);
+        let b = super::export_art_bounds(&d, "hpgl").expect("the square is plotted");
+        assert_eq!(b.x1 > 300.0, painted, "painted: {painted}: {b:?}");
+    }
+}
+
+/// The steps between two hidden keys of a blend are plotted, so a blend of painted hidden keys is
+/// measured. One of hidden keys without paint is not.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_a_blend_whose_hidden_keys_have_paint() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Document, Node};
+
+    for painted in [true, false] {
+        let mut d = Document::new(400.0, 400.0);
+        let keys = [300.0, 360.0].map(|x| {
+            let mut key = plot_rect(&mut d, Rect::new(x, 300.0, x + 20.0, 320.0), painted);
+            Arc::make_mut(&mut key).visible = false;
+            key
+        });
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+        plot_on_layer(&mut d, blend);
+        assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), painted, "painted keys: {painted}");
+    }
+}
+
+/// A placed file whose art a plot draws nothing of stays out of the bounds, also when a group in it has a
+/// shadow. Painted art, art drawn by the file's own brush and an object with a shadow of its own count.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_a_placed_file_it_draws_nothing_of() {
+    use crate::tests_links::{Folder, session, write};
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+    let dir = Folder::new("hpgl-unpainted-placed");
+    for (name, measured) in [("unpainted", false), ("painted", true), ("brushed", true), ("shadowed path", true), ("shadowed group", false)] {
+        let (painted, brushed) = (name == "painted", name == "brushed");
+        let src = dir.file(&format!("{name}.vectorcraft"));
+        let mut file = Document::new(100.0, 50.0);
+        let art = plot_rect(&mut file, Rect::new(10.0, 10.0, 90.0, 40.0), painted);
+        let art = if brushed {
+            let brush = Brush { name: "Trim".into(), kind: BrushKind::Scatter(Scatter::default()) };
+            let mut clear = GradientPaint::new(Default::default());
+            clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+            let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(clear)), 1.0);
+            look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+            vectorcraft_brush::store(&mut file, &[brush]);
+            let mut group = Node::group(file.alloc_id(), vec![art]);
+            group.appearance = look.into();
+            group
+        } else if name.starts_with("shadowed") {
+            let mut art = Arc::unwrap_or_clone(art);
+            if name == "shadowed group" {
+                art = Node::group(file.alloc_id(), vec![Arc::new(art)]);
+            }
+            art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            art
+        } else {
+            Arc::unwrap_or_clone(art)
+        };
+        plot_on_layer(&mut file, art);
+        write(&src, &vectorcraft_format::save_file(&file));
+        let mut s = session();
+        s.execute("file.place", &json!({"path": src, "at": [300, 300]})).unwrap();
+        let bounds = |s: &Session| super::output_art_bounds(&s.doc().unwrap().doc, "hpgl");
+        assert_eq!(bounds(&s).is_some(), measured, "{name} alone");
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let near = Rect::new(-30.0, -30.0, -10.0, -10.0);
+        let square = plot_rect(d, near, true);
+        plot_on_layer(d, Arc::unwrap_or_clone(square));
+        let b = bounds(&s).expect("the square is plotted");
+        assert_eq!(b.x1 > near.x1 + 1.0, measured, "{name} beside a square: {b:?}");
+    }
+}
+
 /// A Repeater that colors its copies makes a clear gradient in its source plottable, so it is
 /// measured, and one that keeps their colors is not.
 #[test]

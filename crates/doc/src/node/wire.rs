@@ -704,6 +704,7 @@ impl From<NodeWire> for Node {
             outlined_text_stroke: false,
             clip_type_paint: false,
             shape_source: None,
+            paint_row_of: None,
             woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,
