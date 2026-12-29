@@ -787,6 +787,29 @@ fn the_search_for_left_out_art_copies_symbol_art_within_a_limit() {
     assert_eq!(copies.left.get(), 1, "art that is too large takes nothing");
 }
 
+/// A symbol whose art was cut off by the nesting limit is looked at again where fewer symbols are around
+/// it. A symbol that holds itself draws nothing.
+#[test]
+fn the_search_for_left_out_art_looks_again_at_a_symbol_nested_less_deep() {
+    let instance = |id: u64, symbol: String| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+    let drawn = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let mut d = doc_with(|_| vec![]);
+    let mut add = |name: String, art: Node| d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(art) });
+    add("s0".into(), drawn);
+    for i in 1..=8 {
+        add(format!("s{i}"), instance(900 + i, format!("s{}", i - 1)));
+    }
+    add("itself".into(), Node::group(NodeId(920), vec![Arc::new(instance(921, "itself".into()))]));
+
+    // `s8` puts eight symbols around the instance of `s0`, and `s1` puts one around it.
+    for (symbols, expected) in [(&["s8"][..], false), (&["s1"], true), (&["s8", "s1"], true), (&["s1", "s8"], true), (&["itself"], false)] {
+        let members = symbols.iter().zip(930..).map(|(s, id)| Arc::new(instance(id, s.to_string()))).collect();
+        let group = Node::group(NodeId(929), members);
+        let copies = left_out::InstanceCopies::new(0);
+        assert_eq!(left_out::draws(&d, &Default::default(), &group, 0, &copies), expected, "{symbols:?}");
+    }
+}
+
 /// An envelope that distorts appearance bends the outline of each stroke. A plot of it draws the bent
 /// path once, open or closed, also where the envelope is in a symbol or in another envelope.
 #[test]
@@ -821,7 +844,7 @@ fn a_stroke_in_an_envelope_is_its_center_line() {
 }
 
 /// The points of each pen-down line of the plot `t`, in the order they are drawn. A `PU` without
-/// coordinates ends a line too.
+/// coordinates ends a line too, also when a `PD` without coordinates follows it.
 fn polylines_of(t: &str) -> Vec<Vec<(i64, i64)>> {
     let mut lines: Vec<Vec<(i64, i64)>> = vec![];
     let mut lifted = false;
@@ -831,7 +854,7 @@ fn polylines_of(t: &str) -> Vec<Vec<(i64, i64)>> {
             continue;
         }
         if params.is_empty() {
-            lifted = op == "PU";
+            lifted |= op == "PU";
             continue;
         }
         let after_lift = std::mem::take(&mut lifted);
@@ -851,6 +874,8 @@ fn polylines_of(t: &str) -> Vec<Vec<(i64, i64)>> {
 fn a_lifted_pen_ends_a_line() {
     assert_eq!(polylines_of("IN;PU;SP1;PU0,0;PD1,1;PD2,2;PU;SP0;"), [vec![(0, 0), (1, 1), (2, 2)]]);
     assert_eq!(polylines_of("PU0,0;PD1,1;PU;PD2,2;"), [vec![(0, 0), (1, 1)], vec![(2, 2)]]);
+    assert_eq!(polylines_of("PU0,0;PD1,1;PU;PD;PD2,2;"), [vec![(0, 0), (1, 1)], vec![(2, 2)]]);
+    assert_eq!(polylines_of("PU0,0;PD;PD1,1;"), [vec![(0, 0), (1, 1)]]);
 }
 
 /// The moves of a long path are split over several `PD` instructions of at most 255 bytes, with the pen

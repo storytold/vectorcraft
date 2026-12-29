@@ -1,7 +1,7 @@
 //! The art of a document that a plot leaves out, by the reason why.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{PathData, bez::has_length};
@@ -94,7 +94,7 @@ fn path_has_length(path: &PathData) -> bool {
 /// Would a plot draw some of `n` if it lay on the plotted region? `copies`: what the search of the whole
 /// plot can still copy.
 pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, copies: &InstanceCopies) -> bool {
-    draws_with_seen(doc, brushes, n, nest, &mut SeenSymbols { plain: HashSet::new(), copies })
+    draws_with_seen(doc, brushes, n, nest, &mut SeenSymbols { plain: HashMap::new(), copies })
 }
 
 /// How many objects of symbol art one plot copies to see what instances with changes of their own draw.
@@ -130,21 +130,25 @@ impl InstanceCopies {
 /// The symbol art that [`draws`] has looked at for one object. Art that draws ends the search, so all of
 /// it draws nothing.
 struct SeenSymbols<'a> {
-    /// The symbols whose art was seen as an instance without changes of its own draws it.
-    plain: HashSet<String>,
+    /// The symbols whose art was seen as an instance without changes of its own draws it, each with the
+    /// fewest symbols that were around such an instance.
+    plain: HashMap<String, u32>,
     copies: &'a InstanceCopies,
 }
 
 impl SeenSymbols<'_> {
     /// Does the art of `symbol` draw something as instance `n`, `nest` symbols deep, shows it? Art looked
-    /// at for an instance like it is not looked at again. Instances with changes of their own can each
-    /// draw other art, so they are not skipped for one another.
+    /// at for an instance like it, no deeper than it, is not looked at again. A deeper look can have
+    /// stopped at [`MAX_NEST`] before the art that draws. Instances with changes of their own can each draw
+    /// other art, so they are not skipped for one another.
     fn instance_draws(&mut self, doc: &Document, brushes: &BrushLookup, n: &Node, symbol: &str, nest: u32) -> bool {
         let extras = n.extras();
         if extras.symbol_overrides.is_empty() && extras.repeater_color.is_none() && vectorcraft_brush::stain(n).is_none() {
-            return !self.plain.contains(symbol)
-                && self.plain.insert(symbol.to_string())
-                && doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
+            if self.plain.get(symbol).is_some_and(|seen| *seen <= nest) {
+                return false;
+            }
+            self.plain.insert(symbol.to_string(), nest);
+            return doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
         }
         if self.copies.left.get() == 0 {
             return false;
