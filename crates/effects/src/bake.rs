@@ -4725,12 +4725,14 @@ fn is_plain_compound_shape(doc: Option<&Document>, n: &Node) -> bool {
 }
 
 /// Does `n`, in a compound shape, take part with the same shape once Distort Appearance has baked its
-/// appearance? A path does without a stroke or a geometry effect of a fill, which become filled paths,
-/// and so do groups of such paths without a Pathfinder effect or a stroke of their own. The art of other
-/// objects can hold strokes, so they do not. A symbol instance has no art without `doc`: the envelope
+/// appearance? A path does without a stroke or a geometry effect of a fill, which become filled paths, and
+/// without a pattern fill, whose tiles take part whole once Distort Pattern Fills makes art of them. So do
+/// groups of such paths without a Pathfinder effect or such a fill or stroke of their own. The art of
+/// other objects can hold strokes, so they do not. A symbol instance has no art without `doc`: the envelope
 /// then bends what its outline hook gives.
 fn bakes_to_its_shape(doc: Option<&Document>, n: &Node) -> bool {
-    let plain = |i: &AppearanceItem| !crate::draws(i) || (i.is_fill() && !crate::has_geometry(i.effects()));
+    let tiled = |i: &AppearanceItem| matches!(i.paint(), Paint::Pattern { .. });
+    let plain = |i: &AppearanceItem| !crate::draws(i) || (i.is_fill() && !tiled(i) && !crate::has_geometry(i.effects()));
     let fills_only = || n.appearance.items.iter().all(plain);
     if !n.visible {
         return true;

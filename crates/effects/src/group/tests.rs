@@ -9632,15 +9632,18 @@ fn a_compound_shape_whose_modes_leave_no_area_takes_part_without_one() {
 
 /// A compound shape whose members the path operations refuse to combine, here one too far from the
 /// origin to tell its sides apart, takes part as its members and leaves the evaluation incomplete,
-/// also in a group with a Transform effect and with one of its own.
+/// also in a group with a Transform effect and with one of its own. The original shapes of a Shaper group
+/// take no part.
 #[test]
 fn a_compound_shape_that_cannot_be_combined_takes_part_as_its_members() {
-    let far = shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 100.0, 1e14 + 100.0));
-    let mut shape = Node::group(NodeId(13), vec![Arc::new(Node::path(NodeId(2), far, black()))]);
-    shape.extras_mut().compound_shape = true;
+    let far = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 100.0, 1e14 + 100.0)), black()));
+    let shape = compound_of(13, vec![far.clone()]);
     let moved = moved_group(vec![Arc::new(shape.clone())], 500.0, 0.0);
     let with_own = with_effect(shape.clone(), moved_by_1());
-    for (what, member) in [("alone", shape), ("in a moved group", moved), ("with a Transform effect", with_own)] {
+    let originals = Node::group(NodeId(14), vec![sq(1, 0.0, Color::BLACK)]);
+    let mut shaper = compound_of(15, vec![Arc::new(originals), far]);
+    shaper.extras_mut().shaper = Some(Box::default());
+    for (what, member) in [("alone", shape), ("in a moved group", moved), ("with a Transform effect", with_own), ("a Shaper group", shaper)] {
         let ids: Vec<NodeId> = member_leaves(None, &member, None).iter().map(|l| l.id).collect();
         assert_eq!(ids, [NodeId(2)], "{what}");
         assert_eq!(crate::try_whole_effects(|| member_leaves(None, &member, None).len()), Err(crate::IncompleteEffect), "{what}");
@@ -10055,7 +10058,8 @@ fn with_green_fill(mut n: Node) -> Node {
 
 /// The fill of a nested group paints the open outlines that the group's Outline effect leaves, so a
 /// Divide around the group takes the area it fills in them: that of two squares that share a quarter,
-/// also in a plain group and in one with a Transform effect. The outlines still cut that area. A fill
+/// also in a plain group and in one with a Transform effect. A clip group around it leaves the part of
+/// that area that its clipping path shows. The outlines still cut that area. A fill
 /// for closed contours leaves the outlines unpainted. An open path of the group cuts as a line.
 #[test]
 fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
@@ -10078,20 +10082,25 @@ fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
     let mut shifted = (*outlined()).clone();
     shifted.appearance.items[0].effects_mut().push(moved_by_1());
     let shifted = Arc::new(shifted);
-    for (what, member) in [
-        ("alone", outlined()),
-        ("in a group", Arc::new(Node::group(NodeId(12), vec![outlined()]))),
-        ("in a moved group", Arc::new(moved_group(vec![outlined()], 3.0, 0.0))),
-        ("through a plain group in a moved group", Arc::new(moved_group(vec![nested], 3.0, 0.0))),
-        ("with a moved fill", shifted.clone()),
-        ("with a moved fill in a moved group", Arc::new(moved_group(vec![shifted], 3.0, 0.0))),
+    // The clipping path shows the 80 of one square and the 30 of the other left of 8, which share 15.
+    let clip = Node::path(NodeId(15), shapes::rectangle(Rect::new(-1.0, -1.0, 8.0, 20.0)), Appearance::default());
+    let clipped = Node::new(NodeId(16), NodeKind::Group { children: vec![Arc::new(clip), outlined()], clip: true });
+    for (what, member, want) in [
+        ("alone", outlined(), 175.0),
+        ("in a group", Arc::new(Node::group(NodeId(12), vec![outlined()])), 175.0),
+        ("in a moved group", Arc::new(moved_group(vec![outlined()], 3.0, 0.0)), 175.0),
+        ("through a plain group in a moved group", Arc::new(moved_group(vec![nested], 3.0, 0.0)), 175.0),
+        ("with a moved fill", shifted.clone(), 175.0),
+        ("with a moved fill in a moved group", Arc::new(moved_group(vec![shifted], 3.0, 0.0)), 175.0),
+        ("in a clip group", Arc::new(clipped), 95.0),
     ] {
         let g = with_effect(Node::group(NodeId(10), vec![member]), effect("pathfinder.divide", serde_json::json!({})));
         let made = pathfinder_children(None, &g, None).unwrap();
+        assert!(!made.is_empty(), "{what}");
         assert!(made.iter().flat_map(|n| &n.appearance.items).all(|i| !i.is_fill() || i.paint().color() != Some(red)), "{what}");
         let filled: Vec<f64> = made.iter().filter(|n| n.appearance.fill_paint().color() == green).map(|n| area(n)).collect();
         let total: f64 = filled.iter().sum();
-        assert!((total - 175.0).abs() < 0.01, "{what}: {total}");
+        assert!((total - want).abs() < 0.01, "{what}: {total}, not {want}");
         assert!(filled.len() > 1, "{what}: cut along the outlines");
     }
     let group = Arc::new(with_green_fill(Node::group(NodeId(11), vec![square(1, 0.0), open])));

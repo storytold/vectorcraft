@@ -41,6 +41,33 @@ fn doc_with(n: Node) -> Document {
     d
 }
 
+/// An envelope bakes a compound shape to its area when bending its members could change that area: for a
+/// member with a pattern fill, whose tiles reach past its path, and for a symbol instance, whose art can
+/// hold strokes. Without a document the instance has no art, and a hidden member takes no part.
+#[test]
+fn an_envelope_bakes_a_compound_shape_with_a_pattern_or_an_instance_among_its_members() {
+    let square = |fill: Paint| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(NodeId(2), path, Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let tiled = || square(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf: Affine::IDENTITY });
+    let doc = Document::new(100.0, 100.0);
+    for (what, member, without_document, with_document) in [
+        ("a solid fill", square(Paint::solid(Color::WHITE)), false, false),
+        ("a pattern fill", tiled(), true, true),
+        ("a pattern fill in a group", Node::group(NodeId(4), vec![Arc::new(tiled())]), true, true),
+        ("a hidden pattern fill", Node { visible: false, ..tiled() }, false, false),
+        ("a symbol instance", instance, false, true),
+    ] {
+        let mut shape = Node::group(NodeId(1), vec![Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        assert_eq!(bakes_container(None, &shape), without_document, "{what}, without a document");
+        assert_eq!(bakes_container(Some(&doc), &shape), with_document, "{what}, in a document");
+    }
+}
+
 #[test]
 fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
     for (darkened, rasterize) in [(false, false), (true, false), (false, true)] {

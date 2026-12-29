@@ -16747,6 +16747,34 @@ mod row_effect_transfer_tests {
 }
 
 #[cfg(test)]
+mod instance_effect_order_tests {
+    use super::*;
+
+    /// The own effects of an instance in a live object run before those of its fill where an operation
+    /// takes the shapes of its art. They do not in an envelope, which bends the art before either, for an
+    /// instance whose fill has none, or where the instance is taken as it is.
+    #[test]
+    fn an_instances_own_effects_run_first_where_an_operation_takes_shapes_outside_an_envelope() {
+        let transform = crate::new_effect("distort.transform", &serde_json::json!({"scaleH": 50})).unwrap();
+        let offset = crate::new_effect("path.offsetPath", &serde_json::json!({"offset": 10})).unwrap();
+        let mut plain = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf: Affine::IDENTITY });
+        plain.appearance.effects.push(transform);
+        let mut both = plain.clone();
+        both.appearance.set_fill(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK));
+        both.appearance.fill_mut().unwrap().effects.push(offset);
+        let nodes = SymbolNodes::default();
+        let runs = |n: &Node| runs_before_rows(n, &nodes, InstanceEffects::Carry);
+        assert!(!runs(&both), "no operation takes the shapes");
+        let _shapes = PathShapes::enter();
+        assert!(runs(&both));
+        assert!(!runs(&plain), "the fill has no effect");
+        assert!(!runs_before_rows(&both, &nodes, InstanceEffects::InArt), "the instance is taken as it is");
+        assert!(!nodes.for_envelope(|| runs(&both)), "in an envelope");
+        assert!(runs(&both), "after the envelope");
+    }
+}
+
+#[cfg(test)]
 mod type_frame_tests {
     use super::*;
 
