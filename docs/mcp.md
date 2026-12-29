@@ -23515,8 +23515,9 @@ objects and that of locked ones as locked objects (`file.place` leaves out the h
 opened drawing that layer prints unless all its art is on non-plotting layers. A warning says when shown non-plotting
 art is merged with plotting art and loses that setting. For all of these, the art of a block counts as on the layer of
 its insert (with nested blocks, the outermost insert), whatever layers it is drawn on in the block. With or without
-`mergeLayers`, art in a block that is on an off or frozen layer other than `0` is left out, not hidden, which does
-not apply to the attributes of an insert. Without `mergeLayers`, each DXF layer holding art becomes a layer
+`mergeLayers`, art in a block that is on an off or frozen layer other than `0` is left out, not hidden, and so is an
+insert's attribute on such a layer unless its insert names that same layer itself (an insert on layer `0` in a block does
+not, whatever layer it takes from its placement). Without `mergeLayers`, each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
 hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
