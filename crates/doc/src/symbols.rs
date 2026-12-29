@@ -932,6 +932,14 @@ impl Document {
         self.kept_boxes(false)
     }
 
+    /// Do this document and `other` measure the instances of a symbol by the same art? Compares what
+    /// the measurements of [`Self::kept_symbol_boxes`] depend on, the art by identity, and measures
+    /// nothing.
+    pub fn same_symbol_art(&self, other: &Self) -> bool {
+        let inputs = outside_inputs();
+        KeptKey::of(self, inputs).is_of(other, inputs)
+    }
+
     /// The boxes to measure `art` by when it shows a symbol instance, its opacity masks left out, and
     /// `None` for any other art. They start with the measurements that the last such boxes made on this
     /// thread for the same symbols kept, and keep theirs when dropped. Past [`MAX_ART_WORK`], turned

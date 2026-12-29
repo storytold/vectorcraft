@@ -389,6 +389,7 @@ fn edits_that_change_no_input_keep_a_large_map() {
 /// what the groups, layers and artboards around them do to them are the same.
 #[test]
 fn art_is_the_same_only_with_the_same_objects_and_surroundings() {
+    let _held = hold_outside_inputs();
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::default_art());
@@ -433,6 +434,41 @@ fn art_is_the_same_only_with_the_same_objects_and_surroundings() {
     assert!(drawn.same_art(&source(&d, false, true)), "still selected");
     d.new_art.set(Arc::default());
     assert!(!drawn.same_art(&source(&d, false, true)), "deselected");
+}
+
+/// A group that holds a symbol instance comes to lie on a locked artboard when the symbol's art grows onto
+/// it. The art read before then does not stand for the group, which gives no inputs any more.
+#[test]
+fn art_beside_an_instance_that_grows_onto_a_locked_artboard_is_read_again() {
+    let _held = hold_outside_inputs();
+    let mut d = Document::new(100.0, 100.0);
+    let far =
+        vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: Rect::new(300.0, 0.0, 400.0, 100.0), locked: true, ..d.artboards[0].clone() };
+    d.artboards.push(far);
+    let art = |d: &mut Document, width: f64| {
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0)), Appearance::default_art()))
+    };
+    let narrow = art(&mut d, 20.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bar".into(), art: narrow });
+    let path = art(&mut d, 50.0);
+    let bar = NodeKind::SymbolInstance { symbol: "Bar".into(), xf: craft_geom::Affine::IDENTITY };
+    let bar = Arc::new(Node::new(d.alloc_id(), bar));
+    let group = Node::group(d.alloc_id(), vec![Arc::clone(&path), bar]);
+    let mut s = Selection::default();
+    s.set([group.id]);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let p = paint();
+    let source = |d: &Document| ArtSource::new(&cx(d, &s, &p), false, true);
+    let before = source(&d);
+    let mut renamed = d.clone();
+    renamed.title = "Other".into();
+    assert!(before.same_art(&source(&renamed)), "the symbols are as they were");
+    let mut grown = d.clone();
+    grown.symbols[0].art = art(&mut grown, 350.0);
+    let after = source(&grown);
+    assert_eq!([before.read().leaves, after.read().leaves], [vec![path.id], vec![]], "the group is on the locked artboard afterward");
+    assert!(!before.same_art(&after));
 }
 
 /// Another thread reads the art with the composite fonts of its document, whatever the session has.

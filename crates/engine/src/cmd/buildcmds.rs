@@ -460,16 +460,21 @@ struct Around {
     reshaped: bool,
     /// A Pathfinder effect, which can leave out what has no fill.
     cut: bool,
+    /// A plug-in effect, which is given the paint of the fills and strokes and the widths of the strokes.
+    plugin: bool,
 }
 
 /// [`mask_showing`] for `piece`, a clipping path that paints or a piece of one. When an effect of a fill or
-/// stroke or of a group around a path takes part in the region, the path's fills and strokes not shown stay
-/// in it without painting. The type path of type goes with the fills, as both paint behind the clipped art.
+/// stroke or of a group around a path, or a plug-in effect of the path, takes part in the region, the path's
+/// fills and strokes not shown stay in it without painting. The type path of type goes with the fills, as both
+/// paint behind the clipped art.
 fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
-    use vectorcraft_render::effects::{has_geometry, has_pathfinder};
+    use vectorcraft_render::effects::{has_geometry, has_pathfinder, has_plugin_effect};
 
+    let plugin = around.plugin || has_plugin_effect(piece);
     if matches!(piece.kind, NodeKind::Group { clip: false, .. }) {
-        let around = Around { reshaped: around.reshaped || has_geometry(&piece.appearance.effects), cut: around.cut || has_pathfinder(piece) };
+        let reshaped = around.reshaped || has_geometry(&piece.appearance.effects);
+        let around = Around { reshaped, cut: around.cut || has_pathfinder(piece), plugin };
         let mut n = piece.clone();
         for child in n.children_mut().into_iter().flatten() {
             *child = Arc::new(piece_showing(child, shown, around));
@@ -477,10 +482,10 @@ fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
         return n;
     }
     let is_path = matches!(piece.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    if is_path && (around.reshaped || around.cut || piece.appearance.items.iter().any(|i| has_geometry(i.effects()))) {
+    if is_path && (around.reshaped || around.cut || plugin || piece.appearance.items.iter().any(|i| has_geometry(i.effects()))) {
         let mut n = piece.clone();
         for item in n.appearance.items.iter_mut().filter(|i| !if i.is_fill() { shown.0 } else { shown.1 }) {
-            stop_painting(item, around.cut);
+            stop_painting(item, around.cut, plugin);
         }
         return n;
     }
@@ -500,8 +505,9 @@ fn piece_showing(piece: &Node, shown: (bool, bool), around: Around) -> Node {
 
 /// Make `item` of a clipping path paint nothing and keep its part in the region. A stroke is hidden with
 /// its paint and width, which an Outline Stroke, Warp or Twist effect takes. With `cut`, a fill keeps its
-/// paint at 0% opacity, as Pathfinder's Remove Unpainted Artwork leaves out what has no visible fill.
-fn stop_painting(item: &mut AppearanceItem, cut: bool) {
+/// paint at 0% opacity, as Pathfinder's Remove Unpainted Artwork leaves out what has no visible fill. With
+/// `plugin`, a fill is hidden with its paint, which a plug-in effect is given.
+fn stop_painting(item: &mut AppearanceItem, cut: bool, plugin: bool) {
     *item.overprint_mut() = false;
     item.effects_mut().retain(|e| vectorcraft_render::effects::is_geometry(&e.id));
     match item {
@@ -509,6 +515,8 @@ fn stop_painting(item: &mut AppearanceItem, cut: bool) {
             f.plate_source = None;
             if cut {
                 f.opacity = 0.0;
+            } else if plugin {
+                f.visible = false;
             } else {
                 f.paint = Paint::None;
             }
@@ -1236,6 +1244,43 @@ mod tests {
             }
         }
         assert_eq!(mask_showing(&plain, (false, true)), plain);
+    }
+
+    /// A clipping path that a plug-in effect reshapes by its fills and strokes, with the effect on the path or
+    /// on the group of its pieces, clips to the same region whichever of them its copy shows. The plug-in
+    /// draws `large` when it is given what it looks for, a fill with a paint or a stroke, and `small` when not.
+    #[test]
+    fn a_plug_in_effect_of_a_clipping_path_is_given_the_fills_and_strokes_that_its_copy_hides() {
+        use kurbo::Shape as _;
+        use vectorcraft_plugins::{registry, wat as tpl};
+
+        let square = |side: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        let output = |side: f64| json!({"objects": [{"path": square(side)}]}).to_string();
+        let (large, small) = (output(80.0), output(20.0));
+        let region = |n: &Node| vectorcraft_render::effects::clip_outline(n).unwrap().0.bounding_box().width();
+        for (id, needle) in [("test.engine.clipcopyfills", r#""fills":[{"#), ("test.engine.clipcopystrokes", r#""strokes":[{"#)] {
+            let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &large, &small);
+            registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+            let effect = vectorcraft_doc::Effect { id: format!("plugin.{id}"), params: json!({}), visible: true };
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0);
+            let plain = Node::path(NodeId(1), square(50.0), look);
+            let mut path = plain.clone();
+            path.appearance.effects.push(effect.clone());
+            path.set_clipping_path(true);
+            let mut pieces = Node::group(NodeId(2), vec![Arc::new(plain)]);
+            pieces.extras_mut().clip_pieces = true;
+            pieces.appearance.effects.push(effect);
+            for (what, mask) in [("path", &path), ("pieces", &pieces)] {
+                assert!((region(mask) - 80.0).abs() < 1e-6, "{id}, {what}: the plug-in is given the paint: {}", region(mask));
+                for shown in SHOWN {
+                    let copy = mask_showing(mask, shown);
+                    assert!((region(&copy) - 80.0).abs() < 1e-6, "{id}, {what}, {shown:?}: {}", region(&copy));
+                    let paint = copy.clip_paint();
+                    assert_eq!((paint.fill.is_some(), paint.stroke.is_some()), shown, "{id}, {what}");
+                }
+            }
+            registry::remove(id);
+        }
     }
 
     /// The type path of clipping type, on its own or as a piece, paints with the fills and not again with
