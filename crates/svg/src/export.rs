@@ -309,6 +309,7 @@ fn write(
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
+        wrapped_layer: None,
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
@@ -916,6 +917,8 @@ struct Writer<'a> {
     colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
+    /// The layer whose identity is being written inside a mask or filter.
+    wrapped_layer: Option<NodeId>,
     /// An emitted attribute name requires an encoding wider than Latin-1.
     non_latin1_names: bool,
     /// The prefix written for each namespace of other applications' attributes, by its URI

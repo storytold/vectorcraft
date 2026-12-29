@@ -966,6 +966,7 @@ struct Printed<'a> {
 enum PrintAreas<'a> {
     Sheet(&'a [Rect]),
     Clip(Rect, Option<&'a Self>),
+    TraceSide(TraceSide, Option<&'a Self>),
     Translated(Vec2, &'a Self),
     /// The placed art in the file's original coordinates, with the map to its parent.
     Placed(craft_geom::Affine, &'a Self),
@@ -974,12 +975,49 @@ enum PrintAreas<'a> {
     Knockout(&'a KnockoutBounds, usize, &'a Self),
 }
 
+#[derive(Clone, Copy)]
+struct TraceSide {
+    to_area: craft_geom::Affine,
+    source: Rect,
+}
+
+impl TraceSide {
+    fn bounds(self) -> Rect {
+        self.to_area.transform_rect_bbox(self.source)
+    }
+
+    fn meets(self, rect: Rect) -> bool {
+        let back = self.to_area.inverse();
+        !back.is_finite() || meets_rect(self.bounds(), rect) && meets_rect(self.source, back.transform_rect_bbox(rect))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrintQuery {
+    bounds: Rect,
+    trace: Option<TraceSide>,
+}
+
+impl PrintQuery {
+    fn meets(self, rect: Rect) -> bool {
+        meets_rect(rect, self.bounds) && self.trace.is_none_or(|trace| trace.meets(rect.intersect(self.bounds)))
+    }
+
+    fn clipped(self, rect: Rect) -> Self {
+        Self { bounds: self.bounds.intersect(rect), ..self }
+    }
+
+    fn mapped(self, xf: craft_geom::Affine) -> Self {
+        Self { bounds: xf.transform_rect_bbox(self.bounds), trace: self.trace.map(|trace| TraceSide { to_area: xf * trace.to_area, ..trace }) }
+    }
+}
+
 impl PrintAreas<'_> {
     /// Whether an effect of a container moves the art that is asked about.
     fn is_moved(&self) -> bool {
         match *self {
             Self::Sheet(_) => false,
-            Self::Clip(_, parent) => parent.is_some_and(Self::is_moved),
+            Self::Clip(_, parent) | Self::TraceSide(_, parent) => parent.is_some_and(Self::is_moved),
             Self::Translated(..) => true,
             Self::Placed(_, parent) | Self::Spread(_, parent) | Self::Knockout(_, _, parent) => parent.is_moved(),
         }
@@ -989,6 +1027,7 @@ impl PrintAreas<'_> {
     fn clip(&self) -> Option<Rect> {
         match *self {
             Self::Clip(rect, parent) => Some(parent.and_then(Self::clip).map_or(rect, |outer| rect.intersect(outer))),
+            Self::TraceSide(trace, parent) => Self::Clip(trace.bounds(), parent).clip(),
             Self::Placed(xf, parent) => {
                 let back = xf.inverse();
                 parent.clip().filter(|_| back.is_finite()).map(|clip| back.transform_rect_bbox(clip))
@@ -1000,16 +1039,24 @@ impl PrintAreas<'_> {
 
     fn meets(&self, query: Rect) -> bool {
         let mut remaining = KNOCKOUT_INTERSECTION_LIMIT;
-        self.meets_with_budget(query, &mut remaining)
+        self.meets_with_budget(PrintQuery { bounds: query, trace: None }, &mut remaining)
     }
 
-    fn meets_with_budget(&self, query: Rect, remaining: &mut usize) -> bool {
+    fn meets_with_budget(&self, query: PrintQuery, remaining: &mut usize) -> bool {
         match *self {
-            Self::Sheet(rects) => rects.iter().any(|&rect| meets_rect(rect, query)),
-            Self::Clip(rect, parent) => meets_rect(rect, query) && parent.is_none_or(|p| p.meets_with_budget(rect.intersect(query), remaining)),
-            Self::Translated(offset, parent) => parent.meets_with_budget(query + offset, remaining),
-            Self::Placed(xf, parent) => parent.meets_with_budget(xf.transform_rect_bbox(query), remaining),
-            Self::Spread(reach, parent) => parent.meets_with_budget(query.inflate(reach, reach), remaining),
+            Self::Sheet(rects) => rects.iter().any(|&rect| query.meets(rect)),
+            Self::Clip(rect, parent) => query.meets(rect) && parent.is_none_or(|p| p.meets_with_budget(query.clipped(rect), remaining)),
+            Self::TraceSide(trace, parent) => {
+                let rect = trace.bounds();
+                let clipped = PrintQuery { trace: Some(trace), ..query.clipped(rect) };
+                query.meets(rect) && trace.meets(clipped.bounds) && parent.is_none_or(|p| p.meets_with_budget(clipped, remaining))
+            }
+            Self::Translated(offset, parent) => parent.meets_with_budget(query.mapped(craft_geom::Affine::translate(offset)), remaining),
+            Self::Placed(xf, parent) => parent.meets_with_budget(query.mapped(xf), remaining),
+            Self::Spread(reach, parent) => {
+                // Effects can draw beyond the source parallelogram.
+                parent.meets_with_budget(PrintQuery { bounds: query.bounds.inflate(reach, reach), trace: None }, remaining)
+            }
             Self::Knockout(lower, end, parent) => lower.index.meets(&lower.rects, end, query, parent, remaining, false),
         }
     }
@@ -1058,18 +1105,26 @@ impl KnockoutIndex {
         Self { bounds, first, range, children }
     }
 
-    fn meets(&self, rects: &[(usize, Rect)], end: usize, query: Rect, parent: &PrintAreas<'_>, remaining: &mut usize, parent_checked: bool) -> bool {
+    fn meets(
+        &self,
+        rects: &[(usize, Rect)],
+        end: usize,
+        query: PrintQuery,
+        parent: &PrintAreas<'_>,
+        remaining: &mut usize,
+        parent_checked: bool,
+    ) -> bool {
         if self.first >= end {
             return false;
         }
         if !check_knockout_intersection(remaining) {
             return true;
         }
-        if !meets_rect(self.bounds, query) {
+        if !query.meets(self.bounds) {
             return false;
         }
-        let clipped = self.bounds.intersect(query);
-        if (!parent_checked || clipped != query) && !parent.meets_with_budget(clipped, remaining) {
+        let clipped = query.clipped(self.bounds);
+        if (!parent_checked || clipped.bounds != query.bounds) && !parent.meets_with_budget(clipped, remaining) {
             return false;
         }
         if let Some(children) = &self.children {
@@ -1078,7 +1133,7 @@ impl KnockoutIndex {
         rects[self.range.clone()].iter().any(|&(order, rect)| {
             order < end
                 && (!check_knockout_intersection(remaining)
-                    || meets_rect(rect, clipped) && (rect.contains_rect(clipped) || parent.meets_with_budget(rect.intersect(clipped), remaining)))
+                    || clipped.meets(rect) && (rect.contains_rect(clipped.bounds) || parent.meets_with_budget(clipped.clipped(rect), remaining)))
         })
     }
 }
@@ -1351,6 +1406,15 @@ impl<'a> Printed<'a> {
         }
     }
 
+    /// Walks the hidden source image that the Image Trace view of `n` draws: in a Split view, the part
+    /// left of the divider.
+    fn trace_source(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+        let Some(opts) = self.trace_options else { return };
+        let Some(source) = opts.trace_view_source(n).filter(|source| !source.visible) else { return };
+        let left = opts.trace_split_source(n).map(|(to_area, source)| PrintAreas::TraceSide(TraceSide { to_area, source }, areas));
+        self.node_contents(source, left.as_ref().or(areas), true);
+    }
+
     fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, enclosing_effect: bool) {
         // Masks and paint resources walk in their own context.
         let unbrushed = std::mem::take(&mut self.unbrushed);
@@ -1485,9 +1549,7 @@ impl<'a> Printed<'a> {
                 // Exports crop the members of a painted group one by one unless an image holds them all.
                 let crop_members = self.makes_image.is_some() && self.own && !self.in_effect;
                 let whole = moved && (offset.is_none() || (own_paint && !crop_members));
-                if let Some(source) = self.trace_options.and_then(|opts| opts.trace_view_source(n)).filter(|source| !source.visible) {
-                    self.node_contents(source, if whole { None } else { areas }, true);
-                }
+                self.trace_source(n, if whole { None } else { areas });
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let mask = n.clipping_path().filter(|_| *clip);
                 let hidden_clip = mask.filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
@@ -3862,6 +3924,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rotated_split_trace_source_counts_only_on_its_side() {
+        let mut doc = Document::new(100.0, 80.0);
+        let mut blob = ImageBlob::new("image/png", vec![1]);
+        blob.proxy = Some(blob.bytes.clone());
+        doc.images.insert("linked".into(), blob);
+        let xf = craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let im = ImageObject {
+            key: "linked".into(),
+            width: 20,
+            height: 20,
+            xf,
+            link: Some("photo.png".into()),
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut source = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)));
+        source.visible = false;
+        let mut trace = Node::group(doc.alloc_id(), vec![Arc::new(source)]);
+        trace.extras_mut().trace = Some(Box::new(json!({"view": "split", "split": 0.5})));
+        let trace = Arc::new(trace);
+        let opts = vectorcraft_render::RenderOptions { trace_views: true, ..Default::default() };
+        let source_side = Rect::new(-1.0, 5.0, 1.0, 7.0);
+        let traced_side = Rect::new(4.0, 13.0, 6.0, 15.0);
+        let bounds = xf.transform_rect_bbox(Rect::new(0.0, 0.0, 10.0, 20.0));
+        assert!(bounds.contains_rect(traced_side));
+        for (page, expected) in [(source_side, 1), (traced_side, 0)] {
+            let pages = [page];
+            let sheet = PrintAreas::Sheet(&pages);
+            let mut walk = Printed::new(&doc);
+            walk.fallbacks = Some(PrintedFallbacks::default());
+            walk.trace_options = Some(&opts);
+            walk.children(std::slice::from_ref(&trace), Some(&sheet));
+            assert_eq!(walk.fallbacks.unwrap().images.len(), expected, "{page:?}");
+        }
+    }
+
     /// An image or a placed document in a live object that shapes a region gives only its frame. Its
     /// art is not output, so nothing is reported about it.
     #[test]
@@ -5140,7 +5239,7 @@ mod dirty_tests {
         // An inconclusive query keeps the warning.
         let mut remaining = 1;
         super::KNOCKOUT_INTERSECTIONS.set(0);
-        assert!(deepest.meets_with_budget(gap, &mut remaining));
+        assert!(deepest.meets_with_budget(super::PrintQuery { bounds: gap, trace: None }, &mut remaining));
         assert_eq!(super::KNOCKOUT_INTERSECTIONS.get(), 1);
     }
 

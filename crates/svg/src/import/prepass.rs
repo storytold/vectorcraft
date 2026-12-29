@@ -365,7 +365,7 @@ pub(super) fn prepass<'s>(
     if markers.contains("script") {
         found.scripts = linked_scripts(xml, &mut found.warnings);
     }
-    found.sublayers = elements().filter(|g| marked_layer(*g)).filter_map(|g| g.attribute("id")).map(str::to_string).collect();
+    found.sublayers = elements().filter(|g| marked_layer(*g)).map(|g| edits.id(svg, g)).collect();
     if intact {
         found.knockouts = knockout_marks(svg, xml, &mut edits);
     }

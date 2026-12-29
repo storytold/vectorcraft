@@ -3736,7 +3736,12 @@ impl Writer<'_> {
                 .doc
                 .mask_edit
                 .is_some_and(|edit| n.id == edit.layer || (self.knockout && self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer))));
+        let wrapped_layer = self.wrapped_layer;
+        if n.is_layer() && (n.extras().mask.as_deref().is_some_and(|m| !m.disabled) || has_raster(&n.appearance.effects)) {
+            self.wrapped_layer = Some(n.id);
+        }
         self.write_node_body(n);
+        self.wrapped_layer = wrapped_layer;
         self.canvas_space.in_mask = in_mask;
     }
 

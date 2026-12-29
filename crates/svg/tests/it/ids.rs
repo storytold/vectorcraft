@@ -2,10 +2,11 @@
 //! Unique ids never collide, and other apps' label attributes become object names.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft_geom::{Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, OpacityMask};
 use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, export, import};
 
 /// A document with a named rectangle, an unnamed gradient-filled one and a second layer.
@@ -89,6 +90,176 @@ fn minimal_writes_only_referenced_ids() {
         assert!(s.contains(&format!("#{id})")) || s.contains(&format!("\"#{id}\"")), "`{id}` is never referenced:\n{s}");
     }
     assert!(!s.contains("data-name"));
+}
+
+/// The layers (`L`), groups (`G`) and other objects (`o`) of `d`.
+fn outline(d: &Document) -> String {
+    fn of(n: &Node) -> String {
+        let Some(children) = n.children() else { return "o".into() };
+        let inside: Vec<String> = children.iter().map(|c| of(c)).collect();
+        format!("{}[{}]", if n.is_layer() { "L" } else { "G" }, inside.join(" "))
+    }
+    d.layers.iter().map(|l| of(l)).collect::<Vec<_>>().join(" ")
+}
+
+/// Layers and sublayers come back as they were without ids too, also a sublayer that holds one object,
+/// in a document of one layer or of several, and a group stays a group. Layers without a name in the
+/// file are numbered.
+#[test]
+fn layers_and_sublayers_without_ids_come_back() {
+    let square = |d: &mut Document, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), look)
+    };
+    for (several, want) in [(false, "L[o L[o L[o]] G[o o]]"), (true, "L[o L[o L[o]] G[o o]] L[L[o]]")] {
+        let mut d = Document::new(200.0, 200.0);
+        let sublayer = |d: &mut Document, parent, name: &str| {
+            let layer = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+            d.insert(Some(parent), usize::MAX, layer).unwrap()
+        };
+        let bottom = d.layers[0].id;
+        let art = square(&mut d, 10.0);
+        d.insert(Some(bottom), usize::MAX, art).unwrap();
+        let sub = sublayer(&mut d, bottom, "Sub");
+        let art = square(&mut d, 30.0);
+        d.insert(Some(sub), usize::MAX, art).unwrap();
+        let deeper = sublayer(&mut d, sub, "Deeper");
+        let art = square(&mut d, 50.0);
+        d.insert(Some(deeper), usize::MAX, art).unwrap();
+        let members = vec![Arc::new(square(&mut d, 70.0)), Arc::new(square(&mut d, 90.0))];
+        let group = Node::group(d.alloc_id(), members);
+        d.insert(Some(bottom), usize::MAX, group).unwrap();
+        if several {
+            d.add_layer(Some("Top"));
+            let top = d.layers[1].id;
+            let only = sublayer(&mut d, top, "Only");
+            let art = square(&mut d, 110.0);
+            d.insert(Some(only), usize::MAX, art).unwrap();
+        }
+        assert_eq!(outline(&d), want);
+
+        let svg = export(&d, &ExportOptions { object_ids: ObjectIds::Minimal, ..Default::default() });
+        assert_eq!(ids(&svg), [""; 0], "{svg}");
+        let back = import(&svg).unwrap();
+        assert_eq!(outline(&back), want, "{svg}");
+        let named: Vec<Option<&str>> = back.layers.iter().map(|l| l.name.as_deref()).collect();
+        assert_eq!(named, [Some("Layer 1"), Some("Layer 2")][..back.layers.len()], "{svg}");
+    }
+}
+
+fn masked_layer(d: &mut Document, x: f64, name: &str) -> Node {
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Appearance::default_art());
+    let mask = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(x, 10.0, x + 5.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+    );
+    let mut layer = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+    layer.children_mut().unwrap().push(Arc::new(art));
+    layer.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    layer
+}
+
+/// Layers keep their masks, effects, opacity and blend modes with either kind of object id.
+#[test]
+fn layers_that_fade_or_blend_come_back_as_layers() {
+    let mut d = Document::new(200.0, 200.0);
+    for (name, x) in [("Layer 1", 10.0), ("Half", 30.0), ("Multiplied", 50.0), ("Shadow", 70.0)] {
+        let layer = if name == "Layer 1" { d.layers[0].id } else { d.add_layer(Some(name)) };
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), look);
+        d.insert(Some(layer), usize::MAX, art).unwrap();
+    }
+    Arc::make_mut(&mut d.layers[1]).opacity = 0.5;
+    Arc::make_mut(&mut d.layers[2]).blend = BlendMode::Multiply;
+    Arc::make_mut(&mut d.layers[3]).appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 2, "y": 0, "blur": 2, "mode": "normal"}),
+        visible: true,
+    });
+    let sub = masked_layer(&mut d, 90.0, "Masked sublayer");
+    d.insert(Some(d.layers[0].id), usize::MAX, sub).unwrap();
+    let mut top = masked_layer(&mut d, 110.0, "Masked");
+    top.blend = BlendMode::Multiply;
+    Arc::make_mut(&mut top.children_mut().unwrap()[0]).blend = BlendMode::Screen;
+    d.layers.push(Arc::new(top));
+
+    for (object_ids, expected_names) in [
+        (ObjectIds::LayerNames, ["Layer 1", "Half", "Multiplied", "Shadow", "Masked"]),
+        (ObjectIds::Minimal, ["Layer 1", "Layer 2", "Layer 3", "Layer 4", "Layer 5"]),
+    ] {
+        let svg = export(&d, &ExportOptions { object_ids, ..Default::default() });
+        let back = import(&svg).unwrap();
+        assert_eq!(outline(&back), "L[o L[o]] L[o] L[o] L[o] L[o]", "{svg}");
+        assert_eq!(back.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), expected_names, "{svg}");
+        assert_eq!(back.layers[1].opacity, 0.5);
+        assert_eq!(back.layers[2].blend, BlendMode::Multiply);
+        assert!(back.layers[3].appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"), "{svg}");
+        assert!(svg.lines().any(|line| line.contains("<g mask=") && line.contains("data-vc-blend-through")), "{svg}");
+        assert_eq!(back.layers[4].blend, BlendMode::Multiply);
+        assert_eq!(back.layers[4].children().unwrap()[0].blend, BlendMode::Screen);
+        assert!(!back.layers[4].isolate);
+        for layer in [&back.layers[0].children().unwrap()[1], &back.layers[4]] {
+            assert!(layer.extras().mask.is_some(), "{svg}");
+        }
+    }
+}
+
+#[test]
+fn guides_use_the_position_name_of_a_layer_without_an_id() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+            <vc:guide orientation="vertical" position="12" layer="Layer 2"/>
+        </vc:settings></metadata>
+        <g id="First"><rect width="10" height="10"/></g>
+        <g data-vc-layer="layer"><rect x="15" width="10" height="10"/></g>
+        <g id="Last"><rect x="30" width="10" height="10"/>
+            <g id="Unused" data-name="Layer 2" data-vc-layer="sublayer"/>
+        </g>
+    </svg>"#;
+    let back = import(svg).unwrap();
+    assert_eq!(outline(&back), "L[o] L[o o] L[o]");
+    assert_eq!(back.layers[1].name.as_deref(), Some("Layer 2"));
+    assert_eq!(back.ruler_guides()[0].layer, Some(back.layers[1].id));
+}
+
+/// Text beside a layer with opacity joins no layer, so it doesn't fade with one.
+#[test]
+fn text_beside_a_layer_that_fades_keeps_its_opacity() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><g id="Half" data-vc-layer="layer" opacity="0.5"><rect width="9" height="9"/></g><text y="50">Beside</text></svg>"#;
+    let back = import(svg).unwrap();
+    let art: Vec<_> = back.layers.iter().map(|l| (l.opacity, l.children().unwrap().iter().map(|n| n.opacity).collect::<Vec<_>>())).collect();
+    assert_eq!(art, [(1.0, vec![0.5, 1.0])], "the layer holds the faded art and the text");
+}
+
+#[test]
+fn text_beside_a_masked_layer_stays_outside_the_mask() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><mask id="Mask"><rect width="8" height="8" fill="white"/></mask></defs>
+        <g mask="url(#Mask)"><g data-vc-layer="layer"><rect width="10" height="10"/></g></g>
+        <text y="50">Beside</text>
+    </svg>"##;
+    let back = import(svg).unwrap();
+    assert_eq!(back.layers.len(), 1);
+    assert!(back.layers[0].extras().mask.is_none());
+    let [masked, text] = back.layers[0].children().unwrap().as_slice() else { panic!("masked art and loose text") };
+    assert!(masked.extras().mask.is_some());
+    assert!(text.extras().mask.is_none());
+}
+
+#[test]
+fn a_filter_region_that_clips_its_layer_stays_a_group() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+            <feGaussianBlur stdDeviation="2"/>
+        </filter></defs>
+        <g id="First"><rect width="10" height="10"/></g>
+        <g filter="url(#Blur)"><g id="Blurred" data-vc-layer="layer"><rect x="10" width="20" height="20"/></g></g>
+    </svg>"##;
+    let back = import(svg).unwrap();
+    assert_eq!(back.layers.len(), 1);
+    let art = back.layers[0].children().unwrap();
+    assert!(art.iter().any(|n| n.clips()), "{svg}");
 }
 
 #[test]

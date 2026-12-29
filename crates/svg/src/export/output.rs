@@ -236,7 +236,8 @@ impl Writer<'_> {
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
-    /// as `data-*` attributes. Sublayers also retain their import marker. An object written as
+    /// as `data-*` attributes. Sublayers, and layers without an id or with opacity, a blend mode, a
+    /// mask or raster effects, also have their import marker ([`crate::import::SUBLAYER`]). An object written as
     /// several elements, such as the pieces of a bent image, has its id on the first; another one
     /// that has the name itself gets an id of its own from it, and the rest have none. An element
     /// written without the object's identity still says that it blends with the art below
@@ -272,9 +273,15 @@ impl Writer<'_> {
         {
             let _ = write!(out, " {}=\"true\"", crate::EXPLICIT_ID);
         }
-        // Preserve sublayer identity independently of object data attributes.
-        if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
-            out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
+        // Import reads a top-level `<g>` with an id that only holds or clips its art as a layer also
+        // without the mark.
+        if n.is_layer() {
+            let plain = n.opacity >= 1.0 && n.blend == BlendMode::Normal;
+            if self.layer_nest > 1 {
+                let _ = write!(out, " {}=\"sublayer\"", crate::import::SUBLAYER);
+            } else if (element_id.is_none() || !plain || self.wrapped_layer == Some(n.id)) && !self.opts.editor_markers {
+                let _ = write!(out, " {}=\"layer\"", crate::import::SUBLAYER);
+            }
         }
         out.push_str(self.mixes(n));
         let classes: Vec<&str> = n

@@ -325,7 +325,9 @@ fn encode_flattening(
     // Linked images written as links are checked where they are written.
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, over.as_ref().unwrap_or(doc), &[], None, hidden);
+        let written = over.as_ref().unwrap_or(doc);
+        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12).then(|| crate::cmd::links::without_svg_tiny_masks(written));
+        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, tiny.as_ref().unwrap_or(written), &[], None, hidden);
     }
     // Inspect original visible text before effects are flattened. Some SVG export paths turn
     // type into pixels, bypassing the lower-level text writer's omission warning.

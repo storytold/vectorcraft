@@ -342,6 +342,12 @@ impl Importer {
         self.labels.get(id).map_or(id, |label| label.name.as_str())
     }
 
+    /// The name of a top-level layer, made of the element with this id: "Layer" and its number
+    /// for one that the file gives no id.
+    pub(super) fn layer_name(&self, id: &str, index: usize) -> String {
+        if id.is_empty() || made_up(id) { format!("Layer {}", index + 1) } else { self.name_of(id).to_string() }
+    }
+
     /// Store custom IDs independently of the Layers name. IDs generated from that name
     /// should continue to follow renames.
     pub(super) fn keep_imported_id(id: &str, label: Option<&Label>, node: &mut Node) {
@@ -380,6 +386,67 @@ impl Importer {
     /// Does group `g` leave its art as it is, but for a clip path?
     pub(super) fn only_clips(&self, g: &usvg::Group) -> bool {
         self.mask(g).is_none() && g.filters().is_empty() && g.opacity().get() >= 1.0 && g.blend_mode() == usvg::BlendMode::Normal
+    }
+
+    /// The group that supplies a top-level layer's identity. An unnamed effect wrapper can
+    /// supply the appearance of a marked layer when it folds into that layer.
+    pub(super) fn reads_as_layer<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
+        if self.sublayers.contains(g.id()) && g.filters().is_empty() || !g.id().is_empty() && !made_up(g.id()) && self.only_clips(g) {
+            return Some(g);
+        }
+        self.wrapped_top_layer(g).map(|(layer, _)| layer)
+    }
+
+    /// The marked layer inside a chain of single-child wrappers, and whether a filter needs
+    /// its region checked before the chain can be read as a layer.
+    fn wrapped_top_layer<'g>(&self, g: &'g usvg::Group) -> Option<(&'g usvg::Group, bool)> {
+        let mut inner = g;
+        let (mut filtered, mut masked) = (false, false);
+        while !self.sublayers.contains(inner.id()) {
+            let [usvg::Node::Group(child)] = inner.children() else { return None };
+            if !self.layer_wrapper(inner) || self.filter_wrappers.contains(&(inner as *const usvg::Group as usize)) {
+                return None;
+            }
+            if self.mask(inner).is_some() {
+                if masked || filtered || !self.mask_layer_wrapper(inner) {
+                    return None;
+                }
+                masked = true;
+            }
+            filtered |= !inner.filters().is_empty();
+            if (filtered && child.opacity().get() != 1.0) || child.blend_mode() != usvg::BlendMode::Normal {
+                return None;
+            }
+            inner = child;
+        }
+        ((filtered || masked) && self.mask(inner).is_none() && inner.filters().is_empty()).then_some((inner, filtered))
+    }
+
+    /// An unnamed group with no clip, link or metadata of its own.
+    fn layer_wrapper(&self, g: &usvg::Group) -> bool {
+        let id = g.id();
+        (id.is_empty() || made_up(id))
+            && !self.sublayers.contains(id)
+            && self.clip(g).is_none()
+            && self.url_of(g).is_none()
+            && !self.uses.contains_key(id)
+            && !self.hidden.contains(id)
+            && self.text_slot(g).is_none()
+            && !self.foreign.contains_key(id)
+            && !self.stays_a_group(g, false)
+            && self.knockout_mark(g).is_none()
+            && !self.wraps_elements(g)
+    }
+
+    /// A wrapper that applies an opacity mask, a blend mode and a transform. A blend-through
+    /// marker uses a synthetic clip path that [`Self::clip`] ignores.
+    fn mask_layer_wrapper(&self, g: &usvg::Group) -> bool {
+        self.layer_wrapper(g)
+            && self.mask(g).is_some()
+            && g.filters().is_empty()
+            && g.opacity().get() == 1.0
+            && !self.is_set_to_isolate(g)
+            && matches!(g.children(), [usvg::Node::Group(_)])
     }
 
     /// Does the clip path or mask with this id only mark the `<a>` it is on ([`super::prepass::prepass`])?
@@ -436,18 +503,17 @@ impl Importer {
     }
 
     /// A marked group exposed by folding unnamed single-child wrappers, with the resulting blend
-    /// mode, opacity and whether the result is hidden. These determine whether the next wrapper
-    /// can fold into it.
-    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, f32, bool)> {
+    /// mode, opacity, visibility and whether it has a mask.
+    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, f32, bool, bool)> {
         let is_hidden = self.hidden.contains(g.id());
         let at = g as *const usvg::Group as usize;
         if self.filter_wrappers.contains(&at) {
             return None;
         }
         if self.sublayers.contains(g.id()) {
-            return Some((g, g.blend_mode(), g.opacity().get(), is_hidden));
+            return Some((g, g.blend_mode(), g.opacity().get(), is_hidden, self.mask(g).is_some()));
         }
-        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || self.mask(g).is_some() || self.text_slot(g).is_some() {
+        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || self.text_slot(g).is_some() {
             return None;
         }
         // Conversion removes empty branches before testing for a single child. Only
@@ -457,16 +523,20 @@ impl Importer {
         if children.next().is_some() {
             return None;
         }
-        let (layer, child_blend, child_opacity, holds_hidden) = self.exposed_sublayer(child, names)?;
+        let (layer, child_blend, child_opacity, holds_hidden, child_masked) = self.exposed_sublayer(child, names)?;
+        let masked = self.mask(g).is_some();
+        if masked && (!self.mask_layer_wrapper(g) || child_masked || child_blend != usvg::BlendMode::Normal) {
+            return None;
+        }
         if self.stays_a_group(g, holds_hidden)
             || child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
-            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || self.mask(layer).is_some())
+            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || child_masked)
             || child_opacity != 1.0 && self.imported_filters.contains(&at)
         {
             return None;
         }
         let blend = if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() };
-        Some((layer, blend, child_opacity * g.opacity().get(), is_hidden || holds_hidden))
+        Some((layer, blend, child_opacity * g.opacity().get(), is_hidden || holds_hidden, masked || child_masked))
     }
 
     /// Empty groups disappear unless reserved or still needed by a guide. Clipping
@@ -522,21 +592,41 @@ impl Importer {
         if names.is_empty() || self.filter_sources.is_empty() || !needed(self, art, names, false) {
             return Ok(());
         }
+        self.observe_filters(|im| {
+            for c in art {
+                if let usvg::Node::Group(g) = c
+                    && is_layer(im, c)
+                    && im.reads_as_layer(g).is_some_and(|layer| std::ptr::eq(layer, &**g))
+                {
+                    drop(im.children(g, base * aff(g.transform())));
+                } else {
+                    drop(im.node(c, base));
+                }
+            }
+        })
+    }
+
+    /// Check filter regions on top-level layer wrappers before choosing the layer layout.
+    pub(super) fn check_layer_filters(&mut self, art: &[usvg::Node], base: Affine) -> Result<(), SvgError> {
+        if !art.iter().any(|c| matches!(c, usvg::Node::Group(g) if self.wrapped_top_layer(g).is_some_and(|(_, filtered)| filtered))) {
+            return Ok(());
+        }
+        self.observe_filters(|im| {
+            for c in art {
+                drop(im.node(c, base));
+            }
+        })
+    }
+
+    /// Convert art to observe filter wrappers without retaining the converted objects.
+    fn observe_filters(&mut self, convert: impl FnOnce(&mut Self)) -> Result<(), SvgError> {
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
         // The real import reads the pixels ([`Self::read_blob`]).
         self.discovering = true;
         let filter_budget = std::mem::take(&mut self.filter_budget);
-        for c in art {
-            if is_layer(self, c) {
-                if let usvg::Node::Group(g) = c {
-                    drop(self.children(g, base * aff(g.transform())));
-                }
-            } else {
-                drop(self.node(c, base));
-            }
-        }
+        convert(self);
         // Only the filter observations survive this pass. Restore allocation, assets and naming
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
@@ -805,32 +895,12 @@ impl Importer {
             if children.is_empty() && !self.guide_layers.contains(g.id()) {
                 return None;
             }
-            // An id-less wrapper around a single object (usvg adds these for opacity/transform on
-            // shapes): fold its opacity, blend and effects into the object unless the object fades,
-            // blends or masks before the effects, or the wrapper limits what it blends with. A text
-            // takes its own mask too.
             let filtered_child_fades = !effects.is_empty() && children.len() == 1 && children[0].opacity != 1.0;
-            if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
-                && children.len() == 1
-                && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
-                && !filtered_child_fades
-                && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
+            if let [child] = children.as_slice()
+                && self.folds_group(g, child, is_text, mask.is_some(), !effects.is_empty(), limits)
                 && let Some(only) = children.pop()
             {
-                let mut c = Arc::unwrap_or_clone(only);
-                c.opacity *= g.opacity().get();
-                if g.blend_mode() != usvg::BlendMode::Normal {
-                    c.blend = blend(g.blend_mode());
-                }
-                c.isolate |= self.is_set_to_isolate(g) || limits;
-                if mask.is_some() {
-                    c.extras_mut().mask = mask;
-                }
-                // Even adding nothing would end the sharing of a compound path's appearance.
-                if !effects.is_empty() {
-                    c.appearance.effects.extend(effects);
-                }
-                return Some(c);
+                return Some(self.fold_group(g, only, mask, effects, limits));
             }
             if self.discovering && filtered_child_fades && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
                 self.filter_wrappers.insert(g as *const usvg::Group as usize);
@@ -848,6 +918,52 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// Whether group `g` only wraps its one member `child` (usvg adds such groups for opacity or a
+    /// transform on a shape), so that `child` can take the opacity, blend mode and effects of `g`. Not
+    /// when the object fades, blends or masks before the effects, or `g` limits what it blends with.
+    /// A text takes its own mask too, and a marked layer the mask around it. A marked layer is never
+    /// such a wrapper itself.
+    fn folds_group(&self, g: &usvg::Group, child: &Node, is_text: bool, masked: bool, filtered: bool, limits: bool) -> bool {
+        let can_take_mask = || {
+            child.blend == BlendMode::Normal
+                && child.extras().mask.is_none()
+                && self.sublayer_groups.contains(&child.id)
+                && self.mask_layer_wrapper(g)
+        };
+        (is_text
+            || (g.id().is_empty() || made_up(g.id()))
+                && !self.sublayers.contains(g.id())
+                && !self.stays_a_group(g, !child.visible)
+                && (!masked || can_take_mask()))
+            && (g.blend_mode() == usvg::BlendMode::Normal && !limits || child.blend == BlendMode::Normal)
+            && (!filtered || child.opacity == 1.0 && child.blend == BlendMode::Normal && child.extras().mask.is_none())
+    }
+
+    /// Apply the wrapper's appearance to its only object.
+    fn fold_group(
+        &self,
+        g: &usvg::Group,
+        only: Arc<Node>,
+        mask: Option<Box<vectorcraft_doc::OpacityMask>>,
+        effects: Vec<vectorcraft_doc::Effect>,
+        limits: bool,
+    ) -> Node {
+        let mut c = Arc::unwrap_or_clone(only);
+        c.opacity *= g.opacity().get();
+        if g.blend_mode() != usvg::BlendMode::Normal {
+            c.blend = blend(g.blend_mode());
+        }
+        c.isolate |= self.is_set_to_isolate(g) || limits;
+        if mask.is_some() {
+            c.extras_mut().mask = mask;
+        }
+        // Even adding nothing would end the sharing of a compound path's appearance.
+        if !effects.is_empty() {
+            c.appearance.effects.extend(effects);
+        }
+        c
     }
 
     /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the

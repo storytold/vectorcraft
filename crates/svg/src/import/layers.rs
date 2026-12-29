@@ -1,12 +1,13 @@
-use super::convert::made_up;
+use super::convert::{aff, made_up};
 use super::importer::{CSS_PX_PER_IN, PT_PER_IN};
 use super::{Affine, Arc, FromStr, HashSet, Importer, LayerColor, Node, NodeId, NodeKind, Rect, Unit, XNode, roxmltree};
 use crate::ImportSizing;
 use craft_svg::tree::usvg;
 use std::collections::HashMap;
 
-/// What marks a nested `<g>` as a sublayer rather than a group: our export writes it on the layers
-/// it writes inside layers. (Inkscape's `inkscape:groupmode="layer"` counts too.)
+/// What marks a `<g>` as a layer or sublayer rather than a group: our export writes it on the layers
+/// it writes inside layers, and on top-level layers without an id or with compositing effects.
+/// (Inkscape's `inkscape:groupmode="layer"` counts too.)
 pub(crate) const SUBLAYER: &str = "data-vc-layer";
 
 /// The Inkscape namespace (its layers and their labels).
@@ -32,12 +33,11 @@ pub(super) fn root_title(root: XNode) -> Option<String> {
     (!text.is_empty()).then(|| text.join(" "))
 }
 
-/// Is element `g` a `<g>` marked as a layer ([`SUBLAYER`])? Only one with an id counts: the id (or
-/// the label beside it) is its name.
+/// Is element `g` a `<g>` marked as a layer ([`SUBLAYER`])? One with Inkscape's mark counts only with
+/// an id: the id (or the label beside it) is its name.
 pub(super) fn marked_layer(g: XNode) -> bool {
     g.tag_name().name() == "g"
-        && g.attribute("id").is_some_and(|id| !id.is_empty())
-        && (g.has_attribute(SUBLAYER) || g.attribute((INKSCAPE, "groupmode")) == Some("layer"))
+        && (g.has_attribute(SUBLAYER) || g.attribute((INKSCAPE, "groupmode")) == Some("layer") && g.attribute("id").is_some_and(|id| !id.is_empty()))
 }
 
 /// Turn the groups made of elements marked as layers (`marked`, see [`marked_layer`]) right inside
@@ -48,15 +48,84 @@ pub(super) fn promote_sublayers(l: &mut Node, marked: &HashSet<NodeId>) {
     let color = *color;
     for c in children.iter_mut().filter(|c| marked.contains(&c.id)) {
         let c = Arc::make_mut(c);
-        let NodeKind::Group { children, clip } = &mut c.kind else { continue };
-        let mut sub = Node::layer(c.id, "", color);
-        sub.set_clips(*clip);
-        if let Some(ch) = sub.children_mut() {
-            *ch = std::mem::take(children);
+        if promote(c, color) {
+            promote_sublayers(c, marked);
         }
-        c.kind = sub.kind;
-        promote_sublayers(c, marked);
     }
+}
+
+/// Turn group `n` into a layer in `color`, with what it has beside its members kept. Any other
+/// object stays as it is (`false`).
+fn promote(n: &mut Node, color: LayerColor) -> bool {
+    let NodeKind::Group { children, clip } = &mut n.kind else { return false };
+    let mut layer = Node::layer(n.id, "", color);
+    layer.set_clips(*clip);
+    if let Some(ch) = layer.children_mut() {
+        *ch = std::mem::take(children);
+    }
+    n.kind = layer.kind;
+    true
+}
+
+/// Remove top-level destinations from `names` in layer order, visiting each layer's sublayers
+/// before the next top-level layer.
+pub(super) fn retain_top_guide_layers(
+    im: &mut Importer,
+    art: &[usvg::Node],
+    names: &mut HashSet<&str>,
+    max_depth: usize,
+    is_layer: impl Fn(&Importer, &usvg::Node) -> bool,
+) {
+    let mut index = 0;
+    for c in art {
+        let usvg::Node::Group(g) = c else { continue };
+        if !is_layer(im, c) {
+            continue;
+        }
+        let Some(layer) = im.reads_as_layer(g) else { continue };
+        names.remove(im.layer_name(layer.id(), index).as_str());
+        index += 1;
+        im.retain_guide_layers(layer, names, 1, max_depth);
+    }
+}
+
+/// The next top-level layer of the document, made of `c`, which is group `g`. One that does more than
+/// hold or clip its art is converted with its appearance before promotion. `None`
+/// past the limits of the import.
+pub(super) fn top_layer(im: &mut Importer, c: &usvg::Node, g: &usvg::Group, base: Affine) -> Option<Node> {
+    let layer = im.reads_as_layer(g)?;
+    let name = im.layer_name(layer.id(), im.doc.layers.len());
+    let color = LayerColor::Preset((im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8);
+    if (!std::ptr::eq(layer, g) || !im.only_clips(g))
+        && let Some(mut l) = im.node(c, base)
+        && promote(&mut l, color)
+    {
+        l.name = Some(name);
+        return Some(l);
+    }
+    let ts = base * aff(g.transform());
+    let mut art = im.children(g, ts);
+    // A clip path with no shape shows nothing of the layer: it stays, empty.
+    let clip = match im.clip(g) {
+        Some(cp) => {
+            art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
+            !art.is_empty()
+        }
+        None => false,
+    };
+    let mut l = Node::layer(im.alloc_id()?, &name, color);
+    l.set_clips(clip);
+    l.knockout = im.knockout_of(g);
+    l.isolate = im.is_set_to_isolate(g) || im.limits_blending(g);
+    if let Some(ch) = l.children_mut() {
+        *ch = art;
+    }
+    l.visible = !im.hidden.contains(g.id());
+    Importer::keep_imported_id(g.id(), im.labels.get(g.id()), &mut l);
+    im.keep_data(g.id(), &mut l);
+    im.keep_events(g.id(), &mut l);
+    im.keep_foreign(g.id(), &mut l);
+    Some(l)
 }
 
 /// SVG's initial `font-size` (`medium`) in user units.

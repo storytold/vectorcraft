@@ -454,28 +454,40 @@ fn import_after(
     // exist).
     let settings = saved_settings(&xml, user, &mut im.warnings);
 
-    // Top-level `<g id>` elements become layers (as in the reference app), named from their
-    // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
-    // one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
+    // Top-level `<g>` elements with an id or our export's layer mark become layers, named from their
+    // labels (`data-name`…) else their ids, or numbered; otherwise all art goes into "Layer 1". A clip
+    // path on one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
     // text joins the layer below it (the first layer if none is). An image our export shares is
     // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
     // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
     let shared_images = found.shared_images;
-    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.only_clips(g) && im.text_slot(g).is_none());
+    let eligible = |im: &Importer, g: &usvg::Group| {
+        !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.text_slot(g).is_none()
+    };
+    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if eligible(im, g) && im.reads_as_layer(g).is_some_and(|layer| eligible(im, layer)));
     // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
     let hidden_wraps = found.hidden_wraps;
     let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
-    let layer_mode = |im: &Importer, art: &[usvg::Node]| art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| is_layer(im, c) || joins(im, c));
+    // Loose art must stay outside a layer's opacity, blend mode, mask and effects.
+    let fades = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !im.only_clips(g) || im.reads_as_layer(g).is_some_and(|layer| !std::ptr::eq(layer, &**g)));
+    let layer_mode = |im: &Importer, art: &[usvg::Node]| {
+        let loose = art.iter().any(|c| !is_layer(im, c));
+        art.iter().any(|c| is_layer(im, c)) && art.iter().all(|c| if is_layer(im, c) { !loose || !fades(im, c) } else { joins(im, c) })
+    };
     let (background, art) = layers::root_background(&xml, top)?;
     let page = base;
     // The layers may sit in more wrappers (a transform on all the art, a `<switch>`'s group).
     let (art, base) = im.unwrapped(art, base, background, layer_mode);
+    if layer_mode(&im, art) {
+        im.check_layer_filters(art, base)?;
+    }
     // Reserve destinations in the same depth-first layer order used by attachment. A
     // later empty namesake has no destination role and must not consume the node budget.
     if let Some((_, guides)) = &settings {
         let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
         let layers = layer_mode(&im, art);
         im.discover_filter_wrappers(art, base, &names, |im, c| layers && is_layer(im, c))?;
+        let layers = layer_mode(&im, art);
         // Prefer layers that survive the first depth normalization. If every match is
         // too deep, retain the first one so normalization still reports that branch.
         for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
@@ -483,14 +495,7 @@ fn import_after(
                 break;
             }
             if layers {
-                for c in art {
-                    if !is_layer(&im, c) {
-                        continue;
-                    }
-                    let usvg::Node::Group(g) = c else { continue };
-                    names.remove(im.name_of(g.id()));
-                    im.retain_guide_layers(g, &mut names, 1, max_depth);
-                }
+                layers::retain_top_guide_layers(&mut im, art, &mut names, max_depth, is_layer);
             } else {
                 names.remove(root_name.as_deref().unwrap_or("Layer 1"));
                 im.retain_guide_layers(top, &mut names, 1, max_depth);
@@ -513,34 +518,10 @@ fn import_after(
                 }
                 continue;
             }
-            let ts = base * aff(g.transform());
-            let name = im.name_of(g.id()).to_string();
-            let mut art = im.children(g, ts);
-            // A clip path with no shape shows nothing of the layer: it stays, empty.
-            let clip = match im.clip(g) {
-                Some(cp) => {
-                    art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
-                    !art.is_empty()
-                }
-                None => false,
-            };
-            let Some(id) = im.alloc_id() else {
+            let Some(mut l) = layers::top_layer(&mut im, c, g, base) else {
                 return Err(im.error.unwrap_or(SvgError::TooLarge(im.max_nodes)));
             };
-            let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
-            let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
-            l.set_clips(clip);
-            l.knockout = im.knockout_of(g);
-            l.isolate = im.is_set_to_isolate(g) || im.limits_blending(g);
-            if let Some(ch) = l.children_mut() {
-                *ch = art;
-            }
             im.add_unclipped(&mut l, 0, std::mem::take(&mut loose));
-            l.visible = !im.hidden.contains(g.id());
-            Importer::keep_imported_id(g.id(), im.labels.get(g.id()), &mut l);
-            im.keep_data(g.id(), &mut l);
-            im.keep_events(g.id(), &mut l);
-            im.keep_foreign(g.id(), &mut l);
             im.doc.layers.push(Arc::new(l));
         }
         let guides = settings.as_ref().map_or(&[][..], |(_, guides)| guides);
