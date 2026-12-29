@@ -2919,7 +2919,7 @@ impl Stack {
                     out.art_clip_strokes.push(path);
                 }
                 let picked_clip = clip_at == Some(at);
-                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some());
+                let clip_stroke = stroke && picked_clip && n.clipping_path().is_some_and(|c| c.strokes_as_clip());
                 for j in 0..children.len() {
                     let Ok(j32) = u32::try_from(j) else { break };
                     if j32 == at {
@@ -2966,7 +2966,7 @@ impl Stack {
                         if let Some(path) = path {
                             // A clipping path paints its fill before all layer rows and its stroke after them.
                             out.push((path.id, *seen, Drawing::Object));
-                            if path.clip_paint().stroke.is_some() {
+                            if path.strokes_as_clip() {
                                 out.push((path.id, *seen + 1, Drawing::ClipStroke));
                             }
                         }
@@ -2988,8 +2988,7 @@ impl Stack {
                         let clip = std::slice::from_ref(mask);
                         let (before, after) = (children.get(..index).unwrap_or_default(), children.get(index + 1..).unwrap_or_default());
                         // A measured clipping stroke draws after the clipped art; a fill draws before it.
-                        let measured_stroke =
-                            stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.clip_paint().stroke.is_some();
+                        let measured_stroke = stroke && (targets.contains(&mask.id) || around.contains(&mask.id)) && mask.strokes_as_clip();
                         if !measured_stroke {
                             Self::walk(clip, targets, around, stroke, layer_row, seen, out);
                         }

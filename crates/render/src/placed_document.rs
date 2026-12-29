@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope};
+use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument, Scoped, capture_scope, unnumbered};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
@@ -224,10 +224,15 @@ pub fn made_between(from: u64, to: u64) -> Option<HashSet<String>> {
 }
 
 /// The key that the document on screen has for the file that shows file `key`: `key` itself, or for
-/// a file placed in another ([`PlacedDocument::within`]) that of the outermost one.
+/// a file placed in another ([`PlacedDocument::within`]) that of the outermost one, without the
+/// number that the names of its resources can have ([`unnumbered`]).
 fn outermost(key: &str) -> &str {
     let inner = key.trim_start_matches(RESOURCE_PREFIX);
-    if inner.len() == key.len() { key } else { inner.split('/').next().unwrap_or(inner) }
+    if inner.len() == key.len() {
+        return key;
+    }
+    let outer = inner.split('/').next().unwrap_or(inner);
+    unnumbered(outer).unwrap_or(outer)
 }
 
 /// A bitmap or the read of file `key` is ready: the generation changes, and [`MADE`] records which
@@ -2396,7 +2401,7 @@ mod tests {
     /// A file placed in other files is told of under the key of the one the document holds.
     #[test]
     fn a_nested_file_is_made_for_the_outermost_one() {
-        for key in ["a-1", "placed:a-1/b-1", "placed:placed:a-1/b-1/c-1"] {
+        for key in ["a-1", "placed:a-1/b-1", "placed:placed:a-1/b-1/c-1", "placed:a-1~2/b-1", "placed:placed:a-1~2/b-1~3/c-1"] {
             assert_eq!(outermost(key), "a-1", "{key}");
         }
     }
