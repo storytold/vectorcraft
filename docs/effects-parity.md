@@ -47,7 +47,7 @@ The catalogue counts above describe named menu entries. By depth, in the scored 
 Document Raster Effects Settings exists. When the 64 million pixel cap on an effect image, or the
 32,768 pixel limit on each of its sides, lowers its resolution, PDF export warns once per object with
 that limit and the requested and the achieved ppi of the image reduced the most. The requested ppi is the document's, or that of a finer Rasterize effect
-(`crates/engine/src/tests/pdfraster.rs`).
+(`crates/engine-tests-files/src/tests/pdfraster.rs`).
 
 ## Photoshop effects
 

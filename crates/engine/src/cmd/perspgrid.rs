@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Perspective Grid",
             [],
             None,
-            "{} → {grid: the model (as perspective.grid.set takes it), define: the Define Grid fields (as perspective.grid.define takes them; name is the preset only while the grid still has its fields, else \"\" for custom: dragging the horizon, a vanishing point or the station point makes it custom, moving a plane does not), station: {x, y, distance} (the viewer: centre of vision on the horizon, distance to the picture plane, pt), defined: false while the document uses the default grid, unreadable?: why the grid that the document stores can't be read; the rest is then the default grid, perspective.grid.define and perspective.grid.preset replace the stored one, and the other commands of the grid are refused}",
+            "{} → {grid: the model (as perspective.grid.set takes it), define: the Define Grid fields (as perspective.grid.define takes them; name is the preset only while the grid still has its fields, else \"\" for custom: dragging the horizon, a vanishing point or the station point makes it custom, moving a plane does not), station: {x, y, distance} (the viewer: centre of vision on the horizon, distance to the picture plane, pt), defined: false while the document uses the default grid, unreadable?: why the grid that the document stores can't be read; the rest is then the default grid, perspective.grid.define and perspective.grid.preset replace the stored one, and other grid commands are refused. perspective.presets.save is refused only when it needs fields from the unreadable grid}",
             has_doc,
             grid_get
         ),

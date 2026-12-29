@@ -277,16 +277,16 @@ impl PerspectiveGrid {
         Some(g)
     }
 
-    /// The document's grid, or the default two-point preset for the first artboard (hidden), with
-    /// [`Self::attached`] collected from the objects.
+    /// The document's grid with [`Self::attached`] collected from the objects.
+    /// A missing or unreadable grid gives the hidden default grid. [`Self::readable`] reports read errors.
     pub fn effective(doc: &Document) -> Self {
         let mut g = Self::current(doc);
         g.collect_attached(doc);
         g
     }
 
-    /// [`Self::effective`] without walking the document for attached objects (for drawing and
-    /// tools: ask single objects with [`Self::attachment_of`]).
+    /// Like [`Self::effective`], returns the hidden default grid when the grid is missing or unreadable.
+    /// Skips collecting attachments. [`Self::readable`] reports read errors.
     pub fn current(doc: &Document) -> Self {
         Self::try_current(doc).unwrap_or_else(|_| Self::default_grid(doc))
     }
