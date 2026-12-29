@@ -792,6 +792,29 @@ mod tests {
         }
     }
 
+    /// Type can only run closer to a group when its pieces are few enough to join. Expand Brush Strokes keeps a
+    /// negative offset up to that size and drops the options with a warning past it.
+    #[test]
+    fn expanded_brush_strokes_drop_a_negative_offset_when_their_pieces_are_too_many_to_join() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        // The filled triangles alone have 804 anchors and subpaths in the second case.
+        for (count, kept) in [(1, true), (201, false)] {
+            let (mut s, ids) = wrapped(|d| vec![filled(d, count)]);
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
+            let made = run(&mut s, "object.expandBrush", json!({"ids": ids}));
+            let group = node(&s, made["ids"][0].as_u64().unwrap());
+            let children = group.children().unwrap();
+            assert_eq!(children.len(), 2);
+            let units = wrap_outline_units(&group);
+            assert!(units < MAX_TAKEN_WRAP, "{count}: {units}");
+            assert_eq!(units <= 800, kept, "{count}: {units}");
+            assert_eq!(top_wraps(&s), [kept.then_some(wrap)]);
+            assert!(children.iter().all(|child| !child.holds_text_wrap()));
+            assert_warns(&made, !kept, &count.to_string());
+        }
+    }
+
     /// Flatten Transparency of a Repeat, or of type that is a source of one, replaces the Repeat with its
     /// copies when it outlines the type. The copies are in a group with the options of the Repeat, unless
     /// wrapping the type below around all their outlines is too much work.

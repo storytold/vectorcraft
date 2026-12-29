@@ -481,7 +481,7 @@ pub(crate) fn settle(
             restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
         }
     }
-    cmd::globaledit::fit_expanded_mesh_wraps(before, doc, mesh_effect, &selection.objects, &spread.edited)?;
+    cmd::globaledit::settle_expanded_meshes(before, doc, mesh_effect, &selection.objects, &spread.edited)?;
     // After Global Edit, which can take the Pathfinder effect around a copy from the other members too.
     cmd::intertwine::settle_moved_copies(before, doc);
     // The whole key moves, with the objects in it that the edit did not name. A clipping

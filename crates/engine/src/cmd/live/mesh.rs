@@ -1893,7 +1893,6 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
             let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &expansion)?;
             out.extend(replace_with(d, *m, vec![expanded])?);
         }
-        check_mesh_document_budget(d)?;
         sel.set(out.iter().copied());
         Ok(out)
     };

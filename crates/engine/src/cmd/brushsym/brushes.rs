@@ -5,9 +5,10 @@ use super::{
 };
 use crate::cmd::intertwine::fit_freed_wraps;
 use crate::cmd::newart::NewArt;
-use crate::cmd::textwrap_results::{note_dropped, warn_dropped, with_dropped};
+use crate::cmd::textwrap_results::{note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
+use vectorcraft_doc::text::wrap_outline_units;
 
 // ---------- brushes ----------
 
@@ -1434,8 +1435,9 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// Replace each brushed object of `ids` in `d` with the group of its brush art, which takes its text
-/// wrap options within the outline limit ([`Node::take_text_wrap`]). Returns the ids of the groups.
+/// Replaces each brushed object with a group of its expanded art and returns the group IDs.
+/// The group keeps the text wrap options when its pieces can wrap type as the original object did.
+/// Otherwise, the replacement loses its options and the command warns.
 fn replace_with_brush_art(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     let mut out = vec![];
     for id in ids {
@@ -1445,7 +1447,14 @@ fn replace_with_brush_art(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId
         let mut g = d.reid(&g);
         let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
         crate::cmd::object::mark_replacement(d, &[*id], &mut g);
-        note_dropped(g.take_text_wrap(&n));
+        if let Some(wrap) = n.extras().wrap
+            && !pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(&n))
+        {
+            set_wrap_alone(&mut g, None);
+            note_dropped(true);
+        } else {
+            note_dropped(g.take_text_wrap(&n));
+        }
         let gid = g.id;
         d.remove(*id)?;
         d.insert(par, idx, g)?;
