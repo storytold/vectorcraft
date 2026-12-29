@@ -2753,6 +2753,40 @@ fn flat_art_does_not_pass_art_between_its_objects_that_is_not_selected() {
     }
 }
 
+/// Art that is not selected and multiplies with selected art in an isolated clip group still does after
+/// that art flattens: the flat art stays in the group. When the two do not overlap, the selected art
+/// flattens with art below the group.
+#[test]
+fn flat_art_keeps_the_backdrop_of_multiply_art_in_an_isolated_group() {
+    let _settings = settings_lock();
+    for overlaps in [true, false] {
+        for preserve_alpha in [true, false] {
+            let case = format!("Multiply overlaps {overlaps}, preserveAlpha {preserve_alpha}");
+            let mut ids = vec![];
+            let mut s = session_with(|d| {
+                let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+                let violet = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#8000ff", 0.5);
+                ids = vec![blue.id, violet.id];
+                let bounds = if overlaps { Rect::new(60.0, 60.0, 100.0, 100.0) } else { Rect::new(20.0, 140.0, 60.0, 180.0) };
+                let mut multiply = solid_art(d, bounds, "#ffe000", 1.0);
+                multiply.blend = BlendMode::Multiply;
+                let mut group = clip_group_of(d, Rect::new(0.0, 0.0, 200.0, 200.0), None, violet);
+                let holder = Arc::make_mut(&mut group);
+                holder.isolate = true;
+                holder.children_mut().unwrap().push(Arc::new(multiply));
+                vec![Arc::new(blue), group]
+            });
+            let mut points = vec![(40.0, 40.0), (110.0, 40.0), (140.0, 80.0), if overlaps { (70.0, 80.0) } else { (40.0, 160.0) }];
+            // Opaque flat art changes the backdrop where violet meets Multiply.
+            if overlaps && preserve_alpha {
+                points.push((90.0, 80.0));
+            }
+            let listed = if overlaps { &ids[1..] } else { &ids[..] };
+            assert_flattens(&mut s, &ids, listed, preserve_alpha, &points, &case);
+        }
+    }
+}
+
 /// The stroke of a clip group's clipping path shows under see-through art above the group that is
 /// flattened with art below it. When the topmost art is away from the stroke, it flattens with the art
 /// below, under the clip group.

@@ -984,6 +984,7 @@ fn plan_keeping(
             images_below(&g, &reaches, opaque, image)
         };
         let stays = (o.keeps_images && under.is_empty() && !preserve_source_order).then(images).unwrap_or_default();
+        let (stays, place) = place_after_images(&g, stays, place, &fit)?;
         under.extend(g.drain(..stays));
         out.kept.extend(under.iter().take(stays).map(|&i| roots[i]));
         let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
@@ -1292,7 +1293,7 @@ fn run_bounds_seen() {}
 /// A stroke without width counts if it has a visible effect or gains width in the steps to the next or
 /// previous key of a blend. The steps that a blend makes from hidden keys and guide paths count with
 /// the blend modes they draw with. True too when the steps hold more than [`MAX_STEP_NODES`] objects.
-fn reads_backdrop(n: &Node) -> bool {
+pub(super) fn reads_backdrop(n: &Node) -> bool {
     reads_backdrop_within(n, &Cell::new(MAX_STEP_NODES))
 }
 
@@ -2258,6 +2259,23 @@ fn split_by_place(
         };
         under.extend(below);
         g = inside;
+    }
+}
+
+/// How many of the `stays` images at the bottom of group `g` stay as they are, and the object whose
+/// place the flat art of the others takes: `place`, or one that `fit` finds when `place` is an image that
+/// stays. None stay when the others have no place in common.
+fn place_after_images(g: &[usize], stays: usize, place: usize, fit: &dyn Fn(&[usize]) -> Result<Option<Fit>>) -> Result<(usize, usize)> {
+    let (images, rest) = g.split_at(stays);
+    if rest.is_empty() {
+        return Ok((0, place));
+    }
+    if !images.contains(&place) {
+        return Ok((stays, place));
+    }
+    match fit(rest)? {
+        Some(Fit::At(at)) if rest.contains(&at) => Ok((stays, at)),
+        _ => Ok((0, place)),
     }
 }
 
@@ -7228,6 +7246,23 @@ mod tests {
     use vectorcraft_doc::{PatternDef, Symbol};
 
     use super::*;
+
+    /// The flat art does not take the place of an image that stays. When the other objects have no place
+    /// in common, the image flattens with them.
+    #[test]
+    fn kept_images_leave_a_place_for_the_flat_art() {
+        let g = [2, 4, 6];
+        let at = |rest: &[usize]| {
+            assert_eq!(rest, &[4, 6]);
+            Ok(Some(Fit::At(6)))
+        };
+        let apart = |rest: &[usize]| Ok(Some(Fit::Apart(vec![rest[1]], vec![rest[0]])));
+        let unused = |_: &[usize]| -> Result<Option<Fit>> { panic!("the place needs no fit") };
+        assert_eq!(place_after_images(&g, 1, 2, &at).unwrap(), (1, 6));
+        assert_eq!(place_after_images(&g, 1, 2, &apart).unwrap(), (0, 2));
+        assert_eq!(place_after_images(&g, 1, 4, &unused).unwrap(), (1, 4));
+        assert_eq!(place_after_images(&g, g.len(), 2, &unused).unwrap(), (0, 2));
+    }
 
     /// Two equal distorted Repeaters of `d`, and the number of generated objects that one of them takes.
     fn distorted_repeaters(d: &mut Document) -> ([Node; 2], usize) {

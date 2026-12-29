@@ -12,7 +12,7 @@ use std::ops::Range;
 use vectorcraft_doc::SymbolBoxes;
 
 use super::analysis::{finite, has_effects, masked};
-use super::apply::{LayerBounds, LayerState, bounds_in_clip, clips_count, state_in};
+use super::apply::{LayerBounds, LayerState, bounds_in_clip, clips_count, reads_backdrop, state_in};
 use super::options::FlattenOptions;
 use super::{BlendMode, Document, FillRule, Knockout, Node, NodeId, NodeKind, PathData, Rect, Result, node_path, po, shapes};
 
@@ -27,6 +27,8 @@ const MAX_OUTLINE_CHECKS: usize = 4096;
 enum Paints {
     /// Art that is not flattened.
     Art,
+    /// The blend mode of a group or layer that stays, over the art below it.
+    Blend,
     /// The type frame or type path behind the region of a clipping path made of type.
     Background,
     /// The fill of a clipping path, behind the art it clips.
@@ -87,6 +89,10 @@ pub(super) struct Places<'a> {
     frames: Vec<Frame>,
     items: Vec<Item>,
     index: Option<LayerBounds>,
+    /// The items in each isolated group and layer.
+    isolated: HashMap<NodeId, Range<usize>>,
+    /// The items in isolated groups and layers that blend with the art below them.
+    blend_index: Option<LayerBounds>,
     /// The reaches of the objects.
     reach_index: Option<LayerBounds>,
     /// The fill of the clipping path of each clip group and clipping layer that has one.
@@ -120,6 +126,8 @@ struct Walk<'a, 'd> {
     objects: Vec<Object>,
     frames: Vec<Frame>,
     items: Vec<Item>,
+    blends: Vec<(usize, Rect)>,
+    isolated: HashMap<NodeId, Range<usize>>,
     fills: HashMap<NodeId, usize>,
     /// The number of objects passed so far.
     seen: usize,
@@ -156,7 +164,12 @@ impl Walk<'_, '_> {
             self.visit_holder(n, frame, shown)?;
         } else if self.art && n.visible && n.opacity > 0.0 && !n.is_guide() {
             let bounds = self.bounds(n, shown);
-            self.push(Paints::Art, bounds, false);
+            if let Some(at) = self.push(Paints::Art, bounds, false)
+                && !self.frames[frame].isolates.is_empty()
+                && reads_backdrop(n)
+            {
+                self.blends.push((at, self.items[at].bounds));
+            }
         }
         Ok(())
     }
@@ -186,6 +199,7 @@ impl Walk<'_, '_> {
         self.frames.push(inner);
         let inner = self.frames.len() - 1;
 
+        let start = self.items.len();
         let from = self.seen;
         let part_bounds = |walk: &Self, part: Option<&Node>| part.and_then(|p| if moved { Some(ANYWHERE) } else { walk.bounds(p, shown) });
         let background = part_bounds(&*self, paint.background.as_ref());
@@ -216,6 +230,15 @@ impl Walk<'_, '_> {
             let bounds = self.bounds(n, shown);
             self.push(Paints::Art, bounds, false);
         }
+        if n.isolate {
+            self.isolated.insert(n.id, start..self.items.len());
+        }
+        if self.art && !self.frames[frame].isolates.is_empty() && n.blend != BlendMode::Normal {
+            let bounds = self.bounds(n, shown);
+            if let Some(at) = self.push(Paints::Blend, bounds, false) {
+                self.blends.push((at, self.items[at].bounds));
+            }
+        }
         Ok(())
     }
 }
@@ -237,19 +260,22 @@ impl<'a> Places<'a> {
             objects: vec![Object { frame: 0, before: 0, state }; roots.len()],
             frames: vec![Frame { clips: vec![], look: None, isolates: vec![], undrawn: vec![], state }],
             items: vec![],
+            blends: vec![],
+            isolated: HashMap::new(),
             fills: HashMap::new(),
             seen: 0,
         };
         for layer in &src.layers {
             walk.visit(layer, 0, Some(ANYWHERE))?;
         }
-        let Walk { objects, frames, items, fills, .. } = walk;
+        let Walk { objects, frames, items, fills, isolated, mut blends, .. } = walk;
         let mut entries: Vec<(usize, Rect)> = items.iter().map(|item| item.bounds).enumerate().collect();
         let index = LayerBounds::build(&mut entries)?;
         let mut entries: Vec<(usize, Rect)> = reaches.iter().enumerate().filter_map(|(i, reach)| Some((i, (*reach)?))).collect();
         let reach_index = LayerBounds::build(&mut entries)?;
+        let blend_index = LayerBounds::build(&mut blends)?;
         let outline_checks = Cell::new(MAX_OUTLINE_CHECKS);
-        Ok(Self { roots, reaches, reads, objects, frames, items, index, reach_index, fills, outline_checks })
+        Ok(Self { roots, reaches, reads, objects, frames, items, index, isolated, blend_index, reach_index, fills, outline_checks })
     }
 
     /// The clip groups and clipping layers around object `i`, outermost first.
@@ -281,6 +307,7 @@ impl<'a> Places<'a> {
         let item = &self.items[k];
         match item.paints {
             Paints::Art => true,
+            Paints::Blend => false,
             Paints::Fill if up => !item.joins && (keeps_alpha || !Self::holds(item, g)),
             Paints::Fill => true,
             Paints::Background | Paints::Stroke => !item.joins,
@@ -297,10 +324,36 @@ impl<'a> Places<'a> {
         Ok((down, up))
     }
 
+    /// Whether the art that stays above object `i` and blends in an isolated group or layer can keep its
+    /// backdrop when `i` flattens with an object in isolated groups and layers `top`. Extends `isolates`,
+    /// those that the objects below have to be in, by the ones that `i` can't leave.
+    fn fits_blends<'b>(&'b self, i: usize, top: &[NodeId], isolates: &mut &'b [NodeId]) -> Result<bool> {
+        let Some((index, reach)) = self.blend_index.as_ref().zip(self.reaches[i]) else { return Ok(true) };
+        let object = self.objects[i];
+        let mine = &self.frames[object.frame].isolates;
+        let overlaps = |from, to| -> Result<bool> { Ok(from < to && index.first_between(from, to, reach, &|_| true)? < to) };
+        for (pos, c) in mine.iter().enumerate().rev() {
+            if overlaps(object.before, self.isolated[c].end)? {
+                let required = &mine[..=pos];
+                if !top.starts_with(required) {
+                    return Ok(false);
+                }
+                if required.len() > isolates.len() {
+                    *isolates = required;
+                }
+                break;
+            }
+        }
+        let Some(c) = top.get(common(mine, top)) else { return Ok(true) };
+        let range = &self.isolated[c];
+        Ok(!overlaps(object.before.max(range.start), range.end)?)
+    }
+
     /// The first of the most objects from the top of `g` down whose flat art fits in the place of one of
     /// them, and the topmost such object. With `stay`, only the place of the topmost object counts.
     fn scan(&self, g: &[usize], top: usize, keeps_alpha: bool, stay: bool) -> Result<(usize, usize)> {
         let last = self.objects[top];
+        let top_frame = &self.frames[last.frame];
         let span = (self.objects[g[0]].before, last.before);
         let chain = self.clips(top);
         // The objects outside each clip group and clipping layer of the topmost object, by how many of
@@ -313,11 +366,14 @@ impl<'a> Places<'a> {
             let object = self.objects[i];
             let frame = &self.frames[object.frame];
             // An object that blends with the art below it does so only in its isolated groups.
-            if frame.look != self.frames[last.frame].look || !isolates.iter().all(|c| frame.isolates.contains(c)) {
+            if frame.look != top_frame.look || !isolates.iter().all(|c| frame.isolates.contains(c)) {
                 break;
             }
             if self.reads[i] {
                 isolates = &frame.isolates;
+            }
+            if !self.fits_blends(i, &top_frame.isolates, &mut isolates)? {
+                break;
             }
             let (down, up) = self.limits(i, g, span, keeps_alpha)?;
             (low, high) = (low.max(down), high.min(up));
@@ -440,7 +496,7 @@ impl<'a> Places<'a> {
         let undrawn = |k: usize, reach: Rect| {
             let item = &self.items[k];
             let drawn = match item.paints {
-                Paints::Art => true,
+                Paints::Art | Paints::Blend => true,
                 Paints::Fill => Self::holds(item, g) || Self::holds(item, under),
                 Paints::Background | Paints::Stroke => false,
             };
