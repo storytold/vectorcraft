@@ -196,16 +196,18 @@ fn more_tiles_than_a_dictionary_holds_go_in_several_forms() {
     let id = d.insert(d.default_layer(), 0, art).unwrap();
     let opts = options(json!({"compatibility": "1.4"}));
 
-    let bytes = export(&d, &opts).unwrap();
+    // The tiles of a fill that blends are in one group and share forms there too.
+    for mode in [vectorcraft_color::BlendMode::Normal, vectorcraft_color::BlendMode::Multiply] {
+        d.node_mut(id).unwrap().appearance.fill_mut().unwrap().blend = mode;
 
-    let text = String::from_utf8_lossy(&bytes);
-    assert!(!text.contains("/PatternType 1"), "the tiles are drawn inline");
-    let forms = text.matches("/Subtype/Form").count();
-    assert!((2..=100).contains(&forms), "{forms} forms");
+        let bytes = export(&d, &opts).unwrap();
 
-    // Tiles that blend with the page one after another stay in its stream.
-    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
-    assert_eq!(export(&d, &opts).unwrap_err(), crate::export::too_many_resources(&opts.settings));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("/PatternType 1"), "{mode:?}: the tiles are drawn inline");
+        let forms = text.matches("/Subtype/Form").count();
+        assert!((2..=100).contains(&forms), "{mode:?}: {forms} forms");
+        assert_eq!(text.contains("/BM/Multiply"), mode == vectorcraft_color::BlendMode::Multiply, "{mode:?}");
+    }
 }
 
 #[test]
