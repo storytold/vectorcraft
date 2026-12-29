@@ -1587,6 +1587,8 @@ impl Scratch {
         // Each shape is found by an id of its own.
         let n = self.doc.reid(n);
         let tmp = expand_transparent_tile_images(&isolated_doc(&self.doc, vec![n]), &self.o).ok()??;
+        // The tiles can paint with copies of the patterns that the expansion added.
+        self.doc.patterns.clone_from(&tmp.patterns);
         tmp.layers.first()?.children()?.first().map(|n| (**n).clone())
     }
 }
@@ -2475,6 +2477,10 @@ fn outline_text_as(
         }
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    // A clip finds the object that replaces its clipping path by the mark.
+    if d.parent_of(from.id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.clips_by(&from)) {
+        outlines.set_clipping_path(true);
+    }
     let painted = if region { vec![] } else { vec![outlines.clone()] };
     finish(&mut outlines);
     let out = OutlinedInPlace { wrap_dropped, id: outlines.id, painted, moved: None };
@@ -4515,6 +4521,43 @@ mod tests {
             n.appearance.items[row].effects_mut()[0].visible = false;
             assert_eq!(without_transparent_strokes(&n).appearance.items.len(), 2);
         }
+    }
+
+    #[test]
+    fn expanded_tiles_keep_their_pattern_definitions() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut path = black_square(&mut d, tile);
+        for level in 1..=5 {
+            let name = format!("Level {level}");
+            let mut art = vec![Arc::new(path)];
+            if level == 5 {
+                let mut strip = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 2.0));
+                strip.opacity = 0.5;
+                art.push(Arc::new(strip));
+            }
+            d.patterns.push(PatternDef { tile, ..PatternDef::new(&name, art) });
+            path = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(pattern_paint(&name), Paint::None, 0.0));
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, path.clone()).unwrap();
+        let mut sc = Scratch::new(d, Default::default());
+
+        let expanded = sc.tiles_expanded(&path).unwrap();
+
+        let mut names = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&expanded, &mut |n| {
+            for i in &n.appearance.items {
+                if let Paint::Pattern { pattern, .. } = i.paint() {
+                    names.push(pattern.as_str());
+                }
+            }
+        });
+        assert!(!names.is_empty());
+        assert!(names.iter().all(|name| sc.doc.pattern(name).is_some()), "tile patterns: {names:?}");
     }
 
     #[test]
