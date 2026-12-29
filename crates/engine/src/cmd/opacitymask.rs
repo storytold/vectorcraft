@@ -8,9 +8,10 @@
 
 use std::collections::HashSet;
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 
 use super::maskedit::{begin, finish, mask_group, mask_parts, show_editing};
 use super::pathops::{Beside, separate};
@@ -24,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; a path of a compound path among several `ids` stands for the compound path; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask; one target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
+            "{ids?, clip?, invert?, gradient?: false} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; a path of a compound path among several `ids` stands for the compound path; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask. With gradient: true, one unmasked bitmap gets a linked white-to-black linear fill over its image frame and enters mask editing; edit it with the Gradient Tool. Other targets or an unusable image frame are refused with gradient: true. One target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
             can_make,
             make
         ),
@@ -33,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{id?|ids?} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
+            "{id?|ids? (a masked object that is hidden, locked or on a locked artboard is refused)} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
             can_change_mask,
             release
         ),
@@ -237,6 +238,7 @@ thread_local! {
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.makeOpacityMask";
+    let gradient = switch_or(p, "gradient", false, C)?;
     let d = &s.doc()?.doc;
     if d.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -261,6 +263,29 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::appearance::subject_roots(s)?,
     };
     check(&ids)?;
+    let seed = if gradient {
+        let [id] = ids.as_slice() else { return Err(bad(C, "gradient masks need one selected bitmap")) };
+        let node = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+        let NodeKind::Image(image) = &node.kind else { return Err(bad(C, "gradient masks need one selected bitmap")) };
+        if node.extras().mask.is_some() {
+            return Err(bad(C, "the bitmap already has an opacity mask"));
+        }
+        let frame_error = || bad(C, "the selected bitmap has no usable image frame");
+        let corners = node.image_corners().ok_or_else(frame_error)?;
+        vectorcraft_doc::image_quad::check_for(image, &corners).map_err(|_| frame_error())?;
+        // A projective image keeps its exact outline. Its editable paint uses the local affine
+        // approximation at the middle of the image, as for other projective gradient edits.
+        let xf = if node.is_distorted_image() { vectorcraft_doc::image_quad::nearest_affine(node).ok_or_else(frame_error)? } else { image.xf };
+        let mid = f64::from(image.height) * 0.5;
+        let mut geom = GradientGeom { start: Point::new(0.0, mid), end: Point::new(f64::from(image.width), mid), aspect: 1.0, focal: None };
+        geom.transform(xf, GradientKind::Linear);
+        if !geom.start.is_finite() || !geom.end.is_finite() || geom.start == geom.end {
+            return Err(frame_error());
+        }
+        Some((corners, geom))
+    } else {
+        None
+    };
     let art_of = |id: NodeId| match d.node(id) {
         Some(n) if n.is_layer() && (!n.visible || n.locked || n.is_template()) => vec![],
         Some(n) if n.is_layer() => n.layer_art(true).into_iter().filter(|c| editable(*c)).collect(),
@@ -308,15 +333,16 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         super::intertwine::check_joining(d, art, C)?;
         // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
         let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
-            let mask_art = match mask_id {
-                Some(m) => {
+            let mask_art = match (mask_id, seed) {
+                (Some(m), _) => {
                     // Type wraps around the masked object and not around the mask. The mask art holds its
                     // text wrap options, those of a live object it leaves among them, for Release.
                     let mask_art = super::textwrap::taken_to(d, m, None).ok_or(EngineError::NoNode(m))?.into_owned();
                     d.remove(m)?;
                     mask_art
                 }
-                None => mask_group(vec![]),
+                (None, Some((corners, geom))) => gradient_mask(d.alloc_id(), corners, geom),
+                (None, None) => mask_group(vec![]),
             };
             // Several objects are grouped so they share one mask.
             let target = if let [one] = art {
@@ -349,12 +375,25 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if layer.is_some() {
         show_editing(s, layer)?;
+        if gradient {
+            s.fill_active = true;
+        }
     }
     Ok(json!({ "id": id.0, "editing": layer.is_some() }))
 }
 
+/// A linked opacity mask over the exact image frame with an editable linear fill.
+fn gradient_mask(id: NodeId, corners: [Point; 4], geom: GradientGeom) -> Node {
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]);
+    let mut paint = GradientPaint::new(gradient);
+    paint.geom = Some(geom);
+    Node::path(id, PathData::single(SubPath::polyline(&corners, true)), Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 1.0))
+}
+
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "transparency.releaseOpacityMask";
     let ids = masked_targets(s, p)?;
+    super::edit::check_named_editable(s, p, &ids, C)?;
     let editing = s.doc()?.doc.mask_edit.is_some();
     s.edit("Release Opacity Mask", |d, sel| {
         // Leave mask editing first: its art goes back into the mask, which is released below.
@@ -371,7 +410,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             released.put(d, *id, parts)?;
         }
         released.finish(d)?;
-        super::intertwine::check_placed(d, &brought, "transparency.releaseOpacityMask")?;
+        super::intertwine::check_placed(d, &brought, C)?;
         // Copied type whose layout caches `reid` dropped has them again.
         super::typecmd::refresh_bounds_of(d, &out);
         sel.set(out);
