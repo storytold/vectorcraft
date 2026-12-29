@@ -1688,7 +1688,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
-            let neighbors = if on_canvas { neighbors } else { without_turned_edges(neighbors, &turned) };
+            let neighbors = if on_canvas { neighbors } else { without_turned_edges(neighbors, turned) };
             if !neighbors.is_empty() || on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
                 let neighbor_keys = [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE];
                 let mut q = crate::cmd::passed_on(&options, &[&["patterns", "interpolate", "drawn"][..], &neighbor_keys].concat());

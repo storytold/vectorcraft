@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use vectorcraft_doc::hit::drawn_transform;
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, Document, NodeId, NodeKind, SegmentRef, Selection};
 use vectorcraft_tools::shared::{nearest_on_edge, place_on_edge};
 
 /// The most rounds, besides one for each anchor, in which anchors follow edges that end at anchors that follow others.
