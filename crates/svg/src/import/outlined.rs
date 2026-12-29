@@ -4,6 +4,7 @@
 //!
 //! Groups with changed parts or uneven transforms keep their silhouettes, masks and filters.
 
+use super::budget::{link_target, svg_name};
 use super::css::Styles;
 use super::fx::even_space;
 use super::prepass::Edits;
@@ -22,6 +23,8 @@ struct Parts<'a, 'i> {
     by_id: HashMap<&'a str, XNode<'a, 'i>>,
     /// How often each id is named after a `#`, in an attribute or a style sheet.
     named: HashMap<&'a str, usize>,
+    /// The elements that [`warped`] finds.
+    warped: HashSet<roxmltree::NodeId>,
     styles: Styles,
 }
 
@@ -42,7 +45,8 @@ impl<'a, 'i> Parts<'a, 'i> {
                 count(n.text().unwrap_or_default());
             }
         }
-        Self { svg, by_id, named, styles: Styles::new(xml) }
+        let styles = Styles::new(xml);
+        Self { svg, by_id, named, warped: warped(xml, &styles), styles }
     }
 
     /// The element `tag` that the attribute of `n` with its name links to.
@@ -58,22 +62,19 @@ impl<'a, 'i> Parts<'a, 'i> {
         self.of(n, tag).filter(|s| alone(s) && !self.styles.declared(n).contains_key(tag))
     }
 
-    /// The text of `n` past its id, or all of it without one.
+    /// The text of `n` past its id, or all of it without one. `None` when the id is not the first
+    /// attribute, as in our files: what is before it was changed.
     fn text(&self, n: XNode<'a, 'i>) -> Option<&'a str> {
         let range = n.range();
-        self.svg.get(n.attribute_node("id").map_or(range.start, |id| id.range().end)..range.end)
+        let Some(id) = n.attribute_node("id").map(|id| id.range()) else { return self.svg.get(range) };
+        let tag = self.svg.get(range.start..id.start)?.strip_prefix('<')?;
+        (tag.trim_ascii_end() == n.tag_name().name()).then(|| self.svg.get(id.end..range.end))?
     }
 
     /// Does the text of `parts` have the mark of `g`, so that no other program changed them?
     fn as_written(&self, g: XNode, kind: &str, parts: &[XNode<'a, 'i>]) -> bool {
         let texts: Option<Vec<&str>> = parts.iter().map(|n| self.text(*n)).collect();
         texts.is_some_and(|texts| g.attribute(OUTLINED) == Some(outlined_as(kind, &texts).as_str()))
-    }
-
-    /// Is `g`, or an element around it, turned, skewed or scaled by CSS, or by an attribute in a way that
-    /// a live effect does not follow?
-    fn is_warped(&self, g: XNode<'a, 'i>) -> bool {
-        g.ancestors().any(|n| warps_blur(n) || n.is_element() && self.styles.declared(n).contains_key("transform"))
     }
 
     /// The Inner Glow of `g`: its silhouette goes, and its filter puts the glow over the art.
@@ -142,7 +143,7 @@ pub(super) fn reopen<'a>(svg: &'a str, xml: &'a roxmltree::Document, edits: &mut
         // the stroked art.
         let filtered = g.has_attribute("filter") || parts.styles.declared(g).contains_key("filter");
         let made = match mark.split(' ').next() {
-            _ if stretched || filtered || parts.is_warped(g) => None,
+            _ if stretched || filtered || parts.warped.contains(&g.id()) => None,
             Some(GLOW) => parts.glow(g),
             Some(FEATHER) => parts.feather(g),
             _ => None,
@@ -157,6 +158,32 @@ pub(super) fn reopen<'a>(svg: &'a str, xml: &'a roxmltree::Document, edits: &mut
         }
     }
     kept
+}
+
+/// The elements of `xml` that are turned, skewed or scaled by CSS, or by an attribute in a way that a live
+/// effect does not follow, with all that is in them and all that a `<use>` among them shows.
+fn warped(xml: &roxmltree::Document, styles: &Styles) -> HashSet<roxmltree::NodeId> {
+    let mut ids = HashMap::new();
+    for n in xml.descendants() {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(n);
+        }
+    }
+    // Most elements have no CSS to look up, which would be kept for each of them.
+    let has_css = |n: &XNode| styles.has_rules() || n.has_attribute("style");
+    let warps = |n: &XNode| n.is_element() && (warps_blur(*n) || has_css(n) && styles.declared(*n).contains_key("transform"));
+    let mut todo: Vec<XNode> = xml.descendants().filter(warps).collect();
+    let mut found = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !found.insert(n.id()) {
+            continue;
+        }
+        todo.extend(elements(n));
+        if svg_name(n) == Some("use") {
+            todo.extend(link_target(n, &ids));
+        }
+    }
+    found
 }
 
 /// Can `xml` scale an image in it unevenly or skew it? CSS transforms count wherever they are.

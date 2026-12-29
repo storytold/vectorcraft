@@ -1604,8 +1604,8 @@ impl Writer<'_> {
                     sd(*blur),
                     flood(color, *opacity)
                 ),
-                RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
-                    inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref())
+                RasterFx::InnerGlow { mode, opacity, blur, color, center } => {
+                    inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref(), *mode)
                 }
                 RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
                 RasterFx::Feather { radius, .. } => {
@@ -1615,7 +1615,8 @@ impl Writer<'_> {
                 RasterFx::GaussianBlur { radius, linear } => blur_filter(*radius, *linear),
                 RasterFx::Pixel(_) | RasterFx::Rasterize(_) => continue,
             };
-            // Filters composite normally: a shadow's or glow's other blend mode is recorded for import.
+            // A shadow's or glow's other blend mode is recorded for import. The filter of a shadow or an Outer
+            // Glow composites normally, as what it would blend with is below the object.
             let mode = match f {
                 RasterFx::DropShadow { mode, .. } | RasterFx::OuterGlow { mode, .. } | RasterFx::InnerGlow { mode, .. }
                     if *mode != BlendMode::Normal =>
@@ -2020,12 +2021,15 @@ pub(super) fn wide_feather_filter(radius: f64) -> String {
 
 /// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
 /// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
-/// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
-/// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too: one
+/// made of several box blurs loses what the first of them moves past that edge.
 pub(super) fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
     use vectorcraft_effects::RasterFx;
+    use vectorcraft_effects::pixel::WIDE_FEATHER_BLUR;
     match f {
         RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
+        // Three standard deviations, as for the others.
+        RasterFx::Feather { radius, wide: true } => 3.0 * WIDE_FEATHER_BLUR * radius,
         _ => 0.0,
     }
 }

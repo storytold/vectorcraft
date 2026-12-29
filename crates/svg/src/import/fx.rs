@@ -20,8 +20,8 @@ use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Effect};
 
-/// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
-/// (filters composite normally; the mode comes back on import).
+/// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal. The mode
+/// comes back on import. A shadow or an Outer Glow lies under the art, and its filter composites normally.
 pub(crate) const BLEND: &str = "data-vc-blend";
 
 /// Attribute our export writes on an Inner Glow filter to record its silhouette's alpha gain.
@@ -716,9 +716,15 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool, glow_gain
 
 /// Evaluate one filter's primitives, `k` the scale from its user space to the document, `even`
 /// when that scale is the same in every direction ([`even_space`]), blurs read as `blurs` says.
-/// `glow_gain` is the recorded gain for this filter. Returns `None` when a primitive does
+/// `recorded` holds the values recorded for this filter. Returns `None` when a primitive does
 /// something the effects cannot represent.
-fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) -> Option<V> {
+fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, recorded: Option<&FilterMetadata>) -> Option<V> {
+    let glow_gain = recorded.and_then(|m| m.glow_gain);
+    // An Inner Glow blends with the art as our export wrote it, and gets its mode from the record.
+    let glow_blends = |mode, over: &V, under: &V| {
+        matches!((over, under), (V::Paint { clipped: true, .. }, V::Graphic))
+            && recorded.and_then(|m| m.blend.as_deref()) == Some(crate::css::blend_css(super::convert::blend(mode)))
+    };
     let mut results: HashMap<&str, V> = HashMap::new();
     let mut last = V::Graphic;
     for (index, p) in f.primitives().iter().enumerate() {
@@ -743,7 +749,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs, glow_gain: Option<f32>) ->
                     a
                 } else if transparent(&a) {
                     b_in
-                } else if b.mode() == usvg::BlendMode::Normal {
+                } else if b.mode() == usvg::BlendMode::Normal || glow_blends(b.mode(), &a, &b_in) {
                     V::stack(b_in.layers().into_iter().chain(a.layers()).collect())?
                 } else {
                     return None;
@@ -839,9 +845,8 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, blur
         }
         let recorded = metadata.of(f);
         let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
-        let glow_gain = recorded.and_then(|m| m.glow_gain);
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
-        let (id, params) = match eval(f, k, even, blurs, glow_gain)? {
+        let (id, params) = match eval(f, k, even, blurs, recorded)? {
             V::Graphic => continue,
             // SVG blurs in linear light unless the filter asks for sRGB (`color-interpolation-filters`).
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": radius(sd)?, "linear": true })),
