@@ -2475,6 +2475,10 @@ fn outline_text_as(
         }
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    // A clip finds the object that replaces its clipping path by the mark.
+    if d.parent_of(from.id).and_then(|parent| d.node(parent)).is_some_and(|parent| parent.clips_by(&from)) {
+        outlines.set_clipping_path(true);
+    }
     let painted = if region { vec![] } else { vec![outlines.clone()] };
     finish(&mut outlines);
     let out = OutlinedInPlace { wrap_dropped, id: outlines.id, painted, moved: None };

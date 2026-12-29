@@ -1387,6 +1387,20 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
     Ok(Some(dropped))
 }
 
+/// Mark object `id` and each object around it that is the clipping path of its clip by its place alone
+/// ([`Node::set_clipping_path`]). The outlines that take the place of a clipping path take its mark, and
+/// an edit releases a clip whose clipping path is replaced by an object without one.
+fn mark_clipping_paths_around(d: &mut Document, id: NodeId) {
+    let around = d.ancestry(id).unwrap_or_default();
+    let unmarked = |holder: NodeId, path: NodeId| d.node(holder).zip(d.node(path)).is_some_and(|(h, p)| !p.is_clipping_path() && h.clips_by(p));
+    let paths: Vec<NodeId> = around.iter().zip(around.iter().skip(1)).filter(|(h, p)| unmarked(**h, **p)).map(|(_, p)| *p).collect();
+    for path in paths {
+        if let Some(n) = d.node_mut(path) {
+            n.set_clipping_path(true);
+        }
+    }
+}
+
 /// Outline text in one undo step and keep other roots selected.
 /// Return the outline IDs and whether any Repeater boundary paint or parts were omitted.
 fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
@@ -1415,6 +1429,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
         let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, mut preserved_runs)) = queue.pop_front() {
             queued.remove(&tid);
+            mark_clipping_paths_around(d, tid);
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
             let mut n = n.clone();
@@ -1467,7 +1482,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) 
             if let Some(parts) = parts {
                 let mut runs = separated_clip_runs(d, &n, parts.id, preserve_runs, reshaped && !on_plane);
                 clip_unpainted(d, &n, parts.id, reshaped, on_plane)?;
-                // Type in a clip built without marks has none for its region to take.
+                // The region is the clipping path in place of the type.
                 d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))?.set_clipping_path(true);
                 // Type goes on clipping with its wrap options, which its outlines take below.
                 let clips_as_type = d.node(parts.id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
