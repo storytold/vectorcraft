@@ -36,6 +36,7 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
 /// any omitted draft. `file.place` lists import and placement warnings. `library.use` lists placement
 /// warnings, including when saved wrap shapes are kept.
+/// Deleting a library or its items warns when the file of a linked graphic stays.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
     if matches!(
@@ -51,8 +52,10 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newProfiles.applyDefaults"
             | "file.place"
             | "file.revert"
+            | "library.delete"
             | "library.editGraphic"
             | "library.editText"
+            | "library.removeItem"
             | "library.use"
             | "links.embed"
             | "links.relink"

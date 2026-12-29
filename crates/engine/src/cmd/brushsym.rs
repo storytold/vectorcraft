@@ -45,7 +45,7 @@ mod symbolism;
 mod symbols;
 mod variants;
 
-pub(crate) use variants::{derive_variants, drop_unused_variants, refresh_symbol_variants};
+pub(crate) use variants::{derive_variants, drop_unused_variants, placed_symbols, refresh_symbol_variants};
 
 pub(crate) use brushes::{apply_brush, brush_stroke, frame_marker, referenced_brush_names};
 use brushes::{
@@ -61,8 +61,8 @@ use symbolism::symbol_set_density;
 pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, expand_instances_under, expandable_instances, instance_in_place, instances_fit,
-    natural_size, normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol,
+    DEFAULT_SPRAY_DENSITY, InstanceClip, Placement, SYMBOL_SET, art_symbols, expand_instances_under, expandable_instances, instance_in_place,
+    instances_fit, natural_size, normalize, place_xf, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol,
     unreferenced_symbol_name,
 };
 use symbols::{
