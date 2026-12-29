@@ -440,7 +440,7 @@ pub(super) fn tiff_layer_transparency(
     }
     let header = Header { version: source.version, reserved: [0; 6], channels: 3, height, width, depth: 8, color_mode: ColorMode::Rgb };
     let file = source.into_psd(header, Vec::new(), ImageData::new(Compression::Raw, Vec::new()));
-    let layer = file.layer(0)?.rgba8().ok()?;
+    let layer = file.layer(0)?.rgba8_within(allowance.saturating_sub(used)).ok()?;
     let pixels = image::RgbaImage::from_raw(layer.width, layer.height, layer.data)?;
     let mut rgba = image::RgbaImage::new(width, height);
     image::imageops::replace(&mut rgba, &pixels, i64::from(layer.left), i64::from(layer.top));
