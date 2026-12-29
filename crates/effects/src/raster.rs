@@ -2090,28 +2090,24 @@ impl LaterGroups {
     /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
     /// members will still go through.
     pub(crate) fn enter(owner: &Node) -> Self {
-        Self::enter_effects(&owner.appearance.effects, owner.id.0)
+        let effects = &owner.appearance.effects;
+        Self::enter_outlined(effects, owner.id.0, effects, crate::reshape::OutlinedMembers::enter_node(owner))
     }
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
-        Self::enter_reshaping(effects, seed, effects)
+        Self::enter_outlined(effects, seed, effects, crate::reshape::OutlinedMembers::enter(effects))
     }
 
     /// [`Self::enter_effects`], with the art of symbol instances reshaped as `reshaping` does
     /// ([`crate::reshape::ReshapedInstances`]).
-    fn enter_reshaping(effects: &[Effect], seed: u64, reshaping: &[Effect]) -> Self {
+    fn enter_outlined(effects: &[Effect], seed: u64, reshaping: &[Effect], outlined: crate::reshape::OutlinedMembers) -> Self {
         let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
         LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups {
-            was,
-            offset,
-            _outlined: crate::reshape::OutlinedMembers::enter(effects),
-            _instances: crate::reshape::ReshapedInstances::enter(reshaping),
-        }
+        LaterGroups { was, offset, _outlined: outlined, _instances: crate::reshape::ReshapedInstances::enter(reshaping) }
     }
 
     /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order. They run
@@ -2119,7 +2115,7 @@ impl LaterGroups {
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
         let counted = |e: &&Effect| matches!(&*e.id, "distort.transform" | "path.offsetPath" | "path.outlineStroke");
         let counted: Vec<Effect> = fx.iter().copied().filter(counted).cloned().collect();
-        Self::enter_reshaping(&counted, seed, &[])
+        Self::enter_outlined(&counted, seed, &[], crate::reshape::OutlinedMembers::enter(&counted))
     }
 
     /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
