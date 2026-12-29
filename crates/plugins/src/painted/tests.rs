@@ -353,15 +353,20 @@ fn gradient_settings_out_of_range_are_taken_as_given() {
     let unused = read(&json!([of_kind(contour(-1.0), "Linear")])).unwrap();
     let Some([Paint::Gradient(g)]) = unused[0].fills.as_deref() else { panic!("one gradient") };
     assert_eq!(g.contour, None);
-    for (fill, at) in [
-        (json!(conic(0.001)), "geom.aspect"),
-        (json!(conic(-0.002)), "geom.aspect"),
-        (json!(conic(1e100)), "geom.aspect"),
-        (radial, "geom.aspect"),
-        (json!(contour(-1.0)), "contour.distance"),
+    // Only a conic gradient's error names the range of a mirrored one.
+    let (least, most) = GradientGeom::ASPECT_RANGE.into_inner();
+    let one_range = format!("`aspect` must be from {least} to {most}");
+    let both_ranges = format!("{one_range}, or from -{most} to -{least}");
+    for (fill, at, why) in [
+        (json!(conic(0.001)), "geom.aspect", both_ranges.as_str()),
+        (json!(conic(-0.002)), "geom.aspect", &both_ranges),
+        (json!(conic(1e100)), "geom.aspect", &both_ranges),
+        (radial, "geom.aspect", &one_range),
+        (json!(contour(-1.0)), "contour.distance", "`distance` must be above 0"),
     ] {
         let e = read(&json!([fill])).unwrap_err().to_string();
-        assert!(e.contains(&format!("objects[0].fills[0].{at}:")), "{at}: {e}");
+        assert!(e.contains(&format!("objects[0].fills[0].{at}: {why}")), "{at}: {e}");
+        assert_eq!(e.contains("or from -"), why == both_ranges, "{at}: {e}");
     }
 }
 

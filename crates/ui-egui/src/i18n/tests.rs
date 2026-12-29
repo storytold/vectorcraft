@@ -1,5 +1,6 @@
 use super::*;
 
+mod placeholders;
 mod warnings;
 
 const ZH: fn() -> Lang = || lang("zh-hant");
@@ -3252,8 +3253,21 @@ const LATER_MESSAGE_VARIANTS: &[(&str, usize)] = &[("Disabled", 1)];
 /// Messages that are signals, not text for people, the name of a plug-in export that an error
 /// message holds (`vc_manifest points outside memory`), the steps of the path to a script
 /// result's part that an error message holds (`vc.run: the result{place} is too large for a script`),
-/// and labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`).
-const NOT_MESSAGES: &[&str] = &["quit", "cancelled", "vc_manifest", "[{i}]{place}", ".{k}{place}", "{name}: {family}", "{file}{folder}"];
+/// labels made of names alone (`panels/retype.rs`, `dialogs/plugin_archive.rs`), a mark the engine reads and takes
+/// off again (`cmd/plugin.rs`), and a font error that gets the name it is about on the line after it, whose first line
+/// is translated by itself (`font_collection.rs`, `font_import/several.rs`).
+const NOT_MESSAGES: &[&str] = &[
+    "quit",
+    "cancelled",
+    "vc_manifest",
+    "[{i}]{place}",
+    ".{k}{place}",
+    "{name}: {family}",
+    "{file}{folder}",
+    "{FOLDER_DENIAL_MARK}{reason}",
+    "{error}{separator}{}",
+    "{error}{separator}{name}",
+];
 
 /// Every status and error message literal in [`MESSAGE_CRATES`] and every tool's status
 /// ([`tool_statuses`]), test modules aside, as catalog templates: `{}` becomes `{_1}`, `{_2}` …

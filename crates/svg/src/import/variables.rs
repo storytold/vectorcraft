@@ -498,8 +498,28 @@ impl<'a> Uses<'a> {
     }
 }
 
-/// The names `names`, each once, for a warning.
-fn listed(names: impl Iterator<Item = String>) -> Option<String> {
+/// The warning for the variables `names`, which have no usable value.
+fn left_out_warning(names: impl Iterator<Item = String>) -> Option<String> {
+    let (names, more) = listed(names)?;
+    Some(if more {
+        format!("CSS variables without a usable value were left out: {names} and others")
+    } else {
+        format!("CSS variables without a usable value were left out: {names}")
+    })
+}
+
+/// The warning for the variables `names`, which a `<use>` or an element around it sets without effect.
+fn unchanged_use_warning(names: impl Iterator<Item = String>) -> Option<String> {
+    let (names, more) = listed(names)?;
+    Some(if more {
+        format!("CSS variables set on or around a <use> don't change what it shows: {names} and others")
+    } else {
+        format!("CSS variables set on or around a <use> don't change what it shows: {names}")
+    })
+}
+
+/// The first [`NAMED`] of `names`, each once, for a warning, and whether there are more. `None` without a name.
+fn listed(names: impl Iterator<Item = String>) -> Option<(String, bool)> {
     let mut each: Vec<String> = vec![];
     for name in names {
         let name = name.chars().take(NAME_LEN).collect();
@@ -510,9 +530,9 @@ fn listed(names: impl Iterator<Item = String>) -> Option<String> {
             break;
         }
     }
-    let more = if each.len() > NAMED { " and others" } else { "" };
+    let more = each.len() > NAMED;
     each.truncate(NAMED);
-    (!each.is_empty()).then(|| format!("{}{more}", each.join(", ")))
+    (!each.is_empty()).then(|| (each.join(", "), more))
 }
 
 /// An element the walk is in.
@@ -857,12 +877,8 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
     if walk.inherits_color && css.declared(root).get("color").is_none_or(|v| is_unset(v)) && written.attribute("color").is_none_or(is_unset) {
         edits.set(into, written, "color", "black");
     }
-    if let Some(names) = listed(walk.missing.into_iter()) {
-        warnings.push(format!("CSS variables without a usable value were left out: {names}"));
-    }
-    if let Some(names) = listed(walk.uses.changed()) {
-        warnings.push(format!("CSS variables set on or around a <use> don't change what it shows: {names}"));
-    }
+    warnings.extend(left_out_warning(walk.missing.into_iter()));
+    warnings.extend(unchanged_use_warning(walk.uses.changed()));
     if edits.conflict() {
         // The values were written all the same, some with the rest of the `style` they are in.
         let values = (most_added - walk.scope.room).max(edits.bytes());
