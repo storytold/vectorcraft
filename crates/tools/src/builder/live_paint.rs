@@ -573,12 +573,12 @@ impl LivePaintBucketTool {
         }
         let point = json!([p.x, p.y]);
         let paint = self.paints(mods.shift);
+        let tolerance = super::line_tolerance(cx);
         if matches!(paint, LpPaint::Strokes | LpPaint::Both)
-            && let Some((g, Some(e))) =
-                lp_part_at(cx.doc, p, cx.tol(4.0), true, &lp_paintable(cx), &|id| crate::in_isolation(cx.doc, cx.isolation, id))
+            && let Some((g, Some(e))) = lp_part_at(cx.doc, p, tolerance, true, &lp_paintable(cx), &|id| crate::in_isolation(cx.doc, cx.isolation, id))
             && crate::direct::in_scope(cx.doc, cx.isolation, e.id)
         {
-            let mut v = json!({ "group": g.0, "point": point, "tolerance": super::line_tolerance(cx), "scope": scope });
+            let mut v = json!({ "group": g.0, "point": point, "tolerance": tolerance, "scope": scope });
             let like = self.before(cx, e.id, clicks, lp_stroke_paint(e));
             if clicks == 2
                 && let Some(group) = cx.doc.node(g)
@@ -649,7 +649,9 @@ impl LivePaintBucketTool {
             LpPaint::Strokes => (false, true),
             LpPaint::Both => (true, true),
         };
-        let parts = lp_face_and_edge(cx.doc, p, cx.tol(4.0), wants_edge, &lp_paintable(cx), &|id| crate::in_isolation(cx.doc, cx.isolation, id));
+        let parts = lp_face_and_edge(cx.doc, p, super::line_tolerance(cx), wants_edge, &lp_paintable(cx), &|id| {
+            crate::in_isolation(cx.doc, cx.isolation, id)
+        });
         let (face, edge) = parts.map_or((None, None), |parts| (parts.face, parts.edge));
         let in_scope = |n: &&Arc<Node>| crate::direct::in_scope(cx.doc, cx.isolation, n.id);
         (wants_face, face.filter(in_scope), edge.filter(in_scope))
@@ -748,14 +750,14 @@ impl Tool for LivePaintBucketTool {
                 }
                 let point = json!([p.x, p.y]);
                 let paint = self.paints(ev.mods.shift);
+                let tolerance = super::line_tolerance(cx);
                 if matches!(paint, LpPaint::Strokes | LpPaint::Both)
                     && let Some((g, Some(e))) =
-                        lp_part_at(cx.doc, p, cx.tol(4.0), true, &lp_paintable(cx), &|id| crate::in_isolation(cx.doc, cx.isolation, id))
+                        lp_part_at(cx.doc, p, tolerance, true, &lp_paintable(cx), &|id| crate::in_isolation(cx.doc, cx.isolation, id))
                     && crate::direct::in_scope(cx.doc, cx.isolation, e.id)
                 {
                     self.note_part(e, true, p);
                     self.drag_from = cx.doc.node(g).map_or(LpDragFrom::None, |n| LpDragFrom::Edges(Arc::new(n.clone())));
-                    let tolerance = super::line_tolerance(cx);
                     return self.begin_fill("livePaint.strokeEdge", json!({ "group": g.0, "point": point, "tolerance": tolerance }), p);
                 }
                 if !matches!(paint, LpPaint::Fills | LpPaint::Both) {

@@ -381,7 +381,7 @@ impl ShapeBuilderTool {
             return None;
         }
         self.cache.get(cx, self.opts.open_filled_as_closed);
-        self.cache.map.stroke_at(&self.cache.outlines, p, cx.tol(LINE_TOL_PX)).map(|(_, run)| run)
+        self.cache.map.stroke_at(&self.cache.outlines, p, line_tolerance(cx)).map(|(_, run)| run)
     }
 
     /// What the pointer at `p` is over: a stroke a click would split, else what a gesture there
@@ -428,7 +428,7 @@ impl ShapeBuilderTool {
     }
 
     fn line_tol(cx: &ToolContext, alt: bool) -> Option<f64> {
-        alt.then(|| cx.tol(LINE_TOL_PX))
+        alt.then(|| line_tolerance(cx))
     }
 
     /// Starts computing the merge `params` describe on another thread when the map of the

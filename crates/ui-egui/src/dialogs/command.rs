@@ -68,6 +68,8 @@ struct Open {
     label: String,
     /// The values the dialog opened with: they give each row its kind and its first value.
     opening: Map<String, Value>,
+    /// Type on a Path Options: the spacing read from the selection when it falls outside the command's range.
+    selected_spacing: Option<f64>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
     fixed: Map<String, Value>,
     /// The file access of the caller that sent the fixed parameters, which can name a file: the command keeps to it
@@ -144,7 +146,23 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 /// restore count and default to the active document. Repeater geometry save dialogs also record the document's
 /// rollback count. Repeat Options always edits the selected repeats (it refuses `__params`) and also records its
 /// targets and repeat kinds for Preview and OK.
-pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
+pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, params: Map<String, Value>) -> Result<Value, String> {
+    open_with_spacing(app, command, label, params, None)
+}
+
+/// Opens Type on a Path Options with the values queried from the selection.
+pub(crate) fn open_path_options(app: &mut VectorcraftApp, label: &str, params: Map<String, Value>) -> Result<Value, String> {
+    let spacing = params.get("spacing").and_then(Value::as_f64).filter(|v| !(-1000.0..=1000.0).contains(v));
+    open_with_spacing(app, "type.pathOptions", label, params, spacing)
+}
+
+fn open_with_spacing(
+    app: &mut VectorcraftApp,
+    command: &str,
+    label: &str,
+    mut params: Map<String, Value>,
+    selected_spacing: Option<f64>,
+) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
@@ -221,6 +239,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
+        selected_spacing,
         fixed,
         fixed_scope,
         linked,
@@ -1003,9 +1022,7 @@ fn first_selected_previews(app: &VectorcraftApp) -> bool {
 /// The parameters the command runs with: the dialog's values and the fixed ones.
 fn call(open: &Open, mut params: Map<String, Value>) -> Value {
     // Keep each object's spacing when the field still shows an out-of-range opening value.
-    if open.command == "type.pathOptions"
-        && let Some(spacing) = open.opening.get("spacing").and_then(Value::as_f64)
-        && !(-1000.0..=1000.0).contains(&spacing)
+    if let Some(spacing) = open.selected_spacing
         && params.get("spacing").and_then(Value::as_f64) == Some(spacing)
     {
         params.remove("spacing");
@@ -1330,6 +1347,29 @@ mod tests {
         assert!(app.command_dialog.open.is_none());
         assert_eq!(repeat_value(&app, "rows"), Some(json!(2)));
         assert_eq!(cols(&app), 500);
+    }
+
+    #[test]
+    fn path_options_refuses_spacing_outside_the_range_from_the_caller() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let id = vectorcraft_doc::NodeId(text["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        text.path_spacing = 1500.0;
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("ui.paramDialog", json!({"command": "type.pathOptions", "params": {"spacing": 1500, "effect": "skew"}})).unwrap();
+        let dialog = id_of(&app);
+
+        answer_ok(&mut app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("`spacing` must be from -1000 to 1000, not 1500")
+        ));
+        assert_eq!(app.session.doc().unwrap().doc, before);
     }
 
     /// With a Radial repeat selected before an older Grid repeat, Repeat Options shows the Radial repeat's fields

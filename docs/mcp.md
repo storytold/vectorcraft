@@ -5635,8 +5635,9 @@ These commands refuse a number outside the range that their params text gives wi
 `edit.colors.overprintBlack`; `radius` and `scale` in `symbol.spray`; `radius` and `intensity` in `symbol.adjust`;
 `spacing` in `type.pathOptions` and `artboard.rearrange`; and `thumbnailSize` in `document.pdfInfo`. For a numeric count
 (`sides`, `points`, `segments`, grid-repeat `rows` and `cols`, or grid dividers) that is fractional or negative, the message
-is like `` `sides` must be a whole number of at least 0, not 2.5 ``. A saved step plays with the nearest end for a number
-outside the range. Saved grid-repeat counts are truncated before applying the range.
+is like `` `sides` must be a whole number of at least 0, not 2.5 ``. During playback, a number outside the range uses
+the nearest end if it passes the other checks. Fractional or negative counts for shapes and grid dividers are still refused.
+Only grid-repeat counts are cut to a whole number before applying the range during playback.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;

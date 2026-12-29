@@ -1564,6 +1564,7 @@ fn a_number_outside_its_range_is_refused() {
         ("addon.contour.set", json!({"offset": 5, "miterLimit": 501}), "`miterLimit` must be from 1 to 500, not 501"),
         ("object.path.simplify", json!({"cornerAngle": 181}), "`cornerAngle` must be from 0 to 180, not 181"),
         ("shapeBuilder.merge", json!({"points": [[50, 50]], "erase": true, "tolerance": -1}), "`tolerance` must be from 0 to 1000, not -1"),
+        ("shapeBuilder.merge", json!({"points": [[50, 50]], "tolerance": 1001}), "`tolerance` must be from 0 to 1000, not 1001"),
         ("livePaint.strokeEdge", json!({"group": id, "point": [50, 0], "tolerance": 1001}), "`tolerance` must be from 0 to 1000, not 1001"),
         ("edit.colors.adjustBalance", json!({"r": 200}), "`r` must be from -100 to 100, not 200"),
         ("edit.colors.overprintBlack", json!({"percentage": 101}), "`percentage` must be from 0 to 100, not 101"),
@@ -1582,6 +1583,17 @@ fn a_number_outside_its_range_is_refused() {
     for sides in [3, 1000] {
         s.execute("shape.polygon", &polygon(sides)).unwrap();
     }
+}
+
+#[test]
+fn resetting_an_envelope_with_warp_refuses_distortion_outside_its_range() {
+    let (mut s, id) = square();
+    s.execute("object.envelope.makeWithWarp", &json!({"ids": [id]})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    let r = s.execute("object.envelope.resetWithWarp", &json!({"verticalDistortion": 101}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`verticalDistortion` must be from -100 to 100, not 101"), "{r:?}");
+    assert_eq!(state(&s), before);
 }
 
 #[test]

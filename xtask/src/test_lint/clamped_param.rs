@@ -146,7 +146,7 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
     let (from, to) = unborrowed(m, argument);
     let bar = if m[from..to].starts_with(b"move ") { skip_ws(m, from + "move ".len()) } else { from };
     let end = (m.get(bar) == Some(&b'|')).then(|| closure_params_end(m, bar, to))??;
-    let name = m[bar + 1..end].trim_ascii();
+    let name = m[bar + 1..end].split(|&c| c == b':').next()?.trim_ascii();
     if name.is_empty() || !name.iter().all(|&c| is_ident(c)) {
         return None;
     }
@@ -204,6 +204,7 @@ mod tests {
             "    let k = ((f64_req(p, \"k\", C)? - 1.0) * 2.0).clamp(0.0, 1.0);",
             "    let miter = number_given(p, \"miterLimit\", C)?.unwrap_or(4.0).clamp(1.0, 500.0);",
             "    let weight = p.get(\"weight\").and_then(Value::as_f64).map(|w| w.clamp(0.0, 1000.0));",
+            "    let k = p.get(\"k\").and_then(Value::as_f64).map(|v: f64| v.clamp(0.0, 1.0));",
             "    let rows = p.get(\"rows\").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));",
             "    let k = number_given(p, \"k\", C)?.map(|k| retain::<f64>(k.clamp(0.0, 1.0)) == k);",
             "    let k = (number_or(p, \"k\", 1.0, C)? as f32).clamp(0.0, 1.0);",

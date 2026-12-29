@@ -59,7 +59,7 @@ pub fn number_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &st
 
 /// `v`, which a command was given for `key`, or an error when it is outside `lo` to `hi`: "`{key}`
 /// must be from {lo} to {hi}, not {v}". While a saved step plays, the nearest end is used, as when
-/// the step was recorded. The lower bound `lo` must be at most `hi`.
+/// the step was recorded. NaN is refused even while a saved step plays. The lower bound `lo` must be at most `hi`.
 pub fn in_range(v: f64, key: &str, (lo, hi): (f64, f64), cmd: &str) -> Result<f64> {
     if (lo..=hi).contains(&v) {
         Ok(v)

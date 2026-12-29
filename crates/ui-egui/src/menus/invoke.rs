@@ -416,7 +416,15 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
                         o.insert("__rowGutterLinked".into(), g);
                     }
                 }
-                run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                if id == "type.pathOptions"
+                    && let Value::Object(fields) = fields
+                {
+                    if let Err(e) = crate::dialogs::command::open_path_options(app, label, fields) {
+                        app.status(e);
+                    }
+                } else {
+                    run_or_report(app, "ui.paramDialog", json!({"command": id, "label": label, "params": fields}));
+                }
             }
             Err(e) => app.status(e.to_string()),
         }
