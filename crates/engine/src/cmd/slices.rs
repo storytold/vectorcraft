@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Slice"],
             None,
-            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); in isolation mode a layer that is not inside the isolated layer is not targeted, and only its art inside the isolated layer is selected (none with a group isolated) → {ids}",
+            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects are not selected; in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
             slices_targeted,
             release
         ),
@@ -382,19 +382,19 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// Select the released objects `ids`: a layer released alone is targeted, and one released with
-/// others has its editable art selected. With a group or layer isolated, a layer outside it is not
-/// targeted and none of its art outside it is selected.
+/// others has its art selected. Hidden and locked objects are left out. In isolation mode a layer
+/// that is not inside the isolated object is not targeted, and what the isolation leaves out, the
+/// isolated group itself included, is not selected.
 fn select_released(d: &Document, sel: &mut vectorcraft_doc::Selection, isolation: Option<NodeId>, ids: &[NodeId]) {
     let is_layer = |id: NodeId| d.node(id).is_some_and(Node::is_layer);
-    let inside = |id: NodeId| super::layer::in_isolation(d, isolation, id);
     match ids {
-        [id] if is_layer(*id) && d.is_editable(*id) && inside(*id) => {
+        [id] if is_layer(*id) && d.is_editable(*id) && super::layer::in_isolation(d, isolation, *id) => {
             sel.set_target(d, *id);
             sel.deselect_on_locked_artboards(d);
         }
         _ => {
-            let released = |id: &NodeId| if is_layer(*id) { layer_art(d, *id).into_iter().filter(|a| inside(*a)).collect() } else { vec![*id] };
-            sel.set(ids.iter().flat_map(released));
+            let released = |id: &NodeId| if is_layer(*id) { layer_art(d, *id) } else { vec![*id] };
+            sel.set(ids.iter().flat_map(released).filter(|id| super::select::is_selectable_on_any_artboard(d, isolation, *id)));
         }
     }
 }

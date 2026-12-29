@@ -1068,8 +1068,9 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
     let show_count = app.session.prefs.show_selection_count_in_control_bar;
+    let rules = crate::theme::panel_rules(&app.session.prefs);
     let Some(st) = app.session.active() else {
-        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), crate::i18n::current())));
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), rules, crate::i18n::current())));
     };
     let session = &app.session;
     let tool = session.tool_id();
@@ -1110,7 +1111,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         "control-slot",
         (
             (st.uid, st.revision, st.reverts),
-            (placement, groups.clone(), show_count, ctx.input(|input| input.modifiers)),
+            (placement, groups.clone(), show_count, rules, ctx.input(|input| input.modifiers)),
             (tool, inputs::tool_options(app, ctx), session.select_similar, session.prefs.interpolate_control_points),
             inputs::editing(app, ctx),
             inputs::alignment(app),
@@ -1152,7 +1153,8 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
     // takes no bar to put them on; chrome-w10 draws them as members.
-    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).rules(rules).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
     if floating {
         bar = bar.surface(SurfaceKind::Floating);
     }
