@@ -429,7 +429,7 @@ pub(crate) fn updated_status(n: usize) -> String {
 /// Update Link for images and placed documents `ids`: the status bar says how many were read again. Their
 /// files are read off the UI thread ([`crate::placing::update`]), except in the browser.
 pub(crate) fn update(app: &mut VectorcraftApp, ids: Vec<u64>) {
-    let done = crate::placing::update(app, json!({ "ids": ids }), |app, p| {
+    let done = crate::placing::update(app, json!({ "ids": ids }), false, |app, p| {
         let r = app.run("links.update", p);
         report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
         Ok(())
@@ -439,8 +439,9 @@ pub(crate) fn update(app: &mut VectorcraftApp, ids: Vec<u64>) {
 
 /// `links.update` with `p` from a menu, a shortcut, a toolbar, Production Preflight or the question about
 /// modified links: Update Link without the count. The command shows what it warns of in the status bar.
+/// Without a warning, a message with notes that the status bar showed, such as an open's, shows again.
 pub(crate) fn update_from_menu(app: &mut VectorcraftApp, p: Value) -> Result<(), String> {
-    crate::placing::update(app, p, |app, p| app.run("links.update", p).map(drop))
+    crate::placing::update(app, p, true, |app, p| app.run("links.update", p).map(drop))
 }
 
 /// Runs `links.embed` or `links.update` with `p` from a menu, a shortcut or a toolbar, which read their

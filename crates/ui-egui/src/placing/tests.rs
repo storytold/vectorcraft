@@ -600,6 +600,53 @@ fn an_update_stopped_while_its_file_is_read_changes_nothing() {
     assert_eq!(pixel_width(&app, id), 30);
 }
 
+/// The notes an open left in the status bar show again after OK of the question about modified links: once
+/// the image is updated, when it was deleted meanwhile, and when the read is canceled. A failure shows
+/// instead of them.
+#[test]
+fn the_open_notes_show_again_after_the_question_about_modified_links() {
+    type End = fn(&mut VectorcraftApp, u64);
+    let ends: [(&str, End, bool, u32); _] = [
+        ("updated", |app, _| placed(app), true, 30),
+        (
+            "deleted",
+            |app, id| {
+                app.run("edit.clear", json!({"ids": [id]})).unwrap();
+                settled(app);
+                app.run("edit.undo", json!({})).unwrap();
+            },
+            true,
+            20,
+        ),
+        ("canceled", |app, _| assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1), true, 20),
+        (
+            "failed",
+            |app, _| {
+                app.placing.pending[0].ready = Some(Err("no such file".into()));
+                poll(app);
+            },
+            false,
+            20,
+        ),
+    ];
+    for (what, end, shown_again, width) in ends {
+        let (mut app, id, _) = updating_app(&format!("update-notes-{what}"), true);
+        crate::io::show_opened(&mut app, None, vec!["a note".into(), "another note".into()]);
+        let opened = (app.ui.status.clone(), app.ui.status_notes.clone());
+        assert_eq!(opened.1.as_ref().map(|(_, notes)| notes.len()), Some(2), "{what}: the open left notes");
+        ok_update_question(&mut app, id);
+        assert_eq!(app.ui.status, "Updating photo.png…", "{what}");
+        end(&mut app, id);
+        assert!(app.placing.pending.is_empty(), "{what}");
+        if shown_again {
+            assert_eq!((app.ui.status.clone(), app.ui.status_notes.clone()), opened, "{what}");
+        } else {
+            assert_eq!(app.ui.status, "no such file", "{what}");
+        }
+        assert_eq!(pixel_width(&app, id), width, "{what}");
+    }
+}
+
 /// An image that automation updated from a newer file while Update Link read the earlier one keeps the
 /// newer pixels: the file is read again off the UI thread first.
 #[test]

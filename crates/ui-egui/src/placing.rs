@@ -638,11 +638,13 @@ pub(crate) fn relink_one(
 /// off the UI thread ([`available`]), the linked files are found, read and decoded there first
 /// ([`vectorcraft_engine::Session::prepare_update`]). `run` then runs in the document it was given in,
 /// for the objects of `p` that were neither deleted nor linked to other files meanwhile, and not at all
-/// when none is left. The status bar shows a deferred error. An error when the command ran at once and
-/// failed.
+/// when none is left. The status bar shows a deferred error. With `keeps_notes` it shows its message with
+/// notes again once the read is canceled, or done without a message of its own. An error when the
+/// command ran at once and failed.
 pub(crate) fn update(
     app: &mut VectorcraftApp,
     p: Value,
+    keeps_notes: bool,
     run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
     if !available(app) {
@@ -652,31 +654,41 @@ pub(crate) fn update(
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
     let Some(job) = app.session.prepare_update(&p) else { return run(app, p) };
-    let links = p["ids"].as_array().map(|ids| app.session.links_of(ids));
     let name = job.name();
     let label = format!("Updating {name}");
+    let notes = app.ui.status_notes.clone().filter(|(status, _)| keeps_notes && *status == app.ui.status);
+    let notes_on_cancel = notes.clone();
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
+        let links = read.links().cloned();
         let run = move |app: &mut VectorcraftApp| {
             let lost: BTreeSet<u64> = links.as_ref().map_or_else(Default::default, |links| app.session.links_lost(links));
             let mut p = p;
+            let mut left = true;
             if let Some(ids) = p.get_mut("ids").and_then(Value::as_array_mut).filter(|_| !lost.is_empty()) {
                 ids.retain(|id| id.as_u64().is_none_or(|id| !lost.contains(&id)));
-                if ids.is_empty() {
-                    return;
-                }
+                left = !ids.is_empty();
             }
-            if let Err(e) = run(app, p) {
+            if left && let Err(e) = run(app, p) {
                 app.status(e);
             }
+            show_notes_again(app, notes);
         };
         Ok(Read::Update(Box::new(read), Box::new(run)))
     };
     spawn_labeled(app, name, label, false, None, read)?;
     if let Some(started) = app.placing.pending.last_mut() {
         started.update = true;
+        started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel)));
     }
     Ok(())
+}
+
+/// The status bar shows the message and notes of `notes` again, unless it shows another message.
+fn show_notes_again(app: &mut VectorcraftApp, notes: Option<(String, Vec<String>)>) {
+    if let Some((status, notes)) = notes.filter(|_| app.ui.status.is_empty()) {
+        crate::io::show_with_notes(app, status, notes);
+    }
 }
 
 /// Whether `clipboard` holds a bitmap another app copied that is still to be converted for the active

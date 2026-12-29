@@ -186,6 +186,11 @@ pub struct UpdateRead {
 }
 
 impl UpdateRead {
+    /// The links the objects named by the call had when the first job was made. `None` when it named none.
+    pub fn links(&self) -> Option<&EmbedLinks> {
+        self.links.as_ref()
+    }
+
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
     /// does now, whose policies are `policies`.
     pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>) -> bool {
