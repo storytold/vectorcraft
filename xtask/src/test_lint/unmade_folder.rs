@@ -78,7 +78,10 @@ fn fresh_folders(m: &[u8], t: &TestFn) -> Vec<(String, String, usize)> {
             continue;
         }
         let paths = calls.iter().filter(|(_, _, method)| !method).map(|(at, name, _)| norm(&m[path_start(m, *at)..*at]) + name);
-        if let Some(made) = paths.into_iter().find(|path| FRESH.iter().any(|fresh| path.ends_with(fresh))) {
+        if let Some(made) = paths.into_iter().find(|path| {
+            // The system's temporary folder is shared.
+            !matches!(path.trim_start_matches("::"), "std::env::temp_dir" | "env::temp_dir") && FRESH.iter().any(|fresh| path.ends_with(fresh))
+        }) {
             found.push((name, made, to));
         }
     }
@@ -206,6 +209,8 @@ mod tests {
             "let dir = TempDir::new(\"ahead\");\nstd::fs::create_dir_all(dir.join(\"a\").join(\"b\")).unwrap();\nstd::fs::write(dir.join(\"a/b/c.txt\"), b\"c\").unwrap();",
             "let dir = TempDir::new(\"ahead\");\nlet a = dir.join(\"a\");\nstd::fs::create_dir_all(a.join(\"b\")).unwrap();\nstd::fs::write(dir.join(\"a/b/c.txt\"), b\"c\").unwrap();",
             "let dir = Folder::new(\"ahead\");\nsave(&mut s, &dir.file(\"art.vectorcraft\"));",
+            "let dir = std::env::temp_dir();\nstd::fs::write(dir.join(\"a/b.txt\"), b\"b\").unwrap();",
+            "let dir = env::temp_dir();\nstd::fs::write(dir.join(\"a/b.txt\"), b\"b\").unwrap();",
             // A fixture that can hold the folder.
             "let (dir, app) = opened();\nsave(&mut s, &dir.file(\"doc/art.vectorcraft\"));",
             // A path that is only read, and a helper that can make the folder.

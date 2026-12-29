@@ -7,8 +7,8 @@
 //! area.
 //!
 //! In `crates/ui-egui` and the crates of its tests, the rule reports a call of [`CALLS`] with `CANVAS` or
-//! `"canvas"` as the anchor and a `Split`, `SplitSized` or `Tab` placement written in the call. A test of
-//! the refusal says so in an allow comment.
+//! `"canvas"` as the anchor and a `Split`, `SplitSized`, `Tab`, `Group` or `Column` placement written in
+//! the call, including the functions that build them. A test of the refusal says so in an allow comment.
 
 use super::flow::arguments;
 use super::{File, Hit, Rule, calls_at, contains, norm, skip_ws, words};
@@ -18,7 +18,7 @@ use super::{File, Hit, Rule, calls_at, contains, norm, skip_ws, words};
 const CALLS: &[(&str, usize)] = &[("move_beside", 1), ("open_at", 1), ("at", 0)];
 
 /// The placements that a protected anchor refuses: the variants, and the functions that build them.
-const REFUSED: &[&str] = &["Split(", "SplitSized{", "Tab{", "split_sized(", "tab("];
+const REFUSED: &[&str] = &["Split(", "SplitSized{", "Tab{", "Group{", "Column{", "split_sized(", "tab(", "group(", "column("];
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
@@ -67,6 +67,10 @@ mod tests {
             "let bottom = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::split_sized(DockSide::Bottom, size, outer));",
             "let tab = Action::move_beside(panel.clone(), CANVAS.to_owned(), craft::DockPlacement::tab(None));",
             "let tab = Action::move_beside(panel, crate::panels::CANVAS.into(), DockPlacement::Tab { before: None });",
+            "let group = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::Group { below: true, height: None });",
+            "let group = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::group(true, None));",
+            "let column = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::Column { after: true });",
+            "let column = Action::move_beside(panel, CANVAS.to_owned(), DockPlacement::column(true));",
             "let tab = Action::open_at(panel, CANVAS.to_owned(), DockPlacement::tab(None));",
             "let top = Action::move_group(panel, Target::at(CANVAS.to_owned(), DockPlacement::Split(DockSide::Top)));",
         ] {

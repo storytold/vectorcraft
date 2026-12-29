@@ -71,14 +71,24 @@ fn side_by_side(text: &str) -> Option<(&str, &str)> {
             (before, rest) = (None, &rest[c.len_utf8()..]);
         }
     }
-    found.filter(|_| words.split_whitespace().filter(|word| is_word(word)).count() >= MIN_WORDS)
+    let pair = found?;
+    let mut short_words = 0;
+    let mut other_words = 0;
+    for word in words.split_whitespace() {
+        let word = word.trim_start_matches(['"', '\'', '`', '(']).trim_end_matches(|c: char| c.is_ascii_punctuation());
+        if matches!(word, "a" | "A" | "I") {
+            short_words += 1;
+        } else if is_word(word) {
+            other_words += 1;
+        }
+    }
+    // Count one-letter words only with at least two other words, since SVG paths also use `a` and `A`.
+    (other_words >= 2 && other_words + short_words >= MIN_WORDS).then_some(pair)
 }
 
-/// Whether `word` is a word of a sentence: two letters or more, with quotes or a parenthesis in front of them
-/// and punctuation after them. The commands of an SVG path (`M`) and the parts of a style rule
-/// (`;font-weight:`) are not.
+/// Whether `word` has at least two letters or word punctuation after trimming the surrounding punctuation.
+/// The commands of an SVG path (`M`) and the parts of a style rule (`;font-weight:`) do not count here.
 fn is_word(word: &str) -> bool {
-    let word = word.trim_start_matches(['"', '\'', '`', '(']).trim_end_matches(|c: char| c.is_ascii_punctuation());
     word.chars().count() > 1 && word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'))
 }
 
@@ -104,6 +114,9 @@ mod tests {
             ("{}{:?} can not be read", ("", "")),
             ("{count:>3}{unit} of the art was left out", ("count", "unit")),
             ("{a} and {b}{c} are too large", ("b", "c")),
+            ("Not a valid {value}{unit}", ("value", "unit")),
+            ("A valid value: {value}{unit}", ("value", "unit")),
+            ("I found value {value}{unit}", ("value", "unit")),
         ] {
             assert_eq!(side_by_side(text), Some(pair), "{text}");
         }
@@ -124,6 +137,7 @@ mod tests {
             "<text{id}{tr} x is the place of the text>",
             "the path is here\n{first}{rest}",
             "M{x} {y}H{}{arc} {right} {}V{}{arc} {} {bottom}H{}{arc} {x} {}Z",
+            "M{x} {y} a {r}{s} a {t} a",
             "@font-face{{font-family:{};font-weight:{};font-style:{}{stretch};src:url(data:{mime};base64,{}) format(\"{format}\"){range}}}",
             // A part of another text.
             " and {n}{unit} more of them",
