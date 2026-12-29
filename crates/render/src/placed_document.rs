@@ -906,6 +906,11 @@ fn read_nested(mut job: NestedJob) {
                 }
                 return;
             }
+            if again {
+                // A frame can draw them before this read counts as ended ([`wait_for_file`]).
+                let end = crate::clock::now().saturating_add(NESTED_READS_PAUSE);
+                hosts.iter().for_each(|host| wait_for_pause(waiting, host.clone(), end));
+            }
             hosts
         };
         hosts.iter().for_each(|host| made(host));
