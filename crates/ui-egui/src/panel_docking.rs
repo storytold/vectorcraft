@@ -921,12 +921,26 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Opt
     })
 }
 
-/// The `zone` param of `ui.dock`'s `move`: none when it is omitted or null.
-fn zone_param(params: &Value) -> Result<Option<&str>, String> {
-    match params.get("zone") {
-        None | Some(Value::Null) => Ok(None),
-        Some(zone) => zone.as_str().map(Some).ok_or_else(|| format!("zone must be a string, not `{zone}`")),
+/// Resolves the move zone, using tab placement for a center move with `before`.
+fn move_zone(params: &Value) -> Result<&str, String> {
+    let zone = match params.get("zone") {
+        None | Some(Value::Null) => "center",
+        Some(zone) => zone.as_str().ok_or_else(|| format!("zone must be a string, not `{zone}`"))?,
+    };
+    if params.get("before").is_some() && (zone.eq_ignore_ascii_case("center") || zone.eq_ignore_ascii_case("tab")) {
+        return Ok("tab");
     }
+    Ok(zone)
+}
+
+/// Reads a floating rect and checks that its components are finite as `f32`.
+fn float_rect_param(params: &Value) -> Result<[f32; 4], String> {
+    let rect: [f32; 4] =
+        serde_json::from_value(params.get("rect").cloned().unwrap_or_default()).map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+    if !rect.iter().all(|value| value.is_finite()) {
+        return Err("rect holds a number that is too large".into());
+    }
+    Ok(rect)
 }
 
 /// `ui.dock`, the other shape of the docking commands: `{action}` is `window.panel.layout`, and
@@ -943,17 +957,12 @@ fn ui_dock(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         "open" | "activate" => shared_command(app, "window.panel.activate", &json!({"panel": panel})),
         "close" => shared_command(app, "window.panel.close", &json!({"panel": panel})),
         "move" => {
-            let before = params.get("before");
-            let zone = match (zone_param(params)?, before) {
-                (None | Some("center" | "Center" | "tab"), Some(_)) => "tab",
-                (zone, _) => zone.unwrap_or("center"),
-            };
-            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": before});
+            let zone = move_zone(params)?;
+            let move_params = json!({"panel": panel, "anchor": params.get("target"), "zone": zone, "before": params.get("before")});
             shared_command(app, "window.panel.move", &move_params)
         }
         "float" | "moveFloating" => {
-            let [x, y, width, height]: [f32; 4] = serde_json::from_value(params.get("rect").cloned().unwrap_or_default())
-                .map_err(|e| format!("rect must be [x, y, width, height]: {e}"))?;
+            let [x, y, width, height] = float_rect_param(params)?;
             float_or_dock(app, "window.panel.float", &json!({"panel": panel, "x": x, "y": y, "width": width, "height": height}))
         }
         "setStackOpen" => {

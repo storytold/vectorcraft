@@ -1950,6 +1950,51 @@ fn ui_dock_refuses_a_zone_that_is_not_a_string() {
     assert!(mates(&h.layout(), "layers").contains(&"swatches".to_owned()));
 }
 
+/// Floating dock operations reject a rect whose width overflows `f32`.
+#[test]
+fn ui_dock_refuses_a_rect_with_an_overflowing_width() {
+    let mut h = Harness::new();
+    for operation in ["float", "moveFloating"] {
+        if operation == "moveFloating" {
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+        }
+        let before = h.layout();
+        let params = json!({"operation": operation, "panel": "swatches", "rect": [200.0, 100.0, 1e40, 300.0]});
+        let error = h.app.run("ui.dock", params).unwrap_err();
+        assert!(error.contains("rect"), "{operation}: {error}");
+        assert_eq!(h.layout(), before, "{operation}");
+    }
+}
+
+/// An uppercase center zone honors the requested tab order.
+#[test]
+fn ui_dock_moves_before_a_tab_with_an_uppercase_center_zone() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.move", json!({"panel": "stroke", "anchor": "layers"})).unwrap();
+    let params = json!({"operation": "move", "panel": "swatches", "target": "stroke", "zone": "CENTER", "before": "layers"});
+    h.app.run("ui.dock", params).unwrap();
+    assert!(mates(&h.layout(), "stroke").windows(2).any(|tabs| tabs == ["swatches", "layers"]));
+}
+
+/// A custom toolbar strip cannot reopen after its group shrinks to one tool.
+#[test]
+fn window_panel_float_refuses_a_custom_toolbar_strip_with_one_tool() {
+    let mut h = Harness::new();
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
+    h.app.run("toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+    let owner = Owner::Toolbar(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar Mine").id);
+    let strip = crate::toolbar::strip_id(&owner, "artboard");
+    h.app.run("window.floatTools", json!({"tool": "artboard", "floating": true, "toolbar": "Mine"})).unwrap();
+    assert!(h.layout().contains(&strip));
+    h.app.run("toolbar.removeTool", json!({"tool": "slice", "toolbar": "Mine"})).unwrap();
+
+    let before = h.layout();
+    assert!(!before.contains(&strip));
+    assert_eq!(h.app.run("window.panel.float", json!({"panel": strip})).unwrap_err(), format!("unknown panel `{strip}`"));
+    assert_eq!(h.layout(), before);
+}
+
 /// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
 /// given the shared window that height through either tab.
 #[test]
