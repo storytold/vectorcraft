@@ -576,6 +576,34 @@ fn swap_exchanges_the_colors() {
     assert_eq!(params(&panel)["anyColor"], Value::Null);
 }
 
+/// The notice of a color that was set names the color of that side as it is now, and goes when the side is empty or its
+/// condition is of another kind.
+#[test]
+fn the_notice_of_a_color_follows_the_color() {
+    let notice = |panel: &Panel| panel.app().ui.find_replace_art_panel.notice().map(|(_, text)| text);
+    let mut panel = window(app());
+    panel.click("Pick Replace Color");
+    click_swatch(&mut panel, STRIP, "Warm");
+    panel.click("Pick Find Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.frame();
+    assert!(panel.shows("Find: Ink"));
+
+    panel.click("Swap Find and Replace Colors");
+    assert_eq!(notice(&panel).as_deref(), Some("Find: cmyk 0 40 80 0"));
+    panel.click("Clear Find Color");
+    assert_eq!(notice(&panel), None);
+
+    panel.click("Pick Replace Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    assert_eq!(notice(&panel).as_deref(), Some("Replace: Ink"));
+    panel.app().run("swatch.edit", json!({"name": "Ink", "newName": "Deep"})).unwrap();
+    panel.frame();
+    assert_eq!(notice(&panel).as_deref(), Some("Replace: Deep"));
+    panel.app().ui.find_replace_art_panel.conditions[0].kind = find_replace_art::ConditionKind::Name;
+    assert_eq!(notice(&panel), None);
+}
+
 /// A renamed swatch keeps its pick, a deleted one leaves its color, and typing replaces the pick.
 #[test]
 fn a_pick_follows_its_swatch() {

@@ -95,6 +95,11 @@ impl ConditionRow {
         (!text.is_empty()).then(|| json!(text))
     }
 
+    /// The color as text, or `None` when empty.
+    pub(super) fn color_text(&self, replace: bool) -> Option<&str> {
+        Some(self.text(replace).trim()).filter(|text| !text.is_empty())
+    }
+
     /// The paint that the chip shows.
     fn color_paint(&self, replace: bool) -> Paint {
         match self.pick(replace) {
