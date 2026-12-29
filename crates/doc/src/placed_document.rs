@@ -1060,47 +1060,216 @@ pub fn bytes_read_again(key: &str) -> Option<Arc<Vec<u8>>> {
 }
 
 /// The file's bytes: stored, read again already, or read again now ([`set_file_reader`]). `None`
-/// when only the preview can be had.
+/// when only the preview can be had. A file that could not be read is tried once for each output
+/// ([`OutputReads`]).
 pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = full_bytes_cached(p, blob) {
         return Some(b);
+    }
+    if failed_for_output(p) {
+        return None;
     }
     let Some(b) = FILE_READER.get()?(p).map(Arc::new) else {
         // A path that this caller may not read tells nothing of the file.
         if may_read(&p.link.path) && !crate::cancel::is_cancelled() {
             note_unreadable(&p.key, &p.link.path);
+            note_failed_for_output(p);
         }
         return None;
     };
     forget_unreadable(&p.key, &p.link.path);
     let mut c = full();
     c.push((p.key.clone(), p.link.path.clone(), b.clone()));
-    let mut total: usize = c.iter().map(|(_, _, b)| b.len()).sum();
-    while total > FULL_BYTES && c.len() > 1 {
-        let (key, _, bytes) = c.remove(0);
-        total = total.saturating_sub(bytes.len());
-        // Placements that link the file by a path where it could not be read showed these bytes.
-        if unreadable().contains_key(file_key(&key)) {
-            UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    if trim_full(&mut c, FULL_BYTES) {
+        UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     // A document that stores only the preview shows the file's art while its bytes are kept.
     READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
 
-/// The files that the last try to read them again failed for ([`full_bytes`]), by [`file_key`], each
-/// with the paths tried.
-static UNREADABLE: Mutex<BTreeMap<String, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
+/// Remove the files read longest ago from `files` until they take at most `most` bytes, but not the last
+/// one. Whether one of them is in [`UNREADABLE`]: placements that link it by a path where it could not be
+/// read showed these bytes.
+fn trim_full(files: &mut FullFiles, most: usize) -> bool {
+    let mut total: usize = files.iter().map(|(_, _, b)| b.len()).sum();
+    let mut unread = false;
+    while total > most && files.len() > 1 {
+        let (key, _, bytes) = files.remove(0);
+        total = total.saturating_sub(bytes.len());
+        unread |= unreadable().may_hold_file(file_key(&key));
+    }
+    unread
+}
 
-/// The most files [`UNREADABLE`] tells of.
+/// A placed file and the way it is linked: its key, its path and the fingerprint its bytes must have.
+type FileTry = (String, String, Option<String>);
+
+fn file_try(p: &PlacedDocument) -> FileTry {
+    (p.key.clone(), p.link.path.clone(), p.link.hash.clone())
+}
+
+/// The output being made on this thread ([`OutputReads`]).
+struct OutputTries {
+    /// [`output_reads`].
+    number: u64,
+    /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
+    failed: HashSet<FileTry>,
+    /// [`path_failed_for_output`], up to [`MAX_UNREADABLE`].
+    paths: HashMap<String, u64>,
+}
+
+thread_local! {
+    static OUTPUT: RefCell<Option<OutputTries>> = const { RefCell::new(None) };
+}
+
+/// While alive, what this thread draws and writes is one output: a placed file that could not be read
+/// again for it is not tried again ([`full_bytes`]). One made while another is alive belongs to the
+/// output of that one.
+#[must_use]
+pub struct OutputReads {
+    outermost: bool,
+    _here: PhantomData<std::rc::Rc<()>>,
+}
+
+impl OutputReads {
+    pub fn begin() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let outermost = OUTPUT.with_borrow_mut(|output| {
+            let outermost = output.is_none();
+            output.get_or_insert_with(|| OutputTries {
+                number: LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                failed: HashSet::new(),
+                paths: HashMap::new(),
+            });
+            outermost
+        });
+        Self { outermost, _here: PhantomData }
+    }
+}
+
+impl Drop for OutputReads {
+    fn drop(&mut self) {
+        if self.outermost {
+            OUTPUT.set(None);
+        }
+    }
+}
+
+/// The number of the output being made on this thread, another one for each output. `None` outside
+/// [`OutputReads`].
+pub fn output_reads() -> Option<u64> {
+    OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
+}
+
+/// Whether `p`'s file could not be read again for the output being made on this thread.
+fn failed_for_output(p: &PlacedDocument) -> bool {
+    OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try(p))))
+}
+
+/// Note that `p`'s file could not be read again for the output being made on this thread.
+fn note_failed_for_output(p: &PlacedDocument) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output
+            && output.failed.len() < MAX_UNREADABLE
+        {
+            output.failed.insert(file_try(p));
+        }
+    });
+}
+
+/// The size limit that [`note_path_failed_for_output`] was given for `path`, when nothing could be read
+/// there for the output being made on this thread ([`OutputReads`]).
+pub fn path_failed_for_output(path: &str) -> Option<u64> {
+    OUTPUT.with_borrow(|output| output.as_ref()?.paths.get(path).copied())
+}
+
+/// Note that no file of up to `most` bytes could be read at `path` for the output being made on this
+/// thread.
+pub fn note_path_failed_for_output(path: &str, most: u64) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output
+            && output.paths.len() < MAX_UNREADABLE
+        {
+            output.paths.insert(path.to_owned(), most);
+        }
+    });
+}
+
+/// The files that the last try to read them again failed for ([`full_bytes`]).
+static UNREADABLE: Mutex<UnreadableFiles> = Mutex::new(UnreadableFiles { paths: BTreeMap::new(), more: BTreeSet::new(), past: false });
+
+/// The most files [`UnreadableFiles`] tells of by name.
 const MAX_UNREADABLE: usize = 4096;
+
+/// The most files and paths [`UnreadableFiles::more`] tells of.
+const MORE_UNREADABLE: usize = 1 << 16;
+
+/// Files that could not be read, by [`file_key`], each with the paths tried.
+#[derive(Default)]
+struct UnreadableFiles {
+    /// Up to [`MAX_UNREADABLE`] files with up to [`MAX_LINK_PATHS`] paths each.
+    paths: BTreeMap<String, BTreeSet<String>>,
+    /// The files and paths past those limits, up to [`MORE_UNREADABLE`], each by [`Self::print`].
+    more: BTreeSet<u64>,
+    /// Whether there was one past that limit too. Every file then counts as one that could not be read,
+    /// until those told of have been read.
+    past: bool,
+}
+
+impl UnreadableFiles {
+    /// The fingerprint of file `key` at `path` in [`Self::more`].
+    fn print(key: &str, path: &str) -> u64 {
+        let mut hash = std::hash::DefaultHasher::new();
+        (key, path).hash(&mut hash);
+        hash.finish()
+    }
+
+    /// Whether file `key` could not be read at `path`.
+    fn holds(&self, key: &str, path: &str) -> bool {
+        self.past || self.paths.get(key).is_some_and(|paths| paths.contains(path)) || self.more.contains(&Self::print(key, path))
+    }
+
+    /// Whether file `key` could not be read at some path, or files past the limits, which can be it,
+    /// could not.
+    fn may_hold_file(&self, key: &str) -> bool {
+        self.past || self.paths.contains_key(key) || !self.more.is_empty()
+    }
+
+    /// Note that file `key` could not be read at `path`: whether that is new.
+    fn note(&mut self, key: &str, path: &str) -> bool {
+        if self.holds(key, path) {
+            return false;
+        }
+        let room = self.paths.get(key).map_or(self.paths.len() < MAX_UNREADABLE, |paths| paths.len() < MAX_LINK_PATHS);
+        if room {
+            self.paths.entry(key.to_owned()).or_default().insert(path.to_owned());
+        } else if self.more.len() < MORE_UNREADABLE {
+            self.more.insert(Self::print(key, path));
+        } else {
+            self.past = true;
+        }
+        true
+    }
+
+    /// Note that file `key` was read at `path`.
+    fn forget(&mut self, key: &str, path: &str) {
+        self.more.remove(&Self::print(key, path));
+        if let Some(paths) = self.paths.get_mut(key) {
+            paths.remove(path);
+            if paths.is_empty() {
+                self.paths.remove(key);
+            }
+        }
+        self.past &= !(self.more.is_empty() && self.paths.is_empty());
+    }
+}
 
 /// Counts the additions to [`UNREADABLE`], and the files in it whose bytes, read by another path, were
 /// let go.
 static UNREADABLE_NOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn unreadable() -> MutexGuard<'static, BTreeMap<String, BTreeSet<String>>> {
+fn unreadable() -> MutexGuard<'static, UnreadableFiles> {
     // Entries are only inserted and removed: a panic while held leaves it whole.
     UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1118,42 +1287,43 @@ fn file_key(key: &str) -> &str {
     if key.starts_with(RESOURCE_PREFIX) { key.rsplit_once('/').map_or(key, |(_, name)| name) } else { key }
 }
 
+/// Whether the last try to read `p`'s file again at its path failed. `false` for a caller whose work is
+/// canceled or that may not read that path: it did not try the file.
+pub fn could_not_be_read(p: &PlacedDocument) -> bool {
+    !crate::cancel::is_cancelled() && may_read(&p.link.path) && unreadable().holds(file_key(&p.key), &p.link.path)
+}
+
 /// Note that the file of `key` could not be read at `path`.
 fn note_unreadable(key: &str, path: &str) {
-    let key = file_key(key);
-    let mut files = unreadable();
-    if files.get(key).is_some_and(|paths| paths.contains(path) || paths.len() >= MAX_LINK_PATHS) {
-        return;
+    if unreadable().note(file_key(key), path) {
+        UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if files.len() >= MAX_UNREADABLE && !files.contains_key(key) {
-        files.pop_first();
-    }
-    files.entry(key.to_owned()).or_default().insert(path.to_owned());
-    UNREADABLE_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Note that the file of `key` was read at `path`.
 fn forget_unreadable(key: &str, path: &str) {
-    let key = file_key(key);
-    let mut files = unreadable();
-    if let Some(paths) = files.get_mut(key) {
-        paths.remove(path);
-        if paths.is_empty() {
-            files.remove(key);
-        }
-    }
+    unreadable().forget(file_key(key), path);
 }
 
-/// The files being read by [`read_in_turn`], each with the bytes that its reader could not read.
-static READING: Mutex<BTreeMap<String, Arc<UnreadBytes>>> = Mutex::new(BTreeMap::new());
+/// The files being read by [`read_in_turn`], each with what its reader could not read.
+static READING: Mutex<BTreeMap<String, Arc<OnceLock<Unread>>>> = Mutex::new(BTreeMap::new());
 
-/// The bytes of a file that its reader could not read, once it has tried.
-type UnreadBytes = OnceLock<Arc<Vec<u8>>>;
+/// What the reader of a file could not read, once it has tried.
+#[derive(PartialEq)]
+enum Unread {
+    /// The file, at the path it is linked by.
+    File(FileTry),
+    /// The bytes of the file.
+    Bytes(Arc<Vec<u8>>),
+}
 
 /// Signaled, under [`READING`]'s lock, when a file is no longer being read.
 static READ_ENDED: Condvar = Condvar::new();
 
-fn reading() -> MutexGuard<'static, BTreeMap<String, Arc<UnreadBytes>>> {
+/// How often a caller that waits for a read looks whether the work around it was canceled.
+const CANCEL_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn reading() -> MutexGuard<'static, BTreeMap<String, Arc<OnceLock<Unread>>>> {
     // Entries are only inserted and removed: a panic while held leaves it whole.
     READING.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1162,26 +1332,37 @@ fn reading() -> MutexGuard<'static, BTreeMap<String, Arc<UnreadBytes>>> {
 struct ReadTurn {
     key: String,
     /// What this reader tells those that wait for it.
-    unread: Arc<UnreadBytes>,
-    /// What the reader this one waited for could not read.
-    told: Option<Arc<Vec<u8>>>,
+    unread: Arc<OnceLock<Unread>>,
+    /// What each reader this one waited for could not read.
+    told: Vec<Arc<OnceLock<Unread>>>,
 }
 
 impl ReadTurn {
     /// The turn to read file `key`, once no other reader has it. `waits` is called when one has.
-    fn wait(key: &str, waits: impl FnOnce()) -> Self {
+    /// `None` when the work around the caller ([`crate::cancel`]) is canceled before that.
+    fn wait(key: &str, waits: impl FnOnce()) -> Option<Self> {
         let mut files = reading();
         if files.contains_key(key) {
             waits();
         }
-        let mut told = None;
-        while let Some(other) = files.get(key).cloned() {
-            files = READ_ENDED.wait(files).unwrap_or_else(PoisonError::into_inner);
-            told = other.get().cloned().or(told);
+        let mut told: Vec<Arc<OnceLock<Unread>>> = Vec::new();
+        while let Some(other) = files.get(key) {
+            if crate::cancel::is_cancelled() {
+                return None;
+            }
+            if told.last().is_none_or(|last| !Arc::ptr_eq(last, other)) {
+                told.push(Arc::clone(other));
+            }
+            (files, _) = READ_ENDED.wait_timeout(files, CANCEL_CHECK).unwrap_or_else(PoisonError::into_inner);
         }
-        let unread = Arc::new(UnreadBytes::new());
-        files.insert(key.to_string(), unread.clone());
-        Self { key: key.to_string(), unread, told }
+        let unread = Arc::new(OnceLock::new());
+        files.insert(key.to_string(), Arc::clone(&unread));
+        Some(Self { key: key.to_string(), unread, told })
+    }
+
+    /// Whether a reader that this one waited for could not read `what`.
+    fn was_told(&self, what: &Unread) -> bool {
+        self.told.iter().any(|told| told.get() == Some(what))
     }
 }
 
@@ -1193,18 +1374,31 @@ impl Drop for ReadTurn {
 }
 
 /// `p`'s file (`blob`) read, again when only its preview is stored, by one caller of this at a time for
-/// each file: the later one takes the read of the one it waited for, or does not try the bytes again
-/// when that one could not read them. `waits` is called before it waits, and must not read a placed
-/// file. A caller holds one turn at a time, and none while it draws.
+/// each file: the later one takes the read of the one it waited for, or does not try the path or the
+/// bytes again when that one could not read them. `waits` is called before it waits, and must not read
+/// a placed file. `None` when the work around the caller is canceled while it waits. A caller holds one
+/// turn at a time, and none while it draws.
 pub fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob, waits: impl FnOnce()) -> Option<Arc<ReadDocument>> {
-    let turn = ReadTurn::wait(&p.key, waits);
+    let turn = ReadTurn::wait(&p.key, waits)?;
     // The work around the caller can have been canceled while it waited.
     crate::cancel::check().ok()?;
-    let bytes = full_bytes(p, blob)?;
-    let read = if turn.told.as_ref() == Some(&bytes) { None } else { read(p, &bytes) };
+    let missing = Unread::File(file_try(p));
+    let bytes = if turn.was_told(&missing) { full_bytes_cached(p, blob) } else { full_bytes(p, blob) };
+    let Some(bytes) = bytes else {
+        // A path that this caller may not read tells nothing of the file.
+        if may_read(&p.link.path) && !crate::cancel::is_cancelled() {
+            // Set once: each caller has a turn of its own.
+            let _ = turn.unread.set(missing);
+        }
+        return None;
+    };
+    let bytes = Unread::Bytes(bytes);
+    let read = match &bytes {
+        Unread::Bytes(bytes_read) if !turn.was_told(&bytes) => read(p, bytes_read),
+        _ => None,
+    };
     // A caller that was canceled, or that takes previews alone, tells nothing of the file.
     if read.is_none() && !crate::cancel::is_cancelled() && !PREVIEWS_ONLY.with(std::cell::Cell::get) {
-        // Set once: each caller has a turn of its own.
         let _ = turn.unread.set(bytes);
     }
     read
@@ -3341,8 +3535,14 @@ impl FileInks {
         if self.paths.is_empty() {
             return false;
         }
-        let tried = unreadable().get(file_key(&self.key)).cloned();
-        tried.is_some_and(|tried| self.paths.iter().all(|path| tried.contains(path) || !may_read(path))) && bytes_read_again(&self.key).is_none()
+        let key = file_key(&self.key);
+        let failed: Vec<bool> = {
+            let files = unreadable();
+            self.paths.iter().map(|path| files.holds(key, path)).collect()
+        };
+        failed.contains(&true)
+            && self.paths.iter().zip(failed).all(|(path, failed)| failed || !may_read(path))
+            && bytes_read_again(&self.key).is_none()
     }
 }
 
@@ -5286,6 +5486,7 @@ pub(crate) mod tests {
     /// Reads the files of the tests below again by their key, and no other. Reading `scan-inner` drops
     /// the full bytes of `scan-outer`, as the size limit of the files kept read does.
     fn read_scan_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+        SCAN_TRIES.lock().unwrap_or_else(PoisonError::into_inner).push(p.key.clone());
         match p.key.as_str() {
             "scan-inner" => full().retain(|(key, _, _)| key != "scan-outer"),
             "scan-unread" | "scan-budget-extra" | "scan-shown-inner" => {}
@@ -5297,6 +5498,156 @@ pub(crate) mod tests {
 
     /// Whether `scan-returns` can be read ([`read_scan_files_again`]).
     static SCAN_RETURNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The keys of the files that [`read_scan_files_again`] was asked for.
+    static SCAN_TRIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// How many times file `key` was tried.
+    fn scan_tries(key: &str) -> usize {
+        SCAN_TRIES.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|tried| *tried == key).count()
+    }
+
+    /// Files and paths past the limits on those kept by name count as unreadable until they are read.
+    #[test]
+    fn unreadable_files_past_the_limits_are_told_of_until_they_are_read() {
+        let mut files = UnreadableFiles::default();
+        let file = |i: usize| format!("file-{i}");
+        let path = |i: usize| format!("/art/{i}.vectorcraft");
+        let new_paths = (0..=MAX_LINK_PATHS).filter(|i| files.note("file-0", &path(*i))).count();
+        let new_files = (1..=MAX_UNREADABLE).filter(|i| files.note(&file(*i), "/art/one.vectorcraft")).count();
+        assert_eq!((new_paths, new_files), (MAX_LINK_PATHS + 1, MAX_UNREADABLE));
+        assert_eq!((files.paths.len(), files.paths["file-0"].len()), (MAX_UNREADABLE, MAX_LINK_PATHS));
+
+        let held = |files: &UnreadableFiles| {
+            let paths = (0..=MAX_LINK_PATHS).filter(|i| files.holds("file-0", &path(*i))).count();
+            (paths, (1..=MAX_UNREADABLE).filter(|i| files.holds(&file(*i), "/art/one.vectorcraft")).count())
+        };
+        assert_eq!(held(&files), (MAX_LINK_PATHS + 1, MAX_UNREADABLE));
+        assert!(!files.note("file-0", &path(MAX_LINK_PATHS)), "a path past the limit is noted once");
+        files.forget("file-0", &path(MAX_LINK_PATHS));
+        assert_eq!(held(&files), (MAX_LINK_PATHS, MAX_UNREADABLE), "the path was read");
+        files.forget(&file(MAX_UNREADABLE), "/art/one.vectorcraft");
+        assert_eq!(held(&files), (MAX_LINK_PATHS, MAX_UNREADABLE - 1), "the file was read");
+        assert!(!files.holds("read", "/art/one.vectorcraft"), "a file that nothing failed to read");
+    }
+
+    /// Once there are too many unreadable files to tell them apart, every file counts as unreadable.
+    /// That ends when those told of have been read.
+    #[test]
+    fn too_many_unreadable_files_count_every_file_as_unreadable() {
+        let mut files = UnreadableFiles { more: (0..MORE_UNREADABLE as u64).collect(), ..Default::default() };
+        let path = |i: usize| format!("/art/{i}.vectorcraft");
+        for i in 0..MAX_LINK_PATHS {
+            files.note("full", &path(i));
+        }
+        assert!(!files.holds("other", "/art/other.vectorcraft"));
+        assert!(files.note("full", &path(MAX_LINK_PATHS)), "one more");
+        assert!(files.holds("other", "/art/other.vectorcraft") && files.may_hold_file("other"));
+        files.more.clear();
+        for i in 0..MAX_LINK_PATHS {
+            assert!(files.holds("other", "/art/other.vectorcraft"), "{i} read");
+            files.forget("full", &path(i));
+        }
+        assert!(!files.holds("other", "/art/other.vectorcraft") && !files.may_hold_file("other"));
+    }
+
+    /// The bytes let go of tell whether they are of a file that could not be read at another path.
+    #[test]
+    fn letting_go_of_the_bytes_of_an_unreadable_file_is_told() {
+        note_unreadable("trim-unread", "/art/moved.vectorcraft");
+        let entry = |key: &str| (key.to_owned(), "/art/logo.vectorcraft".to_owned(), Arc::new(vec![0; 4]));
+        let mut files = vec![entry("trim-read"), entry("trim-unread"), entry("trim-last")];
+        assert!(!trim_full(&mut files, 8), "a file that nothing failed to read");
+        assert_eq!(files.len(), 2);
+        assert!(trim_full(&mut files, 4), "the file that could not be read at another path");
+        assert!(!trim_full(&mut files, 0), "the last file stays");
+        assert_eq!(files, [entry("trim-last")]);
+    }
+
+    /// A file that can't be read is tried once for an output, and again for the next one.
+    #[test]
+    fn a_missing_file_is_tried_once_for_each_output() {
+        set_file_reader(read_scan_files_again);
+        let key = "scan-gone-output";
+        let missing = placed(key);
+        let read = || full_bytes(&missing, &preview_only());
+        let numbers: Vec<Option<u64>> = (1..=2)
+            .map(|output| {
+                let _output = OutputReads::begin();
+                let number = output_reads();
+                assert_eq!(read(), None);
+                {
+                    let _inner = OutputReads::begin();
+                    assert_eq!(output_reads(), number, "an output in another is part of it");
+                    assert_eq!(read(), None);
+                }
+                assert_eq!(read(), None);
+                assert_eq!(scan_tries(key), output);
+                number
+            })
+            .collect();
+        assert!(numbers[0].is_some() && numbers[0] != numbers[1], "each output has a number of its own");
+        assert_eq!(output_reads(), None);
+        assert_eq!([read(), read()], [None, None]);
+        assert_eq!(scan_tries(key), 4, "each try outside an output reads the file");
+    }
+
+    /// Run `work` on another thread while this one holds the turn to read file `key`, until `work` waits
+    /// for it. Then `act` is given the turn. What `work` made, and whether it ended by itself.
+    fn while_waiting<T: Send>(key: &str, work: impl FnOnce() -> T + Send, act: impl FnOnce(ReadTurn) -> Option<ReadTurn>) -> (T, bool) {
+        let turn = ReadTurn::wait(key, || panic!("no other caller reads the file")).expect("the turn");
+        std::thread::scope(|threads| {
+            let work = threads.spawn(work);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let ends_before = |done: &dyn Fn() -> bool| {
+                while !done() && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                done()
+            };
+            // The turn and the list of files being read hold one each, and a caller that waits holds one.
+            let waits = ends_before(&|| Arc::strong_count(&turn.unread) >= 3);
+            let kept = act(turn);
+            let ended = waits && ends_before(&|| work.is_finished());
+            // A caller that still waits gets the turn, so that the test ends.
+            drop(kept);
+            (work.join().unwrap(), ended)
+        })
+    }
+
+    /// A caller that waited for one that could not find the file does not look for it at the same path.
+    #[test]
+    fn a_caller_that_waited_does_not_try_a_missing_file_again() {
+        set_file_reader(read_scan_files_again);
+        let key = "scan-gone-turn";
+        let missing = placed(key);
+        let read = |p: &PlacedDocument| read_in_turn(p, &preview_only(), || {}).is_some();
+        let tell = |turn: ReadTurn| {
+            let _ = turn.unread.set(Unread::File(file_try(&placed(key))));
+            None
+        };
+        assert_eq!(while_waiting(key, || read(&missing), tell), (false, true));
+        assert_eq!(scan_tries(key), 0, "the reader it waited for tried the path");
+        let mut moved = missing.clone();
+        moved.link.path = "/art/moved.vectorcraft".into();
+        assert_eq!(while_waiting(key, || read(&moved), tell), (false, true));
+        assert_eq!(scan_tries(key), 1, "another path is tried");
+        assert!(!read(&missing));
+        assert_eq!(scan_tries(key), 2, "a caller that waited for none tries it");
+    }
+
+    /// A caller that waits for a read stops waiting when the work around it is canceled.
+    #[test]
+    fn a_canceled_caller_does_not_wait_for_the_read_of_another() {
+        let key = "scan-canceled-turn";
+        let token = crate::cancel::CancelToken::new();
+        let read = || crate::cancel::scope(&token, None, || read_in_turn(&placed(key), &preview_only(), || {}).is_some());
+        let cancel = |turn: ReadTurn| {
+            token.cancel();
+            Some(turn)
+        };
+        assert_eq!(while_waiting(key, read, cancel), (false, true));
+    }
 
     /// The scan kept of a file stays complete when the cache lets go of the art and the bytes of a file
     /// placed in it. It is not complete once that file could not be read again, and keeps its inks. It is
@@ -5370,7 +5721,7 @@ pub(crate) mod tests {
         let layer = host.layers[0].id;
         host.insert(Some(layer), 0, Node::new(NodeId(80), NodeKind::PlacedDocument(Box::new(placed(key))))).unwrap();
 
-        let turn = ReadTurn::wait(key, || panic!("no other caller reads the file"));
+        let turn = ReadTurn::wait(key, || panic!("no other caller reads the file")).expect("the turn");
         let found = std::thread::scope(|threads| {
             let scan = threads.spawn(|| host.placed_swatches(PlacedFiles::Every));
             // The turn and the list of files being read hold one each, and a caller that waits holds one.
@@ -8207,6 +8558,20 @@ pub(crate) mod tests {
         TEST_READ_ALLOWED.set(true);
         assert!(may_read("/art/resources.vectorcraft"));
         assert!(!may_read("/art/resources-denied.vectorcraft"));
+    }
+
+    /// Only a caller that may read the path of a missing file is told that it could not be read.
+    #[test]
+    fn a_caller_without_access_to_a_missing_file_is_not_told_of_it() {
+        set_read_check(test_read_check);
+        let p = PlacedDocument { link: LinkInfo::new("/art/missing-access.vectorcraft"), ..placed("missing-access") };
+        assert!(!could_not_be_read(&p), "nothing has tried it");
+        note_unreadable(&p.key, &p.link.path);
+        assert!(could_not_be_read(&p));
+        TEST_READ_ALLOWED.set(false);
+        assert!(!could_not_be_read(&p), "without access");
+        TEST_READ_ALLOWED.set(true);
+        assert!(could_not_be_read(&p), "with access again");
     }
 
     #[test]
