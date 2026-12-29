@@ -807,13 +807,14 @@ impl Importer {
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
             // shapes): fold its opacity, blend and effects into the object unless the object fades,
-            // blends or masks before the effects, or the wrapper limits what it blends with. A text
+            // blends or masks before the effects, or the wrapper limits what it blends with, or the
+            // effects would follow other ones in the object ([`Self::effects_stay_around`]). A text
             // takes its own mask too.
-            let filtered_child_fades = !effects.is_empty() && children.len() == 1 && children[0].opacity != 1.0;
+            let filter_stays = !effects.is_empty() && children.len() == 1 && self.effects_stay_around(g, &effects, &children[0]);
             if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
-                && !filtered_child_fades
+                && !filter_stays
                 && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
                 && let Some(only) = children.pop()
             {
@@ -832,7 +833,7 @@ impl Importer {
                 }
                 return Some(c);
             }
-            if self.discovering && filtered_child_fades && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
+            if self.discovering && filter_stays && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
                 self.filter_wrappers.insert(g as *const usvg::Group as usize);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
@@ -848,6 +849,15 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// Whether `effects`, made of the filters of `g`, look different as the last effects of `only`, the one
+    /// object in `g`: it fades before them, or they start at its outline and it has a shadow, glow, blur or
+    /// Feather, which effects listed after it follow.
+    fn effects_stay_around(&self, g: &usvg::Group, effects: &[vectorcraft_doc::Effect], only: &Node) -> bool {
+        let from_outline = || effects.iter().all(|e| e.id != "svg.filter") && self.filter_metadata.start_at_outline(g.filters());
+        let reshaped = || vectorcraft_effects::paints_silhouette(false, &vectorcraft_effects::raster_effects(&only.appearance.effects));
+        only.opacity != 1.0 || from_outline() && reshaped()
     }
 
     /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
@@ -1781,6 +1791,28 @@ mod tests {
 
     fn svg_of(body: &str) -> String {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200">{body}</svg>"#)
+    }
+
+    /// A marked custom filter folds onto a shadowed path after its shadow.
+    #[test]
+    fn a_marked_custom_filter_folds_onto_shadowed_art() {
+        let svg = svg_of(
+            r##"<defs>
+              <filter id="shadow" x="-0.5" y="-0.5" width="2" height="2" color-interpolation-filters="sRGB"><feDropShadow dx="4" dy="5" stdDeviation="2"/></filter>
+              <filter id="blur" data-vc-from-outline="true" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="2 3"/></filter>
+            </defs>
+            <g filter="url(#blur)"><rect x="50" y="50" width="60" height="40" filter="url(#shadow)"/></g>"##,
+        );
+        let (doc, warnings) = crate::import_with_report(&svg).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut filtered = vec![];
+        doc.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                let ids = n.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+                filtered.push((matches!(n.kind, NodeKind::Path { .. }), ids));
+            }
+        });
+        assert_eq!(filtered, [(true, vec!["stylize.dropShadow", "svg.filter"])]);
     }
 
     /// A `w` × `h` PNG of pixels made from `seed`.

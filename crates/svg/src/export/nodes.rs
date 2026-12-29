@@ -2293,6 +2293,61 @@ impl Writer<'_> {
         self.holds_in(nodes, true, found, |_| true, |n| !paints_nothing(n) && !shapeless(n) && super::glow::written_opacity(n.opacity) > 0.0)
     }
 
+    /// Whether any part of the outline is lost on SVG import.
+    pub(super) fn holds_dropped_outline(&self, n: &Node) -> bool {
+        let shape = |c: &Node| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let eligible = |c: &Node| c.visible && !c.is_guide() && !shapeless(c) && (shape(c) || !paints_nothing(c));
+        let dropped = |c: &Node| match &c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => !self.writes_reopenable_shape(c),
+            NodeKind::Image(im) => self.image_has_no_source(c, im),
+            _ => false,
+        };
+        // A clip group's outline comes from the clip path that reopens. Type contributes glyphs.
+        let enters = |c: &Node| !matches!(c.kind, NodeKind::Group { clip: true, .. } | NodeKind::Text(_));
+        self.holds_in(&[n], true, dropped, enters, eligible)
+    }
+
+    /// Whether a native fill or stroke preserves the path on import, even at zero opacity.
+    fn writes_reopenable_shape(&self, n: &Node) -> bool {
+        let path = std::cell::OnceCell::new();
+        n.appearance.items.iter().filter(|i| item_paints(i)).any(|i| {
+            if !self.writes_reopenable_paint(i) {
+                return false;
+            }
+            let AppearanceItem::Stroke(s) = i else { return true };
+            if stroke::is_plain(s) && !stroke::trims_inner_lobes() {
+                return self.num(s.width) != "0";
+            }
+            if self.brushes.stroke(self.doc, s).is_some() {
+                return false;
+            }
+            let path = path.get_or_init(|| match &n.kind {
+                NodeKind::Path { path, .. } => path.to_bezpath(),
+                NodeKind::Compound { children, .. } => doc_path(&visible_compound_paths(children).map(|(_, p)| p).collect::<Vec<_>>()),
+                _ => BezPath::new(),
+            });
+            let width = stroke::aligned_width(s, stroke::is_closed(path));
+            self.num(width) != "0" && !stroke::writes_outline(path, s)
+        })
+    }
+
+    /// Whether the paint can keep its geometry on SVG import.
+    fn writes_reopenable_paint(&self, i: &AppearanceItem) -> bool {
+        match i.paint() {
+            Paint::Solid { .. } => true,
+            Paint::Gradient(g) => g.contour().is_none() && pixel_gradient(i.paint(), i.is_fill()).is_none(),
+            Paint::Pattern { pattern, xf } => {
+                xf.inverse().is_finite()
+                    && !self.writes_no_paint(i.paint())
+                    && self.doc.pattern(pattern).is_some_and(|def| {
+                        def.stand_in_paint(false, &|s| self.brushes.stroke(self.doc, s).is_some())
+                            .is_some_and(|ink| !ink.paint.is_none() && super::glow::written_opacity(ink.opacity) > 0.0)
+                    })
+            }
+            Paint::None => false,
+        }
+    }
+
     /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
     /// Objects and their subtrees are visited only when `eligible` accepts the object. With `drawn`, the members
     /// of compound paths, which only give them their shape, are left out, a clipping path counts with what
@@ -3512,13 +3567,16 @@ impl Writer<'_> {
                     NodeKind::Path { path, .. } => path.is_empty(),
                     NodeKind::Compound { children, .. } => !children.iter().any(|c| c.visible && c.path_data().is_some_and(|p| !p.is_empty())),
                     NodeKind::SymbolInstance { symbol, .. } => self.symbol_lookup.symbol(symbol).is_none(),
-                    NodeKind::Image(im) if !n.is_distorted_image() => {
-                        let im = self.doc.shown_image(n, im);
-                        self.doc.image_blob(&im).is_none_or(|b| b.bytes.is_empty())
-                            && (im.link.is_none() || matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })))
-                    }
+                    NodeKind::Image(im) if !n.is_distorted_image() => self.image_has_no_source(n, im),
                     _ => false,
                 })
+    }
+
+    /// Whether the image has no pixels or usable link to write.
+    fn image_has_no_source(&self, n: &Node, im: &vectorcraft_doc::ImageObject) -> bool {
+        let im = self.doc.shown_image(n, im);
+        self.doc.image_blob(&im).is_none_or(|b| b.bytes.is_empty())
+            && (im.link.is_none() || matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })))
     }
 
     /// The URL of `n` when it is written as a link. A hidden object that the options keep is written

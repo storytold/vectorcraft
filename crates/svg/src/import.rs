@@ -25,7 +25,7 @@ pub(crate) use depth::xml_too_deep;
 pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
-pub(crate) use fx::{BLEND, FEATHER_STEPS, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
+pub(crate) use fx::{BLEND, FEATHER_STEPS, FROM_OUTLINE, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
 pub(crate) use text::FACE;
 
 /// Most objects each chunk of an imported SVG ([`crate::chunks`]) may expand to: a guard against `<use>`
@@ -704,7 +704,7 @@ struct Importer {
     /// Where the suffixes of each symbol and pattern name base go on from (`unique_name`).
     symbol_suffixes: HashMap<String, usize>,
     pattern_suffixes: HashMap<String, usize>,
-    /// Blend modes and Inner Glow silhouette gains our export recorded on the filters ([`fx::filter_metadata`]).
+    /// What our export recorded on the filters ([`fx::filter_metadata`]).
     filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,

@@ -1,18 +1,21 @@
-//! Inner Glow and Feather on art that its strokes make larger than its outline, or that leaves a part of
-//! it clear. The canvas starts both effects at the outline of the path, and a filter only has the alpha
-//! of the art, strokes included. These are written from a silhouette of the outline instead: a Feather
-//! as a mask around the art, and an Inner Glow as a path over it. Import turns both back into the one
-//! filter that other art gets ([`crate::import`]), except the mask of a Feather with the wide fade.
+//! Inner Glow and Feather on art that its strokes make larger than its outline, that leaves a part of it
+//! clear, or that holds a shadow, glow, blur or Feather of its own. The canvas starts both effects at the
+//! outline of the path, and a filter only has the alpha of all that the art paints. These are written
+//! from a silhouette of the outline instead: a Feather as a mask around the art, and an Inner Glow as a
+//! path over it. Import turns both back into the one filter that other art gets ([`crate::import`]),
+//! except the mask of a Feather with the wide fade.
 
 use super::drawn::DrawnPlace;
 use super::glow::glow_paint;
 use super::nodes::{MASK, doc_path, node_appearances, preserves_stroke_width, visible_compound_paths};
 use super::paint::{blur_filter, blur_room, feather_fade, filters_paint_silhouette, pixel_gradient, wide_feather_filter};
 use super::{
-    AppearanceItem, BezPath, BlendMode, CharStyle, FillRule, Node, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeLayer, Writer,
+    AppearanceItem, Arc, BezPath, BlendMode, CharStyle, FillRule, Node, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeLayer, Writer,
     blend_css, fmt_num, stroke,
 };
-use vectorcraft_effects::RasterFx;
+use crate::import::FROM_OUTLINE;
+use vectorcraft_doc::{TextObject, TextRun};
+use vectorcraft_effects::{PixelFx, RasterFx};
 
 /// The attribute on the group of an effect that is written from the outline of its art. Its value is
 /// [`outlined_as`] of [`GLOW`] or [`FEATHER`] for one that reopens live, or [`KEPT`].
@@ -50,9 +53,24 @@ impl EffectGroup {
 
 /// The value of [`OUTLINED`] for an effect of `kind` that the elements with the text `parts` draw: the
 /// text of a filter or a mask is what follows its id. Import compares it, so an effect that another
-/// program changed stays as it is.
+/// program changed stays as it is. Link IDs and class values are finalized after hashing. Import
+/// checks the linked parts and the CSS declarations.
 pub(crate) fn outlined_as(kind: &str, parts: &[&str]) -> String {
-    format!("{kind} {:x}", crate::fnv1a(parts.join("\n").as_bytes()))
+    format!("{kind} {:x}", crate::fnv1a(outline_hash_text(&parts.join("\n")).as_bytes()))
+}
+
+/// The text with empty link IDs and class values.
+fn outline_hash_text(text: &str) -> String {
+    fn empty_values(text: &str, start: &str, end: char) -> String {
+        let mut pieces = text.split(start);
+        let mut out = pieces.next().unwrap_or_default().to_string();
+        for piece in pieces {
+            out.push_str(start);
+            out.push_str(piece.find(end).map_or(piece, |at| &piece[at..]));
+        }
+        out
+    }
+    empty_values(&empty_values(text, " class=\"", '"'), "url(#", ')')
 }
 
 /// The silhouette that the effects of an object start at.
@@ -98,20 +116,31 @@ fn starts_at_outline(f: &RasterFx) -> bool {
     }
 }
 
+/// Does `t` draw more than its characters, whose outlines are all that the effects of type start at? The
+/// file can have the bars, the ruby, the inline graphics and the type path as art of their own, which is
+/// in the outline of what reopens.
+fn draws_past_characters(t: &TextObject) -> bool {
+    let more = |r: &TextRun| r.inline.is_some() || r.style.underline || r.style.strikethrough;
+    t.type_path_paint.is_some() || !t.ruby.is_empty() || t.runs.iter().any(more)
+}
+
 impl Writer<'_> {
-    /// The silhouette that the Inner Glows and Feathers of `fx`, the raster effects of `n`, start at
-    /// when the art of `n` has another shape. `None` when a filter of the art does as well, and for art
-    /// whose outline encloses no area.
+    /// The outline for Inner Glows and Feathers on art whose stroke changes its shape or that holds
+    /// a shadow, glow, blur, Feather or SVG filter. The outline must enclose an area.
+    /// [`Self::open_outlined`] checks whether an earlier effect on `n` changes the silhouette.
     pub(super) fn silhouette(&self, n: &Node, fx: &[RasterFx]) -> Option<Silhouette> {
         // The marks and the dots are drawn with the effects, and neither is in the outline.
         let own_art = vectorcraft_effects::has_outer_crop_marks(n) || vectorcraft_effects::addons::halftone::has_halftone(n);
-        if own_art || !fx.iter().any(starts_at_outline) || !self.strays_from_outline(n) {
+        if own_art || !fx.iter().any(starts_at_outline) || !(self.strays_from_outline(n) || self.holds_reshaped_art(n)) {
             return None;
         }
         let mut art = n.clone();
         vectorcraft_effects::pin_transforms(&mut art);
         // SVG has no filter for a Rasterize effect, whose image on white has an outline of its own.
         art.appearance.effects.retain(|e| e.id != vectorcraft_effects::RASTERIZE);
+        // Characters are placed after the inline graphics before them, as they are where they are written.
+        let art = Arc::new(art);
+        let art = self.doc.inline_resolved_art(&art).unwrap_or(art);
         let (outline, rule) = vectorcraft_render::drawn_outline_with(&self.symbol_lookup.unmeasured(), &art)?;
         if !vectorcraft_effects::preview::encloses_area(&outline, rule) {
             return None;
@@ -119,7 +148,7 @@ impl Writer<'_> {
         Some(Silhouette {
             d: self.path_d(&PathData::from_bezpath(&outline), self.xf),
             even_odd: rule == FillRule::EvenOdd,
-            reopens: !self.writes_other_shapes(n),
+            reopens: !self.writes_other_shapes(n) && !self.holds_dropped_outline(n),
         })
     }
 
@@ -134,6 +163,7 @@ impl Writer<'_> {
                 NodeKind::Path { path, .. } => path.to_bezpath(),
                 NodeKind::Compound { children, .. } => doc_path(&visible_compound_paths(children).map(|(_, path)| path).collect::<Vec<_>>()),
                 NodeKind::SymbolInstance { xf, .. } if !preserves_stroke_width(*xf) => return true,
+                NodeKind::Text(t) if draws_past_characters(t) => return true,
                 _ => BezPath::new(),
             };
             let outlined = |s: &StrokeLayer| s.brush.is_some() || pixel_gradient(&s.paint, false).is_some() || stroke::writes_outline(&path, s);
@@ -169,6 +199,14 @@ impl Writer<'_> {
         })
     }
 
+    /// Does the art of `n` hold a shadow, glow, blur, Feather or SVG filter that the file has, such as on a
+    /// member or a fill? Its alpha is then not the outline. An image is left out: its Inner Glow follows its
+    /// pixels.
+    fn holds_reshaped_art(&self, n: &Node) -> bool {
+        let reshapes = |f: &RasterFx| matches!(f, RasterFx::Pixel(PixelFx::Svg(_))) || filters_paint_silhouette(std::slice::from_ref(f));
+        !matches!(n.kind, NodeKind::Image(_)) && self.filter_input_holds(n, None, reshapes)
+    }
+
     /// Opens the groups that draw the effect `listed` of `n` from `silhouette`, with `region` for its
     /// filters, the outermost first. That one takes `fade` and `mixes` as [`Writer::open_effect`]
     /// has them. `None`, with nothing written, for an effect that a filter of the art draws.
@@ -192,7 +230,8 @@ impl Writer<'_> {
         // Writes a filter, and gives its id and its text after that.
         let filter = |w: &mut Self, more: &str, body: &str| {
             let id = w.fresh_id("filter");
-            let text = format!(" filterUnits=\"userSpaceOnUse\"{region}{more} color-interpolation-filters=\"sRGB\">{body}</filter>");
+            let text =
+                format!(" filterUnits=\"userSpaceOnUse\"{region} {FROM_OUTLINE}=\"true\"{more} color-interpolation-filters=\"sRGB\">{body}</filter>");
             w.def(1, &format!("<filter id=\"{id}\"{text}"));
             (id, text)
         };

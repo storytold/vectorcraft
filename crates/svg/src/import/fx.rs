@@ -29,6 +29,10 @@ pub(crate) const BLEND: &str = "data-vc-blend";
 /// Attribute our export writes on an Inner Glow filter to record its silhouette's alpha gain.
 pub(crate) const GLOW_GAIN: &str = "data-vc-glow-gain";
 
+/// Attribute our export writes on the filters of an Inner Glow or a Feather that starts at the outline of
+/// its art, whatever the effects of that art paint.
+pub(crate) const FROM_OUTLINE: &str = "data-vc-from-outline";
+
 /// How our export's Feather fades an object in from its outline. Each step blurs the object's
 /// silhouette by a share of the feather's σ (the first number) and maps the blurred alpha to how
 /// much of the object shows: none up to one half, where the outline is, then these values in equal
@@ -60,6 +64,7 @@ pub(crate) const WIDE_FEATHER_STEPS: [(f64, f64, f64); 2] = {
 pub(super) struct FilterMetadata {
     blend: Option<String>,
     glow_gain: Option<f32>,
+    from_outline: bool,
 }
 
 /// What our export recorded on the filters of a document ([`filter_metadata`]).
@@ -90,6 +95,11 @@ impl RecordedFilters {
         self.by_id.get(self.by_forms.get_or_init(|| self.ids_by_forms()).get(&forms)?.as_ref()?)
     }
 
+    /// Whether export recorded [`FROM_OUTLINE`] on one of `filters`.
+    pub(super) fn start_at_outline(&self, filters: &[Arc<Filter>]) -> bool {
+        filters.iter().any(|f| self.of(f).is_some_and(|m| m.from_outline))
+    }
+
     fn ids_by_forms(&self) -> HashMap<Vec<String>, Option<String>> {
         let mut ids: HashMap<Vec<String>, Option<String>> = HashMap::new();
         for (id, source) in &self.sources {
@@ -103,10 +113,10 @@ impl RecordedFilters {
     }
 }
 
-/// The blend modes and silhouette gains our export recorded on the filters of `xml`. `markers` is its
-/// text, which can have its data URLs left out ([`super::depth::prescan`]).
+/// The blend modes, silhouette gains and [`FROM_OUTLINE`] that our export recorded on the filters of
+/// `xml`. `markers` is its text, which can have its data URLs left out ([`super::depth::prescan`]).
 pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> RecordedFilters {
-    if !markers.contains(BLEND) && !markers.contains(GLOW_GAIN) {
+    if ![BLEND, GLOW_GAIN, FROM_OUTLINE].iter().any(|name| markers.contains(name)) {
         return RecordedFilters::default();
     }
     let by_id: HashMap<_, _> = xml
@@ -117,7 +127,8 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
             let blend = n.attribute(BLEND).map(str::to_owned);
             // usvg reads the slope as a double and then converts it to single precision.
             let glow_gain = n.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok()).map(|v| v as f32);
-            (blend.is_some() || glow_gain.is_some()).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain }))
+            let from_outline = n.attribute(FROM_OUTLINE) == Some("true");
+            (blend.is_some() || glow_gain.is_some() || from_outline).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain, from_outline }))
         })
         .collect();
     if by_id.is_empty() {

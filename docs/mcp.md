@@ -3596,7 +3596,7 @@ colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, 
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, is kept as an
 `svg.filter` effect, or left out and listed in `warnings` when that effect can't hold it. In an SVG shown as an image no
 filter is kept as an `svg.filter` effect, except those of an Inner Glow or a Feather that SVG export wrote from the path
-of a stroked object. There, and where that effect can't hold the filter, one of the usual filters
+of an object, as for a stroked object or a group with a shadow on a member. There, and where that effect can't hold the filter, one of the usual filters
 with such a primitive becomes its live effect without the cut, and one whose blur differs by direction gets an even blur,
 both without a warning. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
 and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter

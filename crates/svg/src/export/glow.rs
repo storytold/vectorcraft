@@ -103,7 +103,8 @@ impl Writer<'_> {
     /// silhouette ([`filters_paint_silhouette`]), as on the canvas, and art that holds a Drop Shadow
     /// or Outer Glow of its own, which keeps the halo. When the least opacity is unknown or too low
     /// for an exact gain, art that holds a Gaussian Blur or Feather uses raw alpha to preserve its
-    /// soft edges.
+    /// soft edges. The glow of an object whose art holds such effects starts at the object's outline
+    /// instead where it has one ([`Writer::silhouette`]).
     pub(super) fn glow_gain(&self, n: &Node, item: Option<&AppearanceItem>, before: &[RasterFx]) -> Option<f64> {
         if matches!(n.kind, NodeKind::Image(_)) || filters_paint_silhouette(before) {
             return None;
