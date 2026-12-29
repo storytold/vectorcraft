@@ -112,6 +112,7 @@ fn a_sheared_bitmap_fades_along_its_edges_and_opens_with_fill_active() {
     let stroke = s.execute("paint.toggleActive", &json!({"fill": false})).unwrap();
     assert_eq!(stroke["fillActive"], false);
     s.execute("transparency.makeOpacityMask", &json!({"gradient": true})).unwrap();
+    assert!(s.fill_active, "editing a new gradient mask brings Fill forward");
 
     let Paint::Gradient(paint) = mask(&s, image).unwrap().art.appearance.fill_paint() else { panic!("gradient mask fill") };
     let geom = paint.geom.unwrap();
@@ -122,7 +123,7 @@ fn a_sheared_bitmap_fades_along_its_edges_and_opens_with_fill_active() {
         assert!((opacity_position(point) - expected).abs() < 1e-9, "gradient aligns with edge at {point:?}");
     }
 
-    s.execute("tool.select", &json!({"tool": "gradient"})).unwrap();
+    s.select_tool("gradient", crate::tooling::ViewInfo::default()).unwrap();
     assert_eq!(s.tool_id(), "gradient");
     // This command uses the active paint when its own stroke argument is omitted.
     let (start, end) = ([28.0, 42.0], [138.0, 58.0]);
