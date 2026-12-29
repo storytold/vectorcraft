@@ -42,7 +42,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
-use crate::reshape::SymbolNodes;
+use crate::reshape::{MarkedCharacterStrokes, SymbolNodes};
 
 mod clipped;
 mod three_d;
@@ -1086,27 +1086,24 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
 /// when `nodes` has no room for the art added by its members' effects or by the Transform effects of
 /// its fills and strokes on its plane.
 fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    let marks = MarkedCharacterStrokes::for_instance(n);
     let mut art = instance_art(doc, n, hook, nodes)?;
     if n.projection().is_some() {
         let left = nodes.left();
         if crate::reshape::shown_copies(&art) > left {
             return None;
         }
-        let mut added = 0;
-        let draw = |art: &mut Node| {
-            let before = art.count_with_masks() as u64;
-            counted_in(nodes, || instance_members_as_drawn(doc, n, art));
-            let counted = left.saturating_sub(nodes.left());
-            added = (art.count_with_masks() as u64).saturating_sub(before).saturating_sub(counted);
-        };
-        crate::reshape::add_row_effects_to_drawn(doc, n, &mut art, draw);
+        let before = art.count_with_masks() as u64;
+        counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art));
+        let counted = left.saturating_sub(nodes.left());
+        let added = (art.count_with_masks() as u64).saturating_sub(before).saturating_sub(counted);
         if added > 0 && !nodes.charge_count(added) {
             return None;
         }
-    } else {
-        crate::reshape::add_instance_row_effects(doc, n, &mut art);
     }
-    crate::reshape::outline_nested_text(doc, &mut art, false);
+    let rows = crate::reshape::add_instance_row_effects(doc, n, &mut art);
+    crate::reshape::outline_type_with_rows(doc, &mut art, rows);
+    MarkedCharacterStrokes::finish(marks, &mut art);
     let before = art.count_with_masks() as u64;
     crate::reshape::transform_items_on_plane(&mut art, n, doc);
     let added = (art.count_with_masks() as u64).saturating_sub(before);
@@ -1766,10 +1763,12 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::SymbolInstance { .. } if !fx.is_empty() => {
             // The raster effects in the art then follow the instance's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
+            let marks = MarkedCharacterStrokes::for_instance(n);
             let mut art = instance_art(doc, n, hook?, nodes)?;
             crate::reshape::outline_nested_text(doc, &mut art, false);
             three_d::keeping_three_d_members(|| counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art)));
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
+            MarkedCharacterStrokes::finish(marks, &mut art);
             drop(later);
             let nested = SHOWN.with_borrow(|shown| !shown.is_empty());
             let copied = nested.then(|| {
