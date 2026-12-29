@@ -1559,9 +1559,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     // Insert Aki and Tsume move characters from where a reader draws them, with `fewer` too.
     let aki = t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0 || r.style.tsume != 0.0);
     let own_spacing = !fewer && layout_spaces(t, lay);
-    let marker_chars: HashMap<usize, &str> = own_spacing
-        .then(|| lay.markers.iter().filter(|m| layout_spaces_marker(t, lay, m)).filter_map(|m| marker_characters(t, lay, m)).flatten().collect())
-        .unwrap_or_default();
+    let spaced_markers = lay.markers.iter().filter(|m| own_spacing && layout_spaces_marker(t, lay, m));
+    let marker_chars: HashMap<usize, &str> = spaced_markers.filter_map(|m| marker_characters(t, lay, m)).flatten().collect();
     for line in &lay.lines {
         let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
