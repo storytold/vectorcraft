@@ -83,10 +83,17 @@ pub(crate) fn owned_text(mut bytes: Vec<u8>) -> Result<String, SvgError> {
 /// The text of `bytes`, which aren't compressed, lent where it is UTF-8. Text longer than [`MAX_SVGZ`] is
 /// converted from another encoding only where there is the memory for it.
 pub(crate) fn decoded(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
-    if bytes.len() as u64 > MAX_SVGZ && std::str::from_utf8(bytes).is_err() {
+    if bytes.len() as u64 > MAX_SVGZ && is_converted(bytes) {
         room_to_decode(bytes.len() as u64)?;
     }
     svgz::decode(bytes).map_err(|_| not_utf8())
+}
+
+/// Does [`svgz::decode`] write the text of `bytes` anew? It converts what isn't UTF-8, and all of a file whose
+/// XML declaration, in the first 200 bytes, names ISO 8859-1.
+fn is_converted(bytes: &[u8]) -> bool {
+    let start = bytes.get(..200).unwrap_or(bytes);
+    matches!(svgz::decode(start), Ok(Cow::Owned(_))) || std::str::from_utf8(bytes).is_err()
 }
 
 /// How many times the bytes that aren't UTF-8 their text takes while it is made: it may be twice as long, and it
@@ -344,6 +351,17 @@ mod tests {
     fn an_svgz_file_may_unpack_to_the_limit_for_each_chunk_of_it() {
         assert_eq!([0, 1, PACKED].map(|len| room_of(len).most()), [MAX_SVGZ; 3], "one chunk");
         assert_eq!(room_of(2 * PACKED + 1).most(), 3 * MAX_SVGZ);
+    }
+
+    /// A declared encoding counts, though the bytes are UTF-8 too.
+    #[test]
+    fn text_is_converted_unless_it_is_read_as_utf_8() {
+        let latin = r#"<?xml version="1.0" encoding="ISO-8859-1"?><svg/>"#;
+        let long = format!("{latin}{}", " ".repeat(300));
+        let utf16: Vec<u8> = "\u{feff}<svg/>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf8 = format!("<svg/>{}\u{e9}", " ".repeat(193));
+        let texts = [latin.as_bytes(), long.as_bytes(), &utf16, b"<svg>\xe9</svg>", utf8.as_bytes(), b"<svg/>"];
+        assert_eq!(texts.map(is_converted), [true, true, true, true, false, false]);
     }
 
     #[test]
