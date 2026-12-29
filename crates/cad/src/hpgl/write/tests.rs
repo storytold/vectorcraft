@@ -774,7 +774,7 @@ fn the_search_for_left_out_art_copies_symbol_art_within_a_limit() {
         n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
     });
     let instance = &d.layers[0].children().unwrap()[0];
-    let copies = left_out::InstanceCopies::new(1);
+    let copies = left_out::SeenSymbols::new(1);
     let draws = || left_out::draws(&d, &Default::default(), instance, 0, &copies);
     assert!(draws(), "the instance paints the path of its symbol");
     assert_eq!(copies.left.get(), 0);
@@ -805,8 +805,159 @@ fn the_search_for_left_out_art_looks_again_at_a_symbol_nested_less_deep() {
     for (symbols, expected) in [(&["s8"][..], false), (&["s1"], true), (&["s8", "s1"], true), (&["s1", "s8"], true), (&["itself"], false)] {
         let members = symbols.iter().zip(930..).map(|(s, id)| Arc::new(instance(id, s.to_string()))).collect();
         let group = Node::group(NodeId(929), members);
-        let copies = left_out::InstanceCopies::new(0);
-        assert_eq!(left_out::draws(&d, &Default::default(), &group, 0, &copies), expected, "{symbols:?}");
+        let seen = left_out::SeenSymbols::new(0);
+        assert_eq!(left_out::draws(&d, &Default::default(), &group, 0, &seen), expected, "{symbols:?}");
+    }
+
+    // One search keeps what it found for the objects after it.
+    let seen = left_out::SeenSymbols::new(0);
+    for (symbol, expected) in [("s8", false), ("s1", true), ("s8", false), ("s1", true)] {
+        let n = instance(930, symbol.to_string());
+        assert_eq!(left_out::draws(&d, &Default::default(), &n, 0, &seen), expected, "{symbol} after others");
+    }
+}
+
+/// The search for art that is left out looks at the art of a symbol once for all plain instances of it,
+/// whether it draws or not: symbols that trade their art after the first look keep what it found.
+#[test]
+fn the_search_for_left_out_art_looks_once_at_a_symbol_of_many_instances() {
+    let path = |stroke: Paint| Arc::new(Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0)));
+    let (drawn, bare) = (path(Paint::solid(Color::BLACK)), path(Paint::None));
+    let instance = |symbol: &str| Node::new(NodeId(930), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let with_art = |first: &Arc<Node>, second: &Arc<Node>| {
+        let mut d = doc_with(|_| vec![]);
+        for (name, art) in [("first", first), ("second", second)] {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::clone(art) });
+        }
+        d
+    };
+    let found =
+        |d: &Document, seen: &left_out::SeenSymbols| ["first", "second"].map(|s| left_out::draws(d, &Default::default(), &instance(s), 0, seen));
+    let (before, after) = (with_art(&drawn, &bare), with_art(&bare, &drawn));
+    let seen = left_out::SeenSymbols::new(0);
+    assert_eq!(found(&before, &seen), [true, false]);
+    assert_eq!(found(&after, &seen), [true, false], "the art is not looked at again");
+    assert_eq!(found(&after, &left_out::SeenSymbols::new(0)), [false, true], "another search looks at it");
+}
+
+/// A symbol that holds an instance with changes of its own is looked at again when more is left to copy
+/// than at the look that left that instance out, and not when as much is left.
+#[test]
+fn the_search_for_left_out_art_looks_again_when_more_is_left_to_copy() {
+    let bare = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+    let mut d = symbol_doc(bare, |n| {
+        let stroke = Some(Paint::solid(Color::BLACK));
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
+    });
+    let changed = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "outer".into(), art: changed });
+    let outer = Node::new(NodeId(930), NodeKind::SymbolInstance { symbol: "outer".into(), xf: Affine::IDENTITY });
+    let seen = left_out::SeenSymbols::new(0);
+    let draws = || left_out::draws(&d, &Default::default(), &outer, 0, &seen);
+    assert_eq!([draws(), draws()], [false, false], "nothing is left to copy");
+    seen.left.set(1);
+    assert!(draws(), "the changed instance paints the path of its symbol");
+    assert_eq!(seen.left.get(), 0);
+    assert!(draws(), "what the look found is kept");
+}
+
+/// What moves the line of [`placed_past_box`] out of the box of its file.
+#[derive(Clone, Copy, PartialEq)]
+enum Moved {
+    /// Nothing: it is drawn there.
+    Drawn,
+    /// A Transform effect on it.
+    Effect,
+    /// A Transform effect on it in a symbol of the file.
+    SymbolEffect,
+}
+
+/// A file placed with its 10 pt box at `x`, 40, with a line from 60 to 90 pt right of the left side of the
+/// box, at half its height.
+fn placed_past_box(d: &mut Document, key: &str, x: f64, moved: Moved) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/past.vectorcraft"),
+        key: format!("hpgl-past-{key}"),
+        bounding: true,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::translate((x, 40.0)),
+        placement: Default::default(),
+    };
+    let mut file = Document::new(10.0, 10.0);
+    let from = if moved == Moved::Drawn { 60.0 } else { 0.0 };
+    let mut art = stroked(&mut file, line((from, 5.0), (from + 30.0, 5.0)), Color::BLACK);
+    if moved != Moved::Drawn {
+        let params = serde_json::json!({"moveH": 60.0});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    }
+    if moved == Moved::SymbolEffect {
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "moved".into(), art: Arc::new(art) });
+        art = Node::new(file.alloc_id(), NodeKind::SymbolInstance { symbol: "moved".into(), xf: Affine::IDENTITY });
+    }
+    let art = Node::group(NodeId(0), vec![Arc::new(art)]);
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![]);
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
+    d.images.insert(p.key.clone(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// A placed file whose art lies past its box on both sides of the artboard, but not on it, counts as art
+/// off the artboard beside art that is plotted.
+#[test]
+fn a_placed_file_with_its_box_and_art_on_two_sides_of_the_artboard_is_left_out() {
+    let mut d = doc_with(|d| vec![stroked(d, line((2.0, 5.0), (8.0, 5.0)), Color::BLACK), placed_past_box(d, "sides", -35.0, Moved::Drawn)]);
+    // The line starts at 25, and the box round what its stroke can paint starts 5 pt before that.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 15.0, 100.0);
+    let out = plot(&d, &opts(&d));
+    assert_eq!((out.empty, out.left_out.off), (false, true), "{}", text(&out));
+}
+
+/// A placed file whose art reaches onto the artboard from a box off it is plotted, also inside other
+/// objects and where an effect in the file moves its art. One with all its art off the artboard is left
+/// out.
+#[test]
+fn a_placed_file_plots_the_art_it_draws_past_its_box() {
+    type Holder = fn(&mut Document, Node) -> Node;
+    let alone: Holder = |_, n| n;
+    let cases: [(&str, Moved, Holder); 7] = [
+        ("alone", Moved::Drawn, alone),
+        ("effect", Moved::Effect, alone),
+        ("symbol effect", Moved::SymbolEffect, alone),
+        ("group", Moved::Drawn, |d, n| Node::group(d.alloc_id(), vec![Arc::new(n)])),
+        ("intertwine", Moved::Effect, |d, n| {
+            let kind = NodeKind::Intertwine { children: vec![Arc::new(n)] };
+            Node::new(d.alloc_id(), kind)
+        }),
+        ("clip", Moved::Drawn, |d, n| {
+            let clip = Node::path(d.alloc_id(), rect(-40.0, 30.0, 100.0, 60.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(n)]);
+            g.set_clips(true);
+            g
+        }),
+        ("symbol", Moved::Drawn, |d, n| {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "holder".into(), art: Arc::new(n) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
+        }),
+    ];
+    let plain = doc_with(|d| vec![stroked(d, line((25.0, 45.0), (55.0, 45.0)), Color::BLACK)]);
+    let want = plot(&plain, &opts(&plain));
+    assert!(!want.empty);
+    for (what, moved, holder) in cases {
+        let of = |x: f64| {
+            let d = doc_with(|d| {
+                let n = placed_past_box(d, what, x, moved);
+                vec![holder(d, n)]
+            });
+            plot(&d, &opts(&d))
+        };
+        let out = of(-35.0);
+        assert_eq!((text(&out), out.left_out.off), (text(&want), false), "{what}");
+        if what != "clip" {
+            let out = of(-535.0);
+            assert_eq!((out.empty, out.left_out.off), (true, true), "{what}: all of it off the artboard");
+        }
     }
 }
 

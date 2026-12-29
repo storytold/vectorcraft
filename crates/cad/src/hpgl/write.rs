@@ -34,9 +34,11 @@
 mod clip;
 mod left_out;
 mod nest;
+mod placed_box;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
@@ -50,6 +52,7 @@ use vectorcraft_effects::ArtAllowance;
 use crate::MAX_NEST;
 use clip::Region;
 pub use left_out::LeftOut;
+use placed_box::PlacedBoxes;
 
 /// Plotter units per point.
 const PLU_PER_PT: f64 = 1016.0 / 72.0;
@@ -84,8 +87,8 @@ fn max_generated() -> u64 {
     MAX_GENERATED.min(vectorcraft_doc::live::max_generated() as u64)
 }
 
-/// What the effects in the art of all the symbol instances of a plot may make: [`max_generated`] objects,
-/// and as many of distorted Repeaters.
+/// What the effects in the art of all the symbol instances and placed files of a plot may make:
+/// [`max_generated`] objects, and as many of distorted Repeaters.
 fn symbol_effects_allowance() -> ArtAllowance {
     let most = usize::try_from(max_generated()).unwrap_or(usize::MAX);
     ArtAllowance::new(most).with_added_objects(most)
@@ -294,6 +297,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
     // Baking adds the symbols of placed files.
     let along_lines = left_out::document_with_center_lines(doc);
     let doc = along_lines.as_ref().unwrap_or(doc);
+    let placed = Rc::new(PlacedBoxes::new(doc));
     // Each plot's lines in plotter units, with the points a move doesn't change dropped, its warnings,
     // and whether art lies off its region.
     let mut plots: Vec<(Lines, Vec<String>, bool)> = Vec::with_capacity(regions.len());
@@ -306,7 +310,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         };
         let span = MAX_COORD as f64 / PLU_PER_PT;
         let range = Rect::new(o.x - span, o.y - span, o.x + span, o.y + span);
-        let mut walk = Walk::new(doc, r.intersect(range), tolerance);
+        let mut walk = Walk::sharing(doc, r.intersect(range), tolerance, Rc::clone(&placed));
         walk.points = points;
         walk.origin = Some(o);
         walk.page = r;
@@ -627,9 +631,9 @@ struct Walk<'a> {
     off_boards: bool,
     /// Work spent comparing boxes and converting, flattening and testing outlines against `boards`.
     board_points: usize,
-    /// The symbol art that can still be copied to see whether art that is left out would plot
-    /// ([`left_out::draws`]).
-    instance_copies: left_out::InstanceCopies,
+    /// The symbol art looked at, and what can still be copied, to see whether art that is left out would
+    /// plot ([`left_out::draws`]).
+    seen_symbols: left_out::SeenSymbols,
     /// While the outlines of type are drawn.
     in_type: bool,
     /// The point plotter units count from, to leave out lines shorter than one.
@@ -649,9 +653,9 @@ struct Walk<'a> {
     nest: u32,
     /// Objects the symbol instances written held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
-    /// What the effects in the art of the symbol instances may still make, together
-    /// ([`symbol_effects_allowance`]). Instances off the region take from it too, as what holds an
-    /// instance of such art is not skipped by its bounds ([`Walk::effect_symbols`]).
+    /// What the effects in the art of the symbol instances and placed files may still make, together
+    /// ([`symbol_effects_allowance`]). Those off the region take from it too, as what holds such art is
+    /// not skipped by its bounds ([`Walk::effect_symbols`], [`PlacedBoxes::hides_art`]).
     symbol_effects: ArtAllowance,
     /// Objects the live art written made, together ([`MAX_GENERATED`]).
     generated: u64,
@@ -679,8 +683,10 @@ struct Walk<'a> {
     range_walking: bool,
     /// A copy of the document without its layers, to bake symbol art in ([`Walk::baked`]).
     scratch: Option<Document>,
-    /// The symbols whose art holds geometry effects ([`Walk::baked`]), or instances of such
-    /// symbols.
+    /// The boxes of the art of placed files, shared by the walks of an export.
+    placed: Rc<PlacedBoxes>,
+    /// The symbols whose bounds do not measure all they draw: those whose art holds geometry effects
+    /// ([`Walk::baked`]) or placed files that draw past their boxes, or instances of such symbols.
     effect_symbols: HashSet<String>,
 }
 
@@ -695,10 +701,18 @@ struct Spent {
 }
 
 impl<'a> Walk<'a> {
+    #[cfg(test)]
     fn new(doc: &'a Document, region: Rect, tolerance: f64) -> Self {
+        Self::sharing(doc, region, tolerance, Rc::new(PlacedBoxes::new(doc)))
+    }
+
+    /// A walk of `doc` that measures its placed files with `placed`, the boxes of the same document.
+    fn sharing(doc: &'a Document, region: Rect, tolerance: f64, placed: Rc<PlacedBoxes>) -> Self {
+        let symbols = doc.symbol_boxes().quick();
+        let effect_symbols = effect_symbols(doc, &symbols, &placed);
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick(),
+            symbols,
             brushes: Default::default(),
             region,
             edge: Region::new(vec![corners(region)], FillRule::NonZero),
@@ -709,7 +723,7 @@ impl<'a> Walk<'a> {
             off_page: false,
             off_boards: false,
             board_points: 0,
-            instance_copies: left_out::InstanceCopies::new(left_out::MAX_INSTANCE_COPIES),
+            seen_symbols: left_out::SeenSymbols::new(left_out::MAX_INSTANCE_COPIES),
             in_type: false,
             origin: None,
             tolerance,
@@ -743,7 +757,8 @@ impl<'a> Walk<'a> {
             },
             range_walking: false,
             scratch: None,
-            effect_symbols: effect_symbols(doc),
+            placed,
+            effect_symbols,
         }
     }
 
@@ -775,14 +790,17 @@ impl<'a> Walk<'a> {
         reach > 0.0 && overlaps(b.inflate(reach, reach), area)
     }
 
-    /// The box round all `n` can paint ([`Node::reach_bounds_with`]). The members of a layer or group
-    /// without a clipping path that are hidden or at 0% opacity are left out of it.
+    /// The box round all `n` can paint ([`PlacedBoxes::reach`]).
     fn reach(&self, n: &Node) -> Option<Rect> {
-        let (NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) = &n.kind else {
-            return n.reach_bounds_with(&self.symbols);
-        };
-        let o = n.appearance.outset();
-        shown(n.editing_children()).filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b)).map(|b| b.inflate(o, o))
+        self.placed.reach(&self.symbols, n)
+    }
+
+    /// Can `n` draw past [`Walk::reach`], so that it is not skipped by that box? Bounds don't measure the
+    /// effects in the art of symbols and placed files, which apply only once that art is placed, nor a
+    /// placed file that draws past its box in a live object or clipped group.
+    fn unmeasured(&self, n: &Node) -> bool {
+        let effects = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols, &self.symbols, &self.placed);
+        effects || self.placed.hides_art(&self.symbols, n)
     }
 
     /// Can art in the box `b` show on the region through the clipping masks around it?
@@ -801,10 +819,7 @@ impl<'a> Walk<'a> {
         if skips_plot_paint(n, force) {
             return;
         }
-        // Bounds don't measure the effects in symbol art, which apply only once an instance is
-        // placed: an instance of such art, and what holds one, is not skipped by its bounds.
-        let unmeasured = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols);
-        let skips = !n.is_layer() && !unmeasured;
+        let skips = !n.is_layer() && !self.unmeasured(n);
         // An object whose box is off the region, or that the clipping masks around it hide there, may
         // still draw on it. It gives the warnings about its own look only once something in it is
         // plotted, or for raster effects such as shadows, when they can paint on the region from art
@@ -865,20 +880,20 @@ impl<'a> Walk<'a> {
     /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard.
     fn note_off(&mut self, n: &Node, b: Rect) {
         if self.notes_off() {
-            let copies = self.instance_copies.left.get();
+            let copies = self.seen_symbols.left.get();
             self.off_page = self.off_page || (!self.lies_on(n, b, self.page) && self.would_plot(n));
             if !self.off_boards && self.looks_past_page() {
                 // Both looks at `n` have the same copies left, so that they agree on what it draws.
-                let left = self.instance_copies.left.replace(copies);
+                let left = self.seen_symbols.left.replace(copies);
                 self.off_boards = self.holds_art_off_boards(n, b);
-                self.instance_copies.left.set(left.min(self.instance_copies.left.get()));
+                self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
             }
         }
     }
 
     /// Would some of `n` plot if it lay on the plotted region ([`left_out::draws`])?
     fn would_plot(&self, n: &Node) -> bool {
-        left_out::draws(self.doc, &self.brushes, n, self.nest, &self.instance_copies)
+        left_out::draws(self.doc, &self.brushes, n, self.nest, &self.seen_symbols)
     }
 
     /// Is the art here noted when it lies off the page? Art that a clipping mask clips counts as one
@@ -1288,19 +1303,15 @@ impl<'a> Walk<'a> {
                 let left = max_generated() - self.generated;
                 let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
                 let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
-                let ((mut art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
+                let ((art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
                 if count > left {
                     self.generated = max_generated();
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
                 self.generated += count;
-                self.paint_groups(&mut art);
+                let art = if matches!(n.kind, NodeKind::PlacedDocument(_)) { self.placed_file(art) } else { self.live_art(art) };
                 self.nest += 1;
-                let art: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
-                // The art of a placed document can hold envelopes too.
-                let art = left_out::with_center_lines(&art).unwrap_or(art);
-                let art = with_outlines(self.doc, &self.brushes, &art).unwrap_or(art);
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
                 if undistorted && (!unsure || self.runs.len() > before) {
@@ -1309,6 +1320,27 @@ impl<'a> Walk<'a> {
             }
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// `art`, one level of evaluated live art, as the plot draws it: with the paint of its groups as paths,
+    /// envelopes that keep center lines, and the open paths to draw as lines marked.
+    fn live_art(&mut self, mut art: Vec<Node>) -> Vec<Arc<Node>> {
+        self.paint_groups(&mut art);
+        let art: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
+        let art = left_out::with_center_lines(&art).unwrap_or(art);
+        with_outlines(self.doc, &self.brushes, &art).unwrap_or(art)
+    }
+
+    /// `art`, the art of a placed file, as the plot draws it. The document's bake reaches its layers, not
+    /// the art of the files placed in it, so the geometry effects of that art apply here
+    /// ([`Walk::baked`]).
+    fn placed_file(&mut self, art: Vec<Node>) -> Vec<Arc<Node>> {
+        if !art.iter().any(vectorcraft_effects::needs_bake) {
+            return self.live_art(art);
+        }
+        let art: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
+        let art = left_out::with_center_lines(&art).unwrap_or(art);
+        art.into_iter().map(|a| Arc::new(self.baked(Arc::unwrap_or_clone(a)))).collect()
     }
 
     /// Convert group fills and strokes in evaluated live art to paths within the export budget.
@@ -1357,8 +1389,8 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Placed symbol art with its geometry effects applied: the document's bake reaches the
-    /// layers, not the symbols' art. Nor does the marking of the open paths to draw as lines
+    /// Placed art of a symbol or file with its geometry effects applied: the document's bake reaches the
+    /// layers, not that art. Nor does the marking of the open paths to draw as lines
     /// ([`with_outlines`]), which goes first. An object whose effects make more objects than the plot has
     /// left for them ([`Walk::symbol_effects`]) keeps its geometry without them, with a warning, and so do
     /// the later ones whose effects make any. Hidden objects take nothing from the shown ones.
@@ -1385,7 +1417,7 @@ impl<'a> Walk<'a> {
         scratch.layers = vec![art];
         let left_out = || (vectorcraft_effects::art_left_out(), vectorcraft_effects::group_effects_left_out());
         let before = left_out();
-        // The document's bake has baked the art of the placed files already.
+        // The files placed in the art get their effects when they are drawn ([`Walk::placed_file`]).
         let baked = vectorcraft_effects::bake_document_leaving_files_within(scratch, &mut self.symbol_effects);
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
         if left_out() != before {
@@ -1884,16 +1916,18 @@ fn with_outlines(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, nodes
     out
 }
 
-/// The symbols of `doc` whose art holds geometry effects, and those whose art holds instances of
-/// them, as deep as symbols are drawn ([`MAX_NEST`]).
-fn effect_symbols(doc: &Document) -> HashSet<String> {
-    let mut set: HashSet<String> = doc.symbols.iter().filter(|s| vectorcraft_effects::needs_bake(&s.art)).map(|s| s.name.clone()).collect();
+/// The symbols of `doc` whose art holds geometry effects or placed files that draw past their boxes, and
+/// those whose art holds instances of them, as deep as symbols are drawn ([`MAX_NEST`]). `symbols` and
+/// `placed` measure the art of `doc`.
+fn effect_symbols(doc: &Document, symbols: &SymbolBoxes, placed: &PlacedBoxes) -> HashSet<String> {
+    let unmeasured = |art: &Node| vectorcraft_effects::needs_bake(art) || placed.draws_past_box(symbols, art);
+    let mut set: HashSet<String> = doc.symbols.iter().filter(|s| unmeasured(&s.art)).map(|s| s.name.clone()).collect();
     for _ in 0..MAX_NEST {
         if set.is_empty() {
             break;
         }
-        let more: Vec<String> =
-            doc.symbols.iter().filter(|s| !set.contains(&s.name) && holds_instance_of(&s.art, &set)).map(|s| s.name.clone()).collect();
+        let holds = |art: &Node| holds_instance_of(art, &set, symbols, placed);
+        let more: Vec<String> = doc.symbols.iter().filter(|s| !set.contains(&s.name) && holds(&s.art)).map(|s| s.name.clone()).collect();
         if more.is_empty() {
             break;
         }
@@ -1902,11 +1936,13 @@ fn effect_symbols(doc: &Document) -> HashSet<String> {
     set
 }
 
-/// Is `n`, or anything in it, an instance of one of `symbols`?
-fn holds_instance_of(n: &Node, symbols: &HashSet<String>) -> bool {
+/// Is `n`, or anything in it, an instance of one of `names`? The art of placed files is looked through
+/// with `placed`.
+fn holds_instance_of(n: &Node, names: &HashSet<String>, symbols: &SymbolBoxes, placed: &PlacedBoxes) -> bool {
     match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => symbols.contains(symbol),
-        _ => n.children().into_iter().flatten().any(|c| holds_instance_of(c, symbols)),
+        NodeKind::SymbolInstance { symbol, .. } => names.contains(symbol),
+        NodeKind::PlacedDocument(p) => placed.shows_instance_of(symbols, p, names),
+        _ => n.children().into_iter().flatten().any(|c| holds_instance_of(c, names, symbols, placed)),
     }
 }
 

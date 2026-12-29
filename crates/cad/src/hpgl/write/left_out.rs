@@ -91,27 +91,42 @@ fn path_has_length(path: &PathData) -> bool {
     path.subpaths.iter().any(|s| (0..s.segment_count()).any(|i| has_length(&PathSeg::Cubic(s.segment(i)))))
 }
 
-/// Would a plot draw some of `n` if it lay on the plotted region? `copies`: what the search of the whole
-/// plot can still copy.
-pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, copies: &InstanceCopies) -> bool {
-    draws_with_seen(doc, brushes, n, nest, &mut SeenSymbols { plain: HashMap::new(), copies })
+/// Would a plot draw some of `n` if it lay on the plotted region? `seen`: what the search of the whole
+/// plot has found so far, and can still copy.
+pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
+    n.visible && shown_draws(doc, brushes, n, nest, seen)
 }
 
 /// How many objects of symbol art one plot copies to see what instances with changes of their own draw.
 /// An instance whose art goes past that counts as drawing nothing. It is VectorCraft's own limit.
 pub(super) const MAX_INSTANCE_COPIES: usize = if cfg!(test) { 1_000 } else { 100_000 };
 
-/// The symbol art that the search of one plot, all of one document, can still copy.
-pub(super) struct InstanceCopies {
-    /// How many more objects.
+/// The symbol art that the search of one plot, all of one document, has looked at and can still copy.
+pub(super) struct SeenSymbols {
+    /// How many more objects of symbol art can be copied.
     pub(super) left: Cell<usize>,
     /// The objects in the art of each symbol counted so far, by its name.
     pub(super) sizes: RefCell<HashMap<String, usize>>,
+    /// What the art of each symbol draws in an instance without changes of its own, by its name.
+    plain: RefCell<HashMap<String, PlainLook>>,
+    /// Did the current look leave out an instance because too little was left to copy its art?
+    cut: Cell<bool>,
 }
 
-impl InstanceCopies {
+/// What looks at the art of one symbol found, by how many symbols were around the instance. A deeper look
+/// can stop at [`MAX_NEST`] before the art that draws.
+#[derive(Clone, Copy, Default)]
+struct PlainLook {
+    /// The most symbols around an instance that draws something.
+    draws_to: Option<u32>,
+    /// The fewest symbols around an instance that draws nothing, and the most that can be left to copy for
+    /// that to hold: a look that left out an instance can find more with more left.
+    nothing_from: Option<(u32, usize)>,
+}
+
+impl SeenSymbols {
     pub(super) fn new(left: usize) -> Self {
-        Self { left: Cell::new(left), sizes: RefCell::default() }
+        Self { left: Cell::new(left), sizes: RefCell::default(), plain: RefCell::default(), cut: Cell::new(false) }
     }
 
     /// Take a copy of the art of `s` from what is left. `false`, with nothing taken, when it is larger.
@@ -125,36 +140,46 @@ impl InstanceCopies {
         let left = self.left.get().checked_sub(size);
         left.inspect(|left| self.left.set(*left)).is_some()
     }
-}
 
-/// The symbol art that [`draws`] has looked at for one object. Art that draws ends the search, so all of
-/// it draws nothing.
-struct SeenSymbols<'a> {
-    /// The symbols whose art was seen as an instance without changes of its own draws it, each with the
-    /// fewest symbols that were around such an instance.
-    plain: HashMap<String, u32>,
-    copies: &'a InstanceCopies,
-}
-
-impl SeenSymbols<'_> {
-    /// Does the art of `symbol` draw something as instance `n`, `nest` symbols deep, shows it? Art looked
-    /// at for an instance like it, no deeper than it, is not looked at again. A deeper look can have
-    /// stopped at [`MAX_NEST`] before the art that draws. Instances with changes of their own can each draw
-    /// other art, so they are not skipped for one another.
-    fn instance_draws(&mut self, doc: &Document, brushes: &BrushLookup, n: &Node, symbol: &str, nest: u32) -> bool {
+    /// Does the art of `symbol` draw something as instance `n`, `nest` symbols deep, shows it? Instances
+    /// with changes of their own can each draw other art, so each is looked at.
+    fn instance_draws(&self, doc: &Document, brushes: &BrushLookup, n: &Node, symbol: &str, nest: u32) -> bool {
         let extras = n.extras();
         if extras.symbol_overrides.is_empty() && extras.repeater_color.is_none() && vectorcraft_brush::stain(n).is_none() {
-            if self.plain.get(symbol).is_some_and(|seen| *seen <= nest) {
-                return false;
-            }
-            self.plain.insert(symbol.to_string(), nest);
-            return doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
+            return self.plain_draws(doc, brushes, symbol, nest);
         }
-        if self.copies.left.get() == 0 {
+        let Some(s) = doc.symbol(symbol) else { return false };
+        if self.left.get() == 0 || !self.take(s) {
+            self.cut.set(true);
             return false;
         }
-        let Some(s) = doc.symbol(symbol).filter(|s| self.copies.take(s)) else { return false };
         shown_draws(doc, brushes, &vectorcraft_brush::instance_art(&s.art, n), nest + 1, self)
+    }
+
+    /// [`Self::instance_draws`] of an instance without changes of its own. The art is looked at again only
+    /// where the looks so far do not tell what it draws `nest` symbols deep.
+    fn plain_draws(&self, doc: &Document, brushes: &BrushLookup, symbol: &str, nest: u32) -> bool {
+        let known = self.plain.borrow().get(symbol).copied().unwrap_or_default();
+        if known.draws_to.is_some_and(|deepest| nest <= deepest) {
+            return true;
+        }
+        let left = self.left.get();
+        if let Some((_, most)) = known.nothing_from.filter(|(fewest, most)| *fewest <= nest && left <= *most) {
+            self.cut.set(self.cut.get() || most != usize::MAX);
+            return false;
+        }
+        let keep = |look: PlainLook| self.plain.borrow_mut().insert(symbol.to_string(), look);
+        // Until the look ends, the symbol draws nothing in its own art.
+        keep(PlainLook { nothing_from: Some((nest, usize::MAX)), ..known });
+        let cut_before = self.cut.replace(false);
+        let draws = doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
+        let cut = self.cut.replace(cut_before || self.cut.get());
+        if draws {
+            keep(PlainLook { draws_to: Some(nest), ..known });
+        } else if cut {
+            keep(PlainLook { nothing_from: Some((nest, left)), ..known });
+        }
+        draws
     }
 }
 
@@ -164,19 +189,14 @@ fn instance_has_own_look(doc: &Document, brushes: &BrushLookup, n: &Node) -> boo
     top_stroke(doc, brushes, n).is_some() || n.appearance.effects.iter().any(|e| e.visible)
 }
 
-fn draws_with_seen(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &mut SeenSymbols<'_>) -> bool {
-    n.visible && shown_draws(doc, brushes, n, nest, seen)
-}
-
-/// [`draws_with_seen`] of `n` as if it were visible, as the root of a symbol's art is in every instance.
-fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &mut SeenSymbols<'_>) -> bool {
+/// [`draws`] of `n` as if it were visible, as the root of a symbol's art is in every instance.
+fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
     if n.is_guide() || n.is_template() || plots_nothing(doc, brushes, n) {
         return false;
     }
     match &n.kind {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-            (has_own_look(doc, brushes, n) && holds_art(doc, n))
-                || n.children().into_iter().flatten().any(|c| draws_with_seen(doc, brushes, c, nest, seen))
+            (has_own_look(doc, brushes, n) && holds_art(doc, n)) || n.children().into_iter().flatten().any(|c| draws(doc, brushes, c, nest, seen))
         }
         NodeKind::SymbolInstance { symbol, .. } => {
             instance_has_own_look(doc, brushes, n) || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))

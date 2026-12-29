@@ -24019,6 +24019,8 @@ Clipping masks cut the art they clip, and the art is cut at the artboard's edges
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a
 warning. A stroked path in an envelope is its distorted center line too, also with `distortAppearance` on. The one
 exception is an envelope in a placed document that another envelope holds: its strokes are drawn as their outlines.
+A placed file is plotted with the effects in its art, and with all its art on the artboard, also the art past the box
+that the file was placed by.
 
 A plot without lines gives the warning `the plot is empty`, or `the plot of artboard 2 is empty` in a document with more
 than one artboard. The warning names what the plot leaves out: art off the artboard, hidden or non-printing art (art at
@@ -24026,8 +24028,9 @@ than one artboard. The warning names what the plot leaves out: art off the artbo
 `the plot leaves out …` with the same reasons, where art counts as off the artboard only when it lies off every artboard
 of the document. Guides, template layers, clipping paths, empty type and paths without a length are not counted. The art
 of a symbol instance, live object or placed file counts as one object, and so does the art under a clipping mask, which counts as off the
-artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, and in
-a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
+artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, nor
+is a symbol instance or placed file off every artboard whose art has effects that change its shape when other art is
+plotted, and in a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
 symbol instances with a stain or other changes of their own stops after 100,000 objects of their symbols' art.
 
 Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
