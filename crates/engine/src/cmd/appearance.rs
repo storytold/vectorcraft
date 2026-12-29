@@ -2582,6 +2582,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         || k.miter
         || k.dash;
     let kept_text: Option<super::graph::LabelTextChange> = to_characters.then_some(&kept_text);
+    // The labels whose fill follows the picked paragraph style, since the pick gives them no fill itself.
+    let following = |ids: &[NodeId]| -> Vec<NodeId> { ids.iter().copied().filter(|id| !f.color && label_styles.contains_key(id)).collect() };
     if !ranges.is_empty() {
         let ids: Vec<NodeId> = ranges.iter().map(|(f, _)| *f).collect();
         let before = s.doc()?.doc.clone();
@@ -2597,6 +2599,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|(id, _)| *id)
             .collect();
         super::overprint::edit_counted(s, "Eyedropper", |d| {
+            let legends = super::textstyles::LegendFills::before(d, &following(&whole));
             for &(id, range) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (start, end) = range.unwrap_or((0, vectorcraft_text::edit::runs_len(&t.runs)));
@@ -2619,6 +2622,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             }
             check_text_bounds(d)?;
             let labels = super::graph::capture_label_text(d, &whole, kept_text, kept_para)?;
+            legends.settle(d, &styles, None);
             Ok(count_changed(d, &before, &ids) + usize::from(labels))
         })?;
         return Ok(finish(s, &ids));
@@ -2628,6 +2632,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // A graph label takes the paints on its characters, which the graph keeps for its kind of label.
     let labels = super::graph::graph_labels_among(&before, &targets);
     super::overprint::edit_counted(s, "Eyedropper", |d| {
+        let legends = super::textstyles::LegendFills::before(d, &following(&targets));
         for id in &targets {
             if let Some(n) = d.node_mut(*id) {
                 match part_of(id) {
@@ -2712,6 +2717,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // `append` adds rows and leaves the characters as they were.
         let text = !append && super::graph::capture_label_text(d, &targets, kept_text, kept_para)?;
+        legends.settle(d, &styles, None);
         // A graph line is a path: a whole pick and `append` write its rows. A pick of some attributes keeps those it
         // changed, and the rest stay as its kind keeps them, which the line may not show yet. Row attributes the graph
         // does not keep for its lines (caps, joins, miter limit, dashes) leave what its kind keeps as it is.

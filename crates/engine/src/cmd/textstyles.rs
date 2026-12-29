@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Node;
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
-use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_doc::{CharStyle, Document, LabelStyles, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
 pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 
@@ -51,7 +51,7 @@ impl StyleAttrs {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Char,
     Para,
 }
@@ -861,7 +861,8 @@ fn left_to_normal_para(d: &Document, defs: [&Map<String, Value>; 2]) -> HashMap<
 fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new: &StyleAttrs) -> Result<()> {
     let styles = TypeStyles::of(d);
     let painted = |style: &StyleAttrs| ["fill", "stroke"].into_iter().any(|k| style.attrs.contains_key(k) || style.chars.contains_key(k));
-    let labels = if painted(old) || painted(new) { graph_labels(d) } else { HashSet::new() };
+    let paints = painted(old) || painted(new);
+    let labels = if paints { graph_labels(d) } else { HashSet::new() };
     let (was, now) = match kind {
         Kind::Char => (styles.with_char(name, &old.attrs), styles.with_char(name, &new.attrs)),
         Kind::Para => (styles.with_para(name, &old.chars), styles.with_para(name, &new.chars)),
@@ -963,12 +964,19 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         (changed, leading_at)
     };
     let mode = d.color_mode;
+    // The pies that pick the fill of their legend labels now that the style no longer gives it.
+    let mut picking = vec![];
     each_node_with_text_mut(d, &mut |n| {
         // The labels of a graph follow when it is drawn again too.
         if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            let settled = (paints && !g.picks_legend_fill()).then(|| LegendFill::of(&g.label_styles));
             super::graph::update_kept_labels(g, mode, &mut |t| {
                 with_label_gradients_placed(&was, &para_names(t), t, &mut update);
             });
+            if let Some(before) = settled {
+                before.settle(&mut g.label_styles, &was, &now, None);
+                picking.extend(g.picks_legend_fill().then_some(n.id));
+            }
         }
         if let NodeKind::Text(t) = &mut n.kind {
             let updated = if labels.contains(&n.id) { with_label_gradients_placed(&was, &para_names(t), t, &mut update) } else { update(t) };
@@ -980,7 +988,9 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
             }
         }
         Ok(())
-    })
+    })?;
+    super::graph::set_wedge_contrast(d, &picking);
+    Ok(())
 }
 
 /// Change the style name of every run (char) or paragraph (para) in the document's type, and those
@@ -1630,7 +1640,10 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         Ok(st)
     };
     let count = ids.len();
+    // Like `text.setFormat`, only a style given to whole text objects changes what a graph keeps.
+    let whole = range.map_or(&ids[..], |_| &ids[..0]);
     s.edit_named("Apply {name}", &name, name == kind.normal(), |d, _| {
+        let legends = LegendFills::before(d, whole);
         // The graph labels among the text, by the paragraph style their graph keeps for their kind.
         let labels = super::graph::kept_label_para_styles(d, ids.iter().copied());
         // By the paragraph's style.
@@ -1727,11 +1740,10 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 }
             }
         }
-        // Like `text.setFormat`, only a style given to whole text objects changes what a graph keeps.
         if range.is_some() {
             return Ok(());
         }
-        match kind {
+        let kept = match kind {
             Kind::Char => keep_label_characters(d, &labels, &|para, cur| char_fn(cur, &layer(para)?).map(Some)),
             Kind::Para => {
                 let changes = std::cell::RefCell::new(changes);
@@ -1747,9 +1759,106 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 })?;
                 Ok(())
             }
-        }
+        };
+        legends.settle(d, &styles, clear.then_some(kind));
+        kept
     })?;
     Ok(json!({ "count": count }))
+}
+
+/// What a graph keeps of the look of its legend labels: their paragraph style, character style and fill, and whether the
+/// fill is their own ([`LabelStyles::legend_fill_is_own`]).
+struct LegendFill {
+    para: Option<String>,
+    name: Option<String>,
+    fill: Option<vectorcraft_color::Paint>,
+    own: bool,
+}
+
+impl LegendFill {
+    fn of(l: &LabelStyles) -> Self {
+        Self {
+            para: l.legend_para.as_ref().and_then(|para| para.style_name.clone()),
+            name: l.legend.as_ref().and_then(|st| st.style_name.clone()),
+            fill: l.legend.as_ref().map(|st| st.fill.clone()),
+            own: l.legend_fill_is_own(),
+        }
+    }
+
+    /// The fill that the styles over `[Normal Character Style]` give labels in paragraph style `para` and character style
+    /// `name`, as a graph keeps it.
+    fn given(styles: &TypeStyles, para: Option<&str>, name: Option<&str>) -> Option<vectorcraft_color::Paint> {
+        let sets = styles.attrs_over_normal(para, name).contains_key("fill");
+        sets.then(|| super::gradient::unplaced(&styles.layered(para, name).fill))
+    }
+
+    /// After an edit of the styles of legend labels that kept `self` and now keep `l`, from the styles `was` to `now`,
+    /// say in `l` whether their fill is their own. A fill that a style over `[Normal Character Style]` gives is, black
+    /// included. The default black that is left where the style that gave the fill no longer does, or where the edit
+    /// cleared the fill as an override (`cleared`, by the kind of style applied), is not: a pie then picks black or white
+    /// by the wedge. A fill the edit left alone stays what it was.
+    fn settle(&self, l: &mut LabelStyles, was: &TypeStyles, now: &TypeStyles, cleared: Option<Kind>) {
+        let after = Self::of(l);
+        let name = after.name.as_deref();
+        let (old, new) = (Self::given(was, self.para.as_deref(), name), Self::given(now, after.para.as_deref(), name));
+        let left = match cleared {
+            Some(Kind::Char) => true,
+            // Applying a paragraph style clears the overrides of the attributes that the styles set.
+            Some(Kind::Para) => old.is_some(),
+            None => false,
+        };
+        let own = if new.is_some() {
+            self.own || new == after.fill
+        } else {
+            self.own && !left && self.fill == after.fill && (old.is_none() || old != after.fill)
+        };
+        if own {
+            l.legend_fill_set |= !l.legend_fill_is_own();
+        } else if l.legend_fill_set {
+            l.legend_fill_set = false;
+            // A fill that is not the default black stays marked as the labels' own.
+            l.mark_own_legend_fill();
+        }
+    }
+}
+
+/// The [`LegendFill`] of each graph that generates some legend labels, with one of those labels, read before their styles
+/// change.
+pub(crate) struct LegendFills(Vec<(NodeId, NodeId, LegendFill)>);
+
+impl LegendFills {
+    /// Read the graphs of `d` that generate the legend labels among `ids`. The labels that a pie draws white on its dark
+    /// wedges take the black it keeps, so that they follow a style as the kept fill does.
+    pub(crate) fn before(d: &mut Document, ids: &[NodeId]) -> Self {
+        let fills = super::graph::legend_label_graphs(d, ids)
+            .into_iter()
+            .filter_map(|(id, label)| Some((id, label, LegendFill::of(&d.node(id)?.extras().graph.as_deref()?.label_styles))))
+            .collect();
+        super::graph::drop_wedge_contrast(d, ids);
+        Self(fills)
+    }
+
+    /// Settle whether the legend fill of each graph is its labels' own ([`LegendFill::settle`]), after an edit put the
+    /// labels in other styles of `styles`, and draw the labels of the pies that pick their fill in black or white by
+    /// their wedges.
+    pub(crate) fn settle(self, d: &mut Document, styles: &TypeStyles, cleared: Option<Kind>) {
+        for (id, label, before) in &self.0 {
+            // A graph keeps no character style for labels in a paragraph style that gives them the default black. It needs
+            // one to keep that fill as theirs.
+            let unkept = d.node(*id).and_then(|n| n.extras().graph.as_deref()).is_some_and(|g| {
+                let now = LegendFill::of(&g.label_styles);
+                now.fill.is_none() && LegendFill::given(styles, now.para.as_deref(), None).is_some()
+            });
+            if unkept {
+                super::graph::capture_label_styles_given(d, &[*label], &|_| {});
+            }
+            if let Some(g) = d.node_mut(*id).and_then(|n| n.extras_if_any()).and_then(|e| e.graph.as_deref_mut()) {
+                before.settle(&mut g.label_styles, styles, styles, cleared);
+            }
+        }
+        let graphs: Vec<NodeId> = self.0.into_iter().map(|(id, ..)| id).collect();
+        super::graph::set_wedge_contrast(d, &graphs);
+    }
 }
 
 /// Give the character style each graph keeps for the kinds of the labels `labels` (by label, the paragraph style kept

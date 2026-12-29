@@ -1085,6 +1085,14 @@ fn overprint_of_selected_type_paths_changes_their_own_rows() {
         (Value::Null, "object.setOverprint", json!({"fill": true}), [vec![false, true], vec![true, true]], (json!(true), json!(false))),
         (Value::Null, "attributes.set", both.clone(), [vec![true, true], vec![true, true]], (json!(true), json!(true))),
         (json!(1), "object.setOverprint", json!({"fill": true}), [vec![false, true], vec![false, true]], (json!(true), json!(false))),
+        // Without `item`, `aligned` leaves the active row the same index on every type path, and so does the saved step.
+        (
+            json!(1),
+            "object.setOverprint",
+            json!({"fill": true, "aligned": true}),
+            [vec![false, true], vec![false, true]],
+            (json!(true), json!(false)),
+        ),
         (json!(1), "attributes.set", both, [vec![true, true], vec![false, true]], (json!(true), json!(true))),
     ] {
         let case = format!("{command}, active row {active}");
@@ -1120,6 +1128,8 @@ fn overprint_of_selected_type_paths_changes_their_own_rows() {
     s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
     let steps = undo_steps(&s);
     assert!(s.execute("object.setOverprint", &json!({"id": null, "fill": true})).is_err(), "a null id is not the selection");
+    let e = s.execute("attributes.set", &json!({"typePaths": true, "note": "proof"})).unwrap_err().to_string();
+    assert!(e.contains("typePaths"), "no overprint value and no named type: {e}");
     assert_eq!(undo_steps(&s), steps);
 }
 

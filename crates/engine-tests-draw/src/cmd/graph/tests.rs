@@ -10558,6 +10558,62 @@ fn labels_keep_an_applied_style_when_the_graph_is_drawn_again() {
     assert_eq!(kept(&s), Some((None, 25.0)), "undone with the edit");
 }
 
+/// On a pie with Legends in Wedges, legend labels show the fill that an applied style gives them, black included. When a
+/// style without a fill, an edit of the style or `clearOverrides` takes the fill away, the pie picks black or white by the
+/// wedge again. The label shows its fill at once, as it does when the graph is drawn again.
+#[test]
+fn wedge_legend_labels_show_the_fill_of_a_style_and_the_contrast_without_one() {
+    let clear = |name: &str| json!({"name": name, "clearOverrides": true});
+    let style = |name: &str| json!({"name": name});
+    let black_fill = || ("paint.setFill", json!({"color": "#000000"}));
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    let (white, black, red) = ("#ffffff", "#000000", "#ff0000");
+    let cases = [
+        (vec![("charStyle.apply", clear("[Normal Character Style]"))], white),
+        (vec![("charStyle.apply", clear("Plain"))], white),
+        (vec![("charStyle.apply", style("Black"))], black),
+        (vec![("charStyle.apply", style("Black")), ("charStyle.apply", clear("Plain"))], white),
+        (vec![black_fill(), ("charStyle.apply", style("Plain"))], black),
+        (vec![black_fill(), ("charStyle.apply", clear("Plain"))], white),
+        (vec![("paraStyle.apply", style("Red"))], red),
+        (vec![("paraStyle.apply", style("Black"))], black),
+        (vec![("paraStyle.apply", style("Red")), ("paraStyle.apply", style("Plain"))], white),
+        (vec![("paraStyle.apply", style("Black")), ("paraStyle.apply", style("Plain"))], white),
+        (vec![black_fill(), ("paraStyle.apply", style("Plain"))], black),
+        (vec![("paraStyle.apply", style("Red")), ("appearance.copyFrom", json!({"apply": picks}))], white),
+        (vec![("paraStyle.apply", style("Red")), ("paraStyle.setAttrs", json!({"name": "Red", "charAttrs": {"tracking": 10.0}}))], white),
+    ];
+    every_case(cases, |(steps, want)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+        let fill = |hex: &str| Paint::solid(vectorcraft_color::Color::from_hex(hex).unwrap());
+        s.execute("charStyle.new", &json!({"name": "Plain", "attrs": {"tracking": 10.0}})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Black", "attrs": {"fill": fill(black)}})).unwrap();
+        for (name, chars) in [("Plain", json!({})), ("Black", json!({"fill": fill(black)})), ("Red", json!({"fill": fill(red)}))] {
+            s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": chars})).unwrap();
+        }
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [source]})).unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        let shown = |s: &Session| label_run_style(s, id, "Legend", "a").fill.color().map(|c| c.to_hex()).unwrap_or_default();
+        assert_eq!(shown(&s), white, "on the black wedge");
+        for (command, params) in steps {
+            let mut params = params.clone();
+            if *command != "paraStyle.setAttrs" {
+                params["ids"] = json!([text_id(&s, id, "Legend", "a").0]);
+            }
+            if *command == "appearance.copyFrom" {
+                params["source"] = json!(source);
+            }
+            s.execute(command, &params).unwrap();
+        }
+        assert_eq!(shown(&s), *want, "after the commands");
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+        assert_eq!(shown(&s), *want, "drawn again");
+    });
+}
+
 /// A gradient that a paragraph style places on its characters is kept without that placement for the labels in the style,
 /// and still follows the style: another style, or another paint in the style, replaces it.
 #[test]

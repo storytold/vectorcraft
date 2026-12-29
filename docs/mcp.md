@@ -3043,7 +3043,9 @@ own box when the graph is drawn again, so `paint.setGradientGeom` and the `paint
 placement they set there. A stroke weight and dashes are stored as the label shows them, also on a label that was
 scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
 a pie with Legends in Wedges, a fill a command sets on the legend labels is drawn on every wedge, black included, until
-that command is undone; a size, font or stroke change does not set one. Before that, their fill is stored only when
+that command is undone; a size, font or stroke change does not set one. A fill that an applied character or paragraph
+style gives is drawn on every wedge too. When the labels then lose it, to a style without a fill, an edit of the style or
+`clearOverrides`, the pie draws them in black or white by the wedge again. Before that, their fill is stored only when
 every legend label the command reaches ends up with the same fill. The recolor commands also need to be given the legend
 labels themselves: a recolor given the graph or a group that holds it does not store their fill. When their fill is not
 stored, they are drawn again in black, or white on a dark wedge. `paint.default` stores the black fill and no stroke for
@@ -12491,7 +12493,8 @@ on OK. Cancel restores the original artwork.
 
 Each fill and stroke (and each character's fill and stroke) can overprint: its inks print over the inks below instead
 of knocking them out. `object.setOverprint {fill?, stroke?, item?, aligned?, ids?}` sets it (groups set their contents, type its
-characters too; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
+characters too; while only type paths are selected, or with `typePaths: true` and `ids`, the rows of the type paths change
+instead; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
 without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates

@@ -164,6 +164,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if part.is_some() && ["overprintFill", "overprintStroke", "showCenter"].iter().any(|k| p.get(*k).is_some()) {
         return Err(super::brushsym::part_only());
     }
+    // `typePaths` needs named type objects, with an overprint value or without.
+    if super::typepath::names_type_paths(p)? {
+        super::typepath::named_targets(s, p)?;
+    }
     let jobs = if part.is_some() { OverprintJobs::default() } else { overprint_jobs(s, p, C, ["overprintFill", "overprintStroke"])? };
     let edits = Edits::parse(p)?;
     if jobs.is_empty() && edits.is_empty() {

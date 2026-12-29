@@ -1387,6 +1387,51 @@ pub fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode:
     }
 }
 
+/// The graphs that generate the legend labels among `ids`, each once, with the first of those labels.
+pub fn legend_label_graphs(doc: &Document, ids: &[NodeId]) -> Vec<(NodeId, NodeId)> {
+    let mut own = HashMap::new();
+    let mut seen = HashSet::new();
+    ids.iter()
+        .filter_map(|id| Some((graph_label_of(doc, *id, &mut own)?, *id)))
+        .filter(|((graph, role), _)| *role == Role::Legend && seen.insert(*graph))
+        .map(|((graph, _), id)| (graph, id))
+        .collect()
+}
+
+/// Give the white characters of the legend labels among `ids` whose pie picks their fill
+/// ([`GraphSpec::picks_legend_fill`]) the black fill and the overprint the pie keeps, so that an edit of their styles sees
+/// the attributes a redraw starts from. [`set_wedge_contrast`] draws them white again.
+pub fn drop_wedge_contrast(doc: &mut Document, ids: &[NodeId]) {
+    let mode = doc.color_mode;
+    let mut own = HashMap::new();
+    let picked: Vec<(NodeId, CharStyle)> = ids
+        .iter()
+        .filter_map(|id| {
+            let (graph, role) = graph_label_of(doc, *id, &mut own)?;
+            let g = doc.node(graph)?.extras().graph.as_deref()?;
+            (role == Role::Legend && g.picks_legend_fill()).then(|| (*id, label_style(g, role, mode)))
+        })
+        .collect();
+    let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+    for (id, kept) in picked {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { continue };
+        for r in t.runs.iter_mut().filter(|r| !is_dark(&r.style.fill) && black_or_white(&r.style.fill, &converted)) {
+            (r.style.fill, r.style.overprint_fill) = (kept.fill.clone(), kept.overprint_fill);
+        }
+    }
+}
+
+/// Give the black and white legend labels of those of `graphs` that pick their fill ([`GraphSpec::picks_legend_fill`]) the
+/// contrast a redraw sets: white on a dark wedge, black on a light one.
+pub fn set_wedge_contrast(doc: &mut Document, graphs: &[NodeId]) {
+    let mode = doc.color_mode;
+    for graph in graphs {
+        if let Some(n) = doc.node_mut(*graph).filter(|n| n.extras().graph.as_deref().is_some_and(picks_legend_fill)) {
+            restore_contrast(n, &[*graph], mode);
+        }
+    }
+}
+
 /// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
 fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
     let mut changed = vec![];
