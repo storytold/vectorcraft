@@ -2269,17 +2269,12 @@ impl Targets {
         let (mut budget, mut pieces_left) = (BUDGET, BUDGET);
         walk_but_topmost_first(&art.doc.layers, None, &skip, &moving, &mut |v| {
             let NodeKind::Path { path, guide, .. } = &v.node.kind else { return };
-            if budget == 0
-                || (*guide && !cx.guides_visible)
-                || (cx.hide_templates && v.outward().any(|ancestor| ancestor.node.is_template()))
-            {
+            if budget == 0 || (*guide && !cx.guides_visible) || (cx.hide_templates && v.outward().any(|ancestor| ancestor.node.is_template())) {
                 return;
             }
             let clipped = v.masks(art.masks);
             if (art.scope.artboard.is_some() || clipped.is_some())
-                && !v.node.geometric_bounds().is_some_and(|bounds| {
-                    art.keeps(bounds) && clipped.as_ref().is_none_or(|masks| masks.may_show(bounds))
-                })
+                && !v.node.geometric_bounds().is_some_and(|bounds| art.keeps(bounds) && clipped.as_ref().is_none_or(|masks| masks.may_show(bounds)))
             {
                 return;
             }

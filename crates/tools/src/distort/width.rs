@@ -742,14 +742,7 @@ struct WidthSnap(RefCell<Option<Box<WidthTargets>>>);
 
 impl WidthSnap {
     /// Placement, moving and copying follow the same branch of the stroke at a crossing.
-    fn on_stroke(
-        &self,
-        cx: &ToolContext,
-        owner: NodeId,
-        sp: &SubPath,
-        (seg, u, q): (usize, f64, Point),
-        dragging: bool,
-    ) -> (f64, Point, Vec2) {
+    fn on_stroke(&self, cx: &ToolContext, owner: NodeId, sp: &SubPath, (seg, u, q): (usize, f64, Point), dragging: bool) -> (f64, Point, Vec2) {
         let c = sp.segment(seg);
         let count = sp.segment_count();
         let tol = cx.snap_tol();
