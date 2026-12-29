@@ -32,6 +32,7 @@ mod envelope_edit;
 mod expand;
 mod expand_group_paint;
 mod expand_incomplete_effects;
+mod expand_knockout;
 mod expand_own_effects;
 mod expand_symbols;
 mod eyedropper;

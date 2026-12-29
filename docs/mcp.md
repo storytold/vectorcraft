@@ -15644,7 +15644,10 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or
+glow replaces the object with the image). When a group, layer or blend whose members knock each other out has such a
+shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
+sublayers or with a clipping path that paints. The pieces of any other object never knock each other out, so the object
+stays one element of a knockout group around it. When a fill or stroke of a path, compound path or type has a blend mode, or
 a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
 stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a

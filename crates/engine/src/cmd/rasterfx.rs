@@ -1356,6 +1356,38 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
     }
 }
 
+/// [`put_below`] with `images` (bottom first), which draws as the object of `m` does with its shadows and
+/// outer glows. Members of `m` that knock each other out go in a group of their own above the images
+/// ([`nest_knockout_members`]). With `enclosing`, the objects around `m` knock each other out, so a group of
+/// the art and its images is one element there, and the art in it keeps the knockout it takes from them.
+pub(crate) fn lay_below(d: &mut Document, m: &mut Node, images: Vec<Node>, enclosing: bool) {
+    nest_knockout_members(d, m, enclosing);
+    let wraps = !matches!(m.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
+    // Each goes in first: the last one put is the lowest.
+    for image in images.into_iter().rev() {
+        put_below(d, m, image);
+    }
+    if !enclosing || !wraps {
+        return;
+    }
+    m.knockout = Knockout::Off;
+    if let Some(art) = m.children_mut().and_then(|children| children.last_mut())
+        && art.knockout == Knockout::Neutral
+        && matches!(art.kind, NodeKind::Group { clip: true, .. } | NodeKind::Blend { .. })
+    {
+        Arc::make_mut(art).knockout = Knockout::On;
+    }
+}
+
+/// `n` with the knockout it takes from the objects around it (`enclosing`) as its own setting, when it is
+/// a group, a layer or a blend: the image of its effects is drawn apart from them.
+pub(crate) fn with_taken_knockout(n: &Node, enclosing: bool) -> Cow<'_, Node> {
+    if !enclosing || n.knockout != Knockout::Neutral || !n.members_knock_out(enclosing) {
+        return Cow::Borrowed(n);
+    }
+    Cow::Owned(Node { knockout: Knockout::On, ..n.clone() })
+}
+
 fn is_container(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
 }
@@ -1990,9 +2022,16 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !imaged(n, which) {
         return Some(walk_members(out, n, report));
     }
-    if let Some(g) = placed_symbol(out, n) {
+    if let Some(mut g) = placed_symbol(out, n) {
+        // The canvas draws an instance with effects as one element, whose parts do not take the knockout
+        // of the group around it.
+        if g.knocks_out(report.knocked_out) {
+            g.knockout = Knockout::Off;
+        }
         return Some(walk(out, &g, report).unwrap_or(g));
     }
+    let settled = with_taken_knockout(n, report.knocked_out);
+    let n = &*settled;
     let below = below_only(n);
     // The object's own Rasterize effect, last of its raster effects, makes one image of all its fills and
     // strokes, each as it paints on the object: apart, one takes its opacity after its raster effects.
@@ -2023,22 +2062,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
             report.record(out, n, image);
         }
         let mut m = walk(out, &v, report).unwrap_or(v);
-        nest_knockout_members(out, &mut m, report.knocked_out);
-        let wraps = !matches!(m.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
-        // Each goes in first: the last one put is the lowest.
-        for image in images.into_iter().rev() {
-            put_below(out, &mut m, image);
-        }
-        if report.knocked_out && wraps {
-            // The shadow and the wrapped object form one knockout element.
-            m.knockout = Knockout::Off;
-            if let Some(inner) = m.children_mut().and_then(|children| children.last_mut())
-                && inner.knockout == Knockout::Neutral
-                && matches!(inner.kind, NodeKind::Group { clip: true, .. } | NodeKind::Blend { .. })
-            {
-                Arc::make_mut(inner).knockout = Knockout::On;
-            }
-        }
+        lay_below(out, &mut m, images, report.knocked_out);
         m
     } else {
         let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;

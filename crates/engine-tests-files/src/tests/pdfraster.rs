@@ -658,6 +658,27 @@ fn an_objects_own_shadow_lies_under_its_members_that_knock_out() {
     }
 }
 
+/// The canvas draws a symbol instance with a shadow as one element of a knockout group, whose parts composite
+/// with each other. The group that replaces the instance does too.
+#[test]
+fn an_instance_with_a_shadow_stays_one_element_whose_parts_do_not_knock_out() {
+    let mut d = Document::new(200.0, 200.0);
+    let children = translucent_pair(&mut d);
+    let art = Node::group(d.alloc_id(), children);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    let instance = with(instance, shadow());
+    let mut around = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    around.knockout = Knockout::On;
+    add(&mut d, around);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let around = &flat.layers[0].children().unwrap()[0];
+    let [made] = around.children().unwrap().as_slice() else { panic!("the instance stays one object") };
+    let [below, art] = made.children().unwrap().as_slice() else { panic!("the shadow and the art") };
+    assert!(matches!(below.kind, NodeKind::Image(_)));
+    assert_eq!([around.knockout, made.knockout, art.knockout], [Knockout::On, Knockout::Off, Knockout::Neutral]);
+}
+
 /// A clipping layer whose members knock each other out keeps its clipping path, under the image of the
 /// layer's own shadow and the group of the members.
 #[test]
