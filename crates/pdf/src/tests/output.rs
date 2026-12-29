@@ -151,6 +151,24 @@ fn separates_images_as_shown_tells_which_settings_give_rgb_images_the_documents_
 }
 
 #[test]
+fn converts_profiled_images_tells_when_only_images_with_the_documents_profile_change_their_inks() {
+    let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
+    let own = cms::active_settings().cmyk;
+    let other = cms::FOGRA52_CMYK;
+    assert_ne!(own, other);
+    for (what, settings, converts) in [
+        ("no conversion", json!({}), false),
+        ("numbers kept for another CMYK profile", json!({"output": {"conversion": "preserveNumbers", "destination": other}}), true),
+        ("numbers kept for the document's own CMYK profile", json!({"output": {"conversion": "preserveNumbers", "destination": &own}}), false),
+        ("every color converted", json!({"output": {"conversion": "destination", "destination": other}}), false),
+        ("an RGB destination", json!({"output": {"conversion": "preserveNumbers", "destination": SRGB}}), false),
+        ("an unusable destination", json!({"output": {"conversion": "preserveNumbers", "destination": "No Such Profile"}}), false),
+    ] {
+        assert_eq!(converts_profiled_images(&d, &serde_json::from_value(settings).unwrap()), converts, "{what}");
+    }
+}
+
+#[test]
 fn printing_tells_which_jobs_keep_process_numbers_and_spot_plates() {
     let d = doc(ColorMode::Cmyk, &[Color::cmyk(1.0, 0.0, 0.0, 0.0)]);
     let mut set = PrintSettings::default();

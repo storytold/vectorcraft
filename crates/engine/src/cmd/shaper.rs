@@ -637,6 +637,7 @@ fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Resul
             editable(*id)
                 && st.doc.node(*id).is_some_and(|n| {
                     !matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
+                        // test-lint: allow uncut-outline this only asks whether the object is a path
                         && (n.extras().shaper.is_some() || b::node_outline(n).is_some())
                 })
         })
