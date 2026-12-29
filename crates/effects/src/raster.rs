@@ -2076,12 +2076,14 @@ thread_local! {
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
 /// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped. An Offset Path
-/// effect among those effects ([`LATER_OFFSET`]) and an Outline Stroke effect
-/// ([`crate::reshape::OutlinedMembers`]) count until then too.
+/// effect among those effects ([`LATER_OFFSET`]), an Outline Stroke effect
+/// ([`crate::reshape::OutlinedMembers`]) and effects that reshape the art of symbol instances
+/// ([`crate::reshape::ReshapedInstances`]) count until then too.
 pub(crate) struct LaterGroups {
     was: Affine,
     offset: bool,
     _outlined: crate::reshape::OutlinedMembers,
+    _instances: crate::reshape::ReshapedInstances,
 }
 
 impl LaterGroups {
@@ -2093,19 +2095,31 @@ impl LaterGroups {
 
     /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
     pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
+        Self::enter_reshaping(effects, seed, effects)
+    }
+
+    /// [`Self::enter_effects`], with the art of symbol instances reshaped as `reshaping` does
+    /// ([`crate::reshape::ReshapedInstances`]).
+    fn enter_reshaping(effects: &[Effect], seed: u64, reshaping: &[Effect]) -> Self {
         let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
         LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
-        LaterGroups { was, offset, _outlined: crate::reshape::OutlinedMembers::enter(effects) }
+        LaterGroups {
+            was,
+            offset,
+            _outlined: crate::reshape::OutlinedMembers::enter(effects),
+            _instances: crate::reshape::ReshapedInstances::enter(reshaping),
+        }
     }
 
-    /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
+    /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order. They run
+    /// on members that are drawn already, so the symbol instances still in those stay as they are.
     pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
         let counted = |e: &&Effect| matches!(&*e.id, "distort.transform" | "path.offsetPath" | "path.outlineStroke");
         let counted: Vec<Effect> = fx.iter().copied().filter(counted).cloned().collect();
-        Self::enter_effects(&counted, seed)
+        Self::enter_reshaping(&counted, seed, &[])
     }
 
     /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
