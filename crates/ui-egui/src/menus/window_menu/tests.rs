@@ -86,7 +86,7 @@ fn the_specialized_panels_the_bars_and_the_libraries_are_in_submenus() {
     let menu = window(false);
     assert_eq!(submenu(&menu, "Color Tools"), ["Color Guide", "Color Themes", "Color Wheel", "Swatch Strip"]);
     assert_eq!(submenu(&menu, "Object Tools"), ["Blend", "Path Length", "Pattern Options", "Repeater"]);
-    assert_eq!(submenu(&menu, "Images"), ["ArtCraft Library", "Concept to Vector", "Generate Image", "Image Trace", "Mockup"]);
+    assert_eq!(submenu(&menu, "Images"), ["Concept to Vector", "Image Trace", "Mockup"]);
     assert_eq!(submenu(&menu, "Output"), ["Asset Export", "Document Info", "Flattener Preview", "Production Preflight", "Separations Preview"]);
     assert_eq!(submenu(&menu, "Web and Scripting"), ["CSS Properties", "Script Console", "SVG Interactivity", "SVG Source", "Variables"]);
     assert_eq!(submenu(&menu, "Artwork Libraries"), ["Brush Libraries", "Graphic Style Libraries", "Swatch Libraries", "Symbol Libraries"]);
@@ -135,16 +135,6 @@ fn both_layouts_hold_the_same_commands_and_end_with_the_switch() {
         assert!(matches!(before, Node::Separator));
         assert!(matches!(last, Node::Item(item) if item.command.id == ONE_LIST && item.label == "Show All Panels in One List"));
     }
-}
-
-/// Without the ArtCraft account page, Generate Image is in neither layout and the other image panels stay.
-#[test]
-fn generate_image_is_left_out_of_both_layouts() {
-    set_current(Lang::EN);
-    let hidden = |one_list| rows(&Listed { hide_generate_image: true, panels_in_one_list: one_list, ..Listed::default() });
-    assert_eq!(submenu(&hidden(false), "Images"), ["ArtCraft Library", "Concept to Vector", "Image Trace", "Mockup"]);
-    let menu = hidden(true);
-    assert!(labels(&menu).contains(&Some("Mockup")) && !labels(&menu).contains(&Some("Generate Image")));
 }
 
 /// The menu item and the checkbox in Preferences turn the same setting: each shows the other's change, the menu has the

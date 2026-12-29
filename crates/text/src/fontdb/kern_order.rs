@@ -14,6 +14,7 @@ use skrifa::raw::tables::kern::{Subtable0Pair, SubtableKind};
 
 use super::face::FontBytes;
 use super::scan::MAX_FACES;
+use crate::table_order;
 
 /// The bytes of one pair in the table: its two glyphs and its value.
 const PAIR_LEN: usize = size_of::<Subtable0Pair>();
@@ -36,18 +37,23 @@ impl SortedKern {
 /// file's.
 static COPIES: Mutex<Vec<Weak<SortedKern>>> = Mutex::new(Vec::new());
 
-/// The copy of the font file `bytes` to shape its face `font` from, or `None` when the face's `kern`
-/// pairs are in order (or it has none) and the file itself serves. A `GPOS` table makes no
-/// difference: the shaper can still kern text in a script `GPOS` does not kern by the `kern` table.
+/// The copy of the font file `bytes` to shape its face `font` from, or `None` when the face's tables
+/// ([`table_order`]) and `kern` pairs are in order (or it has no pairs) and the file itself serves.
+/// A `GPOS` table makes no difference: the shaper can still kern text in a script `GPOS` does not
+/// kern by the `kern` table.
 pub(super) fn for_shaping(bytes: &FontBytes, font: &skrifa::FontRef<'_>) -> Option<Arc<SortedKern>> {
-    unsorted_pairs(font).next()?;
+    if table_order::in_order(font) && unsorted_pairs(font).next().is_none() {
+        return None;
+    }
     let kept =
         |copies: &[Weak<SortedKern>]| copies.iter().filter_map(Weak::upgrade).find(|copy| std::ptr::eq(copy.file.as_slice(), bytes.as_slice()));
     if let Some(copy) = kept(&COPIES.lock().unwrap_or_else(PoisonError::into_inner)) {
         return Some(copy);
     }
     // Made without the lock held: other threads keep loading fonts meanwhile.
-    let copy = Arc::new(SortedKern { file: bytes.clone(), data: with_sorted_pairs(bytes.as_slice()) });
+    let mut data = with_sorted_pairs(bytes.as_slice());
+    table_order::sort(&mut data, bytes.as_slice());
+    let copy = Arc::new(SortedKern { file: bytes.clone(), data });
     let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(made) = kept(&copies) {
         return Some(made);

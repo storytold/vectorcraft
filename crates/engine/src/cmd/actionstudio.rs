@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Lock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} set the item's lock: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing and manual changes. An unknown id or lock is an error → {id, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
             has_doc,
             set_lock
         ),
@@ -202,12 +202,23 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_lock(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "actionStudio.setLock";
-    let id = u64_req(p, "id", C)?;
+    let several = p.get("items").is_some();
+    let ids = if several { item_ids(p, C)? } else { vec![u64_req(p, "id", C)?] };
     let lock = lock_param(p, C)?;
-    if !live(s, C)?.set_lock(id, lock) {
-        return Err(bad(C, format!("no Action Studio item {id}")));
+    live(s, C)?.set_locks(&ids, lock).map_err(|id| bad(C, format!("no Action Studio item {id}")))?;
+    let lock = lock_name(lock);
+    Ok(if several { json!({ "items": ids, "lock": lock }) } else { json!({ "id": ids[0], "lock": lock }) })
+}
+
+/// Read Action Studio item IDs. A params description with both `id` and `ids` makes `id`
+/// an alias for `ids`, so validation checks both as artwork object IDs. Use `items` here.
+fn item_ids(p: &Value, cmd: &str) -> Result<Vec<u64>> {
+    if p.get("id").is_some() {
+        return Err(bad(cmd, "give `id` or `items`, not both"));
     }
-    Ok(json!({ "id": id, "lock": lock_name(lock) }))
+    let ids = p.get("items").and_then(Value::as_array).filter(|ids| !ids.is_empty());
+    let ids = ids.ok_or_else(|| bad(cmd, "`items` must be a list of at least one entry or group id"))?;
+    ids.iter().map(|id| id.as_u64().ok_or_else(|| bad(cmd, "each of `items` must be a whole number"))).collect()
 }
 
 fn set_pause_type(s: &mut Session, p: &Value) -> Result<Value> {

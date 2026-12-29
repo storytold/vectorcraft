@@ -1,6 +1,6 @@
 //! Under the Retype panel's matching fonts: fonts that look like the selection and can be downloaded, when no font
 //! here matches every shape. A table of letter shapes in the app finds them
-//! ([`vectorcraft_engine::cmd::SimilarSearch`]) on a thread of its own, without a request, and the built-in font list
+//! ([`vectorcraft_engine::cmd::SimilarSearch`]) on a thread of its own, without a request, and the font list
 //! names their source, license and size. Download gets one into the font store the Craft apps share
 //! ([`crate::font_downloads`]), as the Missing Fonts dialog does and with the same consent; Apply Font then sets it on
 //! the live text selected. They are similar fonts, not identified ones. `retype.list` has them under `similar`, and
@@ -29,7 +29,6 @@ use crate::font_downloads::{self, Access, Caller, Font, Offer};
 
 /// The most fonts listed.
 const COUNT: usize = 10;
-
 /// A search running on its thread.
 struct Search {
     token: CancelToken,
@@ -64,6 +63,8 @@ struct Row {
 /// A download asked for: it starts once the font list is read.
 struct Wanted {
     font: Font,
+    /// What the list said about the font as it was asked for.
+    offer: Offer,
     caller: Caller,
     /// Whether downloads were allowed, as the person saw it.
     shown: Option<Access>,
@@ -75,6 +76,10 @@ pub(crate) struct Similar {
     search: Option<Search>,
     /// The fonts found, until the font list says where they come from.
     found: Vec<SimilarFont>,
+    /// The fonts from the last lookup attempt, including those the font list did not contain.
+    listed: Vec<SimilarFont>,
+    /// The font list they were looked up in ([`font_downloads::Runtime::list_version`]).
+    list_version: u64,
     truncated: bool,
     /// Whether a search returned results successfully since the last reset.
     searched: bool,
@@ -89,8 +94,10 @@ pub(crate) struct Similar {
     job: Option<u64>,
     /// The row and focused Download button that asked for the download.
     download_focus: Option<(Font, egui::Id)>,
-    /// Why the search failed, the last download did not start or the font list can't be read.
+    /// Why the search failed or the last download did not start.
     refusal: Option<String>,
+    /// Why the font list could not be read.
+    list_error: Option<String>,
     /// The `area` and `members` of the last search.
     #[cfg(test)]
     asked: Option<(Option<craft_geom::Rect>, Vec<usize>)>,
@@ -106,8 +113,36 @@ impl Similar {
         !self.found.is_empty() || self.wanted.is_some()
     }
 
+    /// Looks the listed fonts up again once the font list is another one than `version`'s.
+    fn follow_list(&mut self, version: u64) {
+        if std::mem::replace(&mut self.list_version, version) != version && self.found.is_empty() {
+            self.found = self.listed.clone();
+        }
+    }
+
+    /// Lists `found` with what the font list says about each, without those that no built-in source has: the fonts
+    /// compared are the built-in sources' ones. A row keeps its state when its offer is unchanged.
+    fn list(&mut self, found: Vec<SimilarFont>, index: &font_downloads::FontList) {
+        let before = std::mem::take(&mut self.rows);
+        self.rows = found
+            .iter()
+            .filter_map(|f| {
+                let font = Font { family: f.family.clone(), style: f.style.clone() };
+                let offer = font_downloads::offer(index, &font).filter(|offer| !offer.added)?;
+                let state = before.iter().find(|row| row.font == font && row.offer == offer).map_or(State::Offered, |row| row.state.clone());
+                Some(Row { font, offer, likeness: f.likeness, state })
+            })
+            .collect();
+        self.listed = found;
+        self.font_generation = None;
+    }
+
     fn searching(&self) -> bool {
         self.search.is_some() || !self.found.is_empty()
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.list_error.as_deref().or(self.refusal.as_deref())
     }
 
     /// The id of the download started here.
@@ -233,6 +268,7 @@ fn poll_pending(app: &mut VectorcraftApp) {
             Err(e) => app.similar_fonts.refusal = Some(e),
         }
     }
+    app.similar_fonts.follow_list(app.font_downloads.list_version());
     if !app.similar_fonts.reads_list() {
         return;
     }
@@ -242,25 +278,24 @@ fn poll_pending(app: &mut VectorcraftApp) {
         Err(e) => {
             let similar = &mut app.similar_fonts;
             if !similar.found.is_empty() {
+                similar.listed = std::mem::take(&mut similar.found);
                 similar.searched = false;
             }
-            (similar.found, similar.wanted, similar.refusal) = (vec![], None, Some(e));
+            similar.wanted = None;
+            similar.list_error = Some(e);
             similar.download_focus = None;
             return;
         }
     };
-    let found = std::mem::take(&mut app.similar_fonts.found);
+    let similar = &mut app.similar_fonts;
+    similar.list_error = None;
+    let found = std::mem::take(&mut similar.found);
     if !found.is_empty() {
-        app.similar_fonts.font_generation = None;
+        similar.list(found, &index);
+        similar.searched = true;
     }
-    let listed = found.into_iter().filter_map(|f| {
-        let font = Font { family: f.family, style: f.style };
-        let offer = font_downloads::offer(&index, &font)?;
-        Some(Row { font, offer, likeness: f.likeness, state: State::Offered })
-    });
-    app.similar_fonts.rows.extend(listed);
-    if let Some(Wanted { font, caller, shown }) = app.similar_fonts.wanted.take() {
-        let started = app.font_downloads.start(caller, shown, vec![font]);
+    if let Some(Wanted { font, offer, caller, shown }) = app.similar_fonts.wanted.take() {
+        let started = app.font_downloads.start(caller, shown, vec![(font, offer)]);
         app.font_downloads.access();
         match started {
             Ok(id) => app.similar_fonts.job = Some(id),
@@ -298,7 +333,8 @@ fn download(app: &mut VectorcraftApp, caller: Caller, shown: Option<Access>, fon
         _ => {}
     }
     row.state = State::Offered;
-    app.similar_fonts.wanted = Some(Wanted { font: font.clone(), caller, shown });
+    let offer = row.offer.clone();
+    app.similar_fonts.wanted = Some(Wanted { font: font.clone(), offer, caller, shown });
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
@@ -381,7 +417,7 @@ pub(super) fn list(app: &VectorcraftApp) -> Value {
         "downloadAccess": download::access_name(similar.access(&app.font_downloads)),
         "downloading": similar.wanted.is_some() || progress.is_some(),
         "downloadProgress": progress.map(|p| json!({ "done": p.done, "total": p.total })),
-        "error": similar.refusal,
+        "error": similar.error(),
     })
 }
 
@@ -396,7 +432,7 @@ enum Ask {
 pub(super) fn shown(app: &VectorcraftApp) -> bool {
     let similar = &app.similar_fonts;
     !similar.rows.is_empty()
-        || similar.refusal.is_some()
+        || similar.error().is_some()
         || (similar.access(&app.font_downloads).is_some() && (similar.searching() || similar.searched))
         || app.font_downloads.progress().is_some_and(|p| similar.job == Some(p.id))
 }
@@ -490,8 +526,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         ask = Some(Ask::Stop);
     }
-    if let Some(refusal) = &similar.refusal {
-        Notice::new(Tone::Bad, download::translated(refusal)).announce(Politeness::Assertive).show(ui);
+    if let Some(error) = similar.error() {
+        Notice::new(Tone::Bad, download::translated(error)).announce(Politeness::Assertive).show(ui);
     }
     let caller = download::caller(ui);
     if focus_used && !ui.is_sizing_pass() {
