@@ -9335,7 +9335,7 @@ fn an_outline_on_pixels_moves_type_with_a_raster_effect_on_its_fill() {
     let _fonts = fonts_steady();
     let d = Document::new(60.0, 60.0);
     let mut plain = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
-    plain.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    plain.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     let mut blurred = plain.clone();
     let AppearanceItem::Fill(fill) = &mut blurred.appearance.items[0] else { panic!("the first item is a fill") };
     fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }];
@@ -9362,7 +9362,7 @@ fn an_outline_on_pixels_keeps_the_underline_of_type_with_a_raster_effect_on_its_
     let _fonts = fonts_steady();
     let d = Document::new(60.0, 60.0);
     let mut bar = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
-    bar.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    bar.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     let AppearanceItem::Fill(fill) = &mut bar.appearance.items[0] else { panic!("the first item is a fill") };
     fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }];
     let mut underlined = bar.clone();
