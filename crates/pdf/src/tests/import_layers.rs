@@ -94,6 +94,25 @@ fn the_second_reading_keeps_the_visibility_walks_group_names() {
     assert_eq!(colors(layer("Layer 4")), [Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// The pages are read again for a font whose type draws something else, and the note about the hidden layers
+/// left out stays, once. The shown content that is on because the group is off keeps the file from being read
+/// with that group on.
+#[test]
+fn the_second_reading_keeps_the_note_about_hidden_layers() {
+    let catalog = "/OCProperties << /OCGs [10 0 R] /D << /OFF [10 0 R] >> >>";
+    let resources = "/Properties << /Hidden 10 0 R /Without 11 0 R >>";
+    let art = "/OC /Hidden BDC 0 1 0 rg 10 10 20 20 re f EMC /OC /Without BDC 1 0 0 rg 40 10 20 20 re f EMC";
+    let objects = vec![b"<< /Type /OCG /Name (Hidden) >>".to_vec(), b"<< /Type /OCMD /OCGs [10 0 R] /P /AnyOff >>".to_vec()];
+    let bytes = pages_with_catalog(&["aa"], art, resources, objects, 1, catalog);
+    let before = imports_of(&bytes);
+    let report = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(imports_of(&bytes) - before, 2);
+    let notes: Vec<&String> = report.warnings.iter().filter(|w| w.contains("hidden layers")).collect();
+    assert_eq!(notes.len(), 1, "{:?}", report.warnings);
+    let red = report.document.layers.iter().filter(|layer| layer.visible && colors(layer).contains(&Color::rgb(1.0, 0.0, 0.0))).count();
+    assert_eq!(red, 1, "the shown content opens");
+}
+
 /// A stroke in one group along the fill of another goes to its own layer, also in a pattern, whose cell is
 /// read between the two. In the group of the fill it is one object with it.
 #[test]
@@ -601,7 +620,7 @@ fn layer_reopen_preserves_marked_content_memberships() {
     for (first, second, policy, enclosed, visible, blocked) in [
         (a, b, "AllOn", false, false, true),
         (a, b, "AnyOff", false, true, true),
-        (b, a, "AnyOn", false, true, true),
+        (b, a, "AnyOn", false, true, false),
         (a, b, "AnyOn", false, true, false),
         (a, b, "AnyOn", true, false, true),
     ] {

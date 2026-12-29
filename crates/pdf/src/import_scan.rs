@@ -318,31 +318,44 @@ impl Ocgs {
         }
     }
 
-    /// The group content marked with `/OC` (`d`: the group or membership dictionary, `id` its
-    /// object, `None` for a membership dictionary in place) belongs to: a membership dictionary's
-    /// first group.
+    /// Note the group or the groups named in the membership dictionary `d`, up to [`MAX_GROUPS`].
+    /// Return the group's index, or the first member's index if it is available.
+    /// An inline membership dictionary has no `id`.
     fn group_of(&mut self, d: &Dict<'_>, id: Option<ObjectIdentifier>, xref: &craft::pdf::syntax::xref::XRef) -> Option<usize> {
         let Some(id) = id.filter(|_| !is_membership(d, id)) else {
-            let first = d.get::<Array<'_>>(b"OCGs").and_then(|a| a.raw_iter().find_map(|i| i.as_obj_ref())).or_else(|| d.get_ref(b"OCGs"))?;
-            let id = ObjectIdentifier::from(first);
-            return self.note(id, &xref.get::<Dict<'_>>(id)?);
+            let array = d.get::<Array<'_>>(b"OCGs");
+            let mut members = array.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref()).take(MAX_GROUPS);
+            let id = ObjectIdentifier::from(members.next().or_else(|| d.get_ref(b"OCGs"))?);
+            let first = self.index.get(&id).copied().or_else(|| {
+                if self.full() {
+                    return None;
+                }
+                Some(self.add(id, &xref.get::<Dict<'_>>(id)?, false))
+            });
+            while !self.full() {
+                let Some(id) = members.next().map(ObjectIdentifier::from) else { break };
+                if !self.index.contains_key(&id)
+                    && let Some(dict) = xref.get::<Dict<'_>>(id)
+                {
+                    self.add(id, &dict, false);
+                }
+            }
+            return first;
         };
         self.note(id, d)
     }
 
-    /// The first group that is on of those the membership dictionary `d` (`id`) names, `first` when
-    /// there is none or `d` is a group. The layer of one that is off can't show the content.
-    fn first_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, first: usize) -> usize {
-        let on = |g: &usize| self.list.get(*g).is_some_and(|group| group.on);
-        if on(&first) || !is_membership(d, id) {
-            return first;
-        }
-        let groups = d.get::<Array<'_>>(b"OCGs");
-        let mut groups = groups.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref());
-        groups.find_map(|id| self.index.get(&ObjectIdentifier::from(id)).copied().filter(on)).unwrap_or(first)
+    /// The index of group `id` if it is noted and on.
+    fn noted_on(&self, id: ObjectIdentifier) -> Option<usize> {
+        let g = *self.index.get(&id)?;
+        self.is_on(g).then_some(g)
     }
 
-    /// Reports the routed layer's visibility without recording new groups.
+    fn is_on(&self, g: usize) -> bool {
+        self.list.get(g).is_some_and(|group| group.on)
+    }
+
+    /// Reports the visibility of the layer that hidden content is routed to, without recording new groups.
     /// A membership dictionary without a readable member inherits its enclosing route.
     fn routed_layer_visible(&self, d: &Dict<'_>, id: ObjectIdentifier, xref: &craft::pdf::syntax::xref::XRef) -> Option<bool> {
         let (id, d) = if d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD") {
@@ -1681,15 +1694,55 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
+    /// The group whose layer content marked with `d` (`id`) goes to, where `first` is the one
+    /// [`Ocgs::group_of`] gives. For visible membership content, use the first noted group that is
+    /// on in `/OCGs`, or look in the visibility expression if no such member is on. Use `first`
+    /// when no group is on or when the content is hidden.
+    fn shown_group(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, first: Option<usize>, shown: bool) -> Option<usize> {
+        if !shown || !is_membership(d, id) || first.is_some_and(|g| self.ocgs.is_on(g)) {
+            return first;
+        }
+        let groups = d.get::<Array<'_>>(b"OCGs");
+        let mut groups = groups.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref());
+        groups.find_map(|id| self.ocgs.noted_on(id.into())).or_else(|| self.expression_group(d)).or(first)
+    }
+
+    /// The first noted group that is on in the visibility expression of membership dictionary `d`.
+    /// Skip groups under an odd number of `/Not` operators, and those in a part of the expression that
+    /// doesn't show the content. Return `None` if the expression is invalid or has no such group.
+    fn expression_group(&self, d: &Dict<'_>) -> Option<usize> {
+        self.group_that_shows(&d.get::<Array<'_>>(b"VE")?, false)
+    }
+
+    /// [`Self::expression_group`] in the part `expr` of an expression. `negated`: an odd number of `/Not`
+    /// operators is round it. A part deeper than [`Self::visibility_expression`] reads has no value.
+    fn group_that_shows(&self, expr: &Array<'_>, negated: bool) -> Option<usize> {
+        let on = self.visibility_expression(expr, &|id| self.ocgs.noted_on(*id).is_some(), 0)?;
+        if on == negated {
+            return None;
+        }
+        let mut entries = expr.raw_iter();
+        let MaybeRef::NotRef(Object::Name(operator)) = entries.next()? else { return None };
+        let negated = negated != (operator.as_ref() == b"Not");
+        entries.find_map(|entry| match entry {
+            // The groups of a valid expression are in the catalog.
+            MaybeRef::Ref(group) if !negated => self.ocgs.noted_on(group.into()),
+            MaybeRef::NotRef(Object::Array(nested)) => self.group_that_shows(&nested, negated),
+            _ => None,
+        })
+    }
+
     fn begin_tagged_content(&mut self, dict: &Dict<'_>, id: ObjectIdentifier) -> Option<usize> {
         let on = self.optional_content_visible(dict, Some(id));
         self.begin(on);
         self.layer_begins = true;
         self.layer_tag = self.out.tags.len();
-        let group = self.ocgs.group_of(dict, Some(id), self.xref);
+        let first = self.ocgs.group_of(dict, Some(id), self.xref);
         let seen = self.see(dict, Some(id));
+        let shown = seen.map_or(self.is_visible(), |seen| seen.shows);
+        let group = self.shown_group(dict, Some(id), first, shown);
         let group = group.map(|g| seen.map_or(g, |seen| self.ocgs.layer_for(g, seen)));
-        // An all-on copy routes every tag to its first group, which claims an open clip or form
+        // An all-on copy routes every tag to the same group, which claims an open clip or form
         // even when the tag draws nothing.
         if group.is_some() {
             self.reopen_claim(self.ocgs.layer_visible(group));
@@ -1698,11 +1751,11 @@ impl<'p> Walker<'_, 'p> {
             let routed_on = self.ocgs.layer_visible(group);
             let reopened_on = self.content_visible(dict, Some(id), true);
             // The builder can route to only one layer at a time. A changed policy cannot
-            // be recovered reliably by its first group, especially across nested tags.
+            // be recovered reliably by that group, especially across nested tags.
             self.reopen_unsafe |= on != reopened_on || (reopened_on && self.is_visible() != routed_on);
             if self.is_visible() && !routed_on {
-                // Visible membership artwork inherits its enclosing route when the first
-                // member's layer would hide it in the original configuration.
+                // Visible membership artwork inherits its enclosing route when the layer of
+                // each member would hide it in the original configuration.
                 self.reopen_route(dict, Some(id), None);
                 return None;
             }
@@ -1742,8 +1795,11 @@ impl<'p> Walker<'_, 'p> {
         let id = xobject.get_ref(b"OC").map(ObjectIdentifier::from);
         let levels = self.visible.len();
         self.begin(true);
-        let group = self.ocgs.group_of(&oc, id, self.xref).map(|g| self.ocgs.first_on(&oc, id, g));
-        let layer = group.zip(self.see(&oc, id)).and_then(|(g, seen)| self.xobject_layer(g, seen, is_membership(&oc, id)));
+        let first = self.ocgs.group_of(&oc, id, self.xref);
+        let layer = self.see(&oc, id).and_then(|seen| {
+            let group = self.shown_group(&oc, id, first, seen.shows)?;
+            self.xobject_layer(group, seen, is_membership(&oc, id))
+        });
         if layer.is_some() {
             self.reopen_claim(self.ocgs.layer_visible(layer));
             self.route_content(&oc, id, layer);
@@ -1856,7 +1912,8 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     self.begin(true);
                     if let Some((dict, id)) = marked_content_oc(bdc.1, inner) {
-                        // An all-on copy routes the tag to its first group, as `begin_tagged_content` does.
+                        // An all-on copy routes a tag in hidden content to its first group, as
+                        // `begin_tagged_content` does.
                         let layer_on = self.ocgs.routed_layer_visible(&dict, id, self.xref);
                         if let Some(layer_on) = layer_on {
                             self.reopen_claim(layer_on);

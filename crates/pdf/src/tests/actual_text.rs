@@ -1497,6 +1497,23 @@ fn a_line_in_an_installed_font_leaves_the_other_lines_of_a_span_type_in_a_kept_f
     }
 }
 
+/// An invisible glyph on a line of its own holds its part of the ActualText as type, so a later line of the
+/// span in a font kept with the document stays type in that font. The invisible glyph is in an installed font
+/// or in the kept one, after a line in a Type 3 font.
+#[test]
+fn an_invisible_line_leaves_a_later_line_of_a_span_type_in_a_kept_font() {
+    let mut fonts = super::text_placement::type3_with_to_unicode(8, 1000.0).into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    fonts.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    let states = "/ExtGState << /G << /Font [8 0 R 20] >> /I << /Font [14 0 R 20] >> >>";
+    for unseen in ["/I gs", "/F 20 Tf"] {
+        let content = format!("/Span << /ActualText (abc) >> BDC /G gs (a) Tj 3 Tr {unseen} 0 -100 Td (b) Tj 0 Tr 0 -100 Td /F 20 Tf (c) Tj EMC");
+        let report = import_with_report(&kept_pdf_with(&content, states, &fonts), &ImportOptions::default()).unwrap();
+        let last: Vec<bool> = texts(&report).iter().filter(|text| text.plain_text() == "c").map(|text| text.file_fonts.is_some()).collect();
+        assert_eq!(last, [true], "{content}: {:?}, {:?}", lines(&report), report.warnings);
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
+    }
+}
+
 /// In a font kept with the document, a glyph of a span drawn on a line after the one its
 /// ActualText went to (it goes to the glyphs before art drawn within the span) draws characters on
 /// that earlier line: type on its own line couldn't draw it, so that line comes in as outlines, type
