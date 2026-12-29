@@ -75,7 +75,8 @@ impl EnvelopeKind {
     /// Give a top object without corner axes the axes along the page where `placement` draws the envelope
     /// ([`CornerAxes::along_page`]). Stored corners stay; without them, the ones found there are stored.
     /// The axes keep how each side shares out the content through a shear, and find the corners again when
-    /// an edit removes one of their anchors. A `placement` with no inverse leaves the kind as it is.
+    /// an edit removes one of their anchors. A `placement` that flattens or nearly
+    /// flattens the envelope ([`usable_frame`]) leaves the kind as it is.
     pub(crate) fn start_axes(&mut self, placement: Affine) {
         let Self::TopObject { path, corners, axes: axes @ None } = self else { return };
         if !usable_frame(placement) {

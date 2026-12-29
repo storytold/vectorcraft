@@ -89,7 +89,8 @@ impl Node {
     /// and its Repeater resize policy in `xf`, or `None` for a distortion with no single transform.
     /// `placement` takes the node from where it is stored to where it is drawn. The envelopes look the
     /// same until the edit. Ones that the edit only moves or stretches along the page both as stored and
-    /// as drawn keep their axes as they are. [`Node::transform`] starts axes for envelopes drawn as stored.
+    /// as drawn stay without axes. [`Node::transform`] with [`crate::node::Scaling::for_edit`] starts the axes of
+    /// envelopes drawn as stored.
     /// A boundary-only Repeater resize leaves the axes of its source art alone. Repeaters inside
     /// a Repeat's source art or a graph scale whole. Opacity masks that move with the object are
     /// visited even when the edit skips the source art.

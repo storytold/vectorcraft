@@ -93,6 +93,27 @@ fn an_older_envelopes_contents_go_with_a_turned_key_from_where_they_are_drawn() 
     }
 }
 
+/// A stretch along the page of a key drawn at another angle than a quarter turn slants what is drawn,
+/// and the contents go with it.
+#[test]
+fn a_stretch_that_slants_the_drawn_key_takes_an_older_envelopes_contents_along() {
+    let mut s = session();
+    let start = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let art = rect(&mut s, (250.0, 250.0), (60.0, 20.0));
+    let top = rect(&mut s, (250.0, 250.0), (60.0, 20.0));
+    s.execute("select.set", &json!({"ids": [art.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    make_older(&mut s, e);
+    blend_round(&mut s, (start, Point::new(50.0, 50.0)), (e, Point::new(250.0, 250.0)), &[Point::new(200.0, 50.0)]);
+    let (was, before) = (outline_frame(&s, e), contents(&s, e, &CONTENTS));
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "origin": [250, 250], "basis": "page"})).unwrap();
+    let change = outline_frame(&s, e) * was.inverse();
+    let want: Vec<Point> = before.iter().map(|p| change * *p).collect();
+    assert_at(&contents(&s, e, &CONTENTS), &want, "the contents");
+    assert!(has_corner_axes(&stored(&s, e)));
+}
+
 /// A move, and a stretch along the page, leave an older envelope in a key drawn a quarter turn round
 /// without axes, its contents along the page.
 #[test]
@@ -178,8 +199,11 @@ fn a_puppet_warp_starts_an_older_envelopes_axes_and_keeps_its_rest_shape() {
         };
         run(&mut s, warp(rest, [275.0, 250.0]));
         assert!(!has_corner_axes(&stored(&s, e)), "pins at rest");
+        let (was, drawn) = (outline_frame(&s, e), contents(&s, e, &CONTENTS));
         run(&mut s, warp(rest, [265.0, 275.0]));
-        assert!(has_corner_axes(&stored(&s, e)), "from rest: {rest}");
+        let turn = outline_frame(&s, e) * was.inverse();
+        let want: Vec<Point> = drawn.iter().map(|p| turn * *p).collect();
+        assert_at(&contents(&s, e, &CONTENTS), &want, &format!("from rest: {rest}"));
         if rest {
             assert_eq!(*s.doc().unwrap().doc.puppet.as_ref().unwrap().rest[0], before);
             run(&mut s, warp(rest, [275.0, 250.0]));
