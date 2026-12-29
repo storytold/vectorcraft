@@ -2663,6 +2663,82 @@ fn preview_bounds_shrink_a_stroke_with_its_image() {
     assert!(art(&path).is_some());
 }
 
+/// Use Preview Bounds measures the strokes of type in an image that a Transform effect makes half as large at
+/// half their width: a stroke of the type, of its characters and of its frame. Without Rasterize, the
+/// Transform effect leaves them at their full width.
+#[test]
+fn preview_bounds_shrink_the_strokes_of_type_with_its_image() {
+    use vectorcraft_doc::{LineJoin, TextKind, TextObject};
+
+    let round = || {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+        ap.stroke_mut().unwrap().join = LineJoin::Round;
+        ap
+    };
+    let fill = || CharStyle { size: 40.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..Default::default() };
+    let point = |style| Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(40.0, 90.0), "HH", style))));
+    let mut row = point(fill());
+    row.appearance = round().into();
+    let characters = point(CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 20.0, stroke_join: LineJoin::Round, ..fill() });
+    let mut frame = point(fill());
+    if let NodeKind::Text(t) = &mut frame.kind {
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(40.0, 40.0, 140.0, 100.0)) };
+        t.type_path_paint = Some(Box::new(round()));
+    }
+    let width = |n: &Node, fx: &[(&str, Value)]| {
+        let mut d = Document::new(200.0, 200.0);
+        d.raster_effects_ppi = 72.0;
+        let mut n = n.clone();
+        n.id = d.alloc_id();
+        n.appearance.effects = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        let (id, l) = (n.id, d.layers[0].id);
+        d.insert(Some(l), 0, n).unwrap();
+        crate::effects::preview::bounds_of(&d, &[id], true).unwrap().width()
+    };
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = || ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    for (what, n) in [("the type's stroke", row), ("a character stroke", characters), ("the frame's stroke", frame)] {
+        let narrower = width(&n, &[shrink()]) - width(&n, &[raster(), shrink()]);
+        // A 20 pt stroke reaches 10 pt past each side, and 5 pt in the smaller image. The image can be a
+        // few points wider than the letters.
+        assert!((4.0..10.5).contains(&narrower), "{what}: {narrower}");
+    }
+}
+
+/// Use Preview Bounds measures the strokes in a symbol's art as wide as they are in the image of an instance
+/// that a Transform effect makes smaller, for art in the symbol and for an instance nested in it.
+#[test]
+fn preview_bounds_shrink_the_strokes_of_a_symbol_with_its_image() {
+    use vectorcraft_doc::Symbol;
+
+    let raster = ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    // The 2 pt stroke around 10..30 × 10..26 pt is 1 pt wide in the image at half the size.
+    let want = Rect::new(14.5, 13.5, 25.5, 22.5);
+    for nested in [false, true] {
+        let mut d = stroked(&[raster.clone(), shrink.clone()]);
+        let effects = std::mem::take(&mut first_mut(&mut d).appearance.effects);
+        let instance = |symbol: &str| NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+        let mut symbol = "Mark";
+        let art = Arc::new(first(&d));
+        d.symbols.push(Symbol { dynamic: false, name: symbol.into(), art });
+        if nested {
+            let inner = Arc::new(Node::new(d.alloc_id(), instance(symbol)));
+            let art = Arc::new(Node::group(d.alloc_id(), vec![inner]));
+            symbol = "Outer";
+            d.symbols.push(Symbol { dynamic: false, name: symbol.into(), art });
+        }
+        let mut n = Node::new(d.alloc_id(), instance(symbol));
+        n.appearance.effects = effects;
+        let (id, l) = (n.id, d.layers[0].id);
+        d.insert(Some(l), 0, n).unwrap();
+        let b = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The stroke at its full width would reach 0.5 pt further.
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+        assert_eq!(off, 0, "nested {nested}: {b:?}, not {want:?}");
+    }
+}
+
 /// The images in the art of an inline graphic count those around its type, the type's own or those of a
 /// symbol instance that shows it. Eight images around the type leave room for one more: a Transform
 /// effect turns the white image in the graphic. With nine, it turns the art, and the image is upright.
