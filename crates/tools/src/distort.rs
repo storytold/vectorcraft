@@ -143,11 +143,13 @@ fn copies_to_measure(n: &Node, doc: &Document, room: &mut usize) -> Option<Vec<N
     Some(repeat.expand(Some(doc)))
 }
 
-/// How many objects and anchors `n` stores, with those of its members and opacity masks.
+/// How many objects and anchors `n` stores, with those of its members and opacity masks. A byte of type
+/// counts as an anchor.
 fn objects_and_anchors(n: &Node) -> usize {
+    let text = if let NodeKind::Text(t) = &n.kind { vectorcraft_doc::live::type_size(t) } else { 0 };
     let mask = n.extras().mask.as_deref().map_or(0, |m| objects_and_anchors(&m.art));
     let members: usize = n.children().into_iter().flatten().map(|c| objects_and_anchors(c)).sum();
-    1 + n.own_anchors() + mask + members
+    1 + n.own_anchors() + text + mask + members
 }
 
 /// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
@@ -537,7 +539,12 @@ mod tests {
             };
             close(bounds_before_horizon(&n, &symbols, &h), (55.0, 210.0));
             let is_past = |c: &Node| c.projected_corners(&symbols).is_some_and(|q| q.into_iter().any(|p| h.apply(p).is_none()));
-            close(bounds_drawn(&n, &symbols, &is_past, &mut 1), by_stored);
+            // The repeat holds two objects, so its two copies take room for four.
+            for left in [0, 1, 3] {
+                let mut room = left;
+                close(bounds_drawn(&n, &symbols, &is_past, &mut room), by_stored);
+                assert_eq!(room, left, "nothing is measured one by one");
+            }
         }
     }
 

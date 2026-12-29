@@ -2421,7 +2421,7 @@ fn distort_refuses_a_repeat_whose_center_is_past_the_horizon() {
     let mut s = session();
     // The box (0, 0)-(100, 100) widens toward its bottom, with the warp's horizon at y = 200. The warp
     // takes (50, y) to (50, 100 y / (200 - y)).
-    let p = |id: NodeId| json!({"ids": [id.0], "from": [0, 0, 100, 100], "corners": [[0, 0], [100, 0], [150, 100], [-50, 100]]});
+    let p = |ids: &[u64]| json!({"ids": ids, "from": [0, 0, 100, 100], "corners": [[0, 0], [100, 0], [150, 100], [-50, 100]]});
     let grid = |s: &mut Session, y: f64| {
         let source = rect(s, 49.9, y - 0.1, 0.2, 0.2);
         let made = s.execute("object.repeat.grid", &json!({"ids": [source.0], "rows": 1, "cols": 1, "hSpacing": 10, "vSpacing": 10}));
@@ -2430,11 +2430,14 @@ fn distort_refuses_a_repeat_whose_center_is_past_the_horizon() {
     let past = grid(&mut s, 250.0);
     let near = grid(&mut s, 199.5);
     let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
-    let e = s.execute("object.distort", &p(past)).unwrap_err().to_string();
-    assert!(e.contains(&format!("object {}", past.0)) && e.contains("horizon"), "{e}");
-    assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(undo_len(&s), undo);
-    s.execute("object.distort", &p(near)).unwrap();
+    // The second list has an object in front of the horizon first, which goes back.
+    for ids in [&[past.0][..], &[near.0, past.0]] {
+        let e = s.execute("object.distort", &p(ids)).unwrap_err().to_string();
+        assert!(e.contains(&format!("object {}", past.0)) && e.contains("horizon"), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+    }
+    s.execute("object.distort", &p(&[near.0])).unwrap();
     // The slope of 100 y / (200 - y) is 20000 / (200 - y)², which is 80000 at y = 199.5.
     let b = stored_node(&s, near).geometric_bounds().unwrap();
     assert!((b.center().y - 39900.0).abs() < 1e-3 && (b.height() - 16000.0).abs() < 1e-3, "{b:?}");

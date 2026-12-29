@@ -244,11 +244,11 @@ fn warp_node(
 /// the center of `b`. An error when that center is at or past the warp's horizon, where the warp has no
 /// place for it.
 fn affine_at_center(n: &Node, b: Rect, pr: &Projective) -> Result<Affine> {
-    if !pr.in_front(b.center()) {
-        let why = "cannot be distorted this way: its center would cross the warp's horizon";
-        return Err(bad("object.distort", format!("object {} {why}", n.id.0)));
+    if !pr.is_projective() {
+        return Ok(pr.affine_near(b.center()));
     }
-    Ok(pr.affine_near(b.center()))
+    let why = "cannot be distorted this way: its center would cross the warp's horizon";
+    pr.homography().affine_at(b.center()).ok_or_else(|| bad("object.distort", format!("object {} {why}", n.id.0)))
 }
 
 /// Replay an affine Free Distort on the peer's own anchors, meshes, and the mask art that follows it.
