@@ -432,12 +432,12 @@ pub(super) fn clip_shapes(
     clips: &dyn Fn(&usvg::ClipPath) -> bool,
 ) -> (Vec<(BezPath, FillRule)>, bool) {
     let mut reads = ClipReads { left: MAX_CLIP_READS, cut: true };
-    let shapes = clip_shapes_depth(cp, ts, 0, &mut reads, text, clips);
+    let shapes = clip_shapes_depth(cp, ts, 0, &mut reads, text, clips).unwrap_or_default();
     (shapes, reads.cut)
 }
 
-/// Recursively collect shapes for `cp` in document space up to `MAX_CLIP_DEPTH`, and while `reads`
-/// are left.
+/// Recursively collect shapes for `cp` in document space. `None` past `MAX_CLIP_DEPTH` and when no
+/// `reads` are left: the shapes it would cut stay whole.
 fn clip_shapes_depth(
     cp: &usvg::ClipPath,
     ts: Affine,
@@ -445,9 +445,9 @@ fn clip_shapes_depth(
     reads: &mut ClipReads,
     text: ClipText,
     clips: &dyn Fn(&usvg::ClipPath) -> bool,
-) -> Vec<(BezPath, FillRule)> {
+) -> Option<Vec<(BezPath, FillRule)>> {
     if depth > MAX_CLIP_DEPTH || reads.left == 0 {
-        return Vec::new();
+        return None;
     }
     reads.left -= 1;
     fn collect(
@@ -467,8 +467,13 @@ fn clip_shapes_depth(
                         let mut child_shapes = Vec::new();
                         collect(g, m_child, depth + 1, reads, text, clips, &mut child_shapes);
                         if !child_shapes.is_empty() {
-                            let clip_paths = clip_shapes_depth(child_cp, m_child, depth + 1, reads, text, clips);
-                            reads.cut &= intersect_shapes(&child_shapes, &clip_paths, out);
+                            match clip_shapes_depth(child_cp, m_child, depth + 1, reads, text, clips) {
+                                Some(clip_paths) => reads.cut &= intersect_shapes(&child_shapes, &clip_paths, out),
+                                None => {
+                                    out.append(&mut child_shapes);
+                                    reads.cut = false;
+                                }
+                            }
                         }
                     } else {
                         collect(g, m_child, depth, reads, text, clips, out);
@@ -486,16 +491,18 @@ fn clip_shapes_depth(
     collect(cp.root(), ts * aff(cp.transform()), depth, reads, text, clips, &mut shapes);
     if !shapes.is_empty()
         && depth > 0
-        && depth < MAX_CLIP_DEPTH
-        && reads.left > 0
         && let Some(parent_cp) = cp.clip_path()
     {
-        let parent_shapes = clip_shapes_depth(parent_cp, ts, depth + 1, reads, text, clips);
-        let mut intersected = Vec::new();
-        reads.cut &= intersect_shapes(&shapes, &parent_shapes, &mut intersected);
-        shapes = intersected;
+        match clip_shapes_depth(parent_cp, ts, depth + 1, reads, text, clips) {
+            Some(parent_shapes) => {
+                let mut intersected = Vec::new();
+                reads.cut &= intersect_shapes(&shapes, &parent_shapes, &mut intersected);
+                shapes = intersected;
+            }
+            None => reads.cut = false,
+        }
     }
-    shapes
+    Some(shapes)
 }
 
 /// The bounds of a path that can enclose area.
@@ -631,6 +638,27 @@ mod tests {
         let warnings = import(1100);
         assert_eq!(warnings, [CLIP_NOT_CUT]);
         assert!(crate::is_loss(&warnings[0]));
+    }
+
+    /// A clip path nested too deeply to be read cuts nothing, and the shapes around it stay.
+    #[test]
+    fn shapes_in_clip_paths_nested_past_the_limit_stay_whole() {
+        for (levels, expected) in [(3, (10.0, true)), (2 * MAX_CLIP_DEPTH, (100.0, false))] {
+            let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
+            for n in 1..levels {
+                defs += &format!(r#"<clipPath id="c{n}"><rect width="100" height="10" clip-path="url(#c{})"/></clipPath>"#, n - 1);
+            }
+            let last = levels - 1;
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="20"><defs>{defs}</defs><rect width="200" height="20" clip-path="url(#c{last})"/></svg>"#
+            );
+            let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+            let clipped = |c: &usvg::Node| matches!(c, usvg::Node::Group(g) if g.clip_path().is_some());
+            let Some(usvg::Node::Group(g)) = tree.root().children().iter().find(|c| clipped(c)) else { panic!("{levels}: no clipped group") };
+            let (shapes, cut) = clip_shapes(g.clip_path().unwrap(), Affine::IDENTITY, &|_, _| None, &|_| true);
+            let width = shapes.iter().filter_map(|(path, _)| clip_bounds(path)).map(|b| b.width()).fold(0.0, f64::max);
+            assert_eq!((width.round(), cut), expected, "{levels} levels");
+        }
     }
 
     #[test]
