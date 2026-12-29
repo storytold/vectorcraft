@@ -698,6 +698,12 @@ fn clip_incomplete(src: &Document, id: NodeId, paths: &mut vectorcraft_doc::Clip
         })
 }
 
+/// `src` without the fills of open paths that it hides, in the amounts of one ink when `plate`.
+fn drawn_document(src: &Document, plate: bool) -> Cow<'_, Document> {
+    let drawn = src.with_open_fills_hidden();
+    if plate { Cow::Owned(darkened_plate(&drawn)) } else { drawn }
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -840,8 +846,7 @@ fn plan_keeping(
     let groups = groups(src, roots, &plain, &reaches, &joining, o)?;
     let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
     // The fills of clipping paths go behind the art as the canvas shows them.
-    let as_drawn = src.with_open_fills_hidden();
-    let as_drawn = if o.plate { std::borrow::Cow::Owned(darkened_plate(&as_drawn)) } else { as_drawn };
+    let as_drawn = drawn_document(src, o.plate);
     let reads: Vec<bool> = plain.iter().map(reads_backdrop).collect();
     let places = groups.iter().any(|g| g.len() > 1).then(|| Places::new(src, roots, &reaches, &reads, o)).transpose()?;
     let mut queue = if preserve_source_order {
