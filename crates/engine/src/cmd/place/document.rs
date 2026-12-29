@@ -146,6 +146,15 @@ pub(crate) struct DocumentArt {
     pub flows_between_layers: bool,
 }
 
+impl DocumentArt {
+    /// The warnings of the read, and the one of type that can flow around an object of another layer.
+    pub(super) fn take_warnings(&mut self) -> Vec<String> {
+        let mut warnings = std::mem::take(&mut self.warnings);
+        warnings.extend(self.flows_between_layers.then(|| FLOWS_BETWEEN_LAYERS.to_owned()));
+        warnings
+    }
+}
+
 /// Artboard `page` (1-based) of the VectorCraft document `name` (`bytes`, read from `path` when
 /// there is one, so its linked images are found), clipped to the artboard unless `bounding`; or
 /// page `page` of the PDF or `.ai` file `name`, clipped to its box `page_box` unless `bounding`
@@ -595,11 +604,12 @@ fn read_source(
     let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
-            let a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let mut a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let warnings = a.take_warnings();
             let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
             let (doc, art) = doc.read_with_open_fills_hidden(art);
-            Ok((doc, art, a.frame, a.warnings, a.editing_data, spots))
+            Ok((doc, art, a.frame, warnings, a.editing_data, spots))
         });
         let (doc, art, frame, mut warnings, editing_data, spots) = art?;
         let spot_psd_settings = spots.then(|| active.settings().clone());

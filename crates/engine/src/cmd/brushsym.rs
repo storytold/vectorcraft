@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Art",
             [],
             None,
-            "{ids?|id?} → {art: the object brush.new takes as a new scatter or art brush's art and as a new pattern brush's side tile (several objects become one group, in their stacking order), or null when nothing is selected or ids is empty; an id that names no object is an error}",
+            "{ids?|id?} → {art: the object brush.new takes as a new scatter or art brush's art and as a new pattern brush's side tile (several objects become one group, in their stacking order), or null when nothing is selected or ids is empty; an id that names no object is an error, warning?: area type in the art can flow around an object that was on another layer}",
             has_doc,
             brush_selection_art
         ),

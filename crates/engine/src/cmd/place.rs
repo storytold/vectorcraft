@@ -770,11 +770,9 @@ fn check_crop(crop: CropTo, cmd: &str) -> Result<()> {
 
 /// The art `a` of the VectorCraft document or the PDF page `name`, placed without a link.
 fn editable_copy(name: String, format: &'static Format, mut a: document::DocumentArt) -> Loaded {
-    if a.flows_between_layers {
-        a.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
-    }
+    let warnings = a.take_warnings();
     let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
-    Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None }
+    Loaded { name, format, art, natural: a.frame, warnings, link: None, board: None }
 }
 
 /// Whether the file `name`, which starts with `head`, is placed by `file.place`'s params `p` as a linked

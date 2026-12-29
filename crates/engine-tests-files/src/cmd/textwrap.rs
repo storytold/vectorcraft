@@ -1009,6 +1009,7 @@ mod tests {
         assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
         assert!(s.doc().unwrap().doc.node(NodeId(group)).is_none());
         assert_eq!([member, large, small].map(|id| wrap_of(&s, id)), [None, None, Some(OTHER)]);
+        assert_eq!(wrap_of(&s, out), Some(WRAP), "the small object that left keeps the options it takes along");
     }
 
     /// A cross-layer move refreshes both layers within one budget. Only the largest outline

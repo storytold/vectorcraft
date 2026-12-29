@@ -12225,7 +12225,8 @@ one step. A brush deleted while its dialog is open still gives an error on appro
 or the same selection, takes as a new scatter or art brush's art and as a new pattern brush's side tile. Several
 objects become one group, each taken once and in their stacking order whatever order `ids` lists them in, and a path in
 a compound path stands for the outermost compound path it is in. `art` is `null` when nothing is selected or `ids` is
-empty; an id that names no object is an error. In the app, the
+empty; an id that names no object is an error. The reply also has a `warning` when area type in the art can flow around
+an object that was on another layer. In the app, the
 Brushes panel's New Brush button, its menu's New Brush… and art dropped on the panel open New Brush
 (`ui.newBrush {ids?}`, dialog `newBrush`, field `type`). Scatter, art and pattern need art. OK opens that type's
 Brush Options for the new brush; for a scatter, art or pattern brush they preview the art from `brush.selectionArt`.
@@ -26216,8 +26217,8 @@ the hidden one.
 
 Area type wraps only around the wrap objects of its own top-level layer. When art of several layers goes together into one
 layer or one piece of art, a wrap object that would change the lines of type from another layer there loses its text
-wrap options. This applies to `file.place` of a document or page (an editable copy), to breaking the link of a placed
-document, to `action.batch` that places files, to the art of `symbol.new`, `symbol.duplicateLinked`, `symbol.update`,
+wrap options. This applies to `file.place` of a document or page (linked or an editable copy), to breaking the link of a
+placed document, to `action.batch` that places files, to the art of `symbol.new`, `symbol.duplicateLinked`, `symbol.update`,
 `object.pattern.make` and `object.pattern.replaceArt`, and to art taken for a brush, a graph design or a 3D graphic. An
 object that also changes the lines of type of its own layer keeps its options, and so does one that holds area type. The
 result then has a warning that type can flow around an object that was on another layer. The original art does not change.

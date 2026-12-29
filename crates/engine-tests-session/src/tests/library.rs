@@ -2265,6 +2265,15 @@ fn lines_of(t: &vectorcraft_doc::TextObject) -> Vec<(usize, usize)> {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| (l.start, l.end)).collect()
 }
 
+/// Commands that put the objects of several layers together ([`put_together`]).
+const TOGETHER: [&str; 6] =
+    ["symbol.new", "symbol.duplicateLinked", "symbol.update", "object.pattern.make", "object.pattern.replaceArt", "file.place"];
+
+/// A small square away from the art that [`put_together`] takes.
+fn dot(s: &mut Session) -> Value {
+    run(s, "shape.rectangle", json!({"x": 400, "y": 400, "width": 20, "height": 20}))["id"].clone()
+}
+
 /// The objects `ids` as `command` puts them together: the command's reply, the lines of each type object in
 /// that art and whether an object there has text wrap options.
 fn put_together(s: &mut Session, command: &str, ids: &Value) -> (Value, Vec<Vec<(usize, usize)>>, bool) {
@@ -2275,12 +2284,25 @@ fn put_together(s: &mut Session, command: &str, ids: &Value) -> (Value, Vec<Vec<
             run(s, command, json!({"name": "layers.vectorcraft", "dataBase64": data, "crop": "bounding"}))
         }
         "symbol.new" => run(s, command, json!({"ids": ids, "name": "Together"})),
+        "symbol.duplicateLinked" => run(s, command, json!({"ids": ids})),
+        "symbol.update" => {
+            let first = dot(s);
+            run(s, "symbol.new", json!({"ids": [first], "name": "Together"}));
+            run(s, command, json!({"ids": ids, "name": "Together"}))
+        }
+        "object.pattern.replaceArt" => {
+            let first = dot(s);
+            run(s, "object.pattern.make", json!({"ids": [first], "name": "Together", "edit": false}));
+            run(s, command, json!({"ids": ids, "name": "Together"}))
+        }
         _ => run(s, command, json!({"ids": ids, "name": "Together", "edit": false})),
     };
     let st = s.doc().unwrap();
+    let symbol = |name: &str| vec![st.doc.symbols.iter().find(|symbol| symbol.name == name).unwrap().art.clone()];
     let art = match command {
         "file.place" => vec![std::sync::Arc::new(st.doc.node(st.selection.objects[0]).unwrap().clone())],
-        "symbol.new" => vec![st.doc.symbols.iter().find(|symbol| symbol.name == "Together").unwrap().art.clone()],
+        "symbol.new" | "symbol.update" => symbol("Together"),
+        "symbol.duplicateLinked" => symbol("Linked Artwork"),
         _ => st.doc.pattern("Together").unwrap().art.clone(),
     };
     let (mut lines, mut wraps) = (vec![], false);
@@ -2305,7 +2327,7 @@ fn warns_of_another_layer(r: &Value) -> bool {
 /// keeps the options and the lines around the object.
 #[test]
 fn art_of_two_layers_keeps_its_lines_of_type_when_it_goes_together() {
-    for command in ["symbol.new", "object.pattern.make", "file.place"] {
+    for command in TOGETHER {
         for two_layers in [true, false] {
             let mut s = session();
             let text = square_of_type(&mut s, 0.0, 100);
@@ -2327,7 +2349,7 @@ fn art_of_two_layers_keeps_its_lines_of_type_when_it_goes_together() {
 /// a pattern tile and a placed file, and the reply warns of it.
 #[test]
 fn art_that_goes_together_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() {
-    for command in ["symbol.new", "object.pattern.make", "file.place"] {
+    for command in TOGETHER {
         let mut s = session();
         let below = square_of_type(&mut s, 0.0, 100);
         run(&mut s, "layer.new", json!({"name": "Art"}));
@@ -2339,6 +2361,33 @@ fn art_that_goes_together_warns_of_a_wrap_object_that_type_of_two_layers_would_f
         assert_eq!((together.last(), wraps), (Some(&flowing), true), "{command}");
         assert!(warns_of_another_layer(&reply), "{command}: {reply}");
     }
+}
+
+/// A linked file gives that warning when it is placed and again when its link is broken. It gives none when
+/// the wrap object loses its options because only type of the other layer would flow around it.
+#[test]
+fn a_linked_file_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() {
+    let dir = std::env::temp_dir().join(format!("vc-linked-wrap-layers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, own_type) in [("both.vectorcraft", true), ("one.vectorcraft", false)] {
+        let mut s = session();
+        square_of_type(&mut s, 0.0, 100);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        if own_type {
+            square_of_type(&mut s, 0.0, 100);
+        }
+        wrap_square(&mut s);
+        let path = dir.join(name);
+        std::fs::write(&path, vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+        run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+        let placed = run(&mut s, "file.place", json!({"path": path, "link": true, "crop": "bounding"}));
+        let st = s.doc().unwrap();
+        assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::PlacedDocument(_)), "{name}: {placed}");
+        assert_eq!(warns_of_another_layer(&placed), own_type, "{name}: {placed}");
+        let copied = run(&mut s, "links.embed", json!({}));
+        assert_eq!(warns_of_another_layer(&copied), own_type, "{name}: {copied}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn has_wrap(s: &Session, id: &Value) -> bool {
