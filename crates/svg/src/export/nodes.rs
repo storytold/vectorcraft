@@ -2693,7 +2693,7 @@ impl Writer<'_> {
     /// shows at a point, so the group then blends with the art below it as its pieces do, and no light
     /// line shows between them. `None` for other objects, for pieces whose blend modes differ or can't be
     /// on the group ([`vectorcraft_effects::blends_with_its_group`]), and for a group with fills, strokes
-    /// or effects.
+    /// or effects. SVG with editor markers keeps each piece's blend mode.
     fn evenly_blended(&self, n: &Node) -> Option<Node> {
         let plain = matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
             && n.blend == BlendMode::Normal
@@ -2701,7 +2701,7 @@ impl Writer<'_> {
             && n.knocks_out(self.knockout)
             && n.appearance.items.is_empty()
             && n.appearance.effects.is_empty();
-        if !plain || self.tiny() || self.over_nothing() {
+        if !plain || self.opts.editor_markers || self.tiny() || self.over_nothing() {
             return None;
         }
         let children = n.children()?;
@@ -3080,7 +3080,7 @@ impl Writer<'_> {
         if partial.iter().zip(blends).any(|(partial, blends)| *partial && *blends) {
             return None;
         }
-        let seams = vectorcraft_effects::ElementSeams::new(self.doc, elements, None, self.links_images());
+        let seams = vectorcraft_effects::ElementSeams::new(self.doc, elements, None, self.links_images(), false);
         // Where the mask of element `k` leaves part of both pieces, the lower one shows through `j`. A
         // third piece does that along its edge only, while a held `j` leaves a light line along its own.
         let fades = |j: usize, k: usize| partial[k] && elements[k].knocked_out_outline().is_none() && overlap(j, k);

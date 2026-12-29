@@ -1989,12 +1989,17 @@ impl WarpSeams {
         const APART: f64 = 0.1;
         let (Some(lower), Some(upper)) = (self.image_quad(a), self.image_quad(b)) else { return true };
         let painted = convex_intersection(overlap, &lower);
+        let maps_agree = || {
+            let to_document = a.to_pixels.inverse();
+            painted.iter().all(|&p| (to_document * (b.to_pixels * p)).distance(p) <= APART)
+        };
+        let tolerance = if a.alpha == b.alpha && maps_agree() { APART } else { 1e-3 };
         let orientation = signed_area(&upper).signum();
         painted.len() >= 3
             && painted.iter().any(|p| {
                 upper.iter().zip(upper.iter().cycle().skip(1)).any(|(s, e)| {
                     let edge = *e - *s;
-                    orientation * edge.cross(*p - *s) < -APART * edge.hypot()
+                    orientation * edge.cross(*p - *s) < -tolerance * edge.hypot()
                 })
             })
     }
@@ -2065,6 +2070,7 @@ pub struct ElementSeams<'a> {
     left: Cell<usize>,
     /// Counts the remaining pixels the comparisons can scan.
     pixels: Cell<usize>,
+    resampled: bool,
 }
 
 struct ElementSeamState<'a> {
@@ -2085,7 +2091,8 @@ impl<'a> ElementSeams<'a> {
 
     /// Indexes the pieces among the knockout group's `elements` in paint order. Coverage comparisons
     /// load image alpha on demand. `under` and `links` select the image data as in [`WarpSeams`].
-    pub fn new(doc: &'a Document, elements: &[&'a Node], under: Option<&'a PieceAlpha<'a>>, links: bool) -> Self {
+    /// When `resampled` is true, an overlap requires both images to be opaque everywhere.
+    pub fn new(doc: &'a Document, elements: &[&'a Node], under: Option<&'a PieceAlpha<'a>>, links: bool, resampled: bool) -> Self {
         let mut sources = vec![];
         let pieces: Vec<Option<usize>> = elements
             .iter()
@@ -2101,7 +2108,7 @@ impl<'a> ElementSeams<'a> {
             RefCell::new(ElementSeamState { reader: SeamReader::new(doc, under, links, true), seams })
         });
         let left = Cell::new(elements.len().saturating_mul(Self::PAIRS_PER_ELEMENT));
-        Self { state, pieces, sources, whole: OnceCell::new(), left, pixels: Cell::new(Self::MAX_PIXELS) }
+        Self { state, pieces, sources, whole: OnceCell::new(), left, pixels: Cell::new(Self::MAX_PIXELS), resampled }
     }
 
     /// Returns whether the group holds at least two pieces.
@@ -2134,6 +2141,9 @@ impl<'a> ElementSeams<'a> {
             }
         }
         let (Some(a), Some(b)) = (&seams.pieces[below], &seams.pieces[above]) else { return false };
+        if self.resampled && !(seams.paints_opaque(below) && seams.paints_opaque(above)) {
+            return false;
+        }
         let Some(pixels) = self.pixels.get().checked_sub(seams.scanned_pixels(a, b, &overlap)) else { return false };
         self.pixels.set(pixels);
         !seams.overlap_shows_through(a, b, &overlap) && !seams.paints_past(a, b, &overlap)
@@ -2498,14 +2508,16 @@ mod warp_tests {
         let opaque = image::RgbaImage::from_pixel(10, 10, image::Rgba([200, 0, 0, 255]));
         let mut png = std::io::Cursor::new(vec![]);
         opaque.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        d.images.insert("pic".into(), ImageBlob::new("image/png", png.into_inner()));
+        let bytes = png.into_inner();
+        d.images.insert("pic".into(), ImageBlob::new("image/png", bytes.clone()));
+        d.images.insert("other".into(), ImageBlob::new("image/png", bytes));
         let xf = Affine::scale(10.0);
         let im = ImageObject { key: "pic".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
         let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
         let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
         let square = Node::path(NodeId(2), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
         let [lower, upper] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
-        let seams = ElementSeams::new(&d, &[lower, upper, &square], None, false);
+        let seams = ElementSeams::new(&d, &[lower, upper, &square], None, false, false);
         let masking = |mixes: bool, fades: bool| seams.masking(0, vec![1, 2], |j| mixes && j == 1, |_, _| fades);
         assert_eq!(masking(false, false), [2]);
         assert_eq!(masking(true, false), [1, 2]);
@@ -2514,11 +2526,42 @@ mod warp_tests {
         // reaches past its image.
         let mut moved = Node::clone(lower);
         moved.transform(Affine::translate((-20.0, -20.0)), false);
-        let seams = ElementSeams::new(&d, &[&moved, upper, &square], None, false);
+        let seams = ElementSeams::new(&d, &[&moved, upper, &square], None, false, false);
         assert_eq!(seams.masking(0, vec![1, 2], |_| false, |_, _| false), [1, 2]);
+        let mut near = Node::clone(lower);
+        near.transform(Affine::translate((-0.05, -0.05)), false);
+        assert!(ElementSeams::new(&d, &[&near, upper], None, false, false).covers(0, 1));
+        let image = std::sync::Arc::make_mut(&mut near.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+        im.key = "other".into();
+        assert!(!ElementSeams::new(&d, &[&near, upper], None, false, false).covers(0, 1));
         // The square is no piece, so what is above it stays in its mask.
-        let seams = ElementSeams::new(&d, &[&square, lower, upper], None, false);
+        let seams = ElementSeams::new(&d, &[&square, lower, upper], None, false, false);
         assert_eq!(seams.masking(0, vec![1, 2], |_| false, |_, _| false), [1, 2]);
+    }
+
+    #[test]
+    fn resampled_images_must_be_opaque_away_from_the_overlap() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut pixels = image::RgbaImage::from_pixel(10, 10, image::Rgba([200, 0, 0, 255]));
+        pixels.put_pixel(9, 0, image::Rgba([200, 0, 0, 128]));
+        let mut png = std::io::Cursor::new(vec![]);
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        doc.images.insert("pic".into(), vectorcraft_doc::ImageBlob::new("image/png", png.into_inner()));
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&node, &im, &|p| p, 1, false, false);
+        let [lower, upper] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
+        assert!(ElementSeams::new(&doc, &[lower, upper], None, false, false).covers(0, 1));
+        assert!(!ElementSeams::new(&doc, &[lower, upper], None, false, true).covers(0, 1));
     }
 
     #[test]
@@ -2538,7 +2581,7 @@ mod warp_tests {
         let far = pieces(&mut doc, "far", Affine::translate((50.0, 0.0)));
         let [a, b] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
         let c = &far.children().unwrap()[0];
-        let seams = ElementSeams::new(&doc, &[a, b, c], None, false);
+        let seams = ElementSeams::new(&doc, &[a, b, c], None, false, false);
         let images_read = || seams.state.as_ref().unwrap().borrow().reader.images.len();
         assert!(seams.any());
         assert_eq!(images_read(), 0);

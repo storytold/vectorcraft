@@ -1082,7 +1082,7 @@ impl Exporter<'_> {
     fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], areas: &[KnockoutArea], page: Rect) -> Option<ElementMasks> {
         let planned = {
             let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
-            knockout_masks(self.brush_search(), elements, under.as_ref())
+            knockout_masks(self.brush_search(), elements, under.as_ref(), self.downsampled())
         };
         let MaskedElements { above, mixes, mut objects } = match planned {
             Ok(masks) => masks,
@@ -3900,11 +3900,12 @@ fn knockout_masks(
     mut search: BrushSearch,
     elements: &[(&Node, Measured)],
     under: Option<&vectorcraft_effects::PieceAlpha>,
+    resampled: bool,
 ) -> Result<MaskedElements, &'static str> {
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
-    let seams = ElementSeams::new(search.doc, &elements.iter().map(|(c, _)| *c).collect::<Vec<_>>(), under, false);
+    let seams = ElementSeams::new(search.doc, &elements.iter().map(|(c, _)| *c).collect::<Vec<_>>(), under, false, resampled);
     // The elements whose knockout shapes can be partly transparent.
     let clear: Vec<bool> =
         elements.iter().map(|(c, _)| seams.any() && c.knocked_out_outline().is_none() && !shape_is_coverage(c, &|_| false)).collect();
@@ -5443,7 +5444,7 @@ mod tests {
         let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
         group.opacity = 0.5;
         let masks = |group: &Node| {
-            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())], None).map(|m| m.above)
+            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())], None, false).map(|m| m.above)
         };
         assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
 

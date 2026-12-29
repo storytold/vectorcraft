@@ -1012,6 +1012,21 @@ fn warp_pieces_with_one_blend_mode_blend_with_the_art_below() {
     }
 }
 
+#[test]
+fn editor_markers_keep_the_blend_mode_on_each_warp_piece() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut lower = half_piece(&mut d, "lower", [0, 200, 200, 255], false, false);
+    let mut upper = half_piece(&mut d, "upper", [200, 0, 200, 255], false, true);
+    (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+    let mut d = knockout_page(d, vec![lower, upper], false);
+    let yellow = Appearance::basic(Paint::solid(Color::rgb8(255, 255, 0)), Paint::None, 0.0);
+    let page = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), yellow);
+    d.insert(d.default_layer(), 0, page).unwrap();
+    let opts = ExportOptions { editor_markers: true, ..ExportOptions::default() };
+    let svg = export_full(&d, &opts, None).svg;
+    assert_eq!(svg.matches("mix-blend-mode:multiply").count(), 2, "{svg}");
+}
+
 /// Opaque parts of a partly transparent warped image stay opaque where its pieces overlap when the
 /// knockout group holds another object too.
 #[test]
