@@ -53,7 +53,7 @@ pub(super) use copies::{
 };
 pub(super) use copies::{copied_anchor_limit, instance_ids, own_names};
 pub(super) use envelopes::ENVELOPES;
-pub(super) use expanded::{ExpandedType, type_back};
+pub(super) use expanded::{ExpandedType, symbols_shaped_at_size, type_back};
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
@@ -134,6 +134,7 @@ pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const SYMBOL_SLICE_EFFECTS: &str =
     "symbol artwork can look different in the editing data for other apps when 9-slice guides cut it after effects are applied";
+pub(super) const SYMBOL_SIZE_EFFECTS: &str = "effects that change the shape of symbol artwork have another size in the editing data for other apps where the artwork has an opacity mask with such effects, a color adjustment on images or template layers";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points, bytes of text and gradient stops in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
 /// The warnings of the limits a save has in all, which art is left out for.
 pub(super) const SAVE_LIMITS: [&str; 3] = [OBJECT_LIMIT, images::IMAGE_DATA, SYMBOL_LIMIT];
@@ -793,6 +794,9 @@ pub(super) struct Writer<'a> {
     /// The type in each symbol's art that baking changed, as it was before, by the symbol's name
     /// ([`styles::unbaked_type`]).
     pub(super) unbaked_type: BTreeMap<String, styles::UnbakedType>,
+    /// The symbols whose art has effects that change its shape by lengths or directions of their own
+    /// ([`expanded::symbols_shaped_at_size`]).
+    pub(super) sized_symbols: HashSet<String>,
     /// The type in the art that baking made of instances on the layers that may be written with an art
     /// style, as it was before baking, by the instance's id ([`expanded::type_back`]).
     pub(super) expanded_type: expanded::ExpandedType,
@@ -1154,6 +1158,7 @@ impl<'a> Writer<'a> {
             styled: HashMap::new(),
             symbol_styled: BTreeMap::new(),
             unbaked_type: BTreeMap::new(),
+            sized_symbols: HashSet::new(),
             expanded_type: HashMap::new(),
             unbaked_symbols: HashMap::new(),
             definition_type: HashSet::new(),
@@ -4001,7 +4006,9 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 self.warn(LIVE);
-                let mut art_node = (*self.art_to_copy(&sym.art)).clone();
+                // Effects with a size of their own are applied where the type puts the graphic.
+                let live = self.live_sized_art(&art.symbol);
+                let mut art_node = (*self.art_to_copy(live.unwrap_or(&sym.art))).clone();
                 #[cfg(test)]
                 NAMES_COPIED.with(|c| c.set(c.get() + copies::long_names(&art_node)));
                 // Strokes scale with the type, as on the canvas. Those of a large canvas's reduced art
@@ -4011,6 +4018,9 @@ impl<'a> Writer<'a> {
                     placement.stroke_scale *= self.canvas_scale;
                 }
                 placement.place(&mut art_node);
+                if live.is_some() {
+                    art_node = self.baked_where_placed(art_node, false);
+                }
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;

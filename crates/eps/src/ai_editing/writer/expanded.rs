@@ -15,7 +15,7 @@ use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit};
 
 use super::copies::copied_anchor_limit;
 use super::styles::{StyledMap, bakes_members, candidate, change_id, inline_type, is_type, members, styled_in, with_live_type, with_objects};
-use super::{MAX_NEST, OBJECT_LIMIT, SYMBOL_LIMIT, SYMBOL_SLICE_EFFECTS, Writer, symbols};
+use super::{MAX_NEST, OBJECT_LIMIT, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
 use crate::ai_editing::bake_art_keeping_hidden;
 
 /// The type that [`type_back`] put back that may be written with an art style, as it is before baking:
@@ -123,6 +123,32 @@ fn bakes_more_than_type(n: &Node) -> bool {
     }
 }
 
+/// Does an effect of `n` itself make its shape by lengths or directions of its own, which an instance
+/// that places the art doesn't scale or turn: a geometry effect, on a fill or stroke too, a 3D effect,
+/// Crop Marks, a vector bevel or a halftone?
+fn shaped_at_size(n: &Node) -> bool {
+    vectorcraft_effects::has_geometry(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects()))
+        || vectorcraft_effects::has_revolve(n)
+        || vectorcraft_effects::has_solid(n)
+        || vectorcraft_effects::has_crop_marks(n)
+        || vectorcraft_effects::has_vector_bevel(n)
+        || vectorcraft_effects::addons::halftone::has_halftone(n)
+}
+
+/// The symbols of `doc`, before baking, whose art has an effect that makes a shape by lengths or
+/// directions of its own ([`shaped_at_size`]), the opacity masks in it included. The canvas applies it
+/// after placing an instance, so what baking makes of the art in the symbol's space is right only where
+/// an instance just moves it. Type alone isn't looked at: it is told of by [`styles::unbaked_type`].
+pub(in crate::ai_editing) fn symbols_shaped_at_size(doc: &Document) -> HashSet<String> {
+    let shaped = |art: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= !is_type(n) && shaped_at_size(n));
+        found
+    };
+    doc.symbols.iter().filter(|s| shaped(&s.art)).map(|s| s.name.clone()).collect()
+}
+
 /// Note in `kept`, by id, whether baking keeps the shape of each object of `n`, the art of its opacity
 /// masks included: no effect of the object, or of one around it (`reshaped`), changes its geometry.
 /// Objects with one id keep theirs only when all of them do.
@@ -208,7 +234,7 @@ impl Writer<'_> {
         let live = self.placing_doc(symbol);
         let full = self.places_at_full_size(symbol);
         let map = live.symbol_slice_map(symbol, xf);
-        let (stained, type_objects, unbaked) = self.instance_source(n, symbol, source, map.is_some());
+        let (stained, type_objects, unbaked) = self.instance_source(n, symbol, source, xf, map.is_some());
         if unbaked && self.over_budget_baked_symbols.contains(symbol) {
             return None;
         }
@@ -262,11 +288,17 @@ impl Writer<'_> {
     /// The art of symbol `symbol` before baking, with the changes and the stain of instance `n`, when the
     /// instance can't place `art`, the symbol's art as [`Self::instance_source`] has it, as the canvas
     /// draws it: when its changes reach a part that baking made other art of
-    /// ([`symbols::names_same_parts`]), or when 9-slice guides cut it (`sliced`) and effects reshape its
-    /// objects, which can reach over the guides then. `None` for other instances, on a large canvas and
-    /// for art that can't be baked on its own ([`bakes_apart`]). It has short names for the long ones
-    /// ([`Self::art_to_copy`]).
-    pub(super) fn unbaked_instance_art(&mut self, n: &Node, symbol: &str, art: &Node, sliced: bool) -> Option<Node> {
+    /// ([`symbols::names_same_parts`]), when 9-slice guides cut it (`sliced`) and effects reshape its
+    /// objects, which can reach over the guides then, or when `xf`, which places it, does more than move
+    /// a symbol of [`Self::sized_symbols`]. `None` for other instances and for art that can't be baked on
+    /// its own ([`bakes_apart`]). On a large canvas it is given only for the last reason
+    /// ([`Self::live_sized_art`]). It has short names for the long ones ([`Self::art_to_copy`]).
+    pub(super) fn unbaked_instance_art(&mut self, n: &Node, symbol: &str, art: &Node, xf: Affine, sliced: bool) -> Option<Node> {
+        if !symbols::only_moves(xf)
+            && let Some(live) = self.live_sized_art(symbol)
+        {
+            return Some(vectorcraft_brush::instance_art(&self.art_to_copy(live), n));
+        }
         if !self.symbols_live {
             return None;
         }
@@ -276,6 +308,22 @@ impl Writer<'_> {
             return None;
         }
         bakes_apart(live, self.doc).then(|| vectorcraft_brush::instance_art(&self.art_to_copy(live), n))
+    }
+
+    /// The art before baking of `symbol`, one of [`Self::sized_symbols`], to bake where it is placed. `None`
+    /// for other symbols and, with a warning, for art that can't be baked on its own ([`bakes_apart`]).
+    /// On a large canvas the art is placed at the document's own size ([`Self::places_at_full_size`]).
+    pub(super) fn live_sized_art(&mut self, symbol: &str) -> Option<&'a Arc<Node>> {
+        if !self.sized_symbols.contains(symbol) {
+            return None;
+        }
+        let doc = self.live;
+        let live = &doc.symbols.iter().find(|s| s.name == symbol)?.art;
+        if !(self.symbols_live || self.places_at_full_size(symbol)) || !bakes_apart(live, self.doc) {
+            self.warn(SYMBOL_SIZE_EFFECTS);
+            return None;
+        }
+        Some(live)
     }
 
     /// `art` from [`Self::unbaked_instance_art`] as an instance places it and baking leaves it there.
@@ -564,7 +612,7 @@ mod tests {
         one.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0, 0], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
         let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
         assert!(doc.symbol_slice_map("Badge", xf).is_none());
-        let mut placed = w.unbaked_instance_art(&one, "Badge", &source, false).expect("the override targets the art before baking");
+        let mut placed = w.unbaked_instance_art(&one, "Badge", &source, Affine::IDENTITY, false).expect("the override targets the art before baking");
         placed.transform(xf, false);
         let (art, _) = w.place_expanded_instance(&one, "Badge", xf, &source, true).expect("room for the instance");
         assert!(art.count() > placed.count());
