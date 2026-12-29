@@ -20,7 +20,9 @@ use super::fileio::{
     may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
     store_screen_settings, textures, with_screen_export_preset,
 };
-use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
+};
 
 /// The longest asset name kept (characters).
 const MAX_NAME: usize = 255;
@@ -161,8 +163,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the art to collect (or give its ids)"));
     }
-    let name = text_param(p, "name", C)?.and_then(clean_name);
-    let sets: Vec<Vec<NodeId>> = if bool_or(p, "multiple", true) { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
+    let name = super::recorded_text(p, "name", C)?.and_then(clean_name);
+    let multiple = recorded_switch_or(p, "multiple", true, C)?;
+    let sets: Vec<Vec<NodeId>> = if multiple { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
     if name.is_some() && sets.len() > 1 {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
     }
@@ -699,6 +702,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         return Ok(json!({ "assets": [] }));
     }
     let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let crops = OutputCrops::of(d, &nodes);
     let rows: Vec<Value> = d
         .assets
