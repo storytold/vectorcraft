@@ -26880,8 +26880,9 @@ found, and the limits start again for that match.
 
 Outlined letters united into one contour, with Pathfinder › Unite for example, are read too, unless `tolerance` is 0. An
 outline that matches nothing, neither whole nor split into its glyphs, is taken as its separate pieces of ink. An outline
-that does not read level is read again at the turn that most of its straight edges share, along the longer side of its box,
-one way and the other, and the reading closest to the glyphs is kept.
+that does not read level uses the turn shared by at least half the length of its straight edges. Retype tries both directions
+along the longer side of the box first, skipping turns within 0.1 radians of level. It tries across that side only while the
+shape is unread and keeps the closest reading.
 Each piece is a glyph or is cut into letters, as letters that touch in an image are (below), in the loaded fonts. A letter
 may lie `tolerance` from its glyph, 0.02 when it is omitted, which is less than for an image's letters. The shape becomes
 type only when every piece reads, all of them in one font, and when at least one piece was cut. A piece that a glyph fits
@@ -26912,7 +26913,8 @@ These rules are VectorCraft's own.
 
 Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
 `type.retypeFonts` compare stroked outlines that match no glyph exactly with the outsides of the glyphs of the first 96
-loaded fonts, exactly, at any `tolerance`. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
+loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
+shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
 4,096 outsides are compared. `type.retypeFonts` sets `truncated` when either limit skips glyphs. `type.retype` sets
 `truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
 Installed fonts that are not loaded are not compared this way.

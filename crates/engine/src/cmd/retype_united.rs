@@ -8,7 +8,8 @@
 //! never cut. A shape stays an outline when it reads as one glyph repeated, or without any letter or
 //! digit that is more than a bar: borders, chains and dots are drawn that way too.
 //!
-//! A shape that does not read level is read again at the turn its straight edges give ([`turns`]).
+//! A shape that does not read level is tried at the turns its straight edges give ([`turns`]), first
+//! along the longer side of its box and then across it if still unread.
 //! These rules are VectorCraft's own.
 
 use std::cell::LazyCell;
@@ -47,7 +48,7 @@ const SAME_SIZE: f64 = 0.05;
 const DIRECTIONS: usize = 360;
 
 /// The most turns [`turns`] gives.
-const MAX_TURNS: usize = 2;
+const MAX_TURNS: usize = 4;
 
 /// A letter's ink and the glyphs it matches.
 type Letter = (BezPath, Vec<GlyphMatch>);
@@ -154,8 +155,9 @@ struct Joined {
 /// The shapes of `s` that match nothing and read as united letters, and whether a limit left some
 /// unread. If `room` has no cuttable parts or extra piece slots, eligible shapes count as unread.
 /// With `any_paint`, shapes with a stroke and those that keep their outline are read too. `faces`
-/// supplies the fonts, compared [`MAX_FACES`] at a time. A shape that does not read level is read at each
-/// of its [`turns`], and keeps the reading whose letters lie closest to their glyphs.
+/// supplies the fonts, compared [`MAX_FACES`] at a time. A shape that does not read level is tried in both
+/// directions along the longer side of its box. The directions across it are tried while it is still unread.
+/// It keeps the reading whose letters lie closest to their glyphs.
 pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnOnce() -> Vec<Arc<FontFace>>) -> Result<(Vec<United>, bool)> {
     #[cfg(test)]
     super::reading_starts();
@@ -172,18 +174,21 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
     let (mut tried, mut short) = (HashSet::new(), false);
     for nth in 0..MAX_TURNS {
         vectorcraft_doc::cancel::check()?;
-        let (at, pieces) = turned_pieces(s, any_paint, &level, nth);
+        let already_read = |piece: usize| level.contains(&piece) || (nth >= MAX_TURNS / 2 && closest.contains_key(&piece));
+        let (at, pieces) = turned_pieces(s, any_paint, already_read, nth);
         if pieces.is_empty() {
-            break;
+            continue;
         }
         tried.extend(at.iter().map(|(piece, _)| *piece));
         if room.parts == 0 {
             short = true;
-            break;
+            continue;
         }
         let fitted: Vec<touching::Fitted> = vec![vec![]; pieces.len()];
         room.pieces = MAX_PIECES;
-        let (read, cut) = read_level(&Search { pieces: &pieces, fitted: &fitted, ..*s }, room, any_paint, || faces.to_vec())?;
+        let reading = read_level(&Search { pieces: &pieces, fitted: &fitted, ..*s }, room, any_paint, || faces.to_vec());
+        room.pieces = left;
+        let (read, cut) = reading?;
         short |= cut;
         for united in read {
             if let Some(&(piece, turn)) = at.get(united.piece) {
@@ -193,7 +198,6 @@ pub(super) fn read(s: &Search, room: &mut Room, any_paint: bool, faces: impl FnO
     }
     // With `any_paint` the limit may have left fonts out that a shape read has too.
     limited |= short && (any_paint || tried.iter().any(|piece| !closest.contains_key(piece)));
-    room.pieces = left;
     let mut turned: Vec<United> = closest.into_values().collect();
     turned.sort_by_key(|u| u.piece);
     for united in turned {
@@ -223,30 +227,33 @@ fn keep_closest(closest: &mut HashMap<usize, United>, united: United) {
     }
 }
 
-/// The shapes of `s` that [`read_level`] looks for united letters in and that are not in `read`, each with the
+/// The unread shapes of `s` that [`read_level`] looks for united letters in, each with the
 /// `nth` of its [`turns`] taken back, and the number and that turn of each. Shapes past the limits of
 /// [`shapes`] are left out, as that reading leaves them out.
-fn turned_pieces(s: &Search, any_paint: bool, read: &HashSet<usize>, nth: usize) -> (Vec<(usize, f64)>, Vec<Piece>) {
+fn turned_pieces(s: &Search, any_paint: bool, already_read: impl Fn(usize) -> bool, nth: usize) -> (Vec<(usize, f64)>, Vec<Piece>) {
     let mut elements = MAX_TOTAL_ELEMENTS;
-    let turned = eligible_shapes(s, any_paint).filter(|(piece, _)| !read.contains(piece)).filter_map(|(piece, pc)| {
+    let turned = eligible_shapes(s, any_paint).filter(|(piece, _)| !already_read(*piece)).filter_map(|(piece, pc)| {
         let count = pc.path.elements().len();
         if count > MAX_SPLIT_ELEMENTS {
             return None;
         }
         elements = elements.checked_sub(count)?;
-        let turn = *turns(&pc.path).get(nth)?;
+        let turn = turns(&pc.path).get(nth).copied().flatten()?;
         Some(((piece, turn), Piece { path: touching::level(&pc.path, turn), ..pc.clone() }))
     });
     turned.unzip()
 }
 
-/// The turns, radians, that the row of letters in the shape `path` may have besides level: with its [`tilt`]
-/// taken back, the row runs along the longer side of the shape's box, one way or the other.
-fn turns(path: &BezPath) -> Vec<f64> {
+/// The turns in radians along the longer side of the box with its [`tilt`] taken back, then across it.
+/// Each axis has two directions. Turns near level leave an empty slot.
+fn turns(path: &BezPath) -> [Option<f64>; MAX_TURNS] {
     let tilt = tilt(path);
-    let b = touching::level(path, tilt).bounding_box();
-    let turns = if b.width() >= b.height() { [tilt, tilt + PI] } else { [tilt - FRAC_PI_2, tilt + FRAC_PI_2] };
-    turns.into_iter().filter(|t| t.abs() > touching::ASKEW).collect()
+    let bounds = touching::level(path, tilt).bounding_box();
+    let mut ordered = [tilt, tilt + PI, tilt - FRAC_PI_2, tilt + FRAC_PI_2];
+    if bounds.height() > bounds.width() {
+        ordered.rotate_left(MAX_TURNS / 2);
+    }
+    ordered.map(|turn| (turn.abs() > touching::ASKEW).then_some(turn))
 }
 
 /// How far, radians, the straight edges of `path` are turned from level or upright, within an eighth of a turn

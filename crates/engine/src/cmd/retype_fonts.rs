@@ -374,6 +374,15 @@ fn rank<'a>(shapes: &[&'a BezPath], ranked: &mut Vec<Ranked>, mut matches: impl 
     matched
 }
 
+/// Removes near hits for shapes with exact matches, then drops fonts with no hits left.
+fn remove_near_hits(ranked: &mut Vec<Ranked>, exact: &HashSet<usize>) {
+    ranked.retain_mut(|font| {
+        font.hits.retain(|hit| hit.exact || !exact.contains(&hit.shape));
+        font.recount();
+        font.matched > 0
+    });
+}
+
 /// Partition the collected pieces for the two matches. Outlines whose paint prevents conversion
 /// still count for ranking because a shape's paint doesn't change its glyph. The letters in an image's
 /// other ink are left out: [`inks::read`] matches them.
@@ -404,8 +413,9 @@ pub(super) struct RankedPieces {
 
 /// [`rank_fonts`] of the [`listed_faces`] for `pieces`, a part of an image that matches nothing read as
 /// letters that touch ([`super::touching`]) and an outline that matches nothing as united letters
-/// ([`super::united`]) where it can be. `pieces` are what [`listed_pieces`] gives. With an `area`, only split
-/// letters centered in it are ranked. A cancel stops it between the parts it reads.
+/// ([`super::united`]) where it can be. An exact match to a glyph's outside replaces all near hits for
+/// that shape. `pieces` are what [`listed_pieces`] gives. With an `area`, only split letters centered in
+/// it are ranked. A cancel stops it between the parts it reads.
 pub(super) fn rank_pieces(
     db: &FontDb,
     d: &Document,
@@ -428,13 +438,12 @@ pub(super) fn rank_pieces(
     let exact: HashSet<usize> = ranked.iter().flat_map(|font| &font.hits).filter(|hit| hit.exact).map(|hit| hit.shape).collect();
     let open = |i: usize| pieces.get(i).is_some_and(|pc| !exact.contains(&Hit::address(&pc.path)));
     let outsides = super::outside::read(db, &pieces, open, &faces, script)?;
+    if !outsides.found.is_empty() {
+        let exact = outsides.found.iter().filter_map(|(i, _)| pieces.get(*i)).map(|pc| Hit::address(&pc.path)).collect();
+        remove_near_hits(&mut ranked, &exact);
+    }
     for (i, glyphs) in &outsides.found {
         let Some(pc) = pieces.get(*i) else { continue };
-        // An exact match takes the place of the font's near match with the shape.
-        for font in ranked.iter_mut().filter(|font| glyphs.iter().any(|m| m.face.id() == font.face.id())) {
-            font.hits.retain(|hit| hit.shape != Hit::address(&pc.path));
-            font.recount();
-        }
         let _ = rank(&[&pc.path], &mut ranked, |_| glyphs.clone());
     }
     let mut fitted: Vec<super::touching::Fitted> = vec![vec![]; pieces.len()];

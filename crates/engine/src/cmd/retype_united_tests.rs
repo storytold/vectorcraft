@@ -95,14 +95,34 @@ fn a_turned_shape_reads_at_its_turn() {
 #[test]
 fn a_shape_is_turned_as_its_straight_edges_are() {
     let bar = Rect::new(0.0, 0.0, 60.0, 10.0).to_path(0.0);
-    let thousandths = |turns: Vec<f64>| turns.iter().map(|t| (t * 1e3).round()).collect::<Vec<_>>();
+    let thousandths = |turns: [Option<f64>; super::MAX_TURNS]| turns.map(|t| t.map(|t| (t * 1e3).round()));
     let turned = |turn: f64| thousandths(super::turns(&(Affine::rotate(turn) * bar.clone())));
-    // Each may read one way or the other. A level bar, or one a little askew, is read as it lies already.
-    assert_eq!([turned(0.0), turned(0.05)], [[3142.0], [3192.0]]);
-    assert_eq!([turned(0.3), turned(0.7), turned(-0.4)], [[300.0, 3442.0], [700.0, 3842.0], [-400.0, 2742.0]]);
-    assert_eq!(turned(std::f64::consts::FRAC_PI_2), [-1571.0, 1571.0]);
+    // The longer axis comes first, with an empty slot for a direction already tried at level.
+    assert_eq!(turned(0.0), [None, Some(3142.0), Some(-1571.0), Some(1571.0)]);
+    assert_eq!(turned(0.05), [None, Some(3192.0), Some(-1521.0), Some(1621.0)]);
+    assert_eq!(turned(0.3), [Some(300.0), Some(3442.0), Some(-1271.0), Some(1871.0)]);
+    assert_eq!(turned(0.7), [Some(700.0), Some(3842.0), Some(-871.0), Some(2271.0)]);
+    assert_eq!(turned(-0.4), [Some(-400.0), Some(2742.0), Some(-1971.0), Some(1171.0)]);
+    assert_eq!(turned(std::f64::consts::FRAC_PI_2), [Some(-1571.0), Some(1571.0), None, Some(3142.0)]);
     let oval = Affine::rotate(0.5) * Affine::scale_non_uniform(4.0, 1.0) * Circle::new((0.0, 0.0), 10.0).to_path(0.01);
-    assert_eq!(thousandths(super::turns(&oval)), [3142.0], "no straight edge gives its turn");
+    assert_eq!(thousandths(super::turns(&oval)), turned(0.0), "no straight edge gives its turn");
+}
+
+#[test]
+fn a_turned_pair_reads_across_the_longer_side_of_its_box() {
+    let level = touching("pd", 36.0);
+    let bounds = level.bounding_box();
+    assert!(bounds.width() < bounds.height());
+    let wanted = vec![(0, "pd".to_string())];
+    let (read, limited) = read_paths(std::slice::from_ref(&level), TOLERANCE, &mut Room::new(1));
+    assert_eq!((texts(&read), limited), (wanted.clone(), false));
+
+    let turn = 0.5;
+    let mut room = Room::new(1);
+    let before = room.pieces;
+    let (read, limited) = read_paths(&[Affine::rotate(turn) * level], TOLERANCE, &mut room);
+    assert_eq!((texts(&read), limited, before - room.pieces), (wanted, false, 1));
+    assert!((read[0].letters[0].1[0].angle - turn).abs() < 0.03);
 }
 
 #[test]
