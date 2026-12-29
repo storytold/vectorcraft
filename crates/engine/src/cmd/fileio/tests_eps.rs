@@ -925,7 +925,7 @@ fn legacy_ai_counts_fonts_in_the_backdrop_of_a_flattened_image() {
     let mut export = json!({"format": "ai", "aiVersion": "7", "outlineText": false});
     let flattened = s.execute("document.export", &export).unwrap();
     let found = warnings(&flattened);
-    assert!(found.iter().any(|w| w.contains("are flattened with the art under them")), "{found:?}");
+    assert!(found.iter().any(|w| w.contains(super::legacy_ai::FLATTENED)), "{found:?}");
     assert_eq!(found.iter().filter(|w| w.contains(BELOW)).count(), 1, "{found:?}");
     for font in [ABOVE, BESIDE, HIDDEN, CLEAR] {
         assert!(!found.iter().any(|w| w.contains(font)), "{font}: {found:?}");
@@ -933,7 +933,7 @@ fn legacy_ai_counts_fonts_in_the_backdrop_of_a_flattened_image() {
     export["transparentImages"] = json!("omit");
     let omitted = s.execute("document.export", &export).unwrap();
     let found = warnings(&omitted);
-    assert!(!found.iter().any(|w| w.contains("are flattened with the art under them")), "{found:?}");
+    assert!(!found.iter().any(|w| w.contains(super::legacy_ai::FLATTENED)), "{found:?}");
     for font in [BELOW, ABOVE, BESIDE, HIDDEN, CLEAR] {
         assert!(!found.iter().any(|w| w.contains(font)), "{font}: {found:?}");
     }

@@ -283,9 +283,10 @@ impl FontDb {
         let f = self.composite_font(name)?;
         let lookup = self.custom_lookup(&f);
         let mut classes: Vec<CompositeClass> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for g in text.graphemes(true).filter(|g| !g.chars().all(char::is_control)) {
             let c = g.chars().next().map_or(KANJI, |c| lookup.of(c));
-            if !classes.contains(&c) {
+            if seen.insert(c) {
                 classes.push(c);
             }
         }
