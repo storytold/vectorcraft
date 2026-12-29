@@ -3,8 +3,12 @@
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
-use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, BlendSpec, ColorMode, Document, Effect, FillLayer, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, ColorMode, Document, Effect, FillLayer, Node, NodeId, NodeKind, RepeatKind, RepeatSpec,
+    Symbol,
+};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -146,6 +150,22 @@ fn an_isolated_group_still_blends_as_one_picture() {
     let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), hidden: [one.id].into(), ..Default::default() };
     let left_out = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 50)[0];
     assert!((126..=129).contains(&left_out), "left out: 50% black, {left_out}");
+    // Nor does one on a template layer while the view hides templates. The art of the page covers it, also when it shows.
+    let mut d = over_inks(other.clone());
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
+    let mut layer = Node::clone(&d.layers[0]);
+    layer.id = d.alloc_id();
+    let NodeKind::Layer { template, children, .. } = &mut layer.kind else { panic!("a layer") };
+    (*template, *children) = (true, vec![Arc::new(one.clone())]);
+    d.layers.insert(0, Arc::new(layer));
+    let mut r = Renderer::new();
+    let mut black = |hide_templates| {
+        let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), hide_templates, ..Default::default() };
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 50)[0]
+    };
+    let shown = [true, false, true].map(&mut black);
+    assert!(shown[1] < 100 && [shown[0], shown[2]].iter().all(|v| (126..=129).contains(v)), "a template layer hidden, shown and hidden: {shown:?}");
     // Nor does a hidden one, alone or in a hidden group.
     one.visible = false;
     assert_eq!(of(&one, &other), [100.0, 50.0, 60.0], "hidden");
@@ -170,6 +190,26 @@ fn a_stained_instance_in_multiply_keeps_its_stain() {
     let mut d = over_inks(blended(instance, BlendMode::Multiply));
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
     assert_eq!(inks(&d)[1], 100.0);
+    // So does one that a Repeater gave a sampled color.
+    let mut instance = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let mut d = over_inks(blended(instance, BlendMode::Multiply));
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(square(yellow(), true)) });
+    assert_eq!(inks(&d)[1], 100.0, "a sampled color");
+    // And the copies of a live Repeater that takes their color from its backdrop, black here.
+    let part = |id: u64, r: Rect, fill: Paint| {
+        let mut n = Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        n.appearance.items.iter_mut().for_each(|item| *item.overprint_mut() = true);
+        Arc::new(n)
+    };
+    let source = part(920, Rect::new(-20.0, -20.0, 20.0, 20.0), yellow());
+    let mut spec = RepeatSpec::repeater(vec![source], part(921, Rect::new(30.0, 30.0, 70.0, 70.0), Paint::None));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.clipped, grid.fixed_tile_count, grid.backdrop.colorizer) = (false, true, BackdropMode::BackdropContent);
+    grid.backdrop.sample = Some(Arc::new(BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+    let repeater = blended(Node::new(NodeId(922), NodeKind::Repeat(spec)), BlendMode::Multiply);
+    let [_, black, _] = inks(&over_inks(repeater));
+    assert!(black > 80.0, "the copies of a Repeater: {black}");
 }
 
 /// A black shadow of an overprinting yellow object in Multiply shows on the black plate, though the object doesn't. So

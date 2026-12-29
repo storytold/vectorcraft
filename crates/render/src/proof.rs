@@ -47,7 +47,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
 use vectorcraft_doc::placed_document::{PlacedInputs, PlacedSources, reads_revision};
-use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints, repaints};
+use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
@@ -1098,10 +1098,29 @@ struct Inputs {
     plates: Option<Plates>,
     /// With `plates`, the symbols and patterns whose art holds a 3D effect ([`How::three_d`]).
     three_d: ThreeDDefinitions,
-    /// The objects the view leaves out, for [`Self::drawn_symbols`].
-    hidden: HashSet<NodeId>,
+    /// With `plates`, what the view leaves out, for [`Self::drawn_symbols`].
+    view: Option<View>,
     /// With `plates`, what is around the symbols drawn ([`drawn_symbols`]).
     drawn_symbols: BTreeMap<String, Around>,
+}
+
+/// What of [`crate::node_checks::left_out`] is not in the art of the layers.
+#[derive(PartialEq)]
+struct View {
+    hidden: HashSet<NodeId>,
+    items: crate::view_items::ViewItems,
+    /// The instance whose symbol is being edited in its place.
+    edited: Option<NodeId>,
+}
+
+impl View {
+    fn of(doc: &Document, opts: &RenderOptions) -> Self {
+        Self {
+            hidden: opts.hidden.clone(),
+            items: crate::view_items::ViewItems::left_out(opts),
+            edited: opts.isolated.and_then(|_| doc.symbol_edit.as_ref()?.instance),
+        }
+    }
 }
 
 /// The document's swatches and swatch groups, which name its spot inks ([`DiscardWhite`]): while
@@ -1190,17 +1209,23 @@ struct Around {
     isolated: bool,
     /// The paints are needed when the node is drawn: it, or a group or instance around it, has an effect that
     /// draws from them ([`draws_from_paints`]), an instance around it gives its art other paints
-    /// ([`vectorcraft_doc::symbol_overrides::repaints`]), or a blend around it mixes them into its steps.
+    /// ([`crate::node_checks::repaints_symbol`]), a Repeater around it gives its copies the color of its backdrop
+    /// in place of each paint, or a blend around it mixes them into its steps.
     needs_paints: bool,
 }
 
 impl Around {
     /// For the paints of `n` and for its members, in what is around `n`.
     fn with(self, n: &Node) -> Self {
+        let live = match &n.kind {
+            NodeKind::Blend { .. } => true,
+            NodeKind::Repeat(spec) => spec.samples_colors(),
+            _ => false,
+        };
         Self {
             blends: self.blends || n.blend != BlendMode::Normal,
             isolated: self.isolated || n.isolate,
-            needs_paints: self.needs_paints || repaints(n) || matches!(n.kind, NodeKind::Blend { .. }) || draws_from_paints(&n.appearance.effects),
+            needs_paints: self.needs_paints || live || crate::node_checks::repaints_symbol(n) || draws_from_paints(&n.appearance.effects),
         }
     }
 }
@@ -1217,37 +1242,47 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 /// overprints. Every instance of a symbol shares the art prepared for it, so one in an isolated group, where that
 /// art covers what is below it, counts for all, and so does one that repaints the art.
 /// A symbol in type counts as isolated, whatever is around the type.
-/// Hidden instances don't, nor those that the view leaves out (`hidden`, [`RenderOptions::hidden`]), but for the hidden
-/// keys that the steps of a blend show.
-fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, Around> {
+/// What a frame drawn with `opts` leaves out ([`crate::node_checks::left_out`]) doesn't, but for the hidden keys that
+/// the steps of a blend show.
+fn drawn_symbols(doc: &Document, opts: &RenderOptions) -> BTreeMap<String, Around> {
     /// The art of each symbol by name, with what is around the instances of it found so far, each with the depth of
     /// inline graphics it was found at.
     type Drawn<'a> = HashMap<&'a str, (&'a Node, HashSet<(Around, u32)>)>;
-    fn walk<'a>(n: &'a Node, around: Around, (in_blend, inline): (bool, u32), hidden: &HashSet<NodeId>, drawn: &mut Drawn<'a>) {
+    /// Where a node is drawn: in the steps of a blend, in the copies of a Repeat, and the depth of inline graphics.
+    #[derive(Clone, Copy, Default)]
+    struct Place {
+        in_blend: bool,
+        in_copies: bool,
+        inline: u32,
+    }
+    /// Whether a node is left out, in the copies of a Repeat or elsewhere.
+    type LeftOut<'a> = &'a dyn Fn(&Node, bool) -> bool;
+    fn walk<'a>(n: &'a Node, around: Around, place: Place, left_out: LeftOut<'_>, drawn: &mut Drawn<'a>) {
         let around = around.with(n);
-        let in_blend = shows_hidden_members(n, in_blend);
+        let place =
+            Place { in_blend: shows_hidden_members(n, place.in_blend), in_copies: place.in_copies || matches!(n.kind, NodeKind::Repeat(_)), ..place };
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && let Some((art, known)) = drawn.get_mut(symbol.as_str())
-            && known.insert((around, inline))
+            && known.insert((around, place.inline))
         {
             let art = *art;
-            walk(art, around, (in_blend, inline), hidden, drawn);
+            walk(art, around, Place { in_copies: false, ..place }, left_out, drawn);
         }
         if let NodeKind::Text(t) = &n.kind {
             let isolated = Around { isolated: true, ..Around::default() };
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                 // The renderer draws none deeper.
-                if inline < MAX_INLINE_DEPTH
+                if place.inline < MAX_INLINE_DEPTH
                     && let Some((art, known)) = drawn.get_mut(graphic.symbol.as_str())
-                    && known.insert((isolated, inline + 1))
+                    && known.insert((isolated, place.inline + 1))
                 {
                     let art = *art;
-                    walk(art, isolated, (false, inline + 1), hidden, drawn);
+                    walk(art, isolated, Place { inline: place.inline + 1, ..Place::default() }, left_out, drawn);
                 }
             }
         }
-        for child in n.children().into_iter().flatten().filter(|c| in_blend || (c.visible && !hidden.contains(&c.id))) {
-            walk(child, around, (in_blend, inline), hidden, drawn);
+        for child in n.children().into_iter().flatten().filter(|c| place.in_blend || !left_out(c, place.in_copies)) {
+            walk(child, around, place, left_out, drawn);
         }
     }
     if !doc.symbols.iter().any(|s| s.art.has_overprint() || character_overprints(&s.art)) {
@@ -1257,8 +1292,11 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
     for symbol in &doc.symbols {
         drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), HashSet::new()));
     }
-    for layer in doc.layers.iter().filter(|l| l.visible && !hidden.contains(&l.id)) {
-        walk(layer, Around::default(), (false, 0), hidden, &mut drawn);
+    let left_out = |n: &Node, in_copies: bool| {
+        if in_copies { crate::node_checks::copy_left_out(opts, n) } else { crate::node_checks::left_out(opts, doc, n) }
+    };
+    for layer in doc.layers.iter().filter(|l| !left_out(l, false)) {
+        walk(layer, Around::default(), Place::default(), &left_out, &mut drawn);
     }
     let all = |known: &HashSet<(Around, u32)>| {
         let any = |of: fn(&Around) -> bool| known.iter().any(|(around, _)| of(around));
@@ -1271,7 +1309,7 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
 /// Whether Separations Preview draws the symbols of `new` otherwise than those of `old` because of what is around
 /// their instances ([`drawn_symbols`]), also those of the instances that did not change.
 pub(crate) fn drawn_symbols_changed(old: &Document, new: &Document, opts: &RenderOptions) -> bool {
-    separates(opts) && drawn_symbols(old, &opts.hidden) != drawn_symbols(new, &opts.hidden)
+    separates(opts) && drawn_symbols(old, opts) != drawn_symbols(new, opts)
 }
 
 /// Whether `n`, an object in Multiply or Color Burn, only holds paths, type and groups of them, all in the
@@ -1546,18 +1584,18 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         None => ThreeDDefinitions::of(doc),
     };
     let same_layers = |k: &Prepared| k.layers.0.iter().map(Arc::as_ptr).eq(doc.layers.iter().map(Arc::as_ptr));
-    let around_symbols =
-        match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.inputs.hidden == opts.hidden && k.holds_art_of(doc) && same_layers(k)) {
-            _ if seps.is_none() => BTreeMap::new(),
-            Some(k) => k.inputs.drawn_symbols.clone(),
-            None => drawn_symbols(doc, &opts.hidden),
-        };
+    let view = seps.map(|_| View::of(doc, opts));
+    let around_symbols = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.inputs.view == view && k.holds_art_of(doc) && same_layers(k)) {
+        _ if seps.is_none() => BTreeMap::new(),
+        Some(k) => k.inputs.drawn_symbols.clone(),
+        None => drawn_symbols(doc, opts),
+    };
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
         three_d: three_d.clone(),
-        hidden: seps.map(|_| opts.hidden.clone()).unwrap_or_default(),
+        view,
         drawn_symbols: around_symbols,
     };
     let earlier = kept.take().filter(|k| k.inputs == inputs);
