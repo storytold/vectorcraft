@@ -104,6 +104,8 @@ pub(crate) struct Edits {
     /// Did [`Edits::once`] leave out a text that differs from the one written, or [`Edits::compare`] find
     /// declarations that differ?
     differs: bool,
+    /// Have the rules gone in the elements' `style`s, with the sheets emptied ([`id_styles::preserve_within`])?
+    moved: bool,
     /// The bytes of the texts [`Edits::once`] and [`Edits::style`] left out.
     again: usize,
 }
@@ -451,6 +453,7 @@ pub(super) fn prepass<'s>(
         found.shared_images = shared_images(xml);
     }
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
+    let mut shown_elsewhere = vec![];
     if display || non_scaling || not {
         let css = css::Styles::new(xml);
         // First: an undisplayed object shown for usvg is shown after these.
@@ -459,7 +462,7 @@ pub(super) fn prepass<'s>(
             not_rules(svg, xml, &css, &mut edits, &mut unlimited);
         }
         if display {
-            hidden_objects(svg, xml, &css, &mut edits, &mut found, room);
+            shown_elsewhere = hidden_objects(svg, xml, &css, &mut edits, &mut found, room);
         }
         if non_scaling {
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
@@ -477,10 +480,19 @@ pub(super) fn prepass<'s>(
     }
     let marked = rules_must_move(xml, attribute_selectors, &edits, &found);
     inline_styles(svg, xml, marked, &mut edits, &mut found)?;
-    if edits.differs {
-        found.warnings.push(ONE_LOOK.into());
-    }
+    warn_of_shared_text(xml, &edits, &shown_elsewhere, &mut found.warnings);
     Ok((edits.apply(svg), found))
+}
+
+/// Warns about what `edits` cannot keep of the elements that an entity repeats: `shown_elsewhere`, the hidden
+/// ones ([`hidden_objects`]), and the look of each place.
+fn warn_of_shared_text(xml: &roxmltree::Document, edits: &Edits, shown_elsewhere: &[XNode], warnings: &mut Vec<String>) {
+    if id_styles::leaves_out_any(xml, edits, shown_elsewhere) {
+        warnings.push("hidden art was left out: an XML entity shows it elsewhere too".into());
+    }
+    if edits.differs {
+        warnings.push(ONE_LOOK.into());
+    }
 }
 
 /// Write what the style sheets set in `style` attributes when what is written here could change what
@@ -496,12 +508,11 @@ fn inline_styles(svg: &str, xml: &roxmltree::Document, marked: bool, edits: &mut
     if marked {
         return id_styles::preserve_matches(svg, xml, edits, &mut found.warnings);
     }
-    // Only for the texts in what `<use>`s show: keep the sheets if inlining fails, would write a `style`
-    // attribute with too many parts, or needs different ones for elements that one entity makes. The text
-    // import warns when the sheets prevent copying.
+    // Only for the texts in what `<use>`s show: keep the sheets if inlining fails or would write a `style`
+    // attribute with too many parts. The text import warns when the sheets prevent copying.
     let before = edits.clone();
     let failed = id_styles::preserve_matches(svg, xml, edits, &mut vec![]).is_err();
-    if failed || edits.differs || edits.has_too_many_style_parts(before.list.len()) {
+    if failed || edits.has_too_many_style_parts(before.list.len()) {
         *edits = before;
     }
     Ok(())
@@ -678,7 +689,7 @@ fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mu
                 && value == "none"
                 && start < root_start
                 && displayed
-                    .get_or_insert_with(|| displayed_entities(xml, css, &href_ids(xml), |n| css.own(n, "display").as_deref() == Some("none")))
+                    .get_or_insert_with(|| displayed_entities(xml, css, |n| css.own(n, "display").as_deref() == Some("none")))
                     .contains(&start);
             if !hides_visible_copy {
                 edits.style(svg, n, &decl);
@@ -747,35 +758,56 @@ fn stylesheet_url_ids(css: &css::Styles) -> impl Iterator<Item = String> {
 }
 
 /// The source positions of entity elements displayed in at least one place. Definitions count
-/// when a link names them or a group around them.
+/// when a link other than an `<a>`, which draws nothing of its target, names them or a group around them. An
+/// element in a hidden one is not displayed, unless a link names it or one between the two.
 fn displayed_entities<'a, 'input>(
     xml: &'a roxmltree::Document<'input>,
     css: &css::Styles,
-    linked: &HashSet<&str>,
     mut is_hidden: impl FnMut(XNode<'a, 'input>) -> bool,
 ) -> HashSet<usize> {
     let root = xml.root_element();
-    let mut in_entities = root.descendants().filter(|n| n.is_element() && n.range().start < root.range().start).peekable();
-    if in_entities.peek().is_none() {
+    let in_entity = |n: XNode| n.is_element() && n.range().start < root.range().start;
+    if !root.descendants().any(in_entity) {
         return HashSet::new();
     }
     let sheet_ids: Vec<String> = stylesheet_url_ids(css).collect();
     let attribute_ids = root.descendants().flat_map(|n| n.attributes()).flat_map(|a| depth::urls(a.value()));
-    let referenced: HashSet<&str> = linked.iter().copied().chain(attribute_ids).chain(sheet_ids.iter().map(String::as_str)).collect();
-    in_entities.filter(|n| !is_unused_definition(*n, &referenced) && !is_hidden(*n)).map(|n| n.range().start).collect()
+    let linked = root.descendants().filter(|n| n.tag_name().name() != "a").filter_map(href).filter_map(|h| h.strip_prefix('#'));
+    let referenced: HashSet<&str> = linked.chain(attribute_ids).chain(sheet_ids.iter().map(String::as_str)).collect();
+    let (mut hidden, mut displayed) = (HashSet::new(), HashSet::new());
+    // A parent comes before its children.
+    for n in root.descendants().filter(XNode::is_element) {
+        let is_referenced = n.attribute("id").is_some_and(|id| referenced.contains(id));
+        let in_hidden = !is_referenced && n.parent().is_some_and(|parent| hidden.contains(&parent.id()));
+        if in_hidden || is_hidden(n) {
+            hidden.insert(n.id());
+        } else if in_entity(n) && !is_unused_definition(n, &referenced) {
+            displayed.insert(n.range().start);
+        }
+    }
+    displayed
 }
 
 /// Show the undisplayed objects outside `<defs>` (and the like) for usvg, recording their ids. The
 /// objects in a `<switch>` count too (some apps wrap all their layers in one), and so do those in a
 /// nested `<svg>`. An undisplayed `<svg>` or `<switch>` with objects in it is put in a hidden `<g>`
 /// ([`Showing::wrap`]): at most `room` in one another, which is how much deeper the elements may nest.
-fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, found: &mut Found, room: usize) {
+/// Returns the undisplayed objects that stay as they are because an entity displays them in another place.
+fn hidden_objects<'a, 'input>(
+    svg: &str,
+    xml: &'a roxmltree::Document<'input>,
+    css: &css::Styles,
+    edits: &mut Edits,
+    found: &mut Found,
+    room: usize,
+) -> Vec<XNode<'a, 'input>> {
     let linked = href_ids(xml);
     let root = xml.root_element();
     let texts = (!css.has_not_rules() && css.of_rules(sets_hidden_properties).1.contains(&true)).then(|| id_styles::style_texts(xml));
     let resolver = texts.as_deref().and_then(|texts| id_styles::Resolver::new(xml, texts));
     let mut showing = Showing::new(svg, xml, css, resolver);
-    let displayed = displayed_entities(xml, css, &linked, |n| showing.is_hidden(n));
+    let displayed = displayed_entities(xml, css, |n| showing.is_hidden(n));
+    let mut shown_elsewhere = vec![];
     // With each element, the room left for the `<g>`s in it, and whether it is in a nested `<svg>`.
     let mut todo: Vec<(XNode, usize, bool)> = root.children().filter(XNode::is_element).map(|n| (n, room, false)).collect();
     while let Some((n, mut room, nested)) = todo.pop() {
@@ -802,13 +834,10 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
             continue;
         }
         if in_entity && displayed.contains(&n.range().start) {
-            showing.displayed = true;
+            shown_elsewhere.push(n);
         } else if showing.show(n, edits, found) {
             found.hidden.insert(edits.id(svg, n));
         }
-    }
-    if showing.displayed {
-        found.warnings.push("hidden art was left out: an XML entity shows it elsewhere too".into());
     }
     if showing.too_deep {
         found.warnings.push("hidden art was left out: it is nested too deeply".into());
@@ -823,6 +852,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     let wraps = showing.wraps;
     edits.id_edits.extend(wraps.iter().map(|w| (w.range.end..w.range.end, w.close.clone())));
     edits.id_edits.extend(wraps.into_iter().map(|w| (w.range.start..w.range.start, w.open)));
+    shown_elsewhere
 }
 
 /// How [`hidden_objects`] shows undisplayed elements.
@@ -850,8 +880,6 @@ struct Showing<'a> {
     too_long: bool,
     /// Was something left out as the rules can't move?
     unstyled: bool,
-    /// Was something left out as an entity displays it in another place?
-    displayed: bool,
 }
 
 impl<'a> Showing<'a> {
@@ -877,7 +905,6 @@ impl<'a> Showing<'a> {
             too_deep: false,
             too_long: false,
             unstyled: false,
-            displayed: false,
         }
     }
 

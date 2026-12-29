@@ -1,4 +1,4 @@
-use super::{Edits, HashMap, INHERITED, SHOWN, UNCLIPPED, XNode, css_transform, roxmltree};
+use super::{Edits, HashMap, HashSet, INHERITED, SHOWN, UNCLIPPED, XNode, css, css_transform, displayed_entities, roxmltree};
 use crate::SvgError;
 use crate::import::budget;
 
@@ -48,6 +48,16 @@ fn style_sheet(texts: &[String]) -> simplecss::StyleSheet<'_> {
     sheet
 }
 
+/// The style sheets of the same text nodes that usvg reads: an XML comment splits the text of a `<style>`, and
+/// usvg reads the first part.
+fn sheet_of_first_texts<'a>(xml: &'a roxmltree::Document) -> simplecss::StyleSheet<'a> {
+    let mut sheet = simplecss::StyleSheet::new();
+    for text in style_elements(xml).filter_map(|style| style.text()) {
+        sheet.parse_more(text);
+    }
+    sheet
+}
+
 fn matches_within_limit(xml: &roxmltree::Document, sheet: &simplecss::StyleSheet) -> bool {
     let elements = xml.descendants().filter(XNode::is_element).count();
     elements.saturating_mul(sheet.rules.len()) <= MAX_MATCHES
@@ -77,10 +87,10 @@ pub(super) struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    /// Returns `None` for nodes in XML entity values, style sheets that exceed the parsing or
-    /// matching limits, or a `<style>` with multiple children, since usvg reads only its first child if it is text.
+    /// Returns `None` for style sheets that exceed the parsing or matching limits, or a `<style>` with
+    /// multiple children, since usvg reads only its first child if it is text.
     pub(super) fn new(xml: &roxmltree::Document, texts: &'a [String]) -> Option<Self> {
-        if !outside_entities(xml) || style_elements(xml).any(|style| style.children().nth(1).is_some()) {
+        if style_elements(xml).any(|style| style.children().nth(1).is_some()) {
             return None;
         }
         let sheet = style_sheet(texts);
@@ -118,6 +128,42 @@ fn resolve_own<'a>(node: XNode<'a, '_>, sheet: &simplecss::StyleSheet<'a>) -> Ow
     values
 }
 
+/// Does the element's own `display`, as usvg reads it, hide `node`?
+fn is_hidden<'a>(node: XNode<'a, '_>, sheet: &simplecss::StyleSheet<'a>) -> bool {
+    resolve_own(node, sheet)[0].is_some_and(|display| display.text == "none")
+}
+
+/// Is `node` hidden ([`is_hidden`]) and made by an entity that displays the same element in another place?
+/// `displayed` keeps the [`displayed_entities`], found once something needs them.
+fn is_displayed_elsewhere<'a>(
+    xml: &roxmltree::Document,
+    node: XNode<'a, '_>,
+    sheet: &simplecss::StyleSheet<'a>,
+    displayed: &mut Option<HashSet<usize>>,
+) -> bool {
+    let start = node.range().start;
+    start < xml.root_element().range().start
+        && is_hidden(node, sheet)
+        && displayed.get_or_insert_with(|| displayed_entities(xml, &css::Styles::new(xml), |n| is_hidden(n, sheet))).contains(&start)
+}
+
+/// Does usvg leave out any of `nodes`, hidden objects that an entity displays in another place? Not one whose
+/// `style`, which the elements of the entity share, displays it with `edits`, or that only a rule usvg
+/// doesn't read hides. Once the rules have moved, the hidden ones are visible too ([`preserve_within`]).
+pub(super) fn leaves_out_any(xml: &roxmltree::Document, edits: &Edits, nodes: &[XNode]) -> bool {
+    if edits.moved || nodes.is_empty() {
+        return false;
+    }
+    let sheet = sheet_of_first_texts(xml);
+    if !matches_within_limit(xml, &sheet) {
+        return true;
+    }
+    let is_shown = |start: usize| edits.styles.get(&start).is_some_and(|added| added.declarations.split(';').any(|d| d.starts_with("display:")));
+    nodes
+        .iter()
+        .any(|n| resolve_own(*n, &sheet)[0].is_some_and(|display| display.text == "none" && (display.important || !is_shown(n.range().start))))
+}
+
 fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let transform = if declaration.name == "transform" { css_transform::to_svg(declaration.value) } else { None };
     let resolved = simplecss::Declaration { value: transform.as_deref().unwrap_or(declaration.value), ..*declaration };
@@ -141,14 +187,8 @@ fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, r
 /// their order and importance for usvg to resolve, using the same selector adapter as the artwork
 /// pre-pass.
 pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn(&str) -> bool) -> Result<String, SvgError> {
-    let mut sheet = simplecss::StyleSheet::new();
-    // This XML has already passed through the artwork pre-pass. Read the same stylesheet
-    // text node as usvg, including its handling of comments within a style element.
-    for style in style_elements(xml) {
-        if let Some(text) = style.text() {
-            sheet.parse_more(text);
-        }
-    }
+    // This XML has already passed through the artwork pre-pass.
+    let sheet = sheet_of_first_texts(xml);
     budget::check_whole(&sheet)?;
     let root = xml.root_element();
     let mut out = String::new();
@@ -185,7 +225,8 @@ pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut
 /// Write what the style sheets of `xml` (the text `svg`) set in the `style` attributes of the elements
 /// they match, and empty the sheets. The declarations written take their bytes from `remaining`: an
 /// error, with none left, when there are too few. [`SvgError::TooManyStyles`] when the texts of the sheets,
-/// read as one, have more rules and declarations than `simplecss` keeps.
+/// read as one, have more rules and declarations than `simplecss` keeps. An element that an entity hides in one
+/// place and displays in another is displayed in both, as the two share a `style`.
 pub(super) fn preserve_within(
     svg: &str,
     xml: &roxmltree::Document,
@@ -203,6 +244,7 @@ pub(super) fn preserve_within(
     // The declarations added before to the elements written so far, by where those start: the elements that an
     // entity repeats share them.
     let mut taken: HashMap<usize, String> = HashMap::new();
+    let mut displayed = None;
     for node in xml.descendants().filter(XNode::is_element) {
         let mut declarations = String::new();
         // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
@@ -212,10 +254,11 @@ pub(super) fn preserve_within(
         let writes = |what: &str| added.is_some_and(|added| added.contains(what));
         let replaces = |name: &'static str| edits.replaced.contains(&(node.id(), name));
         let (is_marked, is_shown) = (writes(UNCLIPPED) || replaces("clip-path") || replaces("mask"), writes(SHOWN));
+        let is_left_visible = !is_shown && is_displayed_elsewhere(xml, node, &sheet, &mut displayed);
         let is_kept = |declaration: &simplecss::Declaration<'_>| {
             let is_written = match declaration.name {
                 "clip-path" => writes(UNCLIPPED),
-                "display" => is_shown,
+                "display" => is_shown || is_left_visible,
                 _ => false,
             };
             !is_written && !edits.replaced.contains(&(node.id(), declaration.name))
@@ -226,14 +269,19 @@ pub(super) fn preserve_within(
                 append(&mut declarations, declaration, remaining)?;
             }
         }
-        if declarations.is_empty() && !((is_marked || is_shown) && style.contains("important")) {
+        if declarations.is_empty() && !is_left_visible && !((is_marked || is_shown) && style.contains("important")) {
             edits.compare(node, "", "");
+            edits.compare(node, "display", "");
             continue;
         }
         for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {
             append(&mut declarations, &declaration, remaining)?;
         }
+        if is_left_visible {
+            append_resolved(&mut declarations, &simplecss::Declaration { name: "display", value: "inline", important: false }, remaining)?;
+        }
         edits.compare(node, "", &declarations);
+        edits.compare(node, "display", if is_left_visible { "none" } else { "" });
         let added = taken.entry(start).or_insert_with(|| edits.styles.remove(&start).map(|added| added.declarations).unwrap_or_default());
         declarations.push_str(added.strip_prefix(';').unwrap_or(added));
         if let Some(attribute) = node.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
@@ -245,6 +293,7 @@ pub(super) fn preserve_within(
     for style in style_elements(xml) {
         edits.list.extend(style.children().map(|child| (child.range(), String::new())));
     }
+    edits.moved = true;
     Ok(())
 }
 

@@ -2545,12 +2545,62 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
     let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
     assert_eq!((outline(&d).join("\n"), w.len()), ("Layer Layer 1\n  Path\n  Path".to_string(), 1), "{w:?}");
     // An unreferenced definition does not count as a visible copy.
-    for defs in ["<defs>&u;</defs>", "<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>", "<symbol id=\"mark\">&u;</symbol>"] {
+    for defs in [
+        "<defs>&u;</defs>",
+        "<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>",
+        "<symbol id=\"mark\">&u;</symbol>",
+        "<symbol id=\"mark\">&u;</symbol><a href=\"#mark\"/>",
+    ] {
         let defined = svg.replace("</g>&u;", &format!("</g>{defs}"));
         assert_ne!(defined, svg);
         let (d, w) = vectorcraft_svg::import_with_report(&defined).unwrap();
         assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path".to_string(), vec![]), "{defs}");
     }
+}
+
+/// Where the rules move into the elements, art that an entity hides in one place and shows in another is
+/// visible in both, with a warning about the look they share.
+#[test]
+fn art_an_entity_hides_in_one_place_only_is_visible_where_the_rules_move() {
+    // The class gives the last rectangle an id, which the attribute selector could match.
+    let import_with = |own: &str, rules: &str| {
+        let body = format!(r#"<style>{rules}[fill]{{stroke:#00f}}</style><g>&u;</g>&u;<rect class="a" width="5" height="5"/>"#);
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g {own}><rect width='9' height='9'/></g>">]>{}"#, beside_art(&body));
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        (outline(&d), w)
+    };
+    for (own, rules) in [
+        ("", "g g{display:none}"),
+        ("style='display:none'", "svg>g{display:inline!important}"),
+        ("display='none' style='fill:#000'", "g g{stroke:none}svg>g{display:inline}"),
+    ] {
+        let (outline, w) = import_with(own, rules);
+        assert_eq!(outline, ["Layer Layer 1", "  Path", "  Path", "  Path", "  Path"], "{own} {rules}");
+        assert_eq!(w, ["art that an XML entity repeats has the same look in each place"], "{own} {rules}");
+    }
+}
+
+/// Art of an entity in a hidden group is not shown there: the art that a rule hides in the other place comes in
+/// hidden, also where the rules move into the elements.
+#[test]
+fn art_an_entity_shows_only_in_a_hidden_group_imports_hidden() {
+    for rules in ["", "[fill]{stroke:#00f}"] {
+        let body = format!(r#"<style>g>g{{display:none}}{rules}</style><g>&u;</g><a display="none">&u;</a><rect class="a" width="5" height="5"/>"#);
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(&body));
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        assert_eq!(outline(&d)[..2], ["Layer Layer 1", "  Path (hidden)"], "{rules}");
+        assert!(w.is_empty(), "{rules} {w:?}");
+    }
+}
+
+/// Art of an entity that a first-child rule hides in each place comes back hidden.
+#[test]
+fn art_of_an_entity_hidden_by_a_first_child_rule_imports_hidden() {
+    let body = "<style>g>g:first-child{display:none}</style><g>&u;</g><g>&u;</g>";
+    let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{}"#, beside_art(body));
+    let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path (hidden)", "  Path (hidden)", "  Path"]);
+    assert!(w.is_empty(), "{w:?}");
 }
 
 /// A hex color can share an ID with an unused definition. The hidden copy still imports.
@@ -2563,18 +2613,22 @@ fn a_hex_color_does_not_make_an_entity_copy_in_defs_visible() {
     assert!(w.is_empty(), "{w:?}");
 }
 
-/// A `:not()` rule that hides an entity copy leaves a visible copy in another place.
+/// Where a `:not()` rule hides the art of an entity in one of its places only, both come in visible, with a
+/// warning about the look they share and none about hidden art.
 #[test]
 fn a_not_rule_leaves_an_entity_visible_where_it_does_not_match() {
     let entity = |body: &str| format!(r#"<!DOCTYPE svg [<!ENTITY u "<rect width='9' height='9'/>">]>{}"#, beside_art(body));
     let sheet = "<style>g rect:not(.keep){display:none}</style>";
-    let mixed = entity(&format!(r#"{sheet}<g transform="translate(20 0)">&u;</g>&u;"#));
+    let mixed = entity(&format!("{sheet}<g>&u;</g>&u;"));
     let (d, w) = vectorcraft_svg::import_with_report(&mixed).unwrap();
-    assert_eq!(render_artboard(&d).over_white(4, 4), [0, 0, 0]);
-    assert!(
-        w.iter().any(|note| note.contains("an XML entity") && (note.contains("hidden art was left out") || note.contains("has the same look"))),
-        "{w:?}"
-    );
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path", "  Path", "  Path"]);
+    assert_eq!(w, ["art that an XML entity repeats has the same look in each place"]);
+
+    // The rule before the comment hides the first one without the `:not()` rule, so it is left out.
+    let commented = "<style>g rect{display:none}<!-- -->g rect{display:inline}g rect:not(.keep){display:none}</style>";
+    let (d, w) = vectorcraft_svg::import_with_report(&entity(&format!("{commented}<g>&u;</g>&u;"))).unwrap();
+    assert_eq!(outline(&d), ["Layer Layer 1", "  Path", "  Path"]);
+    assert!(w.iter().any(|note| note.contains("left out")), "{w:?}");
 
     let hidden = entity(&format!("{sheet}<g>&u;</g><g>&u;</g>"));
     let (d, w) = vectorcraft_svg::import_with_report(&hidden).unwrap();

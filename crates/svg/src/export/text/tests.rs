@@ -476,7 +476,7 @@ fn review11_frame_identity_is_explicit() {
 }
 
 /// Type without letters that is written as outlines, with or without the object's own fill, leaves no empty
-/// group in the file. The same type with letters keeps its group, and SVG Source keeps an element for each object.
+/// group in the file, and no link around it. The same type with letters keeps its group, and SVG Source keeps an element for each object.
 #[test]
 fn blank_type_written_as_outlines_leaves_no_empty_group() {
     use craft_svg::tree::usvg::roxmltree;
@@ -485,6 +485,7 @@ fn blank_type_written_as_outlines_leaves_no_empty_group() {
         let l = d.layers[0].id;
         let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
         n.name = Some("type".into());
+        n.edit_attrs(|a| a.url = "https://example.com/type".into());
         n.appearance.items = items;
         d.insert(Some(l), 0, n).unwrap();
         let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default_art());
@@ -499,9 +500,10 @@ fn blank_type_written_as_outlines_leaves_no_empty_group() {
         for items in [vec![], red_fill()] {
             let of = |text: &str| TextObject::point(Point::new(20.0, 20.0), text, styled.clone());
             let blank = export(of("   "), items.clone(), false);
-            assert_eq!((empty_groups(&blank), blank.matches("id=\"type\"").count()), (0, 0), "{blank}");
+            let counts = |svg: &str| (empty_groups(svg), svg.matches("id=\"type\"").count(), svg.matches("<a ").count());
+            assert_eq!(counts(&blank), (0, 0, 0), "{blank}");
             let letters = export(of("Hi"), items.clone(), false);
-            assert_eq!((empty_groups(&letters), letters.matches("id=\"type\"").count()), (0, 1), "{letters}");
+            assert_eq!(counts(&letters), (0, 1, 1), "{letters}");
             let source = export(of("   "), items, true);
             assert_eq!(source.matches("id=\"type\"").count(), 1, "{source}");
         }
