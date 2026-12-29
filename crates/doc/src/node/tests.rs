@@ -1940,6 +1940,44 @@ fn a_marked_group_keeps_path_paint_in_its_own_pass() {
     assert!(!stroke_members[1].appearance.has_drawn_fill(), "a paintless stroke row does not bring a fill into the stroke pass");
 }
 
+/// The hidden stroke of a piece goes with its fill, for the effects around the pieces that take its width, but
+/// not under a plug-in effect alone, which is given hidden rows as it is given those that show. A hidden fill
+/// beside a stroke stays out under any plug-in effect.
+#[test]
+fn hidden_rows_of_a_piece_stay_out_of_the_other_pass_under_a_plug_in_effect() {
+    use vectorcraft_color::{Color, Paint};
+
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    let mut filled = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), look);
+    let mut stroked = filled.clone();
+    stroked.id = NodeId(3);
+    filled.appearance.stroke_mut().unwrap().visible = false;
+    stroked.appearance.fill_mut().unwrap().visible = false;
+    let nested = Node::group(NodeId(4), vec![Arc::new(filled), Arc::new(stroked)]);
+    let mut pieces = Node::group(NodeId(1), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    // How many rows each piece of a part has.
+    let rows = |part: Option<Node>| {
+        let mut found = vec![];
+        part.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() {
+                found.push((n.id.0, n.appearance.items.len()));
+            }
+        });
+        found
+    };
+    let effect = |id: &str| crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let (plugin, outline) = (effect("plugin.test.pieces"), effect("path.outlineStroke"));
+    // The effects, and how many rows the filled piece has in the fills and the stroked one in the strokes.
+    for (effects, filled, stroked) in [(vec![], 2, 2), (vec![plugin.clone()], 1, 1), (vec![plugin, outline], 2, 1)] {
+        let ids: Vec<String> = effects.iter().map(|e| e.id.clone()).collect();
+        pieces.appearance.effects = effects;
+        let paint = pieces.clip_paint();
+        assert_eq!(rows(paint.fill), [(2, filled), (3, 1)], "{ids:?}");
+        assert_eq!(rows(paint.stroke), [(3, stroked)], "{ids:?}");
+    }
+}
+
 /// In a document separated for one plate, an overprinting row without a paint counts as one that
 /// draws, so a path in a marked group has it in the part for its own kind of row only.
 #[test]

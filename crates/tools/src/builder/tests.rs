@@ -471,6 +471,27 @@ fn art_beside_an_instance_that_grows_onto_a_locked_artboard_is_read_again() {
     assert!(!before.same_art(&after));
 }
 
+/// A change of the fonts, plug-ins or placed files makes plain art another one only while an artboard is
+/// locked, as they decide which objects are on it.
+#[test]
+fn outside_inputs_change_plain_art_only_with_a_locked_artboard() {
+    let _held = hold_outside_inputs();
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let same = |locked: bool, later: u64| {
+        let mut d = d.clone();
+        d.artboards[0].locked = locked;
+        let source = |inputs: u64| {
+            HELD_OUTSIDE_INPUTS.set(Some((inputs, 0)));
+            ArtSource::new(&cx(&d, &s, &p), false, true)
+        };
+        source(1).same_art(&source(later))
+    };
+    assert_eq!([same(false, 2), same(true, 1), same(true, 2)], [true, true, false]);
+}
+
 /// Another thread reads the art with the composite fonts of its document, whatever the session has.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

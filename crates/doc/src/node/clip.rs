@@ -449,8 +449,10 @@ impl Node {
                 n.extras_mut().wrap = None;
                 n
             };
-            let stroke = if self.clip_part_paints(false, plate) { pieces_of(self, false, plate) } else { marks_of(self, plate) }.map(as_art);
-            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(self, true, plate)).flatten().map(as_art);
+            let stroke =
+                if self.clip_part_paints(false, plate) { pieces_of(self, false, plate, RowReaders::default()) } else { marks_of(self, plate) }
+                    .map(as_art);
+            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(self, true, plate, RowReaders::default())).flatten().map(as_art);
             let background = backgrounds_of(self, plate).map(as_art).map(|mut n| {
                 if fill.is_some() || stroke.is_some() {
                     n.name = None;
@@ -761,17 +763,42 @@ fn marks_of(n: &Node, plate: bool) -> Option<Node> {
     }
 }
 
+/// The visible effects on a clipping path's piece and on the groups around it that read its hidden rows.
+#[derive(Clone, Copy, Default)]
+struct RowReaders {
+    /// A plug-in effect, which is given every row, or one of a fill or stroke.
+    plugin: bool,
+    /// An Outline Stroke effect, which takes its settings from a hidden stroke too.
+    outlined: bool,
+}
+
+impl RowReaders {
+    /// These and the effects on `n`, a piece or a group of pieces.
+    fn and_on(self, n: &Node) -> Self {
+        let any = |effects: &[crate::Effect], reads: fn(&str) -> bool| effects.iter().any(|e| e.visible && reads(&e.id));
+        let plugin = |id: &str| id.starts_with("plugin.");
+        let own = &n.appearance.effects;
+        Self {
+            plugin: self.plugin || any(own, plugin) || n.appearance.items.iter().any(|i| any(i.effects(), plugin)),
+            outlined: self.outlined || any(own, |id| id == "path.outlineStroke"),
+        }
+    }
+}
+
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
 /// holds none. Type keeps its own fills or strokes ([`Node::clip_paint_on`] with `plate`). A hidden
 /// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke. A
 /// piece without a stroke that paints gives its visible Crop Marks ([`Node::clip_marks`]). A
-/// member that draws in the opposite pass keeps only the rows for this pass.
-fn pieces_of(n: &Node, fill: bool, plate: bool) -> Option<Node> {
+/// member that draws in the opposite pass keeps only the rows for this pass. So does one with a plug-in
+/// effect of its own or on a group around it (`around`), as the plug-in is given hidden rows too, unless an
+/// Outline Stroke effect there needs the hidden stroke of a fill.
+fn pieces_of(n: &Node, fill: bool, plate: bool, around: RowReaders) -> Option<Node> {
     use crate::appearance::AppearanceItem;
+    let around = around.and_on(n);
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
-            return with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate).map(Arc::new)).collect());
+            return with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate, around).map(Arc::new)).collect());
         }
         NodeKind::Text(_) => {
             let own = n.clip_paint_on(plate);
@@ -795,8 +822,9 @@ fn pieces_of(n: &Node, fill: bool, plate: bool) -> Option<Node> {
         AppearanceItem::Fill(f) => f.visible && (!f.paint.is_none() || (plate && f.overprint)),
         AppearanceItem::Stroke(s) => s.visible && (!s.paint.is_none() || (plate && s.overprint)),
     };
-    let opposite_draws = items.iter().any(|i| i.is_fill() != fill && drawn(i));
-    let mut piece = match (opposite_draws, fill) {
+    let hidden_too = around.plugin && !(fill && around.outlined);
+    let leaves_rows_out = items.iter().any(|i| i.is_fill() != fill && (hidden_too || drawn(i)));
+    let mut piece = match (leaves_rows_out, fill) {
         (false, _) => n.clone(),
         (true, true) => n.only_fills(),
         (true, false) => n.only_strokes(),
