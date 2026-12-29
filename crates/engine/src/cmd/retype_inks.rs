@@ -406,6 +406,31 @@ pub(super) fn first_of(mut others: Vec<Piece>, room: usize) -> (Vec<Piece>, bool
     (others, true)
 }
 
+/// Gives the pieces centered in the area first claim on the room, keeping the selected pieces in
+/// their input order. An empty source map means the retained pieces use their original numbers.
+fn first_for_read(mut others: Vec<Piece>, room: usize, area: Option<Rect>) -> (Vec<Piece>, Vec<usize>, bool) {
+    if area.is_none() || others.len() <= room {
+        let (others, cut) = first_of(others, room);
+        return (others, vec![], cut);
+    }
+
+    let mut inside = others.iter().filter(|pc| is_centered_in(pc, area)).count().min(room);
+    let mut context = room - inside;
+    let mut from = Vec::with_capacity(room);
+    let mut i = 0;
+    others.retain(|pc| {
+        let slots = if is_centered_in(pc, area) { &mut inside } else { &mut context };
+        let keep = *slots > 0;
+        if keep {
+            *slots -= 1;
+            from.push(i);
+        }
+        i += 1;
+        keep
+    });
+    (others, from, true)
+}
+
 /// Puts the letters in the other ink, `others`, into `pieces`, their ids from `next` on. `places` holds,
 /// for each image, how many of the pieces in the first ink come before its letters, and how many of
 /// `others` those are; any more come last. `true` when [`MAX_PIECES`] left some out.
@@ -531,7 +556,7 @@ fn read_in(
     #[cfg(test)]
     super::reading_starts();
     let (all, mut cuts) = (others.len(), cuts);
-    let (others, cut) = first_of(others, cuts.take(all));
+    let (others, source, cut) = first_for_read(others, cuts.take(all), s.area);
     if others.is_empty() {
         return Ok(OtherInk { limited: cut, ..OtherInk::default() });
     }
@@ -586,7 +611,7 @@ fn read_in(
             out.rescued.insert(out.pieces.len());
         }
         out.pieces.push(pc);
-        out.from.push(from);
+        out.from.push(source.get(from).copied().unwrap_or(from));
         out.matches.push(every.or_else(|| parts.first().cloned()));
         out.found.push(parts);
     }

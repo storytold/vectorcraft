@@ -360,6 +360,28 @@ fn letters_around_an_area_take_no_slot_from_the_letters_in_it() {
     }
 }
 
+#[test]
+fn reading_gives_letters_in_the_area_room_before_earlier_context() {
+    let mut s = session();
+    let straight = letter_at(&mut s, "I", 36.0, (300.0, 300.0));
+    let context = letter_at(&mut s, "T", 36.0, (200.0, 300.0));
+    let extra = letter_at(&mut s, "R", 36.0, (100.0, 300.0));
+    let later = letter_at(&mut s, "O", 36.0, (500.0, 300.0));
+    let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let mut others = inks::pieces_of(n, None, 0, [straight.clone(), context, extra].into_iter(), &Appearance::default());
+    others.extend(inks::pieces_of(n, None, 1, [later.clone()].into_iter(), &Appearance::default()));
+    let db = FontDb::global();
+    let area = Some(Rect::new(250.0, 250.0, 550.0, 350.0));
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: 0.0, area };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let read = inks::read(&search, others, inks::Near::left(&[], &[]), touching::Room::new(MAX_PIECES - 3), faces).unwrap();
+    assert!(read.limited);
+    assert_eq!(read.from, [0, 3]);
+    assert_eq!(read.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&straight, &later]);
+}
+
 /// The letters in the area come first, so that a limit drops those around them before it drops any of them.
 #[test]
 fn a_long_row_around_a_straight_letter_brings_its_closest_letters_along() {
