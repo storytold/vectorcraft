@@ -495,9 +495,14 @@ impl Interp<'_> {
                         // the CMap: one code, in a copy of the composite font.
                         let named = self.holding_codes(&[0], |it| {
                             let Some(mut named) = it.named_cid_font()? else { return Ok(false) };
+                            if ch.is_none() && &*name != ".notdef" {
+                                // A glyph that is left out doesn't move the point, also down a column.
+                                it.user_point()?;
+                                it.note_unnamed(&name, ch);
+                                return Ok(true);
+                            }
                             named.codes.push(0, ch.filter(|c| !c.is_control()));
                             it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
-                            it.note_unnamed(&name, ch);
                             Ok(true)
                         })?;
                         if !named {

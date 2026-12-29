@@ -3,7 +3,7 @@ use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame,
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
-use super::ops::{check_left_for, draws, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::ops::{check_left_for, draws_opaque, item_shows, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,
@@ -5917,17 +5917,17 @@ fn paints_wraparound_mask(n: &Node) -> bool {
     is_painted(n) || (matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces)
 }
 
-/// Does `n`, or an object in it, show paint? Hidden objects and those at 0% opacity don't. Those on `%_` lines do: they stay
-/// in the document. A text object's slot does too: its type is filled in later.
+/// Does `n`, or an object in it, show paint? Hidden objects and fills and those at 0% opacity don't. Those on `%_` lines do:
+/// they stay in the document. A text object's slot does too: its type is filled in later.
 fn shows_paint(n: &Node) -> bool {
     if n.draws_nothing() {
         return false;
     }
-    let paints = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+    let paints = n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none());
     match &n.kind {
         NodeKind::Group { children, .. } => slot_of(n.name.as_deref()).is_some() || children.iter().any(|c| (paints && c.visible) || shows_paint(c)),
         NodeKind::Text(_) => paints || is_painted(n),
-        _ => draws(n, &HashSet::new()),
+        _ => draws_opaque(n, &HashSet::new(), false),
     }
 }
 
@@ -7093,6 +7093,29 @@ mod tests {
         assert_eq!(out.iter().map(members).collect::<Vec<_>>(), [vec![11, 12], vec![1], vec![2], vec![21, 22], vec![3], vec![4], vec![31, 32]]);
         assert_eq!(clips, [2, 0, 3, 6]);
         assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+    }
+
+    /// A fill that is hidden or at 0% opacity shows no paint, on a path, on a group and on an object in one.
+    #[test]
+    fn a_fill_that_does_not_show_is_no_shown_paint() {
+        let filled = |id, shown: bool, opacity: f32| {
+            let mut n =
+                Node::path(NodeId(id), PathData::default(), Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0));
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Fill(f) = item {
+                    (f.visible, f.opacity) = (shown, opacity);
+                }
+            }
+            n
+        };
+        for (shown, opacity, paints) in [(true, 1.0, true), (true, 0.5, true), (true, 0.0, false), (false, 1.0, false)] {
+            let path = filled(1, shown, opacity);
+            let in_group = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
+            let bare = Node::path(NodeId(3), PathData::default(), Default::default());
+            let mut on_group = Node::group(NodeId(4), vec![Arc::new(bare)]);
+            on_group.appearance = path.appearance.clone();
+            assert_eq!([&path, &in_group, &on_group].map(shows_paint), [paints; 3], "{shown} {opacity}");
+        }
     }
 
     /// Opacity mask art that several objects share counts at the deepest of them, in either order.

@@ -362,12 +362,14 @@ fn glyphshow_sets_the_character_its_name_says() {
 }
 
 /// `glyphshow` of a name that says no character shows nothing in a font the file only names and doesn't move
-/// the point. It warns where the type is painted. `.notdef` gives no warning and `bullet` is still a bullet.
+/// the point, along a line or down a column, also in a `cshow` procedure. It warns where the type is painted.
+/// `.notdef` gives no warning and `bullet` is still a bullet.
 #[test]
 fn glyphshow_leaves_out_a_name_that_says_no_character() {
     let named = "/SourceSans3-Regular findfont 12 scalefont setfont";
     let japanese = "/X /90ms-RKSJ-H [/Ryumin-Light] composefont 12 scalefont setfont";
-    for set in [named, japanese] {
+    let vertical = "/X /90ms-RKSJ-V [/Ryumin-Light] composefont 12 scalefont setfont";
+    for set in [named, japanese, vertical] {
         for (device, glyph, text, warnings) in
             [("", "/NoSuchGlyph", "", 1), ("nulldevice", "/NoSuchGlyph", "", 0), ("", "/.notdef", "", 0), ("", "/bullet", "•", 0)]
         {
@@ -382,8 +384,8 @@ fn glyphshow_leaves_out_a_name_that_says_no_character() {
             let left_out = r.warnings.iter().filter(|w| *w == super::text::NO_NOTDEF).count();
             assert_eq!(left_out, warnings, "{set} {device} {glyph}: {:?}", r.warnings);
         }
-        super::tests::check(&format!(
-            "gsave {set} 10 60 moveto /NoSuchGlyph glyphshow currentpoint grestore 60 sub abs 0.01 lt exch 10 sub abs 0.01 lt and"
-        ));
+        for shown in ["/NoSuchGlyph glyphshow", "{pop pop pop /NoSuchGlyph glyphshow} <93fa> cshow"] {
+            super::tests::check(&format!("gsave {set} 10 60 moveto {shown} currentpoint grestore 60 sub abs 0.01 lt exch 10 sub abs 0.01 lt and"));
+        }
     }
 }

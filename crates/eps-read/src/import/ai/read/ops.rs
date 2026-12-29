@@ -2292,7 +2292,7 @@ fn placed_paints(
 }
 
 /// Is fill or stroke `item` shown, with an opacity above 0?
-fn item_shows(item: &AppearanceItem) -> bool {
+pub(super) fn item_shows(item: &AppearanceItem) -> bool {
     item.visible() && item.opacity() > 0.0
 }
 
@@ -5961,7 +5961,7 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
 
 /// [`draws_with`], without the objects at 0% opacity in the groups of `n` and the fills and strokes at
 /// 0% opacity of paths and compound paths.
-fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
+pub(super) fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) if !hidden.contains(&n.id) => {
             children.iter().any(|c| (all || c.visible) && c.opacity > 0.0 && draws_opaque(c, hidden, all))

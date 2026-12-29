@@ -8750,9 +8750,9 @@ mod candidate_tests {
         assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], [vec![SQUARE], vec![ELSEWHERE]]);
     }
 
-    /// An unread object that isn't a group and can't take the page art in its own box, since that art lacks its opacity,
-    /// leaves it to a group whose placed file can be drawn there, and takes the art of its other box. One that fits the art
-    /// keeps it.
+    /// An unread object that holds no placed file with another box, and can't take the page art in its own box since that art
+    /// lacks its opacity, leaves it to a group whose placed file can be drawn there, and takes the art of its other box. One
+    /// that fits the art keeps it.
     #[test]
     fn a_group_takes_the_art_in_the_box_of_an_object_that_cant_use_it() {
         let far = Rect::new(80.0, 80.0, 90.0, 90.0);
@@ -8776,6 +8776,34 @@ mod candidate_tests {
             replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
             let expected = if opacity < 1.0 { [vec![SQUARE, ELSEWHERE], vec![far]] } else { [vec![SQUARE], vec![ELSEWHERE]] };
             assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], expected, "opacity {opacity}, group last: {group_last}");
+        }
+    }
+
+    /// An unread object that can take the page art neither in its own box nor in one of its other boxes leaves the art in
+    /// that other box to a group whose placed file can be drawn there, and takes the art of its third box.
+    #[test]
+    fn a_group_takes_the_art_in_another_box_that_an_object_cant_use() {
+        let own = Rect::new(30.0, 50.0, 40.0, 60.0);
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for group_last in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            let mut alone = filled_rect(&mut doc, own, vectorcraft_color::Color::BLACK);
+            alone.opacity = 0.5;
+            let alone_id = alone.id;
+            doc.insert(Some(doc.layers[0].id), 1, alone).unwrap();
+            let mut page = page_of_squares(&[SQUARE, own, ELSEWHERE]);
+            let mut faded = filled_rect(&mut page, far, vectorcraft_color::Color::BLACK);
+            faded.opacity = 0.5;
+            page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut unread = vec![(group, vec!["placed files".into()]), (alone_id, vec!["placed files".into()])];
+            if group_last {
+                unread.reverse();
+            }
+            let elsewhere = [(file, ELSEWHERE), (alone_id, ELSEWHERE), (alone_id, far)];
+            replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], [vec![SQUARE, ELSEWHERE], vec![far]], "group last: {group_last}");
         }
     }
 
