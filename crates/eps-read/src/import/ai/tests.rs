@@ -1111,8 +1111,8 @@ fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
 }
 
 /// The document keeps the RGB color of a spot ink of a CMYK document that the file defines in both,
-/// whether art or only the palette holds it, so that its new tints are mixed from it. A global process
-/// color, an ink without CMYK values and an RGB document have none.
+/// whether art or only the palette holds it, or the palette in CMYK and the art in tints, so that its new
+/// tints are mixed from it. A global process color, an ink without CMYK values and an RGB document have none.
 #[test]
 fn an_ink_defined_in_rgb_gives_new_tints_of_its_rgb_color() {
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
@@ -1121,10 +1121,12 @@ fn an_ink_defined_in_rgb_gives_new_tints_of_its_rgb_color() {
     let process = art_.replace(" Xx\n", " Xk\n");
     // Only a tint: the CMYK values beside it are not the ink's.
     let tint = layer(&format!("{RGB_INK} 0.5 1 Xx\n{square}f\n"));
+    let in_cmyk = format!("%AI5_BeginPalette\n0 0 Pb\n0.18 1 1 0.1 (Ink Red) 0 x\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n{tint}");
     let (scaled, mixed) = (INK_CMYK.tinted(0.3), INK_RGB.tinted(0.3));
     for (what, model, body, kept, half) in [
         ("art", CMYK_MODEL, &art_, true, mixed),
         ("the palette", CMYK_MODEL, &palette, true, mixed),
+        ("a CMYK palette and a tint", CMYK_MODEL, &in_cmyk, true, mixed),
         ("a process color", CMYK_MODEL, &process, false, scaled),
         ("a tint alone", CMYK_MODEL, &tint, false, mixed),
         ("an RGB document", "", &art_, false, mixed),
@@ -1151,6 +1153,18 @@ fn a_meshs_tints_of_an_ink_defined_in_rgb_are_mixed_from_its_rgb_color() {
             let doc = read_ok(&format!("{CMYK_MODEL}{}", layer(&(mesh_in(&format!("[{RGB_FORM} /{kind}]"), tint) + &used)))).doc;
             assert_eq!(mesh_colors(&art(&doc)[0]), [want; 4], "{kind} at {tint}");
         }
+    }
+    // One that gives the ink in CMYK keeps its CMYK tints, whether the art or the palette has the full ink.
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0.18 1 1 0.1 (Ink Red) 0 x\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n";
+    let gradient =
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_{RGB_INK} 0.5 1 4 1 6 50 100 Bs\n%_0 0 0 0 1 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+    let in_cmyk = mesh_in("[0.18 1 1 0.1 /DeviceCMYK (Ink Red) /Spot]", "0.5");
+    let faded = format!("Bb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{square}f\n0 BB\n");
+    for (what, setup, beside) in [("the art", String::new(), used.clone()), ("the palette", format!("{palette}{gradient}"), faded)] {
+        let doc = read_ok(&format!("{CMYK_MODEL}{setup}{}", layer(&(in_cmyk.clone() + &beside)))).doc;
+        assert_eq!(mesh_colors(&art(&doc)[0]), [INK_CMYK.tinted(0.5); 4], "{what}");
+        assert_eq!(doc.tint_paint("Ink Red", 0.3).and_then(|p| p.color()), Some(INK_RGB.tinted(0.3)), "{what}: a new tint");
     }
     // A mesh's global process color stays one beside a spot ink of its name.
     let doc = read_ok(&format!("{CMYK_MODEL}{}", layer(&(mesh_in(&format!("[{RGB_FORM} /Process]"), "0.5") + &used)))).doc;
