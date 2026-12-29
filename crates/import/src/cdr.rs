@@ -79,6 +79,7 @@ const DAMAGED: &str = "damaged parts of the drawing were left out";
 /// it left out, and the mapping notes the frames whose contents it could not place or store.
 const EMPTY_FRAMES: &str = "CDR PowerClip frames whose contents were left out opened empty";
 const PAGES_CUT: &str = "CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
+const PAGES_ENLARGED: &str = "CDR pages with a side shorter than 1 pt were opened with that side 1 pt long";
 const BITMAPS_CUT: &str = "CDR bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
 const PATTERN_INKS: &str = "CDR two-color patterns too detailed to open as paths became images, with their CMYK and spot colors as RGB";
 const TEXT_STROKES: &str = "outlines on stretched or skewed CDR text were approximated, and their width varies around the characters";
@@ -102,6 +103,7 @@ const CMX_ARROWHEADS: &str = "CMX outline arrowheads were left out";
 const CMX_ARROWHEADS_FLATTEN: &str = "saving this file as CMX again turns its arrowheads into plain shapes";
 const CMX_LENSES: &str = "CMX lenses were not applied";
 const CMX_PAGES_CUT: &str = "CMX pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard";
+const CMX_PAGES_ENLARGED: &str = "CMX pages with a side shorter than 1 pt were opened with that side 1 pt long";
 const CMX_BITMAPS_CUT: &str = "CMX bitmaps past the import limits, placed outside the document's range or too large to store, were left out";
 
 /// What reading a drawing left out or changed, for each kind the reader reports.
@@ -142,7 +144,9 @@ const GUIDES_LAYER: &str = "Guides";
 const HIDDEN_GUIDES_LAYER: &str = "Hidden guides";
 /// The most pages read, as artboards: the most a new document may have.
 const MAX_PAGES: usize = crate::MAX_ARTBOARDS as usize;
-/// The longest page side, in points: the longest artboard side a new document may have.
+/// The shortest page side, in points.
+const MIN_PAGE_SIDE: f64 = 1.0;
+/// The longest page side, in points: the side of a large canvas's drawing area.
 const MAX_PAGE_SIDE: f64 = 16383.0 * 10.0;
 /// The gap between pages laid side by side, in points.
 const PAGE_GAP: f64 = 36.0;
@@ -165,10 +169,12 @@ const CMX_POINT_BYTES: usize = 9;
 const CMX_OBJECT_BYTES: usize = 4 + 2 * CMX_POINT_BYTES;
 /// The points of one coordinate unit, 0.1 µm, of the `.cmx` files that `craft_cdr::write_cmx` writes.
 const CMX_UNIT: f64 = 1e-7 / 0.0254 * 72.0;
+/// The coordinate units per point, as `craft_cdr::write_cmx` computes them before it rounds a length.
+const CMX_UNITS_PER_PT: f64 = 0.0254 / 72.0 / 1e-7;
 
 /// The length or coordinate `v` as it is read back from a written `.cmx` file: in whole units.
 fn as_written(v: f64) -> f64 {
-    (v / CMX_UNIT).round() * CMX_UNIT
+    (v * CMX_UNITS_PER_PT).round() * CMX_UNIT
 }
 
 /// Is `bytes` a `.cdr` drawing this importer reads?
@@ -308,7 +314,7 @@ pub(crate) fn import_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result<(Do
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let effects = (read.blends.as_slice(), read.shadows.as_slice());
-    let (doc, mut warnings, frames_emptied) = build(&read.drawing, effects, portion, note, PAGES_CUT, BITMAPS_CUT, None)?;
+    let (doc, mut warnings, frames_emptied) = build(&read.drawing, effects, portion, note, (PAGES_CUT, PAGES_ENLARGED), BITMAPS_CUT, None)?;
     if read.drawing.left_out.emptied_clips > 0 || frames_emptied {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -338,30 +344,40 @@ pub(crate) fn import_cmx_in_chunks(file: Source<'_>, chunk_bytes: u64) -> Result
     let refused = |why: craft_cdr::Error| err(format!("this CMX file can't be read ({why})"));
     let portion = Portion::of(file.len(), chunk_bytes)?;
     let d = read_drawing(file, portion, craft_cdr::read_cmx, craft_cdr::read_cmx_from, refused)?;
-    let (doc, warnings, _) = build(&d, (&[], &[]), portion, cmx_note, CMX_PAGES_CUT, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN))?;
+    let page_notes = (CMX_PAGES_CUT, CMX_PAGES_ENLARGED);
+    let (doc, warnings, _) = build(&d, (&[], &[]), portion, cmx_note, page_notes, CMX_BITMAPS_CUT, Some(CMX_ARROWHEADS_FLATTEN))?;
     Ok((doc, warnings))
 }
 
-/// Whether the import of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` keeps every page and
-/// layer, and has all the art in the document's range. `d` holds only what the file will hold: no hidden
-/// layers, and only curves and groups of curves. This frees its art.
-pub fn cmx_pages_open_whole(mut d: cd::Drawing) -> bool {
+/// What the import of a written `.cmx` file makes of its pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmxPages {
+    /// It keeps every page and layer, and all the art is in the document's range.
+    pub whole: bool,
+    /// It opens a page with a side shorter than 1 pt at 1 pt, or one longer than 163,830 pt at 163,830 pt.
+    pub resized: bool,
+}
+
+/// How the pages of the `.cmx` file that `craft_cdr::write_cmx` makes of `d` open. `d` holds only what the
+/// file will hold: no hidden layers, and only curves and groups of curves. This frees its art.
+pub fn cmx_pages_opened(mut d: cd::Drawing) -> CmxPages {
     // The rounded widths of many pages can add up to more than the document has room for.
-    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()) {
+    for (w, h) in d.pages.iter_mut().filter_map(|p| p.size.as_mut()).chain(d.page_size.as_mut()) {
         (*w, *h) = (as_written(*w), as_written(*h));
     }
     // The import of the pages without their art finds a page that has no place here.
-    let placed = place_pages(&d).placed;
+    let Layout { placed, cut, enlarged, .. } = place_pages(&d);
+    let resized = cut || enlarged;
     let mut art = d.pages.iter().zip(&placed).flat_map(|(page, p)| page.layers.iter().map(move |l| (&l.objects, p.to_doc)));
     if !art.all(|(objects, to_doc)| shapes::all_written_in_range(objects, to_doc)) {
-        return false;
+        return CmxPages { whole: false, resized };
     }
     for l in d.pages.iter_mut().flat_map(|p| &mut p.layers) {
         l.objects = Vec::new();
     }
     let mut b = shapes::Builder::in_chunks(Chunks::default());
     b.document(&d);
-    !b.notes.contains(&Warning::TooDeep)
+    CmxPages { whole: !b.notes.contains(&Warning::TooDeep), resized }
 }
 
 /// Whether [`import_cmx`] has room for every object and anchor of `bytes`, a `.cmx` file that
@@ -400,14 +416,15 @@ pub(crate) fn document_within(bytes: &[u8], anchors: usize, objects: usize) -> (
 
 /// The document of `d` with its `blends` and `shadows`, one warning for each kind of content left out
 /// or changed, and whether a container was left clipping nothing because the mapping left out its
-/// contents. `with_arrowheads` is the warning of a drawing that opens with arrowheads. An error when
+/// contents. `pages_cut` and `pages_enlarged` are the warnings of a drawing with a page side past the
+/// longest or the shortest. `with_arrowheads` is the warning of a drawing that opens with arrowheads. An error when
 /// the memory ran out.
 fn build(
     d: &cd::Drawing,
     (blends, shadows): (&[cd::BlendChain], &[cd::DropShadow]),
     portion: Portion,
     note: fn(Warning) -> &'static str,
-    pages_cut: &str,
+    (pages_cut, pages_enlarged): (&str, &str),
     bitmaps_cut: &str,
     with_arrowheads: Option<&str>,
 ) -> Result<(Document, Vec<String>, bool)> {
@@ -428,9 +445,8 @@ fn build(
     if may_have_left_more_out(portion, &d.warnings, &b, &doc) {
         warnings.push(LITTLE_MEMORY.to_string());
     }
-    if b.pages_cut {
-        warnings.push(pages_cut.to_string());
-    }
+    let resized = [(b.pages_cut, pages_cut), (b.pages_enlarged, pages_enlarged)];
+    warnings.extend(resized.into_iter().filter(|(shown, _)| *shown).map(|(_, warning)| warning.to_string()));
     if b.bitmaps_left_out > 0 {
         warnings.push(bitmaps_cut.to_string());
     }
@@ -564,39 +580,43 @@ struct Layout {
     left_out: bool,
     /// A page side longer than [`MAX_PAGE_SIDE`] was cut to it.
     cut: bool,
+    /// A page side shorter than [`MIN_PAGE_SIDE`] was made that long.
+    enlarged: bool,
 }
 
-/// The pages' artboards side by side, each side held to 1 to [`MAX_PAGE_SIDE`] points.
+/// The pages' artboards side by side, each side held to [`MIN_PAGE_SIDE`] to [`MAX_PAGE_SIDE`] points.
 fn place_pages(d: &cd::Drawing) -> Layout {
     let mut x = 0.0;
     let size = |p: &cd::Page| p.size.or(d.page_size).unwrap_or(FALLBACK_PAGE);
     let sizes: Vec<(f64, f64)> =
         if d.pages.is_empty() { vec![d.page_size.unwrap_or(FALLBACK_PAGE)] } else { d.pages.iter().take(MAX_PAGES).map(size).collect() };
     let mut placed = Vec::with_capacity(sizes.len());
-    let mut cut = false;
+    let (mut cut, mut enlarged) = (false, false);
     for (w, h) in sizes {
         let long = w > MAX_PAGE_SIDE || h > MAX_PAGE_SIDE;
-        let (w, h) = (w.clamp(1.0, MAX_PAGE_SIDE), h.clamp(1.0, MAX_PAGE_SIDE));
+        let short = w < MIN_PAGE_SIDE || h < MIN_PAGE_SIDE;
+        let (w, h) = (w.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE), h.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE));
         if x + w > crate::MAX_COORD {
             break;
         }
         cut |= long;
+        enlarged |= short;
         let rect = Rect::new(x, 0.0, x + w, h);
         placed.push(Placed { rect, to_doc: Affine::translate((x + w / 2.0, h / 2.0)) * Affine::FLIP_Y });
         x += w + PAGE_GAP;
     }
     let left_out = placed.len() < d.pages.len();
-    Layout { placed, left_out, cut }
+    Layout { placed, left_out, cut, enlarged }
 }
 
 impl shapes::Builder {
     fn document(&mut self, d: &cd::Drawing) -> Document {
         self.learn_spots(d);
-        let Layout { placed, left_out, cut } = place_pages(d);
+        let Layout { placed, left_out, cut, enlarged } = place_pages(d);
         if left_out {
             self.notes.push(Warning::TooDeep);
         }
-        self.pages_cut = cut;
+        (self.pages_cut, self.pages_enlarged) = (cut, enlarged);
         let (w, h) = placed.first().map_or(FALLBACK_PAGE, |p| (p.rect.width(), p.rect.height()));
         let mut doc = Document::new(w, h);
         doc.artboards = placed

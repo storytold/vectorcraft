@@ -2616,7 +2616,7 @@ fn placed_fallback_bounds(
         let replaced = read.replaced_art();
         let prefix = match replaced {
             Some(_) => String::new(),
-            None => format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key),
+            None => symbols.document().placed_prefix_of(&prepared.key, &read),
         };
         let previous = work.placed_prefix.replace(prefix);
         let counted = vectorcraft_doc::symbol_overrides::shared_art_in_images(read.shown_art(), n);

@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
-use vectorcraft_doc::placed_document::reads_revision;
+use vectorcraft_doc::placed_document::{reads_revision, unreadable_revision};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_render::proof;
@@ -27,7 +27,7 @@ pub(crate) struct PlateReads {
     running: Vec<Reading>,
     /// The files asked for in each open document and whether each has been seen as read.
     asked: HashMap<u64, HashMap<u64, bool>>,
-    /// The document last looked at, with its revision and [`reads_revision`] then.
+    /// The document last looked at, with its revision and [`files_revision`] then.
     seen: Option<(u64, u64, u64)>,
     /// The front document once its new read requests can be considered.
     front: Option<u64>,
@@ -210,6 +210,12 @@ impl PlateReads {
     }
 }
 
+/// Changes when a placed file is read or let go of, and when one cannot be read again: each count only
+/// goes up.
+fn files_revision() -> u64 {
+    reads_revision().wrapping_add(unreadable_revision())
+}
+
 /// Reads the front document's placed files on a worker while Separations Preview is on and one of
 /// them has not been read, and takes the reads that ended. Turning the preview off, or closing a
 /// document, stops its read after the file being read.
@@ -226,7 +232,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         return;
     }
     let Some((document, revision, doc)) = app.session.active().map(|st| (st.uid, st.revision, st.doc.clone())) else { return };
-    let state = Some((document, revision, reads_revision()));
+    let state = Some((document, revision, files_revision()));
     if app.plate_reads.seen == state {
         return;
     }
