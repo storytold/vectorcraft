@@ -12944,7 +12944,8 @@ walls of its fill under its strokes, and separate objects each get a solid of th
 objects, with everything in them, for the same reasons. In a group with any 3D effect it also leaves the brushed strokes of a
 path, and type without effects whose outlines would have other fills or strokes than the faces draw. When the 3D effect is not
 Rotate or Rotate (Classic), it also leaves type with fills or strokes of its own both below and above its characters, and the
-gradient fills, pattern fills and strokes of a path that paints with more than one fill or stroke. Expand the
+gradient fills, pattern fills and strokes of a path that paints with more than one fill or stroke. The fills, strokes and
+brushes of type and paths in a compound shape do not count, because the compound shape draws them in its own. Expand the
 object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
@@ -23577,9 +23578,10 @@ selects, and the selected objects that are object slices. `slice.list` reports b
 `effect.expandAppearance` turns a sliced object with Crop Marks into a group of the object and its marks. The slice
 stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
 that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
-second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group. This
-holds while the group has just the object and its marks, and the marks are unfilled lines in a group with the name
-`Trim Marks` (VectorCraft's own rule).
+second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group,
+or in isolation mode the outermost such group inside the isolated object, or else the object. This holds while the group
+has just the object and, above it, its marks, the marks are unfilled lines in a group with the name `Trim Marks`, and
+neither group is a clipping group (VectorCraft's own rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
 `object.slice.fromGuides` (the grid the ruler guides cut the artboards into), `object.slice.fromSelection`,
 `object.slice.duplicate {dx?, dy?}`, `object.slice.combine`, `object.slice.divide {rows? | rowHeight?, columns? |

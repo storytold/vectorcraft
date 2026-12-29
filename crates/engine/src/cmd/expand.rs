@@ -1456,13 +1456,15 @@ impl FillEffects {
     }
 
     /// Does type `n` stay type? It does in an object that Expand Appearance left to keep 3D faces, and where
-    /// its outlines would give a 3D effect around it more fills and strokes or split its solids.
+    /// its outlines would give a 3D effect around it more fills and strokes or split its solids. Type in a
+    /// compound shape ([`only_shapes`]) only gives shapes, which its outlines do not change.
     fn keep_type(&mut self, d: &Document, n: &Node) -> bool {
         use vectorcraft_render::effects::{paints, paints_type_in_more_than_one_look};
         let (below, above) = n.appearance.split_contents();
         let keeps = self.objects.held.contains(&n.id)
-            || self.around.hold(d, n.id, false, || paints_type_in_more_than_one_look(n))
-            || (below.iter().any(paints) && above.iter().any(paints) && self.around.hold(d, n.id, true, || true));
+            || (!only_shapes(d, n)
+                && (self.around.hold(d, n.id, false, || paints_type_in_more_than_one_look(n))
+                    || (below.iter().any(paints) && above.iter().any(paints) && self.around.hold(d, n.id, true, || true))));
         self.faces_left |= keeps;
         keeps
     }

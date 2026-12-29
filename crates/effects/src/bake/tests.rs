@@ -2186,6 +2186,22 @@ fn compound_operands_in_symbols_do_not_split_solids_or_draw_brushes() {
     }
 }
 
+/// The paints of type in a compound shape do not draw, so type in two colors is a face reader only outside one.
+#[test]
+fn type_in_two_colors_is_a_face_reader_only_outside_a_compound_shape() {
+    let mut text = type_node(800);
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::rgb8(255, 0, 0)), ..Default::default() };
+    t.runs.push(vectorcraft_doc::TextRun::new("B", style));
+    text.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    let group = Node::group(NodeId(801), vec![Arc::new(text)]);
+    let shape = compound_shape(group.clone());
+    for solids in [false, true] {
+        assert_eq!(face_readers_of(&doc_with(group.clone()), &group, solids), [800], "solids: {solids}");
+        assert!(face_readers_of(&doc_with(shape.clone()), &shape, solids).is_empty(), "solids: {solids}");
+    }
+}
+
 /// A 10 pt square with id `id`, masked by `art` (the mask enabled unless `disabled`).
 fn masked_square(id: u64, art: Node, disabled: bool) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
