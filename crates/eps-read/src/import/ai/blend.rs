@@ -981,42 +981,33 @@ pub(super) fn has_wrap_options(node: &Node) -> bool {
 }
 
 /// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
-/// that has, when the layers also hold area type to wrap around them: any outside the innermost
-/// object with options around the picked one, also in another group with options. Area type keeps out
-/// of the outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+/// that has, when their layer also holds area type to wrap around them: any below the innermost
+/// object with options around the picked one, also in another group with options or in a key object
+/// of a blend. Area type keeps out of the outline of each step of a blend read as drawn, and out of
+/// the bounds of a live blend.
 pub fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
     #[derive(Default)]
     struct Found {
-        /// How many area type objects that have no text wrap options themselves were met.
-        texts: usize,
-        /// How many of them are in each object with options.
-        held: Vec<usize>,
-        /// The picked objects, each with the place in `held` of the innermost object with options.
-        picked: Vec<(NodeId, usize)>,
+        /// Whether the layer has area type without text wrap options of its own below the next object.
+        type_below: bool,
+        picked: HashSet<NodeId>,
     }
-    fn find(n: &Node, around: Option<usize>, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
-        let own = (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. })).then_some(out.held.len());
-        if own.is_some() {
-            out.held.push(0);
+    /// `wrapped`: does area type wrap around the innermost object with options that holds `n`?
+    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
+        let own = n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. });
+        let wrapped = if own { out.type_below } else { wrapped };
+        if wrapped && is(n) {
+            out.picked.insert(n.id);
         }
-        let around = own.or(around);
-        if let Some(at) = around
-            && is(n)
-        {
-            out.picked.push((n.id, at));
-        }
-        let before = out.texts;
-        out.texts += usize::from(own.is_none() && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
-        n.children().into_iter().flatten().for_each(|c| find(c, around, is, out));
-        let inside = out.texts - before;
-        if let Some(held) = own.and_then(|at| out.held.get_mut(at)) {
-            *held = inside;
-        }
+        out.type_below |= !own && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
+        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
     }
     let mut out = Found::default();
-    doc.layers.iter().for_each(|l| find(l, None, is, &mut out));
-    let Found { texts, held, picked } = out;
-    picked.into_iter().filter(|(_, at)| held.get(*at).is_some_and(|held| texts > *held)).map(|(id, _)| id).collect()
+    for layer in &doc.layers {
+        out.type_below = false;
+        find(layer, false, is, &mut out);
+    }
+    out.picked
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -4953,9 +4944,41 @@ mod tests {
         }
     }
 
-    /// Area type wraps around an object with text wrap options when it is outside that object, also in a
-    /// group with options that holds both. It does not wrap around the group that holds it, nor around an
-    /// object with no options but the group's.
+    /// Area type wraps around the objects with text wrap options above it in its layer, and around what a
+    /// group with options above it holds. It does not wrap around those below it or in another layer.
+    #[test]
+    fn area_type_wraps_around_the_objects_above_it_in_its_layer() {
+        for (area, in_group, wrapped) in [
+            ("below", false, vec![NodeId(41)]),
+            ("below", true, vec![NodeId(41)]),
+            ("above", false, vec![]),
+            ("above", true, vec![]),
+            ("another layer", false, vec![]),
+            ("another layer", true, vec![]),
+        ] {
+            let mut art = Node::path(NodeId(41), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            if in_group {
+                art = Node::group(NodeId(42), vec![Arc::new(art)]);
+            }
+            art.extras_mut().wrap = Some(Default::default());
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            let art_layer = if area == "another layer" { doc.add_layer(None) } else { layer };
+            let mut objects = vec![(art_layer, art), (layer, wrap_test_text(40, true))];
+            if area == "below" {
+                objects.reverse();
+            }
+            for (layer, n) in objects {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let found = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. }));
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), wrapped, "area type {area}, in a group {in_group}");
+        }
+    }
+
+    /// Area type wraps around an object with text wrap options above it, also in a group with options
+    /// that holds both. It does not wrap around the group that holds it, nor around an object with no
+    /// options but the group's.
     #[test]
     fn area_type_in_a_group_with_text_wrap_wraps_around_the_objects_there() {
         let wrap = |mut n: Node| {

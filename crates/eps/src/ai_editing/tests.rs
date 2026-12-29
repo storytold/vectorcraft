@@ -43650,27 +43650,37 @@ fn a_blend_of_area_type_beside_a_wrap_object_is_written_as_its_steps() {
 }
 
 /// A blend of point type with text wrap options, or in a group that has them, is written as its steps
-/// in a document with area type, which the reader wraps around each step; without area type it is
-/// written live.
+/// above area type in its layer, which the reader wraps around each step. Without area type, or with it
+/// above the blend or in another layer, it is written live, and reads back live with its options.
 #[test]
 fn a_blend_of_type_that_area_type_wraps_around_is_written_as_its_steps() {
-    for (area, in_group) in [(true, false), (true, true), (false, false), (false, true)] {
+    let places = ["below", "above", "another layer", "none"];
+    for (area, in_group) in places.into_iter().flat_map(|area| [(area, false), (area, true)]) {
         let mut doc = Document::new(400.0, 200.0);
         let layer = doc.layers[0].id;
         let mut key =
             |x: f64, y: f64, c: Color| type_key(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(12.0, c)));
         let keys = vec![key(20.0, 60.0, Color::rgb(1.0, 0.0, 0.0)), key(180.0, 140.0, Color::rgb(0.0, 0.0, 1.0))];
-        if area {
-            let below = type_key(&mut doc, framed_type(false, (0.0, 0.0), Color::BLACK));
-            doc.insert(Some(layer), usize::MAX, (*below).clone()).unwrap();
-        }
+        let framed = type_key(&mut doc, framed_type(false, (0.0, 0.0), Color::BLACK));
         let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
         let art = if in_group { Node::group(doc.alloc_id(), vec![Arc::new(blend)]) } else { blend };
-        doc.insert(Some(layer), usize::MAX, wrapped(art, 4.0, false)).unwrap();
+        let art_layer = if area == "another layer" { doc.add_layer(None) } else { layer };
+        let mut objects = vec![(art_layer, wrapped(art, 4.0, false))];
+        if area != "none" {
+            objects.insert(usize::from(area == "above"), (layer, (*framed).clone()));
+        }
+        for (layer, n) in objects {
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        let what = format!("area type {area}, in a group {in_group}");
-        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), area, "{what}: {:?}", out.warnings);
-        assert_eq!(program(&doc).contains("ShapeBlendPathType"), !area, "{what}");
+        let (what, live) = (format!("area type {area}, in a group {in_group}"), area != "below");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), !live, "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), live, "{what}");
+        let back = read_back(&doc);
+        let blends = blends_in(&back);
+        assert_eq!(blends.len(), usize::from(live), "{what}");
+        let own = (live && !in_group).then_some(vectorcraft_doc::TextWrap { offset: 4.0, invert: false });
+        assert_eq!(blends.first().and_then(|b| b.extras().wrap), own, "{what}");
     }
 }
 

@@ -4587,8 +4587,8 @@ fn moved_bounds(bounds: Rect, appearance: &Appearance) -> Rect {
 /// The places of `object` and its copies, with what its strokes scale by at each
 /// ([`vectorcraft_effects::transform_places`]), where a Transform of `appearance` scales, rotates or
 /// reflects the copies. An empty list uses [`moved_bounds`] for moves or reshaped objects.
-/// `None` if placement fails or exceeds the budget for finding the places and painting every copy
-/// for both placements of the arrowheads.
+/// `None` if placement fails, or if finding the places and painting every copy for both placements of
+/// the arrowheads takes more than [`MAX_OUTLINE_LINES`] or than `checks` has left.
 fn turned_places(object: &Node, appearance: &Appearance, checks: &mut OutlineChecks) -> Option<Vec<(Affine, f64)>> {
     use crate::import::ai::envelope::{copies, painted_work};
     let places = copies(appearance).saturating_add(1);
@@ -4599,7 +4599,13 @@ fn turned_places(object: &Node, appearance: &Appearance, checks: &mut OutlineChe
     let (path, _) = whole_path(object)?;
     // Each effect measures the outline at every place, and each copy is made once more below.
     let measured = path.anchor_count().saturating_add(1).saturating_mul(appearance.effects.len().saturating_add(1));
-    checks.left.lines = checks.left.lines.checked_sub(measured.saturating_mul(places))?;
+    let mut left = MAX_OUTLINE_LINES.min(checks.left.lines);
+    let mut spend = |work: usize| {
+        left = left.checked_sub(work)?;
+        checks.left.lines -= work;
+        Some(())
+    };
+    spend(measured.saturating_mul(places))?;
     let mut live = object.clone();
     live.appearance = appearance.clone().into();
     let places = vectorcraft_effects::transform_places(&live, places)?;
@@ -4608,7 +4614,7 @@ fn turned_places(object: &Node, appearance: &Appearance, checks: &mut OutlineChe
         let mut scaled = appearance.clone();
         scaled.scale_strokes(*by);
         let work = painted_work(&Node::path(object.id, path.transformed(*map), Appearance::default()), &scaled);
-        checks.left.lines = checks.left.lines.checked_sub(work.saturating_mul(2))?;
+        spend(work.saturating_mul(2))?;
     }
     Some(places)
 }
@@ -4708,7 +4714,8 @@ const OUTLINE_POINT_LIMIT: f64 = OUTLINE_TOLERANCE - 2.0 * OUTLINE_FLATNESS - OU
 const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 
 /// Most flattened segments [`draws_look_outline`] makes for one object, over its own outlines (a
-/// group's members' included) and all its look's.
+/// group's members' included) and all its look's, and most work that placing the arrowheads on one
+/// object's turned copies takes ([`turned_places`]).
 pub const MAX_OUTLINE_LINES: usize = 100_000;
 
 /// Can the outlines of `object` keep within [`MAX_OUTLINE_LINES`]? Each path segment flattens to one
@@ -4739,7 +4746,8 @@ const MAX_FILE_OUTLINE_PAIRS: usize = 16 * MAX_OUTLINE_PAIRS;
 /// What an import may still spend on comparing outlines with drawn looks ([`draws_look_outline`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct OutlineWork {
-    /// Segments and objects counted, before effects run on them, and flattened segments made.
+    /// Segments and objects counted, before effects run on them, flattened segments made, and the work
+    /// of [`turned_places`].
     pub(super) lines: usize,
     /// Point-to-segment distances worked out.
     pub(super) pairs: usize,
@@ -6586,8 +6594,9 @@ mod tests {
     }
 
     /// Copies that a Transform scales, rotates or reflects are measured where they are drawn, their
-    /// strokes scaled when the effect scales them, and what that takes comes from the import's limit:
-    /// with one line too few left, or copies past counting, the arrowheads aren't placed.
+    /// strokes scaled when the effect scales them, and what that takes comes from the import's limit, up
+    /// to the limit for one object: with one line too few left, copies past counting or more work than
+    /// one object may take, the arrowheads aren't placed.
     #[test]
     fn arrowheads_on_turned_copies_are_placed_within_the_limit() {
         use craft_geom::{Point, SubPath};
@@ -6653,18 +6662,24 @@ mod tests {
         assert!(turned_places(&object(&many), &many, &mut checks).is_none());
         assert_eq!(checks.left.lines, all, "no place is worked out");
         // A copy ten times as long has ten times the dashes along it, unless they are as much longer.
-        let dashed = |scaled: bool| {
-            let mut appearance = arrowed(1, scaled);
+        let dashed = |copies: u64, scaled: bool| {
+            let mut appearance = arrowed(copies, scaled);
             appearance.effects[0].params["scaleH"] = serde_json::json!(1000.0);
             appearance.effects[0].params["scaleV"] = serde_json::json!(1000.0);
             if let AppearanceItem::Stroke(s) = &mut appearance.items[0] {
                 s.dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
             }
             let mut checks = OutlineChecks::new();
-            assert_eq!(turned_places(&object(&appearance), &appearance, &mut checks).map(|p| p.len()), Some(2));
-            all - checks.left.lines
+            let places = turned_places(&object(&appearance), &appearance, &mut checks).map(|p| p.len());
+            (places, all - checks.left.lines)
         };
-        assert!(dashed(false) > dashed(true) + 1000);
+        let ((places, more), (scaled_places, fewer)) = (dashed(1, false), dashed(1, true));
+        assert_eq!((places, scaled_places), (Some(2), Some(2)));
+        assert!(more > fewer + 1000, "{more} and {fewer} spent");
+        // The third copy is a thousand times as long: one object doesn't take the limit of the others.
+        let (places, spent) = dashed(3, false);
+        assert_eq!(places, None);
+        assert!(spent > more && spent <= MAX_OUTLINE_LINES, "{spent} spent");
     }
 
     /// The outline check works from one budget for the object: a look of the outline drawn twice

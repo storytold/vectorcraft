@@ -153,7 +153,8 @@ impl Writer<'_> {
         if texts.iter().any(|t| matches!(t.kind, TextKind::Area { .. })) && self.has_text_wrap() {
             return None;
         }
-        // The reader keeps the drawn steps of a blend of type that area type wraps around.
+        // The reader keeps the drawn steps of a blend of type that area type below it in its layer wraps
+        // around.
         if !texts.is_empty() && self.is_wrapped_around(n.id) {
             return None;
         }

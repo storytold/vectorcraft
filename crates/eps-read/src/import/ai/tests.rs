@@ -22053,6 +22053,42 @@ fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
     }
 }
 
+/// A blend that is a key object of another keeps its drawn steps where they have text wrap options and
+/// type is below, since only the outer blend can wait for the type. It is live, with its options, where
+/// no type is below, and without options. The outer blend is live either way.
+#[test]
+fn a_blend_with_text_wrap_in_a_key_object_keeps_its_steps_above_type() {
+    let red = [1.0, 0.0, 0.0];
+    let record = blend_record(&['A', 'B']);
+    let options = wrap_dictionary(&["3 /Real (AI11TextWrapOffset) ,"]);
+    // Two 20 pt squares 100 pt apart from `x`, with three steps between them.
+    let steps = |x: f64, hidden: bool, options: &str| -> String {
+        (0..5).map(|i| square(x + 25.0 * f64::from(i), 40.0, 20.0, red, hidden) + options).collect()
+    };
+    let key = |x: f64, id: &str, options: &str| {
+        let ends = [(x, "A"), (x + 100.0, "B")].map(|(at, id)| square(at, 40.0, 20.0, red, true) + &blend_part("K", Some(id))).concat();
+        let drawn = steps(x, true, options);
+        let end = commented(&format!("U\n9 () XW\n0 Ae\n{record}"));
+        format!("%_0 Ae\n%_u\n{ends}%_U\n%_9 () XW\n%_u\n{drawn}{end}{}", blend_part("K", Some(id)))
+    };
+    for (wraps, type_below) in [(true, true), (true, false), (false, true)] {
+        let options = if wraps { options.as_str() } else { "" };
+        let keys = key(0.0, "A", options) + &key(200.0, "B", options);
+        let drawn: String = (0..5).map(|i| format!("u\n{}U\n", steps(50.0 * f64::from(i), false, ""))).collect();
+        let outer = format!("%_0 Ae\n%_u\n{keys}%_U\n%_9 () XW\nu\n{drawn}U\n9 () XW\n0 Ae\n{record}");
+        let below = if type_below { slot_object(0) } else { String::new() };
+        let r = read_ok(&layer(&(below + &outer)));
+        let (what, live) = (format!("options {wraps}, type below {type_below}"), !(wraps && type_below));
+        assert!(r.typed_blends.is_empty(), "{what}");
+        assert_eq!(r.warnings.iter().any(|w| w == super::blend::DRAWN), !live, "{what}: {:?}", r.warnings);
+        let objects = art(&r.doc);
+        assert_eq!(objects.len(), 1 + usize::from(type_below), "{what}: {objects:#?}");
+        let Some(NodeKind::Blend { children, .. }) = objects.last().map(|n| &n.kind) else { panic!("{what}: {objects:#?}") };
+        let kinds: Vec<_> = children.iter().map(|k| (matches!(k.kind, NodeKind::Blend { .. }), wrap_of(k).map(|w| w.offset))).collect();
+        assert_eq!(kinds, [(live, (live && wraps).then_some(3.0)); 2], "{what}");
+    }
+}
+
 /// `art` on `%_` lines.
 fn commented(art: &str) -> String {
     art.lines().map(|l| format!("%_{l}\n")).collect()
