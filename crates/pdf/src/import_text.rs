@@ -848,8 +848,8 @@ pub(crate) struct LineFacts {
     /// CTM slants both: only its characters' stroke, which leans with them, draws it. An object's
     /// own stroke has a round pen.
     pub leaning_pen: bool,
-    /// Horizontal point type in an available font with a character that may be drawn out of reading
-    /// order: what its spacing is measured from, for [`in_reading_order`].
+    /// Horizontal type in an available font with a character that may be drawn out of reading order:
+    /// what its spacing is measured from, for [`in_reading_order`].
     pub as_drawn: Option<Box<Spacing>>,
     /// The text object (`BT` to `ET`) all its glyphs are of, by the same number as every other line
     /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
@@ -2620,7 +2620,7 @@ impl TextLine {
         // font is kept with the document ([`keep_file_fonts`]).
         if self.file_font {
             facts.respace = Some(Box::new(s));
-        } else if path.is_none() && !t.vertical && s.along.is_some() && import_syllables::may_move(&t.plain_text()) {
+        } else if !t.vertical && s.along.is_some() && import_syllables::may_move(&t.plain_text()) {
             facts.as_drawn = Some(Box::new(s));
         }
         Some((t, self.opacity, facts))
@@ -2666,7 +2666,7 @@ pub(crate) fn in_kept_fonts(
     if fonts.is_empty() {
         return None;
     }
-    let read = if !import_syllables::may_move(&t.plain_text()) || s.in_reading_order() {
+    let read = if s.in_reading_order() {
         None
     } else if !t.vertical && matches!(t.kind, TextKind::Point) && s.along.is_some() {
         Some(reordered(s.clone())?)
@@ -2784,9 +2784,21 @@ impl Spacing {
     }
 
     /// Whether the characters are certain to be in reading order in the order the file draws them.
-    fn in_reading_order(&self) -> bool {
-        let chars: Vec<char> = self.runs.iter().flat_map(|r| r.text.chars()).collect();
+    pub(crate) fn in_reading_order(&self) -> bool {
+        if !self.runs.iter().any(|r| import_syllables::may_move(&r.text)) {
+            return true;
+        }
+        let chars = self.characters();
         chars.len() == self.slots.len() && import_syllables::drawn_in_reading_order(&chars, &self.glyph_characters())
+    }
+
+    /// Whether each sign drawn before its consonant comes after a letter it can belong to.
+    pub(crate) fn signs_follow_letters(&self) -> bool {
+        import_syllables::signs_follow_letters(&self.characters(), &self.glyph_characters())
+    }
+
+    fn characters(&self) -> Vec<char> {
+        self.runs.iter().flat_map(|r| r.text.chars()).collect()
     }
 }
 
