@@ -177,6 +177,54 @@ fn multi_file_save_directory_errors_hide_paths_the_caller_did_not_give() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The names of the files that a save of two artboards writes with `params`, first the document's own.
+fn separate_files(s: &mut Session, d: &std::path::Path, file: &str, params: &Value, saved: bool) -> Vec<String> {
+    let mut params = params.clone();
+    params["path"] = json!(path(d, file));
+    let r = if saved { s.replay("document.save", &params) } else { s.execute("document.save", &params) };
+    let r = r.unwrap_or_else(|e| panic!("{params}: {e}"));
+    let files = r["files"].as_array().unwrap_or_else(|| panic!("{params}: {r}"));
+    files.iter().map(|f| std::path::Path::new(f.as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned()).collect()
+}
+
+/// `range` is null by default, so a null saves every artboard as a range left out does, and another type is
+/// refused. A saved step of a native save with another type saves every artboard, and so does the next save.
+#[test]
+fn a_null_range_saves_every_artboard() {
+    let d = dir("null-range");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    for file in ["doc.vectorcraft", "doc.ai"] {
+        let all = separate_files(&mut s, &d, file, &json!({"separateArtboards": true}), false);
+        assert_eq!(all.len(), 3, "{all:?}");
+        for params in [json!({"separateArtboards": true, "range": null}), json!({"options": {"separateArtboards": true, "range": null}})] {
+            assert_eq!(separate_files(&mut s, &d, file, &params, false), all, "{params}");
+        }
+    }
+    let file = "native.vectorcraft";
+    let all = separate_files(&mut s, &d, file, &json!({"separateArtboards": true}), false);
+    for params in [json!({"separateArtboards": true, "range": 2}), json!({"options": {"separateArtboards": true, "range": 2}})] {
+        let mut live = params.clone();
+        live["path"] = json!(path(&d, file));
+        let refused = s.execute("document.save", &live).unwrap_err().to_string();
+        assert!(refused.contains("`range` must be a string"), "{params}: {refused}");
+        assert_eq!(separate_files(&mut s, &d, file, &params, true), all, "a saved step: {params}");
+        assert_eq!(separate_files(&mut s, &d, file, &json!({}), false), all, "after a saved step: {params}");
+    }
+    // The encoders of the other formats always refused another type.
+    for (file, mut params) in [
+        ("new.ai", json!({"separateArtboards": true, "range": 2})),
+        ("old.ai", json!({"aiVersion": "7", "range": 2})),
+        ("old.eps", json!({"useArtboards": true, "range": 2})),
+    ] {
+        params["path"] = json!(path(&d, file));
+        let r = s.replay("document.save", &params);
+        assert!(matches!(r, Err(EngineError::BadParams { .. })), "{params}: {r:?}");
+        assert!(!d.join(file).exists(), "{params}: a file was written");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn refused_multi_file_save_never_calls_the_writer() {
     use crate::cmd::fileio::save_job;
@@ -604,30 +652,48 @@ fn transparency_grid_round_trips_without_dirtying() {
     let d = dir("transparency-grid");
     let mut s = session();
     let native = path(&d, "grid.vectorcraft");
+    let grid = |s: &Session| [false, true].map(|default| s.doc().unwrap().transparency_grid_enabled(default));
     for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": !on})).unwrap();
         s.execute("view.transparencyGrid", &json!({"on": on})).unwrap();
         assert!(!s.doc().unwrap().is_dirty(), "the grid is view state, not an edit");
         s.execute("document.save", &json!({"path": native})).unwrap();
         s.execute("document.open", &json!({"path": native})).unwrap();
-        assert_eq!(s.doc().unwrap().transparency_grid, on);
+        assert_eq!(grid(&s), [on; 2]);
+        assert_eq!(s.doc().unwrap().transparency_grid_enabled(!on), on);
         assert!(s.doc().unwrap().history.undo.is_empty());
         assert!(!s.doc().unwrap().is_dirty());
         if on {
             let svg = path(&d, "grid.svg");
             s.execute("file.saveCopy", &json!({"path": svg})).unwrap();
             s.execute("document.open", &json!({"path": svg})).unwrap();
-            assert!(!s.doc().unwrap().transparency_grid, "SVG does not store view state");
+            assert_eq!(grid(&s), [false, true], "SVG does not store view state");
             s.execute("document.open", &json!({"path": native})).unwrap();
-            assert!(s.doc().unwrap().transparency_grid);
+            assert_eq!(grid(&s), [true; 2]);
         }
     }
-    // A native file written before this setting existed still opens with the grid hidden.
+    // A legacy native file lacks an override and uses the current preference.
     let old = path(&d, "old.vectorcraft");
     let bytes = vectorcraft_format::save(&Document::new(5.0, 5.0), false);
     assert!(!String::from_utf8_lossy(&bytes).contains("transparency_grid"));
     std::fs::write(&old, bytes).unwrap();
     s.execute("document.open", &json!({"path": old})).unwrap();
-    assert!(!s.doc().unwrap().transparency_grid);
+    assert_eq!(grid(&s), [false, true]);
+    assert!(s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    let copy = path(&d, "inherited.vectorcraft");
+    s.execute("document.save", &json!({"path": copy})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
+    s.execute("document.open", &json!({"path": copy})).unwrap();
+    assert_eq!(grid(&s), [false, true]);
+    assert!(!s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    assert!(!s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    rect(&mut s);
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    assert!(!s.doc().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(d);
 }
 
