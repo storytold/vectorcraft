@@ -1543,7 +1543,7 @@ mod tests {
         let fill = json!({"object": false, "stroke": false});
         let object = json!({"fill": false, "stroke": false});
         let cases: [(&str, &Value, Make, usize); _] =
-            [("gradient", &fill, gradients, 60), ("pattern", &fill, patterns, 60), ("own fill", &object, own_paint, 210)];
+            [("gradient", &fill, gradients, 60), ("pattern", &fill, patterns, 60), ("own fill", &object, own_paint, 199)];
         for (name, params, make, past) in cases {
             for (count, kept) in [(1, true), (past, false)] {
                 let case = format!("{name}, {count}");
