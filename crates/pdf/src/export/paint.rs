@@ -1608,6 +1608,7 @@ impl Exporter<'_> {
                 continue;
             };
             let process = process_ink(n).is_some();
+            // test-lint: allow repeat-scan-in-loop the list holds at most `most_colorants` inks
             if !process && spots.iter().any(|spot| spot.swatch == n) {
                 continue;
             }
@@ -1738,8 +1739,9 @@ impl Exporter<'_> {
 
     /// Adds the inks of [`Self::registration_spots`] that `spots` doesn't hold.
     fn add_registration_spots(&self, g: &vectorcraft_color::Gradient, spots: &mut Vec<SpotColorant>) {
+        let mut held: HashSet<String> = spots.iter().map(|spot| spot.swatch.clone()).collect();
         for swatch in self.registration_spots(g) {
-            if !spots.iter().any(|spot| spot.swatch == swatch)
+            if held.insert(swatch.clone())
                 && let Some(color) = vectorcraft_doc::inks::spot_color(self.doc, &swatch)
             {
                 spots.push(SpotColorant { name: self.colorant_name(&swatch), swatch, color });

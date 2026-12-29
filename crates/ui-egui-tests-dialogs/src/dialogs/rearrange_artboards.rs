@@ -166,6 +166,35 @@ mod tests {
         }
     }
 
+    /// A Columns or Spacing entry outside the range is moved into it, and a line under the field gives the range
+    /// until another value lands.
+    #[test]
+    fn a_columns_or_spacing_entry_outside_the_range_shows_the_range() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (name, key, most, line) in [("Columns:", "columns", 4.0, "between 1 and 4"), ("Spacing:", "spacing", 100_000.0, "between")] {
+            let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            open_from_menu(&mut panel.app());
+            set(&panel.app(), &[("layout", json!("gridByRow"))]).unwrap();
+            panel.frame();
+            let mut enter = |text: &str| {
+                panel.click_role(name, Role::SPIN_BUTTON);
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                panel.key(Key::Tab, Modifiers::NONE);
+                panel.frame();
+                panel.frame();
+                let value = fields(&panel.app())[key].as_f64();
+                (value, panel.texts().iter().filter(|(text, _)| text.contains(line)).count())
+            };
+            assert_eq!(enter("9999999"), (Some(most), 1), "{name}");
+            assert_eq!(enter("3"), (Some(3.0), 0), "{name} in its range");
+        }
+    }
+
     fn document(app: &VectorcraftApp) -> vectorcraft_doc::Document {
         vectorcraft_doc::Document::clone(&app.session.active().unwrap().doc)
     }

@@ -623,7 +623,9 @@ fn snapped_art(
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
         let corners = after.corner_placements(ids.iter().copied());
-        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false), &corners);
+        // test-lint: allow ignored-type the command checked it with `check_switches` and `TRANSFORM_SWITCHES`
+        let areas = bool_or(p, "typeAreas", false);
+        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, areas, &corners);
         if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
