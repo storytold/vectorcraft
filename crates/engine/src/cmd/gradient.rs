@@ -1297,13 +1297,9 @@ pub(super) fn color_mode(p: &Value) -> Parsed<Option<&str>> {
 pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
     use vectorcraft_color::cms;
     match mode {
-        "grayscale" if matches!(c, Color::Gray { .. }) => c,
+        "grayscale" => super::colorcmds::to_gray(c),
         "cmyk" => c.separated(),
         "rgb" if matches!(c, Color::Rgb { .. }) => c,
-        "grayscale" => {
-            let [r, g, b] = c.to_rgb();
-            Color::gray((1.0 - (0.3 * r + 0.59 * g + 0.11 * b)).clamp(0.0, 1.0))
-        }
         _ => {
             let cms = cms::active();
             let mut rgb = cms.convert(&c, cms::Model::Rgb, cms.settings().intent).to_rgb_uncalibrated().map(|v| v.clamp(0.0, 1.0));

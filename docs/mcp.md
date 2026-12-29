@@ -13345,6 +13345,8 @@ For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `reco
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
 with one gray channel, so a PDF writes it in gray. They and `edit.colors.toIndexed` convert the colors an image shows: a
 CMYK image's inks through the CMYK profile it embeds when the object shows it that way, else through the document's.
+A color becomes the gray with its CIE L*, as `color.convert` with `to: "gray"` gives it (`#ff0000` becomes K 49), and a
+neutral color keeps its value. The `grayscale` mode of a gradient stop gives the same gray.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
@@ -13369,7 +13371,11 @@ black ink alone, and `preserve` recognizes the CMYK colors that RGB black and gr
 with the relative colorimetric intent too. Black ink alone inverts as a gray does (K 30 becomes K 70), and
 `edit.colors.saturate` leaves it as it is. A CMYK color whose largest amount of cyan, magenta or yellow is 0.5% or less counts
 as black ink alone and keeps those inks (C 0.2 K 30 inverts to C 0.2 K 70). Above 0.5% and below 5%, a color changes
-partly that way and partly through the profile; from 5% up, it changes through the profile only. A profile that can't
+partly that way and partly through the profile; from 5% up, it changes through the profile only.
+`edit.colors.adjustBalance` with `mode: "rgb"` and without `convert`, and the Blend commands on a gradient mesh, separate
+the CMYK colors they change through that profile with the same intent, and black ink alone stays that when red, green and
+blue move by the same amount. When the ends of a Blend have different color models in a CMYK document, both take their
+inks as `edit.colors.toCMYK` gives them and the objects between mix those inks. A profile that can't
 separate with the relative colorimetric intent separates with the rendering intent of the color settings, and a numeric
 formula gives the inks when it can't separate with that one either. When `edit.colors.invert` or `edit.colors.saturate`
 recolors the pixels of a CMYK image shown with its embedded profile, the command separates the pixels through that
@@ -30327,7 +30333,10 @@ each colour keeping its colour model: `adjust.brightnessContrast`, `adjust.curve
 (`effect.list` documents their parameters). Apply them with `effect.apply` like any effect, or with `item` to recolour
 one fill or stroke; they stay editable (`effect.setParams`), export with the adjusted colours (an adjusted image as a
 recoloured copy) and become permanent with `effect.expandAppearance`. Patterns and the shadows and glows of raster
-effects keep their colours.
+effects keep their colours. These effects, and Exposure, Desaturate and Invert Colors of Effect → Color Effects, work on
+the colour as it shows. A CMYK colour takes the inks of the new look through the document's CMYK profile, with the
+relative colorimetric intent. Black ink alone stays black ink alone unless the effect adds a hue to a neutral grey, and a
+colour with less than 5% of each other ink changes partly that way.
 
 ## Vector halftone
 
@@ -33330,7 +33339,7 @@ groups, a top fill color of its own, picked at random and evenly, as one undo st
 
 | `scheme` | Each fill becomes |
 |---|---|
-| `color` (the default) | A color with red, green and blue each at random, in the document's color mode |
+| `color` (the default) | A color with red, green and blue each at random, in the document's color mode (in a CMYK document, the inks `edit.colors.toCMYK` gives it) |
 | `tint` | A tint of `swatch`, a global or spot color swatch, linked to it, from `min` to `max` percent |
 | `gray` | A gray from `min` to `max` percent black |
 
