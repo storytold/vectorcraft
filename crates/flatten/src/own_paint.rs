@@ -39,6 +39,8 @@ pub struct PaintScope {
     clipping: bool,
     /// One of them has a 3D effect.
     solid: bool,
+    /// One of them is hidden.
+    hidden: bool,
 }
 
 impl PaintScope {
@@ -80,7 +82,19 @@ impl PaintScope {
             reshaped: self.reshaped || reshapes(n),
             clipping: if n.clips() { is_clip } else { self.clipping },
             solid: self.solid || three_d(n),
+            hidden: self.hidden || !n.visible,
         }
+    }
+
+    /// Is `n`, which has this scope, visible with all that is around it?
+    pub fn shows(self, n: &Node) -> bool {
+        n.visible && !self.hidden
+    }
+
+    /// Can an effect of `n`, a live object with this scope, read the own fills or strokes of `n`
+    /// ([`may_read_own_paint`])? Only in the faces that a 3D effect on `n` or around it builds.
+    pub(crate) fn reads_own_paint(self, n: &Node) -> bool {
+        (self.solid || three_d(n)) && may_read_own_paint(n)
     }
 }
 
@@ -100,12 +114,14 @@ fn clips_copies(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec))
 }
 
-/// Has a live object that `n` shows, itself included, a visible effect that is not a raster one?
+/// Has a live object that `n` shows, itself included, a visible geometry or 3D effect? The other effects
+/// leave the shapes that a group around the object paints as they are: raster effects, color adjustments
+/// and those that add art, and Pathfinder effects, which a live object does not draw.
 pub fn holds_live_effect(n: &Node) -> bool {
     if !n.visible {
         return false;
     }
-    let shapes = |e: &vectorcraft_doc::Effect| e.visible && !effects::is_raster(&e.id);
+    let shapes = |e: &vectorcraft_doc::Effect| e.visible && (effects::is_geometry(&e.id) || effects::is_three_d(&e.id));
     (is_live(n) && n.appearance.effects.iter().any(shapes)) || n.children().into_iter().flatten().any(|c| holds_live_effect(c))
 }
 
@@ -191,10 +207,10 @@ fn paint_reaching(d: &Document, n: &mut Node, scope: PaintScope, replaced: &Repl
 }
 
 /// Is `n`, a live object with `scope` that Expand turns into a group of its art, one whose own paint can
-/// shape the faces that a 3D effect on it or around it builds ([`may_read_own_paint`])? Such an effect
-/// builds none from a placed document.
+/// shape the faces that a 3D effect on it or around it builds ([`PaintScope::reads_own_paint`])? Such an
+/// effect builds none from a placed document.
 fn reader(n: &Node, scope: PaintScope) -> bool {
-    is_replaced_live(n) && !is_placed(n) && (scope.solid || three_d(n)) && may_read_own_paint(n)
+    is_replaced_live(n) && !is_placed(n) && scope.reads_own_paint(n)
 }
 
 /// Whether an object in `n`, itself included, is a [`reader`]. `scope` is the scope of `n`.

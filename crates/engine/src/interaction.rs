@@ -152,8 +152,9 @@ pub struct Interaction {
     /// Whether this interaction has shown a copy: a preview made one, and it was the last of its batch
     /// where [`crate::Session::pointer_samples`] fed one.
     pub(crate) copy_shown: bool,
-    /// The bounding box of `selection` in `doc`, measured once for a move drag
-    /// ([`crate::Session::move_drag_box`]): each step offsets it by the drag's move.
+    /// The bounding box of `selection` in `doc` for a move drag ([`crate::Session::move_drag_box`]).
+    /// It is measured once for the starting document and again when a command or a patch replaces
+    /// that document. Each step offsets it by the drag's move.
     pub(crate) move_box: std::sync::OnceLock<Option<vectorcraft_doc::OrientedBox>>,
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
@@ -196,6 +197,17 @@ impl Interaction {
     /// preview on show as it was.
     pub(crate) fn taken_back(&self, rollbacks: u64) -> u64 {
         rollbacks.saturating_sub(self.resumed_rollbacks)
+    }
+
+    /// Sends the coordinates of the tool's preview as the canvas's (`drawn`) when the baseline that replaced the one it
+    /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
+    /// leaves `drawn` out while both places are the same.
+    pub(crate) fn keep_preview_on_canvas(&mut self) {
+        if self.tool_preview
+            && let Some((cmd, params)) = &mut self.preview
+        {
+            crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+        }
     }
 
     /// Whether the preview on show is of character settings for new type.

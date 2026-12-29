@@ -20,7 +20,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
-use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
+use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_or};
 use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
@@ -236,11 +236,18 @@ pub(super) fn writes_extension(ext: &str) -> bool {
     written.any(|f| f.extensions.first() == Some(&ext))
 }
 
-/// The extensions of the files an export with params `p` writes besides a ZIP.
+/// The extensions of the files an export with params `p` writes besides a ZIP, with those of the images a
+/// drawing links to, which are written beside it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn row_extensions(s: &Session, p: &Value) -> Result<Vec<&'static str>> {
+    use vectorcraft_cad::RasterFormat;
+
     let rows = rows_of(s, p, ScreenParams::of(p)?.preset.as_deref())?;
-    Ok(rows.iter().filter_map(|row| row.format.extensions.first().copied()).collect())
+    let mut extensions: Vec<_> = rows.iter().filter_map(|row| row.format.extensions.first().copied()).collect();
+    if rows.iter().any(|row| matches!(row.format.id, "dxf" | "dwg")) {
+        extensions.extend(RasterFormat::ALL.map(RasterFormat::extension));
+    }
+    Ok(extensions)
 }
 
 /// The number of names beneath the export folder, including the file itself.
@@ -268,12 +275,62 @@ struct Row {
     bleed_given: bool,
 }
 
+/// The text format row `row` gives for `key`, `None` when it leaves `key` out or gives null.
+fn row_text<'a>(row: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match row.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(bad(C, format!("`{key}` of a format must be a string"))),
+    }
+}
+
+/// The `settings` of `p`, by format id (`Null` when they are left out). Settings that are not an object,
+/// and settings of a format that are neither an object nor null, are an error. So is an option of the
+/// wrong type in them ([`check_option_types`]), also for a format without a row.
+fn settings_of(p: &Value) -> Result<Value> {
+    match p.get("settings") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::Object(all)) => {
+            for (id, own) in all {
+                if !own.is_object() && !own.is_null() {
+                    return Err(bad(C, format!("`settings.{id}` must be an object")));
+                }
+                check_option_types(id, own)?;
+            }
+            Ok(Value::Object(all.clone()))
+        }
+        Some(_) => Err(bad(C, format!("`{key}` must be an object", key = "settings"))),
+    }
+}
+
+/// Is `format` a plot, drawing or metafile? Its `useArtboards` is checked and then not used: the export
+/// picks the artboards.
+fn ignores_use_artboards(format: &str) -> bool {
+    matches!(format, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx")
+}
+
+/// Refuse the values of `options`, a row in format `format` or the settings of that format, that have the
+/// wrong type and that the encoder reads late or not at all. [`readable_settings`] leaves the same values
+/// out of stored settings. A saved step keeps such a `flattener`, which [`export`] leaves out.
+fn check_option_types(format: &str, options: &Value) -> Result<()> {
+    if ignores_use_artboards(format) {
+        super::encode::use_artboards(C, options)?;
+    }
+    if matches!(format, "dxf" | "dwg") && options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
+        switch_or(options, "selectedOnly", false, C)?;
+    }
+    if !crate::cmd::is_reading_saved_step() && options.get("flattener").is_some_and(|value| is_refused_option(format, "flattener", value)) {
+        return Err(bad(C, "`flattener` must be an object"));
+    }
+    Ok(())
+}
+
 impl Row {
     fn parse(s: &Session, row: &Value, settings: &Value) -> Result<Self> {
         if !row.is_object() {
             return Err(bad(C, "each format is an object {format, scale?, suffix?}"));
         }
-        let format = writable(C, Some(str_param(row, "format").unwrap_or("png")), None)?;
+        let format = writable(C, Some(row_text(row, "format")?.unwrap_or("png")), None)?;
         if !writes(format) {
             let ids = crate::cmd::params::screen_formats();
             let listed = ids.split_last().map_or_else(String::new, |(last, rest)| format!("{} or {last}", rest.join(", ")));
@@ -282,12 +339,12 @@ impl Row {
         // Vector formats have no pixel size: it doesn't apply and adds no @2x suffix (not even one
         // left over from a raster row switched to SVG or PDF).
         let size = if format.raster { ScreenSize::of_row(row)? } else { ScreenSize::Scale(1.0) };
-        let suffix = match str_param(row, "suffix") {
+        let suffix = match row_text(row, "suffix")? {
             Some(s) if !format.raster && is_size_suffix(s) => String::new(),
             Some(s) => file_part(s),
             None => size.suffix(),
         };
-        let folder = match str_param(row, "folder").and_then(safe_name) {
+        let folder = match row_text(row, "folder")?.and_then(safe_name) {
             Some(f) => f,
             None if format.raster => size.label(),
             // The name the format list shows.
@@ -295,18 +352,7 @@ impl Row {
             None => format.id.to_uppercase(),
         };
         let format_settings = &settings[format.id];
-        let ignores_use_artboards = matches!(format.id, "hpgl" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "cmx");
-        if ignores_use_artboards {
-            super::encode::use_artboards(C, row)?;
-            super::encode::use_artboards(C, format_settings)?;
-        }
-        if matches!(format.id, "dxf" | "dwg") {
-            for options in [row, format_settings] {
-                if options.get("selectedOnly").is_some_and(|value| !value.is_null()) {
-                    switch_or(options, "selectedOnly", false, C)?;
-                }
-            }
-        }
+        check_option_types(format.id, row)?;
         // The format's settings, without anything that picks artboards or sizes (rows do that).
         let mut options = Map::new();
         if let Some(o) = format_settings.as_object() {
@@ -319,7 +365,7 @@ impl Row {
         for k in ARTBOARD_PARAMS {
             options.remove(k);
         }
-        if ignores_use_artboards {
+        if ignores_use_artboards(format.id) {
             options.remove("useArtboards");
             options.remove("rect");
         }
@@ -749,9 +795,15 @@ impl Naming {
 }
 
 /// The format rows `p` asks for (`formats`, else `preset`'s, else one PNG at 1x), each with the
-/// format's `settings` and the top-level `antiAlias`.
+/// format's `settings` and the top-level `antiAlias`. A saved step plays without the values that are
+/// refused now, as when it was recorded. Its `flattener` of the wrong type stays in the row's options:
+/// it overrides the format's settings and makes the row a file of its own ([`Row::file_key`]).
 fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
-    let settings = p.get("settings").cloned().unwrap_or(Value::Null);
+    let recorded = p.as_object().filter(|_| crate::cmd::is_reading_saved_step());
+    let refused = |format: &str, key: &str, value: &Value| key != "flattener" && is_refused_option(format, key, value);
+    let recorded = recorded.map(|p| Value::Object(without_values(p.clone(), refused)));
+    let p = recorded.as_ref().unwrap_or(p);
+    let settings = settings_of(p)?;
     let rows: Vec<Value> = match (preset, p.get("formats")) {
         (Some(_), Some(f)) if !f.is_null() => return Err(bad(C, "give formats or a preset, not both")),
         (Some(id), _) => preset_rows(id).ok_or_else(|| bad(C, format!("preset `{id}`: mobile or density")))?,
@@ -1146,6 +1198,55 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     }
 }
 
+/// Is `value` of a type that an export refuses for option `key` of a row in format `format` or of the
+/// settings of that format ([`check_option_types`])? An option that the format does not read is not refused.
+fn is_refused_option(format: &str, key: &str, value: &Value) -> bool {
+    !value.is_null()
+        && match key {
+            "flattener" => matches!(format, "eps" | "pdf") && !value.is_object(),
+            "useArtboards" => ignores_use_artboards(format) && !value.is_boolean(),
+            "selectedOnly" => matches!(format, "dxf" | "dwg") && !value.is_boolean(),
+            _ => false,
+        }
+}
+
+/// Removes values from stored export settings that the settings and row readers refuse.
+pub fn readable_settings(settings: Map<String, Value>) -> Map<String, Value> {
+    without_values(settings, is_refused_option)
+}
+
+/// The settings of a preset in a file, without the values of the wrong type that earlier versions imported and
+/// did not read. The options of a drawing were always checked, so the import still refuses them.
+fn imported_settings(settings: Map<String, Value>) -> Map<String, Value> {
+    without_values(settings, |format, key, value| key == "flattener" && is_refused_option(format, key, value))
+}
+
+/// `settings` without the names and format settings of the wrong type, and without the options that `refused`
+/// picks by their format, key and value.
+fn without_values(mut settings: Map<String, Value>, refused: impl Fn(&str, &str, &Value) -> bool) -> Map<String, Value> {
+    match settings.get_mut("settings") {
+        Some(Value::Object(all)) => {
+            all.retain(|_, own| own.is_object());
+            for (format, own) in all.iter_mut() {
+                if let Some(own) = own.as_object_mut() {
+                    own.retain(|key, value| !refused(format, key, value));
+                }
+            }
+        }
+        Some(_) => _ = settings.remove("settings"),
+        None => {}
+    }
+    for row in settings.get_mut("formats").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        // A name of the format in a row can be another one than its id, such as an extension.
+        let format = row.get("format").and_then(Value::as_str).and_then(super::format).map_or("png", |f| f.id);
+        row.retain(|key, value| match key.as_str() {
+            "format" | "suffix" | "folder" => value.is_string(),
+            key => !refused(format, key, value),
+        });
+    }
+    settings
+}
+
 /// Export settings kept in the document or a preset, as the request being served may see them: a
 /// `folder` outside the read roots ([`super::access::shown`]) is left out.
 pub(super) fn leave_out_unreadable_settings_folder(mut settings: Map<String, Value>) -> Map<String, Value> {
@@ -1211,24 +1312,57 @@ pub fn builtin_presets() -> Vec<ScreenExportPreset> {
 
 /// The preset called `name`: a saved one, else a built-in one.
 fn find_preset(s: &Session, name: &str) -> Option<ScreenExportPreset> {
-    s.prefs.screen_export_presets.iter().find(|p| p.name == name).cloned().or_else(|| builtin_presets().into_iter().find(|p| p.name == name))
+    let saved = s.prefs.screen_export_presets.iter().find(|p| p.name == name);
+    saved
+        .map(|p| ScreenExportPreset { name: p.name.clone(), settings: readable_settings(p.settings.clone()) })
+        .or_else(|| builtin_presets().into_iter().find(|p| p.name == name))
 }
 
 /// `p` over the settings of its `exportPreset`, when it names one (its own keys win).
 pub(super) fn with_preset(s: &Session, p: &Value) -> Result<Value> {
-    let Some(name) = str_param(p, "exportPreset") else { return Ok(p.clone()) };
+    let Some(name) = crate::cmd::text_param(p, "exportPreset", C)? else { return Ok(p.clone()) };
     let preset = find_preset(s, name).ok_or_else(|| bad(C, format!("no export preset `{name}` (see document.exportPresets.list)")))?;
-    let mut merged = preset.settings;
+    Ok(over_settings(preset.settings, p))
+}
+
+/// `p`, less its `exportPreset`, over the `settings` of a preset.
+fn over_settings(mut settings: Map<String, Value>, p: &Value) -> Value {
     if let Some(o) = p.as_object() {
-        merged.extend(o.iter().filter(|(k, _)| k.as_str() != "exportPreset").map(|(k, v)| (k.clone(), v.clone())));
+        settings.extend(o.iter().filter(|(k, _)| k.as_str() != "exportPreset").map(|(k, v)| (k.clone(), v.clone())));
     }
-    Ok(Value::Object(merged))
+    Value::Object(settings)
+}
+
+/// The command that saves an export preset.
+pub(super) const PRESET_SAVE: &str = "document.exportPresets.save";
+/// The command that adds the export presets of a file.
+pub(super) const PRESET_IMPORT: &str = "document.exportPresets.import";
+
+/// The params that an export with params `p` can have in a batch with the steps `changes`, each a
+/// [`PRESET_SAVE`] or a [`PRESET_IMPORT`] with its params: over its `exportPreset` as saved now, and as
+/// each step saves it. The batch plays its steps again for each source, so a step after the export
+/// counts too. `None` when an import can give the preset, whose settings are not known before it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn with_changed_presets(s: &Session, p: &Value, changes: &[(&str, &Value)]) -> Option<Vec<Value>> {
+    let Some(name) = str_param(p, "exportPreset") else { return Some(vec![p.clone()]) };
+    let now = find_preset(s, name).map(|preset| over_settings(preset.settings, p));
+    // No step changes a built-in preset.
+    if builtin_presets().iter().any(|preset| preset.name == name) {
+        return Some(now.into_iter().collect());
+    }
+    if changes.iter().any(|(id, _)| *id == PRESET_IMPORT) {
+        return None;
+    }
+    let saves = changes.iter().filter(|(_, step)| str_param(step, "name").and_then(preset_name).as_deref() == Some(name));
+    let saved = saves.filter_map(|(_, step)| step["settings"].as_object()).map(|given| over_settings(kept_settings(given), p));
+    Some(now.into_iter().chain(saved).collect())
 }
 
 /// The rows of `document.exportPresets.list`: the built-in presets, then `saved`, each
 /// `{name, builtIn, settings}`.
 pub fn preset_list(saved: &[ScreenExportPreset]) -> Value {
-    let row = |p: &ScreenExportPreset, built_in: bool| json!({"name": p.name, "builtIn": built_in, "settings": p.settings});
+    let row =
+        |p: &ScreenExportPreset, built_in: bool| json!({"name": p.name, "builtIn": built_in, "settings": readable_settings(p.settings.clone())});
     Value::Array(builtin_presets().iter().map(|p| row(p, true)).chain(saved.iter().map(|p| row(p, false))).collect())
 }
 
@@ -1242,10 +1376,15 @@ pub(super) fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "presets": preset_list(&saved) }))
 }
 
+/// The [`PRESET_KEYS`] of `given`.
+fn kept_settings(given: &Map<String, Value>) -> Map<String, Value> {
+    given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// The [`PRESET_KEYS`] of `given`, refused as an error of command `cmd` when an export would
 /// refuse them.
 fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result<Map<String, Value>> {
-    let settings: Map<String, Value> = given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let settings = kept_settings(given);
     // Refuse what an export would refuse, now rather than when the preset is used.
     check_settings(s, &Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
     validate_naming(&Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1270,7 +1409,7 @@ fn preset_name(name: &str) -> Option<String> {
 }
 
 pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
-    const SAVE: &str = "document.exportPresets.save";
+    const SAVE: &str = PRESET_SAVE;
     let name = str_param(p, "name").and_then(preset_name).ok_or_else(|| bad(SAVE, "give the preset a name"))?;
     if builtin_presets().iter().any(|b| b.name == name) {
         return Err(bad(SAVE, format!("`{name}` is a built-in preset: save under another name")));
@@ -1359,8 +1498,10 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_many());
     }
     let count = presets.len();
-    let presets: Vec<ScreenExportPreset> =
-        presets.into_iter().map(|p| ScreenExportPreset { settings: leave_out_unreadable_settings_folder(p.settings), ..p }).collect();
+    let presets: Vec<ScreenExportPreset> = presets
+        .into_iter()
+        .map(|p| ScreenExportPreset { settings: leave_out_unreadable_settings_folder(readable_settings(p.settings)), ..p })
+        .collect();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FILE_FORMAT.into(), presets }).map_err(|e| bad(EXPORT, e.to_string()))?;
     if text.len() > MAX_PRESET_FILE_BYTES {
         return Err(bad(EXPORT, format!("export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes")));
@@ -1375,7 +1516,7 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
-    const IMPORT: &str = "document.exportPresets.import";
+    const IMPORT: &str = PRESET_IMPORT;
     let bytes = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => super::read_file_head(path, MAX_PRESET_FILE_BYTES + 1)?,
         (None, Some(text), _) => {
@@ -1402,18 +1543,17 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > MAX_IMPORT {
         return Err(bad(IMPORT, format!("more than {MAX_IMPORT} presets")));
     }
-    // Settings a hand-edited file may carry are refused as document.exportPresets.save refuses
-    // them, before any preset is added.
+    // Check the settings of every preset before adding any.
     let mut presets = vec![];
     for q in file.presets {
-        let settings = preset_settings(s, IMPORT, &q.settings).map_err(|e| match e {
+        let settings = preset_settings(s, IMPORT, &imported_settings(q.settings)).map_err(|e| match e {
             EngineError::BadParams { msg, .. } => bad(IMPORT, format!("`{}`: {msg}", q.name)),
             e => e,
         })?;
         let name = preset_name(&q.name).unwrap_or_else(|| "Export Preset".to_string());
         presets.push((name, settings));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, IMPORT)?;
     let saved = &mut s.prefs.screen_export_presets;
     let saved_before = saved.len();
     // A built-in name, or a saved one that stays, gets a number.
@@ -1463,6 +1603,8 @@ pub(crate) fn with_export_preset(s: &Session, cmd: &str, settings: &mut Map<Stri
             for (id, o) in given {
                 match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
                     (Some(mine), Some(o)) => super::dxf::merge_format_settings(id, mine, o),
+                    // Null leaves the format's settings as they are.
+                    _ if o.is_null() => {}
                     _ => _ = all.insert(id.clone(), o.clone()),
                 }
             }
@@ -1671,7 +1813,14 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             if ungrown.is_some() {
                 use_document_bleed(&mut r);
             }
-            Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
+            let mut options = merge(with_black_output(s, C, &r.options)?, fill.clone());
+            // Only a saved step still has a `flattener` of the wrong type here ([`rows_of`]).
+            if is_refused_option(r.format.id, "flattener", &options["flattener"])
+                && let Some(o) = options.as_object_mut()
+            {
+                o.remove("flattener");
+            }
+            Ok(Row { options, ..r })
         })
         .collect::<Result<Vec<_>>>()?;
     let st = s.doc()?;
@@ -2474,7 +2623,8 @@ pub(crate) fn store_settings(s: &mut Session, mut settings: Map<String, Value>) 
 
 /// `document.exportSettings`: the Export for Screens settings the document last exported with.
 pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
-    Ok(json!({ "settings": leave_out_unreadable_settings_folder(s.doc()?.doc.export_settings.clone()) }))
+    let settings = readable_settings(s.doc()?.doc.export_settings.clone());
+    Ok(json!({ "settings": leave_out_unreadable_settings_folder(settings) }))
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_ramp, shown_stroke};
+use super::paint::{
+    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
+};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, ArtPlace, BezPath, BlendMode, Document, DrawnSize, FillRule, FilterContext, HashMap, ImageSizes, ImageTag, KnockoutMark,
@@ -981,15 +983,21 @@ pub(super) struct DrawnRuns {
 }
 
 /// The members of `n` as the file draws them: in place of the clipping path of a clip group or clipping
-/// layer, the parts that it paints ([`Node::clip_paint`]), if any.
+/// layer, the parts that it paints ([`Node::clip_paint`]), if any. Those parts alone when its outline
+/// encloses no area, which hides what it clips.
 pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     let clip = n.clipping_path_index();
+    let shows = |clip: &Arc<Node>| {
+        let outline = vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
+        outline.is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(&path, rule))
+    };
+    let hides = n.children().is_some_and(|members| members.len() > 1) && n.clipping_path().is_some_and(|clip| !shows(clip));
     let mut members = vec![];
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         if Some(i) == clip {
             let paint = c.clip_paint();
             members.extend([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new));
-        } else {
+        } else if !hides {
             members.push(c.clone());
         }
     }
@@ -1615,7 +1623,7 @@ impl Writer<'_> {
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.xf = slice_xf;
-                                self.sliced(&ws, &p, &side);
+                                self.sliced(&ws, &p, &side, original.paint());
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
@@ -1656,8 +1664,9 @@ impl Writer<'_> {
     }
 
     /// A stroke whose gradient runs along or across it ([`stroke::written_slices`]): a group (with
-    /// `props` and the `side` attribute) of its slices, clipped to its outlines.
-    fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
+    /// `props` and the `side` attribute) of its slices, clipped to its outlines. `own` is the
+    /// stroke's paint.
+    fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str, own: &Paint) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
         let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
@@ -1669,12 +1678,17 @@ impl Writer<'_> {
         self.depth += 1;
         self.line(&format!("<g clip-path=\"url(#{cid})\">"));
         self.depth += 1;
+        // Slices of a ramp in display colors ([`shown_ramp`]) mix them, as mask art does. The others mix
+        // their colors in inks.
+        let in_mask = self.canvas_space.in_mask;
+        self.canvas_space.in_mask |= matches!(own, Paint::Gradient(g) if mixes_spot_inks(self.doc, &g.gradient, false));
         for (shape, paint) in &ws.slices {
             let fill = self.paint(paint, None);
             let fill = self.attrs(&vec![("fill", fill)]);
             let d = self.path_d(&PathData::from_bezpath(shape), self.xf);
             self.line(&format!("<path d=\"{d}\"{fill}/>"));
         }
+        self.canvas_space.in_mask = in_mask;
         self.depth -= 1;
         self.line("</g>");
         self.depth -= 1;
@@ -3280,10 +3294,15 @@ impl Writer<'_> {
     }
 
     /// The mask over `region` ([`Self::region_attrs`]) that hides what is under the black
-    /// `silhouettes` of the pieces of a mesh-warped image. Returns its id.
+    /// `silhouettes` of the pieces of a mesh-warped image, black in any document. Returns its id.
     fn silhouette_mask(&mut self, silhouettes: &[&Node], region: &str) -> String {
         let anonymous = std::mem::replace(&mut self.anonymous, true);
+        // As in an opacity mask, their black is not drawn in inks.
+        let in_mask = std::mem::replace(&mut self.canvas_space.in_mask, true);
+        let mask_images = self.canvas_space.mask_images;
         let art: Vec<String> = silhouettes.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
+        self.canvas_space.mask_images = mask_images;
+        self.canvas_space.in_mask = in_mask;
         self.anonymous = anonymous;
         let mid = self.fresh_id("knockout");
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
@@ -3592,6 +3611,18 @@ impl Writer<'_> {
     }
 
     pub(super) fn node_body(&mut self, n: &Node) {
+        let in_mask = self.canvas_space.in_mask;
+        // A knockout group can write the editing layer's children directly.
+        self.canvas_space.in_mask = in_mask
+            || self
+                .doc
+                .mask_edit
+                .is_some_and(|edit| n.id == edit.layer || (self.knockout && self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer))));
+        self.write_node_body(n);
+        self.canvas_space.in_mask = in_mask;
+    }
+
+    fn write_node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.

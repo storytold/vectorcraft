@@ -20,7 +20,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
-use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
+use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
 
 /// The name of the undo step that enters symbol editing mode.
 const ENTER: &str = "Edit Symbol";
@@ -32,10 +32,11 @@ pub(crate) const MAX_RETURNS: usize = 32;
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         if let Some(n) = st.doc.node(*id) {
             n.walk(&mut |c| {
-                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && !out.contains(&c.id) {
+                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && seen.insert(c.id) {
                     out.push(c.id);
                 }
             });
@@ -63,6 +64,7 @@ fn editing_xf(d: &Document, name: &str, xf: Affine) -> Affine {
 /// Enter symbol editing mode (`symbol.edit`).
 pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.edit";
+    let (named, artboard) = (super::text_param(p, "name", C)?, super::index_opt(p, "artboard", C)?.unwrap_or(0));
     let st = s.doc()?;
     if st.doc.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -70,6 +72,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.pattern_edit.is_some() {
         return Err(bad(C, "finish editing the pattern first"));
     }
+    let view_center = super::optional_point(p, "viewCenter", C)?;
     let ids = super::ids_param(p, "ids", C)?;
     let given = object_param(p, "id", C)?.map(|i| vec![i]).or_else(|| ids.filter(|v| !v.is_empty()));
     let (name, xf, instance) = match given {
@@ -85,10 +88,10 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {
             // Refused while an object of a dynamic instance's art is selected, unless `name` is given.
-            if str_param(p, "name").is_none() && st.selection.symbol_part.is_some() {
+            if named.is_none() && st.selection.symbol_part.is_some() {
                 return Err(super::brushsym::part_only());
             }
-            let picked = if str_param(p, "name").is_some() { vec![] } else { selected_instances(st) };
+            let picked = if named.is_some() { vec![] } else { selected_instances(st) };
             let symbols: Vec<(String, Affine)> = picked.iter().filter_map(|id| instance_of(&st.doc, *id)).collect();
             match symbols.first() {
                 Some((first, xf)) => {
@@ -99,15 +102,14 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 None => {
                     let d = &st.doc;
-                    let name = match str_param(p, "name") {
+                    let name = match named {
                         Some(n) if d.symbols.iter().any(|x| x.name == n) => d.base_symbol(n).to_string(),
                         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
                         None => super::brushsym::current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
                     };
-                    let artboard = p.get("artboard").and_then(Value::as_u64).map_or(0, super::index);
                     let center = match d.artboards.get(artboard).or(d.artboards.first()) {
                         Some(a) => a.rect.center(),
-                        None => super::point_param(p, "viewCenter").unwrap_or(Point::ZERO),
+                        None => view_center.unwrap_or(Point::ZERO),
                     };
                     let at = Point::new(number_or(p, "x", center.x, C)?, number_or(p, "y", center.y, C)?);
                     (name.clone(), place_xf(at, natural_size(d, &name), SymbolRegistration::CENTER), None)

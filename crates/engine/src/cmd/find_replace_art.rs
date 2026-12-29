@@ -19,17 +19,18 @@
 //! Type is compared run by run ([`Query::hit`]): it matches when one of its runs does, and
 //! `art.replace` changes the paints and the type of those runs only.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use craft_geom::{Affine, Vec2};
 use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
+use vectorcraft_doc::blend::blend_steps;
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
     AppearanceItem, BlendSpacing, CharStyle, ColorMode, Document, LineCap, LineJoin, LockedArtboards, Node, NodeId, NodeKind, Scaling, Selection,
-    TextObject,
+    SymbolBoxes, TextObject,
 };
 
 use super::colorcmds::{keeping_series_paint, prepare_edit_if_changed};
@@ -51,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"; the others select, hidden and locked matches left out), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false} → {count, ids}, and in a mode that selects also {matched, notSelected: {locked, hidden}}, where count and ids are those of the new selection",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), mode?: \"preview\"|\"replace\"|\"add\"|\"remove\"|\"intersect\" (default \"preview\"; the others select, hidden and locked matches left out; \"remove\" and \"intersect\" reach the members of selected groups), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false} → {count, ids}, and in a mode that selects also {matched, notSelected: {locked, hidden}}, where count and ids are those of the new selection",
             has_doc,
             find
         ),
@@ -60,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Art",
             [],
             None,
-            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that match the color filters, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (0.0001..10000), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\"; \"objects\" and \"invisible\" take no replacement)} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
+            "{scope?: \"document\"|\"artboard\"|\"selection\" (default \"document\"), artboard?: index (0-based; default 0; only with the artboard scope), match?: \"all\"|\"any\" (default \"all\"), hiddenLayers?: false, lockedLayers?: false (a guide path counts as locked while guides are locked), includeTints?: true (a linked swatch matches every tint when true), tolerance?: number (RGB 0..255, CMYK 0..100; default 0), fillColor?: color|\"none\"|{swatch, tint?: 0..100} (a named global or spot swatch matches linked art regardless of tolerance. A process swatch matches its color. Tint applies only to global and spot swatches), strokeColor?: as fillColor, anyColor?: as fillColor, fillType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\", strokeType?: \"any\"|\"none\"|\"solid\"|\"gradient\"|\"pattern\"|\"dashed\", strokeMin?: pt, strokeMax?: pt, strokeCap?: \"any\"|\"butt\"|\"round\"|\"square\", strokeJoin?: \"any\"|\"miter\"|\"round\"|\"bevel\", opacityMin?: 0..100, opacityMax?: 0..100, blendMode?: string, objectType?: \"any\"|\"path\"|\"openPath\"|\"closedPath\"|\"strayPoint\"|\"compound\"|\"group\"|\"clippingMask\"|\"text\"|\"image\"|\"symbol\"|\"blend\"|\"envelope\", minPoints?: n, maxPoints?: n, fontFamily?: string (the whole name, in any letter case), fontStyle?: as fontFamily, fontSizeMin?: pt, fontSizeMax?: pt, graphicStyle?: as fontFamily, overprint?: \"any\"|\"fill\"|\"stroke\"|\"either\"|\"none\", blendSteps?: n, symbol?: as fontFamily, image?: string, name?: string, note?: string, caseSensitive?: false, wholeWord?: false, replaceFillColor?: color|\"none\"|{swatch, tint?: 0..100} (a direct RGB color is stored as CMYK in a CMYK document. A swatch keeps its color and link. Tint applies only to global and spot swatches), replaceStrokeColor?: as replaceFillColor, replaceColor?: as replaceFillColor, colorTarget?: \"both\"|\"fill\"|\"stroke\" (default: the paints that match the color filters, both without one), replaceStrokeWidth?: pt (0..1000), replaceStrokeCap?: \"butt\"|\"round\"|\"square\", replaceStrokeJoin?: \"miter\"|\"round\"|\"bevel\", replaceOpacity?: 0..100, replaceBlendMode?: string, replaceFontFamily?: string, replaceFontStyle?: string, replaceFontSize?: pt (0.1..1296), replaceBlendSteps?: n (1..1000), simplifyTolerance?: pt (0.0001..10000), rotateDeg?: number, scaleX?: percent (> 0), scaleY?: percent (> 0), replaceName?: string, replaceNote?: string, remove?: \"none\"|\"objects\"|\"invisible\"|\"fill\"|\"stroke\"|\"effects\"|\"overprint\" (default \"none\"; \"objects\" and \"invisible\" take no replacement; \"invisible\" keeps the keys of a blend whose steps can show)} change the matches in one undo step; of type, only the runs that match take new paints, strokes and fonts. A specific objectType lets a replacement add a missing fill or stroke to an object that can carry an appearance. → {count, changed, notChanged: {locked, hidden}, notRemoved?: [{id, reason}], notTransformed?: [{id, reason}]}",
             has_doc,
             replace
         ),
@@ -551,17 +552,48 @@ fn has_painted_ancestor(doc: &Document, n: &Node) -> bool {
     false
 }
 
-fn is_effectively_invisible(doc: &Document, n: &Node) -> bool {
+/// Whether removing `n` leaves the artwork as it looks. `blends` is that of [`makes_visible_steps`].
+fn is_effectively_invisible(doc: &Document, n: &Node, blends: &mut HashMap<NodeId, bool>) -> bool {
     if is_active_clip_geometry(doc, n) {
         return false;
     }
-    if n.opacity <= 0.0 {
-        return true;
-    }
-    match &n.kind {
+    let shows_nothing = match &n.kind {
+        _ if n.opacity <= 0.0 => true,
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => !node_has_visible_paint_or_effects(n) && !has_painted_ancestor(doc, n),
         _ => false,
+    };
+    shows_nothing && !makes_visible_steps(doc, n, blends)
+}
+
+/// Whether `n` is a key, or a part of one, of a blend whose steps can show ([`steps_can_show`]). `blends` keeps the
+/// answers for the blends looked at.
+fn makes_visible_steps(doc: &Document, n: &Node, blends: &mut HashMap<NodeId, bool>) -> bool {
+    let mut cur = n.id;
+    while let Some(parent) = doc.parent_of(cur).and_then(|id| doc.node(id)) {
+        if matches!(parent.kind, NodeKind::Blend { .. }) && *blends.entry(parent.id).or_insert_with(|| steps_can_show(doc, parent)) {
+            return true;
+        }
+        cur = parent.id;
     }
+    false
+}
+
+/// Whether `blend` can draw steps, now or once one of more than two keys is gone. A step mixes the opacity and the paints
+/// of two keys, so it can show beside a key that does not.
+fn steps_can_show(doc: &Document, blend: &Node) -> bool {
+    fn holds_paint(n: &Node) -> bool {
+        node_has_visible_paint_or_effects(n)
+            || match n.children() {
+                Some(children) => children.iter().any(|child| holds_paint(child)),
+                None => !matches!(n.kind, NodeKind::Path { .. }),
+            }
+    }
+
+    let NodeKind::Blend { children: keys, spec } = &blend.kind else { return false };
+    blend.opacity > 0.0
+        && keys.iter().any(|key| key.opacity > 0.0)
+        && (holds_paint(blend) || has_painted_ancestor(doc, blend))
+        && (keys.len() > 2 || blend_steps(keys, spec).iter().any(|steps| *steps > 0))
 }
 
 /// What locks art besides a lock on what holds it.
@@ -1094,18 +1126,14 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
     let existing = &st.selection.objects;
     let mut left_out = json!({ "locked": 0, "hidden": 0 });
     let next: Vec<NodeId> = match mode {
-        SelectMode::Remove => {
-            let drop: HashSet<NodeId> = found.iter().map(|hit| hit.id).collect();
-            existing.iter().copied().filter(|id| !drop.contains(id)).collect()
-        }
+        SelectMode::Remove => without_found(&st.doc, &st.selection, &found),
         SelectMode::Intersect => {
-            let keep: HashSet<NodeId> = found.iter().map(|hit| hit.id).collect();
-            existing.iter().copied().filter(|id| keep.contains(id)).collect()
+            let (kept, unselected) = found_in_selection(&st.doc, existing, &found);
+            left_out = not_selected(unselected);
+            kept
         }
         SelectMode::Preview | SelectMode::Replace | SelectMode::Add => {
-            let locked = found.iter().filter(|hit| hit.locked).count();
-            let hidden = found.iter().filter(|hit| hit.hidden && !hit.locked).count();
-            left_out = json!({ "locked": locked, "hidden": hidden });
+            left_out = not_selected(&found);
             let kept: &[NodeId] = if mode == SelectMode::Add { existing } else { &[] };
             let free = found.iter().filter(|hit| !hit.locked && !hit.hidden).map(|hit| hit.id);
             outermost(&st.doc, kept.iter().copied().chain(free))
@@ -1119,6 +1147,58 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
     s.journal_query();
     let committed: Vec<u64> = s.doc()?.selection.objects.iter().map(|id| id.0).collect();
     Ok(json!({ "count": committed.len(), "matched": count, "ids": committed, "notSelected": left_out }))
+}
+
+/// How many of `hits`, which a search leaves unselected, are locked, and how many of the others are hidden.
+fn not_selected<'a>(hits: impl IntoIterator<Item = &'a Hit>) -> Value {
+    let (mut locked, mut hidden) = (0, 0);
+    for hit in hits {
+        if hit.locked {
+            locked += 1;
+        } else if hit.hidden {
+            hidden += 1;
+        }
+    }
+    json!({ "locked": locked, "hidden": hidden })
+}
+
+/// The objects of `selection` without those `found`. A selected object that holds a match gives way to the other objects in
+/// it, as in `select.remove`, unless the match is locked or hidden.
+fn without_found(doc: &Document, selection: &Selection, found: &[Hit]) -> Vec<NodeId> {
+    let drop: HashSet<NodeId> = found.iter().map(|hit| hit.id).collect();
+    let mut rest = selection.clone();
+    rest.remove_all(drop.iter().copied());
+    let selected: HashSet<NodeId> = rest.objects.iter().copied().collect();
+    // A match inside another one that leaves the selection goes with it.
+    let inside = found.iter().filter(|hit| !hit.locked && !hit.hidden).map(|hit| hit.id).filter(|id| {
+        let around = doc.ancestry(*id).unwrap_or_default();
+        let mut holders = around.iter().filter(|a| *a != id).skip_while(|a| !selected.contains(a));
+        holders.next().is_some() && !holders.any(|a| drop.contains(a))
+    });
+    rest.expand_to_each(doc, inside);
+    rest.remove_all(drop);
+    rest.objects
+}
+
+/// The objects `found` that are among the objects `selected` or inside them, in the order of `selected`, and the locked and
+/// hidden matches inside them, which are left out.
+fn found_in_selection<'a>(doc: &Document, selected: &[NodeId], found: &'a [Hit]) -> (Vec<NodeId>, Vec<&'a Hit>) {
+    let holders: HashSet<NodeId> = selected.iter().copied().collect();
+    let mut inside: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut left_out = Vec::new();
+    for hit in found {
+        if holders.contains(&hit.id) {
+            inside.entry(hit.id).or_default().push(hit.id);
+        } else if let Some(holder) = doc.ancestry(hit.id).into_iter().flatten().find(|a| holders.contains(a)) {
+            if hit.locked || hit.hidden {
+                left_out.push(hit);
+            } else {
+                inside.entry(holder).or_default().push(hit.id);
+            }
+        }
+    }
+    let kept = selected.iter().filter_map(|id| inside.remove(id)).flatten();
+    (outermost(doc, kept), left_out)
 }
 
 /// The stroke width of `n` as [`matching_art`] compares it: of type, the width that the stroke of its first run is drawn
@@ -1404,18 +1484,17 @@ fn apply_path_changes(n: &mut Node, spec: &ReplaceSpec) {
     }
 }
 
-fn apply_transform(n: &mut Node, spec: &ReplaceSpec) {
-    if !spec.has_transform() {
-        return;
-    }
+/// Turns and scales `n` as `spec` says about the center of its box, in which symbol instances have the size of their art in
+/// `symbols`.
+fn apply_transform(n: &mut Node, spec: &ReplaceSpec, symbols: &SymbolBoxes) {
     let rot = spec.rotate_deg.unwrap_or(0.0);
     let sx = spec.scale_x.map_or(1.0, |v| v / 100.0);
     let sy = spec.scale_y.map_or(1.0, |v| v / 100.0);
-    if let Some(bounds) = n.geometric_bounds() {
+    if let Some(bounds) = n.geometric_bounds_with(symbols) {
         let c = bounds.center();
         let v = Vec2::new(c.x, c.y);
         let xf = Affine::translate(v) * craft_geom::rotate_deg(rot) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-v);
-        n.transform(xf, Scaling::default());
+        n.transform(xf, Scaling::default().for_edit());
     }
 }
 
@@ -1513,9 +1592,10 @@ fn drop_refitted_points(old: &Document, new: &Document, sel: &mut Selection, ids
 fn remove_hits(orig: &Document, doc: &mut Document, found: &[Hit], spec: &ReplaceSpec, locks: &Locks) -> Result<(usize, Vec<Value>)> {
     let mut gone: Vec<NodeId> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
+    let mut blends = HashMap::new();
     for hit in found {
         let Some(n) = orig.node(hit.id) else { continue };
-        if spec.remove == RemoveAction::Invisible && !is_effectively_invisible(orig, n) {
+        if spec.remove == RemoveAction::Invisible && !is_effectively_invisible(orig, n, &mut blends) {
             continue;
         }
         if has_protected_descendant(n, locks) {
@@ -1613,9 +1693,12 @@ fn change_hits(orig: &Document, doc: &mut Document, found: &[Hit], change: &Chan
     let mut changed = Vec::new();
     keeping_series_paint(doc, &ids, |doc| {
         // Everything turns and scales first, so new stroke widths and type sizes are those shown afterward.
-        for id in moving.iter().filter(|id| !has_matched_ancestor(orig, **id, &moving)) {
-            if let Some(node) = doc.node_mut(*id) {
-                apply_transform(node, change.spec);
+        if !moving.is_empty() {
+            let symbols = orig.symbol_boxes();
+            for id in moving.iter().filter(|id| !has_matched_ancestor(orig, **id, &moving)) {
+                if let Some(node) = doc.node_mut(*id) {
+                    apply_transform(node, change.spec, &symbols);
+                }
             }
         }
         for hit in found {
@@ -2309,6 +2392,170 @@ mod tests {
         assert_eq!((&r["matched"], &r["ids"]), (&json!(3), &json!([group])));
         let r = run(&mut s, "art.find", json!({"fillColor": "#ff0000", "mode": "add"}));
         assert_eq!(r["ids"], json!([group]));
+    }
+
+    /// Remove takes the matching members out of a selected group and keeps the others, and Intersect keeps the matching
+    /// ones. A group without a match stays whole in Remove and leaves the selection in Intersect.
+    #[test]
+    fn remove_and_intersect_reach_the_members_of_a_selected_group() {
+        let mut s = new_doc();
+        let [a, b, c] = [(10.0, "#ff0000"), (60.0, "#0000ff"), (110.0, "#ff0000")].map(|(x, fill)| rect(&mut s, x, fill, "none", 0.0));
+        let group = run(&mut s, "object.group", json!({"ids": [a, b]}))["id"].as_u64().unwrap();
+        let mut refined = |selected: &[u64], mut query: Value, mode: &str| {
+            run(&mut s, "select.set", json!({"ids": selected}));
+            query["mode"] = json!(mode);
+            run(&mut s, "art.find", query)["ids"].clone()
+        };
+        let red = || json!({"fillColor": "#ff0000"});
+        assert_eq!(refined(&[group, c], red(), "remove"), json!([b]));
+        assert_eq!(refined(&[group, c], red(), "intersect"), json!([a, c]));
+        assert_eq!(refined(&[c, group], red(), "intersect"), json!([c, a]));
+        let green = || json!({"fillColor": "#00ff00"});
+        assert_eq!(refined(&[group], green(), "remove"), json!([group]));
+        assert_eq!(refined(&[group], green(), "intersect"), json!([]));
+        // The group matches too, so it leaves or stays whole.
+        assert_eq!(refined(&[group, c], json!({}), "remove"), json!([]));
+        assert_eq!(refined(&[group, c], json!({}), "intersect"), json!([group, c]));
+    }
+
+    /// A match that holds another one leaves a selected group whole, with the members that do not match.
+    #[test]
+    fn remove_takes_a_matching_inner_group_out_whole() {
+        let mut s = new_doc();
+        let [a, b, c] = [10.0, 60.0, 110.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        let inner = run(&mut s, "object.group", json!({"ids": [a, b]}))["id"].as_u64().unwrap();
+        run(&mut s, "object.setProps", json!({"ids": [inner, a], "name": "Badge"}));
+        let outer = run(&mut s, "object.group", json!({"ids": [inner, c]}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [outer]}));
+        let r = run(&mut s, "art.find", json!({"name": "Badge", "mode": "remove"}));
+        assert_eq!((&r["matched"], &r["ids"]), (&json!(2), &json!([c])));
+    }
+
+    /// A locked or hidden member of a selected group is not selected on its own, and the group that holds it stays whole.
+    #[test]
+    fn remove_and_intersect_leave_locked_and_hidden_members_alone() {
+        for (props, params, left_out) in [
+            (json!({"locked": true}), json!({"lockedLayers": true}), json!({"locked": 1, "hidden": 0})),
+            (json!({"visible": false}), json!({"hiddenLayers": true}), json!({"locked": 0, "hidden": 1})),
+        ] {
+            let mut s = new_doc();
+            let [a, b] = [(10.0, "#ff0000"), (60.0, "#0000ff")].map(|(x, fill)| rect(&mut s, x, fill, "none", 0.0));
+            let group = run(&mut s, "object.group", json!({"ids": [a, b]}))["id"].as_u64().unwrap();
+            let mut set = props.clone();
+            set["ids"] = json!([a]);
+            run(&mut s, "object.setProps", set);
+            run(&mut s, "select.set", json!({"ids": [group]}));
+            let mut query = params.clone();
+            query["fillColor"] = json!("#ff0000");
+            query["mode"] = json!("remove");
+            let r = run(&mut s, "art.find", query.clone());
+            assert_eq!((&r["matched"], &r["ids"]), (&json!(1), &json!([group])), "{props}");
+            query["mode"] = json!("intersect");
+            let r = run(&mut s, "art.find", query);
+            assert_eq!((&r["ids"], &r["notSelected"]), (&json!([]), &left_out), "{props}");
+        }
+    }
+
+    /// While guides are locked, a guide in a selected group that is the only match does not break the group up.
+    #[test]
+    fn remove_keeps_a_group_whole_when_only_a_locked_guide_matches() {
+        let mut s = new_doc();
+        let [guide, b] = [(10.0, "#ff0000"), (60.0, "#0000ff")].map(|(x, fill)| rect(&mut s, x, fill, "none", 0.0));
+        let group = run(&mut s, "object.group", json!({"ids": [guide, b]}))["id"].as_u64().unwrap();
+        s.edit("Guide", |d, _| {
+            let NodeKind::Path { guide, .. } = &mut d.node_mut(NodeId(guide)).unwrap().kind else { panic!("not a path") };
+            *guide = true;
+            Ok(())
+        })
+        .unwrap();
+        s.menu.guides_locked = true;
+        run(&mut s, "select.set", json!({"ids": [group]}));
+        let r = run(&mut s, "art.find", json!({"fillColor": "#ff0000", "lockedLayers": true, "mode": "remove"}));
+        assert_eq!((&r["matched"], &r["ids"]), (&json!(1), &json!([group])));
+    }
+
+    /// An invisible key goes when the two keys of its blend are too close together for a step.
+    #[test]
+    fn an_invisible_key_of_a_blend_without_steps_goes() {
+        let mut s = new_doc();
+        let ids = [10.0, 100.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        run(&mut s, "transparency.set", json!({"ids": [ids[0]], "opacity": 0}));
+        let blend = run(&mut s, "object.blend.make", json!({"ids": ids}))["id"].as_u64().unwrap();
+        s.edit("Blend Spacing", |d, _| {
+            let NodeKind::Blend { spec, .. } = &mut d.node_mut(NodeId(blend)).unwrap().kind else { panic!("not a blend") };
+            spec.spacing = vectorcraft_doc::BlendSpacing::Distance(1000.0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(run(&mut s, "art.replace", json!({"remove": "invisible"}))["changed"], json!(1));
+    }
+
+    /// Invisible art that is a key of a blend, or a part of one, stays while the steps of the blend can show.
+    #[test]
+    fn invisible_keys_stay_while_the_steps_of_their_blend_show() {
+        // The opacity of each key, whether it has a fill, and how many keys go.
+        for (keys, gone) in [
+            ([(0, true), (100, true)], 0),
+            ([(100, false), (100, true)], 0),
+            ([(0, true), (100, false)], 0),
+            ([(0, true), (0, true)], 2),
+            ([(100, false), (100, false)], 2),
+        ] {
+            let mut s = new_doc();
+            let ids = [10.0, 100.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+            for (id, (opacity, filled)) in ids.into_iter().zip(keys) {
+                run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
+                if !filled {
+                    run(&mut s, "paint.setFill", json!({"ids": [id], "none": true}));
+                }
+            }
+            run(&mut s, "object.blend.make", json!({"ids": ids}));
+            let r = run(&mut s, "art.replace", json!({"objectType": "path", "remove": "invisible"}));
+            assert_eq!(r["changed"], json!(gone), "{keys:?}");
+        }
+
+        let mut s = new_doc();
+        let [bare, a, b] = [10.0, 60.0, 200.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
+        run(&mut s, "paint.setFill", json!({"ids": [bare], "none": true}));
+        let key = run(&mut s, "object.group", json!({"ids": [bare, a]}))["id"].as_u64().unwrap();
+        run(&mut s, "object.blend.make", json!({"ids": [key, b]}));
+        assert_eq!(run(&mut s, "art.replace", json!({"remove": "invisible"}))["changed"], json!(0));
+    }
+
+    /// A symbol instance, and a group that holds one, scale about the center of the symbol's art, also when the art is not
+    /// centered in the symbol.
+    #[test]
+    fn a_symbol_instance_scales_about_the_center_of_its_art() {
+        for grouped in [false, true] {
+            let mut s = new_doc();
+            let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
+            let mut id = run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [art]}))["id"].as_u64().unwrap();
+            s.edit("Move Symbol Art", |d, _| {
+                let symbol = d.symbols.iter_mut().find(|symbol| symbol.name == "Mark").unwrap();
+                std::sync::Arc::make_mut(&mut symbol.art).transform(Affine::translate((20.0, 0.0)), false);
+                Ok(())
+            })
+            .unwrap();
+            if grouped {
+                id = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+            }
+            let bounds = |s: &Session| {
+                let doc = &s.doc().unwrap().doc;
+                node(s, id).geometric_bounds_with(&doc.symbol_boxes()).unwrap()
+            };
+            let before = bounds(&s);
+            let kind = if grouped { "group" } else { "symbol" };
+            assert_eq!(run(&mut s, "art.replace", json!({"objectType": kind, "scaleX": 200}))["changed"], json!(1));
+            let after = bounds(&s);
+            for (got, want) in [
+                (after.x0, before.x0 - before.width() / 2.0),
+                (after.x1, before.x1 + before.width() / 2.0),
+                (after.y0, before.y0),
+                (after.y1, before.y1),
+            ] {
+                assert!((got - want).abs() < 1e-6, "{kind}: {before:?} became {after:?}");
+            }
+        }
     }
 
     /// The names of fonts, graphic styles and symbols are compared whole, in any letter case.

@@ -34,7 +34,10 @@ use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_p
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
 use super::edit::{editable_roots, not_editable, selected_roots};
-use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, given, has_doc, has_selection,
+    is_reading_saved_step,
+};
 
 /// The id of the Objects on Path tool.
 pub const TOOL: &str = "objectsOnPath";
@@ -55,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Objects on Path Options",
             [],
             None,
-            "{ids?: Objects on Path groups or objects in them (default: the selection), pivot?: 0-8 (the reference point of each object that attaches to the path, row by row from the top left; 4: the center), rotate?: degrees counter-clockwise from upright on the path, spacing?: points along the path from each object's attachment point to the next one's (0 or more, kept to what the path has room for; or \"auto\", the default: spread evenly with the last object at the end of an open path), start?: points along the path from its first anchor to the first object's attachment point (default 0)} set how the objects of the groups attach and are spaced → {ids}",
+            "{ids?: Objects on Path groups or objects in them (default: the selection), pivot?: 0-8 (the reference point of each object that attaches to the path, row by row from the top left; 4: the center), rotate?: degrees counter-clockwise from upright on the path, spacing?: points along the path from each object's attachment point to the next one's (0 or more, kept to what the path has room for; or \"auto\": spread evenly with the last object at the end of an open path), start?: points along the path from its first anchor to the first object's attachment point} set how the objects of the groups attach and are spaced; an omitted option keeps each group's own value (\"auto\" and 0 in a new group) → {ids}",
             has_objects_on_path,
             options
         ),
@@ -104,10 +107,11 @@ pub fn specs() -> Vec<CommandSpec> {
 /// object in one.
 pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }
@@ -123,7 +127,7 @@ fn selected_groups(s: &Session) -> Vec<NodeId> {
 
 /// The groups a command acts on: those of `ids` when given, otherwise those of the selection.
 fn target_groups(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
-    if p.get("ids").is_none_or(Value::is_null) {
+    if given(p, "ids").is_none() {
         return Ok(selected_groups(s));
     }
     let ids = checked_ids_param(s, p, "ids", cmd)?;
@@ -147,18 +151,15 @@ fn group_around(d: &Document, id: NodeId) -> Option<NodeId> {
 
 // ---------- Attach ----------
 
-/// `pivot` and `rotate` from `p`, each checked.
-fn pivot_rotate(p: &Value, cmd: &str, pivot: u8, rotate: f64) -> Result<(u8, f64)> {
+/// `pivot` and `rotate` from `p`, each checked, and `None` for one that is not given.
+fn pivot_rotate(p: &Value, cmd: &str) -> Result<(Option<u8>, Option<f64>)> {
     check_numbers(p, &["pivot", "rotate"], cmd)?;
-    let pivot = match p.get("pivot").filter(|v| !v.is_null()) {
-        None => pivot,
-        Some(v) => v.as_u64().filter(|n| *n <= 8).map(|n| n as u8).ok_or_else(|| bad(cmd, "`pivot` must be a whole number from 0 to 8"))?,
-    };
-    let rotate = match p.get("rotate").and_then(Value::as_f64) {
-        None => rotate,
-        Some(r) if r.is_finite() => r,
-        Some(_) => return Err(bad(cmd, "`rotate` must be a finite number")),
-    };
+    let whole = |v: &Value| v.as_u64().filter(|n| *n <= 8).map(|n| n as u8).ok_or_else(|| bad(cmd, "`pivot` must be a whole number from 0 to 8"));
+    let pivot = given(p, "pivot").map(whole).transpose()?;
+    let rotate = p.get("rotate").and_then(Value::as_f64);
+    if rotate.is_some_and(|r| !r.is_finite()) {
+        return Err(bad(cmd, "`rotate` must be a finite number"));
+    }
     Ok((pivot, rotate))
 }
 
@@ -231,7 +232,12 @@ fn object_refused(d: &Document, n: &Node) -> Option<&'static str> {
 
 fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.objectsOnPath.attach";
-    let Some(path) = p.get("path").filter(|v| !v.is_null()) else {
+    let Some(path) = given(p, "path") else {
+        // The other params are unused, so a saved step plays whatever it holds.
+        if !is_reading_saved_step() {
+            pivot_rotate(p, C)?;
+            given(p, "ids").map(|_| checked_ids_param(s, p, "ids", C)).transpose()?;
+        }
         let view = s.last_view;
         s.select_tool(TOOL, view)?;
         return Ok(json!({ "tool": TOOL }));
@@ -241,7 +247,8 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = s.tool_options_of(TOOL);
     let tool_pivot = saved.get("pivot").and_then(Value::as_u64).filter(|n| *n <= 8).map_or(CENTER, |n| n as u8);
     let tool_rotate = saved.get("rotate").and_then(Value::as_f64).filter(|r| r.is_finite()).map_or(0.0, |r| r.clamp(-360.0, 360.0));
-    let (pivot, rotate) = pivot_rotate(p, C, tool_pivot, tool_rotate)?;
+    let (pivot, rotate) = pivot_rotate(p, C)?;
+    let (pivot, rotate) = (pivot.unwrap_or(tool_pivot), rotate.unwrap_or(tool_rotate));
     let roots = match p.get("ids") {
         Some(_) => editable_roots(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?, C)?,
         None => selected_roots(s)?,
@@ -296,36 +303,38 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------- Options ----------
 
 /// `spacing` and `start` from `p`, each checked: `spacing` takes points (0 or more) or `"auto"`
-/// (`None`), and `start` points along the path.
-fn spacing_start(p: &Value, cmd: &str, spacing: Option<f64>, start: f64) -> Result<(Option<f64>, f64)> {
-    let spacing = match p.get("spacing").filter(|v| !v.is_null()) {
-        None => spacing,
-        Some(Value::String(a)) if a == "auto" => None,
-        Some(v) => Some(
-            v.as_f64()
-                .filter(|g| g.is_finite() && *g >= 0.0)
-                .ok_or_else(|| bad(cmd, "`spacing` must be a number of points, 0 or more, or \"auto\""))?,
-        ),
+/// (`Some(None)`), and `start` points along the path. `None` for one that is not given ([`given`]).
+fn spacing_start(p: &Value, cmd: &str) -> Result<(Option<Option<f64>>, Option<f64>)> {
+    let spacing = match given(p, "spacing") {
+        None => None,
+        Some(Value::String(a)) if a == "auto" => Some(None),
+        Some(v) => {
+            let points = v.as_f64().filter(|g| g.is_finite() && *g >= 0.0);
+            Some(Some(points.ok_or_else(|| bad(cmd, "`spacing` must be a number of points, 0 or more, or \"auto\""))?))
+        }
     };
-    let start = match p.get("start").filter(|v| !v.is_null()) {
-        None => start,
-        Some(v) => v.as_f64().filter(|s| s.is_finite()).ok_or_else(|| bad(cmd, "`start` must be a finite number"))?,
-    };
+    let finite = |v: &Value| v.as_f64().filter(|s| s.is_finite()).ok_or_else(|| bad(cmd, "`start` must be a finite number"));
+    let start = given(p, "start").map(finite).transpose()?;
     Ok((spacing, start))
 }
 
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.objectsOnPath.options";
     let groups = target_groups(s, p, C)?;
-    pivot_rotate(p, C, CENTER, 0.0)?;
-    spacing_start(p, C, None, 0.0)?;
+    // Read before the edit, which ends typing in progress.
+    let (pivot, rotate) = pivot_rotate(p, C)?;
+    let (spacing, start) = spacing_start(p, C)?;
     s.edit("Objects on Path Options", |d, _| {
         for g in &groups {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
             let Some(rec) = n.extras().objects_on_path.as_deref().cloned() else { continue };
-            let (pivot, rotate) = pivot_rotate(p, C, rec.pivot, rec.rotate)?;
-            let (spacing, start) = spacing_start(p, C, rec.spacing, rec.start)?;
-            n.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath { pivot, rotate, spacing, start, ..rec }));
+            n.extras_mut().objects_on_path = Some(Box::new(ObjectsOnPath {
+                pivot: pivot.unwrap_or(rec.pivot),
+                rotate: rotate.unwrap_or(rec.rotate),
+                spacing: spacing.unwrap_or(rec.spacing),
+                start: start.unwrap_or(rec.start),
+                ..rec
+            }));
         }
         Ok(())
     })?;
@@ -369,7 +378,7 @@ fn move_member(s: &mut Session, p: &Value) -> Result<Value> {
     if target_group != g {
         return Err(bad(C, "`target` must be an object of the same Objects on Path group as `member`"));
     }
-    if let Some(v) = p.get("group").filter(|v| !v.is_null())
+    if let Some(v) = given(p, "group")
         && checked_id(s, v, C)? != g
     {
         return Err(bad(C, "`group` must be the Objects on Path group of `member` and `target`"));
@@ -411,7 +420,7 @@ fn chosen_member(s: &Session) -> Option<NodeId> {
 fn detach(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.objectsOnPath.detach";
     const CHOOSE: &str = "choose the object to detach with its Select/Move widget";
-    let (g, member) = if p.get("member").is_none_or(Value::is_null) {
+    let (g, member) = if given(p, "member").is_none() {
         let chosen = chosen_member(s).ok_or_else(|| bad(C, CHOOSE))?;
         let found = member_param(s, &json!({ "member": chosen.0 }), "member", C)?;
         if s.active().is_none_or(|st| st.selection.objects[..] != [found.0]) {

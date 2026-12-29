@@ -51,6 +51,35 @@ fn show_and_hide_change_the_view_without_an_undo_step() {
     assert_eq!(undo_steps(&s), before);
 }
 
+/// A grid that can't be read stays stored: the methods that need it throw its cause. A preset replaces it
+/// in one undo step.
+#[test]
+fn a_grid_that_cannot_be_read_is_an_error_until_a_preset_replaces_it() {
+    use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid};
+
+    let mut s = doc();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut stored = serde_json::to_value(PerspectiveGrid::current(d)).unwrap();
+    stored["plane"] = json!("ceiling");
+    d.unknown.insert(persp::DOC_KEY.into(), stored.clone());
+    let before = undo_steps(&s);
+    for call in [
+        "showPerspectiveGrid()",
+        "hidePerspectiveGrid()",
+        "getPerspectiveActivePlane()",
+        "setActivePlane(PerspectiveGridPlaneType.GRIDLEFTPLANETYPE)",
+        "pageItems[0].bringInPerspective(20, -20, PerspectiveGridPlaneType.GRIDLEFTPLANETYPE)",
+    ] {
+        let error = failure(&mut s, &format!("app.activeDocument.{call};"));
+        assert!(error.contains("ceiling"), "{call}: {error}");
+        assert_eq!(s.active().unwrap().doc.unknown[persp::DOC_KEY], stored, "{call}");
+    }
+    assert_eq!(undo_steps(&s), before);
+    run(&mut s, "app.activeDocument.selectPerspectivePreset(PerspectiveGridType.OnePointPerspectiveGridType, '[1P-Normal View]');").unwrap();
+    assert_eq!((undo_steps(&s), grid(&mut s)["kind"].clone()), (before + 1, json!(1)));
+}
+
 #[test]
 fn grid_view_migrates_legacy_attachments_without_an_undo_step() {
     use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};

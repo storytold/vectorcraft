@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -359,6 +359,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// Whether a selected object shows an outline for Live Paint: the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<LivePaintOutlineCache>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
@@ -632,6 +634,10 @@ pub struct PrintTilingInputs {
     pub(crate) placed_reads: Vec<u64>,
 }
 
+/// [`CanvasCache::live_paint_outline`]: whether a selected object shows an outline, for (document uid,
+/// revision, plug-ins, type layout inputs).
+pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
+
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).
 pub type ShapeAngleCache = ((u64, u64, std::mem::Discriminant<vectorcraft_doc::LiveShape>), Option<f64>);
@@ -720,6 +726,9 @@ pub struct CacheKey {
     /// General › Show Clipped Art in Isolation Mode, while something is isolated
     /// ([`vectorcraft_render::RenderOptions::clipped_art_in_isolation`]).
     pub clipped_art: bool,
+    /// Tenths of a percent (`0..=1000`) for non-isolated artwork opacity in isolation mode
+    /// ([`vectorcraft_render::RenderOptions::isolation_dim`]).
+    pub isolation_dim: u16,
     /// Appearance of Black › On Screen › Display All Blacks as Rich Black
     /// ([`vectorcraft_render::RenderOptions::rich_black`]).
     pub rich_black: bool,

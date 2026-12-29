@@ -41,7 +41,7 @@ use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId,
 use super::clipboard::resources::Imported;
 use super::fileio::{Left, WriteFailed};
 use super::textstyles::StyleAttrs;
-use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, optional_point, str_param};
 use crate::history::Holds;
 use crate::{Clipboard, DocState};
 
@@ -1364,7 +1364,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Library",
             [],
             None,
-            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects, stacked as in the document whatever the order of `ids` (an object inside a group that is listed too stays in the group), with every resource they use; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not kept, and `warning` names those it had: add it as a graphic to keep them (the flow needs the wrap objects it flows around too; a wrap object from another top-level layer can change it when it keeps its text wrap options as the graphic is placed, and so can a clipping path without the clip group or layer it clips); type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (what a text item does not keep of its object)}",
+            "{library?: id or name (default: the current library, made when there is none), kind: graphic|text|fillColor|strokeColor|fillGradient|strokeGradient|fillPattern|strokePattern|charStyle|paraStyle|colorTheme, ids?: objects (default: the selection), name?: string (trimmed; an item's name is cut to 256 characters, and one that another item of its kind has gets a number: use the `name` in the reply), colorGroup?: name (colorTheme, required: the document's color group to add), color?: colour (a colour to add, instead of the selection's; #rrggbbaa and #rgba are refused), swatch?: a gradient or pattern swatch of the document (fillGradient…strokePattern: added instead of the selection's paint; with `color`, the swatch it is: the item takes its name, and a spot swatch is kept as a spot colour), tint?: 0..100 (with `color` and a spot `swatch`: its %), group?: name, before?: item | after?: item (an item of the same kind)} add an item from the selection: graphic: a copy of the objects, stacked as in the document whatever the order of `ids` (an object inside a group that is listed too stays in the group), with every resource they use, an error when the copies of an opacity mask they share would hold more than 250,000 objects; text: one type object of `ids` or the selection (several frames: all of one threaded text, whose whole text it takes in its first frame's shape), or without `ids` the characters the Type tool has selected, as point type (at a caret, or with all its characters selected: the whole object, in its own shape), with its character and paragraph attributes and styles and the resources its characters use, named after its object, else after its first line that shows something (its first 32 characters), else \"Text\"; effects and an appearance of the object itself (its opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, a type path's paint), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not kept, and `warning` names those it had: add it as a graphic to keep them (the flow needs the wrap objects it flows around too; a wrap object from another top-level layer can change it when it keeps its text wrap options as the graphic is placed, and so can a clipping path without the clip group or layer it clips); type without characters is refused; fillColor/strokeColor: the first selected object's solid fill/stroke colour (else the default fill/stroke), a colour linked to a spot swatch kept as a spot colour (the swatch's name, its colour and the tint), named after its swatch, else by its values (hex for RGB, else \"C=10 M=20 Y=30 K=0\", \"Gray K=40\" or \"L=52 a=70 b=-30\"); fillGradient/strokeGradient: the first selected object's fill/stroke gradient (else the default's), without its placement or swatch links, named after its swatch, else \"Gradient\"; fillPattern/strokePattern: the first selected object's fill/stroke pattern (else the default's) with the resources its art uses, named after it; charStyle/paraStyle: the selected text's character/paragraph attributes (the Type tool's range, else the first selected text object), with the patterns its characters are painted with and the resources their art uses; colorTheme: the colors of color group `colorGroup`, named after it, each with its swatch's name and its own color model, a spot swatch and a tint of one kept as a spot color, a tint of Registration with `spot` \"[Registration]\" (a group with no color or more than 5 is refused). A new item goes into `group` (default: none) and, with `before` or `after`, just before or after that item in the order its kind is shown in, as dropping it among the Libraries panel's items does; an item the library already has (same kind and contents) isn't added again, nor moved → {library, kind, name, id?: graphic id, existing: bool, group?: name or null (a new item's), warning?: text (what a text item does not keep of its object)}",
             has_doc,
             add
         ),
@@ -1590,7 +1590,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_NAME).to_string();
+    let name = super::trimmed_param(p, "name", "library.create")?.unwrap_or(DEFAULT_NAME).to_string();
     let id = s.libraries.create(&name)?;
     Ok(json!({ "id": id, "name": name }))
 }
@@ -1624,7 +1624,7 @@ fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.add";
     let kind = Kind::of(p, C)?;
-    let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let given = super::trimmed_param(p, "name", C)?.map(str::to_string);
     // Read what is added before a library is made for it, so a failure makes none. A `swatch` that is
     // neither a string nor null is an error for every kind.
     let swatch = super::paint::swatch_name(p, C)?;
@@ -1912,8 +1912,10 @@ struct StoredArt {
 /// The art of `clip`, from a document in `mode`, as a library keeps it. Hidden art, guides, template
 /// layers in a symbol's art and instances of symbols that draw nothing are kept without adding to
 /// the size. Art that draws nothing is the error `nothing`. `from` is the top-level layer of each
-/// object, for [`layers::keep_layers_apart`].
+/// object, for [`layers::keep_layers_apart`]. The library keeps a copy of an opacity mask for each
+/// object that shares it, so too many of them are an error too ([`Clipboard::check_mask_copies`]).
 fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
+    clip.check_mask_copies(1)?;
     let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
     let mut doc = clip.document_in(mode);
     layers::keep_layers_apart(&mut doc, from);
@@ -1937,6 +1939,7 @@ fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str,
 
 /// Serializes library artwork as base64-encoded native document data.
 fn encode_art(doc: &Document, cmd: &str) -> Result<String> {
+    let doc = &*super::links::with_previews_apart(doc);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let bytes = vectorcraft_format::save_with(doc, &options).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(vectorcraft_format::base64_encode(&bytes))
@@ -2452,7 +2455,7 @@ fn numbered(base: &str, taken: impl Fn(&str) -> bool) -> String {
 /// The point `library.use` centers a graphic or text item on: `center`, else the center of the first
 /// artboard.
 fn place_center(s: &Session, p: &Value) -> Result<craft_geom::Point> {
-    Ok(match point_param(p, "center") {
+    Ok(match optional_point(p, "center", "library.use")? {
         Some(c) => c,
         None => s.doc()?.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default(),
     })
@@ -2486,7 +2489,7 @@ fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, 
 
 /// The `to` param of `library.use`: whether the item paints the stroke (default: the kind's).
 fn to_stroke(p: &Value, kind: Kind) -> Result<bool> {
-    match str_param(p, "to") {
+    match super::text_param(p, "to", "library.use")? {
         Some("fill") => Ok(false),
         Some("stroke") => Ok(true),
         Some(_) => Err(bad("library.use", "to must be fill or stroke")),
@@ -3030,11 +3033,13 @@ fn unlink_missing_swatches(doc: &vectorcraft_doc::Document, attrs: &mut Map<Stri
     }
 }
 
-/// `p`'s `name`, trimmed and clipped, else `default`.
-fn name_param(p: &Value, default: &str) -> String {
-    let mut name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(default).to_string();
-    clip(&mut name);
-    name
+/// The `name` that `p` gives command `cmd`, trimmed and clipped, or `None` when it is left out or blank.
+fn name_param(p: &Value, cmd: &str) -> Result<Option<String>> {
+    Ok(super::trimmed_param(p, "name", cmd)?.map(|name| {
+        let mut name = name.to_string();
+        clip(&mut name);
+        name
+    }))
 }
 
 /// `p`'s `group`.
@@ -3077,7 +3082,7 @@ fn item_or_items<'a>(p: &'a Value, cmd: &str) -> Result<Vec<(ItemKind, &'a str)>
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.createGroup";
     let id = library_id(s, p, C)?;
-    let base = name_param(p, "Group");
+    let base = name_param(p, C)?.unwrap_or_else(|| "Group".to_string());
     let wanted = items_param(p, C)?;
     let name = s.libraries.change(&id, |lib| {
         if lib.groups.len() >= MAX_GROUPS {
@@ -3098,10 +3103,7 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.renameGroup";
     let id = library_id(s, p, C)?;
     let group = group_param(p, C)?;
-    if str_param(p, "name").is_none_or(|n| n.trim().is_empty()) {
-        return Err(bad(C, "missing `name`"));
-    }
-    let name = name_param(p, "");
+    let name = name_param(p, C)?.ok_or_else(|| bad(C, "missing `name`"))?;
     s.libraries.change(&id, |lib| {
         let i = group_at(lib, group, C)?;
         if lib.group_position(&name).is_some_and(|j| j != i) {
@@ -3235,6 +3237,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.import";
+    let name = super::trimmed_param(p, "name", C)?;
     let too_big = || bad(C, library_read_refusal());
     let bytes: std::borrow::Cow<[u8]> = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => {
@@ -3264,7 +3267,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut lib: Library = serde_json::from_value(v).map_err(|e| not_library(e.to_string()))?;
     lib.sanitize();
-    let base = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(lib.name.trim()).to_string();
+    let base = name.unwrap_or(lib.name.trim()).to_string();
     let base = if base.is_empty() { "Library".to_string() } else { base };
     let taken = |n: &str| s.libraries.all().iter().any(|(_, l)| l.name.to_lowercase() == n.to_lowercase());
     let suffixes = std::iter::once(String::new()).chain((2..).map(|n| format!(" ({n})")));

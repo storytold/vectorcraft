@@ -600,10 +600,7 @@ fn update_selection(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn edit_saved(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "select.editSaved";
-    let edits = match p.get("edits").and_then(Value::as_array) {
-        Some(list) => list.as_slice(),
-        None => std::slice::from_ref(p),
-    };
+    let edits = super::list_param(p, "edits", C)?.unwrap_or(std::slice::from_ref(p));
     let before = s.doc()?.doc.saved_selections.clone();
     // Edits name the selections as they are now, so they don't depend on each other's order.
     let mut after: Vec<Option<SavedSelection>> = before.iter().cloned().map(Some).collect();
@@ -714,11 +711,12 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         let roots = if ids.is_some() { checked_ids_param(s, p, "ids", C)? } else { vec![] };
         let d = &s.doc()?.doc;
         let mut paths = vec![];
+        let mut seen = HashSet::new();
         let editable = d.editable();
         for r in roots {
             if let Some(n) = d.node(r) {
                 n.walk(&mut |c| {
-                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && !paths.contains(&c.id) {
+                    if matches!(c.kind, NodeKind::Path { guide: true, .. }) && editable(c.id) && seen.insert(c.id) {
                         paths.push(c.id);
                     }
                 });

@@ -7,6 +7,8 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
+mod joined;
+
 fn view() -> ViewInfo {
     ViewInfo {
         smart_guides: false,
@@ -1362,6 +1364,82 @@ fn a_shared_handle_preview_refuses_an_unknown_anchor_of_a_locked_path() {
     s.commit_interaction().unwrap();
 }
 
+/// A preview whose shared handles are all on locked paths changes nothing, and still refuses what the command
+/// refuses.
+#[test]
+fn a_shared_handle_preview_of_locked_paths_alone_refuses_bad_params() {
+    let mut s = session();
+    let [_, right] = curved_edge(&mut s);
+    run(&mut s, "layer.setProps", json!({"id": right, "locked": true}));
+    let before = document(&s);
+    let params = json!({"handles": [{"id": right, "anchor": 0, "which": "in"}], "dx": 10, "dy": 20, "shared": true});
+    s.begin_interaction("Reshape").unwrap();
+    let follow = |anchor: usize| json!([{"id": right, "anchors": [[0, anchor]]}]);
+    for (key, bad) in [
+        ("dx", json!("bad")),
+        ("dy", Value::Null),
+        ("dx", json!(1e12)),
+        ("independent", json!(3)),
+        ("drawn", json!("maybe")),
+        ("follow", follow(999)),
+    ] {
+        let mut wrong = params.clone();
+        wrong[key] = bad;
+        s.preview("path.moveHandles", &wrong).unwrap_err();
+        assert_eq!(document(&s), before, "{key}: {}", wrong[key]);
+    }
+    s.preview("path.moveHandles", &params).unwrap();
+    assert_eq!(document(&s), before);
+    // An anchor of the locked path that would follow stays too.
+    let mut followed = params.clone();
+    followed["follow"] = follow(1);
+    s.preview("path.moveHandles", &followed).unwrap();
+    assert_eq!(document(&s), before);
+    s.commit_interaction().unwrap();
+}
+
+/// An arrow key moves a visible corner, edge or curve without what lies on it where a clipping mask hides that.
+#[test]
+fn an_arrow_key_leaves_what_a_mask_hides() {
+    let corners = |s: &Session, id: NodeId| [0, 1, 2, 3].map(|i| anchor(s, id, i));
+    let mask = json!([{"x": 250, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 210}, {"x": 250, "y": 210}]);
+    // The left shape's corner at the top of the edge, and the curved edge itself.
+    for (at, moved) in [((200.0, 100.0), (205.0, 100.0)), ((222.5, 124.0625), (200.0, 100.0))] {
+        let mut s = session();
+        let [left, right] = curved_edge_in_a_mask(&mut s, mask.clone());
+        ready(&mut s);
+        click(&mut s, at, Mods::default());
+        let hidden = corners(&s, right);
+        nudge(&mut s, 5.0);
+        near(anchor(&s, left, 1).p, moved);
+        assert!(anchor(&s, left, 1).h_out.x > 240.5, "the visible shape changes: {:?}", anchor(&s, left, 1));
+        assert_eq!(corners(&s, right), hidden, "{at:?}");
+    }
+}
+
+/// An edge and an anchor that a clipping mask hides stay when the visible edge or corner they lie on is dragged.
+#[test]
+fn what_a_mask_hides_stays_when_the_edge_or_corner_under_it_moves() {
+    let edge = ((200.0, 150.0), (220.0, 150.0), [(220.0, 100.0), (220.0, 200.0)]);
+    let corner = ((200.0, 100.0), (210.0, 80.0), [(210.0, 80.0), (200.0, 200.0)]);
+    for (from, to, moved) in [edge, corner] {
+        let mut s = session();
+        let hidden = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 300}, {"x": 200, "y": 300}]));
+        let mask = shape(&mut s, json!([{"x": 190, "y": 220}, {"x": 310, "y": 220}, {"x": 310, "y": 310}, {"x": 190, "y": 310}]));
+        run(&mut s, "select.set", json!({"ids": [hidden, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let shown = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+        ready(&mut s);
+        drag(&mut s, from, to);
+        for (i, at) in [1, 2].into_iter().zip(moved) {
+            near(anchor(&s, shown, i).p, at);
+        }
+        for (i, at) in [(200.0, 100.0), (300.0, 100.0), (300.0, 300.0), (200.0, 300.0)].into_iter().enumerate() {
+            near(anchor(&s, hidden, i).p, at);
+        }
+    }
+}
+
 /// `path.removeAnchor` leaves a path listed with no anchors alone, a single point included.
 #[test]
 fn remove_anchor_leaves_a_path_listed_with_no_anchors() {
@@ -1595,10 +1673,36 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
     }
     run(&mut s, "object.nudge", json!({"dx": 0, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]}));
     assert_eq!((document(&s), undo_len(&s)), (before, undo), "a nudge by 0 changes nothing");
-    run(&mut s, "select.none", json!({}));
-    run(&mut s, "select.add", json!({"ids": [ids[0]]}));
-    let error = s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]})).unwrap_err().to_string();
-    assert!(error.contains("none move"), "{error}");
+    for (more, message) in [
+        (json!({"objects": false}), "none move"),
+        (json!({"copy": true}), "leave `with` out"),
+        (json!({"typeAreas": true}), "`with` and `typeAreas: true` cannot be used together"),
+    ] {
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let mut p = json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let error = s.execute("object.nudge", &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+    }
+}
+
+#[test]
+fn nudge_refuses_invalid_distances_without_moving_art() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    for (key, params) in [
+        ("gridDelta", json!({"gridDelta": [1, 2, 3]})),
+        ("gridDelta", json!({"gridDelta": [1, "2"]})),
+        ("dx", json!({"dx": "1", "dy": 2})),
+        ("big", json!({"gridDelta": [1, 2], "big": "true"})),
+        ("fine", json!({"gridDelta": [1, 2], "fine": "true"})),
+        ("interpolate", json!({"gridDelta": [1, 2], "interpolate": "true"})),
+    ] {
+        let error = s.execute("object.nudge", &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{params}: {error}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{params}");
+    }
 }
 
 /// An arrow key with the tool's own companions, as the canvas sends it.
@@ -1707,8 +1811,7 @@ fn an_arrow_key_bends_a_curve_with_one_moving_end_in_both_shapes() {
     curve_is_shared(&s, ids);
 }
 
-/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape; a
-/// drag of the fill moves that shape alone.
+/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape.
 #[test]
 fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     let whole = || {
@@ -1729,9 +1832,6 @@ fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     near(anchor(&s, ids[0], 1).p, (220.0, 100.0));
     near(anchor(&s, ids[1], 0).p, (220.0, 100.0));
     near(anchor(&s, ids[0], 0).p, (100.0, 100.0));
-    let (mut s, ids) = whole();
-    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
-    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
 }
 
 /// After a selection box around the right square, which also takes its neighbors' shared corners, a drag

@@ -48,14 +48,14 @@ pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::links::LinkPaths;
-use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, optional_point, str_param};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 use crate::session::each_text_in;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg, warnings: [text] (as for document.export: art the SVG leaves out or changes)} the copied objects as standalone SVG ({svg: null} when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from where the document the objects came from was when they were copied)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg, warnings: [text] (as for document.export: art the SVG leaves out or changes)} the copied objects as standalone SVG ({svg: null} when the clipboard is empty), the size of what they draw (brush art and effects included), its width and height in a unit set by the source document's units (mm for millimeters, Q and Ha; cm for centimeters and meters; in for inches, feet, feet and inches, and yards; pc for picas; pt for points; none for pixels). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from where the document the objects came from was when they were copied). An error when edit.paste refuses the objects for the opacity mask they share", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Conflicts",
             [],
             None,
-            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: {id, start, end, clear?} (as text.paste: for the characters copied last from type, as they paste there; an error when the clipboard holds none)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects (with into: the copied characters) use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* or text.paste {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours",
+            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: {id, start, end, clear?} (as text.paste: for the characters copied last from type, as they paste there; an error when the clipboard holds none)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects (with into: the copied characters) use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* or text.paste {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours. An error when edit.paste refuses the objects for the opacity mask they share",
             has_doc,
             conflicts
         ),
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Profile Mismatch",
             [],
             None,
-            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: as clipboard.conflicts (not with sourceDocument and ids)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops; with into: the copied characters) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste*, text.paste and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
+            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: as clipboard.conflicts (not with sourceDocument and ids)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops; with into: the copied characters) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste*, text.paste and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. An error when edit.paste or edit.dropSelection refuses the objects for the opacity mask they share. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
             has_doc,
             profile_mismatch
         ),
@@ -305,6 +305,11 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// How many more objects one paste of a copy makes because its objects share opacity masks, as
+    /// paths copied out of a compound path do ([`super::object::shared_mask_objects`]). Counted at
+    /// Copy: converting the colors or measuring the type of [`Self::nodes`] gives each object a mask of
+    /// its own.
+    pub shared_mask_objects: usize,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
 }
@@ -625,6 +630,12 @@ fn shown_bounds_in(mut d: Document, nodes: &[Node]) -> Option<Rect> {
         .reduce(|a, b| a.union(b))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many documents [`Clipboard::linked_document`] made on this thread.
+    pub(crate) static DOCUMENTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.artboards.is_empty() && self.guides.is_empty()
@@ -742,19 +753,19 @@ impl Clipboard {
                 source_layers.push(source_layer);
             }
         }
+        let shared_mask_objects = super::object::shared_mask_objects(&nodes);
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
         let artboard = |nodes: &[Node], art: &Document| {
             let symbols = art.symbol_boxes();
             let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
             bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
         };
-        let (clip, source_artboard) = if d.unresolved_fonts.is_empty() {
-            let board = artboard(&nodes, d);
-            (Self::gather(d, nodes), board)
+        let mut clip = Self { shared_mask_objects, ..Self::gather_resources(d, nodes) };
+        let source_artboard = if !d.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok() {
+            clip = Session::resolve_clipboard_fonts(d, clip);
+            artboard(&clip.nodes, &clip.measuring_document())
         } else {
-            let clip = Self::gather(d, nodes);
-            let board = artboard(&clip.nodes, &clip.measuring_document());
-            (clip, board)
+            artboard(&clip.nodes, d)
         };
         Self {
             source_artboard,
@@ -766,6 +777,12 @@ impl Clipboard {
             source_canvas: d.canvas,
             ..clip
         }
+    }
+
+    /// An error when pasting the objects `times` times would copy the opacity masks they share into too
+    /// many objects ([`Self::shared_mask_objects`]).
+    pub(crate) fn check_mask_copies(&self, times: usize) -> Result<()> {
+        super::object::check_mask_objects(self.shared_mask_objects.saturating_mul(times))
     }
 
     /// Every object of `src` (each top-level layer's contents) with its resources, for Place and
@@ -910,8 +927,12 @@ impl Clipboard {
     }
 
     /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
-    /// Template Repeaters may need the links of [`Self::symbol_variants`].
+    /// Template Repeaters may need the links of [`Self::symbol_variants`]. Each object gets a copy of
+    /// its own of an opacity mask that objects share, so callers whose objects can share one call
+    /// [`Self::check_mask_copies`] first.
     fn linked_document(&self) -> Document {
+        #[cfg(test)]
+        DOCUMENTS_MADE.with(|c| c.set(c.get() + 1));
         let mut d = Document::new(100.0, 100.0);
         d.setup.dont_fill_open_paths = self.dont_fill_open_paths;
         d.images = self.images.clone();
@@ -1086,6 +1107,7 @@ impl Clipboard {
             read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            shared_mask_objects: self.shared_mask_objects,
             import: self.import,
         }
     }
@@ -1126,7 +1148,8 @@ impl Clipboard {
         clip
     }
 
-    /// The objects as standalone SVG (`None` when there are none).
+    /// The objects as standalone SVG (`None` when there are none, and when it would copy the opacity
+    /// masks they share into too many objects: [`Self::check_mask_copies`]).
     pub fn svg(&self) -> Option<String> {
         self.copy_svg().map(|(svg, _)| svg)
     }
@@ -1161,7 +1184,8 @@ impl Clipboard {
     /// The objects as standalone SVG, with the warnings an SVG export gives about art it leaves out
     /// or changes; `None` when there are none. Linked files that the clipboard holds only as
     /// previews are read again, as for the PDF and the PNG ([`Self::pdf`], [`Self::png`]): a relative
-    /// path is followed from where the document was at Copy.
+    /// path is followed from where the document was at Copy. An error when the SVG would copy the opacity
+    /// masks the objects share into too many objects ([`Self::check_mask_copies`]).
     pub fn svg_with_warnings(&self) -> Result<Option<flavours::Svg>> {
         self.svg_of(|_| {})
     }
@@ -1171,6 +1195,7 @@ impl Clipboard {
         if !self.has_art() {
             return Ok(None);
         }
+        self.check_mask_copies(1)?;
         self.as_copied(|| {
             let mut d = self.shown_document();
             change(&mut d);
@@ -1191,8 +1216,8 @@ impl Clipboard {
 }
 
 impl Session {
-    /// The internal clipboard as standalone SVG (`None` when it is empty, and when the SVG would name
-    /// a linked image's file the caller asking now may not be shown: [`Self::clipboard_svg_refused`]).
+    /// The internal clipboard as standalone SVG (`None` when it is empty, and when the SVG is refused:
+    /// [`Self::clipboard_svg_refused`]).
     pub fn clipboard_svg(&self) -> Option<String> {
         if self.clipboard_svg_refused() {
             return None;
@@ -1203,13 +1228,15 @@ impl Session {
     /// Would the internal clipboard's SVG name a linked image's file outside the read roots in
     /// force? It names the file of an image whose pixels the clipboard doesn't hold. A relative
     /// path is followed from where the document the objects came from was at Copy; without a file,
-    /// it counts as outside.
+    /// it counts as outside. The SVG is also refused when it would copy the opacity masks the objects
+    /// share into too many objects ([`Clipboard::check_mask_copies`]).
     pub fn clipboard_svg_refused(&self) -> bool {
         self.check_clipboard_svg("clipboard.exportSvg").is_err()
     }
 
     /// [`Self::clipboard_svg_refused`] as `cmd`'s error, which names no file or folder.
     fn check_clipboard_svg(&self, cmd: &str) -> Result<()> {
+        self.clipboard.check_mask_copies(1)?;
         if crate::file_access::current().is_none() || !self.clipboard.has_art() {
             return Ok(());
         }
@@ -1269,7 +1296,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the SVG has no drawable objects"));
     }
     clip.read_warnings.clone_from(&warnings);
-    let count = s.load_clipboard(clip, p)?;
+    let count = s.load_clipboard(clip, p, C)?;
     Ok(json!({ "count": count, "warnings": warnings }))
 }
 
@@ -1303,6 +1330,8 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = typed.as_ref().unwrap_or(&s.clipboard);
     let st = s.doc()?;
     let same_doc = clip.source_doc == Some(st.uid);
+    // Converting the colors copies each object's mask, so what no paste takes is refused here too.
+    clip.check_mask_copies(1)?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
@@ -1325,6 +1354,8 @@ fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let dropped = if drops { Some(super::edit::drop_clip(s, p, CMD)?) } else { typed };
     let clip = dropped.as_ref().unwrap_or(&s.clipboard);
+    // Finding the color models copies each object's mask, as converting the colors does.
+    clip.check_mask_copies(1)?;
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let list: Vec<Value> = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards).iter().map(|m| m.to_json()).collect();

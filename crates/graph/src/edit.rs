@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use vectorcraft_doc::graph::graph_art_without_type as art_bounds;
@@ -82,8 +83,9 @@ pub fn graphs_holding(d: &Document, ids: &[NodeId]) -> Vec<(NodeId, Option<Rect>
         }
     }
     let mut out: Vec<(NodeId, Option<Rect>, Option<Rect>)> = vec![];
+    let mut seen = HashSet::new();
     for gid in found {
-        if out.iter().any(|(o, ..)| *o == gid) {
+        if !seen.insert(gid) {
             continue;
         }
         let (art, whole) = d.node(gid).map_or((None, None), frame_bounds);

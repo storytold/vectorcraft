@@ -103,13 +103,17 @@ pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option<&
 }
 
 /// Saves the settings shown, so undo takes back the spacing and the kerning alone, and starts the job. Settings that the
-/// run can put right, such as the pairs of a lost artboard, do not save yet; the result then saves them too.
+/// run can put right, such as the pairs of a lost artboard, do not save yet; the result then saves them too. Saved
+/// settings that cannot be read stay as they are: only Save Settings replaces them, and the run needs it first.
 pub(super) fn start(studio: &mut Studio, app: &mut VectorcraftApp) -> Result<(), String> {
     if studio.auto_kern.running.is_some() {
         return Ok(());
     }
     if app.session.tool_editing() {
         return Err("Finish the current tool edit before working with the font.".into());
+    }
+    if studio.unread.is_some() {
+        return Err("Save the settings before you space and kern the font.".into());
     }
     studio.auto_kern.made = None;
     let replace = studio.auto_kern.replace;
@@ -208,7 +212,7 @@ mod tests {
     use craft_geom::{BezPath, PathData, Rect};
     use vectorcraft_doc::{Appearance, Document, Node};
 
-    use super::super::tests::{canvas_point_beside_create_font, clean_glyph_panel, open_tab};
+    use super::super::tests::{canvas_point_beside_create_font, clean_glyph_panel, font_action, open_tab};
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -297,6 +301,37 @@ mod tests {
         panel.frame();
         assert_eq!(saved_pairs(&panel), "");
         assert_eq!(studio(&panel).family, "Proof", "the settings shown before the run stay saved");
+    }
+
+    /// A run does not replace saved settings that cannot be read. Save Settings does, and the run works after it.
+    #[test]
+    fn a_run_waits_for_a_save_when_the_saved_settings_cannot_be_read() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = kerning_tab(&jobs);
+        let unreadable = serde_json::json!({"family": "Kept", "margin": "wide"});
+        if let Some(state) = panel.app().session.active_mut() {
+            Arc::make_mut(&mut state.doc).unknown.insert(KEY.into(), unreadable.clone());
+        }
+        panel.frame();
+        panel.frame();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            assert!(studio.unread.is_some());
+            studio.family = "Proof".into();
+        }
+        panel.frame();
+        let saved = |panel: &Panel| panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+
+        panel.click(LABEL);
+        panel.frame();
+        assert_eq!(saved(&panel), Some(unreadable));
+        assert!(studio(&panel).auto_kern.running.is_none());
+        assert_eq!(studio(&panel).error, "Save the settings before you space and kern the font.");
+
+        font_action(&mut panel, "Save Settings");
+        panel.frame();
+        panel.click(LABEL);
+        finish_jobs(&mut panel, &jobs);
+        assert!(saved_pairs(&panel).contains("AV -"));
     }
 
     #[test]
