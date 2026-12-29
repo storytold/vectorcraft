@@ -4732,8 +4732,17 @@ mod tests {
         // A group whose marked clipping path is above other art.
         let mut marked = clipped.clone();
         Arc::make_mut(&mut marked.children_mut().unwrap()[1]).set_clipping_path(true);
+        // One whose clipping path is made of pieces.
+        let mut clip = Node::group(NodeId(9), vec![Arc::new(square(6)), Arc::new(square(7))]);
+        clip.extras_mut().clip_pieces = true;
+        let in_pieces = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(3))], clip: true });
         let one = square_on_plane();
-        let cases = [("pieces", square(1), of_items, 2 * one), ("clip", clipped, of_clip, one), ("marked clip", marked.clone(), of_clip, one)];
+        let cases = [
+            ("pieces", square(1), of_items, 2 * one),
+            ("clip", clipped, of_clip, one),
+            ("marked clip", marked.clone(), of_clip, one),
+            ("clip of pieces", in_pieces, of_clip, 2 * one),
+        ];
         for (what, n, hooks, anchors) in cases {
             let asks = |room: usize, counts_anchors: bool| {
                 let _budget = PlacementBudget::enter(room, counts_anchors);
@@ -4745,6 +4754,13 @@ mod tests {
             assert_eq!(asks(anchors, true).0, 1, "{what} that just fit");
             assert_eq!(asks(anchors - 1, true), (0, true), "{what} past the room");
             assert_eq!(asks(anchors - 1, false), (1, false), "{what} in a budget of objects alone");
+        }
+        // Neither the room nor what is paid for holds the clipping path alone.
+        for (prepaid, want) in [(10, 1), (9, 0)] {
+            let _budget = PlacementBudget::enter(one - 10, true);
+            asked.set(0);
+            map_node(&marked, &on_a_plane(of_clip, Some(&Cell::new(prepaid))));
+            assert_eq!(asked.get(), want, "{prepaid} anchors paid for");
         }
         let art = on_a_plane(Hooks::default(), None).plane.unwrap().with_drawn_clip(&marked);
         let drawn = art.children().unwrap().iter().map(|c| (c.own_anchors(), c.extras().flat_of.is_some())).collect::<Vec<_>>();
