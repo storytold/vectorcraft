@@ -12,7 +12,7 @@ use vectorcraft_doc::{Document, EmptyInstances, Node, NodeId, NodeKind, PuppetPi
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, bounds_in_perspective, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
+    PinSet, arap, bounds_in_perspective, check_pins_on, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
     smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
 };
 
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp",
             [],
             None,
-            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is). A symbol edit restarts the pins only if it changes the bounds of the art the objects draw in their rest or warped shape. A fill-only edit keeps the pins on their rest shape.",
+            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions; one off the art's mesh, which reaches `expand` past the art, is an error, and nothing changes), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each on the mesh of that shape, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is). A symbol edit restarts the pins only if it changes the bounds of the art the objects draw in their rest or warped shape. A fill-only edit keeps the pins on their rest shape.",
             has_doc,
             puppet_warp
         ),
@@ -1138,6 +1138,10 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(ids_json);
     }
     let mesh = mesh_for(&s.doc()?.doc, &ids, expand).ok_or_else(|| EngineError::Other("nothing to warp".into()))?;
+    // A step saved by an earlier version can have a pin off the mesh and plays as it did.
+    if !s.replaying() {
+        check_pins_on(&mesh, pins.iter().copied()).map_err(|e| bad(C, e))?;
+    }
     // When every pin stays where it is and turns the art by 0° or is free, the document and its undo
     // history stay as they are.
     if pins == moved && angles.iter().all(|a| a.is_none_or(|a| a == 0.0)) {

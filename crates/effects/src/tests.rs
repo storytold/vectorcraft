@@ -3840,6 +3840,23 @@ fn linked_mask_with_clip(clip: Node) -> Node {
     Node::group(NodeId(202), vec![Arc::new(masked)])
 }
 
+#[test]
+fn a_projection_carries_a_gradient_placed_past_its_horizon_with_its_path() {
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+    // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, vec![]));
+    paint.geom = Some(GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+    let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0)), look);
+    project_leaves(&mut n, &h, None);
+    let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
+    // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point to
+    // the right.
+    let start = g.geom.expect("placed").start;
+    assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
+}
+
 fn assert_projected_mask_clip_region(plain: Node, effected: Node) {
     let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
     let region = |art: &Node| {

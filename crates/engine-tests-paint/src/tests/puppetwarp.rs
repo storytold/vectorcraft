@@ -320,6 +320,28 @@ fn pin_reply_counts_placed_pins_outside_the_mesh_after_a_symbol_edit() {
     assert_eq!(reply["auto"], json!(false));
 }
 
+/// Without `rest` too, a pin off the mesh is refused by its index, whether or not a pin moves, and
+/// nothing changes. A wider Expand takes the pin, and a saved step with such a pin plays as it did.
+#[test]
+fn a_direct_warp_refuses_a_pin_off_the_mesh() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let params = |to: f64| json!({"id": a.0, "pins": [[200, 150], [350, 150]], "moved": [[200, 150], [350, to]]});
+    for to in [150.0, 120.0] {
+        let e = s.execute("object.puppetWarp", &params(to)).unwrap_err().to_string();
+        assert!(e.contains("object.puppetWarp") && e.contains("pin 1 is off the artwork"), "{e}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps));
+    }
+    let mut wide = params(120.0);
+    wide["expand"] = json!(80);
+    s.execute("object.puppetWarp", &wide).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.replay("object.puppetWarp", &params(120.0)).unwrap();
+    assert!(bounds(&s, a) != Rect::new(100.0, 100.0, 300.0, 200.0), "the saved step warps the art");
+}
+
 /// Pins given again as they are, and an empty list where there are none, add no undo step after an
 /// edit of the symbol that changes the bounds of the art.
 #[test]

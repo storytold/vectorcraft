@@ -7,6 +7,7 @@ use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
+use vectorcraft_doc::live::affine_in_front;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
 use vectorcraft_tools::distort::{bounds_by_art, bounds_where_drawn, project_node};
@@ -26,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Free Distort",
             [],
             None,
-            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids? (an object listed twice is warped once)} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays, except that a graph's marker and column designs take their unlinked masks with them when the graph or an object around it is warped; each warped object's bounding box (the objects inside groups and the art of the masks warped with them too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); an envelope, a repeat or another live object moves as a whole, with the affine map closest to the warp at the center of the art it draws, symbol art past an envelope's own shape included (the envelope counts by its shape when the box of that art, with 1 pt added on each side, reaches past the warp's horizon); corners where the box already stands change nothing and add no undo step",
+            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids? (an object listed twice is warped once)} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays, except that a graph's marker and column designs take their unlinked masks with them when the graph or an object around it is warped; each warped object's bounding box (the objects inside groups and the art of the masks warped with them too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); an envelope, a repeat or another live object moves as a whole, with the affine map closest to the warp at the center of the art it draws, symbol art past an envelope's own shape included (the envelope counts by its shape when the box of that art, with 1 pt added on each side, reaches past the warp's horizon); a placed gradient whose center, or a freeform gradient's point that, is at or past the warp's horizon follows the warp at the center of its object, or at the corner of the object's box that the warp enlarges least when that center is past the horizon too; corners where the box already stands change nothing and add no undo step",
             has_doc,
             distort
         ),
@@ -140,8 +141,10 @@ impl Projective {
     /// Affine approximation at a point (for objects that can't be warped: text, images, symbols).
     /// A perspective warp gives its own derivative at `p` in front of its horizon. Its slope changes so
     /// fast beside the horizon that steps of a fixed length would give another one.
-    fn affine_near(&self, p: Point) -> Affine {
-        if let Some(exact) = self.is_projective().then(|| self.homography().affine_at(p)).flatten() {
+    /// When `p` is at or past the horizon, the derivative is that in front of it in `art`, the box of the
+    /// art that `p` belongs to ([`affine_in_front`]).
+    fn affine_near(&self, p: Point, art: Option<Rect>) -> Affine {
+        if let Some(exact) = self.is_projective().then(|| affine_in_front(&self.homography(), p, || art)).flatten() {
             return exact;
         }
         let eps = 1.0;
@@ -154,7 +157,8 @@ impl Projective {
 }
 
 /// Warp `n`'s anchors and handles; gradients (pinned first if unplaced) follow the warp's affine
-/// approximation at their center. The art of a linked opacity mask is warped with the object it
+/// approximation at their center, or the one in front of the warp's horizon in the object's box when
+/// that center is past it ([`Projective::affine_near`]). The art of a linked opacity mask is warped with the object it
 /// masks, and so is that of any mask in a graph's copy of a design ([`MaskScope`], with `outer` the
 /// scope around `n`); another unlinked one stays where it is. Each warped object's bounding-box
 /// angle follows the warp's affine approximation at that object's own center before the warp (as for
@@ -176,6 +180,9 @@ fn warp_node(
     let skip = n.children().map_or(0, Vec::len) - n.editing_children().len();
     // Type and symbol instances drawn through the warp keep their gradients in their own art.
     let mut projected = false;
+    // A layer's children are not measured below, but its own gradients follow the warp too.
+    let measured = pr.is_projective() && matches!(n.kind, NodeKind::Layer { .. }) && n.appearance.drawing_gradients().next().is_some();
+    let layer_box = if measured { measure(n, pr) } else { None };
     let before = match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             let b = path.bounds();
@@ -229,13 +236,13 @@ fn warp_node(
         }
     };
     if let Some(b) = before {
-        n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, pr.affine_near(b.center()));
+        n.bbox_angle = vectorcraft_doc::orient::transformed_angle(n.bbox_angle, pr.affine_near(b.center(), Some(b)));
     }
     if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| scope.moves(m)) {
         warp_node(Arc::make_mut(&mut m.art), pr, measure, &|_| true, scope.mask_art())?;
     }
     if !projected {
-        n.appearance.warp_gradients(&|p| pr.affine_near(p));
+        n.appearance.warp_gradients(&|p| pr.affine_near(p, before.or(layer_box)));
     }
     Ok(before)
 }
@@ -245,7 +252,7 @@ fn warp_node(
 /// place for it.
 fn affine_at_center(n: &Node, b: Rect, pr: &Projective) -> Result<Affine> {
     if !pr.is_projective() {
-        return Ok(pr.affine_near(b.center()));
+        return Ok(pr.affine_near(b.center(), None));
     }
     let why = "cannot be distorted this way: its center would cross the warp's horizon";
     pr.homography().affine_at(b.center()).ok_or_else(|| bad("object.distort", format!("object {} {why}", n.id.0)))
@@ -591,7 +598,7 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         if !matches!(n.kind, NodeKind::Mesh(_)) && !affine_group {
             return None;
         }
-        n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
+        n.geometric_bounds().map(|b| (pr.affine_near(b.center(), Some(b)), Scaling::default()))
     };
     let measure = |n: &Node, pr: &Projective| bounds_for_warp(n, pr, &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
