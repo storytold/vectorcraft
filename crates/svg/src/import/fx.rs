@@ -20,6 +20,8 @@ use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Effect};
 
+use super::filter_budget::{Held, Past};
+
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal. The mode
 /// comes back on import. A shadow or an Outer Glow lies under the art, and its filter composites normally.
 pub(crate) const BLEND: &str = "data-vc-blend";
@@ -279,30 +281,25 @@ fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Optio
     read_alike.iter().all(|s| unnamed(s) == unnamed(first)).then_some(first)
 }
 
-/// `filters` (in the order they apply) as Effect › SVG Filters effects, each holding its filter's
-/// XML from `sources` ([`sources`]), in user space mapped to the document by `ts`. `None` when one
-/// isn't there, looks different outside the document, or isn't a filter the effect draws
-/// ([`vectorcraft_effects::svg_filter::check`]), or
-/// when `ts` scales the user space past what the effect measures (0.001 to 1000 points to a unit,
+/// The filters with `sources` ([`sources_kept`]), in the order they apply, as Effect › SVG Filters
+/// effects, each holding its filter's XML, in user space mapped to the document by `ts`.
+/// `None` when `ts` scales the user space past what the effect measures (0.001 to 1000 points to a unit,
 /// as the square root of its area scale) or stretches its axes past what the effect's `axes` hold.
 /// Where `ts` moves the user space is the effect's `origin`; a user space that `ts` turns, skews
 /// or scales unevenly keeps those directions in the effect's `axes`, so the filter runs in the
 /// element's own user space as SVG 1.1 defines it (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>).
-pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>) -> Option<Vec<Effect>> {
+fn kept(sources: &[(&Source, &String)], ts: Affine) -> Option<Vec<Effect>> {
     let space = vectorcraft_effects::svg_filter::user_space(ts)?;
-    filters
-        .iter()
-        .map(|filter| {
-            let (source, name) = source_kept(filter, sources)?;
-            #[cfg(test)]
-            COPIED.set(COPIED.get() + 1);
-            let mut params = json!({ "name": name, "xml": source.xml, "scale": space.scale, "origin": space.origin });
-            if let Some(axes) = space.axes {
-                params["axes"] = json!(axes);
-            }
-            Some(Effect { id: vectorcraft_effects::SVG_FILTER.into(), params, visible: true })
-        })
-        .collect()
+    let effect = |(source, name): &(&Source, &String)| {
+        #[cfg(test)]
+        COPIED.set(COPIED.get() + 1);
+        let mut params = json!({ "name": name, "xml": source.xml, "scale": space.scale, "origin": space.origin });
+        if let Some(axes) = space.axes {
+            params["axes"] = json!(axes);
+        }
+        Effect { id: vectorcraft_effects::SVG_FILTER.into(), params, visible: true }
+    };
+    Some(sources.iter().map(effect).collect())
 }
 
 #[cfg(test)]
@@ -318,14 +315,12 @@ fn source_kept<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Opt
     Some((source, source.name()?))
 }
 
-/// Does [`kept`] take `filters`? Nothing is copied to find out.
-fn keeps(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>) -> bool {
-    vectorcraft_effects::svg_filter::user_space(ts).is_some() && filters.iter().all(|filter| source_kept(filter, sources).is_some())
-}
-
-/// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
-pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
-    filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
+/// The sources of `filters` in `sources` and their names, when [`kept`] takes them all. `None` when one
+/// isn't there, looks different outside the document, or isn't a filter the effect draws
+/// ([`vectorcraft_effects::svg_filter::check`]), or when [`kept`] doesn't take `ts`. No XML is copied.
+fn sources_kept<'a>(filters: &[Arc<Filter>], ts: Affine, sources: &'a HashMap<String, Source>) -> Option<Vec<(&'a Source, &'a String)>> {
+    vectorcraft_effects::svg_filter::user_space(ts)?;
+    filters.iter().map(|filter| source_kept(filter, sources)).collect()
 }
 
 /// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its
@@ -637,24 +632,28 @@ pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, metadata: &Reco
 
 /// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
 /// else as the live effects nearest them ([`Blurs::Nearest`]). With
-/// whether they are live effects. `None` when neither takes them.
+/// whether they are live effects. `None` when neither takes them. `take` counts what effects that keep
+/// the filters will hold before any XML is copied; what it refuses is the error.
 pub(super) fn fallback_effects(
     filters: &[Arc<Filter>],
     ts: Affine,
     metadata: &RecordedFilters,
     sources: &HashMap<String, Source>,
-) -> Option<(Vec<Effect>, bool)> {
-    if let Some(fx) = kept(filters, ts, sources) {
-        return Some((fx, false));
-    }
-    effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true))
+    take: impl FnOnce(Held) -> Result<(), Past>,
+) -> Result<Option<(Vec<Effect>, bool)>, Past> {
+    let Some(sources) = sources_kept(filters, ts, sources) else {
+        return Ok(effects(filters, ts, metadata, Blurs::Nearest).map(|fx| (fx, true)));
+    };
+    let held = sources.iter().map(|(source, _)| Held { xml: source.xml.len(), files: source.held });
+    take(held.fold(Held::default(), Held::and))?;
+    Ok(kept(&sources, ts).map(|fx| (fx, false)))
 }
 
 /// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
 /// XML is copied to find out.
 pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, sources: &HashMap<String, Source>) -> bool {
     let draws = |blurs| effects(filters, ts, metadata, blurs).is_some();
-    draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(filters, ts, sources)
+    draws(Blurs::Exact) || draws(Blurs::Nearest) && sources_kept(filters, ts, sources).is_none()
 }
 
 fn color(c: usvg::Color) -> Color {

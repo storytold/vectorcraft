@@ -369,6 +369,41 @@ fn shape_builder_keeps_a_hidden_stroke_of_a_shaper_group_clipped() {
     assert!(near(area(clip_area(around).unwrap()), 5000.0));
 }
 
+/// Two hidden members of one clip group in a Shaper group stay in one copy of it when another member is cut, so
+/// the stroke of its clipping path paints once.
+#[test]
+fn shape_builder_keeps_the_hidden_members_of_a_clip_group_together() {
+    let mut s = session();
+    let source = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 100.0);
+    paint(&mut s, a, shade(2), Paint::None);
+    let lines = [200.0, 300.0].map(|x| rect(&mut s, x, 0.0, 40.0, 100.0));
+    for line in lines {
+        paint(&mut s, line, Paint::None, shade(4));
+    }
+    let inner = clip(&mut s, &lines, 100.0, 50.0);
+    let mask = node(&s, inner).clipping_path().unwrap().id;
+    paint(&mut s, mask, Paint::None, shade(6));
+    s.execute("select.set", &json!({"ids": [source.0, a.0, inner.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("t", |d, _| {
+        d.node_mut(group).unwrap().extras_mut().shaper = Some(Box::default());
+        Ok(())
+    })
+    .unwrap();
+    let cutter = rect(&mut s, 20.0, 0.0, 30.0, 100.0);
+    s.execute("shapeBuilder.merge", &json!({"ids": [group.0, cutter.0], "points": [[30, 50]], "erase": true})).unwrap();
+    let mut clips = vec![];
+    s.doc().unwrap().doc.walk(|n| {
+        if n.clips() {
+            clips.push(n.clone());
+        }
+    });
+    assert_eq!(clips.len(), 1);
+    let stroked = |paint: Paint| clips[0].children().unwrap().iter().filter(|c| c.appearance.stroke_paint() == paint).count();
+    assert_eq!((stroked(shade(4)), stroked(shade(6)), members(&clips[0])), (2, 1, 3));
+}
+
 /// A merge that goes in place of a Live Paint group goes beside it, outside the group's opacity.
 #[test]
 fn shape_builder_leaves_out_the_opacity_of_a_replaced_live_paint_group() {
