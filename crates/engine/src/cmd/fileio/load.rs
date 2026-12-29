@@ -4452,7 +4452,7 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => (path, reader::input(path, &Value::Null, || super::read_document_file(path))?),
         None => {
             if let Some(data) = str_param(p, "dataBase64") {
-                let name = crate::cmd::text_param(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
+                let name = crate::cmd::text_or_null(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
                 super::check_document_data(name, data, super::freehand_input_limit())?;
             }
             let src = source(p, "file.newFromTemplate")?;

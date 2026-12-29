@@ -192,7 +192,7 @@ fn check_data_for(p: &Value, mode: Mode, cmd: &str) -> Result<()> {
     let Some(b64) = str_param(p, "dataBase64") else {
         return Ok(());
     };
-    let name = crate::cmd::text_param(p, "name", cmd)?.unwrap_or("Untitled");
+    let name = crate::cmd::text_or_null(p, "name", cmd)?.unwrap_or("Untitled");
     let explicit = named(p, cmd)?.is_some();
     // Check the importer ceiling before the larger FreeHand probe decodes any
     // data. Only a built-in signature can override an automatic importer's limit.

@@ -2051,6 +2051,31 @@ fn angle_ticks_while_rotating_reach_the_tools() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Angle Tick Step (5° by default) and Shift Step While Rotating (45°, #973) reach the tools' context.
+/// `prefs.set` refuses a number outside 1° to 180°, and one in a saved preferences file stands for the default.
+#[test]
+fn rotation_steps_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    let steps = |s: &mut Session| s.with_tool_context(v, |cx| (cx.rotation_tick_step, cx.rotation_shift_step));
+    assert_eq!(steps(&mut s), (5.0, 45.0), "the defaults");
+    set_pref(&mut s, "rotationTickStep", json!(15));
+    set_pref(&mut s, "rotationShiftStep", json!(22.5));
+    assert_eq!(steps(&mut s), (15.0, 22.5));
+    for key in ["rotationTickStep", "rotationShiftStep"] {
+        for bad in [json!(0), json!(0.5), json!(181), json!(-15), json!("wide")] {
+            assert!(s.execute("prefs.set", &json!({"key": key, "value": bad})).is_err(), "{key}: {bad}");
+        }
+    }
+    assert_eq!(steps(&mut s), (15.0, 22.5), "a refused value changes nothing");
+
+    s.prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(steps(&mut s), (15.0, 22.5), "saved and read again");
+    (s.prefs.rotation_tick_step, s.prefs.rotation_shift_step) = (0.0, 1000.0);
+    assert_eq!(steps(&mut s), (5.0, 45.0));
+}
+
 /// Smart Guides › Level Guides While Rotating (off by default, #13044) reaches the tools' context,
 /// which their rotation drags read. A value that is not a boolean is refused.
 #[test]
