@@ -1,6 +1,8 @@
 //! Linked files changing while their document is open (`link_watch`): `links.updateChanged`,
 //! and the background look following Preferences → File Handling → Update Links.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 
 use crate::tests_links::{BLUE, Folder, RED, centre_colour, image, place, png, session, write};
@@ -392,6 +394,100 @@ fn a_look_leaves_the_changed_files_to_be_read_ahead() {
     s.hand_in_update(Some(read));
     assert_eq!(s.update_changed_links(changed, &followed, &Default::default()).unwrap()["updated"], json!([id.0]));
     assert_eq!(colour(&s), BLUE);
+}
+
+/// A file that `links.update` or `links.relink` read after it changed is no change for the next look, so nothing is
+/// read again, asked about or added to the undo steps. A later change of the file still counts.
+#[test]
+fn a_look_leaves_out_a_change_that_a_command_read() {
+    for (mode, key, command) in [
+        ("automatically", "updated", "links.update"),
+        ("automatically", "updated", "links.relink"),
+        ("askWhenModified", "ask", "links.update"),
+        ("manually", "modified", "links.update"),
+    ] {
+        let dir = Folder::new(&format!("watch-read-by-command-{mode}"));
+        let (mut s, id, path) = changed_link(&dir, mode);
+        let params = if command == "links.relink" { json!({"ids": [id.0], "path": path}) } else { json!({"ids": [id.0]}) };
+        s.execute(command, &params).unwrap();
+        assert_eq!(colour(&s), BLUE, "{mode} {command}");
+        let steps = s.doc().unwrap().history.undo.len();
+        assert_eq!(look(&mut s), json!({"updated": [], "ask": [], "modified": []}), "{mode} {command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{mode} {command}");
+        save(&path, &png(40, 40, RED));
+        assert_eq!(look(&mut s)[key], json!([id.0]), "{mode} {command}");
+    }
+}
+
+/// A file saved again with the content that the document shows is no change to read or to ask about, also when the link
+/// keeps the file's earlier time.
+#[test]
+fn a_look_leaves_out_a_file_saved_again_with_the_same_content() {
+    for mode in ["automatically", "askWhenModified"] {
+        let dir = Folder::new(&format!("watch-same-content-{mode}"));
+        let path = dir.file("art.png");
+        write(&path, &png(40, 40, RED));
+        crate::tests_links::settle(&path);
+        let mut s = session();
+        s.prefs.update_links = mode.into();
+        let id = place(&mut s, &path);
+        assert!(image(&s, id).link.unwrap().modified.is_some(), "{mode}: the link keeps the time");
+        look(&mut s);
+        save(&path, &png(40, 40, RED));
+        assert_eq!(s.execute("links.update", &json!({})).unwrap()["updated"], json!([]), "{mode}");
+        assert_eq!(look(&mut s), json!({"updated": [], "ask": [], "modified": []}), "{mode}");
+        save(&path, &png(40, 40, BLUE));
+        assert_ne!(look(&mut s), json!({"updated": [], "ask": [], "modified": []}), "{mode}: a new content counts");
+    }
+}
+
+/// The session notes the objects whose files a command read since the changed files were given out, also when the
+/// command found a file as the document has it, and gives them once.
+#[test]
+fn commands_that_read_linked_files_are_noted_while_changed_files_are_read() {
+    let dir = Folder::new("watch-newer");
+    let (mut s, id, path) = changed_link(&dir, "automatically");
+    let changed = files_to_read(&mut s);
+    let update = |s: &mut Session, params: Value| s.execute("links.update", &params).unwrap()["updated"].clone();
+    std::fs::write(&path, png(40, 40, RED)).unwrap();
+    assert_eq!(update(&mut s, json!({})), json!([]), "the document has this content");
+    assert!(s.take_newer_updates(&changed).is_empty(), "no file was given out yet");
+    for (params, updated) in [(json!({}), json!([])), (json!({"ids": [id.0]}), json!([id.0]))] {
+        assert!(s.read_changed_links(&changed).is_some());
+        assert_eq!(update(&mut s, params), updated);
+        assert_eq!(s.take_newer_updates(&changed), BTreeSet::from([id.0]));
+        assert!(s.take_newer_updates(&changed).is_empty());
+    }
+}
+
+/// While the file found beside the document is read, the file at the link's own path comes back. The image keeps its
+/// link and content, and the found file is not installed.
+#[test]
+fn a_file_that_came_back_during_the_read_keeps_its_link() {
+    let dir = Folder::new("watch-came-back-read");
+    let (stored, beside) = (dir.file("links/art.png"), dir.file("art.png"));
+    write(&stored, &png(40, 40, RED));
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let id = place(&mut s, &stored);
+    std::fs::rename(&stored, &beside).unwrap();
+    look(&mut s);
+    save(&beside, &png(40, 40, BLUE));
+    let changed = files_to_read(&mut s);
+    let (job, follow) = s.read_changed_links(&changed).unwrap();
+    let mut followed = follow.find();
+    assert_eq!(*followed.objects(), BTreeSet::from([id.0]));
+    let read = job.read().unwrap();
+    followed.find_again();
+    assert_eq!(*followed.objects(), BTreeSet::from([id.0]), "the link still leads to the file");
+    write(&stored, &png(40, 40, RED));
+    followed.find_again();
+    assert!(followed.objects().is_empty());
+    s.hand_in_update(Some(read));
+    assert_eq!(s.update_changed_links(changed, &followed, &Default::default()).unwrap()["updated"], json!([]));
+    s.hand_in_update(None);
+    assert_eq!((image(&s, id).link.unwrap().path, colour(&s)), (stored, RED));
 }
 
 /// A look tells a file that the last update could not read from one that changed since it was read. One that was

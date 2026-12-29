@@ -319,6 +319,41 @@ pub(crate) fn watched_links_of(d: &Document, ids: Option<&[NodeId]>) -> Vec<Watc
         .collect()
 }
 
+impl WatchedLink {
+    /// Whether one of the objects `ids` has the link.
+    pub(crate) fn is_of(&self, ids: &std::collections::HashSet<u64>) -> bool {
+        self.ids.iter().any(|id| ids.contains(id))
+    }
+}
+
+/// What the links of a document keep of the files that its objects show, by the objects' ids.
+pub(crate) struct KeptFiles(std::collections::HashMap<u64, Rc<(LinkInfo, Vec<PlateFile>)>>);
+
+impl KeptFiles {
+    /// Those of `d`. An object whose content still has to be read from its file is left out.
+    pub(crate) fn of(d: &Document) -> Self {
+        let mut kept = std::collections::HashMap::new();
+        for g in groups(d, None).into_iter().filter(|g| !stale(d, g)) {
+            let files = Rc::new((g.link, g.plate_files));
+            kept.extend(g.ids.iter().map(|id| (id.0, Rc::clone(&files))));
+        }
+        Self(kept)
+    }
+
+    /// Whether object `id` shows the file at `place` as that file is now: with `size` bytes that have `hash`,
+    /// modified at `modified` (ms). As in [`probe`], only a plate file has to keep its time too.
+    pub(crate) fn has(&self, id: u64, place: &WatchedPlace, (size, modified): (u64, u64), hash: &str) -> bool {
+        let Some((link, plates)) = self.0.get(&id).map(|files| &**files) else { return false };
+        if place.path == place.main {
+            return link.hash.as_deref() == Some(hash);
+        }
+        plates.iter().any(|plate| {
+            (plate.size, plate.modified, plate.hash.as_deref()) == (size, modified, Some(hash))
+                && super::place::dcs::plate_file_path(&place.main, &plate.name).as_ref() == Some(&place.path)
+        })
+    }
+}
+
 /// A place links lead to: that of a link's file, or of a plate file beside it of an image placed from
 /// a DCS file. Two DCS files that name one plate file have a place each for it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -5011,6 +5046,8 @@ fn update_where(
         Some(ahead) => ahead.take_places(),
         None => FilePlaces::find(&st.doc, ids.as_deref(), LinkBase::of(st), &included),
     };
+    // The objects that already show their files as those are.
+    let mut unchanged = vec![];
     for mut file in FileToUpdate::all(&st.doc, ids.as_deref(), &places, &policies, &included) {
         let updated = match ahead.as_mut().and_then(|ahead| ahead.take(&file)) {
             Some(updated) => updated,
@@ -5019,7 +5056,7 @@ fn update_where(
         file.group.matched.clone_from(&matched);
         match updated {
             Updated::Missing => missing.extend(ids_json(&file.group.ids)),
-            Updated::Unchanged => {}
+            Updated::Unchanged => unchanged.extend(file.group.ids.iter().map(|id| id.0)),
             Updated::Read(read) => reads.push((file.group, *read)),
             Updated::Refused(why) => warnings.push(why),
         }
@@ -5051,6 +5088,7 @@ fn update_where(
     warnings.extend(read_notes.profiles.warnings());
     warnings.extend(read_notes.colors.warnings());
     clear_markers(s, &updated)?;
+    s.note_newer_updates(updated.iter().copied().chain(unchanged));
     let mut out = json!({ "updated": updated, "missing": missing });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -5452,6 +5490,7 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
     not_found.sort();
     not_found.dedup();
     clear_markers(s, &relinked)?;
+    s.note_newer_updates(relinked.iter().copied());
     let mut out = json!({ "relinked": relinked, "notFound": not_found });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

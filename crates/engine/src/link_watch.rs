@@ -19,7 +19,8 @@
 //! A file seen for the first time is only remembered (one modified while its document was closed
 //! is handled when the document opens); one that can't be read yet (another app is still writing
 //! it) keeps its old stamp, so the next look tries again. A change is acted on once: undoing an
-//! update, or answering No, leaves the link modified until the file changes again.
+//! update, or answering No, leaves the link modified until the file changes again. One whose
+//! content the document already has is only remembered, as after `links.update` or `links.relink`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +31,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
 use crate::cmd::links::{
-    LinkBase, LinkPaths, PlateChecks, PlateLink, StoredLink, WatchedFile, WatchedLink, WatchedPlace, watched_files, watched_links, watched_links_of,
+    KeptFiles, LinkBase, LinkPaths, PlateChecks, PlateLink, StoredLink, UpdateJob, WatchedFile, WatchedLink, WatchedPlace, watched_files,
+    watched_links, watched_links_of,
 };
 use crate::cmd::place::dcs::PlateFingerprints;
 use crate::{Result, Session};
@@ -59,6 +61,18 @@ impl Stamp {
         return self.change.zip(before.change).is_some_and(|(new, old)| new != old);
         #[cfg(not(unix))]
         false
+    }
+
+    /// Leaves out of `changes`, the changes of the file with this stamp in `doc`, the objects that a command
+    /// read from the file as it is now. `kept` holds what `doc` keeps of its files once it was looked for.
+    fn leave_out_shown(self, changes: &mut Vec<Change>, doc: &vectorcraft_doc::Document, kept: &mut Option<KeptFiles>) {
+        let Some(content) = self.content.filter(|_| !changes.is_empty()) else { return };
+        let kept = kept.get_or_insert_with(|| KeptFiles::of(doc));
+        let (now, hash) = ((self.size, (self.modified / 1_000_000) as u64), format!("img{content:016x}"));
+        changes.retain_mut(|change| {
+            change.ids.retain(|id| !kept.has(*id, &change.place, now, &hash));
+            !change.ids.is_empty()
+        });
     }
 
     #[cfg(test)]
@@ -205,22 +219,47 @@ impl FollowLinks {
         let there: BTreeSet<WatchedPlace> = places.into_iter().filter(|place| place.is_there()).cloned().collect();
         let of_these = self.changed.iter().filter(|(place, _)| there.contains(place));
         let ids: Vec<NodeId> = of_these.flat_map(|(_, ids)| ids.iter().map(|id| NodeId(*id))).collect();
-        let leads = if ids.is_empty() { HashMap::new() } else { objects_by_file(&watched_links_of(&self.doc, Some(&ids)), self.paths.base()) };
-        let mut followed = FollowedLinks { there, leads, objects: BTreeSet::new() };
-        let of_change = |(place, ids): &(WatchedPlace, Vec<u64>)| ids.iter().copied().filter(|id| followed.leads(place, *id)).collect::<Vec<_>>();
-        followed.objects = self.changed.iter().flat_map(of_change).collect();
+        let links = if ids.is_empty() { vec![] } else { watched_links_of(&self.doc, Some(&ids)) };
+        let leads = objects_by_file(&links, self.paths.base());
+        let mut followed = FollowedLinks { changed: self.changed, links, paths: self.paths, there, leads, objects: BTreeSet::new() };
+        followed.note_objects();
         followed
     }
 }
 
 /// The changed files that are there, and the objects whose links lead to each file.
 pub struct FollowedLinks {
+    /// The changed files with the objects that follow each.
+    changed: Vec<(WatchedPlace, Vec<u64>)>,
+    /// The links of the objects of the files that were there first.
+    links: Vec<WatchedLink>,
+    paths: LinkPaths,
     there: BTreeSet<WatchedPlace>,
     leads: HashMap<String, HashSet<u64>>,
     objects: BTreeSet<u64>,
 }
 
 impl FollowedLinks {
+    /// Looks for the files again and leaves out the objects whose links no longer lead to them, as when the
+    /// file at a link's own path came back while the one found instead was read. The next look sees the
+    /// changes of those objects again.
+    pub fn find_again(&mut self) {
+        self.there.retain(WatchedPlace::is_there);
+        let of_these = self.changed.iter().filter(|(place, _)| self.there.contains(place));
+        let ids: HashSet<u64> = of_these.flat_map(|(_, ids)| ids.iter().copied()).collect();
+        self.links.retain(|link| link.is_of(&ids));
+        let now = objects_by_file(&self.links, self.paths.base());
+        for (main, objects) in &mut self.leads {
+            objects.retain(|id| now.get(main).is_some_and(|now| now.contains(id)));
+        }
+        self.note_objects();
+    }
+
+    fn note_objects(&mut self) {
+        let of_change = |(place, ids): &(WatchedPlace, Vec<u64>)| ids.iter().copied().filter(|id| self.leads(place, *id)).collect::<Vec<_>>();
+        self.objects = self.changed.iter().flat_map(of_change).collect();
+    }
+
     /// The objects whose links lead to one of the changed files.
     pub fn objects(&self) -> &BTreeSet<u64> {
         &self.objects
@@ -618,6 +657,32 @@ impl Session {
         Some(FollowLinks { doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), changed: places })
     }
 
+    /// What reads the files of `changed` ahead of [`Self::update_changed_links`], and what finds where their
+    /// links lead, both on any thread. From now on the session notes which objects of the active document,
+    /// which is theirs, a command updates ([`Self::take_newer_updates`]). `None` when no object links to
+    /// these files any more.
+    pub fn read_changed_links(&mut self, changed: &ChangedLinks) -> Option<(UpdateJob, FollowLinks)> {
+        let ahead = (self.prepare_update(&changed.params())?, self.follow_changed_links(changed)?);
+        self.newer_link_updates.insert(changed.uid, BTreeSet::new());
+        Some(ahead)
+    }
+
+    /// The objects that `links.update` or `links.relink` read since [`Self::read_changed_links`] gave out
+    /// `changed`. What was read for `changed` can be older. The session stops noting them.
+    pub fn take_newer_updates(&mut self, changed: &ChangedLinks) -> BTreeSet<u64> {
+        self.newer_link_updates.remove(&changed.uid).unwrap_or_default()
+    }
+
+    /// Notes that a command read the files of objects `ids` of the active document
+    /// ([`Self::take_newer_updates`]).
+    pub(crate) fn note_newer_updates(&mut self, ids: impl Iterator<Item = u64>) {
+        if let Some(uid) = self.active().map(|st| st.uid)
+            && let Some(newer) = self.newer_link_updates.get_mut(&uid)
+        {
+            newer.extend(ids);
+        }
+    }
+
     /// [`Self::update_changed_links`] with the files looked for and read here, on the calling thread.
     pub fn update_changed_links_now(&mut self, changed: ChangedLinks) -> Result<Value> {
         let Some(follow) = self.follow_changed_links(&changed) else { return Ok(no_changes()) };
@@ -717,9 +782,9 @@ impl Session {
     /// modified (Manually).
     fn apply_link_stamps(&mut self, uid: u64, now: Vec<(WatchedFile, Option<Stamp>)>, update: bool) -> LinkLook {
         // The document went to the back meanwhile: it's looked at when it's in front again.
-        if self.active().map(|d| d.uid) != Some(uid) {
+        let Some(doc) = self.active().filter(|st| st.uid == uid).map(|st| Arc::clone(&st.doc)) else {
             return LinkLook::Done(no_changes());
-        }
+        };
         // A drag is in progress: its next preview or cancel would throw an update away while the new
         // stamp stayed recorded. Leave the stamps alone; the first look after the drag sees the change.
         if self.in_interaction() {
@@ -738,6 +803,8 @@ impl Session {
                 open.contains(u)
             }
         });
+        self.newer_link_updates.retain(|doc, _| open.contains(doc));
+        let mut kept = None;
         let mut changed: Vec<Change> = Vec::new();
         for (file, stamp) in now {
             match (before.get(&file.place), stamp) {
@@ -746,8 +813,10 @@ impl Session {
                     self.link_stamps.insert((uid, file.place), old.clone());
                 }
                 (old, Some(new)) => {
-                    let changes = old.map(|o| o.changes(&file, new)).unwrap_or_default();
-                    // A file that is what it was before the change has nothing left to read.
+                    let mut changes = old.map(|o| o.changes(&file, new)).unwrap_or_default();
+                    new.leave_out_shown(&mut changes, &doc, &mut kept);
+                    // A file that is what it was before the change, or that a command read since, has nothing
+                    // left to read.
                     let unread = !changes.is_empty() && old.is_some_and(|o| o.unread);
                     changed.extend(changes);
                     let away = file.away.into_keys().map(|link| (link, new)).collect();
