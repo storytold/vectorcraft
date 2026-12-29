@@ -1372,13 +1372,13 @@ impl<'p> Builder<'p> {
     /// the objects of each are elements of it. One stays as it is where no art of `below` shows through
     /// it, and where its objects show through each other ([`Self::overlaps_itself`]). `within`: the clips
     /// round `art`. `depth`: the groups it is in. `drawn`: `below` and the art of the form before `art`, to
-    /// which `art` is added.
+    /// which `art` is added. The clipping path of a clip group paints nothing and is not added.
     fn knock_out_groups(&mut self, art: &mut [Arc<Node>], below: &Painted, drawn: &mut Painted, within: Option<Rect>, depth: usize) -> bool {
         if depth >= vectorcraft_doc::MAX_DEPTH {
             return false;
         }
         let mut any = false;
-        for n in art {
+        for n in art.iter_mut().filter(|n| !n.is_clipping_path()) {
             let shows = composites_art(n) && self.group_shows_below(n, below, within);
             if !shows && !leaves_art_apart(n) {
                 self.painted_objects(std::slice::from_ref(n), within, 0, &mut |_, r| drawn.add(r));

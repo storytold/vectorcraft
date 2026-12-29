@@ -377,16 +377,21 @@ fn a_blend_mode_on_a_knockout_group_in_a_form_that_is_taken_apart_is_on_the_mix(
     let green = "q 0 0.5 0 rg 5 35 90 30 re f Q";
     let mixed = "/D gs /F Do";
     let faint = format!("{blue} {mixed}");
-    for (in_plain, held, gray) in [
+    // A clip paints nothing, so the group is over no art in one, nor after one that cuts a square off it.
+    let in_clip = format!("{blue} q 5 30 80 40 re W n {mixed} Q");
+    let after_clip = format!("{blue} q 5 5 90 90 re W n 0 g 0 80 9 4 re f Q {mixed}");
+    for (in_plain, in_faint, held, gray) in [
         // The form at 50% in the plain one halves what the group does to the page.
-        ("/H gs /W Do".to_string(), vec![3, 2], Some(96)),
-        (format!("{green} /H gs /W Do"), vec![5], None),
+        ("/H gs /W Do".to_string(), &faint, vec![3, 2], Some(96)),
+        ("/H gs /W Do".to_string(), &in_clip, vec![3, 2], Some(96)),
+        ("/H gs /W Do".to_string(), &after_clip, vec![4, 2], Some(96)),
+        (format!("{green} /H gs /W Do"), &faint, vec![5], None),
         // The two squares show through each other, so the plain form is one object at first.
-        (format!("{blue} q /H gs 1 0 0 rg 89 89 3 3 re f Q {mixed}"), vec![4, 2], Some(64)),
-        (format!("{blue} {green} {mixed}"), vec![5], None),
+        (format!("{blue} q /H gs 1 0 0 rg 89 89 3 3 re f Q {mixed}"), &faint, vec![4, 2], Some(64)),
+        (format!("{blue} {green} {mixed}"), &faint, vec![5], None),
     ] {
-        let (d, groups, apart) = mixed_page(&format!("{other} /P Do"), &in_plain, &faint, ("", "/S gs"));
-        assert_eq!((groups, apart), (held, gray.is_none()), "{in_plain}");
+        let (d, groups, apart) = mixed_page(&format!("{other} /P Do"), &in_plain, in_faint, ("", "/S gs"));
+        assert_eq!((groups, apart), (held, gray.is_none()), "{in_plain} {in_faint}");
         if let Some(gray) = gray {
             assert_rgb(&render_artboard(&d), 30, 50, [gray; 3], 5);
         }
