@@ -1270,7 +1270,7 @@ impl Exporter<'_> {
     }
 
     /// Whether brush art can paint outside the measured box of `n`.
-    fn brushed(&self, n: &Node) -> bool {
+    pub(super) fn brushed(&self, n: &Node) -> bool {
         fn references(
             ex: &Exporter<'_>,
             n: &Node,

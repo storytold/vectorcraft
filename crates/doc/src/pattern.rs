@@ -366,6 +366,13 @@ impl PatternDef {
     pub fn period(&self) -> (f64, f64) {
         tile_period(self.tile_type, self.width(), self.height())
     }
+    /// Whether the tiling repeats after [`Self::period`]. Bricks whose offset adds up to no whole tile in
+    /// 24 rows or columns don't.
+    pub fn repeats(&self) -> bool {
+        let (TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = self.tile_type else { return true };
+        let shift = brick_repeat(offset) * offset;
+        (shift - shift.round()).abs() < 1e-6
+    }
     /// The width and height, in whole pixels, of the image the canvas draws the tiling's period as at
     /// `scale` pixels a unit along x and y ([`raster_scale`]).
     pub fn raster_size(&self, scale: (f64, f64)) -> (u16, u16) {

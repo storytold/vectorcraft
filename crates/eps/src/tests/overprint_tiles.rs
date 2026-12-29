@@ -158,6 +158,86 @@ fn a_device_hairline_over_another_color_knocks_out() {
     assert!(warned(&written), "{:?}", written.warnings);
 }
 
+/// A stroke thinner than the distance at which two objects count as side by side prints as a line too.
+#[test]
+fn a_stroke_of_any_width_over_another_color_knocks_out() {
+    let line = shapes::line(Point::new(2.0, 5.0), Point::new(8.0, 5.0));
+    let stroke = Node::path(NodeId(0), line, Appearance::basic(Paint::None, magenta(), 1e-10));
+    let over = |under: f64| page(&tiled(vec![square(0.0, under, cyan()), stroke.clone()], one(), true));
+    assert_eq!([warned(&over(10.0)), warned(&over(3.0))], [true, false]);
+    assert_eq!(inks_at(&over(10.0).body, 25.0, 24.0), [CYAN]);
+}
+
+/// A device pixel of a hairline just outside the fill can reach into it.
+#[test]
+fn a_device_hairline_next_to_the_fill_counts_as_shown() {
+    let at = |x: f64, page_scale: f64| {
+        let line = shapes::line(Point::new(x, 2.0), Point::new(x, 8.0));
+        let stroke = Node::path(NodeId(0), line, Appearance::basic(Paint::None, magenta(), 0.00003));
+        let d = tiled(vec![square(0.0, 10.0, cyan()), stroke], Rect::new(20.0, 20.0, 24.0, 30.0), true);
+        warned(&Scene::new(&d, &opts(&d)).placed_by(Affine::scale(page_scale)).run())
+    };
+    assert_eq!([at(4.9, 1.0), at(5.5, 1.0), at(5.5, 0.5)], [true, false, true]);
+}
+
+/// What the fill leaves out of its tiles can't print in anything.
+#[test]
+fn an_object_without_an_outline_knocks_out_only_where_the_fill_shows_it() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let clip = square(5.0, 8.0, Paint::None);
+    let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(0.0, 9.0, magenta()))], clip: true });
+    let style = CharStyle { size: 3.0, fill: magenta(), ..CharStyle::default() };
+    let mut text = TextObject::point(Point::new(6.0, 9.0), "A", style);
+    let mut second = text.runs[0].clone();
+    second.style.fill = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    text.runs.push(second);
+    let type_in_two_paints = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+    for (case, above) in [("clipped art", clipped), ("type in two paints", type_in_two_paints)] {
+        let art = vec![square(0.0, 8.0, cyan()), square(1.0, 3.0, magenta()), above];
+        let part = page(&tiled(art.clone(), Rect::new(20.0, 20.0, 24.0, 24.0), true));
+        assert_eq!(inks_at(&part.body, 23.5, 23.5), [YELLOW, CYAN], "{case}: {}", part.body);
+        assert_eq!(inks_at(&part.body, 22.0, 22.0), [YELLOW, MAGENTA], "{case}: {}", part.body);
+        assert!(!warned(&part), "{case}: {:?}", part.warnings);
+        let whole = page(&tiled(art, one(), true));
+        assert_eq!(inks_at(&whole.body, 23.5, 23.5), [CYAN], "{case}: {}", whole.body);
+        assert!(warned(&whole), "{case}: {:?}", whole.warnings);
+    }
+}
+
+/// The tiles are placed by the box of the art, which leaves out the art of a symbol. Here that lies 10,000
+/// tiles away.
+#[test]
+fn symbol_art_that_no_tile_of_the_fill_shows_does_not_knock_out() {
+    let far = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::scale(0.01) });
+    let mut d = tiled(vec![square(0.0, 4.0, cyan()), far], one(), true);
+    let art = Arc::new(square(1e7, 1e7 + 400.0, magenta()));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art });
+    let written = page(&d);
+    assert_eq!(inks_at(&written.body, 22.0, 22.0), [YELLOW, CYAN], "{}", written.body);
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
+/// Each tile of the outer pattern draws the same inner tiles.
+#[test]
+fn the_cuts_of_a_pattern_in_a_tile_are_found_once() {
+    let inner = square(0.0, 10.0, vectorcraft_doc::pattern::pattern_paint("Inner"));
+    let searched = |side: f64| {
+        let mut d = tiled(vec![inner.clone()], Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side), true);
+        let art = vec![Arc::new(square(0.0, 4.0, cyan())), Arc::new(square(1.0, 3.0, magenta()))];
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new("Inner", art) });
+        Scene::new(&d, &opts(&d)).run_counting_cut_searches()
+    };
+    let (_, one_tile) = searched(10.0);
+    let (written, nine_tiles) = searched(30.0);
+    assert_eq!((one_tile, nine_tiles), (2, 2));
+    for at in [20.0, 35.0, 45.0] {
+        assert_eq!(inks_at(&written.body, at + 2.0, at + 2.0), [YELLOW, MAGENTA], "at {at}: {}", written.body);
+        assert_eq!(inks_at(&written.body, at + 0.5, at + 0.5), [YELLOW, CYAN], "at {at}: {}", written.body);
+    }
+    assert!(!warned(&written), "{:?}", written.warnings);
+}
+
 #[test]
 fn a_dashed_stroke_cuts_at_its_written_dash_positions() {
     let line = shapes::line(Point::new(0.0, 5.0), Point::new(10.0, 5.0));
