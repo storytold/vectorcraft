@@ -86,6 +86,9 @@ struct Ended {
 /// The definitions of a table's rows: [`Table::cells`], [`Table::defined`] and [`Table::left`].
 type Definitions = (Vec<Cell>, usize, i32);
 
+/// A covered or deleted cell: the first and the last of [`Scan::texts`] in it, and what the last one is.
+type CoveredCell = ((usize, usize), Text);
+
 /// The table being read at one depth.
 #[derive(Default)]
 pub(super) struct Table {
@@ -214,7 +217,7 @@ impl Scan {
 impl Table {
     /// Ends the row: the texts of the ones of its cells that are covered or deleted, with what the last text
     /// of each is, and what the row's end is.
-    fn merge(&mut self) -> (Vec<((usize, usize), Text)>, Text) {
+    fn merge(&mut self) -> (Vec<CoveredCell>, Text) {
         let (ended, count) = (std::mem::take(&mut self.ended), std::mem::take(&mut self.count));
         let unsure = std::mem::take(&mut self.unsure);
         if ended.is_empty() {

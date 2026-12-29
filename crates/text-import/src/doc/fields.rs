@@ -169,6 +169,7 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Sheet;
     use super::*;
 
     #[test]
@@ -189,5 +190,40 @@ mod tests {
         assert_eq!(paired("\u{13}\u{13}\u{14}\u{14}\u{15}", 1..3), [field(0, 3, 4), field(1, 2, 0)]);
         assert_eq!(paired("\u{13}\u{13}\u{14}\u{15}", 1..3), [field(0, 2, 3), field(1, 2, 0)]);
         assert_eq!(paired("\u{13}\u{14}\u{13}\u{14}\u{15}", 2..4), [field(0, 1, 4), field(2, 3, 0)]);
+    }
+
+    /// Where the first field ends in a story of a kept start, separators, a deleted start and an end, and how
+    /// many bytes of properties are then counted for the tables' marks, which start at `cells`. The `before`
+    /// characters before the deleted start are paragraphs with 64 KB of properties each.
+    fn first_end(before: usize, cells: usize) -> (Option<u32>, usize) {
+        // A sprmTDefTable without cells, and sprmCFRMarkDel.
+        let mut shared = vec![0u8; SHARED];
+        shared[..4].copy_from_slice(&[0x08, 0xD6, 0xFD, 0xFF]);
+        let deleted = [0x00, 0x08, 1];
+        let chars = std::iter::once('\u{13}').chain(std::iter::repeat_n('\u{14}', before - 1)).chain(['\u{13}', '\u{15}']);
+        let text: Vec<Char> = chars.zip(0..).map(|(c, fc)| (c, fc, 1, 0)).collect();
+        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl };
+        let (chpx, papx) = ([run(before, before + 1, &deleted)], [run(0, before, &shared)]);
+        let sheet = Sheet::default();
+        let mut reader = Reader::new(&sheet, &[], &[]);
+        reader.cells.read = cells;
+        reader.find_fields(&text, 0..text.len(), &chpx, &papx, |_| true);
+        (reader.fields.story[0].end.map(NonZeroU32::get), reader.cells.read)
+    }
+
+    /// The bytes of properties of each paragraph of [`first_end`].
+    const SHARED: usize = 1 << 16;
+
+    #[test]
+    fn no_field_characters_are_deleted_after_the_most_bytes_of_properties() {
+        let most = MAX_READ / SHARED;
+        // The end belongs to the first field when the start before it is deleted, and otherwise to that start.
+        assert_eq!(first_end(most, 0), (Some(most as u32 + 1), 0));
+        assert_eq!(first_end(most + 1, 0), (None, 0));
+    }
+
+    #[test]
+    fn the_properties_read_for_fields_count_apart_from_those_of_table_marks() {
+        assert_eq!(first_end(2, MAX_READ + 1), (Some(3), MAX_READ + 1));
     }
 }
