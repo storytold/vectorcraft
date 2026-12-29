@@ -447,6 +447,9 @@ struct OutlineDepth<'a> {
     // perspective on their planes itself, outside the live objects in it (`in_live`).
     in_envelope: bool,
     in_live: bool,
+    // A group or layer around the art, in the art of the same symbol instance, has a fill or stroke of
+    // its own, which paints the shapes of the art.
+    painted_around: bool,
 }
 
 impl OutlineDepth<'_> {
@@ -459,6 +462,7 @@ impl OutlineDepth<'_> {
             clip_groups: None,
             in_envelope: self.in_envelope,
             in_live: self.in_live,
+            painted_around: self.painted_around,
         }
     }
 }
@@ -634,15 +638,26 @@ impl<'a> CharacterOutlines<'a> {
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
             // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
-            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope };
+            let depth =
+                OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, painted_around: false };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
+            // An envelope takes the fills and strokes of the groups in it as they are.
+            if !in_envelope {
+                self.paint_groups_of_shared_ids(node)?;
+            }
             *node = Arc::new(placed.reid(node));
         } else if node.children().is_some() {
             self.replace_children(Arc::make_mut(node), placed, depth - 1, in_envelope)?;
         }
         Ok(())
+    }
+
+    /// Paint the groups whose pieces are told by shared ids before the outlines get ids of their own.
+    fn paint_groups_of_shared_ids(&self, node: &mut Arc<Node>) -> Result<()> {
+        let reserve = |nodes| self.charge(nodes).is_ok();
+        if effects::paint_groups_of_shared_ids(Some(self.doc), node, &reserve) { Ok(()) } else { Err(self.row_effect_error()) }
     }
 
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, in_envelope: bool) -> Result<()> {
@@ -804,7 +819,7 @@ impl<'a> CharacterOutlines<'a> {
             }
         }
         self.charge_copy(art)?;
-        let depth = OutlineDepth { clip_groups: None, ..depth };
+        let depth = OutlineDepth { clip_groups: None, painted_around: false, ..depth };
         let mut placed = art.clone();
         placed.visible = true;
         placement.place(&mut placed);
@@ -866,6 +881,10 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        if depth.painted_around {
+            effects::unmark_empty_type_clip(node);
+        }
+        let depth = OutlineDepth { painted_around: depth.painted_around || effects::has_own_paint(node), ..depth };
         let clip = clipping_text(node);
         if let Some(clip) = clip.filter(|_| depth.remaining == 0) {
             self.check_outline_depth(clip, depth, inline_depth)?;
@@ -931,7 +950,7 @@ impl<'a> CharacterOutlines<'a> {
         // Resolve identities after the placement's mutations. A clipping text split can shift
         // child indices while keeping the original Arc of each child it visits.
         let clip_groups = clip_groups(&placed);
-        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), ..depth };
+        let depth = OutlineDepth { clip_groups: (!clip_groups.is_empty()).then_some(&clip_groups), painted_around: false, ..depth };
         // The instance's effects go on the group around its art.
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
         self.outline(&mut placed, depth, inline_depth, &rows)?;

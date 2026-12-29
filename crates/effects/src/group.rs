@@ -3432,7 +3432,7 @@ pub(crate) fn has_visible_fill(n: &Node) -> bool {
 }
 
 /// Do the own fills or strokes of `n`, a group or layer, draw anything ([`draws`])?
-pub(crate) fn has_own_paint(n: &Node) -> bool {
+pub fn has_own_paint(n: &Node) -> bool {
     is_container(n) && n.appearance.items.iter().any(draws)
 }
 

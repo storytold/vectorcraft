@@ -6045,8 +6045,11 @@ impl MarkedFrames {
     }
 
     /// Take the Crop Marks off the clipping type of `n` ([`unmark_type`]) when that type reveals nothing
-    /// and a fill or stroke around `n`, art that is made as `self` says, paints shapes. Without a clip
-    /// group beside it ([`painted_clip_inner`]), the frame of the type is one of those shapes.
+    /// and a fill or stroke around `n`, art that is made as `self` says, paints shapes. Type without
+    /// characters clips by a path without contours, for which print makes no clip group
+    /// ([`try_separate_type_clip_reserving`]). A group of clipping pieces whose members do not overlap has
+    /// no region at all. Without a clip group beside it ([`painted_clip_inner`]), the frame of the type is
+    /// one of the shapes that the fill or stroke paints.
     fn unmark_empty_clip(self, n: &mut Node) {
         let painted_around = self == Self::Carried || (self == Self::Members && CARRIED_FRAMES.get());
         let Some(at) = n.clipping_path_index().filter(|_| painted_around) else { return };
@@ -6059,6 +6062,39 @@ impl MarkedFrames {
             unmark_type(Arc::make_mut(clip));
         }
     }
+}
+
+/// Take the Crop Marks off the clipping type of clip group or clipping layer `n`, art that print outlines
+/// in a group with a fill or stroke of its own, when that type reveals nothing
+/// ([`MarkedFrames::unmark_empty_clip`]).
+pub fn unmark_empty_type_clip(n: &mut Arc<Node>) {
+    if n.clipping_path().is_some_and(|clip| clip.clips_as_type() && holds_marked_type(clip)) {
+        MarkedFrames::Carried.unmark_empty_clip(Arc::make_mut(n));
+    }
+}
+
+/// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
+/// where the pieces of an object are told by the ids they share: the marks that a copy carries
+/// ([`crate::is_marked_copy`]) and what a clipping path paints beside its clip group
+/// ([`painted_clip_inner`]). Those are no shapes that the fills and strokes paint, and new ids would
+/// make them shapes. `reserve` is charged for the added art. Returns `false` when it refuses.
+pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, reserve: ReserveArtwork<'_>) -> bool {
+    fn shares_ids(n: &Node) -> bool {
+        crate::is_marked_copy(n) || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| shares_ids(c))
+    }
+    if !n.visible || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return true;
+    }
+    if crate::group::has_own_paint(n)
+        && shares_ids(n)
+        && let Some(art) = crate::evaluate_container(doc, n)
+    {
+        if !reserve(art.count_with_masks().saturating_sub(n.count_with_masks())) {
+            return false;
+        }
+        *n = Arc::new(art);
+    }
+    Arc::make_mut(n).children_mut().into_iter().flatten().all(|c| paint_groups_of_shared_ids(doc, c, reserve))
 }
 
 /// Is `n` type with visible Crop Marks on it or its frame, or a group that holds such type?
