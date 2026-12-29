@@ -3809,7 +3809,7 @@ impl Blocks {
 }
 
 /// Objects (in paint order) grouped for flattening, each group in paint order and the groups by
-/// their first object; a group takes the place of its topmost object. `reach` is where each
+/// their first object, as if a group took the place of its topmost object. `reach` is where each
 /// object can paint ([`reach`]), `painted` where it paints ([`painted`]), and `see_through` whether
 /// it has transparency. An object whose box is missing or not finite is a group of its own.
 ///
