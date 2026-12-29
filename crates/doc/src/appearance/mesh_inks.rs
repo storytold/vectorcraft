@@ -205,7 +205,7 @@ mod tests {
                 (Color::WHITE, None, 1.0),
             ]);
             let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.5, 0.5, 0.5)));
-            fill.mesh_inks = MeshInks::new(&fill.paint, &corners, (0.5, 0.5));
+            fill.mesh_inks = MeshInks::new(&fill.paint, &corners, (0.5, 0.5)).map(Arc::new);
             if recolored {
                 fill.paint = Paint::solid(Color::BLACK);
             }

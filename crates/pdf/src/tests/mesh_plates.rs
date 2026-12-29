@@ -137,7 +137,7 @@ fn overprint_black_leaves_out_mesh_pieces_that_mix_a_spot_ink() {
 fn ink_warnings(d: &Document, set: &PrintSettings) -> usize {
     let (printed, warnings) = printed_document_noting(d, set);
     let job = plan(d, &PrintOptions { settings: set.clone(), ..Default::default() }).unwrap();
-    let count = |warnings: &[String]| warnings.iter().filter(|w| w.starts_with("expanded gradient meshes that mix a spot color")).count();
+    let count = |warnings: &[String]| warnings.iter().filter(|w| *w == crate::print::MESH_INKS_LOST).count();
     assert!(!printed.layers.is_empty());
     assert_eq!(count(&warnings), count(&job.warnings), "the plan has the warnings of the prepared art");
     count(&warnings)

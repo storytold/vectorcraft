@@ -211,7 +211,8 @@ mod tests {
         };
         for (channel, expected) in [(0, [153, 230, 255, 255]), (2, [102, 128, 204, 255])] {
             let got = printed(channel);
-            assert!(got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1), "{channel}: {got:?}, not {expected:?}");
+            let close: Vec<bool> = got.iter().zip(expected).map(|(a, b)| a.abs_diff(b) <= 1).collect();
+            assert_eq!(close, [true; 4], "{channel}: {got:?}, not {expected:?}");
         }
         assert_eq!(px.inks.iter().skip(1).step_by(4).copied().collect::<Vec<_>>(), [9; 4], "an empty plate changes no amount");
     }

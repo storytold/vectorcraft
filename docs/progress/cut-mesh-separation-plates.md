@@ -2,7 +2,7 @@
 
 A geometry effect such as Offset Path or Warp cuts a gradient mesh into flat pieces. In separations each plate has the amounts of its ink that the mesh prints without the effect, also in the pieces that mix a spot ink or `[Registration]` with another color. Two spot inks of the same color print on their own plates. A spot ink that prints as process, and a mesh without a spot ink or Registration, print as before.
 
-When a raster effect such as Gaussian Blur makes an image of the pieces, the image keeps their spot inks, also in in-RIP separations. Art in such an image prints `[Registration]` on every plate, and a spot swatch named `Cyan`, `Magenta`, `Yellow` or `Black` by its tint on the plate of that ink. In an RGB document, the other colors of an image with these inks are separated by the document's CMYK settings.
+When a raster effect such as Gaussian Blur makes an image of the pieces, the image keeps their spot inks, also in in-RIP separations. Art in such an image prints `[Registration]` on every plate, and a spot swatch named `Cyan`, `Magenta`, `Yellow` or `Black` by its tint on the plate of that ink. When the job converts such a swatch to process, its display color is separated instead. In an RGB document, the other colors of an image with these inks are separated by the document's CMYK settings.
 
 A flattener preset keeps the spot inks of pieces under transparent art on their plates in a CMYK document, and of pieces that hide the art below them in every document.
 

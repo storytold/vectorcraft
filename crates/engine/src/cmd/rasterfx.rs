@@ -2409,7 +2409,9 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
         let spots = doc.spot_ink_names();
         // In a CMYK document without spot inks, the process colors of Registration are its tint already.
         if !spots.is_empty() || doc.color_mode == ColorMode::Rgb {
-            let process = spots.into_iter().filter(|name| vectorcraft_doc::inks::spot_color(doc, name).is_none());
+            // The plates separate the display color of a swatch that the job converts to process.
+            let converted = vectorcraft_pdf::spots_printed_as_process(doc, set, None);
+            let process = spots.into_iter().filter(|name| vectorcraft_doc::inks::spot_color(doc, name).is_none() && !converted.contains(name));
             report.spot_plates.extend(process.chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]));
         }
     }

@@ -1920,7 +1920,12 @@ fn spot_preserving_raster_effects_carry_only_existing_mesh_ink_losses() {
 
 /// The grays at `points` of the plate of `ink` in separations of `d`.
 fn plate_grays<const N: usize>(d: &Document, ink: &str, points: [(u32, u32); N]) -> [u8; N] {
-    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    plate_grays_with(d, &json!({"mode": "separations"}), ink, points)
+}
+
+/// [`plate_grays`] of a job with the output settings `output`.
+fn plate_grays_with<const N: usize>(d: &Document, output: &Value, ink: &str, points: [(u32, u32); N]) -> [u8; N] {
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({ "output": output })).unwrap();
     let plate = vectorcraft_pdf::plate_document(d, &set, ink);
     let page = vectorcraft_testkit::raster::render_region(&plate, craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0);
     points.map(|(x, y)| page.over_white(x, y)[0])
@@ -1956,7 +1961,7 @@ fn separations_print_registration_in_effect_images_on_every_plate() {
                 let grays = plate_grays(&flat, name, [(100, 100), (210, 80), (210, 200)]);
                 let printed = grays.map(|g| g < 8);
                 assert_eq!(printed, [name == "Ink", name == "Gold", true], "{effect}, grouped {grouped}, {name}: {grays:?}");
-                assert!(grays.iter().zip(printed).all(|(g, solid)| solid || *g > 247), "{effect}, grouped {grouped}, {name}: {grays:?}");
+                assert_eq!(grays.map(|g| g > 247), printed.map(|solid| !solid), "{effect}, grouped {grouped}, {name}: {grays:?}");
             }
         }
     }
@@ -1982,7 +1987,8 @@ fn separations_fade_registration_over_a_spot_ink_without_printing_it_twice() {
     let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
     // Both squares print half of the ink, so the blurred edge between them does too.
     let grays = plate_grays(&flat, "Ink", [(65, 100), (80, 100), (100, 100)]);
-    assert!(grays.iter().all(|g| g.abs_diff(grays[0]) <= 4 && (110..145).contains(g)), "{grays:?}");
+    let half = grays.map(|g| g.abs_diff(grays[0]) <= 4 && (110..145).contains(&g));
+    assert_eq!(half, [true; 3], "{grays:?}");
     let [outside, edge, center] = plate_grays(&flat, "Cyan", [(65, 100), (80, 100), (100, 100)]);
     assert!(outside > 247 && (170..220).contains(&edge) && (110..145).contains(&center), "{outside}, {edge}, {center}");
 }
@@ -2029,7 +2035,8 @@ fn a_lighter_overprinting_spot_leaves_registration_on_the_other_plates() {
 }
 
 /// A spot swatch with the name of a process ink prints its tint on that ink's plate from the image
-/// of a raster effect, as it does without the effect, whatever its display color.
+/// of a raster effect, whatever its display color. A job that converts the swatch to process prints
+/// that color instead. Both match the plates without the effect.
 #[test]
 fn separations_print_a_spot_swatch_named_cyan_in_an_effect_image_by_its_tint() {
     use vectorcraft_color::{Color, Paint, Swatch};
@@ -2038,16 +2045,27 @@ fn separations_print_a_spot_swatch_named_cyan_in_an_effect_image_by_its_tint() {
         let color = Color::cmyk(0.0, 1.0, 0.0, 0.0);
         d.swatches.retain(|w| w.name != "Cyan");
         d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(color), global: true, spot: true });
-        d.node_mut(r).unwrap().appearance.set_fill(Paint::Solid { color, swatch: Some("Cyan".into()), tint: 0.5 });
+        let half = Paint::Solid { color: Color::cmyk(0.0, 0.5, 0.0, 0.0), swatch: Some("Cyan".into()), tint: 0.5 };
+        d.node_mut(r).unwrap().appearance.set_fill(half);
         Ok(())
     })
     .unwrap();
-    let plates = |d: &Document| ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(|ink| plate_grays(d, ink, [(100, 100)])[0]);
-    let live = plates(&s.doc().unwrap().doc);
+    let plain = Document::clone(&s.doc().unwrap().doc);
     s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [r.0]})).unwrap();
-    let got = plates(&flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"})));
-    assert!((110..145).contains(&got[0]) && got[1..].iter().all(|g| *g > 247), "{got:?}");
-    assert!(got.iter().zip(live).all(|(a, b)| a.abs_diff(b) <= 4), "{got:?}, not {live:?}");
+    let blurred = &s.doc().unwrap().doc;
+    let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"];
+    for (output, printed) in [
+        (json!({"mode": "separations"}), "Cyan"),
+        (json!({"mode": "separations", "spotsToProcess": true}), "Magenta"),
+        (json!({"mode": "separations", "inks": [{"name": "Cyan", "convertToProcess": true}]}), "Magenta"),
+    ] {
+        let plates = |d: &Document| inks.map(|ink| plate_grays_with(d, &output, ink, [(100, 100)])[0]);
+        let (live, got) = (plates(&plain), plates(&flat_for_print(blurred, &output)));
+        assert_eq!(got.map(|g| (110..145).contains(&g)), inks.map(|ink| ink == printed), "{output}: {got:?}");
+        assert_eq!(got.map(|g| g > 247), inks.map(|ink| ink != printed), "{output}: {got:?}");
+        let most = got.iter().zip(live).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(most <= Some(4), "{output}: {got:?}, not {live:?}");
+    }
 }
 
 /// A gradient from a spot swatch named Cyan or from Registration to process cyan prints solid cyan
