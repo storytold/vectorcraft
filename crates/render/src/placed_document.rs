@@ -2164,7 +2164,7 @@ static DRAFT_SENSITIVE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(D
 
 /// Whether a draft can change the art `e` read for the file under `key`, kept for [`draft_changes`].
 fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument) -> bool {
-    let can = crate::pattern::draft_can_change(&e.doc, std::slice::from_ref(&e.art));
+    let can = crate::pattern::draft_can_change(&e.doc.symbol_boxes(), std::slice::from_ref(&e.art));
     let mut known = lock(&DRAFT_SENSITIVE);
     if known.len() >= 1024 {
         known.clear();

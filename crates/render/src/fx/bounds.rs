@@ -13,7 +13,7 @@ use super::{
 };
 use crate::node_checks::{paints_past_clip, rasterizes_on_white};
 use crate::view_items::ViewItems;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use vectorcraft_doc::ArtChange;
 use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::symbol_overrides::{
@@ -2015,40 +2015,25 @@ fn holds_sized_image(symbols: &SymbolBoxes, name: &str) -> bool {
 /// that its instances and inline graphics show, at any depth? `kind` names what `wanted` looks for.
 /// The art of each symbol is searched once per `kind` for `symbols`, however many symbols show it and
 /// also when symbols hold each other: a search keeps the answer of every symbol it searches, and ends
-/// at the first one that holds such an object.
+/// at the first one that holds such an object ([`vectorcraft_doc::search_shown`]).
 pub(super) fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
-    let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0));
+    symbol_art_holds_beside(symbols, name, kind, wanted, &|_| None)
+}
+
+/// [`symbol_art_holds`], with the answers that `settled` gives for some symbols, whose art is then not
+/// searched.
+pub(super) fn symbol_art_holds_beside<'a>(
+    symbols: &'a SymbolBoxes,
+    name: &'a str,
+    kind: &'static str,
+    wanted: &dyn Fn(&Node) -> bool,
+    settled: &dyn Fn(&str) -> Option<bool>,
+) -> bool {
+    let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0)).or_else(|| settled(name));
     if let Some(known) = kept(name) {
         return known;
     }
-    // The symbols searched so far, and those whose art shows each symbol.
-    let mut found: HashMap<&str, bool> = HashMap::new();
-    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut holding = Vec::new();
-    // The symbols still to search. What a symbol shows goes on top, also when it is listed below
-    // already, so all that a symbol shows is searched before what is listed under it.
-    let mut names = vec![name];
-    while let Some(outer) = names.pop() {
-        if found.contains_key(outer) {
-            continue;
-        }
-        found.insert(outer, false);
-        let mut shows = Vec::new();
-        if kept(outer).unwrap_or_else(|| own_art_holds(symbols, outer, wanted, &mut shows)) {
-            holding.push(outer);
-            break;
-        }
-        for inner in shows {
-            shown_in.entry(inner).or_default().push(outer);
-            names.push(inner);
-        }
-    }
-    // A symbol that shows one that holds the object holds it too. That takes in every symbol with some
-    // of what it shows still to search, as it led to the last one searched. The others hold none.
-    while let Some(inner) = holding.pop() {
-        holding.extend(shown_in.remove(inner).unwrap_or_default());
-        found.insert(inner, true);
-    }
+    let found = vectorcraft_doc::search_shown(name, kept, |name, shows| own_art_holds(symbols, name, wanted, shows));
     for (name, holds) in &found {
         symbols.measured_width(kind, name, || Some(if *holds { 1.0 } else { 0.0 }));
     }
