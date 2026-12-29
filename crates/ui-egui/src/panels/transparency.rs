@@ -31,7 +31,7 @@ use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, OpacityMask};
+use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_engine::cmd::TransparencyInfo;
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
@@ -316,6 +316,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let button = Button::new(label).enabled(enabled).tooltip(tl!("Select the art (and, on top of it, the mask object)")).show(ui);
             if button.clicked() {
                 cmds.push((if mask.is_some() { "transparency.releaseOpacityMask" } else { "transparency.makeOpacityMask" }, json!({})));
+            }
+            let one_unmasked_bitmap = n.as_ref().is_some_and(|node| {
+                matches!(&node.kind, NodeKind::Image(_))
+                    && app.session.active().is_some_and(|st| matches!(st.selection.subjects(), [id] if *id == node.id))
+            });
+            if mask.is_none() && one_unmasked_bitmap {
+                let gradient = Button::new(tl!("Gradient Mask"))
+                    .enabled(object && can_make)
+                    .tooltip(tl!("Create an editable opacity gradient over the bitmap"))
+                    .show(ui);
+                if gradient.clicked() {
+                    cmds.push(("transparency.makeOpacityMask", json!({"gradient": true})));
+                }
             }
             let with_mask = object && mask.is_some();
             Checkbox::new(Bind::bound(&mut clip)).label(tl!("Clip")).enabled(with_mask).show(ui);

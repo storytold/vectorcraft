@@ -73,6 +73,7 @@ pub mod clipping;
 mod compose;
 pub mod envelope;
 pub mod expand;
+mod fades;
 pub mod families;
 mod files;
 pub mod inks;
