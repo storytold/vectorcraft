@@ -24,8 +24,8 @@ mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub use left_clips::{
-    clip_copies_pass_limit, clip_without_copies, clips_without_copies, layers_with_open_clips, layers_without_clip_copies,
-    measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips, sized_clip_copies_pass_limit,
+    HiddenClips, clip_copies_pass_limit, clip_or_holder_paints, clip_without_copies, clips_by_copies, clips_without_copies, layers_with_open_clips,
+    layers_without_clip_copies, measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips, sized_clip_copies_pass_limit,
 };
 
 use std::borrow::Cow;

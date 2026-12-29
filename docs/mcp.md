@@ -14864,19 +14864,22 @@ it and the objects in it have, and so are the later objects whose copies count t
 paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The clipping
 paths in placed files share a limit of the same size and count at each place that shows the file. When their copies do
 not fit, those clipping paths clip without the copies. The count includes Repeat instances within clipping paths and
-counts each written pattern tile once per document that defines it. The limit also applies to the symbols and pattern
-tiles that placed files draw. When the copies in a whole document's clipping paths
-exceed the limit, export warnings use measurements without those copies and editing data for other apps in AI and PDF
-files omits them. This case adds editing data for other apps to the PDF only when the PDF keeps editing data. The
+the copies that each step of a blend draws of the keys beside it, and counts each written pattern tile once per
+document that defines it. The limit also applies to the symbols and pattern tiles that placed files draw. When the
+copies in a whole document's clipping paths exceed the limit, export warnings use measurements without those copies,
+except those that a clipping path or its group or layer paints, and editing data for other apps in AI and PDF files
+omits them. This case adds editing data for other apps to the PDF only when the PDF keeps editing data. The
 document stored in the PDF keeps its effects. Page and crop sizing opens copying clips when their copies exceed the
 size limit, so those sizes can be larger than the art that shows. Top-level template layers and pattern tiles are left
 out of this count. A clipping path keeps its painted copies, including when its group or layer paints its shape.
 An unpainted clipping path selected for a crop, or a retained path that clips by overlap, is measured by its clipping
 outline. The instances of the Repeats in all other clipping
 paths of the document have a limit of the same size, those in a symbol counted at each instance. When they do not fit,
-each of those Repeats clips by its first instance only, and the reply has a warning. File Place measures the art
-with copying clips open, keeps the original clipping paths in the placed art, and warns when it uses the approximate
-bounds for the placement frame. The steps of a
+each of those Repeats clips by its first instance only, and the reply has a warning. When the copies in the
+clipping paths of a placed file exceed the limit, File Place measures the art with copying clips open and with the
+copies that those paths or their groups or layers paint. It keeps the original clipping paths in the placed art, and
+warns when it uses the approximate bounds for the placement frame. Within the limit, it measures the art with its
+clipping paths as they are. The steps of a
 blend can differ from the canvas. An HP-GL plot instead leaves out a blend, an envelope, a repeat, an Intertwine group or a
 placed document whose art does not fit, its own objects included, and the later ones too. The reply has a warning for each of these. The images that Transform effects place of
 rasterized objects may add another 4,000,000 objects; an object whose placements do not fit is written as one image that

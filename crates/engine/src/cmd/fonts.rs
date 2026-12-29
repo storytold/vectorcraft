@@ -1485,7 +1485,7 @@ impl<'a> Printed<'a> {
                         Some(c) => self.clip_fonts(c),
                         None => {
                             // The walk measures the clipping path too.
-                            let mask = self.measured_clip(mask);
+                            let mask = self.measured_clip(n, mask);
                             self.template_clip_fonts(&mask, false, areas);
                             self.node(&mask, areas);
                         }
@@ -1970,7 +1970,7 @@ impl<'a> Printed<'a> {
         if self.own && self.drawn.is_none() {
             self.shift += offset.unwrap_or(Vec2::ZERO);
             let path = vectorcraft_doc::clipping_path_in(children).filter(|_| clip).and_then(|i| children.get(i));
-            let clip = path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(path)), self.shift));
+            let clip = path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(n, path)), self.shift));
             self.clips.extend(clip);
             self.clips.extend(cut_area(n, self.shift));
         }
@@ -2075,7 +2075,7 @@ impl<'a> Printed<'a> {
         if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &art.kind {
             let depth = clips.len();
             let path = vectorcraft_doc::clipping_path_in(children).filter(|_| *clip).and_then(|i| children.get(i));
-            clips.extend(path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(path)), look.shift)));
+            clips.extend(path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(art, path)), look.shift)));
             for c in children {
                 self.find_drawn(c, look, true, false, clips, found);
             }
@@ -2127,23 +2127,35 @@ impl<'a> Printed<'a> {
     /// The bounds of the outline that clips the own fills and strokes of `n` after the clipping
     /// path's effects. With no outline bounds, the caller keeps the existing page query.
     fn own_paint_clip(&self, n: &Node) -> Option<Rect> {
-        vectorcraft_render::effects::preview::clip_region_box(&self.measured_clip(n.clipping_path()?))
+        vectorcraft_render::effects::preview::clip_region_box(&self.measured_clip(n, n.clipping_path()?))
     }
 
-    /// Clipping path `clip`, without its copies when those of the document do not fit
-    /// ([`Self::without_clip_copies`]).
-    fn measured_clip(&self, clip: &Arc<Node>) -> Arc<Node> {
+    /// `clip`, the clipping path of `holder`, without its copies when those of the document do not fit
+    /// ([`Self::without_clip_copies`]). A painted path keeps its copies, as they print.
+    fn measured_clip(&self, holder: &Node, clip: &Arc<Node>) -> Arc<Node> {
+        use vectorcraft_render::effects::{clip_or_holder_paints, clip_without_copies};
+
         match self.without_clip_copies() {
-            Some(_) => Arc::new(vectorcraft_render::effects::clip_without_copies(clip)),
-            None => clip.clone(),
+            Some(_) if !clip_or_holder_paints(holder, clip) => Arc::new(clip_without_copies(clip)),
+            _ => clip.clone(),
         }
     }
 
     /// The document to measure objects in when the copies that its clipping paths make do not fit in the
     /// limit of the output ([`vectorcraft_render::effects::measured_layers_without_clip_copies`]).
-    /// Counts the layers given to the walk and uses the resources of the whole document.
+    /// Counts the layers given to the walk, with the hidden objects that it enters, and uses the resources
+    /// of the whole document.
     fn without_clip_copies(&self) -> Option<&WithoutClipCopies> {
-        let measured = || vectorcraft_render::effects::measured_layers_without_clip_copies(self.d, self.layers).map(WithoutClipCopies::new);
+        use vectorcraft_render::effects::{HiddenClips, measured_layers_without_clip_copies};
+
+        let measured = || {
+            let hidden = match self.hidden {
+                HiddenArtwork::Omitted => HiddenClips::LeftOut,
+                HiddenArtwork::PdfLayers => HiddenClips::InLayers,
+                HiddenArtwork::Included => HiddenClips::Counted,
+            };
+            measured_layers_without_clip_copies(self.d, self.layers, hidden).map(WithoutClipCopies::new)
+        };
         self.measured.get_or_init(measured).as_ref()
     }
 
@@ -3355,7 +3367,77 @@ mod tests {
         let measured = included.without_clip_copies().unwrap();
         assert!(measured.d.symbols[0].art.clipping_path().unwrap().appearance.effects.is_empty());
         let selected = Printed::for_layers(&d, &d.layers[..1]);
-        assert_eq!(selected.measured_clip(&Arc::new(clip.clone())).as_ref(), &clip);
+        assert_eq!(selected.measured_clip(&d.layers[0], &Arc::new(clip.clone())).as_ref(), &clip);
+    }
+
+    /// Hidden art counts toward the clip copy limit only when the output enters it, and template layers do
+    /// not.
+    #[test]
+    fn hidden_art_counts_toward_the_clip_copy_limit_when_the_walk_enters_it() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, LayerColor};
+
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut clip = Node::path(NodeId(700), square.clone(), Appearance::default());
+        clip.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": 1000}), visible: true }; 3];
+        let member = Node::path(NodeId(701), square, Appearance::default_art());
+        let mut group = Node::group(NodeId(702), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let counts = |group_visible, layer_visible, template| {
+            let mut d = Document::new(200.0, 100.0);
+            let mut layer = Node::layer(NodeId(703), "Clipped", LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(Node { visible: group_visible, ..group.clone() }));
+            layer.visible = layer_visible;
+            let NodeKind::Layer { template: is_template, .. } = &mut layer.kind else { panic!("expected a layer") };
+            *is_template = template;
+            d.layers.push(Arc::new(layer));
+            [HiddenArtwork::Omitted, HiddenArtwork::PdfLayers, HiddenArtwork::Included].map(|hidden| {
+                let mut walk = Printed::new(&d);
+                walk.hidden = hidden;
+                walk.without_clip_copies().is_some()
+            })
+        };
+        assert_eq!(counts(true, true, false), [true, true, true]);
+        assert_eq!(counts(false, true, false), [false, false, true]);
+        assert_eq!(counts(true, false, false), [false, true, true]);
+        assert_eq!(counts(true, true, true), [false, false, false]);
+    }
+
+    /// Past the limit, a clipping path that is painted, by its own fill or by that of its group, keeps its
+    /// copies where the walk measures it. Any other loses them.
+    #[test]
+    fn painted_clips_keep_their_copies_past_the_limit() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::Appearance;
+
+        let d = Document::new(200.0, 100.0);
+        let fill = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        for (own, visible, holder, width) in [
+            (Appearance::default(), true, Appearance::default(), 10.0),
+            (fill.clone(), true, Appearance::default(), 60.0),
+            // A hidden path clips, but its fill does not print.
+            (fill.clone(), false, Appearance::default(), 10.0),
+            (Appearance::default(), true, fill.clone(), 60.0),
+        ] {
+            let mut clip = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), own);
+            clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 25, "copies": 2}), visible: true });
+            clip.visible = visible;
+            clip.set_clipping_path(true);
+            let member = Node::path(NodeId(701), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), fill.clone());
+            let mut group = Node::group(NodeId(702), vec![Arc::new(clip), Arc::new(member)]);
+            group.appearance = holder.into();
+            group.set_clips(true);
+            let mut walk = Printed::new(&d);
+            let fits = WithoutClipCopies::new(vectorcraft_render::effects::layers_without_clip_copies(&d, &d.layers));
+            walk.measured = Some(fits).into();
+            let clip = walk.own_paint_clip(&group).unwrap().width();
+            assert!((clip - width).abs() < 1e-6, "{clip}, not {width}");
+            // What the group itself paints can reach past its clip.
+            if group.appearance.items.is_empty() {
+                let painted = walk.painted_bounds(&group).unwrap().width();
+                assert!((painted - width).abs() < 1.0, "{painted}, not {width}");
+            }
+        }
     }
 
     /// Measures a container and a Repeat using the clipping paths kept after the copy limit.
