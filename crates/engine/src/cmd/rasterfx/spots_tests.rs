@@ -779,6 +779,7 @@ fn the_process_art_of_a_separated_image_keeps_its_cmyk_profile() {
             *printed = ((1.0 - clear) * 255.0).round() as u8;
         }
         let shown = blob.cmyk().unwrap().data;
+        assert_eq!((shown.len(), printed.len()), (4, 4));
         assert!(shown.iter().zip(&printed).all(|(a, b)| a.abs_diff(*b) <= 1), "{shown:?} for {printed:?}");
     }
 }

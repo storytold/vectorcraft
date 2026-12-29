@@ -78,7 +78,7 @@ const PATTERNS: &str = "pattern brushes that can't be kept as patterns are fille
 const ENDS_EARLY: &str = "the file ends early: what it held was imported";
 const TOO_MANY: &str = "the file has more than 1,048,576 objects for each 4 MB of it: the rest are left out";
 const AT_LIMIT: &str = "the file or a picture inside it reached a limit on what one file may hold: what came after the limit was not read";
-const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
+pub(crate) const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
 
 /// Points a unit of a WMF without a placeable header (1440 units an inch).
 const WMF_UNIT: f64 = 72.0 / 1440.0;
@@ -1351,7 +1351,7 @@ fn retracked(t: &TextObject, laid: &vectorcraft_text::TextLayout, dx: &[f64]) ->
 
 /// Read an EMF or WMF file.
 pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
-    let mut file = crate::source::Metafile::new(source)?;
+    let mut file = crate::source::Metafile::new(source, chunks(source))?;
     let wire_kind = file.sniff().ok_or_else(|| "not an EMF or WMF file".to_string())?;
     let kind = match wire_kind {
         craft_metafile::Kind::Emf => Kind::Emf,

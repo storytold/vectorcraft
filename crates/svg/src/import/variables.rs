@@ -29,13 +29,15 @@ use super::colors::{Given, Unread};
 use super::css::{self, Styles, XNode, parse_decls, split_decls, strip_comments, strip_comments_in_declarations};
 use super::prepass::without_sheets;
 use super::{Edits, SVG_NS, budget, text};
+use crate::chunks;
 
 /// The most bytes a value may have once its `var()`s are replaced: properties that each hold the
 /// one before twice double in size. Past it a value can't be used, as in browsers, which have
 /// limits of their own.
 const MAX_VALUE: usize = 64 << 10;
 
-/// The most bytes `var()`s may put in the values of a document, all together.
+/// The most bytes `var()`s may put in the values of a document, all together, for each chunk of the drawing
+/// being imported.
 const MAX_ADDED: usize = 16 << 20;
 
 /// The most custom properties a warning names.
@@ -45,7 +47,7 @@ const NAMED: usize = 3;
 const MAX_INSIDE: usize = 8;
 
 /// The most bytes the custom properties around `<use>`s take, each counted at each `<use>`, that are
-/// looked at for a warning.
+/// looked at for a warning, for each chunk of the drawing being imported.
 const MAX_AT_USES: usize = 4 << 20;
 
 /// The most characters of a name in a warning.
@@ -563,7 +565,7 @@ impl<'a, 'i> Walk<'a, 'i> {
         if let Some(at) = budget::shown_id(n).filter(|_| draws && n.tag_name().name() == "use").and_then(|id| self.uses.ids.get(id)).copied() {
             for name in self.open.iter().flat_map(|o| &o.changed) {
                 self.uses.at_use_bytes = self.uses.at_use_bytes.saturating_add(name.len() + size_of::<(usize, String, Value)>());
-                if self.uses.at_use_bytes > MAX_AT_USES {
+                if self.uses.at_use_bytes > chunks::count(MAX_AT_USES) {
                     break;
                 }
                 self.uses.at_use.push((at, name.clone(), self.scope.get(name)));
@@ -820,7 +822,8 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
     let read = inlined.as_deref().map(super::parse).transpose().ok()?;
     let (into, target) = (inlined.as_deref().unwrap_or(svg), read.as_ref().unwrap_or(xml));
     let css = Styles::with_unsplit_fonts(xml);
-    let scope = Scope { room: MAX_ADDED, ..Default::default() };
+    let most_added = usize::try_from(chunks::writable(MAX_ADDED as u64)).unwrap_or(usize::MAX);
+    let scope = Scope { room: most_added, ..Default::default() };
     let mut walk = Walk { scope, uses: Uses::new(xml), open: vec![], missing: vec![], colors: Given::new(xml), inherits_color: false };
     for (n, to) in elements().zip(target.descendants().filter(XNode::is_element)) {
         while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
@@ -845,7 +848,7 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
     }
     if edits.conflict() {
         // The values were written all the same, some with the rest of the `style` they are in.
-        let values = (MAX_ADDED - walk.scope.room).max(edits.bytes());
+        let values = (most_added - walk.scope.room).max(edits.bytes());
         let dropped = again.saturating_add(given - *room).saturating_add(values);
         *room = room.saturating_sub(values);
         return Some(Resolved { svg: svg.to_string(), warnings: vec![UNRESOLVED.into()], unread: Unread::default(), dropped });
@@ -961,6 +964,25 @@ mod tests {
         let paths = 2 * MAX_ADDED / MAX_VALUE;
         let out = resolved(&format!("--v:{long}"), &r#"<path font-family="var(--v)"/>"#.repeat(paths));
         assert_eq!(out.svg.matches(&long).count(), MAX_ADDED / MAX_VALUE);
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    }
+
+    /// An SVG of two chunks may get twice as much.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn what_variables_may_add_grows_with_the_chunks() {
+        use vectorcraft_doc::source::with_free;
+
+        let long = "x".repeat(MAX_VALUE);
+        let paths = MAX_ADDED / MAX_VALUE + 1;
+        let read = || resolved(&format!("--v:{long}"), &r#"<path font-family="var(--v)"/>"#.repeat(paths));
+        let with = |free: u64| with_free(Some(free), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
+        let out = with(u64::MAX);
+        assert_eq!(out.svg.matches(&long).count(), paths);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // Without the memory for more, one chunk's limit holds.
+        let out = with(0);
+        assert_eq!(out.svg.matches(&long).count(), paths - 1);
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     }
 
