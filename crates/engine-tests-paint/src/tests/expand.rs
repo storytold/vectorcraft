@@ -1915,6 +1915,28 @@ fn measured_copies(s: &Session) -> usize {
     held
 }
 
+/// The bounds of each outline in the document with a painted stroke over 3 pt, from left to right. The
+/// copies of one path can be the members of a compound path that has the stroke.
+fn wide_stroked_outlines(s: &Session) -> Vec<craft_geom::Rect> {
+    let mut found = vec![];
+    for l in &s.doc().unwrap().doc.layers {
+        l.walk(&mut |n| {
+            if !n.appearance.painted_strokes().any(|st| st.width > 3.0) {
+                return;
+            }
+            match &n.kind {
+                NodeKind::Path { path, .. } => {
+                    found.extend(path.subpaths.iter().filter_map(|sp| craft_geom::PathData::single(sp.clone()).bounds()));
+                }
+                NodeKind::Compound { children, .. } => found.extend(children.iter().filter_map(|c| c.geometric_bounds())),
+                _ => {}
+            }
+        });
+    }
+    found.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    found
+}
+
 /// Expand Appearance of clipping pieces in a group with a Transform effect, inside a group with a stroke
 /// of its own: the copies turn about the center of all the pieces, as on the canvas, and not about that
 /// of the filled or the stroked piece. No object keeps the copy of the group that gives that center.
@@ -1928,6 +1950,14 @@ fn expanded_copies_of_nested_clipping_pieces_stay_where_the_canvas_draws_them() 
         let stroked = square(&mut s);
         run(&mut s, "paint.setFill", json!({"none": true}));
         run(&mut s, "object.move", json!({"dx": 40, "dy": 0}));
+        // Without the rows that have no paint, the fills hold one square and the strokes the other.
+        s.edit("Keep the painted rows", |d, _| {
+            for id in [filled, stroked] {
+                d.node_mut(id).unwrap().appearance.items.retain(|i| !i.paint().is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
         let (group, mask) = clip_by_turned_pieces(&mut s, &[filled, stroked], art);
         let before = render(&s);
         let target = if whole { group } else { mask };
@@ -1935,19 +1965,12 @@ fn expanded_copies_of_nested_clipping_pieces_stay_where_the_canvas_draws_them() 
         run(&mut s, "effect.expandAppearance", json!({"ids": [target.0]}));
         let changed = differing(&before, &render(&s), 24);
         assert!(changed < 120, "whole {whole}: {changed} pixels differ");
-        let mut squares = vec![];
-        for l in &s.doc().unwrap().doc.layers {
-            l.walk(&mut |n| {
-                if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.painted_strokes().any(|st| st.width > 3.0) {
-                    squares.extend(n.geometric_bounds());
-                }
-            });
-        }
-        squares.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let squares = wide_stroked_outlines(&s);
         let [turned, first] = squares.as_slice() else { panic!("whole {whole}: the stroked square and its copy: {squares:?}") };
-        // The pieces are 50..190 across and 50..150 down, so a turn moves the square at 90 by (-20, 20).
+        // The pieces are 50..190 across and 50..150 down, so their center is (120, 100). The turn takes the
+        // center of the stroked square from (140, 100) to (120, 80).
         let moved = turned.center() - first.center();
-        assert!((moved - craft_geom::Vec2::new(-20.0, 20.0)).hypot() < 2.5, "whole {whole}: {first:?} {turned:?}");
+        assert!((moved - craft_geom::Vec2::new(-20.0, -20.0)).hypot() < 2.5, "whole {whole}: {first:?} {turned:?}");
         assert_eq!(measured_copies(&s), 0, "whole {whole}");
     }
 }

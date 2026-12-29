@@ -3437,18 +3437,28 @@ fn effects_after_limited_copies_of_clipping_pieces_use_what_is_drawn() {
 /// A Transform places the overlap and the painted fill using the bounds of all the clipping pieces.
 #[test]
 fn effects_on_overlapping_clipping_pieces_place_the_region_and_fill_alike() {
-    let filled = Node::path(NodeId(4), shapes::rectangle(Rect::new(30.0, 40.0, 50.0, 60.0)), Appearance::basic(blue(), Paint::None, 0.0));
-    let stroked = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::None, green(), 4.0));
-    let mut clip = Node::group(NodeId(3), vec![Arc::new(filled), Arc::new(stroked)]);
+    // Each piece has one row, so the fills hold the inner square alone.
+    let piece = |id: u64, frame: Rect, fill: bool| {
+        let mut look = Appearance::basic(blue(), green(), 4.0);
+        look.items.retain(|i| i.is_fill() == fill);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(frame), look))
+    };
+    let pieces = vec![piece(4, Rect::new(30.0, 40.0, 50.0, 60.0), true), piece(5, Rect::new(0.0, 0.0, 100.0, 100.0), false)];
+    let mut clip = Node::group(NodeId(3), pieces);
     clip.extras_mut().clip_pieces = true;
     clip.extras_mut().clip_intersect = true;
-    for params in [json!({"scaleH": 50, "reference": 0}), json!({"rotate": 90, "reference": 0, "moveH": 300, "copies": 1})] {
+    // Both effects are about the top left corner of the outer square, at 0, 0.
+    for (params, expected) in [
+        (json!({"scaleH": 50, "reference": 0}), Rect::new(15.0, 40.0, 25.0, 60.0)),
+        (json!({"rotate": 90, "reference": 0, "moveH": 300, "copies": 1}), Rect::new(30.0, -50.0, 360.0, 60.0)),
+    ] {
         clip.appearance.effects = vec![fx("distort.transform", params)];
         let fill = clip.clip_paint().fill.expect("the inner square paints a fill");
         let art = crate::evaluate_container(None, &fill).expect("the Transform changes the fill");
         let painted = art.geometric_bounds().expect("the transformed fill has bounds");
         let region = bounds(&clip);
-        assert!(near_rect(region, painted), "region {region:?}, fill {painted:?}, effects {:?}", clip.appearance.effects);
+        assert!(near_rect(region, expected), "region {region:?}, expected {expected:?}");
+        assert!(near_rect(painted, expected), "fill {painted:?}, expected {expected:?}");
     }
 
     clip.appearance = Appearance::basic(Paint::None, green(), 20.0).into();
@@ -3462,6 +3472,29 @@ fn effects_on_overlapping_clipping_pieces_place_the_region_and_fill_alike() {
         let reshaped = crate::clip::with_clip_effects_applied(&clip).expect("the overlap has geometry effects");
         reshaped.walk(&mut |piece| assert!(piece.appearance.items.is_empty(), "the region has no paint"));
     }
+}
+
+/// The copies of groups to measure are removed from the art and from the opacity masks in it.
+#[test]
+fn copies_of_groups_to_measure_are_removed_from_masks_too() {
+    let square = |id: u64| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(blue(), Paint::None, 0.0));
+    let measured = |id: u64, member: Node| {
+        let mut group = Node::group(NodeId(id), vec![Arc::new(member)]);
+        let copy = Arc::new(group.clone());
+        group.extras_mut().measured_as = Some(copy);
+        group
+    };
+    let mut masked = square(5);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(measured(3, square(4)), true)));
+    let count = |n: &Node| {
+        let mut held = 0;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| held += usize::from(c.extras().measured_as.is_some()));
+        held
+    };
+    let mut art = measured(6, masked);
+    let before = count(&art);
+    crate::remove_measured_groups(&mut art);
+    assert_eq!([before, count(&art)], [2, 0]);
 }
 
 /// The Crop Marks of clipping pieces listed before a Transform effect that makes copies are where an

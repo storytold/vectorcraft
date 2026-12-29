@@ -1314,18 +1314,14 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);
     let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     let (bp, rule) = cur.clip_outline_with(hooks, &unite, &intersect)?;
-    let whole = n.extras().measured_as.as_deref().filter(|_| cur.clips_by_overlap());
-    let mut g = PathData::from_bezpath(&bp);
-    if whole.is_none() {
-        (g, _) = crate::bake::apply(&n.appearance.effects, &g, &crate::GeomContext::of(n));
-    }
-    let mut p = Node::path(n.id, g, Appearance::default());
-    if let NodeKind::Path { rule: r, .. } = &mut p.kind {
-        *r = rule;
-    }
-    if let Some(whole) = whole {
+    let g = PathData::from_bezpath(&bp);
+    let mut p = if let Some(whole) = n.extras().measured_as.as_deref().filter(|_| cur.clips_by_overlap()) {
+        let mut p = region_path(n.id, g, rule);
         reshape_overlap(&mut p, n, whole);
-    }
+        p
+    } else {
+        region_path(n.id, crate::bake::apply(&n.appearance.effects, &g, &crate::GeomContext::of(n)).0, rule)
+    };
     p.visible = n.visible;
     p.set_clipping_path(n.is_clipping_path());
     if let Some(h) = cur.projection() {
@@ -1333,6 +1329,15 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     }
     let _ = p.take_text_wrap(n);
     Some(p)
+}
+
+/// `path` as an object with the id `id` that fills by `rule` and paints nothing.
+fn region_path(id: vectorcraft_doc::NodeId, path: PathData, rule: FillRule) -> Node {
+    let mut p = Node::path(id, path, Appearance::default());
+    if let NodeKind::Path { rule: r, .. } = &mut p.kind {
+        *r = rule;
+    }
+    p
 }
 
 /// Apply the geometry effects of `n`, a group that clips by the overlap of its pieces, to `p`, that

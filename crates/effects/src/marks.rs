@@ -522,16 +522,20 @@ pub fn remove_measured_paint(n: &mut Node) {
     }
 }
 
-/// Remove from the groups in `n` the copies whose bounds their effects use
-/// ([`vectorcraft_doc::NodeExtras::measured_as`]), for art that becomes objects of a document: the
+/// Remove from the groups in `n` and in the opacity masks in it the copies whose bounds their effects
+/// use ([`vectorcraft_doc::NodeExtras::measured_as`]), for art that becomes objects of a document: the
 /// objects can be edited, and those copies would stay as they were. The effects that are to run on the
 /// art before that need the copies.
 pub fn remove_measured_groups(n: &mut Node) {
     fn holds(n: &Node) -> bool {
-        n.extras().measured_as.is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+        let x = n.extras();
+        x.measured_as.is_some() || x.mask.as_deref().is_some_and(|m| holds(&m.art)) || n.children().into_iter().flatten().any(|c| holds(c))
     }
     if n.extras().measured_as.is_some() {
         n.extras_mut().measured_as = None;
+    }
+    if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| holds(&m.art)) {
+        remove_measured_groups(Arc::make_mut(&mut m.art));
     }
     for child in n.children_mut().into_iter().flatten() {
         if holds(child) {
