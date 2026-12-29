@@ -139,6 +139,7 @@ impl<'a> Exporter<'a> {
             tiles_overprint: false,
             overprint_blends: false,
             inkless_covers: false,
+            split_resources: false,
             gradients_in_group: false,
             gradients_cover: false,
             slice_inks: [false; 4],
@@ -323,8 +324,9 @@ pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::
 /// a luminosity mask then shows the same.
 pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
+    let split = s.splits_resources();
     let mut sb = s.stream_builder();
-    let mut ms = Surface::stream(sb.surface());
+    let mut ms = Surface::separate_stream(sb.surface(), split);
     ms.push_transform(&transform);
     draw(&mut ms);
     ms.pop();

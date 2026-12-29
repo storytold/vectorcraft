@@ -506,6 +506,31 @@ fn other_documents_symbols_load_and_unreadable_files_are_errors() {
     assert_eq!(vectorcraft_format::load(&bytes).unwrap().symbols.len(), 1);
 }
 
+/// A User Defined library whose file has a part that can't be used warns when one of its symbols is
+/// added, also after the folder is listed again. A symbol the document has already adds nothing.
+#[test]
+fn a_symbol_of_a_user_library_that_lost_settings_warns_when_it_is_added() {
+    let dir = folder("lost");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = kit();
+    let saved = run(&mut s, "symbol.saveLibrary", json!({"names": ["Star"]}));
+    let doc = vectorcraft_format::load(&vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&doc, false)).unwrap();
+    file["document"]["symbols"][0]["art"]["mockup"] = json!({});
+    std::fs::write(dir.join("Lost.vectorcraft"), serde_json::to_vec(&file).unwrap()).unwrap();
+    s.symbol_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "symbol.libraries", json!({}));
+
+    let note = vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes().concat();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let add = json!({"library": "user/Lost.vectorcraft", "name": "Star"});
+    let r = run(&mut s, "symbol.addFromLibrary", add.clone());
+    assert_eq!((strs(&r["added"]), r["warning"].as_str()), (vec!["Star"], Some(note.as_str())));
+    let r = run(&mut s, "symbol.addFromLibrary", add);
+    assert_eq!((strs(&r["existing"]), r["warning"].as_str()), (vec!["Star"], None));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `symbol.placeFromDocument` places another open document's symbol in the active document as
 /// one undo step, with the symbol it nests, the pattern its art uses and its Symbol Options. A
 /// second placement uses what the first added; the source document is left as it was; a symbol

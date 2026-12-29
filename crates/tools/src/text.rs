@@ -45,7 +45,7 @@ use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{CharStyle, NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -317,6 +317,7 @@ pub struct TypeTool {
     typing: Option<Typing>,
     preedit: Option<Preedit>,
     insert_font: Option<(String, String)>,
+    ime_commit_style: Option<CharStyle>,
 
     /// Where the button went down, and where new type goes from there (snapped to Smart Guides).
     press: Option<(Point, Point)>,

@@ -621,8 +621,8 @@ pub(crate) struct Reads {
     /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
     /// can hold them too.
     pub(super) three_d: bool,
-    /// Gradients with neighboring stops linked to two swatches
-    /// ([`vectorcraft_color::Gradient::links_two_inks`]): which swatches are spot inks. Symbol,
+    /// Gradients with neighboring stops that can mix inks
+    /// ([`vectorcraft_color::Gradient::mixes_inks`]): which swatches are spot inks. Symbol,
     /// pattern and brush art can hold them too.
     pub(super) spots: bool,
 }
@@ -711,7 +711,7 @@ impl Reads {
                                 && effects::classic_shading(&e.params).surface.id() != "wireframe"
                                 && !effects::surface_maps(&e.params).is_empty()))
                 });
-        let two_inks = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Gradient(g) if g.gradient.links_two_inks());
+        let two_inks = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Gradient(g) if g.gradient.mixes_inks());
         for item in &n.appearance.items {
             self.spots |= two_inks(item.paint());
             self.patterns |= pattern(item.paint());

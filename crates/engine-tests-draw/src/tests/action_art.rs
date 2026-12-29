@@ -5,7 +5,7 @@ use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::action_art::{ActionArt, MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARKS, PICKED_ART, share_marks};
+use crate::action_art::{ActionArt, MADE_ART, MAX_ART_MARK_BYTES, MAX_ART_MARKS, MAX_STEP_MARKS, PICKED_ART, share_marks};
 use crate::*;
 
 /// The view the gestures run in: page coordinates, with Smart Guides off so nothing snaps.
@@ -299,6 +299,34 @@ fn a_step_of_a_batch_acts_on_the_art_of_an_earlier_step_of_it() {
     play.replay("command.batch", &batch(&steps)).unwrap();
     let art: Vec<f64> = play.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|node| bounds(&play, node.id).x0).collect();
     assert_eq!(art, [20.0, 60.0, 90.0, 120.0, 140.0, 100.0], "only the first new rectangle moved");
+}
+
+/// Recording adds a mark to a step only while playback takes one more. Past the limit, the later step keeps its recorded
+/// ids, and the action still plays.
+#[test]
+fn recording_adds_no_mark_past_the_limit_of_a_step() {
+    for (given, linked) in [(MAX_STEP_MARKS - 1, true), (MAX_STEP_MARKS, false)] {
+        let marks: Vec<String> = (0..given).map(|n| format!("m{n}")).collect();
+        let (mut s, _) = seeded();
+        let steps = recorded(&mut s, |s| {
+            let next = s.doc().unwrap().doc.peek_next_id();
+            let commands = json!([
+                {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 20, "height": 20, (MADE_ART): marks}},
+                {"command": "object.move", "params": {"ids": [next], "dx": 40, "dy": 0}}
+            ]);
+            s.execute("command.batch", &json!({"commands": commands})).unwrap();
+            // The batch as a whole gets no mark either: its first step would play with one too many.
+            s.execute("object.move", &json!({"ids": [next], "dx": 20, "dy": 0})).unwrap();
+        });
+        let commands = &steps[0].1["commands"];
+        assert_eq!(commands[0]["params"][MADE_ART].as_array().map(Vec::len), Some(MAX_STEP_MARKS), "{given} given");
+        assert_eq!(steps[0].1.get(MADE_ART), None, "{given} given");
+        let links = [&commands[1]["params"], &steps[1].1].map(|params| params.get(PICKED_ART).is_some());
+        assert_eq!(links, [linked; 2], "{given} given");
+        let mut play = seeded().0;
+        play.replay("command.batch", &batch(&steps)).unwrap();
+        assert_eq!(bounds(&play, newest(&play)).x0, 160.0, "{given} given");
+    }
 }
 
 /// Art from before the recording that Undo and Redo take away and bring back is not new art.
