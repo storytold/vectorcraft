@@ -5456,7 +5456,11 @@ takes an exporter plug-in's format. The error names the row (`formats[1].marks.u
 `folder` of a row that is not a string, `settings` that are not an object, and settings of a format that are not an object
 (`{"png": "transparent"}`) are errors too, and null counts as left out when reading these options. So are an EPS or PDF
 `flattener` that is not an object, a `selectedOnly` of DXF and DWG and a `useArtboards` of the plot, drawing and metafile formats that
-are not true or false. Saved steps, saved presets and the settings a document keeps leave such values out instead.
+are not true or false. Saved steps, saved presets and the settings a document keeps leave such values out instead. The one
+exception is a `flattener` of a saved step, in a row or in the format's `settings`: it is left out only when the file is
+written, so the step writes as many files as when it was recorded. In a row it still takes the place of the `flattener` in the
+format's `settings`. Two rows that are otherwise the same are two files when their `flattener` values differ, and one file when
+both have the same value, also when one of them has it from the format's `settings`.
 If the request supplies `settings`, that value replaces the preset's entire `settings` object, including when the value is null.
 A key that only another format takes is accepted and not used, and the reply's `warnings` name it as the request does
 ("`formats[0].quality` was not used: PNG files don't read it", `settings.png.quality`), with the `.ai` rules of an
@@ -5846,12 +5850,34 @@ These are some of them: `axis` in `path.average` and `path.mirrorCut`, `which` i
 `title` in `file.new`, `label` in `command.batch`, `key` and `values` in `prefs.set`, and `name`, `newName` and `names` in the
 commands that make, save, rename, delete or export symbols, brushes, styles, swatches, libraries, views and presets. The
 error names the key (`` `name` must be a string ``, `` `names` must be a list ``), and the command changes nothing.
-Omit an optional key to use its default. Some commands also treat null as omitted. The shared optional text
-and name-list readers also treat null as omitted in saved steps and in `ui.*` commands.
-A few saved steps also keep the default that they were recorded with: `path.average` averages both axes when `axis` is another
-word or type, `path.setHandle` without `proportional` moves the outgoing handle when `which` is, and `perspective.move`
+Omit an optional key to use its default. Some commands also treat null as omitted, and so do the `ui.*` commands that
+take a name or a list of names. A saved step that was recorded before these params were checked plays with the default
+when one of them is null or of another type. Of a list of names, `graphicStyle.delete`, `graphicStyle.merge` and the commands
+that add to or save a brush or symbol library leave out the entries that are not strings in such a step; the preset
+exports refuse them. A saved `prefs.set` step whose `values` is not an object sets only the preference in `key`; without a
+`key` there is nothing to set, and the step is refused.
+A command with a parameter schema, such as `view.saved.edit`, follows its schema in a new call and in a saved step alike: a
+null that the schema allows counts as left out, and a value of another type is refused (see
+[Parameter schemas](#parameter-schemas)).
+A few saved steps also keep the default for another word: `path.average` averages both axes when `axis` is another
+word or type, and `path.setHandle` without `proportional` and without a list in `with` moves the outgoing handle when
+`which` is. A saved `path.setHandle` step with `proportional` or with objects in `with` refuses such a `which`. `perspective.move`
 and `perspective.transform` use the active plane when `plane` is not a string. The other `perspective.*` commands refuse such a
 `plane` in a saved step too; a null there still counts as omitted.
+
+These commands refuse a string, a number, an explicit null or another value that is not true or false with
+`` `multiple` must be true or false ``, naming the key, and change nothing: `multiple` in `assets.add`, `apply` in
+`brush.addFromLibrary`, `place` in `symbol.addFromLibrary`, `clearOverrides` in `charStyle.apply` and `paraStyle.apply`,
+`all` in `dataset.update`, `locked` in `variable.lock`, `image` in `document.exportForWeb.preview`, `reset` in
+`webExport.settings` and `print.tiling.set`, `includeDocument` in `document.pdfSettings`, `forPrinter` in `file.print`,
+`overrideCharColor` in `graphicStyle.setOptions`, `stop` in `links.findFiles` and `text.findFontFiles`, `copy` in
+`links.relink`, `add` in `select.anchorsMany`, `appearance`, `size` and `includeCanvas` in `select.globalEditOptions` and
+when `select.globalEdit` starts, `source` in `shaper.select`, and `selectionOnly` in `text.fonts` and `text.replaceFont`.
+The `separateArtboards` option of a save in a VectorCraft format, `.ai` or `.ait` and the `selectedOnly` option of an EPS save
+are checked in the same way, but there a null counts as left out. The `range` that goes with `separateArtboards` must be a
+string or null, which saves every artboard. A save with `aiVersion` `"7"` does not read
+`separateArtboards`. `document.patch` refuses such an `editLocked`. A saved step with
+such a value plays with the default, except for a `range` in a `.ai`, `.ait` or EPS save.
 
 `text.setStyle` refuses a `size` that is neither a number nor a length with a unit (`"12 pt"`, `"5 mm"`) with
 `` `size` must be a number, not true ``, and a `tracking` that is neither a number nor a number written as a string
@@ -30181,7 +30207,7 @@ returns the last search's state with the files found so far for each font: `sear
 and the `name`, `fvar` and `OS/2` tables of `.ttf`, `.otf`, `.ttc` and `.otc` files and, on macOS, of suitcase fonts
 (extensionless or `.suit` files whose fonts are in their resource fork), and it lists a file for a font only when adding
 the file makes the font resolve exactly as `text.fonts` resolves it. It ends after `maxSeconds` (60 by default, 1 to
-600; another number is an error, except in a saved step, which uses the nearest end of the range), at its limits on the entries listed (10,000,000), the folders waiting to be listed (1,000,000), the font files
+600; another value is an error, except in a saved step, which uses the nearest end of the range, or 60 for a value that is not a number), at its limits on the entries listed (10,000,000), the folders waiting to be listed (1,000,000), the font files
 read (10,000) and the files kept (1,000), or once every font has a file. Folders more than 64 levels below the picked
 one are skipped and counted in `skipped`. A search does not read a font file larger than 256 MB, which
 `text.addFontFiles` does not copy, or a suitcase font whose resource fork is larger than 8 MB.
