@@ -11030,6 +11030,9 @@ already walks Image Trace. Short agent entry points:
   box, or black when the current stroke is none.
   For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
+  Each group takes the text wrap options of the object it replaces, unless its outline has more than 20,000 anchors and
+  subpaths and is larger than the object's, or type below would take too much work to wrap around it. The reply then has the
+  Text Wrap warning in `warning` and `warningDetails`. These limits are VectorCraft's own.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a
@@ -26454,7 +26457,9 @@ compound path or a Shaper Group in the Layers panel (moved, copied, merged, coll
 `object.clippingMask.make`, `object.compoundPath.make`, `shaper.releaseSource` or
 `object.transform` with `releaseOutside`. It also applies to the Release commands of envelopes, blends, Repeats, Intertwine groups,
 Mockups, compound paths and Live Paint groups, to `addon.cleanup.releaseAll`, to the Expand commands of envelopes, blends and Repeats,
-and to `object.expand`. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
+to `object.expand`, and to `object.flattenTransparency` when it replaces a Repeat with its copies. A gradient mesh counts as its
+bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same applies
+there and to the Global Edit peers that expand with it. When the outline of a group with a text wrap counts such an object, the group loses its options first. A
 clip group does not count what it clips. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
 VectorCraft's own.
 

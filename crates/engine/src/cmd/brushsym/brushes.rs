@@ -3,7 +3,9 @@ use super::{
     anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
+use crate::cmd::intertwine::fit_freed_wraps;
 use crate::cmd::newart::NewArt;
+use crate::cmd::textwrap_results::{note_dropped, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
 
@@ -1307,7 +1309,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         // Object transparency belongs to the whole replacement, once, including its brush art.
         super::super::object::copy_transparency(&mut group, n);
         if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
-            super::super::object::copy_transparency(Arc::make_mut(base), &Node::group(NodeId(0), vec![]));
+            let base = Arc::make_mut(base);
+            super::super::object::copy_transparency(base, &Node::group(NodeId(0), vec![]));
+            // The replacement takes the text wrap options too.
+            base.extras_mut().wrap = None;
         }
         // Clear the base's transparency and transfer effects while it is still first, then put
         // the whole editable base above brush art that originally painted below its rows.
@@ -1415,24 +1420,38 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
-    let out = s.edit("Expand", |d, sel| {
-        let mut out = vec![];
-        for id in &ids {
-            let Some(n) = d.node(*id).cloned() else { continue };
-            let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
-            let Some(g) = expanded else { continue };
-            let mut g = d.reid(&g);
-            let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
-            crate::cmd::object::mark_replacement(d, &[*id], &mut g);
-            let gid = g.id;
-            d.remove(*id)?;
-            d.insert(par, idx, g)?;
-            out.push(gid);
-        }
-        sel.set(out.iter().copied());
-        Ok(out)
+    let (out, wrap_dropped) = with_dropped(|| {
+        s.edit("Expand", |d, sel| {
+            let before = d.clone();
+            let out = replace_with_brush_art(d, &ids)?;
+            fit_freed_wraps(&before, d, out.iter().copied())?;
+            sel.set(out.iter().copied());
+            Ok(out)
+        })
     })?;
-    Ok(json!({ "ids": ids_json(&out) }))
+    let mut reply = json!({ "ids": ids_json(&out) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// Replace each brushed object of `ids` in `d` with the group of its brush art, which takes its text
+/// wrap options within the outline limit ([`Node::take_text_wrap`]). Returns the ids of the groups.
+fn replace_with_brush_art(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    let mut out = vec![];
+    for id in ids {
+        let Some(n) = d.node(*id).cloned() else { continue };
+        let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
+        let Some(g) = expanded else { continue };
+        let mut g = d.reid(&g);
+        let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+        crate::cmd::object::mark_replacement(d, &[*id], &mut g);
+        note_dropped(g.take_text_wrap(&n));
+        let gid = g.id;
+        d.remove(*id)?;
+        d.insert(par, idx, g)?;
+        out.push(gid);
+    }
+    Ok(out)
 }
 
 /// Paints a `path.freehand` stroke with the brush `brush` names, in one undo step with the path.

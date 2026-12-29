@@ -1593,6 +1593,22 @@ pub(crate) fn propagate(
     Ok(result)
 }
 
+/// After Expand Gradient Mesh, an edit of `before`: take text wrap options off the groups made of the
+/// `selected` meshes and of their Global Edit peers `spread`, the largest first, as far as the work limit
+/// needs it ([`super::intertwine::fit_freed_wraps`]). Does nothing for another `mesh_effect`.
+pub(crate) fn fit_expanded_mesh_wraps(
+    before: &Document,
+    d: &mut Arc<Document>,
+    mesh_effect: MeshEffect<'_>,
+    selected: &[NodeId],
+    spread: &[NodeId],
+) -> Result<()> {
+    if !matches!(mesh_effect, MeshEffect::Expand(_)) {
+        return Ok(());
+    }
+    super::intertwine::fit_freed_wraps(before, Arc::make_mut(d), selected.iter().chain(spread).copied())
+}
+
 /// Store on their graphs what the members `edited`, and the objects in them, took on the paths directly in a graph
 /// series, and the transparency a series group among them took, for the graph's next redraw. The edited member is left to
 /// the edit's own command.

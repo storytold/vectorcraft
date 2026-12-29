@@ -15,11 +15,12 @@ use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::edit::check_named_editable;
 use super::super::effectcmd::draws_solids;
 use super::super::oncanvas::{holding, stored_offset};
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
-    Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
-    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
+    Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Selection, Session,
+    Value, bad, check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
 };
 
 // ---------- Gradient mesh ----------
@@ -1884,7 +1885,7 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
     let session_id = s.doc()?.global_edit.as_ref().map(|ge| ge.id);
     let expansion = MeshExpansion::default();
-    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&expansion), |d, sel| {
+    let expand = |d: &mut Document, sel: &mut Selection| {
         let mut out = vec![];
         expansion.left.set(mesh_budget(d));
         for m in &meshes {
@@ -1895,8 +1896,13 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
         check_mesh_document_budget(d)?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    // The session fits the text wraps of the groups and of their Global Edit peers together.
+    let effect = super::super::globaledit::MeshEffect::Expand(&expansion);
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_with_mesh_effect("Expand Gradient Mesh", effect, expand))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(crate) fn expand_mesh(d: &mut Document, n: &Node, session: Option<(u64, NodeId)>, expansion: &MeshExpansion) -> Result<Node> {
@@ -2439,6 +2445,42 @@ mod tests {
         assert_eq!(expand_meshes(&mut d, &[a, b], both).ok(), Some(2), "exactly enough");
         assert_eq!(saved_size(&d).0 - before_objects, both.objects, "only the new pieces use the budget");
         assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
+    }
+
+    /// Expand Gradient Mesh with Global Edit on expands the other members too. When wrapping the area type
+    /// below around all the pieces is too much work, the expanded members lose their text wrap with a warning.
+    #[test]
+    fn global_edit_peers_of_an_expanded_mesh_drop_a_text_wrap_past_the_work_limit() {
+        use vectorcraft_doc::TextWrap;
+        use vectorcraft_doc::text::MAX_WRAP_WORK;
+
+        use crate::cmd::textwrap::FitLimit;
+
+        let wrap = TextWrap { offset: 3.0, invert: false };
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (30, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 12, "area": {"width": 200, "height": 100}}));
+            let [a, b] = [10, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+                id
+            });
+            run(&mut s, "select.set", json!({"ids": [a]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
+            let reply = {
+                let _limit = FitLimit::set(limit);
+                run(&mut s, "object.mesh.expand", json!({}))
+            };
+            let d = &s.doc().unwrap().doc;
+            for id in [a, b] {
+                let n = d.node(NodeId(id)).unwrap();
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit}: object {id}");
+                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit}: object {id}");
+            }
+            assert_eq!(reply["warning"].is_string(), !kept, "{limit}: {reply}");
+        }
     }
 
     #[test]

@@ -622,7 +622,8 @@ fn outermost_wrap_with(d: &Document, id: NodeId) -> Option<NodeId> {
 
 /// Take text wrap options off the objects `ids`, the largest first, as far as the edit from `before` to
 /// `d` needs it to fit the work limit ([`fit_plain_wraps`]). The edit took them out of live objects or
-/// compound paths, where the type below did not wrap around their own outlines.
+/// compound paths, where the type below did not wrap around their own outlines, or made them of brushed
+/// paths or gradient meshes.
 pub(crate) fn fit_freed_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
     let roots = freed_roots(d, ids);
     if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots) }
