@@ -43,13 +43,19 @@
 //!   their overlap shows, else the later one in the stack. Traps with Process Color leaves a pattern's
 //!   inks alone.
 //!
+//! A trap of one solid colour into another only adds ink. In a file, an overprinting ink takes the place
+//! of the same ink below it, so where the colour it lies on has as much of an ink, the trap has the most of
+//! each ink that either has, and an edge where that adds nothing gets no trap. Neither does an edge with
+//! paper white, on which no plate can leave a gap. An object that overprints shows the inks of the objects
+//! below it too, so its traps keep clear of those with more of an ink than the trap.
+//!
 //! Behaviour from the public descriptions only:
 //! <https://helpx.adobe.com/illustrator/using/trapping.html> and
 //! <https://helpx.adobe.com/illustrator/using/pathfinder-panel-overview.html> (feature names and
 //! option ranges; the defaults of 0.25 pt, 100% and 40% are VectorCraft's own choices, the pages
 //! give none).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest, PathSeg, Shape};
 use craft_geom::{FillRule, PathData, Point, Rect};
@@ -57,8 +63,8 @@ use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_doc::color::swatch::REGISTRATION;
-use vectorcraft_doc::color::{Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId};
+use vectorcraft_doc::color::{BlendMode, Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId};
 use vectorcraft_three_d::spend_boolean_work;
 
 use crate::util::{flag, num};
@@ -153,6 +159,95 @@ pub struct TrapSource {
     pub path: PathData,
     pub rule: FillRule,
     pub fill: Paint,
+    /// Whether the fill overprints what is below it.
+    pub overprint: bool,
+    /// Whether the fill's swatch is a spot colour, an ink of its own.
+    pub spot: bool,
+    /// What the fill shows of the art below it: more than [`Cover::Opaque`] also for a gradient with transparent
+    /// stops and a pattern.
+    pub cover: Cover,
+}
+
+/// How an object, with its opacity, blend mode, opacity mask and effects, shows the art below it. Of two that
+/// apply to the same art, the later one holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cover {
+    /// Not at all.
+    #[default]
+    Opaque,
+    /// Through it, with no more of an ink than its own color or the art below has.
+    Clear,
+    /// Multiplied: an ink that both have adds up.
+    Multiplied,
+    /// Mixed by another blend mode: what it gives over other art is not known.
+    Mixed,
+    /// Changed by a raster effect: how much ink the object itself has is not known.
+    Changed,
+}
+
+impl Cover {
+    /// That of object `n` for the art in it.
+    pub fn of(n: &Node) -> Self {
+        Self::blended(n.opacity, n.blend).max(Self::masked(n))
+    }
+
+    fn blended(opacity: f32, blend: BlendMode) -> Self {
+        match blend {
+            BlendMode::Normal if opacity >= 1.0 => Cover::Opaque,
+            // The most, or no more than the least, of each ink of the two in a CMYK document.
+            BlendMode::Normal | BlendMode::Darken | BlendMode::Lighten | BlendMode::Screen => Cover::Clear,
+            BlendMode::Multiply => Cover::Multiplied,
+            _ => Cover::Mixed,
+        }
+    }
+
+    /// For the opacity mask of `n` and the effects on its pixels.
+    fn masked(n: &Node) -> Self {
+        let mask = n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
+        Self::of_effects(&n.appearance.effects).max(if mask { Cover::Clear } else { Cover::Opaque })
+    }
+
+    fn of_effects(effects: &[Effect]) -> Self {
+        let cover = |e: &Effect| match &*e.id {
+            // They only draw around the art.
+            "stylize.dropShadow" | "stylize.outerGlow" => Cover::Opaque,
+            "stylize.feather" => Cover::Clear,
+            id if crate::is_raster(id) => Cover::Changed,
+            _ => Cover::Opaque,
+        };
+        effects.iter().filter(|e| e.visible).map(cover).max().unwrap_or_default()
+    }
+}
+
+/// Adds how `art` and the objects in it show the art below them, in the groups around `art` that do so as
+/// `around`, to `out`, by id.
+pub(crate) fn add_covers(art: &Node, around: Cover, out: &mut HashMap<NodeId, Cover>) {
+    let cover = around.max(Cover::of(art));
+    if cover != Cover::Opaque {
+        let known = out.entry(art.id).or_default();
+        *known = cover.max(*known);
+    }
+    art.children().into_iter().flatten().for_each(|c| add_covers(c, cover, out));
+}
+
+impl TrapSource {
+    /// `path`, that of object `n`, with the top fill of appearance `a` that draws and the swatches of `doc`.
+    /// Without a document, any swatch counts as a spot colour. An object at 0% opacity has no fill to trap or
+    /// to hide others with.
+    pub fn of(path: PathData, rule: FillRule, n: &Node, a: &Appearance, doc: Option<&Document>) -> Self {
+        let top = top_item(a).filter(|_| n.opacity > 0.0);
+        let fill = top.map_or(Paint::None, |i| i.paint().clone());
+        let whole = match &fill {
+            Paint::Solid { .. } => true,
+            Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+            Paint::None | Paint::Pattern { .. } => false,
+        };
+        let item = top.map(|i| Cover::blended(i.opacity(), i.blend()).max(Cover::of_effects(i.effects())));
+        let cover = Cover::of(n).max(item.unwrap_or_default()).max(if whole { Cover::Opaque } else { Cover::Clear });
+        let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot));
+        let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
+        TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, cover }
+    }
 }
 
 /// One trap: its outline, its paint (the spreading fill, tinted) with its opacity, and the sources
@@ -169,10 +264,10 @@ pub struct TrapPiece {
 
 /// The fill that an object with appearance `a` traps with: its top one that draws. A hidden fill, one
 /// of no paint, one at 0% opacity and a gradient whose stops are all at 0% don't.
-pub fn top_fill(a: &Appearance) -> Paint {
+fn top_item(a: &Appearance) -> Option<&AppearanceItem> {
     let clear = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().all(|s| s.opacity <= 0.0));
     let draws = |i: &&AppearanceItem| i.is_fill() && i.opacity() > 0.0 && crate::paints(i) && !clear(i.paint());
-    a.items.iter().rev().find(draws).map_or(Paint::None, |i| i.paint().clone())
+    a.items.iter().rev().find(draws)
 }
 
 /// Can an object filled with `p` trap? Not one without a fill, with Registration (as a gradient
@@ -485,6 +580,139 @@ fn same_color(a: (&Paint, &[Point]), b: (&Paint, &[Point])) -> bool {
         && (!plates || same(&plates_of(a.0), &plates_of(b.0)))
 }
 
+/// The inks a solid fill prints: cyan, magenta, yellow and black, or a spot ink by its name.
+#[derive(Clone, Copy, Debug)]
+struct Inks<'a> {
+    process: [f32; 4],
+    spot: Option<(&'a str, f32)>,
+}
+
+/// Amounts of an ink this near are the same.
+const SAME_INK: f32 = 1e-4;
+
+impl<'a> Inks<'a> {
+    fn of(fill: &'a Paint, spot: bool) -> Self {
+        match fill {
+            Paint::Solid { swatch: Some(name), tint, .. } if spot => Inks { process: [0.0; 4], spot: Some((name, *tint)) },
+            _ => Inks { process: fill.color().map_or([0.0; 4], |c| c.to_cmyk()), spot: None },
+        }
+    }
+
+    /// Is it the paper?
+    fn none(&self) -> bool {
+        self.process.iter().chain(self.spot.iter().map(|(_, tint)| tint)).all(|ink| *ink <= SAME_INK)
+    }
+
+    /// Those that it has more of than `below`, and no others.
+    fn over(&self, below: &Inks) -> Self {
+        let mut process = self.process;
+        for (ink, there) in process.iter_mut().zip(below.process) {
+            if *ink <= there + SAME_INK {
+                *ink = 0.0;
+            }
+        }
+        let has = |(name, tint): &(&str, f32)| below.spot.is_some_and(|(there, amount)| there == *name && *tint <= amount + SAME_INK);
+        Inks { process, spot: self.spot.filter(|ink| !has(ink)) }
+    }
+}
+
+/// The paint of a trap that spreads source `from` into source `into`, which covers the art below it as `cover`
+/// says. When `into` has as much of one of its
+/// inks, it is the process color with the most of each ink that either has, or without those inks where the
+/// amounts of `into` are not known: they are less than its color has when the art below shows through it.
+/// `None` when it adds no ink, or when how much `into` has is not known for a raster effect.
+fn added_paint(from: &TrapSource, into: &TrapSource, cover: Cover, o: &TrapOptions) -> Option<Paint> {
+    let below = Inks::of(&into.fill, into.spot);
+    if cover == Cover::Changed || below.none() || Inks::of(&from.fill, from.spot).over(&below).none() {
+        return None;
+    }
+    let paint = trap_paint(&from.fill, o).0;
+    let whole = Inks::of(&paint, from.spot);
+    let added = whole.over(&below);
+    if added.none() {
+        return None;
+    }
+    // The plates of an RGB or Lab colour are only known once it is converted, so a trap of one stays as it is.
+    let exact = |c: Option<Color>| matches!(c, Some(Color::Cmyk { .. } | Color::Gray { .. }));
+    if added.process == whole.process || !exact(paint.color()) {
+        return Some(paint);
+    }
+    // A shared ink that is left out stays in a file with overprint mode 1. Others, such as PDF/A-2, replace
+    // it by 0%, so the trap has it itself where its amount is known.
+    let known = cover == Cover::Opaque && exact(into.fill.color());
+    let [c, m, y, k] = std::array::from_fn(|i| if known { whole.process[i].max(below.process[i]) } else { added.process[i] });
+    Some(Paint::solid(Color::cmyk(c, m, y, k)))
+}
+
+/// The sources of traps, for what lies below one ([`clear_of_inks_below`]).
+struct Stack<'a> {
+    sources: &'a [TrapSource],
+    /// The bounds of the sources that draw.
+    boxes: Vec<Option<Rect>>,
+    /// Those that pass over each other, where which one is in front depends on the place.
+    woven: &'a HashSet<usize>,
+}
+
+/// `band`, a trap painted with `paint` that lies on source `into` of `stack`, without what lies on sources below
+/// `into` that show through it, for its overprint or because it is not opaque, and give more of an ink there
+/// than the trap has. `cover` tells how a source shows the art below it, and `through` how `into` shows a given
+/// source below it. `None` when the cuts take more steps than a check of a 3D effect has left.
+fn clear_of_inks_below(
+    mut band: PathData,
+    (paint, spot): (&Paint, bool),
+    stack: &Stack,
+    into: usize,
+    (cover, through): (impl Fn(usize) -> Cover, impl Fn(usize) -> Cover),
+) -> Option<PathData> {
+    let opaque = cover(into) == Cover::Opaque;
+    let Some(over) = stack.sources.get(into).filter(|s| s.overprint || !opaque) else { return Some(band) };
+    let Some(bounds) = band.bounds() else { return Some(band) };
+    // `into` is in front all over the band, so a later source that is there is raised under it.
+    let woven = |i: usize| stack.woven.contains(&i);
+    let under = |i: usize| i < into || (i > into && woven(into) && woven(i));
+    let near =
+        |(i, (s, b)): (usize, (_, &Option<Rect>))| (under(i) && b.is_some_and(|b| b.overlaps(bounds))).then(|| (s, cover(i), through(i), woven(i)));
+    let below: Vec<(&TrapSource, Cover, Cover, bool)> = stack.sources.iter().zip(&stack.boxes).enumerate().rev().filter_map(near).collect();
+    let cut = |a: &PathData, b: &PathData, rule, op| spend_boolean_work([a, b]).then(|| po::boolean(a, FillRule::NonZero, b, rule, op));
+    let (trap, own) = (Inks::of(paint, spot), Inks::of(&over.fill, over.spot));
+    // How much of an ink another fill has: the process ink `Ok(i)`, or the spot ink of the trap.
+    let amount = |of: &Inks, ink: Result<usize, &str>| match ink {
+        Ok(i) => of.process.get(i).copied().unwrap_or_default(),
+        Err(name) => of.spot.filter(|(there, _)| *there == name).map_or(0.0, |(_, amount)| amount),
+    };
+    for ink in (0..4).map(Ok).chain(trap.spot.map(|(name, _)| Err(name))) {
+        let (most, own) = (amount(&trap, ink), amount(&own, ink));
+        // An ink of an opaque `into` itself takes the place of the same one below it.
+        if most <= SAME_INK || (opaque && own > SAME_INK) {
+            continue;
+        }
+        // Where the ink of the art below still shows, from the top down.
+        let mut shows = band.clone();
+        for (s, cover, through, woven) in &below {
+            if shows.is_empty() || band.is_empty() {
+                break;
+            }
+            // A gradient or pattern can have any amount of it.
+            let known = matches!(s.fill, Paint::Solid { .. }) && !s.fill.is_registration();
+            let there = if known { amount(&Inks::of(&s.fill, s.spot), ink) } else { f32::INFINITY };
+            // Two amounts that multiply give more than either.
+            let mixed = [(*through, own > SAME_INK && there > SAME_INK), (*cover, there > SAME_INK)];
+            let mixed = mixed.iter().any(|(cover, both)| *cover >= Cover::Mixed || (*cover == Cover::Multiplied && *both));
+            let hidden = *through == Cover::Opaque && (!over.overprint || own > SAME_INK);
+            if !hidden && (mixed || there > most + SAME_INK) {
+                let hit = cut(&shows, &s.path, s.rule, po::BoolOp::Intersect)?;
+                band = cut(&band, &hit, FillRule::NonZero, po::BoolOp::Difference)?;
+            }
+            // An opaque fill hides the ink below it when it has some itself, and all inks when it doesn't
+            // overprint. Which of two is in front is not known here where they pass over each other.
+            if !*woven && *cover == Cover::Opaque && (!s.overprint || there > SAME_INK) {
+                shows = cut(&shows, &s.path, s.rule, po::BoolOp::Difference)?;
+            }
+        }
+    }
+    Some(band)
+}
+
 /// The paint of a trap that spreads the fill `p`, and its opacity.
 fn trap_paint(p: &Paint, o: &TrapOptions) -> (Paint, f32) {
     let mut paint = p.clone();
@@ -519,11 +747,21 @@ fn trap_paint(p: &Paint, o: &TrapOptions) -> (Paint, f32) {
 /// Where some sources are raised over others, for a stack of the sources with the given indices.
 pub(crate) type WeavesOf<'a> = &'a dyn Fn(&[usize]) -> Vec<po::Weave>;
 
-/// The visible part of each source: the faces of their arrangement that it is the top one of.
-/// Sources that paint no fill hide nothing and have none. `weaves` raise some of them over others. With
-/// them, the pairs `(i, j)` of patterns where `i` shows in front of `j` in some place, whichever comes
-/// later in the stack. There are none without weaves, where the later one always is in front.
-fn visible(sources: &[TrapSource], weaves: WeavesOf) -> (Vec<PathData>, HashSet<(usize, usize)>) {
+/// What shows of the sources ([`visible`]).
+struct Visible {
+    /// The visible part of each source: the faces of their arrangement that it is the top one of.
+    parts: Vec<PathData>,
+    /// The pairs `(i, j)` of patterns where `i` shows in front of `j` in some place, whichever comes later in the
+    /// stack. There are none without weaves, where the later one always is in front.
+    over: HashSet<(usize, usize)>,
+    /// The sources that the weaves let pass over each other, with those between them in the stack, which a
+    /// raised one passes over too.
+    woven: HashSet<usize>,
+}
+
+/// What shows of `sources`. Those that paint no fill hide nothing and have no visible part. `weaves` raise some
+/// of them over others.
+fn visible(sources: &[TrapSource], weaves: WeavesOf) -> Visible {
     let is_pattern = |i: usize| sources.get(i).is_some_and(|s| matches!(s.fill, Paint::Pattern { .. }));
     let mut over = HashSet::new();
     let mut shapes = vec![];
@@ -550,7 +788,9 @@ fn visible(sources: &[TrapSource], weaves: WeavesOf) -> (Vec<PathData>, HashSet<
         1 => f.pop().unwrap_or_default(),
         _ => po::unite_all(&f.iter().map(|p| (p, FillRule::NonZero)).collect::<Vec<_>>()),
     });
-    (faces.collect(), over)
+    let span = |w: &po::Weave| w.parts.iter().map(|p| p.start).min().unwrap_or(0)..w.parts.iter().map(|p| p.end).max().unwrap_or(0);
+    let woven = weaves.iter().flat_map(span).filter_map(|i| kept.get(i).copied()).collect();
+    Visible { parts: faces.collect(), over, woven }
 }
 
 /// Has [`visible`] given no areas at all, though one of `sources` has some? The shapes are then too
@@ -619,7 +859,7 @@ pub fn traps(sources: &[TrapSource], o: &TrapOptions) -> Vec<TrapPiece> {
 /// [`traps`], but `None` for a [`TrapFailure`], as opposed to `Some` of an empty list when no edges
 /// meet.
 pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    try_traps_between(sources, o, |_, _| true).ok()
+    try_traps_between(sources, o, |_, _| true, |_, _, _| Cover::Opaque).ok()
 }
 
 /// Why no traps could be made.
@@ -637,15 +877,21 @@ pub enum TrapFailure {
 }
 
 /// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
-/// the art below them.
-pub fn try_traps_between(sources: &[TrapSource], o: &TrapOptions, wanted: impl Fn(usize, usize) -> bool) -> Result<Vec<TrapPiece>, TrapFailure> {
-    woven_traps_between(sources, &|_| vec![], o, wanted)
+/// the art below them. `around` tells how the groups that a source is in, but not the traps between the two
+/// given ones, nor the last source given, show the art below it.
+pub fn try_traps_between(
+    sources: &[TrapSource],
+    o: &TrapOptions,
+    wanted: impl Fn(usize, usize) -> bool,
+    around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
+) -> Result<Vec<TrapPiece>, TrapFailure> {
+    woven_traps_between(sources, &|_| vec![], o, wanted, around)
 }
 
 /// [`try_traps`] of sources that `weaves` raise over each other in some areas: the traps follow the edges
 /// that show there.
 pub(crate) fn try_woven_traps(sources: &[TrapSource], weaves: WeavesOf, o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    woven_traps_between(sources, weaves, o, |_, _| true).ok()
+    woven_traps_between(sources, weaves, o, |_, _| true, |_, _, _| Cover::Opaque).ok()
 }
 
 /// [`try_traps_between`] of sources that `weaves` raise over each other in some areas.
@@ -654,6 +900,7 @@ fn woven_traps_between(
     weaves: WeavesOf,
     o: &TrapOptions,
     wanted: impl Fn(usize, usize) -> bool,
+    around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
     let fills: Vec<Option<Paint>> = sources.iter().map(placed_fill).collect();
     if fills.iter().flatten().count() < 2 {
@@ -663,7 +910,7 @@ fn woven_traps_between(
     if !(w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0) {
         return Ok(vec![]); // `trap_band` cuts nothing with these.
     }
-    let (vis, over) = visible(sources, weaves);
+    let Visible { parts: vis, over, woven } = visible(sources, weaves);
     if lost(sources, &vis) {
         return Err(TrapFailure::NoAreas);
     }
@@ -675,6 +922,8 @@ fn woven_traps_between(
     let (w, r) = (w.clamp(po::TRAP_MIN_WIDTH, po::TRAP_MAX_WIDTH), r.clamp(po::TRAP_HEIGHT_WIDTH_RANGE.0, po::TRAP_HEIGHT_WIDTH_RANGE.1));
     let extent = rects.iter().flatten().flat_map(|b| [b.x0, b.y0, b.x1, b.y1]).fold(0.0_f64, |m, v| m.max(v.abs()));
     let hair = 1e-9 * (1.0 + extent + w * r.max(1.0));
+    let whole = |s: &TrapSource| s.path.bounds().filter(|_| !s.fill.is_none() && finite(&s.path));
+    let stack = Stack { sources, boxes: sources.iter().map(whole).collect(), woven: &woven };
     let mut out = vec![];
     let pairs = near_pairs(&rects, w + hair, w * r + hair).ok_or(TrapFailure::TooManyPairs)?;
     for (i, j) in pairs {
@@ -712,11 +961,31 @@ fn woven_traps_between(
         if o.reverse && !dark.iter().flatten().any(|(c, opacity)| shows(*opacity) && rich_black(*c)) {
             (from, into) = (into, from);
         }
+        let solid = |i: usize| matches!(sources[i].fill, Paint::Solid { .. });
+        let paper = |i: usize| solid(i) && Inks::of(&sources[i].fill, sources[i].spot).none();
+        if paper(from) || paper(into) {
+            continue;
+        }
+        let cover = |source: usize| sources[source].cover.max(around(source, (i, j), None));
+        // How `into` shows a source below it: a group that holds both draws them together before its own opacity.
+        let over = |below: usize| sources[into].cover.max(around(into, (i, j), Some(below)));
+        let added = if solid(from) && solid(into) {
+            let Some(paint) = added_paint(&sources[from], &sources[into], cover(into), o) else { continue };
+            Some(paint)
+        } else {
+            None
+        };
         // Each band counts before it is cut, for a check of a 3D effect that limits its geometry.
         if !spend_boolean_work([&vis[from], &vis[into]]) {
             return Err(TrapFailure::TooManyPairs);
         }
         let mut band = po::trap_band(&vis[from], FillRule::NonZero, &vis[into], FillRule::NonZero, o.thickness, o.height_width, o.precision);
+        if let Some(paint) = &added {
+            let Some(clear) = clear_of_inks_below(band, (paint, sources[from].spot), &stack, into, (cover, over)) else {
+                return Err(TrapFailure::TooManyPairs);
+            };
+            band = clear;
+        }
         if o.remove_redundant {
             band = po::remove_redundant_points(&band, o.precision);
         }
@@ -724,7 +993,10 @@ fn woven_traps_between(
             continue;
         }
         let spreads = if from == i { &held_i } else { &held_j };
-        let (paint, opacity) = trap_paint(spreads.as_ref().map_err(|failure| *failure)?, o);
+        let (paint, opacity) = match added {
+            Some(paint) => (paint, 1.0),
+            None => trap_paint(spreads.as_ref().map_err(|failure| *failure)?, o),
+        };
         if opacity <= 0.0 {
             continue; // Pattern tiles at a tint of 0% draw nothing.
         }
@@ -752,7 +1024,7 @@ mod tests {
     use super::*;
 
     fn src(r: Rect, c: Color) -> TrapSource {
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill: Paint::solid(c) }
+        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill: Paint::solid(c), overprint: false, spot: false, cover: Cover::Opaque }
     }
 
     fn yellow() -> Color {
@@ -780,6 +1052,17 @@ mod tests {
         // Eight segments of 8 steps, and the corners of each rectangle as pairs of 64.
         assert!(vectorcraft_three_d::geometry_work() - before >= 8 * 8 + 8 * 64);
         assert!(vectorcraft_three_d::within_geometry_work(1, || try_traps(&abutting(), &o)).is_none());
+        // The cuts for what lies below an overprinting object count too.
+        let work = |s: &[TrapSource]| {
+            let before = vectorcraft_three_d::geometry_work();
+            traps(s, &o);
+            vectorcraft_three_d::geometry_work() - before
+        };
+        let mut s = abutting();
+        s.insert(0, src(Rect::new(20.0, 10.0, 80.0, 30.0), Color::cmyk(0.0, 0.0, 1.0, 0.2)));
+        let whole = work(&s);
+        s[2].overprint = true;
+        assert!(work(&s) > whole + 3 * 8 * 8, "the cuts count");
     }
 
     #[test]
@@ -808,7 +1091,7 @@ mod tests {
 
     #[test]
     fn reverse_traps_leave_rich_black_alone() {
-        let rich = Color::cmyk(0.6, 0.4, 0.4, 1.0);
+        let rich = Color::cmyk(0.6, 0.4, 0.2, 1.0);
         let s = vec![src(Rect::new(0.0, 0.0, 50.0, 40.0), yellow()), src(Rect::new(50.0, 0.0, 100.0, 40.0), rich)];
         let t = traps(&s, &TrapOptions { reverse: true, ..Default::default() });
         assert_eq!(t[0].from, 0, "the yellow still spreads into the rich black");
@@ -834,6 +1117,193 @@ mod tests {
         }
     }
 
+    /// The paint of the trap between a square filled with `a` and one with `b` beside it.
+    fn trap_between(a: &TrapSource, b: &TrapSource, o: &TrapOptions) -> Option<Paint> {
+        let beside = TrapSource { path: rectangle(Rect::new(50.0, 0.0, 100.0, 40.0)), ..b.clone() };
+        let made = traps(&[TrapSource { path: rectangle(Rect::new(0.0, 0.0, 50.0, 40.0)), ..a.clone() }, beside], o);
+        assert!(made.len() < 2);
+        made.first().map(|t| t.paint.clone())
+    }
+
+    /// A trap has no less of an ink than the colour it lies on, unless it has none, and there is no trap
+    /// where it adds nothing: at paper white, and between colours whose lighter one has no ink of its own.
+    #[test]
+    fn a_trap_never_takes_ink_away() {
+        let one = |c: Color| src(Rect::ZERO, c);
+        let cmyk = |c, m, y, k| one(Color::cmyk(c, m, y, k));
+        let spot = |name: &str, tint| TrapSource {
+            fill: Paint::Solid { color: Color::cmyk(0.0, 0.9, 0.8, 0.0).tinted(tint), swatch: Some(name.into()), tint },
+            spot: true,
+            ..one(Color::BLACK)
+        };
+        let global = TrapSource { spot: false, ..spot("Global red", 1.0) };
+        let white_ink =
+            TrapSource { fill: Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("White".into()), tint: 1.0 }, ..spot("", 1.0) };
+        let o = TrapOptions::default();
+        let reverse = TrapOptions { reverse: true, ..o };
+        let process = TrapOptions { process: true, ..o };
+        let solid = |c, m, y, k| Some(Paint::solid(Color::cmyk(c, m, y, k)));
+        for (what, a, b, o, want) in [
+            ("white and cyan", cmyk(0.0, 0.0, 0.0, 0.0), cmyk(1.0, 0.0, 0.0, 0.0), o, None),
+            ("white and cyan, reversed", cmyk(0.0, 0.0, 0.0, 0.0), cmyk(1.0, 0.0, 0.0, 0.0), reverse, None),
+            ("RGB white and black", one(Color::rgb(1.0, 1.0, 1.0)), one(Color::rgb(0.0, 0.0, 0.0)), o, None),
+            ("yellow and red", cmyk(0.0, 0.0, 1.0, 0.0), cmyk(0.0, 1.0, 1.0, 0.0), o, None),
+            ("yellow and red, reversed", cmyk(0.0, 0.0, 1.0, 0.0), cmyk(0.0, 1.0, 1.0, 0.0), reverse, solid(0.0, 0.4, 1.0, 0.0)),
+            ("green and orange", cmyk(0.5, 0.0, 1.0, 0.0), cmyk(0.0, 1.0, 0.5, 0.2), o, solid(0.2, 1.0, 0.5, 0.2)),
+            ("less of an ink below", cmyk(0.0, 0.0, 1.0, 0.0), cmyk(0.0, 1.0, 0.1, 0.0), o, solid(0.0, 0.0, 0.4, 0.0)),
+            ("green and RGB red", cmyk(0.5, 0.0, 1.0, 0.0), one(Color::rgb(1.0, 0.0, 0.0)), o, solid(0.2, 0.0, 0.0, 0.0)),
+            ("two tints of a spot", spot("Red", 0.4), spot("Red", 1.0), o, None),
+            ("two tints of a spot, in process inks", spot("Red", 0.4), spot("Red", 1.0), process, None),
+            (
+                "a spot and red",
+                spot("Red", 1.0),
+                cmyk(0.0, 1.0, 1.0, 0.5),
+                o,
+                Some(Paint::Solid { color: Color::cmyk(0.0, 0.9, 0.8, 0.0).tinted(0.4), swatch: Some("Red".into()), tint: 0.4 }),
+            ),
+            ("a spot and red, in process inks", spot("Red", 1.0), cmyk(0.0, 1.0, 1.0, 0.5), process, None),
+            ("a global swatch and red", global, cmyk(0.0, 1.0, 1.0, 0.5), o, None),
+        ] {
+            assert_eq!(trap_between(&a, &b, &o), want, "{what}");
+        }
+        let white = trap_between(&white_ink, &cmyk(1.0, 0.0, 0.0, 0.0), &o);
+        assert!(matches!(white, Some(Paint::Solid { swatch: Some(name), .. }) if name == "White"), "a white spot ink is an ink");
+    }
+
+    /// Where the art below shows through an object, the trap leaves out the inks they share, as the amount
+    /// there is less than the object's color has, and it keeps clear of the ink below as on one that
+    /// overprints.
+    #[test]
+    fn a_trap_on_an_object_that_is_not_opaque_only_has_the_inks_it_adds() {
+        let green = src(Rect::ZERO, Color::cmyk(0.5, 0.0, 1.0, 0.0));
+        let orange = src(Rect::ZERO, Color::cmyk(0.0, 1.0, 0.5, 0.2));
+        let o = TrapOptions::default();
+        assert_eq!(trap_between(&green, &orange, &o), Some(Paint::solid(Color::cmyk(0.2, 1.0, 0.5, 0.2))));
+        let clear = |s: TrapSource| TrapSource { cover: Cover::Clear, ..s };
+        assert_eq!(trap_between(&green, &clear(orange), &o), Some(Paint::solid(Color::cmyk(0.2, 0.0, 0.0, 0.0))));
+        let right = |c| clear(src(Rect::new(40.0, 0.0, 100.0, 40.0), c));
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let left = |w| src(Rect::new(0.0, 0.0, w, 40.0), yellow());
+        assert_eq!(traps(&[left(40.0), right(cyan)], &o).len(), 1);
+        assert!(traps(&[left(60.0), right(cyan)], &o).is_empty(), "the yellow shows through the cyan");
+        // Another one between them does not hide the yellow either.
+        let ground = src(Rect::new(40.0, 0.0, 100.0, 40.0), yellow());
+        assert!(traps(&[ground.clone(), right(blue()), left(40.0), right(cyan)], &o).is_empty());
+        let hidden = traps(&[ground, TrapSource { cover: Cover::Opaque, ..right(blue()) }, left(40.0), right(cyan)], &o);
+        assert_eq!(hidden.len(), 1);
+    }
+
+    /// Where inks mix below a trap or in the object it lies on, their amount is not known, so the trap keeps clear
+    /// of them, but not of an ink that only one of them has.
+    #[test]
+    fn a_trap_keeps_clear_of_inks_that_mix_below_it() {
+        let (page, left, right) = (Rect::new(0.0, 0.0, 100.0, 40.0), Rect::new(0.0, 0.0, 40.0, 40.0), Rect::new(40.0, 0.0, 100.0, 40.0));
+        let pale = |r| src(r, Color::cmyk(0.0, 0.0, 0.3, 0.0));
+        let cyan = |y| src(right, Color::cmyk(1.0, 0.0, y, 0.0));
+        let with = |cover, s| TrapSource { cover, ..s };
+        let count = |s: &[TrapSource]| traps(s, &TrapOptions::default()).len();
+        // 30% yellow twice is less than the 40% of the trap when each hides the other, and 51% multiplied.
+        for (cover, want) in [(Cover::Opaque, 1), (Cover::Clear, 1), (Cover::Multiplied, 0), (Cover::Mixed, 0), (Cover::Changed, 0)] {
+            let over = TrapSource { overprint: true, ..cyan(0.0) };
+            assert_eq!(count(&[pale(page), with(cover, pale(right)), src(left, yellow()), over]), want, "{cover:?} below");
+            assert_eq!(count(&[pale(page), src(left, yellow()), with(cover, cyan(0.3))]), want, "{cover:?} into");
+        }
+        assert_eq!(count(&[pale(page), src(left, yellow()), with(Cover::Multiplied, cyan(0.0))]), 1, "one yellow");
+        assert_eq!(count(&[pale(page), src(left, yellow()), with(Cover::Mixed, cyan(0.0))]), 0, "any blend mode");
+        assert_eq!(count(&[src(left, yellow()), with(Cover::Mixed, cyan(0.0))]), 1, "nothing below it");
+        assert_eq!(count(&[src(left, yellow()), with(Cover::Changed, cyan(0.0))]), 0, "a raster effect");
+    }
+
+    /// A later source that an Intertwine puts below the one a trap lies on counts as below it.
+    #[test]
+    fn a_trap_on_a_raised_object_keeps_the_ink_of_the_one_it_passes_over() {
+        let over = TrapSource { overprint: true, ..src(Rect::new(40.0, 0.0, 100.0, 40.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+        let later = src(Rect::new(40.0, 0.0, 70.0, 40.0), yellow());
+        let s = [src(Rect::new(0.0, 0.0, 40.0, 40.0), yellow()), over, later];
+        let raised = vec![po::Raised { part: 0, area: rectangle(Rect::new(30.0, -10.0, 80.0, 50.0)), rule: FillRule::NonZero }];
+        let woven = |s: &[TrapSource]| {
+            let made = try_woven_traps(s, &|_| vec![po::Weave { parts: vec![1..2, 2..3], raised: raised.clone() }], &TrapOptions::default()).unwrap();
+            made.iter().filter(|t| (t.from, t.into) == (0, 1)).count()
+        };
+        assert_eq!(woven(&s), 0, "the trap has less yellow than the later object under it");
+        let [left, over, later] = s;
+        let magenta = TrapSource { fill: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), ..later };
+        assert_eq!(woven(&[left, over, magenta]), 1);
+        // An object outside of the weave hides the yellow below it as elsewhere.
+        let page = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let hidden = [src(page, yellow()), src(page, blue()), src(Rect::new(0.0, 0.0, 40.0, 40.0), yellow())];
+        let below = |s: &[TrapSource]| {
+            let parts = vec![3..4, 4..5];
+            let made = try_woven_traps(s, &|_| vec![po::Weave { parts: parts.clone(), raised: raised.clone() }], &TrapOptions::default()).unwrap();
+            made.iter().filter(|t| (t.from, t.into) == (2, 3)).count()
+        };
+        let over = TrapSource { overprint: true, ..src(Rect::new(40.0, 0.0, 100.0, 40.0), Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+        let later = src(Rect::new(40.0, 0.0, 70.0, 40.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let s: Vec<TrapSource> = hidden.into_iter().chain([over, later]).collect();
+        assert_eq!(below(&s), 1);
+        // One between the two in the stack is under the raised one as well.
+        let [left, over, magenta] = [2, 3, 4].map(|i| s[i].clone());
+        let between = src(Rect::new(40.0, 0.0, 70.0, 40.0), yellow());
+        let made = |s: &[TrapSource]| {
+            let made = try_woven_traps(s, &|_| vec![po::Weave { parts: vec![1..2, 3..4], raised: raised.clone() }], &TrapOptions::default()).unwrap();
+            made.iter().filter(|t| (t.from, t.into) == (0, 1)).count()
+        };
+        assert_eq!(made(&[left, over, between, magenta]), 0);
+    }
+
+    /// An object at 0% opacity gives no trap and hides none.
+    #[test]
+    fn an_object_at_zero_opacity_takes_no_part_in_a_trap() {
+        let mut n = Node::path(NodeId(1), rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(yellow()), Paint::None, 0.0));
+        let fill = |n: &Node| TrapSource::of(PathData::default(), FillRule::NonZero, n, &n.appearance, None).fill;
+        assert_eq!(fill(&n), Paint::solid(yellow()));
+        n.opacity = 0.0;
+        assert_eq!(fill(&n), Paint::None);
+    }
+
+    /// The inks below an object that overprints show in it, so its traps keep clear of the objects there
+    /// that have more of an ink than the trap.
+    #[test]
+    fn a_trap_on_an_overprinting_object_keeps_the_ink_below_it() {
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let over = TrapSource { overprint: true, ..src(Rect::new(40.0, 0.0, 100.0, 40.0), cyan) };
+        let o = TrapOptions { thickness: 3.0, ..Default::default() };
+        // The yellow goes on under the overprinting cyan, up to 60.
+        let under = src(Rect::new(0.0, 0.0, 60.0, 40.0), yellow());
+        assert!(traps(&[under.clone(), over.clone()], &o).is_empty());
+        assert_eq!(traps(&[under.clone(), TrapSource { overprint: false, ..over.clone() }], &o).len(), 1);
+        // An opaque object between the two hides the yellow below it.
+        let between = src(Rect::new(40.0, 0.0, 100.0, 40.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let t = traps(&[under, between, over.clone()], &o);
+        assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(0, 2)]);
+        // An ink that the overprinting object has itself takes the place of the one below it.
+        let ground = src(Rect::new(0.0, 0.0, 100.0, 40.0), cyan);
+        let light = src(Rect::new(0.0, 0.0, 40.0, 40.0), Color::cmyk(0.5, 0.0, 1.0, 0.0));
+        let magenta = src(Rect::new(40.0, 0.0, 100.0, 40.0), Color::cmyk(0.1, 1.0, 0.0, 0.0));
+        assert_eq!(traps(&[ground, light, TrapSource { overprint: true, ..magenta }], &o).len(), 1);
+        // So does a spot ink, and one that another overprinting object between them has.
+        let red = |r: Rect, tint| TrapSource {
+            fill: Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0).tinted(tint), swatch: Some("Red".into()), tint },
+            spot: true,
+            ..src(r, cyan)
+        };
+        let page = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let right = Rect::new(40.0, 0.0, 100.0, 40.0);
+        let left = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let light = TrapSource { overprint: true, ..red(right, 0.2) };
+        assert_eq!(traps(&[red(page, 1.0), red(left, 1.0), light], &TrapOptions { reverse: true, ..o }).len(), 1);
+        let pale = TrapSource { overprint: true, ..src(right, Color::cmyk(0.0, 0.0, 0.1, 0.0)) };
+        let ground = src(right, yellow());
+        let t = traps(&[ground, pale, src(left, yellow()), over.clone()], &o);
+        assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(2, 3)], "the pale yellow has replaced the full one");
+        // The yellow beside it traps, but not where another yellow lies under it.
+        let half = src(Rect::new(40.0, 20.0, 100.0, 40.0), yellow());
+        let t = traps(&[half, src(Rect::new(0.0, 0.0, 40.0, 40.0), yellow()), over], &o);
+        assert_eq!(t.len(), 1);
+        let b = t[0].path.bounds().unwrap();
+        assert!(near(b.x0, 40.0) && near(b.x1, 43.0) && near(b.y0, 0.0) && near(b.y1, 20.0), "{b:?}");
+    }
+
     #[test]
     fn a_lighter_object_on_a_darker_background_spreads_all_round() {
         // Yellow square on top of a blue background: a ring around the yellow, inside the blue.
@@ -856,10 +1326,10 @@ mod tests {
     #[test]
     fn shapes_without_any_visible_area_are_told_from_shapes_too_complex_to_trap() {
         let s = abutting();
-        assert!(!lost(&s, &visible(&s, &|_| vec![]).0));
+        assert!(!lost(&s, &visible(&s, &|_| vec![]).parts));
         assert!(lost(&s, &[PathData::default(), PathData::default()]));
         let flat = vec![src(Rect::new(0.0, 0.0, 50.0, 0.0), yellow()), src(Rect::new(0.0, 0.0, 0.0, 40.0), blue())];
-        assert!(!lost(&flat, &visible(&flat, &|_| vec![]).0), "neither shape has an area to see");
+        assert!(!lost(&flat, &visible(&flat, &|_| vec![]).parts), "neither shape has an area to see");
         let hair = vec![src(Rect::new(0.0, 0.0, 2000.0, 0.004), yellow())];
         assert!(!lost(&hair, &[PathData::default()]), "thinner than the precision");
     }
@@ -868,10 +1338,10 @@ mod tests {
     #[test]
     fn only_the_wanted_pairs_trap() {
         let mut s = abutting();
-        s.push(src(Rect::new(0.0, 20.0, 100.0, 60.0), Color::cmyk(0.0, 1.0, 1.0, 0.0)));
+        s.push(src(Rect::new(0.0, 20.0, 100.0, 60.0), Color::cmyk(0.0, 1.0, 0.2, 0.0)));
         let o = TrapOptions { thickness: 3.0, ..Default::default() };
         assert_eq!(try_traps(&s, &o).unwrap().len(), 3);
-        let t = try_traps_between(&s, &o, |i, j| (i, j) == (0, 1)).unwrap();
+        let t = try_traps_between(&s, &o, |i, j| (i, j) == (0, 1), |_, _, _| Cover::Opaque).unwrap();
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(0, 1)]);
         let b = t[0].path.bounds().unwrap();
         assert!(near(b.y0, 0.0) && near(b.y1, 20.0), "only where the shape in front doesn't hide the edge: {b:?}");
@@ -896,7 +1366,14 @@ mod tests {
     /// A rectangle filled with a gradient of `kind` from `a` to `b`, fitted to it on each render.
     fn ramp_of(kind: GradientKind, r: Rect, a: Color, b: Color) -> TrapSource {
         let g = Gradient::new(kind, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill: Paint::Gradient(Box::new(GradientPaint::new(g))) }
+        TrapSource {
+            path: rectangle(r),
+            rule: FillRule::NonZero,
+            fill: Paint::Gradient(Box::new(GradientPaint::new(g))),
+            overprint: false,
+            spot: false,
+            cover: Cover::Opaque,
+        }
     }
 
     /// The left square of [`abutting`], filled with a linear gradient from `a` at its left to `b` at
@@ -924,7 +1401,7 @@ mod tests {
 
     fn pattern(r: Rect, name: &str) -> TrapSource {
         let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((3.0, 4.0)) };
-        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill }
+        TrapSource { path: rectangle(r), rule: FillRule::NonZero, fill, overprint: false, spot: false, cover: Cover::Opaque }
     }
 
     #[test]
@@ -955,7 +1432,7 @@ mod tests {
         assert_eq!(from(ramp(yellow(), blue()), &o), 1, "blue at the edge takes the cyan's trap");
         let reverse = TrapOptions { reverse: true, ..o };
         assert_eq!(from(ramp(yellow(), blue()), &reverse), 0);
-        let rich = Color::cmyk(0.6, 0.4, 0.4, 1.0);
+        let rich = Color::cmyk(0.6, 0.4, 0.2, 1.0);
         assert_eq!(from(ramp(yellow(), rich), &reverse), 1, "a rich black at the edge stays where it is");
         assert_eq!(from(ramp(rich, blue()), &reverse), 0, "one at the far end does not matter");
     }
@@ -1016,7 +1493,7 @@ mod tests {
         let reverse = TrapOptions { reverse: true, ..o };
         let t = traps(&[pattern(LEFT, "Dots"), src(RIGHT, blue())], &reverse);
         assert_eq!((t[0].from, t[0].opacity), (1, 1.0), "the blue spreads into the pattern");
-        let t = traps(&[pattern(LEFT, "Dots"), src(RIGHT, Color::cmyk(0.6, 0.4, 0.4, 1.0))], &reverse);
+        let t = traps(&[pattern(LEFT, "Dots"), src(RIGHT, Color::cmyk(0.6, 0.4, 0.2, 1.0))], &reverse);
         assert_eq!(t[0].from, 0, "but not a rich black");
         let two = [pattern(LEFT, "Dots"), pattern(RIGHT, "Lines")];
         assert_eq!(traps(&two, &o)[0].from, 1, "the front one of two patterns spreads");
@@ -1168,10 +1645,10 @@ mod tests {
         g.geom = Some(GradientGeom { start: Point::new(100.0, 20.0), end: Point::new(50.0, 20.0), aspect: 1.0, focal: None });
         g.gradient.spread = GradientSpread::Repeat;
         g.gradient.stops = (0..20_000_u16).map(|k| GradientStop::new(f32::from(k) / 19_999.0, blue())).collect();
-        let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true);
+        let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true, |_, _, _| Cover::Opaque);
         let made = pieces(pattern(LEFT, "Dots")).map(|t| t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>());
         assert_eq!(made, Ok(vec![(0, 1)]));
-        let dark = src(LEFT, Color::cmyk(0.6, 0.4, 0.4, 1.0));
+        let dark = src(LEFT, Color::cmyk(0.6, 0.4, 0.2, 1.0));
         assert_eq!(pieces(dark).err(), Some(TrapFailure::TooManyStops), "it would have to spread itself");
     }
 
@@ -1321,7 +1798,7 @@ mod tests {
             g.geom = Some(GradientGeom { start: Point::new(50.0, 0.0), end: Point::new(50.0, 36.0), aspect: 1.0, focal: None });
             let end = |offset, color| GradientStop { opacity, ..GradientStop::new(offset, color) };
             g.gradient.stops[1].offset = 0.8;
-            g.gradient.stops.extend([end(0.9, blue()), end(1.0, Color::cmyk(0.6, 0.4, 0.4, 1.0))]);
+            g.gradient.stops.extend([end(0.9, blue()), end(1.0, Color::cmyk(0.6, 0.4, 0.2, 1.0))]);
             traps(&s, &TrapOptions { reverse: true, ..Default::default() })[0].from
         };
         assert_eq!((from(1.0), from(0.0)), (0, 1));
@@ -1444,7 +1921,7 @@ mod tests {
             src(Rect::new(40.0, 40.0, 60.0, 60.0), yellow()),
             src(Rect::new(100.0, 0.0, 120.0, 50.0), yellow()),
             src(Rect::new(0.0, 100.5, 50.0, 120.0), yellow()),
-            src(Rect::new(55.0, 100.0, 80.0, 130.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+            src(Rect::new(55.0, 100.0, 80.0, 130.0), Color::cmyk(0.0, 1.0, 0.2, 0.0)),
         ];
         let o = TrapOptions { thickness: 1.0, ..Default::default() };
         let got: Vec<(usize, usize)> = traps(&s, &o).iter().map(|t| (t.from, t.into)).collect();

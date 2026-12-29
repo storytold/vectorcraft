@@ -55,23 +55,31 @@ struct Opened {
     updating: bool,
     /// The sources the person had added then, while Font Sources was open.
     added: Option<Vec<String>>,
+    /// An update of the sources ended while Font Sources was closed. The panel is kept until Font Sources opens and
+    /// shows how it ended: only the panel has the reasons why sources could not be downloaded.
+    unseen_update: bool,
 }
 
 impl Opened {
     /// Opens a panel over `installer` and its font list, with the `settings` it had when it last closed.
     fn new(installer: Arc<dyn Installer>, index: Result<Index, String>, settings: &FontsPanelSettings) -> Self {
         let panel = Arc::new(Mutex::new(panel(installer.clone(), index, settings)));
-        Opened { panel, installer, updating: false, added: None }
+        Opened { panel, installer, updating: false, added: None, unseen_update: false }
     }
 
     /// Whether an update of the sources ended, or a source was added or removed, since the last call. `sources` says
-    /// that Font Sources is open: only there are sources added and removed.
+    /// that Font Sources is open: only there are sources added and removed. An update that ended while neither the
+    /// panel nor Font Sources showed ends here.
     fn list_changed(&mut self, sources: bool) -> bool {
-        let updating = lock(&self.panel).fetching_sources();
-        let updated = std::mem::replace(&mut self.updating, updating) && !updating;
+        let (began, applied, updating) = {
+            let mut panel = lock(&self.panel);
+            (panel.fetching_sources(), panel.poll_sources(), panel.fetching_sources())
+        };
+        let updated = (std::mem::replace(&mut self.updating, updating) || began) && !updating;
+        self.unseen_update = !sources && (self.unseen_update || updated);
         let added = sources.then(|| self.installer.user_sources().into_iter().map(|source| source.url).collect::<Vec<_>>());
         let before = std::mem::replace(&mut self.added, added);
-        updated || before.is_some() && self.added.is_some() && before != self.added
+        applied || updated || before.is_some() && self.added.is_some() && before != self.added
     }
 }
 
@@ -127,10 +135,11 @@ impl Runtime {
         }
     }
 
-    /// Drops the panel and its font list, unless it [is busy](Self::is_busy): the panel shows how the install or removal
-    /// ended when it opens again.
+    /// Drops the panel and its font list, unless it [is busy](Self::is_busy) or Font Sources has not shown how an update
+    /// ended: they show how the work ended when they open again.
     fn close(&mut self) {
-        if !self.is_busy() {
+        let unseen_update = matches!(&self.model, Model::Open(open) if open.unseen_update);
+        if !unseen_update && !self.is_busy() {
             self.model = Model::Closed;
         }
     }
@@ -202,10 +211,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The panel stops being busy in the frame that shows how an install ended.
     let before = panel.is_busy();
     let applied = FontsPanelView::new(&mut panel).show(ui).apply;
-    let worked = before || panel.is_busy();
+    let busy = panel.is_busy();
     let settings = panel.settings().clone();
     drop(panel);
-    app.fonts_panel.worked |= worked;
+    app.fonts_panel.worked |= before || busy;
+    if before && !busy {
+        // The view takes up the end of a read of the sources itself, so the next tick does not see it.
+        app.font_downloads.list_changed();
+    }
     if app.ui.fonts_panel != settings {
         app.ui.fonts_panel = settings;
     }

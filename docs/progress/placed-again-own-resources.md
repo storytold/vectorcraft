@@ -1,0 +1,1 @@
+A file placed again in a document that was saved for a version before placed documents (`version` below 4) is exported and saved with its own symbols, patterns and images, also after the document's copies of them were edited.

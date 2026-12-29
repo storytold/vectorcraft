@@ -12,7 +12,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, number_in, openfont};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, openfont};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 
@@ -295,7 +295,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(font_list(v).ok_or_else(|| bad(C, "each of `fonts` is {family, style?}; 1 to 1000 of them"))?),
     };
-    let seconds = number_in(p, "maxSeconds", 60.0, (1.0, 600.0), C)?;
+    let seconds = super::linkfiles::seconds_param(p, C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()
@@ -406,9 +406,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     files.dedup();
     let dir = vectorcraft_text::app_font_dir()
         .ok_or_else(|| EngineError::Other("VectorCraft's Fonts folder isn't set here: the desktop app and vectorcraft-cli set it".into()))?;
-    let found: Vec<PathBuf> =
+    let found: std::collections::HashSet<PathBuf> =
         s.font_search.as_ref().map(|f| f.search.progress().hits.into_iter().map(|(path, _)| path).collect()).unwrap_or_default();
-    if let Some(f) = files.iter().find(|f| !found.contains(f)) {
+    if let Some(f) = files.iter().find(|f| !found.contains(*f)) {
         return Err(bad(C, format!("`{}` is not a font file the last text.findFontFiles search found", f.display())));
     }
     for f in &files {

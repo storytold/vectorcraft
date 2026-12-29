@@ -327,6 +327,7 @@ fn junk_search_params_never_fail_internally() {
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
+    // None of the junk values is a time from 1 to 600 seconds, so only the other params start a search.
     assert!(started > 30, "only {started} searches started");
     for seconds in [0.5, 601.0] {
         let e = s.execute("text.findFontFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
