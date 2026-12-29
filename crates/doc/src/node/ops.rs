@@ -1008,11 +1008,12 @@ impl Node {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = symbols.and_then(|s| Some((s, s.art(symbol)?)));
-                let rebuilt = art.and_then(|(s, art)| {
+                let repainted = art.and_then(|(s, _)| s.repainted_visual(self, symbol, *xf));
+                let rebuilt = art.filter(|_| repainted.is_none()).and_then(|(s, art)| {
                     let scaled = s.art_strokes() && crate::symbol_overrides::scales_art_strokes(self);
                     if scaled { Some(s.stroke_scaled_visual(self, symbol, *xf, art, Affine::IDENTITY)) } else { s.rebuilt_visual(symbol, *xf, art) }
                 });
-                let b = rebuilt.unwrap_or_else(|| match art {
+                let b = repainted.or(rebuilt).unwrap_or_else(|| match art {
                     Some((s, art)) if !s.art_strokes() => s.instance_box(self, symbol, art, *xf),
                     // A symbol drawn at other than its natural size goes through its 9-slice guides.
                     Some((s, art)) if moves_only(*xf) && s.document().symbol_slice_map_of(symbol, art.frame, *xf).is_none() => {
@@ -1029,7 +1030,7 @@ impl Node {
                     None => xf.transform_rect_bbox(SYMBOL_SQUARE),
                 });
                 let o = self.appearance.outset() + symbols.map_or(0.0, |s| s.scaled_brush_pad(self, symbol, *xf, Default::default));
-                let shown = symbols.and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
+                let shown = symbols.filter(|_| repainted.is_none()).and_then(|s| s.shown_by_paint(self, symbol, *xf, Affine::IDENTITY, true));
                 self.projected(craft_geom::union_opt(Some(b), shown)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
