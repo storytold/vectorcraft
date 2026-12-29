@@ -794,7 +794,7 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `number_or(p, "sides", 6.0, C)?.clamp(3.0, 1000.0)` draws a triangle for `{"sides": 2}` and returns no error. Read the param with `number_in(p, "sides", 6.0, (3.0, 1000.0), C)?`, or check a number that another reader gives with `in_range(n, "sides", (3.0, 1000.0), C)?`. Both give an error that names the param and its range, and use the nearest end only while a saved step plays. Write the range in the command's params text.
 
-- `clamped-param` reads the code of the engine's commands that ships (`crates/engine/src/cmd`), in the lines a change has. It reports a `clamp` on a number that a reader such as `number_or` or `f64_req`, or `p.get("key")`, gives in the same expression for a literal key, also after arithmetic in parentheses and in the closure of a `map`. It does not report a value that goes into a local first, or a limit on one side (`max(0.0)`). When the params text says that the nearest end counts, write `// test-lint: allow clamped-param <reason>` on the line above.
+- `clamped-param` reads the code of the engine's commands that ships (`crates/engine/src/cmd`), in the lines a change has. It reports a `clamp` on a number that a reader such as `number_or` or `f64_req`, or `p.get("key")`, gives in the same expression for a literal key, also after arithmetic in parentheses and in the closure of a `map`. It does not report a value that goes into a local first, a closure's parameter that got another number or went through `in_range` before the `clamp`, or a limit on one side (`max(0.0)`). When the params text says that the nearest end counts, write `// test-lint: allow clamped-param <reason>` on the line above.
 
 ### Paths written with `/`
 
