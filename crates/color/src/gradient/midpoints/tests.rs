@@ -186,9 +186,9 @@ fn midpoint_stops_keep_a_shared_swatch() {
     for (s, tint) in g.stops.iter_mut().zip([1.0, 0.0]) {
         (s.swatch, s.tint) = (Some("Ink".into()), tint);
     }
-    let kept = g.with_midpoint_stops(|_, _| true);
+    let kept = g.with_midpoint_stops(false, |_, _| true);
     assert_eq!(*kept, g);
-    let written = g.with_midpoint_stops(|_, _| false);
+    let written = g.with_midpoint_stops(false, |_, _| false);
     let stops: Vec<_> = written.stops.iter().map(|s| (s.offset, s.midpoint, s.swatch.as_deref(), s.tint)).collect();
     assert_eq!(stops, [(0.0, 0.5, Some("Ink"), 1.0), (0.8, 0.5, Some("Ink"), 0.5), (1.0, 0.5, Some("Ink"), 0.0)]);
 }
@@ -200,7 +200,7 @@ fn inks_follow_the_curve() {
     (g.stops[0].color, g.stops[1].color) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
     let ink = g.ink_ramp().unwrap().at(0.5)[3];
     assert!((ink - 0.884).abs() < 0.003, "{ink}");
-    let black = g.with_black_midpoints().unwrap();
+    let black = g.with_ink_midpoints().unwrap();
     let ink = black.sample_keep_model(0.5).0.black_ink().unwrap();
     assert!((ink - 0.884).abs() < 0.003, "{ink}");
     assert!(black.stops.len() > 4 && black.stops.iter().all(|s| s.midpoint == 0.5), "{:?}", black.stops);
