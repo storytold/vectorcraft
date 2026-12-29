@@ -2820,7 +2820,8 @@ fn reserve_live_images_group(out: &Document, n: &Node, report: &mut FlattenRepor
     Some(group)
 }
 
-/// Estimate the images that staging makes in this subtree. Nested live objects reserve their own work.
+/// Estimate the images that staging makes in this subtree, those of opacity masks only when the file has
+/// masks ([`staged_mask`]). Nested live objects reserve their own work.
 fn reserve_stage_images(
     out: &Document,
     n: &Node,
@@ -2844,7 +2845,7 @@ fn reserve_stage_images(
     if let Some(frame) = n.type_path_shape() {
         reserve_stage_images(out, &frame, copies, spot_plates, budget)?;
     }
-    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| budget.masks && !m.disabled) {
         reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
     }
     let placed = stage_own.then(|| effects::placed_image_group(n)).flatten();
@@ -2876,7 +2877,8 @@ fn reserve_stage_members(
     budget: &mut LiveRasterBudget,
 ) -> Option<()> {
     // Only the opacity mask of a clipping path is staged ([`staged_members`]).
-    if let Some(mask) = n.clipping_path().filter(|c| c.visible).and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
+    let clip = n.clipping_path().filter(|c| budget.masks && c.visible);
+    if let Some(mask) = clip.and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
         reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
     }
     n.children_over_clipping_path()
@@ -4449,6 +4451,32 @@ mod tests {
         assert_eq!(needed, [true, false]);
     }
 
+    /// The turned images of the members of a repeat take all of the room for images. In SVG Tiny 1.2, which
+    /// has no opacity masks, the turned image in the mask of a member takes none of it. In SVG with masks it
+    /// does, and the repeat gets no images.
+    #[test]
+    fn turned_images_in_masks_take_no_room_in_a_file_without_masks() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, OpacityMask, RepeatSpec};
+
+        let (mut doc, turned) = turned_square();
+        doc.raster_effects_ppi = 72.0;
+        let mut art = turned.clone();
+        art.id = doc.alloc_id();
+        let member = turned.with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        let spec = RepeatSpec::grid(vec![Arc::new(member)], 10.0, 10.0);
+        let copies = spec.instances(Some(&doc));
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let left = [false, true].map(|filters| {
+            let mut out = doc.clone();
+            let mut report = super::FlattenReport::new(super::Which::Pixel { cmyk: false, filters }, &doc);
+            report.live_raster.images = copies;
+            super::staged(&mut out, &repeat, &mut report);
+            (report.members_left.stripped.contains(&repeat.id), report.live_raster.images)
+        });
+        assert_eq!(left, [(false, 0), (true, copies)]);
+    }
+
     /// Two shadows in different blend modes reserve the pixels of an image each, not twice those of an
     /// image that both would fit in.
     #[test]
@@ -4467,7 +4495,7 @@ mod tests {
         let drawn: u64 =
             made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
         let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, inks: true };
+        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, inks: true, masks: true };
         let before = budget.pixels;
         super::reserve_images(&mut d, &n, super::Which::All, &Default::default(), &mut budget).unwrap();
         assert!(drawn > 0);

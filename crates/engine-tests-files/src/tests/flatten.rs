@@ -3056,6 +3056,129 @@ fn art_that_is_edited_apart_from_a_knockout_page_flattens_without_knockout() {
     }
 }
 
+/// Objects rasterized without the group they are in keep the knockout of that group: in a pattern that is
+/// being edited on a knockout page, where only the groups of the pattern count, and on a plain page.
+#[test]
+fn rasterized_objects_keep_the_knockout_of_the_groups_around_them() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for pattern in [false, true] {
+        for (outer, inner, knocks_out) in [
+            (Knockout::On, Knockout::Neutral, true),
+            (Knockout::On, Knockout::Off, false),
+            (Knockout::Off, Knockout::On, true),
+            (Knockout::Neutral, Knockout::Neutral, false),
+        ] {
+            let case = format!("{inner:?} in {outer:?}, in a pattern: {pattern}");
+            let mut s = session();
+            if pattern {
+                run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+                let base = rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#ffffff");
+                run(&mut s, "object.pattern.make", json!({"ids": [base], "name": "Tile"}));
+            }
+            let mut ids = vec![];
+            s.edit("Fixture", |d, _| {
+                let layer = d.pattern_edit.as_ref().map_or(d.layers[0].id, |p| p.layer);
+                let cyan = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#00ffff", 0.5);
+                let gray = solid_art(d, Rect::new(80.0, 60.0, 180.0, 140.0), "#808080", 0.5);
+                ids = vec![cyan.id.0, gray.id.0];
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(cyan), Arc::new(gray)]);
+                group.knockout = inner;
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+                group.knockout = outer;
+                d.insert(Some(layer), usize::MAX, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            // The cyan art alone, the gray art over it, and the gray art alone.
+            let points = [(40.0, 60.0), (100.0, 80.0), (150.0, 120.0)];
+            let before = colors_at(&s, &points);
+            assert_eq!(color_distance(before[1], before[2]) <= 2, knocks_out, "{case}: {before:?}");
+            run(&mut s, "object.rasterize", json!({"ids": ids, "ppi": 72, "background": "transparent"}));
+            assert!(!ids.iter().any(|id| exists(&s, *id)), "{case}: the objects are replaced");
+            let after = colors_at(&s, &points);
+            assert!(before.iter().zip(&after).all(|(a, b)| color_distance(*a, *b) <= 8), "{case}: {before:?} became {after:?}");
+        }
+    }
+}
+
+/// Two objects of a group and one above the group become one image. The knockout of the group holds for
+/// its own objects alone, and that of the page for the group and the object above it.
+#[test]
+fn objects_in_and_above_a_group_rasterize_with_the_knockout_of_each() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for (page, knockout) in [(false, Knockout::On), (true, Knockout::Off)] {
+        let case = format!("page knockout {page}, Knockout Group {knockout:?}");
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            d.page_knockout = page;
+            let cyan = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#00ffff", 0.5);
+            let gray = solid_art(d, Rect::new(80.0, 60.0, 180.0, 140.0), "#808080", 0.5);
+            let red = solid_art(d, Rect::new(30.0, 80.0, 150.0, 95.0), "#ff0000", 0.5);
+            ids = vec![cyan.id.0, gray.id.0, red.id.0];
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(cyan), Arc::new(gray)]);
+            group.knockout = knockout;
+            vec![Arc::new(group), Arc::new(red)]
+        });
+        // The cyan art, the gray art over it, the gray art, and the red art over each of those.
+        let points = [(25.0, 50.0), (100.0, 70.0), (170.0, 120.0), (60.0, 88.0), (100.0, 88.0), (140.0, 88.0)];
+        let before = colors_at(&s, &points);
+        assert_eq!(color_distance(before[1], before[2]) <= 2, !page, "{case}, in the group: {before:?}");
+        assert_eq!(color_distance(before[3], before[5]) <= 2, page, "{case}, above the group: {before:?}");
+        run(&mut s, "object.rasterize", json!({"ids": ids, "ppi": 72, "background": "transparent"}));
+        let after = colors_at(&s, &points);
+        assert!(before.iter().zip(&after).all(|(a, b)| color_distance(*a, *b) <= 8), "{case}: {before:?} became {after:?}");
+    }
+}
+
+/// Vector Halftone reads objects with the knockout of the group they are in: nearly clear white art over
+/// black art leaves nothing dark in a knockout group, also with a white object outside the group.
+#[test]
+fn halftoned_objects_keep_the_knockout_of_the_group_around_them() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for (knockout, beside) in [(Knockout::On, false), (Knockout::On, true), (Knockout::Off, false), (Knockout::Off, true)] {
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            let black = solid_art(d, Rect::new(40.0, 40.0, 120.0, 120.0), "#000000", 1.0);
+            let white = solid_art(d, Rect::new(30.0, 30.0, 130.0, 130.0), "#ffffff", 0.01);
+            ids = vec![black.id.0, white.id.0];
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+            group.knockout = knockout;
+            let mut art = vec![Arc::new(group)];
+            if beside {
+                let other = solid_art(d, Rect::new(150.0, 40.0, 190.0, 80.0), "#ffffff", 1.0);
+                ids.push(other.id.0);
+                art.push(Arc::new(other));
+            }
+            art
+        });
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let made = s.execute("object.vectorHalftone", &json!({"frequency": 18}));
+        match made {
+            Ok(_) => assert_eq!(knockout, Knockout::Off, "beside other art: {beside}: the black art is knocked out"),
+            Err(e) => {
+                assert!(knockout == Knockout::On && e.to_string().contains("too light"), "{knockout:?}, beside other art: {beside}: {e}");
+            }
+        }
+    }
+}
+
+/// The colors of the document over white at `points`.
+fn colors_at(s: &Session, points: &[(f64, f64)]) -> Vec<[u8; 3]> {
+    let picture = picture(s);
+    points.iter().map(|&(x, y)| pixel(&picture, Point::new(x, y))).collect()
+}
+
+/// The largest difference between `a` and `b` in one channel.
+fn color_distance(a: [u8; 3], b: [u8; 3]) -> u8 {
+    a.into_iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap()
+}
+
 /// An object of the page and one of an opacity mask that is being edited overlap. Each flattens in its
 /// own layer, so that no art of the page goes into the mask. An opaque object of the page that only the
 /// art of the mask touches stays as it is.
