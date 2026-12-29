@@ -3003,6 +3003,89 @@ fn overlapping_art_on_a_knockout_page_keeps_its_colors() {
     }
 }
 
+/// The art of an opacity mask or a pattern that is being edited is drawn apart from the page, so Page
+/// Knockout Group does not make its objects knock each other out when they flatten or become an image.
+#[test]
+fn art_that_is_edited_apart_from_a_knockout_page_flattens_without_knockout() {
+    let _settings = settings_lock();
+    for command in ["regions", "image", "object.rasterize"] {
+        for pattern in [false, true] {
+            let case = format!("{command}, in a pattern: {pattern}");
+            let mut s = session();
+            run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+            // The object with the mask shows where the mask is light. The tile has a white square.
+            let base = rect(&mut s, 0.0, 0.0, 200.0, 200.0, if pattern { "#ffffff" } else { "#000000" });
+            let (make, params) = if pattern {
+                ("object.pattern.make", json!({"ids": [base], "name": "Tile"}))
+            } else {
+                ("transparency.makeOpacityMask", json!({"ids": [base]}))
+            };
+            run(&mut s, make, params);
+            let mut ids = vec![];
+            s.edit("Fixture", |d, _| {
+                let edited = [d.mask_edit.map(|m| m.layer), d.pattern_edit.as_ref().map(|p| p.layer)];
+                let layer = edited.into_iter().flatten().next().unwrap();
+                let cyan = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#00ffff", 0.5);
+                let gray = solid_art(d, Rect::new(80.0, 60.0, 180.0, 140.0), "#808080", 0.5);
+                ids = vec![cyan.id.0, gray.id.0];
+                for n in [cyan, gray] {
+                    d.insert(Some(layer), usize::MAX, n).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+            // The cyan art alone, the gray art over it, and the gray art alone.
+            let colors = |s: &Session| {
+                let picture = picture(s);
+                [(40.0, 60.0), (100.0, 80.0), (150.0, 120.0)].map(|(x, y)| pixel(&picture, Point::new(x, y)))
+            };
+            let apart = |a: [u8; 3], b: [u8; 3]| a.into_iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            let before = colors(&s);
+            assert!(apart(before[1], before[2]) > 16, "{case}: the cyan art shows through the gray art: {before:?}");
+            match command {
+                "regions" => _ = flatten(&mut s, json!({"ids": ids, "preserveAlpha": true})),
+                "image" => _ = flatten(&mut s, json!({"ids": ids, "preserveAlpha": true, "balance": 0})),
+                _ => _ = run(&mut s, command, json!({"ids": ids, "ppi": 72, "background": "transparent"})),
+            }
+            assert_eq!(ids.iter().filter(|id| exists(&s, **id)).count(), 0, "{case}: the objects are replaced");
+            let after = colors(&s);
+            for (was, is) in before.into_iter().zip(after) {
+                assert!(apart(was, is) <= 8, "{case}: {before:?} became {after:?}");
+            }
+        }
+    }
+}
+
+/// An object of the page and one of an opacity mask that is being edited overlap. Each flattens in its
+/// own layer, so that no art of the page goes into the mask.
+#[test]
+fn art_of_the_page_and_of_an_edited_mask_flatten_apart() {
+    let _settings = settings_lock();
+    for knockout in [false, true] {
+        let mut s = session();
+        run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": knockout}));
+        let base = rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#000000");
+        run(&mut s, "transparency.makeOpacityMask", json!({"ids": [base]}));
+        let mut ids = vec![];
+        s.edit("Fixture", |d, _| {
+            let mask = d.mask_edit.unwrap().layer;
+            let page = d.layer_of(NodeId(base)).unwrap();
+            let red = solid_art(d, Rect::new(20.0, 40.0, 120.0, 100.0), "#ff0000", 0.5);
+            let gray = solid_art(d, Rect::new(80.0, 60.0, 180.0, 140.0), "#808080", 0.5);
+            ids = vec![red.id.0, gray.id.0];
+            d.insert(Some(page), usize::MAX, red).unwrap();
+            d.insert(Some(mask), usize::MAX, gray).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        flatten(&mut s, json!({"ids": ids}));
+        assert_eq!(ids.iter().filter(|id| exists(&s, **id)).count(), 0, "page knockout {knockout}: the objects are replaced");
+        let d = &s.doc().unwrap().doc;
+        let objects = [d.layer_of(NodeId(base)).unwrap(), d.mask_edit.unwrap().layer].map(|l| d.node(l).unwrap().children().unwrap().len());
+        assert_eq!(objects, [2, 1], "page knockout {knockout}: the masked object and flat art on the page, and flat art in the mask");
+    }
+}
+
 /// On a knockout page, see-through art whose opacity defines its knockout shape shows the art below it.
 /// With `preserveAlpha`, its flat art does too, over selected art in a group with Knockout Group off.
 #[test]

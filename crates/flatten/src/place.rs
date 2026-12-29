@@ -269,8 +269,12 @@ impl<'a> Places<'a> {
             fills: HashMap::new(),
             seen: 0,
         };
+        // The frame of the layers that are not in the knockout page.
+        let apart = Frame { knockout: false, ..walk.frames[0].clone() };
+        walk.frames.push(apart);
         for layer in &src.layers {
-            walk.visit(layer, 0, Some(ANYWHERE))?;
+            let frame = usize::from(src.page_knockout && !src.in_knockout_page(layer.id));
+            walk.visit(layer, frame, Some(ANYWHERE))?;
         }
         let Walk { objects, frames, items, fills, isolated, mut blends, .. } = walk;
         let mut entries: Vec<(usize, Rect)> = items.iter().map(|item| item.bounds).enumerate().collect();

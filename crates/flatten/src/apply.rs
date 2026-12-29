@@ -710,7 +710,7 @@ fn plan_keeping(
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
-    let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
+    let tmp = isolated_roots(src, roots);
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();
     // Effects and envelopes replace the placed documents in them with their files' art, whose
@@ -838,6 +838,7 @@ fn plan_keeping(
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
     let groups = groups(src, roots, &plain, &reaches, &joining, o)?;
+    let groups = if o.in_layers { edited_apart(src, roots, groups) } else { groups };
     let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
     // The fills of clipping paths go behind the art as the canvas shows them.
     let as_drawn = src.with_open_fills_hidden();
@@ -925,7 +926,8 @@ fn plan_keeping(
         // the fills of the clipping paths around it and the objects under it in the same kind of
         // layer. Composited over nothing, it keeps its alpha and they show through.
         let backdrop = !o.preserve_alpha;
-        let in_knockout = |i: usize| own_layers(src, roots[i], None).into_iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout));
+        let on_page = |i: usize| src.in_knockout_page(roots[i]);
+        let in_knockout = |i: usize| own_layers(src, roots[i], None).into_iter().fold(on_page(i), |knockout, a| a.knocks_out(knockout));
         let composites_plainly = || !g.iter().any(|&i| reads[i] || in_knockout(i));
         // The backdrop does not have all that is between the objects, nor every look around them. Flat
         // art that keeps its opacity shows those.
@@ -995,13 +997,14 @@ fn plan_keeping(
             let own = own_layers(src, roots[i], top).len();
             let all = own_layers(src, roots[i], None);
             let shared = all.iter().take(all.len().saturating_sub(own));
-            shared.fold(src.page_knockout, |knockout, a| a.knocks_out(knockout))
+            shared.fold(on_page(i), |knockout, a| a.knocks_out(knockout))
         };
         let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removed(i)));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let knocks_out = composited.iter().any(|&i| knocks_out_around(src, roots[i]));
+        let knockout_page = composited.iter().any(|&i| on_page(i));
         // The art in paint order, and how many of its nodes hold only objects under the group.
         let mut shown = |nodes: &[Node]| -> (Vec<Node>, usize) {
             let mut seen = HashSet::new();
@@ -1064,7 +1067,7 @@ fn plan_keeping(
                 names: vec![],
             });
             let stays = usize::from(stays > 0) * first;
-            flatten_group((&plain.iter().collect::<Vec<_>>(), stays, src.page_knockout), wraps_from, spots, o, cmyk, grid, (clip_art, &spot_swatches))
+            flatten_group((&plain.iter().collect::<Vec<_>>(), stays, knockout_page), wraps_from, spots, o, cmyk, grid, (clip_art, &spot_swatches))
         });
         vectorcraft_doc::cancel::check()?;
         let Some((flat_regions, mut area, under_opaque, mixed_spots, erased)) = group.flatten() else {
@@ -1118,6 +1121,7 @@ fn plan_keeping(
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
                 // around its art.
                 let (drawn, _) = shown(&art);
+                let baked = with_page_knockout(&baked, knockout_page);
                 let failed = vectorcraft_render::decode_failures();
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
                 let gapped = clip.is_some() && !a.gapped.is_empty();
@@ -1502,7 +1506,7 @@ pub fn split_placed_source_groups(
     let target_clip_layers: HashSet<NodeId> = target_clip_layers.iter().copied().collect();
     let mut run = Run::default();
     for layer in &src.layers {
-        visit(layer, src.page_knockout, &selected, &ancestors, &mut runs, &mut run, &target_clip_layers);
+        visit(layer, src.in_knockout_page(layer.id), &selected, &ancestors, &mut runs, &mut run, &target_clip_layers);
     }
     let mut split = vec![];
     for group in groups {
@@ -1518,7 +1522,7 @@ pub fn split_placed_source_groups(
             for (index, run) in compatible.chunk_by(|a, b| runs[*a].replacement == runs[*b].replacement).enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 let top = roots[run[run.len() - 1]];
-                let knockout = own_layers(src, top, None).iter().fold(src.page_knockout, |knockout, n| n.knocks_out(knockout));
+                let knockout = own_layers(src, top, None).iter().fold(src.in_knockout_page(top), |knockout, n| n.knocks_out(knockout));
                 let state = (!knockout).then(|| layer_state(src, top));
                 let Run { compositing, within, .. } = runs[run[0]];
                 let joins = |last: &&PlacedRun<'_>| last.state == state && runs[last.objects[0]].compositing == compositing;
@@ -2128,9 +2132,46 @@ fn in_groups(items: Vec<(Vec<&Node>, Node)>, depth: usize) -> Vec<Node> {
     out
 }
 
+/// `groups` of objects `roots` of `src`, with the art of an opacity mask or a pattern that is being
+/// edited in groups of its own: it is no part of the page.
+fn edited_apart(src: &Document, roots: &[NodeId], groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    if src.mask_edit.is_none() && src.pattern_edit.is_none() {
+        return groups;
+    }
+    let parts = |g: Vec<usize>| -> [Vec<usize>; 2] {
+        let (edited, page) = g.into_iter().partition(|&i| src.is_edited_apart(roots[i]));
+        [page, edited]
+    };
+    groups.into_iter().flat_map(parts).filter(|g| !g.is_empty()).collect()
+}
+
+/// [`isolated_doc`] of objects `roots` of `src`. Beside art of a knockout page, a neutral object of an
+/// opacity mask or a pattern that is being edited has Knockout Group off, as it takes none from the page.
+fn isolated_roots(src: &Document, roots: &[NodeId]) -> Document {
+    let mixed = roots.iter().any(|id| src.in_knockout_page(*id));
+    let root = |id: &NodeId| {
+        let mut n = src.node(*id)?.clone();
+        if mixed && n.knockout == Knockout::Neutral && src.is_edited_apart(*id) {
+            n.knockout = Knockout::Off;
+        }
+        Some(n)
+    };
+    isolated_doc(src, roots.iter().filter_map(root).collect())
+}
+
+/// `doc` as a page that is a knockout group or not.
+fn with_page_knockout(doc: &Document, page_knockout: bool) -> Cow<'_, Document> {
+    if doc.page_knockout == page_knockout {
+        return Cow::Borrowed(doc);
+    }
+    let mut doc = doc.clone();
+    doc.page_knockout = page_knockout;
+    Cow::Owned(doc)
+}
+
 /// Whether the page or a layer or group around object `id` of `src` is a knockout group.
 fn knocks_out_around(src: &Document, id: NodeId) -> bool {
-    src.page_knockout || own_layers(src, id, None).iter().any(|a| matches!(a.knockout, Knockout::On))
+    src.in_knockout_page(id) || own_layers(src, id, None).iter().any(|a| matches!(a.knockout, Knockout::On))
 }
 
 /// An object that flattens on a knockout page or in a knockout group, and what it is in.
@@ -6286,7 +6327,7 @@ fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &Fl
     // Art that blends or knocks out above the layer composites with its fills on their own when the flat
     // art keeps its opacity.
     let composites = |id: &NodeId| {
-        let knocks_out = || own_layers(d, *id, None).into_iter().fold(d.page_knockout, |knockout, a| a.knocks_out(knockout));
+        let knocks_out = || own_layers(d, *id, None).into_iter().fold(d.in_knockout_page(*id), |knockout, a| a.knocks_out(knockout));
         o.preserve_alpha && (d.node(*id).is_some_and(reads_backdrop) || knocks_out())
     };
     let composites: Vec<bool> = roots.iter().map(composites).collect();
@@ -7390,6 +7431,30 @@ mod tests {
         assert_eq!(place_after_images(&g, 1, 2, &apart).unwrap(), (0, 2));
         assert_eq!(place_after_images(&g, 1, 4, &unused).unwrap(), (1, 4));
         assert_eq!(place_after_images(&g, g.len(), 2, &unused).unwrap(), (0, 2));
+    }
+
+    /// Groups of a knockout page and of an opacity mask that is being edited, copied apart from their
+    /// layers, take the knockout of the page only where they had it.
+    #[test]
+    fn copies_of_edited_mask_art_take_no_knockout_from_the_page() {
+        let mut d = Document::new(100.0, 100.0);
+        d.page_knockout = true;
+        let page = d.layers[0].id;
+        let mask = d.add_layer(Some("Mask"));
+        let [on_page, in_mask] = [page, mask].map(|layer| {
+            let group = Node::group(d.alloc_id(), vec![]);
+            d.insert(Some(layer), 0, group).unwrap()
+        });
+        d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: on_page, layer: mask });
+        for (roots, page_knockout, groups) in [
+            (vec![on_page], true, vec![Knockout::Neutral]),
+            (vec![in_mask], false, vec![Knockout::Neutral]),
+            (vec![on_page, in_mask], true, vec![Knockout::Neutral, Knockout::Off]),
+        ] {
+            let copy = isolated_roots(&d, &roots);
+            let found: Vec<Knockout> = copy.layers[0].children().unwrap().iter().map(|n| n.knockout).collect();
+            assert_eq!((copy.page_knockout, found), (page_knockout, groups), "{roots:?}");
+        }
     }
 
     /// Two equal distorted Repeaters of `d`, and the number of generated objects that one of them takes.
