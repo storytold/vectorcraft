@@ -716,6 +716,35 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
 }
 
+#[test]
+fn nested_clip_groups_keep_their_overlap_in_plain_clip_boxes_and_parts() {
+    let path = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art()));
+    let clip_group = |x| {
+        let mut overlap = Node::group(NodeId(3), vec![path(1, 0.0), path(2, x)]);
+        overlap.extras_mut().clip_intersect = true;
+        // This effect keeps the box on the plain geometry fallback even when another test registers a region.
+        overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+        Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(overlap), path(4, 0.0)], clip: true }))
+    };
+    let apart = clip_group(30.0);
+    let separated = Node::group(NodeId(6), vec![apart.clone()]);
+    let overlapping = Node::group(NodeId(7), vec![clip_group(10.0)]);
+    assert_eq!(separated.clip_box(None), None);
+    assert_eq!(overlapping.clip_box(None), Some(Rect::new(10.0, 0.0, 20.0, 20.0)));
+
+    let parts = separated.clip_parts(None);
+    let covers = |shapes: &[(BezPath, FillRule)], x| shapes.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0)));
+    let misses = [10.0, 40.0].map(|x| parts.iter().filter(|part| !covers(part, x)).count());
+    assert_eq!(misses, [1, 1]);
+
+    let mut layer = Node::layer(NodeId(8), "Mask", crate::LayerColor::Preset(1));
+    let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("expected a layer") };
+    *children = vec![apart, path(9, 60.0)];
+    *clip = true;
+    let coverage = layer.clip_parts(None).iter().map(|part| covers(part, 70.0)).collect::<Vec<_>>();
+    assert_eq!(coverage, [true, true]);
+}
+
 /// The kept region and box of a clipping path whose art is past the generation budget count as a
 /// refusal each time they are given, without evaluating the art again; those of a region that is
 /// empty do not.

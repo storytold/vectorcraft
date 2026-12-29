@@ -30,7 +30,7 @@ thread_local! {
 /// clipping path.
 fn overlapping(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
     let (clip, _) = crate::split_clipping_path(children)?;
-    (!clip.clips() && clip.holds_clip_overlap()).then_some(clip)
+    (!matches!(clip.kind, NodeKind::Group { clip: true, .. }) && clip.holds_clip_overlap()).then_some(clip)
 }
 
 /// What text wraps around in a clipping path ([`clip_items`]).
@@ -46,7 +46,7 @@ enum ClipItem<'a> {
 /// clip, with each group that clips to where its members overlap as one.
 fn clip_items(clip: &Arc<Node>) -> Vec<ClipItem<'_>> {
     fn push<'a>(n: &'a Arc<Node>, out: &mut Vec<ClipItem<'a>>) {
-        if n.clips() || !n.holds_clip_overlap() {
+        if matches!(n.kind, NodeKind::Group { clip: true, .. }) || !n.holds_clip_overlap() {
             out.extend(n.clip_objects().into_iter().map(ClipItem::Object));
         } else if n.clips_by_overlap() {
             out.push(ClipItem::Overlap(n));
@@ -506,7 +506,7 @@ fn members_of(collect: impl FnOnce(&mut OverlapBudget, &mut PathData, &mut Vec<u
 /// ([`Node::clips_by_overlap`]), and one for each group in it that does. As with [`wrap_outline`],
 /// it can wrap by a simpler box in a layer with more overlaps than [`resolve_wrap`] measures.
 pub fn clipping_wrap_members(clip: &Arc<Node>) -> Vec<PathData> {
-    if !clip.clips() && clip.clips_by_overlap() {
+    if !matches!(clip.kind, NodeKind::Group { clip: true, .. }) && clip.clips_by_overlap() {
         return vec![OverlapBudget::new().area(clip).as_ref().clone()];
     }
     members_of(|budget, path, ends| match overlapping(std::slice::from_ref(clip)) {

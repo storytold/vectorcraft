@@ -107,7 +107,7 @@ impl Node {
         if !self.holds_clip_overlap() {
             return vec![self.clip_shapes(text)];
         }
-        if self.clips() {
+        if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
             return self.clipping_path().map(|c| c.clip_parts(text)).unwrap_or_default();
         }
         if self.clips_by_overlap() {
@@ -122,7 +122,13 @@ impl Node {
             if together.len().saturating_mul(parts.len()) > MAX_CLIP_PARTS {
                 parts = vec![member.clip_shapes(text)];
             }
-            together = together.iter().flat_map(|a| parts.iter().map(move |b| [a.as_slice(), b.as_slice()].concat())).collect();
+            if let [part] = parts.as_slice() {
+                for combined in &mut together {
+                    combined.extend_from_slice(part);
+                }
+            } else {
+                together = together.iter().flat_map(|a| parts.iter().map(move |b| [a.as_slice(), b.as_slice()].concat())).collect();
+            }
         }
         together
     }
