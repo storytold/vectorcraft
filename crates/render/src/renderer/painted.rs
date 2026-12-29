@@ -268,34 +268,42 @@ impl Renderer {
 
     /// The outline of member `art` as one path, when effects draw it as art of its own and it holds what
     /// [`Self::painted_object`] adds: an object whose geometry its effects change, and a symbol instance
-    /// or live object with any visible effect. `None` for any other member.
+    /// or live object with any visible effect. Also that of an object that holds images on white, when its
+    /// effects change its geometry and no Pathfinder operation takes it as shapes ([`Snapping::cut`]).
+    /// `None` for any other member.
     pub(super) fn reshaped_member(&self, snap: &Snapping, art: &Node) -> Option<Node> {
-        if !snap.painted || !holds_painted_parts(art) {
+        if !snap.painted {
             return None;
         }
+        let reshaped = effects::outlines_type(art);
         let drawn_as_art = match &art.kind {
+            _ if reshaped && !snap.cut && holds_white_image(art) => true,
+            _ if !holds_painted_parts(art) => false,
             NodeKind::SymbolInstance { .. }
             | NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
             | NodeKind::Repeat(_)
             | NodeKind::Intertwine { .. } => fx::has_object_fx(art),
-            _ => effects::outlines_type(art),
+            _ => reshaped,
         };
         if !drawn_as_art {
             return None;
         }
-        self.shown_outline(snap, art, fx::drawn_outline)
+        self.shown_outline(snap, art, |symbols, art| match snap.frame {
+            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts)),
+            None => fx::drawn_outline(symbols, art),
+        })
     }
 
     /// The box of the image on white that the effects of member `art` draw it as in the frame of `snap`, or
-    /// in output without one ([`fx::white_box_without`]), as one path. `None` for any other member, for a
-    /// clipping path, and for a member that a Pathfinder operation takes as shapes ([`Snapping::cut`]).
+    /// without one in the measurement on this thread or in output ([`fx::white_box_without`]), as one path.
+    /// `None` for any other member, for a clipping path, and for a member that a Pathfinder operation takes as shapes ([`Snapping::cut`]).
     pub(super) fn white_image(&self, snap: &Snapping, art: &Node) -> Option<Node> {
         let outlined = || matches!(art.kind, NodeKind::Text(_)) && effects::outlines_type(art);
         if !snap.painted || snap.cut || !(rasterizes_on_white(art) || outlined()) {
             return None;
         }
-        let undrawn = snap.frame.map_or(ViewItems::EXPORT, |f| ViewItems::left_out(f.opts));
+        let undrawn = snap.frame.map_or_else(|| ViewItems::now().unwrap_or(ViewItems::EXPORT), |f| ViewItems::left_out(f.opts));
         if undrawn.hold(art) {
             return None;
         }

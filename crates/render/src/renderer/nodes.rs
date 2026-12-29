@@ -1131,24 +1131,28 @@ impl Renderer {
     }
 
     /// Marks those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth, as used in
-    /// this frame, while the unused ones are dropped. A frame that draws `n` from its kept raster, made
-    /// through `view`, doesn't draw the members, and nothing works out their grids again once they are
-    /// gone.
+    /// this frame, while the unused ones are dropped, and with them the art whose objects have those grids:
+    /// the objects inside Crop Marks and those of blends, repeats and intertwines. A frame that draws `n`
+    /// from its kept raster, made through `view`, doesn't draw the members, and nothing works out their
+    /// grids again once they are gone.
     pub(crate) fn keep_member_grids(&mut self, n: &Arc<Node>, view: Affine) {
-        if self.letters_grids.crowded() {
+        if self.letters_grids.crowded() || self.fx_arts.crowded() || self.live.expanded.crowded() {
             self.find_member_grids(n, view, &mut FoundGrids::default());
         }
     }
 
     /// Adds to `found` those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth,
-    /// while `n` was drawn through `view`. The members of a blend, repeat or intertwine are the objects
-    /// it was drawn with, when they are still kept. With [`FoundGrids::frame`], the type whose Rasterize
+    /// while `n` was drawn through `view`. The members of a blend, repeat or intertwine with type are the
+    /// objects it was drawn with, when they are still kept. With [`FoundGrids::frame`], the type whose Rasterize
     /// image Transform effects place is added too ([`Self::find_placed_type`]).
     pub(super) fn find_member_grids(&mut self, n: &Arc<Node>, view: Affine, found: &mut FoundGrids) {
         if self.letters_grids.is_empty() && found.frame.is_none() {
             return;
         }
         if draws_copies(n) {
+            if !crate::holds_type(n) {
+                return;
+            }
             for copy in self.kept_copies(n).iter().flat_map(|copies| copies.iter()).filter(|copy| copy.visible) {
                 self.find_grid_of(copy, view, found, false);
             }
@@ -1166,7 +1170,11 @@ impl Renderer {
         if self.find_placed_type(c, view, found, clip) {
             return;
         }
-        if !clip && let Some(object) = self.kept_in_marks(c) {
+        if !clip
+            && effects::has_outer_crop_marks(c)
+            && crate::holds_type(c)
+            && let Some(object) = self.kept_in_marks(c)
+        {
             self.find_grid_of(&object, view, found, false);
             return;
         }

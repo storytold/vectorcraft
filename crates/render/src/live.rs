@@ -258,9 +258,9 @@ impl LiveCache {
         self.warp_edges.clear();
     }
 
-    /// End of frame `stamp` (see [`FrameCache::sweep`]).
+    /// End of frame `stamp` (see [`FrameCache::sweep`] and [`FrameCache::sweep_late`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
-        self.expanded.sweep(stamp);
+        self.expanded.sweep_late(stamp);
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);

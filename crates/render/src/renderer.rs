@@ -871,7 +871,7 @@ impl Renderer {
         self.painted_clips.sweep(g);
         self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
-        self.fx_arts.sweep(g);
+        self.fx_arts.sweep_late(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
