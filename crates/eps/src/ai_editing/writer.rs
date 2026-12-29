@@ -53,7 +53,7 @@ pub(super) use copies::{
 };
 pub(super) use copies::{copied_anchor_limit, instance_ids, own_names};
 pub(super) use envelopes::ENVELOPES;
-pub(super) use expanded::{ExpandedType, outlines_instance_type, type_back};
+pub(super) use expanded::{ExpandedType, ShapedSymbols, outlines_instance_type, type_back};
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
 #[cfg(test)]
@@ -134,6 +134,7 @@ pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const SYMBOL_SLICE_EFFECTS: &str =
     "symbol artwork can look different in the editing data for other apps when 9-slice guides cut it after effects are applied";
+pub(super) const SYMBOL_SIZE_EFFECTS: &str = "effects that change the shape of symbol artwork can have another size or direction in the editing data for other apps, where the artwork has an opacity mask with effects, template layers or a color adjustment beside images, and in pattern tiles and symbols on a large canvas";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points, bytes of text and gradient stops in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
 /// The warnings of the limits a save has in all, which art is left out for.
 pub(super) const SAVE_LIMITS: [&str; 3] = [OBJECT_LIMIT, images::IMAGE_DATA, SYMBOL_LIMIT];
@@ -799,6 +800,8 @@ pub(super) struct Writer<'a> {
     /// The type in each symbol's art that baking changed, as it was before, by the symbol's name
     /// ([`styles::unbaked_type`]).
     pub(super) unbaked_type: BTreeMap<String, styles::UnbakedType>,
+    /// The symbols whose art has effects that change its shape.
+    pub(super) shaped_symbols: ShapedSymbols,
     /// The type in the art that baking made of instances on the layers that may be written with an art
     /// style, as it was before baking, by the instance's id ([`expanded::type_back`]).
     pub(super) expanded_type: expanded::ExpandedType,
@@ -1161,6 +1164,7 @@ impl<'a> Writer<'a> {
             styled: HashMap::new(),
             symbol_styled: BTreeMap::new(),
             unbaked_type: BTreeMap::new(),
+            shaped_symbols: ShapedSymbols::default(),
             expanded_type: HashMap::new(),
             unbaked_symbols: HashMap::new(),
             definition_type: HashSet::new(),
@@ -4029,7 +4033,15 @@ impl<'a> Writer<'a> {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
                 let (from, xf, full) = self.symbol_placement(&art.symbol, t.xf * ig.xf);
                 let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol) else { continue };
-                if self.copy_left_out([&*sym.art], true) {
+                // Strokes scale with the type, as on the canvas. Those of a large canvas's reduced art
+                // are at its scale already, so they take the scale that `xf` has besides it.
+                let mut placement = doc.inline_placement(&art.symbol, xf);
+                if !full && self.writes_reduced_art() {
+                    placement.stroke_scale *= self.canvas_scale;
+                }
+                // Effects that change its shape are applied where the type puts the graphic.
+                let live = self.live_shaped_art(&art.symbol, placement.xf);
+                if self.copy_left_out([&**live.unwrap_or(&sym.art)], true) {
                     // Type in a copy goes with a graphic there is no room for, not with one that shows nothing.
                     whole = self.copied == 0 || self.missing_anchors == missing;
                     if whole {
@@ -4038,20 +4050,9 @@ impl<'a> Writer<'a> {
                     break;
                 }
                 // The limit on symbol art leaves out the graphic alone, as it does a symbol instance.
-                if !self.take_symbol(&sym.art, full) {
-                    continue;
-                }
+                let source = live.map_or((&sym.art, false), |live| (live, true));
+                let Some(mut art_node) = self.placed_inline_art(&art.symbol, source, full, |art| placement.place(art)) else { continue };
                 self.warn(LIVE);
-                let mut art_node = (*self.art_to_copy(&sym.art)).clone();
-                #[cfg(test)]
-                NAMES_COPIED.with(|c| c.set(c.get() + copies::long_names(&art_node)));
-                // Strokes scale with the type, as on the canvas. Those of a large canvas's reduced art
-                // are at its scale already, so they take the scale that `xf` has besides it.
-                let mut placement = doc.inline_placement(&art.symbol, xf);
-                if !full && self.writes_reduced_art() {
-                    placement.stroke_scale *= self.canvas_scale;
-                }
-                placement.place(&mut art_node);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;

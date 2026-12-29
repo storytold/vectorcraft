@@ -1461,6 +1461,19 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// `ui.menu.invoke` of Other Angle Tick Step… or Other Shift Step While Rotating…, whose command is `id`: opens the dialog
+/// that asks for the step, or says why it is dimmed; `None` for any other command.
+fn invoke_step_row(app: &mut VectorcraftApp, id: &str) -> Option<Reply> {
+    use crate::menus::smart_guides::{dialog, off_reason, step};
+    step(id)?;
+    let prefs = &app.session.prefs;
+    if let Some(why) = off_reason(prefs, id) {
+        return Some(err(why));
+    }
+    let dialog = dialog(prefs, id)?;
+    Some(wrap(app.run("ui.paramDialog", dialog)))
+}
+
 /// What `ui.menu.invoke` of command `id` does as its menu item does, unlike `engine.execute`; `None` when it runs the
 /// command as `engine.execute` does.
 fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Reply> {
@@ -1473,9 +1486,13 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
-    // A set of construction guide angles is refused while its row is dimmed. Other commands with params run as they are.
+    // A set of construction guide angles or a step of the angle ticks is refused while its row is dimmed. Other commands
+    // with params run as they are.
     if !params.as_object().is_some_and(serde_json::Map::is_empty) {
         return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    if let Some(reply) = invoke_step_row(app, id) {
+        return Some(reply);
     }
     // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
     // still computing.
