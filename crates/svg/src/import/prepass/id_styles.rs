@@ -1,11 +1,18 @@
 use super::{Edits, HashMap, INHERITED, SHOWN, UNCLIPPED, XNode, css_transform, roxmltree};
-use crate::SvgError;
 use crate::import::budget;
+use crate::{SvgError, chunks};
 
-/// The most bytes of declarations written in `style` attributes in place of the style sheets of one SVG.
-pub(in crate::import) const MAX_STYLES: usize = crate::MAX_SVGZ as usize;
+/// The most bytes of declarations written in `style` attributes in place of the style sheets of one SVG,
+/// for each chunk of the drawing being imported.
+const MAX_STYLES: u64 = crate::MAX_SVGZ;
 
-/// The most element and rule pairs to match when resolving or moving style sheets.
+/// The bytes of declarations that may be written for one SVG: up to [`MAX_STYLES`] for each chunk.
+pub(in crate::import) fn styles_room() -> usize {
+    usize::try_from(chunks::writable(MAX_STYLES)).unwrap_or(usize::MAX)
+}
+
+/// The most element and rule pairs to match when resolving or moving style sheets, for each chunk of the
+/// drawing being imported.
 const MAX_MATCHES: usize = 1_000_000;
 
 struct Element<'a, 'input>(XNode<'a, 'input>);
@@ -50,7 +57,7 @@ fn style_sheet(texts: &[String]) -> simplecss::StyleSheet<'_> {
 
 fn matches_within_limit(xml: &roxmltree::Document, sheet: &simplecss::StyleSheet) -> bool {
     let elements = xml.descendants().filter(XNode::is_element).count();
-    elements.saturating_mul(sheet.rules.len()) <= MAX_MATCHES
+    elements.saturating_mul(sheet.rules.len()) <= chunks::count(MAX_MATCHES)
 }
 
 fn outside_entities(xml: &roxmltree::Document) -> bool {
@@ -130,6 +137,9 @@ fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, r
     let text = crate::xml_escape(&format!("{}:{}{important};", declaration.name, declaration.value));
     let Some(left) = remaining.checked_sub(text.len()) else {
         *remaining = 0;
+        if chunks::is_short(MAX_STYLES) {
+            return Err(SvgError::NoMemory);
+        }
         return Err(SvgError::TooBig("expanded SVG styles exceed the import size limit".into()));
     };
     *remaining = left;
@@ -152,7 +162,7 @@ pub(in crate::import) fn root_style(xml: &roxmltree::Document, relevant: impl Fn
     budget::check_whole(&sheet)?;
     let root = xml.root_element();
     let mut out = String::new();
-    let mut remaining = MAX_STYLES;
+    let mut remaining = styles_room();
     for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
         for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
             append_resolved(&mut out, declaration, &mut remaining)?;
@@ -176,9 +186,9 @@ pub(super) fn can_preserve(svg: &str, xml: &roxmltree::Document) -> bool {
     preserve_matches(svg, xml, &mut Edits::default(), &mut warnings).is_ok() && warnings.is_empty()
 }
 
-/// [`preserve_within`] for the imported SVG itself: up to [`MAX_STYLES`].
+/// [`preserve_within`] for the imported SVG itself: up to [`styles_room`].
 pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {
-    let mut remaining = MAX_STYLES;
+    let mut remaining = styles_room();
     preserve_within(svg, xml, edits, warnings, &mut remaining)
 }
 
@@ -270,6 +280,14 @@ mod tests {
         assert!(preserve_matches(&svg, &xml, &mut edits, &mut warnings).is_ok(), "the file still opens");
         assert!(edits.list.is_empty() && edits.styles.is_empty(), "nothing is edited");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            warnings.clear();
+            let in_two_chunks = || crate::chunks::reading(&svg, || preserve_matches(&svg, &xml, &mut edits, &mut warnings));
+            assert!(crate::chunks::with_at_least(2, in_two_chunks).is_ok());
+            assert!(!edits.list.is_empty() && warnings.is_empty(), "{warnings:?}");
+        }
     }
 
     #[test]

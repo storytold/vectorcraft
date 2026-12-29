@@ -553,7 +553,7 @@ enum Spots {
 impl Spots {
     /// The color and opacity `sample` gives, mixed as an image drawn smoothly mixes its pixels: the
     /// more opaque of the two weighs more.
-    fn mix(self, sample: impl Fn(Point) -> ([f32; 3], f32)) -> ([f32; 3], f32) {
+    fn mix<const N: usize>(self, sample: impl Fn(Point) -> ([f32; N], f32)) -> ([f32; N], f32) {
         let (a, b, share) = match self {
             Spots::One(p) => return sample(p),
             Spots::Two(a, b, share) => (sample(a), sample(b), share),
@@ -638,6 +638,18 @@ impl ModelField {
     /// [`Self::sample`] at the centers of a `cols` × `rows` grid of cells over `b`, row by row.
     pub fn grid(&self, b: Rect, cols: u16, rows: u16) -> impl Iterator<Item = (Color, f32)> + '_ {
         cell_centers(b, cols, rows).map(move |p| self.sample(p))
+    }
+
+    /// Separated colors and opacity at the centers of a `cols` × `rows` grid over `b`, row by row.
+    /// Past the box of a padded field, the outer cells separate before their inks mix.
+    pub fn ink_grid(&self, b: Rect, cols: u16, rows: u16) -> impl Iterator<Item = (Color, f32)> + '_ {
+        cell_centers(b, cols, rows).map(move |p| {
+            let ([c, m, y, k], a) = self.spots(p).mix(|p| {
+                let (c, a) = self.sample_spots(Spots::One(p));
+                (c.inks(), a)
+            });
+            (Color::cmyk(c, m, y, k), a)
+        })
     }
 
     /// Display RGB and opacity at `p`: the display color of [`Self::sample`], or the display RGB

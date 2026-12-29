@@ -631,10 +631,11 @@ pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f6
 pub(crate) enum PaintExtent {
     None,
     Solid,
-    /// The contour's outset bits and whether it paints sharp corners.
+    /// The contour's extent and whether the gradient draws color for mapped symbol art.
     Gradient {
         outset_bits: u64,
         sharp: bool,
+        draws_color: bool,
     },
     /// The pattern's name: 9-slice guides place an object whose pattern draws symbol art in one piece.
     Pattern(String),
@@ -647,7 +648,7 @@ impl PaintExtent {
             Paint::Solid { .. } => PaintExtent::Solid,
             Paint::Gradient(_) => {
                 let (outset, sharp) = paint.contour().map_or((0.0, false), |contour| (contour.outset(), contour.is_sharp()));
-                PaintExtent::Gradient { outset_bits: outset.to_bits(), sharp }
+                PaintExtent::Gradient { outset_bits: outset.to_bits(), sharp, draws_color: crate::coverage::draws_color(paint) }
             }
             Paint::Pattern { pattern, .. } => PaintExtent::Pattern(pattern.clone()),
         }
@@ -1898,6 +1899,20 @@ mod tests {
         assert_eq!(paints(&[0]), (green.clone(), red.clone()), "its own fill goes over the tint");
         assert_eq!(paints(&[1, 0]), (red.clone(), red));
         assert_eq!(paints(&[1, 1]), (blue, green), "the kept object");
+    }
+
+    #[test]
+    fn the_paint_key_distinguishes_clear_and_visible_gradients() {
+        let key = |opacity| {
+            let mut gradient = Gradient::default();
+            for stop in &mut gradient.stops {
+                stop.opacity = opacity;
+            }
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            paint_key(&[SymbolOverride { fill: Some(paint), ..Default::default() }])
+        };
+        assert_ne!(key(0.0), key(1.0));
+        assert_eq!(key(0.5), key(1.0));
     }
 
     /// Only an override that takes an object to 0% opacity or from it counts, the last one of an
