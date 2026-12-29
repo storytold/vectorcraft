@@ -3,7 +3,7 @@ use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame,
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
-use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::ops::{check_left_for, draws, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,
@@ -1291,14 +1291,16 @@ impl<'a> Reader<'a> {
         }
         // The indexes of the groups with no object.
         let mut stand_ins: Vec<usize> = Vec::new();
-        // Each group's transparency and mask, whether its type shares the group, and whether the group blends as one.
-        let mut looks: HashMap<NodeId, (PartState, Option<OpacityMask>, bool, bool)> = HashMap::new();
+        // Each group's transparency and mask, whether its hidden type and its visible type share the group with other
+        // paint, and whether the group blends as one. Hidden type also shares it with other hidden type.
+        let mut looks: HashMap<NodeId, (PartState, Option<OpacityMask>, [bool; 2], bool)> = HashMap::new();
         for (i, k) in kids.iter().enumerate() {
             let Some(&(painted, shown)) = painted_types.get(&k.id) else { continue };
             let has_objects = k.children().is_some_and(|c| !c.is_empty());
             let mask = k.extras().mask.as_deref();
             let active_mask = mask.is_some_and(|m| !m.disabled);
-            let shared = has_objects || shown > 1;
+            let objects_show = has_objects && shows_paint(k);
+            let shared = [painted, shown].map(|parts| objects_show || parts > 1);
             let group_blends = k.opacity < 1.0 || k.blend != BlendMode::Normal || k.knockout == Knockout::On || active_mask;
             let mask = mask.filter(|m| !has_objects || !m.disabled).cloned();
             looks.insert(k.id, (look_of(k), mask, shared, group_blends));
@@ -1313,7 +1315,9 @@ impl<'a> Reader<'a> {
             if !(paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id)) {
                 continue;
             }
-            self.take_wraparound_transparency(n, *state, *shared, *group_blends);
+            let [hidden_shares, visible_shares] = *shared;
+            let shares = if n.visible { visible_shares } else { hidden_shares };
+            self.take_wraparound_transparency(n, *state, shares, *group_blends);
             let Some(mask) = mask else { continue };
             match n.extras().mask.as_deref() {
                 Some(own) if !mask.disabled && own.disabled => n.extras_mut().mask = None,
@@ -5911,6 +5915,20 @@ fn is_type(n: &Node) -> bool {
 /// A painted type mask or a group marked to paint as a clipping path.
 fn paints_wraparound_mask(n: &Node) -> bool {
     is_painted(n) || (matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces)
+}
+
+/// Does `n`, or an object in it, show paint? Hidden objects and those at 0% opacity don't. Those on `%_` lines do: they stay
+/// in the document. A text object's slot does too: its type is filled in later.
+fn shows_paint(n: &Node) -> bool {
+    if n.draws_nothing() {
+        return false;
+    }
+    let paints = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+    match &n.kind {
+        NodeKind::Group { children, .. } => slot_of(n.name.as_deref()).is_some() || children.iter().any(|c| (paints && c.visible) || shows_paint(c)),
+        NodeKind::Text(_) => paints || is_painted(n),
+        _ => draws(n, &HashSet::new()),
+    }
 }
 
 /// Is `n`, a clipping path, type or a group with type ([`Reader::type_compound`]), alone or in the group of a linked text

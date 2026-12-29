@@ -10971,6 +10971,24 @@ fn legacy_wraparound_type_used_as_a_mask_warns_when_painted_types_blend_separate
         r.doc.walk(|n| faded.extend((matches!(n.kind, NodeKind::Text(_)) && n.opacity == 0.5).then_some(n.visible)));
         assert_eq!([faded.contains(&true), faded.contains(&false)], [shown, true], "{other}");
     }
+    // Objects that show no paint beside visible type don't blend with it. They stay in the group of that text.
+    let unpainted = format!("{}n\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    for (other, warns) in [
+        (object.clone(), true),
+        (format!("1 Xw\n{object}0 Xw\n"), false),
+        (format!("u\n1 Xw\n{object}0 Xw\nU\n"), false),
+        (format!("1 Xw\n{object}0 Xw\n{object}"), true),
+        (on_hidden_lines(&object), true),
+        (unpainted, false),
+    ] {
+        let r = legacy_read(&format!("q\n*w\n{area}{other}*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (text, clipped) = clip_and_art(&a[0]);
+        assert!(run_paint(text).0.is_some());
+        assert_eq!([text.opacity, clipped[0].opacity], [0.5; 2], "{other}");
+        assert!(clipped[0].children().is_some_and(|c| !c.is_empty()), "{other}: {clipped:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{other}: {:?}", r.warnings);
+    }
 
     // A single compound mask can paint several separate objects.
     for (mode, painted) in [("4", 2), ("7", 1)] {
@@ -10992,9 +11010,11 @@ fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
     let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
     let area = wrapped_area("4");
     let blending = format!("*w\n{area}*W\n1 1 0 0 0 Xy\n");
+    let hidden = format!("1 Xw\n{object}0 Xw\n");
     for (rest, isolate, blend, warns) in [
         ("", false, BlendMode::Multiply, false),
         ("", true, BlendMode::Normal, false),
+        (hidden.as_str(), true, BlendMode::Normal, false),
         (object.as_str(), true, BlendMode::Normal, true),
         (area.as_str(), true, BlendMode::Normal, true),
     ] {
@@ -11019,6 +11039,16 @@ fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
         assert_eq!(clipped[0].blend, blend, "{clipped:?}");
         assert_eq!(r.warnings.iter().any(|w| w.contains("blend separately")), warns, "{rest}: {:?}", r.warnings);
     }
+    // A hidden mask's path keeps its blend beside other type, which it blends with when it is shown.
+    let r = legacy_read(&format!("q\n*w\n{area}1 Xw\n*u\n{mask}{path}*U\n0 Xw\n*W\n0 1 1 0 0 Xy\n{square}Q\n"));
+    let mut blends = vec![];
+    r.doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !n.visible && n.appearance.has_drawn_fill() {
+            blends.push(n.blend);
+        }
+    });
+    assert!(blends.contains(&BlendMode::Multiply), "{blends:?}");
+    assert!(!r.warnings.iter().any(|w| w.contains("blend separately")), "{:?}", r.warnings);
 }
 
 /// A disabled opacity mask stays with its objects, or goes on painted type alone that has no mask of its own.
