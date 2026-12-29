@@ -116,18 +116,21 @@ pub(super) fn edge_entries(anchors: &BTreeMap<AnchorRef, BTreeSet<EdgeRef>>) -> 
 pub(crate) struct Ties {
     /// The edges of each path that get an anchor, which moves too.
     splits: BTreeMap<NodeId, Vec<Split>>,
+    /// The other paths' anchors that move with an existing corner.
+    pub(super) joined: SharedAnchors,
     /// The anchors that keep their places on edges that change.
     pub(super) resting: Resting,
 }
 
 impl Ties {
+    /// Whether the move has no edge ties.
     pub(super) fn is_empty(&self) -> bool {
-        self.splits.is_empty() && self.resting.is_empty()
+        self.splits.is_empty() && self.joined.is_empty() && self.resting.is_empty()
     }
 
     /// The paths that they change.
     pub(super) fn paths(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.splits.keys().chain(self.resting.keys()).copied()
+        self.splits.keys().chain(self.joined.keys()).chain(self.resting.keys()).copied()
     }
 
     /// The edges that get an anchor.
@@ -145,6 +148,11 @@ impl Ties {
                     add_to_item(items, *id, select, outline, ("splits", list.into()));
                 }
             }
+        }
+        for (id, anchors) in &self.joined {
+            let mut item = json!({"id": id.0, "anchors": anchors});
+            super::stays_apart(&mut item, outline);
+            items.push(item);
         }
         for (id, anchors) in &self.resting {
             add_to_item(items, *id, false, outline, ("onEdges", edge_entries(anchors)));
@@ -225,6 +233,7 @@ struct Search<'a, 'd> {
 }
 
 impl Search<'_, '_> {
+    /// Whether the edit already moves this anchor or its handles.
     fn takes(&self, id: NodeId, r: AnchorRef) -> bool {
         self.taken.get(&id).is_some_and(|set| set.contains(&r))
     }
@@ -310,6 +319,24 @@ impl Search<'_, '_> {
             }
         });
         found
+    }
+
+    /// Finds stationary anchors of other paths that share a moving corner's place.
+    fn shared_corners(&self, corners: &SharedAnchors) -> SharedAnchors {
+        let mut joined = SharedAnchors::new();
+        for (&id, set) in corners {
+            for &r in set {
+                for (other, mut anchors) in super::visible_anchors_with(self.cx, &self.masks, id, r) {
+                    if other != id && self.can_change(other) {
+                        anchors.retain(|r| !self.takes(other, *r) && !corners.get(&other).is_some_and(|set| set.contains(r)));
+                        if !anchors.is_empty() {
+                            joined.entry(other).or_default().extend(anchors);
+                        }
+                    }
+                }
+            }
+        }
+        joined
     }
 
     /// Whether the point `p` of anchor `r` of path `id`, `path` as drawn, lies on the edge `host`.
@@ -417,12 +444,45 @@ pub(super) fn beside_move(cx: &ToolContext, moving: &SharedAnchors, bent: &BTree
     let search = Search { cx, masks: Masks::new(cx), taken: moving, bent, whole };
     let (tips, mut hosts) = search.moved(picked);
     let splits = search.splits(tips);
-    for (id, on_path) in &splits {
-        let Some(path) = drawn::path(cx.doc, *id) else { continue };
-        let curves = on_path.iter().filter_map(|split| Some(Host { id: *id, segment: split.segment, curve: curve(&path, split.segment)? }));
-        hosts.extend(curves.map(|host| (around(&host.curve), host)));
+    let corners = split_hosts(cx, &splits, &mut hosts);
+    if corners.is_empty() {
+        return Ties { resting: search.resting(hosts), splits, ..Ties::default() };
     }
-    Ties { resting: search.resting(hosts), splits }
+    let joined = search.shared_corners(&corners);
+    let mut taken = moving.clone();
+    for (id, set) in &joined {
+        if let Some(path) = drawn::path(cx.doc, *id) {
+            hosts.extend(changed(*id, &path, set, None));
+        }
+    }
+    super::join(&mut taken, &corners);
+    super::join(&mut taken, &joined);
+    let search = Search { taken: &taken, ..search };
+    Ties { resting: search.resting(hosts), splits, joined }
+}
+
+/// Adds the edges affected by the splits and finds the existing corners that move in place of new anchors.
+fn split_hosts(cx: &ToolContext, splits: &BTreeMap<NodeId, Vec<Split>>, hosts: &mut Vec<(Rect, Host)>) -> SharedAnchors {
+    let mut corners = SharedAnchors::new();
+    for (&id, on_path) in splits {
+        let Some(path) = drawn::path(cx.doc, id) else { continue };
+        let mut set = BTreeSet::new();
+        for split in on_path {
+            let (si, seg) = split.segment;
+            let Some(sp) = path.subpaths.get(si).filter(|sp| seg < sp.segment_count()) else { continue };
+            let c = sp.segment(seg);
+            if let Some(last) = place_on_edge(&c, split.at).and_then(|place| place.at_end) {
+                set.insert((si, if last { (seg + 1) % sp.anchors.len() } else { seg }));
+            } else {
+                hosts.push((around(&c), Host { id, segment: split.segment, curve: c }));
+            }
+        }
+        hosts.extend(changed(id, &path, &set, None));
+        if !set.is_empty() {
+            corners.insert(id, set);
+        }
+    }
+    corners
 }
 
 /// The anchors that lie on an edge beside one of `edited`, whose handles change. `edited` are not among them.
@@ -444,7 +504,7 @@ pub(super) fn under_anchor(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> V
     moving.entry(id).or_default().insert(anchor);
     let tips = moving.iter().flat_map(|(id, set)| set.iter().map(|anchor| (at, Tip { id: *id, anchor: *anchor, select: false }))).collect();
     let search = Search { cx, masks: Masks::new(cx), taken: &moving, bent: &BTreeMap::new(), whole: HashSet::new() };
-    Ties { splits: search.splits(tips), resting: Resting::new() }.split_edges().collect()
+    Ties { splits: search.splits(tips), ..Ties::default() }.split_edges().collect()
 }
 
 #[cfg(test)]

@@ -40,6 +40,8 @@ struct OnEdge {
     host: NodeId,
     segment: SegmentRef,
     t: f64,
+    /// The follower point used to find its place on each new piece.
+    at: Point,
 }
 
 /// An item of `with` or `follow`.
@@ -130,7 +132,7 @@ fn listed_on_edges(
         };
         match place() {
             Ok(place) => {
-                entries.push(OnEdge { anchor, host, segment, t: place.t });
+                entries.push(OnEdge { anchor, host, segment, t: place.t, at });
                 kept.push(entry.clone());
             }
             Err(_) if previewing => {}
@@ -156,10 +158,14 @@ pub(super) fn moving_edges(
     let preview = preview_params(s, p, "with", &items);
     let p = preview.as_ref().unwrap_or(p);
     let still = number_or(p, "dx", 0.0, cmd)? == 0.0 && number_or(p, "dy", 0.0, cmd)? == 0.0;
-    if still || items.iter().all(|(_, item)| item.splits.is_empty() && item.on_edges.is_empty()) {
+    if items.iter().all(|(_, item)| item.splits.is_empty() && item.on_edges.is_empty()) {
         return run(s, p);
     }
     let drawn = switch_or(p, "drawn", false, cmd)?;
+    if still {
+        validate_splits(&s.doc()?.doc, &items, drawn, cmd)?;
+        return run(s, p);
+    }
     let added = items.iter().any(|(_, item)| !item.splits.is_empty());
     let unchanged = Cell::new(false);
     // Transform Again takes edges along as this move does, though the lists of the move itself name anchors for them.
@@ -192,6 +198,16 @@ pub(super) fn moving_edges(
         Ok(reply)
     });
     if unchanged.get() { ok() } else { reply }
+}
+
+/// Checks each split without changing its path.
+fn validate_splits(doc: &Document, items: &[(NodeId, Item)], drawn: bool, cmd: &str) -> Result<()> {
+    for (id, item) in items {
+        for split in &item.splits {
+            split.place(doc, *id, drawn, cmd)?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs `edit`, a change of handles or of curves, and then moves the anchors that `follow` lists on edges with those that
@@ -229,19 +245,67 @@ fn frame(doc: &Document, id: NodeId, drawn: bool) -> Affine {
     if drawn { drawn_transform(doc, id) } else { Affine::IDENTITY }
 }
 
-/// Moves anchor `r` of path `id`, its handles with it, by `by` on the canvas (with `drawn`). Live Corners stay live, and
-/// `sel` follows them.
-fn shift(d: &mut Document, sel: &mut Selection, (id, r): (NodeId, AnchorRef), by: Vec2, drawn: bool) -> Result<()> {
+/// The sources of drawn anchors on a Live Corner path.
+type Sources = Vec<Vec<usize>>;
+
+/// A Live Corner layout before and after a shift.
+struct Recut {
+    before: Sources,
+    after: Sources,
+}
+
+impl Recut {
+    /// Finds the same anchor on its source corner after the shift.
+    fn anchor(&self, (si, ai): AnchorRef) -> Option<AnchorRef> {
+        let before = self.before.get(si)?;
+        let source = before.get(ai)?;
+        let ordinal = before.get(..ai)?.iter().filter(|k| *k == source).count();
+        let after = self.after.get(si)?;
+        let mut matches = after.iter().enumerate().filter(|(_, k)| *k == source);
+        let first = matches.next()?.0;
+        let ai = if ordinal == 0 { first } else { matches.nth(ordinal - 1).map_or(first, |(ai, _)| ai) };
+        Some((si, ai))
+    }
+}
+
+/// Moves an anchor and its handles by a canvas offset. Selection follows any recut Live Corners.
+fn shift(d: &mut Document, sel: &mut Selection, (id, r): (NodeId, AnchorRef), by: Vec2, drawn: bool) -> Result<Option<Recut>> {
     let by = if drawn { stored_offset(d, id, by) } else { by };
-    let before = corner_sources(d, id);
+    let before = live_sources(d, id);
     if transform_live_corner_anchors(d, id, &BTreeSet::from([r]), Affine::translate(by), false).is_none() {
         let a = path_mut(d, id)?.anchor_mut(r.0, r.1).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
         a.translate(by);
     }
-    if let (Some(before), Some(after)) = (before, corner_sources(d, id)) {
+    if let (Some(before), Some(after)) = (before, live_sources(d, id))
+        && before != after
+    {
         remap_corner_anchors(sel, id, &before, &after);
+        return Ok(Some(Recut { before, after }));
     }
-    Ok(())
+    Ok(None)
+}
+
+/// The place of a split on an existing corner or between the ends of its edge.
+enum SplitPlace {
+    Corner(AnchorRef),
+    Inside { t: f64, reach: f64 },
+}
+
+impl Split {
+    /// Validates the split and finds where it belongs on its edge.
+    fn place(&self, doc: &Document, id: NodeId, drawn: bool, cmd: &str) -> Result<SplitPlace> {
+        let Self { segment: (si, seg), at } = *self;
+        let off = || bad(cmd, format!("`splits`: ({}, {}) is not on segment {seg} of object {id}", at.x, at.y));
+        let c = curve_of(doc, id, (si, seg), drawn).ok_or_else(off)?;
+        let place = place_on_edge(&c, at);
+        let end = [(c.p0, false), (c.p3, true)].into_iter().find(|(p, _)| p.distance(at) <= COINCIDENCE).map(|(_, last)| last);
+        if let Some(last) = end.or(place.and_then(|place| place.at_end)) {
+            let count = count_of(doc, id, si).unwrap_or(1);
+            return Ok(SplitPlace::Corner((si, if last { (seg + 1) % count } else { seg })));
+        }
+        let place = place.ok_or_else(off)?;
+        Ok(SplitPlace::Inside { t: place.t, reach: place.reach })
+    }
 }
 
 /// The anchors that the edges of one path get.
@@ -259,6 +323,8 @@ struct Cut {
     segment: SegmentRef,
     anchor: AnchorRef,
     t: f64,
+    /// The two curves immediately after insertion.
+    pieces: [Option<CubicBez>; 2],
 }
 
 /// What [`Plan::apply`] did.
@@ -275,23 +341,17 @@ impl Plan {
     /// of a new anchor next to it.
     fn of(doc: &Document, id: NodeId, splits: &[(Split, bool)], drawn: bool, cmd: &str) -> Result<Self> {
         let (mut cuts, mut there) = (vec![], vec![]);
-        for &(Split { segment: (si, seg), at }, select) in splits {
-            let off = || bad(cmd, format!("`splits`: ({}, {}) is not on segment {seg} of object {id}", at.x, at.y));
-            let count = count_of(doc, id, si).unwrap_or(1);
-            let c = curve_of(doc, id, (si, seg), drawn).ok_or_else(off)?;
-            let place = place_on_edge(&c, at);
-            // A point right at an end has no place between the ends.
-            let end = [(c.p0, false), (c.p3, true)].into_iter().find(|(p, _)| p.distance(at) <= COINCIDENCE).map(|(_, last)| last);
-            match (end.or(place.and_then(|place| place.at_end)), place) {
-                (Some(last), _) => there.push(((si, if last { (seg + 1) % count } else { seg }), select)),
-                (None, Some(place)) => cuts.push(((si, seg), place.t, place.reach, at, select)),
-                (None, None) => return Err(off()),
+        for &(split, select) in splits {
+            match split.place(doc, id, drawn, cmd)? {
+                SplitPlace::Corner(r) => there.push((r, select)),
+                SplitPlace::Inside { t, reach } => cuts.push((split.segment, t, reach, split.at, select)),
             }
         }
         cuts.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
         Ok(Self { id, cuts, there })
     }
 
+    /// Adds the planned anchors and records each piece before moving its new endpoint.
     fn apply(&self, d: &mut Document, sel: &mut Selection, drawn: bool) -> Result<Made> {
         let id = self.id;
         let missing = || EngineError::Other("no such segment".into());
@@ -312,11 +372,12 @@ impl Plan {
             for (r, _) in &mut made.anchors {
                 renumber(r, new);
             }
-            made.added.push(Cut { segment, anchor: new, t });
+            let pieces = [segment, new].map(|r| curve_of(d, id, r, drawn));
+            made.added.push(Cut { segment, anchor: new, t, pieces });
             made.anchors.push((new, select));
             let off = at - place_of(d, id, new, drawn).ok_or_else(missing)?;
             if off.hypot() > EPS {
-                shift(d, sel, (id, new), off, drawn)?;
+                let _ = shift(d, sel, (id, new), off, drawn)?;
             }
             last = Some((segment, at));
         }
@@ -355,13 +416,15 @@ impl OnEdge {
     fn after_cut(&mut self, cut: &Cut) {
         if self.segment != cut.segment {
             renumber(&mut self.segment, cut.anchor);
-        } else if self.t <= cut.t && cut.t > 0.0 {
-            self.t /= cut.t;
-        } else {
+            return;
+        }
+        let right = self.t > cut.t;
+        if right {
             self.segment = cut.anchor;
-            if cut.t < 1.0 {
-                self.t = (self.t - cut.t) / (1.0 - cut.t);
-            }
+        }
+        let [left_piece, right_piece] = cut.pieces;
+        if let Some(c) = if right { right_piece } else { left_piece } {
+            self.t = nearest_on_edge(&c, self.at).map_or_else(|| if self.at.distance(c.p0) < self.at.distance(c.p3) { 0.0 } else { 1.0 }, |(_, t)| t);
         }
     }
 }
@@ -453,13 +516,17 @@ fn count_of(doc: &Document, id: NodeId, si: usize) -> Option<usize> {
     Some(doc.node(id)?.anchor_path()?.subpaths.get(si)?.anchors.len())
 }
 
-/// The corners that each segment of subpath `si` of path `id` goes between ([`corner_sources`]), for a shape with Live
-/// Corners.
-fn corners_of(doc: &Document, id: NodeId, si: usize) -> Option<Vec<(usize, usize)>> {
+/// The source corners of each drawn anchor on a live path.
+fn live_sources(doc: &Document, id: NodeId) -> Option<Sources> {
     if !matches!(&doc.node(id)?.kind, NodeKind::Path { live: Some(_), .. }) {
         return None;
     }
-    let sources = corner_sources(doc, id)?.into_iter().nth(si)?;
+    corner_sources(doc, id)
+}
+
+/// The corners that each segment of subpath `si` of path `id` goes between.
+fn corners_of(doc: &Document, id: NodeId, si: usize) -> Option<Vec<(usize, usize)>> {
+    let sources = live_sources(doc, id)?.into_iter().nth(si)?;
     Some(sources.iter().copied().zip(sources.iter().copied().cycle().skip(1)).collect())
 }
 
@@ -469,15 +536,14 @@ impl Resting {
         let mut anchors = BTreeMap::new();
         for (id, item) in items {
             for entry in &item.on_edges {
-                let OnEdge { anchor, host, segment, t } = *entry;
+                let OnEdge { anchor, host, segment, t, .. } = *entry;
                 let (si, seg) = segment;
                 let Some(at) = place_of(doc, *id, anchor, drawn) else { continue };
                 let Some(count) = count_of(doc, *id, anchor.0) else { continue };
                 let Some(c) = curve_of(doc, host, segment, drawn) else { continue };
                 let Some(edge_count) = count_of(doc, host, si) else { continue };
                 let rest = anchors.entry((*id, anchor)).or_insert_with(|| Rest { id: *id, anchor, count, at, holds: vec![] });
-                // The piece can have a smaller reach than the edge that was validated.
-                let (on, t) = nearest_on_edge(&c, at).unwrap_or_else(|| (c.eval(t), t));
+                let on = c.eval(t);
                 let corners = corners_of(doc, host, si).and_then(|all| all.get(seg).copied()).filter(|(from, to)| from != to);
                 rest.holds.push(Hold { id: host, segment, count: edge_count, corners, t, at: on, off: on.distance(at) });
             }
@@ -528,20 +594,27 @@ impl Resting {
     /// [`Self::follow`] in `d`. An anchor that goes along moves the edges that it ends, and the anchors on them go along
     /// in the next round.
     fn settle(&self, d: &mut Document, sel: &mut Selection) -> Result<()> {
+        let mut places: Vec<Option<AnchorRef>> = self.anchors.iter().map(|rest| Some(rest.anchor)).collect();
         let mut done = vec![Vec2::ZERO; self.anchors.len()];
         // Each round settles at least one more anchor of a chain. A ring of edges that rest on each other comes nearer to
         // its place with each round.
         let mut step = 0.0_f64;
         for _ in 0..self.anchors.len().saturating_add(ROUNDS) {
             step = 0.0;
-            for (rest, done) in self.anchors.iter().zip(&mut done) {
+            for (i, (rest, done)) in self.anchors.iter().zip(&mut done).enumerate() {
+                let Some(r) = places.get(i).copied().flatten() else { continue };
                 let by = self.due(d, rest).unwrap_or(Vec2::ZERO);
                 let more = by - *done;
-                if more.hypot() > EPS {
-                    shift(d, sel, (rest.id, rest.anchor), more, self.drawn)?;
-                    *done = by;
-                    step = step.max(more.hypot());
+                if more.hypot() <= EPS {
+                    continue;
                 }
+                if let Some(recut) = shift(d, sel, (rest.id, r), more, self.drawn)? {
+                    for (_, place) in self.anchors.iter().zip(&mut places).filter(|(other, _)| other.id == rest.id) {
+                        *place = place.and_then(|r| recut.anchor(r));
+                    }
+                }
+                *done = by;
+                step = step.max(more.hypot());
             }
             if step <= EPS {
                 break;

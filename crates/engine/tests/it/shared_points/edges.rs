@@ -191,16 +191,25 @@ fn several_ends_on_one_edge_get_an_anchor_each() {
     assert_eq!((counts(&s, [host]), picked(&s, &[host])), ([6], vec![vec![(0, 2), (0, 3)]]));
 }
 
-/// An end a hundredth of a point from a corner of the edge takes that corner along and adds no anchor.
+/// A near-corner split moves the corner, its coincident anchor, and a follower on the adjacent edge.
 #[test]
 fn an_end_next_to_a_corner_takes_that_corner() {
-    let mut s = session();
-    let ids = [square(&mut s), line(&mut s, &[(200.0, 199.99), (300.0, 210.0)])];
-    ready(&mut s);
-    run(&mut s, "select.anchors", json!({"id": ids[1], "anchors": [[0, 0]], "mode": "set"}));
-    nudge(&mut s, 5.0);
-    near(anchor(&s, ids[0], 2).p, (205.0, 200.0));
-    assert_eq!(counts(&s, ids), [4, 2]);
+    for (corner, first, tip, shared, follower_y) in
+        [(2, (200.0, 200.0), (200.0, 199.99), (300.0, 200.0), 200.0), (0, (100.0, 100.0), (100.0, 100.01), (50.0, 100.0), 100.0)]
+    {
+        let mut s = session();
+        let host = square(&mut s);
+        let id = line(&mut s, &[tip, (300.0, 300.0)]);
+        let coincident = line(&mut s, &[first, shared]);
+        let follower = line(&mut s, &[(150.0, follower_y), (150.0, follower_y + 40.0)]);
+        ready(&mut s);
+        run(&mut s, "select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"}));
+        nudge(&mut s, 5.0);
+        near(anchor(&s, host, corner).p, (first.0 + 5.0, first.1));
+        near(anchor(&s, coincident, 0).p, (first.0 + 5.0, first.1));
+        near(anchor(&s, follower, 0).p, (152.5, follower_y));
+        assert_eq!(counts(&s, [host, id, coincident, follower]), [4, 2, 2, 2]);
+    }
 }
 
 /// The closing edge of a square, one in a group, one of a compound path, one of a live rectangle and one of a rectangle
@@ -466,23 +475,39 @@ fn a_follower_stays_on_its_side_of_a_thin_rectangle() {
     near(anchor(&s, id, 0).p, (100.0, 150.0));
 }
 
-/// The follower is within reach of the original edge and keeps its place between the two cuts.
+/// Followers before, between, and after two cuts keep their places on straight and curved pieces.
 #[test]
 fn an_anchor_follows_the_piece_between_two_splits() {
-    let mut s = session();
-    let host = square(&mut s);
-    let picked = line(&mut s, &[(300.0, 150.0), (400.0, 150.0)]);
-    let follower = line(&mut s, &[(200.015, 150.0), (220.0, 150.0)]);
-    run(&mut s, "select.anchors", json!({"id": picked, "anchors": [[0, 0]], "mode": "set"}));
-    let with = json!([
-        {"id": host, "splits": [[0, 1, 200, 120], [0, 1, 200, 180]]},
-        {"id": follower, "onEdges": [[0, 0, host, 0, 1]]}
-    ]);
-    run(&mut s, "path.moveAnchors", json!({"dx": 10, "dy": 0, "with": with}));
-    assert_eq!(counts(&s, [host]), [6]);
-    near(anchor(&s, host, 2).p, (210.0, 120.0));
-    near(anchor(&s, host, 3).p, (210.0, 180.0));
-    near(anchor(&s, follower, 0).p, (210.015, 150.0));
+    for curved in [false, true] {
+        let (mut s, host) = if curved {
+            let (s, [host, _]) = curve_and_line();
+            (s, host)
+        } else {
+            let mut s = session();
+            let host = square(&mut s);
+            (s, host)
+        };
+        let c = path(&s, host).subpaths[0].segment(1);
+        let (cuts, places) = if curved { ([0.3, 0.7], [0.15, 0.5, 0.85]) } else { ([0.2, 0.8], [0.18, 0.5, 0.9]) };
+        let at = |t: f64| if curved { c.eval(t) } else { Point::new(200.0, 100.0 + 100.0 * t) };
+        let [first, last] = cuts.map(at);
+        let points = places.map(|t| at(t) + craft_geom::Vec2::new(if curved { 0.0 } else { 0.015 }, 0.0));
+        let followers = points.map(|p| line(&mut s, &[p.into(), (p.x + 50.0, p.y)]));
+        let picked = line(&mut s, &[(300.0, 150.0), (400.0, 150.0)]);
+        run(&mut s, "select.anchors", json!({"id": picked, "anchors": [[0, 0]], "mode": "set"}));
+        let mut with = vec![json!({"id": host, "splits": [[0, 1, first.x, first.y], [0, 1, last.x, last.y]]})];
+        with.extend(followers.map(|id| json!({"id": id, "onEdges": [[0, 0, host, 0, 1]]})));
+        run(&mut s, "path.moveAnchors", json!({"dx": 10, "dy": 0, "with": with}));
+        assert_eq!(counts(&s, [host]), [6]);
+        near(anchor(&s, host, 2).p, (first.x + 10.0, first.y));
+        near(anchor(&s, host, 3).p, (last.x + 10.0, last.y));
+        let first_fraction = places[0] / cuts[0];
+        let last_fraction = (1.0 - places[2]) / (1.0 - cuts[1]);
+        let weight = |t: f64| if curved { t * t * (3.0 - 2.0 * t) } else { t };
+        for ((id, p), by) in followers.into_iter().zip(points).zip([weight(first_fraction), 1.0, weight(last_fraction)]) {
+            near(anchor(&s, id, 0).p, (p.x + 10.0 * by, p.y));
+        }
+    }
 }
 
 /// A split right at an end of the edge moves the corner there.
@@ -616,4 +641,114 @@ fn a_move_the_pixel_grid_takes_back_changes_no_edge() {
     let with = json!([{"id": joined, "anchors": top, "splits": [[0, 0, 200.01, 100]]}]);
     run(&mut s, "path.moveAnchors", json!({"dx": 0, "dy": 0.2, "with": with}));
     assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
+/// Two followers on one live path still move when the first shift changes the second's index.
+#[test]
+fn followers_are_renumbered_after_a_live_corner_straightens() {
+    let mut s = session();
+    let live = line(&mut s, &[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (300.0, 200.0)]);
+    run(&mut s, "object.setLiveShape", json!({"id": live, "radius": 10, "corners": [1]}));
+    assert_eq!(counts(&s, [live]), [5]);
+    let p = anchor(&s, live, 1).p;
+    let first = line(&mut s, &[(p.x - 50.0, p.y), (p.x + 50.0, p.y)]);
+    let second = line(&mut s, &[(250.0, 200.0), (350.0, 200.0)]);
+    let items = [first, second].map(|id| json!({"id": id, "anchors": [[0, 0], [0, 1]]}));
+    run(&mut s, "select.anchorsMany", json!({"items": items}));
+    let with = json!([{"id": live, "onEdges": [[0, 1, first, 0, 0], [0, 4, second, 0, 0]]}]);
+    run(&mut s, "path.moveAnchors", json!({"dx": -50, "dy": 50, "with": with}));
+    assert_eq!(counts(&s, [live]), [4]);
+    near(anchor(&s, live, 1).p, (150.0, 150.0));
+    near(anchor(&s, live, 2).p, (200.0, 200.0));
+    near(anchor(&s, live, 3).p, (250.0, 250.0));
+}
+
+/// Zero moves validate split positions without adding an anchor or making an undo step.
+#[test]
+fn a_zero_move_validates_splits_without_adding_anchors() {
+    let (mut s, [host, id]) = square_and_line();
+    run(&mut s, "select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"}));
+    let (before, selection, undo) = (document(&s), s.doc().unwrap().selection.clone(), undo_len(&s));
+    let params = |x| json!({"dx": 0, "dy": 0, "with": [{"id": host, "splits": [[0, 1, x, 150]]}]});
+    for command in ["path.moveAnchors", "object.nudge"] {
+        let error = s.execute(command, &params(205)).unwrap_err().to_string();
+        assert!(error.contains("is not on segment 1"), "{command}: {error}");
+        run(&mut s, command, params(200));
+        assert_eq!((document(&s), counts(&s, [host]), undo_len(&s)), (before.clone(), [4], undo), "{command}");
+        assert_eq!(s.doc().unwrap().selection, selection, "{command}");
+    }
+}
+
+/// A ring that cannot settle puts back the document, selection, and undo history.
+#[test]
+fn an_unsettled_ring_takes_back_the_move() {
+    let mut s = session();
+    let first = line(&mut s, &[(100.0, 100.0), (200.0, 100.0)]);
+    let second = line(&mut s, &[(300.0, 100.0), (199.0, 100.0)]);
+    let driver = line(&mut s, &[(150.0, 100.01), (250.0, 100.01)]);
+    run(&mut s, "select.anchors", json!({"id": driver, "anchors": [[0, 0]], "mode": "set"}));
+    let history = |s: &Session| {
+        let history = &s.doc().unwrap().history;
+        [&history.undo, &history.redo].map(|steps| steps.iter().map(|step| json!([step.label, step.doc, step.selection])).collect::<Vec<_>>())
+    };
+    let before = (document(&s), s.doc().unwrap().selection.clone(), history(&s));
+    // The pair has gains 100/101 and 99/100. The driver moves the first end by 10 pt.
+    // After 66 rounds the first end still moves by 10 * (1 - 99/101) * (99/101)^64, about 0.055 pt.
+    let with = json!([
+        {"id": driver, "anchors": [[0, 0], [0, 1]]},
+        {"id": first, "onEdges": [[0, 1, second, 0, 0], [0, 1, driver, 0, 0]]},
+        {"id": second, "onEdges": [[0, 1, first, 0, 0]]}
+    ]);
+    let error = s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 10, "with": with})).unwrap_err().to_string();
+    assert!(error.contains("the edges that rest on each other cannot keep their places"), "{error}");
+    assert_eq!((document(&s), s.doc().unwrap().selection.clone(), history(&s)), before);
+}
+
+/// A locked edge is refused on execution and skipped in a replayable preview.
+#[test]
+fn a_locked_named_edge_is_skipped_only_in_a_preview() {
+    let (mut s, [host, id]) = square_and_line();
+    let moving = line(&mut s, &[(300.0, 250.0), (400.0, 250.0)]);
+    run(&mut s, "layer.setProps", json!({"id": host, "locked": true}));
+    run(&mut s, "select.anchors", json!({"id": moving, "anchors": [[0, 0]], "mode": "set"}));
+    let before = document(&s);
+    let params = json!({"dx": 10, "dy": 0, "with": [{"id": id, "onEdges": [[0, 0, host, 0, 1]]}]});
+    let error = s.execute("path.moveAnchors", &params).unwrap_err().to_string();
+    assert!(error.contains(&format!("edge of object {host} is locked")), "{error}");
+    assert_eq!(document(&s), before);
+    s.begin_interaction("Move").unwrap();
+    s.preview("path.moveAnchors", &params).unwrap();
+    s.commit_interaction().unwrap();
+    near(anchor(&s, moving, 0).p, (310.0, 250.0));
+    near(anchor(&s, id, 0).p, (200.0, 150.0));
+    assert_eq!(document(&replayed(&s)), document(&s));
+}
+
+/// A bulk drag moves an edge follower, and a preview with all handle owners locked leaves it in place.
+#[test]
+fn a_bulk_handle_drag_moves_its_edge_follower_when_editable() {
+    for locked in [false, true] {
+        let (mut s, [host, id]) = curve_and_line();
+        let params = json!({
+            "handles": [{"id": host, "anchor": 1, "which": "out"}, {"id": host, "anchor": 2, "which": "in"}],
+            "dx": 20, "dy": 0, "shared": true,
+            "follow": [{"id": id, "onEdges": [[0, 0, host, 0, 1]]}]
+        });
+        if locked {
+            s.begin_interaction("Reshape").unwrap();
+            s.preview("path.moveHandles", &params).unwrap();
+            near(anchor(&s, id, 0).p, (245.0, 150.0));
+            s.cancel_interaction().unwrap();
+            run(&mut s, "layer.setProps", json!({"id": host, "locked": true}));
+            let (before, undo) = (document(&s), undo_len(&s));
+            s.begin_interaction("Reshape").unwrap();
+            s.preview("path.moveHandles", &params).unwrap();
+            s.commit_interaction().unwrap();
+            near(anchor(&s, id, 0).p, (230.0, 150.0));
+            assert_eq!((document(&s), undo_len(&s)), (before, undo));
+        } else {
+            run(&mut s, "path.moveHandles", params);
+            near(anchor(&s, id, 0).p, (245.0, 150.0));
+        }
+    }
 }

@@ -16753,7 +16753,8 @@ A listed handle that is retracted into its anchor stays there.
 An anchor whose handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
 `with` is. An item of `follow` also takes `onEdges: [[subpath, anchor, edgeId, edgeSubpath, segment], ...]`, in place of
 or beside `anchors`. Each entry names an anchor of the item's path and the path ID, subpath and segment of an edge
-the anchor lies on. The anchor keeps its place at the same curve parameter when the named edge changes, and anchors
+the anchor lies on, between its ends. List anchors at an end of the segment in `anchors`. An anchor in `onEdges` keeps
+its place at the same curve parameter when the named edge changes, and anchors
 listed on its own segments follow in turn. If an anchor names several edges, it follows the nearest edge that moves.
 An entry is refused if its anchor or edge is missing or the anchor is off the named edge. With `drawn: true`, both
 are measured where they appear on the canvas. During a drag, an edge that becomes unavailable or no longer meets
@@ -17290,7 +17291,8 @@ nothing to edit leaves the document and selection intact, including picked blend
 held after the press, during a drag of whole shapes by one of their anchors or edges, copies them and leaves their neighbors where they are.
 A drag or an arrow key that moves an anchor lying on another shape's edge, away from the edge's ends, adds an anchor to that edge there,
 and the two move together (`splits` of `path.moveAnchors`). The open ends of a shape selected whole do the same. A press that does not
-drag, and a drag taken back, add none. The pointer over such an anchor marks the edges that get one. Where two shapes'
+drag, and a drag taken back, add none. The pointer over such an anchor marks the edges that get one. A drag of whole
+selected paths adds these anchors without a mark first. Where two shapes'
 edges cross at the anchor, the other edge stays. When an edge changes shape or moves, the anchors of other shapes that lie on it keep
 their places on it (`onEdges`), also in a drag of a direction handle or a bend, and the edge gets no anchor for them. A press
 after a drag acts on what is pressed: only the anchors at the place of a picked anchor join the selection, and the others that
