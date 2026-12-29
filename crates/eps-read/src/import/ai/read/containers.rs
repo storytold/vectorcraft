@@ -639,9 +639,13 @@ impl<'a> Reader<'a> {
         let has_solid_fills = |n: &Node| {
             n.appearance.items.iter().all(|i| matches!(i, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Solid { .. }) && f.effects.is_empty()))
         };
+        // A geometry effect of a fill moves or reshapes the area that its path clips to.
+        let keeps_outline = |n: &Node| !n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects()));
         let mut read = self.nodes;
         for (i, (path, fills)) in levels.iter().enumerate() {
             let fits = path.appearance.items.iter().all(is_fill)
+                && keeps_outline(path)
+                && fills.iter().all(|f| keeps_outline(f))
                 && fills.iter().all(|f| self.clip_fills.contains(&f.id))
                 && (i == 0 || (has_solid_fills(path) && fills.iter().all(|f| has_solid_fills(f))))
                 && !self.type_paints.contains_key(&path.id);
@@ -7422,7 +7426,7 @@ mod tests {
     }
 
     /// A clipping group of several clipping paths in a compound path keeps them, with a warning, where the area they share
-    /// can't be one path: one has a stroke. Of filled ones it has one clipping path and their fills.
+    /// can't be one path: one has a stroke, is a guide or has a fill with a geometry effect. Of filled ones it has one clipping path and their fills.
     #[test]
     fn stroked_clipping_paths_of_one_group_in_a_compound_path_are_not_joined() {
         let clip = |id, x: f64, stroked: bool| {
@@ -7435,9 +7439,13 @@ mod tests {
             }
             n
         };
-        for (stroked, guide) in [(false, false), (true, false), (false, true)] {
+        for (stroked, guide, moved) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
             let mut reader = Reader::new(&[]);
-            let first = clip(901, 0.0, stroked);
+            let mut first = clip(901, 0.0, stroked);
+            if moved {
+                let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true };
+                first.appearance.fill_mut().unwrap().effects.push(effect);
+            }
             let mut second = clip(902, 20.0, false);
             if let NodeKind::Path { guide: is_guide, .. } = &mut second.kind {
                 *is_guide = guide;
@@ -7448,7 +7456,7 @@ mod tests {
             reader.clip_stacks.insert(group.id);
             let before = group.clone();
             let reaches_out = reader.join_clip_stacks(&mut group);
-            if stroked || guide {
+            if stroked || guide || moved {
                 assert_eq!(group, before);
                 assert!(!reaches_out);
                 assert_eq!(reader.nodes, read);
