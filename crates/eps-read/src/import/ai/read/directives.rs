@@ -803,8 +803,9 @@ impl<'a> Reader<'a> {
         // the name it shows.
         let tile = FLIP.transform_rect_bbox(tile);
         // A graph's design draws what reaches past the tile too. The import fills the type of the
-        // pattern's art, not that of a graph's copies of it, so art with type is no design.
-        if !art.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0) || crate::import::ai::blend::holds_type(n)) {
+        // pattern's art, not that of a graph's copies of it, so art with type, in its opacity masks
+        // too, is no design.
+        if !art.iter().any(|n| holds_text_slot(n, 0) || masks_with_text_slot(n, 0) || holds_text_object(n, 0)) {
             self.design_art.insert(head.name.clone(), (art.clone(), tile));
         }
         let art = self.cut_to_tile(art, tile);
@@ -1791,6 +1792,14 @@ pub(super) fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
     }
     n.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, depth + 1) || masks_with_text_slot(&m.art, depth + 1))
         || n.children().into_iter().flatten().any(|c| masks_with_text_slot(c, depth + 1))
+}
+
+/// Whether `n`, an object in it or one in the art of their opacity masks is a text object.
+fn holds_text_object(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH
+        || matches!(n.kind, NodeKind::Text(_))
+        || n.extras().mask.as_ref().is_some_and(|m| holds_text_object(&m.art, depth + 1))
+        || n.children().into_iter().flatten().any(|c| holds_text_object(c, depth + 1))
 }
 
 /// Each id of `old` and its descendants → the ids of the objects in its places in `new`, a copy of

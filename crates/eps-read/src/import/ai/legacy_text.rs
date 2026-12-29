@@ -83,7 +83,8 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// some areas out, the art is an opacity mask's, a symbol's or a pattern's (the story flows from area
 /// to area only in the document's layers), or the group of the frames would be deeper than a document
 /// can hold.
-pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+pub(super) const MASK_NOT_CLIPPED: &str =
+    "some type used as a mask in linked areas, wraparound text or a compound path, or outside the groups of a symbol or a pattern, doesn't clip";
 /// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
 /// which has no mask for some of its paths.
 pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
@@ -1599,7 +1600,7 @@ impl Reader<'_> {
 
     /// Characters in the current style and paint (`overflow`: read by `TX`).
     fn add_chars(&mut self, overflow: bool, decoded: String) {
-        self.no_cut_type_in_tile(&decoded);
+        self.no_cut_type_in_tile(overflow, &decoded);
         let st = &mut self.type_state;
         let Some(t) = self.text.as_mut() else { return };
         if decoded.is_empty() {
@@ -1862,7 +1863,9 @@ impl Reader<'_> {
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
         let copied = self.defines_multi_mask() && nodes.iter().any(|(n, unread)| *unread || is_painted(n));
         let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || copied);
-        let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
+        // Right in the art of a symbol or a pattern, outside its groups, type clips only as a mask over several layers.
+        let has_place = self.defines_multi_mask() || !self.right_in_definition();
+        let clips = t.clips && one_clip && !areas_left_out && has_place && (!in_compound || self.in_plain_compound());
         if t.clips && !clips {
             self.type_unclipped();
         }
@@ -1907,10 +1910,12 @@ impl Reader<'_> {
     }
 
     /// Mark a pattern's tile as not read when the characters `decoded` of its type are more than the file
-    /// may still have ([`MAX_CHARS`]): the tile would repeat a part of its type.
-    fn no_cut_type_in_tile(&mut self, decoded: &str) {
+    /// may still have ([`MAX_CHARS`]): the tile would repeat a part of its type. A paragraph break alone in
+    /// `overflow` text ends the story and isn't one of its characters.
+    fn no_cut_type_in_tile(&mut self, overflow: bool, decoded: &str) {
         let room = MAX_CHARS.saturating_sub(self.type_state.chars);
-        if self.pattern.is_some() && self.text.is_some() && decoded.chars().count() > room {
+        let ends_story = overflow && decoded == "\n";
+        if self.pattern.is_some() && self.text.is_some() && !ends_story && decoded.chars().count() > room {
             self.unreadable("type in a pattern", false);
         }
     }
@@ -2025,16 +2030,17 @@ mod tests {
         assert_eq!((file.chars, file.fonts.len(), file.render), (9, 2, 1));
     }
 
-    /// A tile whose type has more characters than the file may still have isn't read.
+    /// A tile whose type has more characters than the file may still have isn't read. The paragraph break that
+    /// ends a story as overflow text takes no room.
     #[test]
     fn a_tile_whose_type_would_be_cut_is_not_read() {
-        for (left, unread) in [(2, 0), (1, 1)] {
+        for (left, overflow, text, unread) in [(2, false, "Hi", 0), (1, false, "Hi", 1), (0, true, "\n", 0), (0, true, "H", 1)] {
             let mut reader = Reader::new(b"");
             reader.pattern = Some(super::super::types::PatternHead::default());
             reader.type_state.chars = MAX_CHARS - left;
             reader.begin_text(&[V::Num(0.0)], false);
-            reader.add_chars(false, "Hi".to_string());
-            assert_eq!(reader.unsupported.len(), unread, "room for {left}");
+            reader.add_chars(overflow, text.to_string());
+            assert_eq!(reader.unsupported.len(), unread, "{text:?} in room for {left}");
         }
     }
 

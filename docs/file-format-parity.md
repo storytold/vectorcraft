@@ -139,6 +139,7 @@ private editing data. VectorCraft:
   Type in a pattern's tile, and in the opacity masks there, opens the same way as type in the tile, clipped to the tile
   where it reaches past it. A pattern whose tile holds a later frame of threaded type, or type with no story, isn't read.
   Type in the legacy format (`To` … `TO`) in a tile opens as type there too, but a tile with linked area type isn't read.
+  Such type used as a mask outside every group of a tile or a symbol doesn't clip, with a warning.
   When the layers aren't read, the palette's patterns with type in their tiles are left out with a note.
   Text of an older format version that was never updated opens as the art the file keeps for it, its text objects
   as type; with no such art it is left out with a note. An opacity mask on text whose art stays as several objects that

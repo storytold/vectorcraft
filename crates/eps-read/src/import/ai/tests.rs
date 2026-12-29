@@ -2566,7 +2566,8 @@ fn a_setting_left_out_of_type_in_a_tile_is_noted_on_both_kinds_of_lines() {
     assert_eq!(commented, plain);
 }
 
-/// A tile whose legacy type has linked areas, or whose text object doesn't end, isn't read.
+/// A tile whose legacy type has linked areas, also when only one of them is within the limit, or whose
+/// text object doesn't end, isn't read, whatever else is in it.
 #[test]
 fn legacy_type_a_tile_cannot_hold_leaves_the_pattern_out() {
     let areas = |second: &str| {
@@ -2574,11 +2575,42 @@ fn legacy_type_a_tile_cannot_hold_leaves_the_pattern_out() {
         format!("1 To\n{area}0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Linked) Tx\n{second}TO\n")
     };
     let linked = areas(&format!("1 0 0 1 10 90 0 Tp\n{}n\nTP\n( areas) Tx\n", rect_path(10.0, 50.0, 60.0, 90.0)));
-    let whole = point_type("", "Hi");
+    // More text paths than are read, all but the first empty.
+    let past_limit = areas(&"1 0 0 1 0 0 0 Tp\nTP\n".repeat(4096));
+    let whole = format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 10.0, 10.0), point_type("", "Hi"));
     let unended = whole.strip_suffix("TO\n").unwrap().to_string();
-    for (art, kept) in [(areas(""), 1), (linked, 0), (whole.clone(), 1), (unended, 0)] {
+    for (what, art, kept) in
+        [("one area", areas(""), 1), ("linked", linked, 0), ("past the limit", past_limit, 0), ("whole", whole.clone(), 1), ("unended", unended, 0)]
+    {
         let r = read_ok(&format!("{}{}", operator_tile(&art), layer("")));
-        assert_eq!(r.doc.patterns.len(), kept, "{art}");
+        assert_eq!(r.doc.patterns.len(), kept, "{what}");
+    }
+}
+
+/// Art with legacy type isn't read as a brush's: the brush is left out, and with the same art without
+/// the type it is kept.
+#[test]
+fn legacy_type_in_a_brushs_art_leaves_the_brush_out() {
+    for (type_, kept) in [(String::new(), 1), (point_type("", "Hi"), 0)] {
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{RED}{}f\n{type_}%AI8_EndBrushPattern\n", rect_path(0.0, 0.0, 4.0, 4.0));
+        let r = read_ok(&format!("{section}{}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+        assert_eq!(vectorcraft_brush::library(&r.doc).len(), kept, "{type_:?}");
+    }
+}
+
+/// Type used as a mask in a tile clips its clipping group, and the objects of a mask over several layers
+/// (`Mb` … `MB`). Outside both it doesn't clip, with a warning.
+#[test]
+fn legacy_type_masks_clip_only_in_the_groups_of_a_tile() {
+    let mask = point_type("7 Tr", "Hi");
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let (grouped, several, alone) = (format!("q\n{mask}{square}Q\n"), format!("Mb\n{mask}Md\n{square}MB\n"), format!("{mask}{square}"));
+    for (art, groups, unclipped) in [(grouped, 1, 0), (several, 1, 0), (alone, 0, 1)] {
+        let r = read_ok(&format!("{}{}", operator_tile(&art), layer("")));
+        let tile = &r.doc.pattern("Words").unwrap_or_else(|| panic!("{art}: {:?}", r.warnings)).art;
+        let clipping = tile.iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
+        let warned = r.warnings.iter().filter(|w| *w == MASK_NOT_CLIPPED).count();
+        assert_eq!((clipping, warned), (groups, unclipped), "{art}: {:?}", r.warnings);
     }
 }
 
@@ -2775,7 +2807,7 @@ fn a_version_7_patterns_strings_are_read_with_their_escapes_undone() {
 }
 
 /// A definition in the version 7 form that can't be read whole isn't kept, and a fill with it is
-/// something the file has that isn't read: an operator it doesn't know, type, a definition inside
+/// something the file has that isn't read: an operator it doesn't know, type without its `TO`, a definition inside
 /// it, colors with other operators, a layer without its tile or its `&`, a string longer than the
 /// format allows, an `E`, a group or an array a layer doesn't end, more than 65,536 layers, a list
 /// without its `]` or its `E`, anything after its `E`.
@@ -2786,7 +2818,7 @@ fn a_version_7_pattern_it_cant_read_whole_isnt_kept() {
     let open = "%AI3_BeginPattern: (P)\n(P) 0 0 20 20 [\n(0 g) @ (0 0 m 8 8 L S) &\n";
     let defs = [
         pattern7("P", "(0 g) @ (0 0 m 8 8 L frobnicate S) &\n"),
-        pattern7("P", "(0 g) @ (0 To 1 0 0 1 2 2 0 Tp TP (a) Tx TO) &\n"),
+        pattern7("P", "(0 g) @ (0 To 1 0 0 1 2 2 0 Tp TP (a) Tx) &\n"),
         pattern7("P", "(0 g) @ (\r%AI3_BeginPattern: (In)\r(In) 0 0 1 1\rE\r%AI3_EndPattern\r0 0 m 8 8 L S) &\n"),
         pattern7("P", &format!("%AI3_BeginPattern: (In)\n(In) 0 0 1 1 [\n] E\n%AI3_EndPattern\n(0 g) @ {line}")),
         pattern7("P", &format!("(0 g 0 0 m) @ {line}")),
@@ -10349,7 +10381,8 @@ fn linked_clip_frames(clip: &Arc<Node>) -> Vec<vectorcraft_doc::NodeId> {
     ids
 }
 
-const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+const MASK_NOT_CLIPPED: &str =
+    "some type used as a mask in linked areas, wraparound text or a compound path, or outside the groups of a symbol or a pattern, doesn't clip";
 /// The warning when grouped paths in a compound path lose the opacity mask of their group.
 const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
 
@@ -32302,6 +32335,22 @@ fn a_graph_design_notes_the_incomplete_tile_it_was_made_from() {
         let s = pattern_read7(&setup, &format!("{graph}{after}{}", layer7("Top", "")));
         let noted = s.warnings.iter().filter(|w| *w == APPEARANCE_LEFT_OUT).count();
         assert_eq!((live_graphs(&s.doc).0.len(), s.doc.graph_designs.len(), noted), (1, 1, notes), "{:?}", s.warnings);
+    }
+}
+
+/// A definition with type in its art or in an opacity mask there is no graph design: the graph is plain art,
+/// and the pattern stays.
+#[test]
+fn a_definition_with_legacy_type_is_a_pattern_and_no_graph_design() {
+    let graph = layer7("Graph", &designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    let type_ = point_type("", "Hi");
+    let masked = mask_dictionary(&type_);
+    for (more, live, patterns) in [("", 1, 0), (type_.as_str(), 0, 1), (masked.as_str(), 0, 1)] {
+        let square = rect_path(0.0, 0.0, 20.0, 20.0);
+        let setup = format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{square}f\n{more}E\n%AI3_EndPattern\n");
+        let s = pattern_read7(&setup, &graph);
+        let found = (live_graphs(&s.doc).0.len(), s.doc.graph_designs.len(), s.doc.patterns.len());
+        assert_eq!(found, (live, live, patterns), "{more}: {:?}", s.warnings);
     }
 }
 
