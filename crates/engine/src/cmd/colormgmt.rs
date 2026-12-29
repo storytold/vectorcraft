@@ -301,10 +301,20 @@ fn touch_all(s: &mut Session) {
     }
 }
 
+/// Record the color settings that the previews in the open documents were made with, before a change
+/// of the settings or of a profile ([`super::place::document::note_previews`]).
+fn note_open_previews(s: &Session) {
+    s.docs.iter().for_each(|d| super::place::document::note_previews(&d.doc));
+}
+
 /// Make the active settings the working settings with the profiles the front document is assigned
 /// in place of the working spaces (none, or no document open: the working spaces). The open
 /// documents redraw when the active settings change.
 pub(crate) fn use_front_profiles(s: &mut Session) {
+    // Before an edit of an opened document gives it other colors.
+    if let Some(d) = s.active() {
+        super::place::document::note_previews(&d.doc);
+    }
     let (rgb, cmyk) = s.active().map(|d| doc_profiles(&d.doc)).unwrap_or_default();
     if cms::use_document_profiles(rgb.as_deref(), cmyk.as_deref()) {
         touch_all(s);
@@ -340,6 +350,7 @@ fn color_settings(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{name}` is carried by an open document: load its file with color.loadProfile to use it as a working space")));
     }
     if st != before {
+        note_open_previews(s);
         cms::set_active(&st).map_err(|e| bad(C, e.to_string()))?;
         // Saved for the next start when the app attached a settings file (#6335).
         s.store_color_settings(&st);
@@ -355,6 +366,7 @@ fn load_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let path = text_param(p, "path", C)?.ok_or_else(|| bad(C, "missing `path`"))?;
     crate::file_access::check_read(path).map_err(EngineError::Other)?;
     let bytes = crate::store::read_capped(std::path::Path::new(path), crate::store::MAX_PROFILE_FILE).map_err(|e| bad(C, format!("{path}: {e}")))?;
+    note_open_previews(s);
     let working = cms::working_settings();
     let info = cms::register_icc_for_working_spaces(&bytes, &working).map_err(|e| bad(C, e.to_string()))?;
     // The bytes are kept, not the path: the file may move or go away.
@@ -391,6 +403,7 @@ fn remove_profile(s: &mut Session, p: &Value) -> Result<Value> {
     if working.rgb == name || working.cmyk == name {
         return Err(bad(C, format!("`{name}` is a working space: choose another with edit.colorSettings first")));
     }
+    note_open_previews(s);
     let active = cms::active_settings();
     if !cms::unregister_icc(&info.name) {
         return Err(bad(C, format!("no profile named `{name}`")));
