@@ -241,6 +241,12 @@ fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
         assert_eq!(fill.part.is_some(), needs_part);
         if needs_part {
             assert_eq!(parted_fills(path), [square().subpaths]);
+            // The kept subpaths go on the plane with the path, here one that moves it 100 pt.
+            let plane = craft_geom::Homography([[1.0, 0.0, 100.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+            crate::reshape::project_leaves(&mut art, &plane, None);
+            let moved = square().bounds().unwrap() + craft_geom::Vec2::new(100.0, 0.0);
+            let kept: Vec<Rect> = parted_fills(&art).into_iter().map(|subpaths| PathData { subpaths }.bounds().unwrap()).collect();
+            assert!(matches!(kept[..], [b] if (b.x0 - moved.x0).abs() < 1e-6 && (b.x1 - moved.x1).abs() < 1e-6), "{kept:?}, not {moved:?}");
         } else {
             assert!(geometry.bounds().unwrap().x0 > 0.0, "the object effect moves the path");
         }

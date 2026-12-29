@@ -2097,6 +2097,47 @@ fn simulated_character_outlines_run_the_effect_of_a_group_beside_the_type_before
 /// itself, only the first of the nested instances passes it on.
 #[test]
 fn simulated_character_outlines_add_the_effects_of_an_instance_on_a_plane_as_the_canvas_does() {
+    // The symbol that shows itself is placed down to the drawing depth.
+    vectorcraft_doc::depth::with_deep_stack(check_the_effects_of_an_instance_on_a_plane);
+}
+
+/// The stroke of a path that an envelope bends, in an instance in perspective inside another one, takes the glow
+/// on the stroke of the outer instance and not the shadow on its fill.
+#[test]
+fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strokes_of_one_on_another_plane() {
+    use vectorcraft_render::effects::new_effect;
+
+    let plane = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array();
+    let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let mut doc = Document::new(300.0, 100.0);
+    let mut line = patch(&mut doc, "Line", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+    line.appearance = Appearance::basic(Paint::None, magenta.clone(), 4.0).into();
+    let bent = print_envelope(&mut doc, vec![Arc::new(line)], 30.0);
+    let glyph = text(&mut doc, true, &[]);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(bent)]);
+    define(&mut doc, "Bent", art);
+    let mut inner = instance(&mut doc, "Inner", "Bent", Affine::IDENTITY);
+    attach_projection(&mut inner, plane);
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+    define(&mut doc, "Artwork", art);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+    placed.appearance.fill_mut().unwrap().effects.push(new_effect("stylize.dropShadow", &json!({})).unwrap());
+    placed.appearance.stroke_mut().unwrap().effects.push(new_effect("stylize.outerGlow", &json!({})).unwrap());
+    attach_projection(&mut placed, plane);
+    insert(&mut doc, placed);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+
+    let mut taken = vec![];
+    doc.layers[0].walk(&mut |n| {
+        for i in n.appearance.items.iter().filter(|i| i.paint() == &magenta) {
+            taken.push(i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!(taken, [["stylize.outerGlow"]]);
+}
+
+fn check_the_effects_of_an_instance_on_a_plane() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
 
     let shadow = || vectorcraft_render::effects::new_effect("stylize.dropShadow", &json!({})).unwrap();

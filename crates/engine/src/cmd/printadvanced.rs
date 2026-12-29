@@ -359,6 +359,7 @@ pub(crate) fn outline_simulated_characters(cmd: &str, doc: &mut Document, remain
         inline_bounds: &inline_bounds,
         remaining: &remaining,
         row_effects: effects::InstanceEffectTransfer::new(&symbols),
+        passes_on: Cell::new(false),
         reaches: RefCell::default(),
     };
     let placed = pass.run()?;
@@ -480,6 +481,8 @@ struct CharacterOutlines<'a> {
     inline_bounds: &'a InlineBounds<'a>,
     remaining: &'a Cell<usize>,
     row_effects: effects::InstanceEffectTransfer<'a>,
+    /// Does an instance around the art being outlined add its fill and stroke effects to it later?
+    passes_on: Cell<bool>,
     reaches: RefCell<ReachCache<'a>>,
 }
 
@@ -946,9 +949,11 @@ impl<'a> CharacterOutlines<'a> {
         let passes_on = effects::has_item_geometry(node) || effects::has_instance_row_raster(node);
         let members_first = on_plane && !(passes_on && self.shows_a_symbol_in_itself(name)?);
         if members_first {
-            let groups = clip_groups(&placed);
-            self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &effects::InstanceRowEffects::default())?;
-            self.draw_members(node, &mut placed, depth)?;
+            let marked = passes_on || self.passes_on.get();
+            let around = self.passes_on.replace(marked);
+            let drawn = self.draw_members_first(node, &mut placed, &clip_groups, depth, inline_depth, marked);
+            self.passes_on.set(around);
+            drawn?;
         }
         let groups = clip_groups(&placed);
         let rows = self.with_row_transfer(depth, inline_depth, |reserve, outline| {
@@ -960,7 +965,7 @@ impl<'a> CharacterOutlines<'a> {
         let groups = clip_groups(&placed);
         self.outline_placed(node, &mut placed, &groups, depth, inline_depth, &rows)?;
         if on_plane && !members_first {
-            self.draw_members(node, &mut placed, depth)?;
+            self.draw_members(node, &mut placed, depth, false)?;
         }
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
@@ -971,6 +976,32 @@ impl<'a> CharacterOutlines<'a> {
     fn shows_a_symbol_in_itself(&self, name: &str) -> Result<bool> {
         let reserve = |nodes| self.charge(nodes).is_ok();
         self.row_effects.shows_a_symbol_in_itself(name, &reserve).ok_or_else(|| self.row_effect_error())
+    }
+
+    /// Outline `placed`, the art of symbol instance `node`, and run the effects of its members, without the
+    /// effects that the instance passes on. `groups` finds the groups made for its 9-slice guides. With
+    /// `marked`, for effects that are added later, the live objects are evaluated first and what becomes of
+    /// their strokes and clipping paths is marked.
+    fn draw_members_first(
+        &self,
+        node: &Node,
+        placed: &mut Arc<Node>,
+        groups: &dyn Fn(&Node) -> HashSet<*const Node>,
+        depth: OutlineDepth,
+        inline_depth: u32,
+        marked: bool,
+    ) -> Result<()> {
+        let rows = effects::InstanceRowEffects::default();
+        self.outline_placed(node, placed, &groups(placed), depth, inline_depth, &rows)?;
+        if marked {
+            let found = groups(placed);
+            self.with_row_transfer(depth, inline_depth, |reserve, outline| {
+                self.row_effects.evaluate_live_art(node, Arc::make_mut(placed), reserve, outline, &found)
+            })?;
+            // That art can hold type.
+            self.outline_placed(node, placed, &groups(placed), depth, inline_depth, &rows)?;
+        }
+        self.draw_members(node, placed, depth, marked)
     }
 
     /// Outline `placed`, the art of symbol instance `node`, whose `groups` were made for its 9-slice guides.
@@ -990,13 +1021,14 @@ impl<'a> CharacterOutlines<'a> {
     }
 
     /// Run the effects of the members of `placed`, the flat outlined art of symbol instance `node`, for a
-    /// plane that takes it next. What they make comes out of the artwork limit.
-    fn draw_members(&self, node: &Node, placed: &mut Arc<Node>, depth: OutlineDepth) -> Result<()> {
+    /// plane that takes it next. What they make comes out of the artwork limit. With `marked`, strokes that
+    /// become filled paths are marked for the effects that are added later.
+    fn draw_members(&self, node: &Node, placed: &mut Arc<Node>, depth: OutlineDepth, marked: bool) -> Result<()> {
         let _fitted = effects::FittedGradients::enter(depth.in_envelope);
         let art = std::mem::replace(placed, Arc::new(Node::group(node.id, vec![])));
         let mut group = Node::group(node.id, vec![art]);
         let mut left = self.remaining.get();
-        let drawn = effects::draw_print_members(&mut group, node, Some(self.doc), &mut left);
+        let drawn = effects::draw_print_members(&mut group, node, Some(self.doc), &mut left, marked);
         self.remaining.set(left);
         let art = group.children_mut().and_then(Vec::pop).filter(|_| drawn);
         *placed = art.ok_or_else(|| self.row_effect_error())?;

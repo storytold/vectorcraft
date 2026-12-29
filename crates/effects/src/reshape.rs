@@ -723,6 +723,25 @@ impl<'a> InstanceEffectTransfer<'a> {
         add_instance_rows(n, art, transfer)
     }
 
+    /// Evaluate the live objects in `art`, the art of symbol instance `n`, as [`Self::transfer_instance`] does,
+    /// without adding effects. What becomes of strokes, pattern tiles and the paint of clipping paths is
+    /// marked, so the effects added later reach the same art. `None` when print refuses the art.
+    pub fn evaluate_live_art(
+        &self,
+        n: &Node,
+        art: &mut Node,
+        reserve: ReserveArtwork<'_>,
+        outline: PrintOutliner<'_>,
+        clip_groups: &HashSet<*const Node>,
+    ) -> Option<()> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(()) };
+        let rows = InstanceRowEffects { symbol: Some(symbol.clone()), ..Default::default() };
+        let mut transfer = self.print_transfer(reserve, outline);
+        transfer.clip_groups = Some(clip_groups);
+        let transfer = transfer.enter(art);
+        apply_rows(art, &rows, transfer).then_some(())
+    }
+
     /// Transfer the containing instance's effects to its outlined inline artwork.
     pub fn transfer_inline(&self, rows: &InstanceRowEffects, art: &mut Node, reserve: ReserveArtwork<'_>, outline: PrintOutliner<'_>) -> bool {
         apply_rows(art, rows, self.print_transfer(reserve, outline))
@@ -8835,18 +8854,18 @@ fn project_instances_with_masks(n: &mut Node, h: &craft_geom::Homography, outlin
 /// Apply the effects of the members of `art`, the flat print artwork of `n`, before
 /// [`project_leaves_reserving`] projects it, as the canvas does for a symbol instance
 /// ([`crate::group::members_before_plane`]). The caller then adds the effects that the instance's active fill
-/// and stroke pass on to the members ([`InstanceEffectTransfer::transfer_instance`]). The filled paths that
-/// this makes of strokes are marked to take those of the stroke. The objects that the effects make come out
-/// of `left`, which limits them while they are made. `false` when it has no room for them, and `art` is then
-/// incomplete.
-pub fn draw_print_members(art: &mut Node, n: &Node, doc: Option<&Document>, left: &mut usize) -> bool {
+/// and stroke pass on to the members ([`InstanceEffectTransfer::transfer_instance`]). With `marked`, for an
+/// instance that passes on such effects or is in one that does, the filled paths that this makes of strokes
+/// are marked to take those of the stroke. The objects that the effects make come out of `left`, which limits
+/// them while they are made. `false` when it has no room for them, and `art` is then incomplete.
+pub fn draw_print_members(art: &mut Node, n: &Node, doc: Option<&Document>, left: &mut usize, marked: bool) -> bool {
     if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return true;
     }
     if shown_copies(art) > *left as u64 {
         return false;
     }
-    let _marked = (has_item_geometry(n) || has_instance_row_raster(n)).then(MarkedStrokes::enter);
+    let _marked = marked.then(MarkedStrokes::enter);
     let draw = || {
         let before = art.count_with_masks();
         crate::group::in_symbol_of(n, || crate::group::members_before_plane(doc, art, false, false));
@@ -9131,6 +9150,16 @@ fn project_path_leaves(art: &mut Node, h: &craft_geom::Homography, least: f64) {
         leaf.appearance.warp_gradients(&|p| h.affine_at(p).unwrap_or(craft_geom::Affine::IDENTITY));
         if let Some(fitted) = fitted {
             leaf.appearance.refit_gradients_of(&fitted);
+        }
+        if leaf.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.part.is_some())) {
+            // The subpaths that a fill keeps are on the plane with the path.
+            for i in &mut leaf.appearance.items {
+                if let AppearanceItem::Fill(f) = i
+                    && let Some(part) = &mut f.part
+                {
+                    project(&mut Arc::make_mut(part).path);
+                }
+            }
         }
         match &mut leaf.kind {
             NodeKind::Path { path, live, .. } => {

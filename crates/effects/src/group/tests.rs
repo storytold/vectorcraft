@@ -5643,7 +5643,7 @@ fn print_copies_before_a_plane_past_the_artwork_limit_are_refused_before_any_is_
     let run = |mut left: usize| {
         let mut art = flat.clone();
         COPIES_MADE.set(0);
-        let drawn = crate::reshape::draw_print_members(&mut art, &on_plane(instance_of(6, "s")), None, &mut left);
+        let drawn = crate::reshape::draw_print_members(&mut art, &on_plane(instance_of(6, "s")), None, &mut left, false);
         let mut squares = 0;
         art.walk(&mut |c| squares += usize::from(c.path_data().is_some()));
         (drawn, COPIES_MADE.get(), squares)
