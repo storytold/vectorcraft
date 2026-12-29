@@ -7,58 +7,231 @@ use super::{
     Edits, Found, HashMap, HashSet, OBJECTS, OWN_LOOK, XNode, css, end_of_root, id_styles, is_drawn, is_holder, prefix_of, roxmltree,
     rules_reach_styles,
 };
-use crate::import::{depth::by_id, layers::marked_layer};
+use crate::import::{
+    budget::{is_part, link_target, svg_name},
+    circles::outside::switch_child,
+    depth::by_id,
+    foreign_object::usvg_reads,
+    layers::marked_layer,
+};
 
 /// The declarations of a shape that paints nothing.
 const UNPAINTED: &str = "fill:none;stroke:none;marker-start:none;marker-mid:none;marker-end:none";
 
-/// The clip paths of `xml` that hold no shape, or that one of those clips, by id. Export writes one for
-/// a layer whose clipping path has no outline.
-pub(super) fn empty_clip_paths<'a>(markers: &str, xml: &'a roxmltree::Document) -> HashSet<&'a str> {
+/// The clip paths of an SVG that show nothing, by id. Export writes one for a layer whose clipping path
+/// has no outline.
+#[derive(Default)]
+pub(super) struct EmptyClips<'a> {
+    /// All of them.
+    empty: HashSet<&'a str>,
+    /// Those whose art usvg leaves out. Art that another one clips stays in its tree.
+    left_out: HashSet<&'a str>,
+}
+
+impl EmptyClips<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.empty.is_empty()
+    }
+}
+
+/// The clip paths of `xml` that show nothing: they hold no shape, or an empty one clips them or each of
+/// their shapes.
+pub(super) fn empty_clip_paths<'a>(markers: &str, xml: &'a roxmltree::Document) -> EmptyClips<'a> {
+    let mut clips = EmptyClips::default();
     if !markers.contains("clipPath") {
-        return HashSet::new();
+        return clips;
     }
-    let css = css::Styles::new(xml);
-    let mut empty: HashSet<&'a str> = HashSet::new();
-    // The empty ones that link to no clip path, and the clip path on each of those with a shape.
-    let mut ends: HashSet<&'a str> = HashSet::new();
-    let mut clipped: HashMap<&'a str, String> = HashMap::new();
-    for (id, n) in by_id(xml).into_iter().filter(|(_, n)| n.tag_name().name() == "clipPath") {
-        if n.children().any(|shape| is_clip_shape(shape, &css)) {
-            if let Some(clip) = clip_of(n, &css) {
-                clipped.insert(id, clip);
-            }
-        } else {
-            empty.insert(id);
-            // usvg cuts the links of clip paths that link to each other.
-            if n.descendants().all(|inner| clip_of(inner, &css).is_none()) {
-                ends.insert(id);
-            }
+    let named = by_id(xml);
+    let reader = ClipReader::new(xml, &named);
+    for (id, n) in named.iter().filter(|(_, n)| n.tag_name().name() == "clipPath") {
+        let look = reader.look(*n);
+        if look < Look::Shows {
+            clips.empty.insert(*id);
+        }
+        if look == Look::LeftOut {
+            clips.left_out.insert(*id);
         }
     }
-    let mut clips: HashMap<&str, Vec<&'a str>> = HashMap::new();
-    for (id, clip) in &clipped {
-        clips.entry(clip.as_str()).or_default().push(*id);
-    }
-    let mut todo: Vec<&str> = ends.into_iter().collect();
-    while let Some(clip) = todo.pop() {
-        for id in clips.remove(clip).into_iter().flatten() {
-            if empty.insert(id) {
-                todo.push(id);
+    clips
+}
+
+/// What usvg makes of an element in a clip path, or of the clip path.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Look {
+    /// It leaves the element out, and what the clip path clips.
+    LeftOut,
+    /// A group that shows nothing.
+    Nothing,
+    Shows,
+}
+
+/// What an element links to.
+struct Links<'a, 'i> {
+    /// By its `clip-path`.
+    clip: Option<XNode<'a, 'i>>,
+    /// The element that a `<use>` shows.
+    shown: Option<XNode<'a, 'i>>,
+}
+
+/// Reads what the clip paths of an SVG show.
+struct ClipReader<'a, 'i> {
+    css: css::Styles,
+    /// Of each element in a clip path, and of those they lead to.
+    links: HashMap<roxmltree::NodeId, Links<'a, 'i>>,
+    /// Of each of those that leads into no circle of links. usvg cuts a link of a circle, so what
+    /// leads into one counts as showing something.
+    looks: HashMap<roxmltree::NodeId, Look>,
+}
+
+impl<'a, 'i> ClipReader<'a, 'i> {
+    /// `named` holds the elements that a `clip-path` finds by their ids ([`by_id`]). Each element is
+    /// looked at once, after all that it holds and links to.
+    fn new(xml: &'a roxmltree::Document<'i>, named: &HashMap<&'a str, XNode<'a, 'i>>) -> Self {
+        let mut reader = ClipReader { css: css::Styles::new(xml), links: HashMap::new(), looks: HashMap::new() };
+        let ids = first_ids(xml);
+        // How many elements each one waits for, and the ones that wait for each.
+        let mut waits: HashMap<roxmltree::NodeId, usize> = HashMap::new();
+        let mut waiting: HashMap<roxmltree::NodeId, Vec<XNode>> = HashMap::new();
+        let mut ready = vec![];
+        let mut todo: Vec<XNode> = named.values().copied().filter(|n| n.tag_name().name() == "clipPath").collect();
+        while let Some(n) = todo.pop() {
+            if reader.links.contains_key(&n.id()) {
+                continue;
+            }
+            let clip = reader.css.own_as(n, "clip-path", |v| named.get(svgtypes::FuncIRI::from_str(v).ok()?.0).copied());
+            let is_use = n.tag_name().name() == "use";
+            let shown = if is_use { shown_by_use(n, &ids) } else { None };
+            let needs: Vec<XNode> = n.children().filter(|c| !is_use && is_part(c)).chain(clip).chain(shown).collect();
+            if needs.is_empty() {
+                ready.push(n);
+            }
+            waits.insert(n.id(), needs.len());
+            for needed in &needs {
+                waiting.entry(needed.id()).or_default().push(n);
+            }
+            todo.extend(needs);
+            reader.links.insert(n.id(), Links { clip, shown });
+        }
+        while let Some(n) = ready.pop() {
+            let look = reader.look(n);
+            reader.looks.insert(n.id(), look);
+            for user in waiting.remove(&n.id()).into_iter().flatten() {
+                if let Some(left) = waits.get_mut(&user.id()) {
+                    *left -= 1;
+                    if *left == 0 {
+                        ready.push(user);
+                    }
+                }
             }
         }
+        reader
     }
-    empty
+
+    /// What usvg makes of `n`, one of the elements in `links`, from what it makes of those `n` leads to.
+    fn look(&self, n: XNode) -> Look {
+        let links = self.links.get(&n.id());
+        let clip = links.and_then(|l| l.clip);
+        let own = match n.tag_name().name() {
+            "clipPath" => n.children().map(|c| self.look_in_clip(c)).max().unwrap_or(Look::LeftOut),
+            _ if self.css.display_in_usvg(n) == "none" || !usvg_reads(n) => Look::LeftOut,
+            // A `<use>` is a group, whatever it shows, but for a symbol.
+            "use" => match links.and_then(|l| l.shown) {
+                Some(shown) if svg_name(shown) != Some("symbol") => self.look_in_clip(shown).max(Look::Nothing),
+                _ => Look::LeftOut,
+            },
+            name if !matches!(name, "line" | "image") && is_shape(n) => Look::Shows,
+            _ if clip.is_some() || self.has_group_look(n) => Look::Nothing,
+            _ => Look::LeftOut,
+        };
+        let of_clip = match clip {
+            Some(clip) if clip.tag_name().name() == "clipPath" => self.looks.get(&clip.id()).copied().unwrap_or(Look::Shows),
+            Some(_) => Look::LeftOut,
+            None => Look::Shows,
+        };
+        own.min(of_clip)
+    }
+
+    /// What usvg makes of `n` as a child of a clip path, or as what a `<use>` there shows. It reads no
+    /// groups there.
+    fn look_in_clip(&self, n: XNode) -> Look {
+        match n.tag_name().name() {
+            _ if !is_drawn(n) => Look::LeftOut,
+            "use" => self.looks.get(&n.id()).copied().unwrap_or(Look::Shows),
+            "path" | "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "line" | "image" | "text" => {
+                self.looks.get(&n.id()).copied().unwrap_or_else(|| self.look(n))
+            }
+            // Import reads it as a text.
+            "flowRoot" if self.css.display_in_usvg(n) != "none" => Look::Shows,
+            _ => Look::LeftOut,
+        }
+    }
+
+    /// May `n` have a property that usvg makes a group for?
+    fn has_group_look(&self, n: XNode) -> bool {
+        ["transform", "mix-blend-mode", "isolation"].iter().any(|name| self.css.own_as(n, name, |_| Some(())).is_some())
+    }
 }
 
-/// The id that the `clip-path` of `n` links to.
-fn clip_of(n: XNode, css: &css::Styles) -> Option<String> {
-    css.own_as(n, "clip-path", |v| svgtypes::FuncIRI::from_str(v).ok().map(|iri| iri.0.to_string()))
+/// The elements a `<use>` finds by their ids: the first one with each.
+fn first_ids<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
+    let mut ids = HashMap::new();
+    for n in xml.descendants() {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(n);
+        }
+    }
+    ids
 }
 
-/// Does `n`, in a clip path, give it a shape? usvg reads no groups there, and no lines or images.
-fn is_clip_shape(n: XNode, css: &css::Styles) -> bool {
-    is_shape(n) && !matches!(n.tag_name().name(), "g" | "a" | "line" | "image") && css.display_in_usvg(n) != "none"
+/// The element that `<use>` `u` shows: one that usvg reads, or a `<flowRoot>`, which import reads as a
+/// text. `ids` are the [`first_ids`].
+fn shown_by_use<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    link_target(u, ids).filter(|shown| *shown != u && (is_part(shown) || shown.tag_name().name() == "flowRoot"))
+}
+
+/// What usvg leaves out of its tree, with all it holds.
+struct LeftOut<'a> {
+    /// The clip paths whose art it leaves out ([`EmptyClips::left_out`]).
+    clips: &'a HashSet<&'a str>,
+    /// The elements it leaves out whatever clips them ([`unread`]).
+    unread: HashSet<roxmltree::NodeId>,
+}
+
+impl LeftOut<'_> {
+    /// An undisplayed `<svg>` or `<switch>` clipped to nothing is not in it: the `<g>` around it that keeps
+    /// it hidden ([`hidden_objects`](super::hidden_objects)) has no clip path. Nor is a clipped `<flowRoot>`,
+    /// which import reads without its clip path.
+    fn holds(&self, n: XNode, css: &css::Styles) -> bool {
+        let loses_clip = || match n.tag_name().name() {
+            "svg" | "switch" => css.display_in_usvg(n) == "none",
+            name => name == "flowRoot",
+        };
+        self.unread.contains(&n.id()) || is_clipped_by(n, self.clips, css) && !loses_clip()
+    }
+}
+
+/// Does the `clip-path` of `n` link to one of `clips`?
+fn is_clipped_by(n: XNode, clips: &HashSet<&str>, css: &css::Styles) -> bool {
+    css.own_as(n, "clip-path", |v| svgtypes::FuncIRI::from_str(v).ok().map(|iri| clips.contains(iri.0))).unwrap_or_default()
+}
+
+/// The elements of `xml` whose conditions (`requiredExtensions`) don't hold, the children of each
+/// `<switch>` but the one it shows, and the `<use>`s that link to nothing.
+fn unread(xml: &roxmltree::Document) -> HashSet<roxmltree::NodeId> {
+    let ids = first_ids(xml);
+    let mut unread = HashSet::new();
+    for n in xml.descendants().filter(XNode::is_element) {
+        let name = svg_name(n);
+        if !usvg_reads(n) || name == Some("use") && shown_by_use(n, &ids).is_none() {
+            unread.insert(n.id());
+        }
+        // A `<flowRoot>` becomes an element that usvg reads.
+        if name == Some("switch") && !n.children().any(|c| c.tag_name().name() == "flowRoot") {
+            let shown = switch_child(n);
+            unread.extend(n.children().filter(|c| Some(*c) != shown).map(|c| c.id()));
+        }
+    }
+    unread
 }
 
 /// Is `n` an object that can have a size? Paths without a segment, polygons and polylines without two
@@ -90,7 +263,7 @@ pub(super) fn keep(
     svg: &str,
     markers: &str,
     xml: &roxmltree::Document,
-    clips: &HashSet<&str>,
+    clips: &EmptyClips,
     edits: &mut Edits,
     found: &mut Found,
     room: usize,
@@ -100,11 +273,11 @@ pub(super) fn keep(
         return 0;
     }
     let css = css::Styles::new(xml);
-    let clipped_away =
-        |g: XNode| css.own_as(g, "clip-path", |v| svgtypes::FuncIRI::from_str(v).ok().map(|iri| clips.contains(iri.0))).unwrap_or_default();
-    let layers = top_layers(xml, &css, edits, found, &clipped_away);
-    let clipped: Vec<XNode> = layers.iter().map(|(g, _)| *g).filter(|g| clipped_away(*g)).collect();
-    let filtered: Vec<XNode> = layers.iter().filter(|(g, around)| *around == Around::Filter && !has_art(*g)).map(|(g, _)| *g).collect();
+    let left_out = LeftOut { clips: &clips.left_out, unread: unread(xml) };
+    let layers = top_layers(xml, &css, edits, found, &left_out);
+    let clipped: Vec<XNode> = layers.iter().map(|(g, _)| *g).filter(|g| is_clipped_by(*g, &clips.empty, &css)).collect();
+    let is_bare = |g: XNode, around: Around| around == Around::Filter && !has_art(g, &css, &left_out);
+    let filtered: Vec<XNode> = layers.iter().filter(|(g, around)| is_bare(*g, *around)).map(|(g, _)| *g).collect();
     if clipped.is_empty() && filtered.is_empty() {
         return 0;
     }
@@ -123,9 +296,10 @@ pub(super) fn keep(
     DEPTH
 }
 
-/// Does `g` hold art that can have a size, outside definitions?
-fn has_art(g: XNode) -> bool {
-    g.children().any(|n| if is_holder(n) { has_art(n) } else { is_shape(n) })
+/// Does `g` hold art that can have a size, outside definitions and what is `left_out`?
+fn has_art(g: XNode, css: &css::Styles, left_out: &LeftOut) -> bool {
+    let shows = |n: XNode| if is_holder(n) { has_art(n, css, left_out) } else { is_shape(n) };
+    g.children().any(|n| shows(n) && !left_out.holds(n, css))
 }
 
 /// Give `layers` a clip path whose shape is clipped away. Returns its id and elements with prefix `q`.
@@ -172,13 +346,13 @@ type Opened = HashMap<roxmltree::NodeId, Open>;
 /// ([`reads_as_layer`](crate::import::Importer::reads_as_layer)) if they are there, each with what is around
 /// it: marked ones, and ones with an id that only hold or clip their art. Those written in an XML entity
 /// are not among them, as edits there could end the entity's quoted value. Nor are those beside art that
-/// makes import read no layers there ([`layer_places`]).
+/// makes import read no layers there ([`layer_places`]), and those usvg doesn't read.
 fn top_layers<'a, 'input>(
     xml: &'a roxmltree::Document<'input>,
     css: &css::Styles,
     edits: &Edits,
     found: &Found,
-    clipped_away: &dyn Fn(XNode) -> bool,
+    left_out: &LeftOut,
 ) -> Vec<(XNode<'a, 'input>, Around)> {
     let has = |n: XNode, name: &str, plain: &str| css.own_as(n, name, |v| (v.trim() != plain).then_some(())).is_some();
     let root = xml.root_element();
@@ -186,7 +360,8 @@ fn top_layers<'a, 'input>(
     let mut layers = vec![];
     // The layers with a look that loose art must stay out of.
     let mut composited = HashSet::new();
-    for g in xml.descendants().filter(|n| is_drawn(*n) && matches!(n.tag_name().name(), "g" | "switch")) {
+    let is_read = |n: &XNode| is_drawn(*n) && !left_out.unread.contains(&n.id());
+    for g in xml.descendants().filter(|n| is_read(n) && matches!(n.tag_name().name(), "g" | "switch")) {
         let Some(around) = g.parent_element().and_then(|p| open.get(&p.id())).map(|p| p.around) else { continue };
         let (masked, filtered) = (has(g, "mask", "none"), has(g, "filter", "none"));
         let (fades, blends) = (has(g, "opacity", "1"), has(g, "mix-blend-mode", "normal"));
@@ -212,7 +387,7 @@ fn top_layers<'a, 'input>(
         // Export writes a hidden shape beside a masked object that holds a shadow.
         let mut members = g.children().filter(|n| {
             let name = n.tag_name().name();
-            is_drawn(*n)
+            is_read(n)
                 && (OBJECTS.contains(&name) || matches!(name, "svg" | "switch"))
                 && (is_holder(*n) || n.attribute("visibility") != Some("hidden"))
         });
@@ -227,8 +402,8 @@ fn top_layers<'a, 'input>(
         open.extend(inside.map(|around| (g.id(), Open { around, holds_one })));
     }
     let tops = layers.iter().flat_map(|(g, around)| read_from(*g, *around, &open)).map(|n| n.id()).collect();
-    let places = layer_places(xml, css, &open, &tops, clipped_away);
-    let has_loose = xml.descendants().any(|n| is_loose(n, &open));
+    let places = layer_places(xml, css, &open, &tops, left_out);
+    let has_loose = xml.descendants().any(|n| is_loose(n, &open) && !left_out.holds(n, css));
     layers.retain(|(g, around)| {
         let place = read_from(*g, *around, &open).last().and_then(|n| n.parent_element());
         place.is_some_and(|p| places.contains(&p.id())) && !(has_loose && composited.contains(&g.id()))
@@ -262,13 +437,13 @@ struct Place {
 
 /// The elements in `open` in which import reads layers: those that hold only layers (`tops`) and what
 /// joins one, with nothing beside the groups around them. usvg puts what a plain `<switch>` holds in the
-/// place of the `<switch>`, and leaves out what is `clipped_away`.
+/// place of the `<switch>`, and leaves out what is `left_out`.
 fn layer_places(
     xml: &roxmltree::Document,
     css: &css::Styles,
     open: &Opened,
     tops: &HashSet<roxmltree::NodeId>,
-    clipped_away: &dyn Fn(XNode) -> bool,
+    left_out: &LeftOut,
 ) -> HashSet<roxmltree::NodeId> {
     let is_plain = |n: XNode, name: &str, plain: &str| css.own_as(n, name, |v| (v.trim() != plain).then_some(())).is_none();
     let mut places = vec![Place { outer: None, objects: 0, is_mixed: false }];
@@ -283,7 +458,7 @@ fn layer_places(
         }
         let is_wrapper = matches!(name, "svg" | "switch");
         let is_top = tops.contains(&n.id());
-        if !is_wrapper && !is_shape(n) || !is_top && clipped_away(n) {
+        if !is_wrapper && !is_shape(n) || !is_top && left_out.holds(n, css) {
             continue;
         }
         let joins = matches!(name, "text" | "flowRoot") || is_wrapper && css.display_in_usvg(n) == "none";
