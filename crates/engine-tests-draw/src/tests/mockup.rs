@@ -663,6 +663,54 @@ fn releasing_a_mockup_keeps_locked_artwork_locked() {
     assert_eq!(s.doc().unwrap().selection.objects, [photo]);
 }
 
+/// Area type below a wrapped Mockup wraps around the boxes of the photo and the artwork, and around the
+/// artwork's own outline after Release. When that is too much work, the artwork has no text wrap options,
+/// the photo has those of the Mockup, and the reply warns about it.
+#[test]
+fn released_artwork_loses_a_text_wrap_past_the_work_limit() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK};
+    use vectorcraft_doc::{Appearance, Node, TextWrap};
+
+    // Small enough to take the options of the Mockup.
+    const ANCHORS: usize = MAX_TAKEN_WRAP - 1000;
+    const WRAP: TextWrap = TextWrap { offset: 9.0, invert: false };
+
+    let (mut s, photo, square, id) = mockup();
+    let area = json!({"x": 0, "y": 0, "text": "word", "size": 12, "area": {"width": 60, "height": 25}});
+    let text = id_of(&s.execute("text.create", &area).unwrap());
+    s.edit("Add Type", |d, _| {
+        let text = d.remove(text)?;
+        let layer = d.default_layer();
+        for _ in 0..=MAX_WRAP_WORK / ANCHORS {
+            let copy = d.reid(&text);
+            d.insert(layer, 0, copy)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let envelope = NodeId(info(&mut s, id)["artwork"].as_u64().unwrap());
+    s.edit("Replace Artwork", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().wrap = Some(WRAP);
+        let corners: Vec<Point> = (0..ANCHORS).map(|i| Point::new(100.0 + i as f64 * 0.005, if i % 2 == 0 { 100.0 } else { 200.0 })).collect();
+        let NodeKind::Envelope { content, .. } = &mut d.node_mut(envelope).unwrap().kind else { panic!("an envelope") };
+        let path = PathData::single(SubPath::polyline(&corners, true));
+        *Arc::make_mut(&mut content[0]) = Node::path(square, path, Appearance::default_art());
+        Ok(())
+    })
+    .unwrap();
+    let wraps = |s: &Session, ids: [NodeId; 2]| ids.map(|id| s.doc().unwrap().doc.node(id).unwrap().extras().wrap);
+    let steps = undo_steps(&s);
+
+    let released = s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    assert_eq!(released["ids"], json!([photo.0, square.0]));
+    assert!(released["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{released}");
+    assert_eq!(wraps(&s, [photo, square]), [Some(WRAP), None]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(wraps(&s, [id, square]), [Some(WRAP), None]);
+}
+
 /// Locked artwork is neither moved over the surface nor replaced. Release gives it back locked.
 #[test]
 fn locked_artwork_is_not_moved_or_replaced_and_is_released_locked() {

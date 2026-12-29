@@ -1288,6 +1288,20 @@ fn a_clipping_path_with_its_own_options_wraps_by_the_overlap() {
     }
 }
 
+/// A clipping path that clips to where its members overlap is one for as long as its group clips, on its
+/// own and as part of its clip group.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_while_its_group_clips() {
+    let members = vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let mask = overlapping_mask(members);
+    let id = mask.id;
+    let (mut d, _, holder) = mask_with_options(mask, false, 0);
+    let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+    assert_eq!(counted(&d), [1, 1, 0]);
+    d.node_mut(holder).unwrap().set_clips(false);
+    assert_eq!(counted(&d), [0; 3]);
+}
+
 /// A clipping path whose members share no area hides the art of its clip group, and its own Text
 /// Wrap options keep no text away.
 #[test]

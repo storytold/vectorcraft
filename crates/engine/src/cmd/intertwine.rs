@@ -513,11 +513,18 @@ pub(crate) struct SettledWraps {
     /// The Intertwine groups that are now plain groups of one member, and whether that member replaces
     /// the group once its wrap is gone ([`bare`]).
     kept: Vec<(NodeId, bool)>,
-    /// The last members and the objects that left a live object or compound path.
+    /// The last members, the objects that left a live object or compound path, and the released clipping
+    /// paths.
     freed: Vec<NodeId>,
 }
 
 impl SettledWraps {
+    /// These and the clipping paths `released`, which clipped to where their members overlap.
+    pub(crate) fn with(mut self, released: Vec<NodeId>) -> Self {
+        self.freed.extend(released);
+        self
+    }
+
     /// Fit the wraps once the edit has rebuilt any affected Live Paint groups.
     pub(crate) fn fit(self, before: Option<&Document>, d: &mut Document) -> Result<()> {
         let Some(before) = before else { return Ok(()) };
@@ -621,8 +628,9 @@ fn outermost_wrap_with(d: &Document, id: NodeId) -> Option<NodeId> {
 }
 
 /// Take text wrap options off the objects `ids`, the largest first, as far as the edit from `before` to
-/// `d` needs it to fit the work limit ([`fit_plain_wraps`]). The edit took them out of live objects or
-/// compound paths, where the type below did not wrap around their own outlines.
+/// `d` needs it to fit the work limit ([`fit_plain_wraps`]). The type below did not wrap around the
+/// outlines that they have after the edit: it took them out of live objects or compound paths, released
+/// a clipping mask that they were or were in, or made them, as a Live Paint group.
 pub(crate) fn fit_freed_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
     let roots = freed_roots(d, ids);
     if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots) }
@@ -806,8 +814,10 @@ fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -
 /// The wraps of `roots` with area type below them: a root's own wrap when area type is below it,
 /// otherwise those of the objects inside it that the type sees. `bare_groups` are the groups that their
 /// one member replaces. Skip objects that already had area type below their wrap and had the same
-/// kind and options and an outline at least as large before the edit. A plain group counts its
-/// member boundaries for each area text object below it.
+/// kind and options and an outline at least as large before the edit. One in which a clipping path no
+/// longer clips to where its members overlap is not skipped: it counted as that area, and counts as all
+/// the members now. A plain group counts its member boundaries for each area text object below it.
+/// A group that stops clipping wraps around all its members and counts toward the refresh budget.
 fn find_plain_wraps(
     d: &Document,
     roots: impl IntoIterator<Item = NodeId>,
@@ -815,7 +825,7 @@ fn find_plain_wraps(
     before: &Document,
     wrapped_before: &HashSet<NodeId>,
 ) -> Vec<PlainWrap> {
-    use vectorcraft_doc::text::{wrap_ids_with_area_type_below, wrap_outline_units};
+    use vectorcraft_doc::text::{overlap_masks_in, wrap_ids_with_area_type_below, wrap_outline_units};
 
     let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
     let mut seen = HashSet::new();
@@ -830,6 +840,8 @@ fn find_plain_wraps(
                     && before.node(c.id).is_some_and(|old| {
                         std::mem::discriminant(&old.kind) == std::mem::discriminant(&c.kind)
                             && old.extras().wrap == c.extras().wrap
+                            && overlap_masks_in(before, old) <= overlap_masks_in(d, c)
+                            && (!old.clips() || c.clips())
                             && wrap_outline_units(old) >= units
                     });
                 if units > 0 && !unchanged {

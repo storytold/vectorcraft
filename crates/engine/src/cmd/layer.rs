@@ -196,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make/Release Clipping Mask",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip}",
+            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             clip_toggle
         ),
@@ -581,7 +581,7 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
         return Err(bad("layer.clippingMask.toggle", format!("{} is a Shaper group, whose contents are made from its source art", id.0)));
     }
-    let clip = s.edit("Make/Release Clipping Mask", |d, _| {
+    let toggle = |d: &mut Document| -> Result<bool> {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
         if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
             return Err(bad("layer.clippingMask.toggle", "not a layer or group"));
@@ -599,8 +599,20 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
             n.set_clips(true);
         }
         Ok(true)
+    };
+    let (clip, wrap_dropped) = with_dropped(|| {
+        s.edit("Make/Release Clipping Mask", |d, _| {
+            let before = d.clone();
+            let clip = toggle(d)?;
+            // A group that no longer clips, or whose clipping path no longer clips to where its members
+            // overlap, has the outline of all its members.
+            super::intertwine::fit_freed_wraps(&before, d, [id])?;
+            Ok(clip)
+        })
     })?;
-    Ok(json!({ "clip": clip }))
+    let mut reply = json!({ "clip": clip });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// A new layer with the options in `p`, at `parent`/`index`; it becomes current and highlighted.
