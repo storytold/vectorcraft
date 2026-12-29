@@ -2060,12 +2060,14 @@ fn a_damaged_image_in_a_hidden_clipping_path_is_not_named() {
 fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
     let made = |v: Value| NodeId(v["id"].as_u64().unwrap());
     let text = NodeId(type_in(s, 20.0, 50.0, "Nonexistent Sans Probe"));
-    let size = if kind == "boundary" { 2 } else { 80 };
+    let text_boundary = matches!(kind, "boundary" | "open boundary");
+    let size = if text_boundary { 2 } else { 80 };
     let rect = made(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": size, "height": size})).unwrap());
     let art = match kind {
-        "clipped Repeater" | "open Repeater" | "boundary" => {
-            let boundary = if kind == "boundary" { text } else { rect };
-            let options = json!({"ids": [text.0, rect.0], "boundary": boundary.0, "clipped": kind != "open Repeater"});
+        "clipped Repeater" | "open Repeater" | "boundary" | "open boundary" => {
+            let boundary = if text_boundary { text } else { rect };
+            let clipped = !matches!(kind, "open Repeater" | "open boundary");
+            let options = json!({"ids": [text.0, rect.0], "boundary": boundary.0, "clipped": clipped});
             return made(s.execute("object.repeater.make", &options).unwrap());
         }
         "symbol" => {
@@ -2113,10 +2115,8 @@ fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
     made(s.execute("object.repeat.grid", &json!({"ids": [art.0], "rows": 1, "cols": 2})).unwrap())
 }
 
-/// A hidden repeat used as a clipping path names only the type whose outlines shape the region: not
-/// the type of symbols, the type that a nested clip group clips or the source of a clipped Repeater.
-/// A Pathfinder operation takes the type that a clip group in it clips, so that type is named. Where
-/// the repeat prints, it names all the type that it draws.
+/// Checks that live clipping paths warn about type that shapes the region and that printed repeats
+/// warn about type they draw. Transparent type shapes the region even when the repeat is visible.
 #[test]
 fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
     for (kind, printed, clipping) in [
@@ -2130,6 +2130,7 @@ fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
         ("clipped Repeater", 1, 0),
         ("open Repeater", 1, 1),
         ("boundary", 1, 1),
+        ("open boundary", 1, 0),
         ("transparent", 0, 1),
     ] {
         let mut s = Session::new();
@@ -2147,6 +2148,15 @@ fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
         .unwrap();
         let warnings = preview_fallback(&mut s, json!({}));
         assert_eq!(warnings.len(), clipping, "{kind}, clipping: {warnings:?}");
+        if kind == "transparent" {
+            s.edit("Show Live Clipping Path", |d, _| {
+                d.node_mut(repeat).unwrap().visible = true;
+                Ok(())
+            })
+            .unwrap();
+            let warnings = preview_fallback(&mut s, json!({}));
+            assert_eq!(warnings.len(), 1, "{kind}, visible clipping path: {warnings:?}");
+        }
     }
 }
 

@@ -2040,10 +2040,10 @@ impl<'a> Printed<'a> {
         self.own = own;
     }
 
-    /// Calls `visit` with each member of `n` that shapes the region of the clipping path that `n` is, or
-    /// is in: the visible members, without the source art of a Shaper group. A clip group gives its
-    /// clipping path and a clipped Repeater its boundary, hidden or not. What they clip counts only
-    /// inside a Pathfinder operation, which takes the art that they draw.
+    /// Visits visible members that shape the region, excluding Shaper source art. Also visits a
+    /// clip group's clipping path or a clipped Repeater's boundary at any visibility. Inside a
+    /// Pathfinder operation, the count conservatively includes all visible art a clip group clips
+    /// without measuring it against the clipping path. Trim, for example, uses only what the clip shows.
     fn each_region_member(&mut self, n: &Node, visit: fn(&mut Self, &Node)) {
         let around = self.region_cut;
         self.region_cut |= vectorcraft_render::effects::cuts_members(n);
@@ -2077,8 +2077,7 @@ impl<'a> Printed<'a> {
         self.each_region_member(n, |walk, c| if c.visible { walk.node(c, None) } else { walk.clip_fonts(c) });
     }
 
-    /// Adds the fonts of the type on the template layers in live object `n`, or in a member of one,
-    /// that shape the region the object clips to.
+    /// Adds fonts from template layers and zero-opacity art that shape a live object's clipping region.
     fn region_templates(&mut self, n: &Node) {
         self.each_region_member(n, Self::region_template);
         if let NodeKind::Blend { children, spec } = &n.kind {
@@ -2087,24 +2086,23 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Adds the fonts of `n` when it is a template layer, or of the template layers in it.
+    /// Adds clipping fonts from `n` or its region members when they are template layers or zero-opacity art.
     fn region_template(&mut self, n: &Node) {
-        if n.is_template() {
+        if unpainted(n) {
             self.clip_fonts(n);
         } else {
             self.region_templates(n);
         }
     }
 
-    /// Adds the fonts of the type on the template layers in the visible clipping path `n`, which the
-    /// walk of the clipping path leaves out: it shapes the region as the other members do. Only the
-    /// objects that meet one of `areas` count, as in [`Printed::node`]. `template`: a template layer
-    /// holds `n`. A clip group outside those layers adds the fonts of its own clipping path.
+    /// Adds region-shaping fonts from template layers and zero-opacity art in the visible clipping
+    /// path `n`. `template` tracks whether an ancestor is a template layer or has zero opacity.
+    /// Counts objects that meet `areas` and visits clipped art inside Pathfinder operations.
     fn template_clip_fonts(&mut self, n: &Node, template: bool, areas: Option<&PrintAreas<'_>>) {
         if self.brushes_only.is_some() {
             return;
         }
-        let template = template || n.is_template();
+        let template = template || unpainted(n);
         let live = matches!(
             n.kind,
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }
@@ -2121,8 +2119,8 @@ impl<'a> Printed<'a> {
             NodeKind::Group { children, clip: true } => {
                 // An operation around it takes what it clips too.
                 let cut = self.region_cut;
-                for c in children.iter().filter(|c| template && (n.clips_by(c) || (cut && c.visible))) {
-                    self.template_clip_fonts(c, true, areas);
+                for c in children.iter().filter(|c| (template && n.clips_by(c)) || (cut && c.visible)) {
+                    self.template_clip_fonts(c, template, areas);
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
@@ -2145,8 +2143,7 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Adds the fonts used to outline the drawn runs of a hidden clipping path, or of a template
-    /// layer in a visible one, excluding fonts carried by its file.
+    /// Adds fonts used to outline drawn runs for clipping, excluding fonts carried by their file.
     fn text_fonts(&mut self, t: &TextObject) {
         if self.mask_only {
             return;
@@ -2575,6 +2572,11 @@ fn cuts_members(n: &Node) -> bool {
 /// the type in it.
 fn cut_area(n: &Node, shift: Vec2) -> Option<Clip> {
     cuts_members(n).then(|| Clip::new(ClipShape::Cut(n.clone()), shift))
+}
+
+/// Returns whether `n` is a template layer or has zero opacity.
+fn unpainted(n: &Node) -> bool {
+    n.is_template() || n.opacity <= 0.0
 }
 
 /// Whether fill or stroke `i` paints something: it has a paint ([`vectorcraft_render::effects::paints`])
