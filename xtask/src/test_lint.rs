@@ -306,6 +306,17 @@
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
+//! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
+//! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
+//! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
+//!   ([`fixed_chunks`]).
+//! - `test-only-fn`: a `pub(crate)` function that only test code still uses, which is dead code in the build
+//!   without the tests ([`test_only_fn`]).
+//! - `missing-param`: a command run in a test without a parameter that it needs ([`missing_param`]).
+//!   `cargo xtask command-params` reports each hit of the workspace.
+//! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
+//!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
+//!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -353,6 +364,7 @@ mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod complex_type;
 mod copied_file;
 mod copied_message;
 mod counted_rows;
@@ -374,6 +386,7 @@ mod export_date;
 mod fill_presence;
 mod fitted_bounds;
 mod fixed_bytes;
+mod fixed_chunks;
 mod flow;
 mod font_scan;
 mod font_skip;
@@ -390,6 +403,8 @@ mod loops;
 mod lost_setting;
 mod memo;
 mod message_borrow;
+mod missing_field;
+mod missing_param;
 mod moved_code;
 mod name_scan;
 mod name_scopes;
@@ -417,9 +432,11 @@ mod shared_test;
 mod silent_cut;
 mod subset;
 mod tag_count;
+mod test_only_fn;
 mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
+mod types;
 mod unbounded_wait;
 mod uncut_outline;
 mod unheld_answer;
@@ -571,6 +588,11 @@ pub enum Rule {
     DroppedNotes,
     EnglishLabel,
     IdleFrame,
+    ComplexType,
+    FixedChunks,
+    TestOnlyFn,
+    MissingParam,
+    MissingField,
 }
 
 impl Rule {
@@ -667,6 +689,11 @@ impl Rule {
         Rule::DroppedNotes,
         Rule::EnglishLabel,
         Rule::IdleFrame,
+        Rule::ComplexType,
+        Rule::FixedChunks,
+        Rule::TestOnlyFn,
+        Rule::MissingParam,
+        Rule::MissingField,
     ];
 
     pub fn id(self) -> &'static str {
@@ -763,6 +790,11 @@ impl Rule {
             Rule::DroppedNotes => "dropped-notes",
             Rule::EnglishLabel => "english-label",
             Rule::IdleFrame => "idle-frame",
+            Rule::ComplexType => "complex-type",
+            Rule::FixedChunks => "fixed-chunks",
+            Rule::TestOnlyFn => "test-only-fn",
+            Rule::MissingParam => "missing-param",
+            Rule::MissingField => "missing-field",
         }
     }
 
@@ -994,6 +1026,17 @@ impl Rule {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
+            Rule::ComplexType => {
+                "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
+            }
+            Rule::FixedChunks => {
+                "take the chunks as arrays, and the rest of the slice from `.1` of `as_chunks` where the code reads `remainder()`: Clippy fails the build on a fixed size (`chunks_exact_to_as_chunks`)"
+            }
+            Rule::TestOnlyFn => {
+                "remove the function and test the code that ships in its place, or put `#[cfg(test)]` on it: the build without the tests fails on dead code"
+            }
+            Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
+            Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
         }
     }
 
@@ -1146,7 +1189,7 @@ fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Optio
     let lines = *first..=*last;
     // The note names the parameter, of which one line can give several, or the bytes that are copied: a
     // local can start to borrow another field.
-    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::CopiedFile);
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::CopiedFile);
     let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
     // `plugin-time` gives one hit for all the places of a file, which its gates cover.
     let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
@@ -1186,7 +1229,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
-        let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
+        let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
+        hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs));
+        hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
         for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
@@ -1205,7 +1250,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     direct_files::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
-    let found = hits_since(root, &base, &files, ci_env)?;
+    let mut found = hits_since(root, &base, &files, ci_env)?;
+    // These also read files that the change does not have.
+    found.counted.extend(test_only_fn::since(root, &base, &files)?);
+    found.counted.extend(missing_field::since(root, &base)?);
+    found.counted.sort();
     match (shared, finish(&found.counted, found.older, found.files, &base)) {
         (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
         (shared, changed) => shared.and(changed),
@@ -1380,7 +1429,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let old_text = |path: &str| if changed.contains_key(path) { read_verbatim(path) } else { read_work(path) };
     let with_texts =
         |paths: BTreeSet<&String>| -> Vec<(String, String)> { paths.into_iter().filter_map(|path| Some((path.clone(), old_text(path)?))).collect() };
-    let params = if asked.iter().any(|(_, hit)| hit.rule == Rule::UnlistedParam) {
+    let params = if asked.iter().any(|(_, hit)| matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam)) {
         let gone = changed.keys().filter(|p| command_specs::declares(p) || effect_params::declares(p));
         let asking = asked.iter().filter_map(|(origin, _)| Some(&origin.as_ref()?.path)).collect();
         command_params::Known::of(&with_texts(declaring.iter().chain(gone).collect()), &with_texts(asking), &old_text)
@@ -1760,6 +1809,20 @@ fn base_texts(root: &Path, rev: &str, paths: &[&str], sizes: &HashMap<String, u6
     Some(texts)
 }
 
+/// The text of each of `paths` in the tree at `rev` ([`base_texts`]), without the files that are missing
+/// there or larger than [`MAX_FILE`].
+fn texts_at(root: &Path, rev: &str, paths: &[String]) -> Result<HashMap<String, String>, String> {
+    let paths: Vec<&str> = paths.iter().map(String::as_str).filter(|path| !path.contains('\n')).collect();
+    let texts = || {
+        let sizes = cat_file(root, "--batch-check=%(objectsize)", rev, &paths)?;
+        let sizes = String::from_utf8_lossy(&sizes);
+        // A missing file has another text in place of its size.
+        let sizes = paths.iter().zip(sizes.lines()).filter_map(|(path, size)| Some(((*path).to_owned(), size.parse().ok()?))).collect();
+        base_texts(root, rev, &paths, &sizes, MAX_FILE)
+    };
+    texts().ok_or_else(|| format!("test-lint: cannot read files at {rev}"))
+}
+
 /// What `git cat-file` with the option `batch` prints for `paths` in the tree at `rev`, or `None`
 /// when it fails. Each request is one line, so no path can hold a line break.
 fn cat_file(root: &Path, batch: &str, rev: &str, paths: &[&str]) -> Option<Vec<u8>> {
@@ -1852,6 +1915,14 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
 fn untracked(root: &Path) -> Result<Vec<String>, String> {
     let list = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?;
     Ok(list.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
+}
+
+/// The scanned files that differ between `base` and the work tree, with the untracked ones and the ones that
+/// are gone.
+fn changed_files(root: &Path, base: &str) -> Result<BTreeSet<String>, String> {
+    let list = git(root, &["diff", "--name-only", "-z", "--no-renames", base, "--", "*.rs"])?;
+    let tracked = list.split('\0').map(str::to_owned);
+    Ok(tracked.chain(untracked(root)?).filter(|path| is_scanned(path)).collect())
 }
 
 /// The files and lines that `diff`, a [`line_diff`], changes ([`parse_diff_with`]). `read_base` gives
@@ -3810,6 +3881,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
+    hits.extend(complex_type::hits(&file));
+    hits.extend(fixed_chunks::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
@@ -16992,6 +17065,7 @@ mod tests {
 
     #[test]
     fn a_direct_length_guard_counts_the_items_each_view_needs() {
+        let hits = |src: &str| only("all-unguarded", src);
         let good = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!(xs.len(), 3);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
         let chunked = good.replace("xs.iter().all(|x| *x > 0)", "xs.as_chunks::<2>().0.iter().all(|[a, b]| a == b)");
         let short_chunks = chunked.replace("assert_eq!(xs.len(), 3);", "assert_eq!(xs.len(), 1);");
@@ -17846,6 +17920,7 @@ mod tests {
 
     #[test]
     fn all_windows_need_as_many_items_as_their_size() {
+        let hits = |src: &str| only("all-unguarded", src);
         for (array, method, found) in [
             ("[a, b, c, d]", "windows(2)", false),
             ("[a, b]", "windows(2)", false),

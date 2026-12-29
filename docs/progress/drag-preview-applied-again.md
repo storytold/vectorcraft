@@ -1,0 +1,5 @@
+**Drag previews after a command or `document.patch`.** A resize with Use Preview Bounds keeps the requested size when a command or patch changes the bounds it measures. This includes a patch that replaces the definition of the symbol being resized. A patch that leaves those bounds unchanged does not rerun the resize. An anchor the Pen is placing stays the Pen's own pick, so finishing the path with Select Newly Drawn Objects off restores the earlier selection.
+
+An object or ruler guide hidden or locked during a drag returns to its original state. The drag continues with the remaining targets and ends without an edit if none remain. The Pen's path stays open if it is locked during a closing drag. With Real-time Drawing and Editing off, previews that wait for release use the patched baseline, and ruler guide previews still update as the guides move. When a shown preview is reapplied or cleared, the patch reply can carry an older revision. An options-only pattern patch preserves the IDs an Alt-drag copy uses on replay.
+
+Regression coverage is in `tests::interaction_commands` in `crates/engine-tests-session`.
