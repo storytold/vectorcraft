@@ -1976,10 +1976,11 @@ fn save_to_new_names_after(
         noted = own.len();
         None
     };
-    let mut taken_at_write = false;
+    // The file written last, and whether its name was taken when its write began.
+    let mut last = None;
     let mut before = |path: &str| {
         before_write(path);
-        taken_at_write = super::expects_new(path) && taken(path);
+        last = Some((path.to_string(), taken(path)));
     };
     let (saved, late) = names.run(|| super::asking_if_taken(|| save_unless(s, mode, p, stop, &mut before)));
     let error = match saved {
@@ -1991,8 +1992,10 @@ fn save_to_new_names_after(
     let none_written = left.len() == noted;
     // The checks before a write refuse a folder, a read-only file or a link out of the folders a
     // caller may write in with errors of their own, also when it came late. Once a file is written,
-    // only a name that was taken when the write of its file began explains the error.
-    let came_late = || if none_written { left.iter().any(|path| taken(path)) } else { taken_at_write };
+    // only the name of the file that failed explains the error: it can be taken before its write began
+    // or before the check that refused it.
+    let failed_name_taken = || last.as_ref().is_some_and(|(path, was_taken)| left.contains(path) && (*was_taken || taken(path)));
+    let came_late = || if none_written { left.iter().any(|path| taken(path)) } else { failed_name_taken() };
     let late = late || (!matches!(error, crate::EngineError::Cancelled) && came_late());
     if late && none_written {
         return Ok(None);
@@ -2307,29 +2310,42 @@ mod tests_new_names {
 
     /// A link out of the folders a caller may write in, made at an artboard file's name once the main
     /// file is written, is refused by the access check before the writer finds the name taken: the
-    /// copy is reported as incomplete, and nothing is written where the link leads. When only the name
+    /// copy is reported as incomplete, and nothing is written where the link leads. This also holds for a
+    /// link made after the name was looked up for the last time before that check. When only the name
     /// of another file is taken, the error stays the one of the file that failed.
     #[test]
     fn a_late_link_that_the_access_check_refuses_leaves_the_copy_incomplete() {
-        for failed_name_taken in [true, false] {
+        for (failed_name_taken, after_look_up) in [(true, false), (false, false), (true, true)] {
             let (dir, outside) = (vectorcraft_testkit::TempDir::new("late-link"), vectorcraft_testkit::TempDir::new("late-link-outside"));
             let (main, target) = (dir.join("late.vectorcraft"), outside.join("board.vectorcraft"));
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
             let link = RefCell::new(None::<PathBuf>);
-            let mut before_write = |path: &str| {
+            let make_link = |path: &str| {
                 let path = PathBuf::from(path);
                 if path != main && link.borrow().is_none() {
                     std::os::unix::fs::symlink(&target, &path).unwrap();
                     *link.borrow_mut() = Some(path);
                 }
             };
-            let taken = |path: &str| link.borrow().as_ref().is_some_and(|link| (link.as_path() == std::path::Path::new(path)) == failed_name_taken);
+            let mut before_write = |path: &str| {
+                if !after_look_up {
+                    make_link(path);
+                }
+            };
+            let taken = |path: &str| {
+                let found = link.borrow().as_ref().is_some_and(|link| (link.as_path() == std::path::Path::new(path)) == failed_name_taken);
+                // The names are also looked up before the main file is written.
+                if after_look_up && main.is_file() {
+                    make_link(path);
+                }
+                found
+            };
             let params = json!({"path": main.to_string_lossy(), "format": "vectorcraft", "separateArtboards": true});
             let roots = AutomationRoots::new(&[], &[dir.as_path()]).unwrap();
             let saved = confine(roots.as_ref(), || save_to_new_names_after(&mut s, SaveMode::Copy, &params, &taken, &mut before_write));
             let error = saved.unwrap_err().to_string();
-            assert_eq!(error.contains(COPY_INCOMPLETE), failed_name_taken, "{error}");
+            assert_eq!(error.contains(COPY_INCOMPLETE), failed_name_taken, "made after the look up {after_look_up}: {error}");
             assert!(main.is_file(), "the main file is written first");
             let link = link.borrow().clone().unwrap();
             assert_eq!(std::fs::read_link(&link).unwrap(), target, "the link is kept");
