@@ -682,6 +682,17 @@ pub(in crate::cmd) fn names_art_resources(n: &Node) -> bool {
     names
 }
 
+/// The keys of the images and placed documents that `art` shows in `doc`, those in the definitions it
+/// leads to included ([`Used`]). A definition that nothing in `art` uses, such as a brush no stroke
+/// has, does not count. What plug-in effects can name counts as used.
+pub(in crate::cmd) fn used_images(doc: &Document, art: &Node) -> BTreeSet<String> {
+    let library = OnceCell::new();
+    let defs = Defs::of(doc, &library);
+    let mut used = Used { follow_settings: true, ..Used::default() };
+    used.follow(&defs, vec![Source::Node(art)]);
+    used.names.remove(&Res::Image).unwrap_or_default()
+}
+
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
 pub struct ArtResources {
     /// Changes when any resource the art uses changes, and only then.

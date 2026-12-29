@@ -5086,6 +5086,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   one folder and every file it links to can be read. Otherwise the file keeps the earlier preview, so a document
   saved without its linked files and opened again can show a placed document on the canvas in the colors its preview
   was made in. While the document stays open, the canvas reads the file again when its preview was made in other settings.
+  Equal files placed from two folders each show the images their links find from their own folder, and each has a stored
+  preview of its own.
   The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is
   in front. The inks of a file that a placed document links to, or that the defaults `file.newProfiles.applyDefaults`

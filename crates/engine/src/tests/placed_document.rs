@@ -247,8 +247,8 @@ fn a_read_without_the_memory_for_an_images_inks_keeps_the_preview_there_is() {
     let whole = read();
     let preview = whole.blob.proxy.clone().expect("a preview, with the memory");
     let mut host = Document::new(100.0, 100.0);
-    store(&mut host, &whole);
-    store(&mut host, &lacking);
+    store(&mut host, &whole, (&whole.key, false));
+    store(&mut host, &lacking, (&whole.key, true));
     assert_eq!(host.images[&whole.key].proxy, Some(preview), "the preview stays");
 }
 
@@ -562,16 +562,21 @@ fn placed_eps_files_included_open_work_is_bounded() {
     assert!(drawings > 0 && checks > 0, "both read paths were exercised");
 }
 
+/// A 300×20 TIFF of the CMYK color `inks`, half transparent.
+fn see_through_inks([c, m, y, k]: [u8; 4]) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
+    let data = [c, m, y, k, 128].repeat(300 * 20);
+    let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None };
+    tiff(&image, &layout).unwrap()
+}
+
 /// Saves a document linking to an image at `card`: one that has see-through inks, which became RGB as
 /// it was read, when `inks`, and else an RGB one.
 fn card_with_image(dir: &Folder, card: &str, inks: bool) {
-    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
     let photo = dir.file(if inks { "inks.tif" } else { "rgb.png" });
     if inks {
-        let data = [0u8, 255, 0, 0, 128].repeat(300 * 20);
-        let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
-        let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None };
-        write(&photo, &tiff(&image, &layout).unwrap());
+        write(&photo, &see_through_inks([0, 255, 0, 0]));
     } else {
         write(&photo, &crate::tests_links::png(300, 20, RED));
     }
@@ -760,9 +765,11 @@ fn placing_a_file_again_replaces_a_preview_in_other_colors() {
     assert!(!blob.is_proxy() && blob.proxy.as_ref() == Some(&new));
 }
 
+/// Equal files that link to images have a key and a preview for each folder: placing the second one
+/// leaves the first one's preview, and a save makes that again in the document's colors.
 #[test]
-fn equal_placed_files_in_different_folders_keep_the_stored_preview() {
-    if !crate::tests::in_own_process("tests::placed_document::equal_placed_files_in_different_folders_keep_the_stored_preview") {
+fn equal_placed_files_in_different_folders_have_previews_of_their_own() {
+    if !crate::tests::in_own_process("tests::placed_document::equal_placed_files_in_different_folders_have_previews_of_their_own") {
         return;
     }
     let dir = Folder::new("placed-colors-first");
@@ -776,11 +783,137 @@ fn equal_placed_files_in_different_folders_keep_the_stored_preview() {
     let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
     assert!(old != new, "the inks show in other colors");
     let id = place(&mut s, &copy);
-    assert_eq!(placed(&s, id).key, key, "equal files share one key");
+    let own = placed(&s, id).key;
+    assert_eq!(own, format!("{key} 2"), "a key for the second folder");
     let d = &s.doc().unwrap().doc;
     assert!(d.images[&key].proxy.as_ref() == Some(&old), "placing keeps the stored preview");
+    assert!(d.images[&own].proxy.as_ref() == Some(&new), "the second folder's own");
     let saved = cmd::links::with_previews_apart(d);
-    assert!(saved.images[&key].proxy.as_ref() == Some(&old), "saving keeps the stored preview");
+    assert!(saved.images[&key].proxy.as_ref() == Some(&new), "saving makes the first folder's again");
+}
+
+/// The bytes of a document titled `title` that links to the image `photo` in its own folder, which it
+/// has a gray preview of and has never read.
+fn card_with_unread_photo(dir: &Folder, title: &str, photo: &str) -> Vec<u8> {
+    use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo};
+
+    let mut d = Document::new(100.0, 50.0);
+    d.title = title.into();
+    let mut preview = ImageBlob::new("image/png", crate::tests_links::png(4, 2, [128; 3]));
+    preview.proxy = Some(preview.bytes.clone());
+    d.images.insert("photo".into(), preview);
+    let link = LinkInfo { relative: Some(photo.into()), ..LinkInfo::new(dir.file(&format!("gone/{photo}"))) };
+    let xf = craft_geom::Affine::scale(25.0);
+    let im = ImageObject { key: "photo".into(), width: 4, height: 2, xf, link: Some(link), placement: Default::default(), pixels: None };
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    vectorcraft_format::save_file(&d)
+}
+
+/// Which of `photos` the art of placed document `id` holds, once the resources of the placed files are
+/// in the document.
+fn photos_shown(s: &Session, id: NodeId, photos: &[Vec<u8>]) -> Vec<usize> {
+    let d = &s.doc().unwrap().doc;
+    let mounted = d.with_read_resources().unwrap();
+    let read = placed(s, id).art_read(Some(&mounted)).0.unwrap();
+    (0..photos.len()).filter(|&i| read.doc.images.values().any(|blob| *blob.bytes == photos[i])).collect()
+}
+
+/// Two equal files in two folders, each with another image under the name they link to: each placed
+/// document shows the image of its own folder, a third one shares the key of its folder, and one
+/// relinked to the other folder takes that folder's key.
+#[test]
+fn equal_placed_files_show_the_images_of_their_own_folders() {
+    let dir = Folder::new("placed-equal-files");
+    let bytes = card_with_unread_photo(&dir, "equal files, own images", "photo.png");
+    let photos = [crate::tests_links::png(8, 4, RED), crate::tests_links::png(12, 6, BLUE)];
+    let cards = ["a", "b"].map(|folder| dir.file(&format!("{folder}/card.vectorcraft")));
+    for (folder, photo) in ["a", "b"].into_iter().zip(&photos) {
+        write(&dir.file(&format!("{folder}/card.vectorcraft")), &bytes);
+        write(&dir.file(&format!("{folder}/photo.png")), photo);
+    }
+    let mut s = session();
+    let [first, second, again] = [&cards[0], &cards[1], &cards[1]].map(|card| place(&mut s, card));
+    let [a, b, c] = [first, second, again].map(|id| placed(&s, id).key);
+    assert_eq!((b.as_str(), c.as_str()), (format!("{a} 2").as_str(), b.as_str()));
+    assert_eq!([first, second, again].map(|id| photos_shown(&s, id, &photos)), [vec![0], vec![1], vec![1]]);
+    let previews = [&a, &b].map(|key| s.doc().unwrap().doc.images[key].proxy.clone().unwrap());
+    assert!(previews[0] != previews[1], "a preview for each folder");
+
+    s.execute("links.relink", &json!({"ids": [second.0], "path": cards[0]})).unwrap();
+    assert_eq!([second, again].map(|id| placed(&s, id).key), [a, b]);
+    assert_eq!([second, again].map(|id| photos_shown(&s, id, &photos)), [vec![0], vec![1]]);
+}
+
+/// A document that stores one key for equal files in two folders has a key for each once it is opened,
+/// with a preview of what the file shows in that folder.
+#[test]
+fn a_document_with_one_key_for_two_folders_opens_with_a_key_for_each() {
+    let dir = Folder::new("placed-one-key");
+    let bytes = card_with_unread_photo(&dir, "one key, two folders", "photo.png");
+    let mut s = session();
+    let ids = [("a", RED), ("b", BLUE)].map(|(folder, color)| {
+        let card = dir.file(&format!("{folder}/card.vectorcraft"));
+        write(&card, &bytes);
+        write(&dir.file(&format!("{folder}/photo.png")), &crate::tests_links::png(8, 4, color));
+        place(&mut s, &card)
+    });
+    let [key, copy] = ids.map(|id| placed(&s, id).key);
+    let previews = [&key, &copy].map(|key| s.doc().unwrap().doc.images[key].proxy.clone().unwrap());
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    d.images.remove(&copy);
+    d.edit_nodes_where(
+        |n| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.key == copy),
+        |n| {
+            if let NodeKind::PlacedDocument(p) = &mut n.kind {
+                p.key.clone_from(&key);
+            }
+        },
+    );
+    let host = dir.file("host.vectorcraft");
+    write(&host, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    open(&mut s, &host);
+    let d = &s.doc().unwrap().doc;
+    let mut shown = vec![];
+    d.visit_placed(|_, p| shown.push(p.key.clone()));
+    assert_eq!(shown, [key.clone(), format!("{key} 2")]);
+    let blobs = [&shown[0], &shown[1]].map(|key| &d.images[key]);
+    assert!(blobs[0].is_proxy() && blobs[1].is_proxy(), "previews alone are stored");
+    assert!(blobs.map(|blob| blob.bytes.clone()) == previews, "each folder's own preview");
+}
+
+/// A save makes the preview of a placed file again when no read of the file is kept any more, as an
+/// image it links to can have changed, and stores the one made last when that image is gone.
+#[test]
+fn a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped() {
+    if !crate::tests::in_own_process("tests::placed_document::a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped") {
+        return;
+    }
+    let dir = Folder::new("placed-preview-dropped-read");
+    let (card, photo) = (dir.file("card.vectorcraft"), dir.file("photo.tif"));
+    write(&card, &card_with_unread_photo(&dir, "a preview made again", "photo.tif"));
+    write(&photo, &see_through_inks([0, 255, 0, 0]));
+    let (s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    let stored = |d: &Document| cmd::links::with_previews_apart(d).images[&key].proxy.clone().unwrap();
+    // No read was made from this copy of the bytes.
+    let drop_read = |d: &mut Document| {
+        let blob = d.images.get_mut(&key).unwrap();
+        blob.bytes = std::sync::Arc::new(blob.bytes.to_vec());
+    };
+    let first = stored(&d);
+    assert!(first == new, "the image as it was");
+    write(&photo, &see_through_inks([255, 0, 0, 0]));
+    assert!(stored(&d) == first, "the same read");
+    drop_read(&mut d);
+    let second = stored(&d);
+    assert!(second != first && second != old, "the changed image");
+    std::fs::remove_file(&photo).unwrap();
+    drop_read(&mut d);
+    assert!(stored(&d) == second, "the image is gone");
 }
 
 /// A caller confined to some folders and the person at the keyboard each get reads of their own of a

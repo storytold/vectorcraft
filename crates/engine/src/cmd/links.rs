@@ -2978,18 +2978,20 @@ fn install_document(
         placed_xf(p.xf, (p.width, p.height), (1.0, 1.0), (w, h), (1.0, 1.0), o)
     };
     let nested = nested_ids(d, ids);
+    let pick = |n: &Node| {
+        let NodeKind::PlacedDocument(p) = &n.kind else { return false };
+        let leads = || matched.is_none_or(|links| links.contains(&stored_link(&p.link)));
+        nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, true) && leads())
+    };
+    let given: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    let (key, shown) = super::place::document::own_key(d, src, link, |n| given.contains(&n.id) || pick(n));
     if also.is_some() || !nested.is_empty() {
-        let pick = |n: &Node| {
-            let NodeKind::PlacedDocument(p) = &n.kind else { return false };
-            let leads = || matched.is_none_or(|links| links.contains(&stored_link(&p.link)));
-            nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, true) && leads())
-        };
         let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
             let mut n = n.clone();
             let mut clip = ClipTo::Keep;
             if let NodeKind::PlacedDocument(p) = &mut n.kind {
                 let (xf, c) = placed(p);
-                (p.key, p.width, p.height, p.xf, p.link) = (src.key.clone(), w, h, xf, link.clone());
+                (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
                 clip = c.map_or(ClipTo::Keep, |c| ClipTo::Path(clip_shape(c)));
             }
             (n, clip)
@@ -3003,11 +3005,22 @@ fn install_document(
             && let NodeKind::PlacedDocument(p) = &mut n.kind
         {
             let p: &mut PlacedDocument = p;
-            (p.key, p.width, p.height, p.xf, p.link) = (src.key.clone(), w, h, xf, link.clone());
+            (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
         }
         clips.extend(clip.map(|c| (*id, c)));
     }
-    super::place::document::store(d, src);
+    super::place::document::store(d, src, (&key, shown));
+    if key != src.key {
+        let mut own = None;
+        with_brush_art(d).visit_placed(|_, p| {
+            if own.is_none() && p.key == key {
+                own = Some(p.clone());
+            }
+        });
+        if let Some(own) = own {
+            super::place::document::read_own(d, src, &own);
+        }
+    }
     clips.into_iter().try_for_each(|(id, clip)| clip_image(d, id, clip))
 }
 
@@ -4350,6 +4363,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         }
     }
     set_moved_links(d, moved);
+    super::place::document::keep_folders_apart(d);
     // Color masks of images whose files were read again are made for the new pixels.
     super::refresh_color_masks(None, d);
     out.warn(read_notes.profiles.warnings());
