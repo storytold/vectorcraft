@@ -2330,6 +2330,8 @@ struct AppearanceSkip {
     clip_reservations: HashMap<NodeId, Room>,
     /// IDs of each separated clipping region being checked for wrap loss.
     clip_regions: Vec<HashSet<NodeId>>,
+    /// The symbols whose instances with color adjustments are being expanded, the outermost first.
+    adjusted_symbols: Vec<String>,
 }
 
 impl AppearanceSkip {
@@ -3474,8 +3476,37 @@ fn without_idle_pathfinder(n: &Node) -> Option<Node> {
     Some(n)
 }
 
-/// Expand an ordinary node after separating any expandable type-path appearance.
+/// Expand an ordinary node after separating any expandable type-path appearance. The art of a symbol
+/// instance with a color adjustment holds instances with that adjustment too, which expand in turn. One
+/// inside the art of its own symbol, where the canvas draws nothing, stays an instance. So does one
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] such instances deep, which counts as an effect left.
 fn expanded_art(
+    d: &mut Document,
+    n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &mut AppearanceSkip,
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let symbol = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if effects::has_adjustment(&n) => symbol.clone(),
+        _ => return expanded_effects(d, n, brushes, skip, out, raster),
+    };
+    if skip.adjusted_symbols.contains(&symbol) {
+        return None;
+    }
+    if skip.adjusted_symbols.len() >= vectorcraft_doc::depth::MAX_DEPTH {
+        raster.effects_left += 1;
+        return None;
+    }
+    skip.adjusted_symbols.push(symbol);
+    let art = expanded_effects(d, n, brushes, skip, out, raster);
+    skip.adjusted_symbols.pop();
+    art
+}
+
+/// [`expanded_art`] of `n` whatever symbols it is in the art of.
+fn expanded_effects(
     d: &mut Document,
     mut n: Node,
     brushes: &[vectorcraft_brush::Brush],
@@ -3829,6 +3860,17 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         holds |= has_own_plugin_effect(c);
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
             symbols.push(symbol.clone());
+        }
+        // The effects of a group or layer make art of the instances in it that have no effects.
+        let around = &c.appearance.effects;
+        if !in_art && c.children().is_some() && (effects::reaches_instances(around) || effects::color_map(around).is_some()) {
+            c.walk(&mut |m| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &m.kind
+                    && !keep.contains(&m.id)
+                {
+                    symbols.push(symbol.clone());
+                }
+            });
         }
     });
     holds

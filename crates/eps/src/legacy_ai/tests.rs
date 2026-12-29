@@ -6036,6 +6036,33 @@ fn hidden_members_in_expanding_symbol_instances_are_reported() {
     }
 }
 
+/// An Offset Path or a color adjustment of a group expands a symbol instance without effects in a group
+/// inside it, so the hidden operand in its symbol is reported as lost. A Transform keeps the instance.
+#[test]
+fn hidden_members_in_instances_that_the_effects_around_them_expand_are_reported() {
+    for (id, params, lost) in [
+        ("path.offsetPath", serde_json::json!({"offset": 2}), true),
+        ("adjust.hueSaturation", serde_json::json!({"hue": 90}), true),
+        ("distort.transform", serde_json::json!({"moveH": 10}), false),
+    ] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let shown = shape(&mut doc, square.clone(), red(), Paint::None);
+        let mut off = shape(&mut doc, square, red(), Paint::None);
+        off.visible = false;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+        art.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let inner = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+        let mut around = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        around.appearance.effects.push(effect(id, params));
+        doc.insert(doc.default_layer(), 0, around).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Visible), (lost, false), "{id}");
+    }
+}
+
 /// Pathfinder reports hidden symbol art consumed in a layer or in another symbol.
 #[test]
 fn hidden_art_in_a_symbol_used_as_a_pathfinder_operand_is_reported() {

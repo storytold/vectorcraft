@@ -3050,6 +3050,100 @@ fn a_nested_instances_effects_run_before_those_of_the_instance_and_the_group() {
     assert_eq!((instances, effects), (0, 0));
 }
 
+/// The symbols "s", the square in a group, "outer", an instance of "s" in a group, and "outermost", an
+/// instance of "outer" in a group with an instance of itself.
+fn doc_with_nested_symbols() -> Document {
+    doc_with_symbols(vec![
+        ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
+        ("outer", Node::group(NodeId(21), vec![Arc::new(instance_of(7, "s"))])),
+        ("outermost", Node::group(NodeId(22), vec![Arc::new(instance_of(8, "outer")), Arc::new(instance_of(9, "outermost"))])),
+    ])
+}
+
+/// An Offset Path and a Warp of a group reshape the art of a symbol instance without effects of its own,
+/// at any depth of symbols and groups, as they reshape that art placed in the group. A symbol in its own
+/// art stays an instance there.
+#[test]
+fn a_groups_offset_and_warp_reach_the_art_of_plain_and_nested_instances() {
+    let doc = doc_with_nested_symbols();
+    let in_group = Node::group(NodeId(5), vec![Arc::new(instance_of(6, "outer"))]);
+    for e in [offset_10(), effect("warp.arc", serde_json::json!({"bend": 50}))] {
+        let (direct, ..) = paths_and_rest(&drawn_group(&doc, vec![Node::group(NodeId(20), vec![Arc::new(square_at_100())])], e.clone()));
+        let [want] = direct[..] else { panic!("{}: one path, not {direct:?}", e.id) };
+        assert!(!near(want, square_at_100().geometric_bounds().unwrap()), "{}: {want:?}", e.id);
+        for (what, member) in
+            [("an instance", instance_of(6, "s")), ("a nested one", instance_of(6, "outer")), ("a nested one in a group", in_group.clone())]
+        {
+            let (paths, instances, effects) = paths_and_rest(&drawn_group(&doc, vec![member], e.clone()));
+            let [path] = paths[..] else { panic!("{}, {what}: one path, not {paths:?}", e.id) };
+            assert!(near(path, want), "{}, {what}: {path:?}, not {want:?}", e.id);
+            assert_eq!((instances, effects), (0, 0), "{}, {what}", e.id);
+        }
+    }
+    let (paths, instances, effects) = paths_and_rest(&drawn_group(&doc, vec![instance_of(6, "outermost")], offset_10()));
+    let widths: Vec<f64> = paths.iter().map(|b| b.width().round()).collect();
+    assert_eq!((widths, instances, effects), (vec![120.0], 1, 0), "beside its own symbol");
+}
+
+/// An Offset Path of an instance reshapes the art of the instances without effects nested in its symbol,
+/// before the effects of the group around it: a 100 pt square offset by 10 pt and then halved is 60 pt
+/// wide. A Transform effect moves such an instance as one object, so it stays an instance.
+#[test]
+fn an_instances_offset_reaches_the_symbols_nested_in_its_art_and_its_transform_moves_them() {
+    let doc = doc_with_nested_symbols();
+    for symbol in ["outer", "outermost"] {
+        let art = drawn_group(&doc, vec![with_effect(instance_of(6, symbol), offset_10())], scaled(50.0));
+        let widths: Vec<f64> = paths_and_rest(&art).0.iter().map(|b| b.width().round()).collect();
+        assert_eq!(widths, [60.0], "{symbol}");
+    }
+    let (paths, instances, effects) = paths_and_rest(&drawn_group(&doc, vec![instance_of(6, "outer")], scaled(50.0)));
+    assert_eq!((paths.len(), instances, effects), (0, 1, 0), "a Transform effect of the group");
+    let (paths, instances, effects) = paths_and_rest(&drawn_group(&doc, vec![with_effect(instance_of(6, "outer"), scaled(50.0))], scaled(50.0)));
+    assert_eq!((paths.len(), instances, effects), (0, 1, 0), "a Transform effect of the instance too");
+}
+
+/// An instance without effects that shows a symbol with an instance that has an Offset Path of its own, in
+/// a group with an Offset Path too, takes part in a Pathfinder operation as the canvas draws it: the 100 pt
+/// square offset twice by 10 pt is 140 pt wide.
+#[test]
+fn an_instance_in_an_offset_group_takes_part_with_the_effects_of_the_one_nested_in_it() {
+    let doc = doc_with_symbols(vec![
+        ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
+        ("holder", Node::group(NodeId(21), vec![Arc::new(with_effect(instance_of(7, "s"), offset_10()))])),
+    ]);
+    let widths = |boxes: Vec<Rect>| boxes.iter().map(|b| b.width().round()).collect::<Vec<_>>();
+    let canvas = drawn_group(&doc, vec![instance_of(6, "holder")], offset_10());
+    assert_eq!(widths(paths_and_rest(&canvas).0), [140.0], "the canvas");
+    let operand = with_effect(Node::group(NodeId(10), vec![Arc::new(instance_of(6, "holder"))]), offset_10());
+    assert_eq!(widths(leaf_boxes(&doc, &operand)), [140.0], "the operation");
+}
+
+/// Instances without effects that an effect around them reaches keep to the total for symbol art: with
+/// room for one, the other stays an instance, and one whose nested symbols place more than the total is
+/// not made in part.
+#[test]
+fn plain_instances_that_an_effect_reaches_keep_to_the_total_for_symbol_art() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let nodes = crate::reshape::instance_art_nodes(&doc, &instance_of(6, "s")).unwrap();
+    let left = |room: u64| {
+        let art = with_placed_room(room, || drawn_group(&doc, vec![instance_of(6, "s"), instance_of(7, "s")], offset_10()));
+        art.children().unwrap().iter().map(|c| paths_and_rest(c).1).collect::<Vec<_>>()
+    };
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), [0, 0], "room for both");
+    assert_eq!(left(nodes - 1), [1, 1], "room for neither");
+
+    // Each symbol shows the next one twice, so the first one shows 2^30 squares.
+    let names: Vec<String> = (0..=30).map(|i| format!("s{i}")).collect();
+    let mut symbols = vec![("s30", Node::group(NodeId(99), vec![Arc::new(square_at_100())]))];
+    for (i, pair) in (0_u64..).zip(names.windows(2)) {
+        let twice = [100, 200].map(|id| Arc::new(instance_of(id + i, &pair[1])));
+        symbols.push((pair[0].as_str(), Node::group(NodeId(300 + i), twice.into())));
+    }
+    let doc = doc_with_symbols(symbols);
+    let (paths, instances, _) = paths_and_rest(&drawn_group(&doc, vec![instance_of(6, "s0")], offset_10()));
+    assert_eq!((paths.len(), instances), (0, 1), "the instance stays whole");
+}
+
 /// Each copy that a group's Transform effect makes of a symbol instance with an effect of its own is
 /// all of its art, with the opacity mask and the raster effects of the instance.
 #[test]

@@ -250,7 +250,8 @@ pub(crate) fn ends_paths_only(n: &Node) -> bool {
 
 /// Do the objects in `n` keep their 3D effects past the geometry effects of the groups and layers around
 /// `n`? They do in a group or layer whose members' 3D art does not follow ([`reshapes_three_d_members`])
-/// and in a symbol instance that those effects leave live ([`crate::reshape::has_own_effects_art`]).
+/// and in a symbol instance without geometry effects of its own ([`crate::reshape::has_own_effects_art`]),
+/// which those effects leave live unless they reshape its art ([`super::reaches_instances`]).
 pub fn keeps_members_three_d(n: &Node) -> bool {
     let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
     live || is_container(n) && !reshapes_three_d_members(n)
@@ -362,6 +363,20 @@ fn draw_members(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom>
         draw(doc, Arc::make_mut(c), faces)?;
     }
     Ok(())
+}
+
+/// Replace the 3D effects of the members of `art`, the group of art that a symbol instance without geometry
+/// effects of its own places, by the art they draw, as [`draw_members`] does for those of a group, so that
+/// the effects around the instance reshape that art. They stay where members keep theirs ([`State::kept`]).
+/// `false`, with `art` drawn in part, when what they draw has no room.
+#[must_use]
+pub(crate) fn draw_placed_three_d(doc: &Document, art: &mut Node) -> bool {
+    let state = STATE.get();
+    if state.kept || !art_members(art).any(|c| holds_three_d(c)) || draw_members(doc, art, state.paths_only).is_ok() {
+        return true;
+    }
+    note_members_left();
+    false
 }
 
 /// [`draw_members`] for `n` itself, a member that [`holds_three_d`].

@@ -311,32 +311,37 @@ fn outlined_type_of_nested_and_hidden_symbol_art_gives_the_warning() {
     }
 }
 
-/// A Warp and a color adjustment of an instance leave an instance without effects of its own in its
-/// symbol's art as it is, on the canvas and in the file: its type stays type, without the warning.
+/// A Warp and a color adjustment of an instance, and those of a group around one, reach the type of an
+/// instance without effects of its own in the symbol's art. The canvas draws that type with the effect,
+/// and the file has its outlines, which gives the warning.
 #[test]
-fn type_of_a_nested_symbol_that_the_effects_around_it_do_not_reach_stays_type() {
+fn type_of_a_nested_symbol_that_the_effects_around_it_reach_becomes_outlines() {
     // Black in this adjustment is white.
-    let white = fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
+    let white = || fx("adjust.hueSaturation", serde_json::json!({"lightness": 100.0}));
     let plain = type_in_a_nested_symbol_with(vec![]);
-    let fill = |doc: &Document| {
-        let inner = doc.symbols.iter().find(|s| s.name == "Inner").unwrap();
-        let mut all = vec![];
-        paths(std::slice::from_ref(&inner.art), &mut all);
-        let [Node { kind: NodeKind::Text(t), .. }] = all.as_slice() else { panic!("one text object: {all:?}") };
-        t.runs[0].style.fill.clone()
+    let grouped = |effect: vectorcraft_doc::Effect| {
+        let mut doc = plain.clone();
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let member = Arc::unwrap_or_clone(doc.remove(id).unwrap());
+        let mut around = group(&mut doc, vec![member], false);
+        around.appearance.effects = vec![effect];
+        put(&mut doc, around);
+        doc
     };
-    let black = fill(&read_back(&plain));
-    for (what, effect) in [("a Warp", old_warp()), ("a color adjustment", white)] {
-        let doc = type_in_a_nested_symbol_with(vec![effect]);
-        assert_eq!(drawn_apart(&doc, &plain), 0, "{what}: the canvas draws the type without the effect");
+    for (what, doc) in [
+        ("a Warp", type_in_a_nested_symbol_with(vec![old_warp()])),
+        ("a color adjustment", type_in_a_nested_symbol_with(vec![white()])),
+        ("a Warp of a group", grouped(old_warp())),
+        ("a color adjustment of a group", grouped(white())),
+    ] {
+        assert!(drawn_apart(&doc, &plain) > 0, "{what}: the canvas draws the type with the effect");
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
-        let back = read_back(&doc);
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
         let mut shown = vec![];
-        paths(&back.layers, &mut shown);
-        let [one] = shown.as_slice() else { panic!("{what}: one object: {shown:?}") };
-        assert!(matches!(&one.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"), "{what}: {one:?}");
-        assert_eq!(fill(&back), black, "{what}");
+        paths(&read_back(&doc).layers, &mut shown);
+        let outlines = shown.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).count();
+        assert!(outlines > 0, "{what}: {shown:?}");
+        assert_eq!(outlines, shown.len(), "{what}: neither an instance nor type is left: {shown:?}");
     }
 }
 

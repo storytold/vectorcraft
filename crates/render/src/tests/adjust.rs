@@ -180,6 +180,37 @@ fn a_symbol_instance_recolours_its_art() {
     assert_eq!(render(&d).pixel(50, 50), [0, 255, 0, 255]);
 }
 
+/// An adjustment of an instance or of a group recolors the art of the symbols nested in it, at any
+/// depth, after the adjustment that a nested instance has itself: red turned twice by 120 degrees is
+/// blue. An instance of the same symbol beside them stays red.
+#[test]
+fn an_adjustment_recolours_the_symbols_nested_in_its_object() {
+    let placed = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let with_hue = |mut n: Node| {
+        n.appearance.effects.push(hue());
+        n
+    };
+    let grouped = |n: Node| Node::group(NodeId(0), vec![Arc::new(n)]);
+    let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+    for (what, n, want) in [
+        ("an instance", with_hue(placed("Outer")), green),
+        ("an instance around it", with_hue(placed("Outermost")), green),
+        ("a group", with_hue(grouped(placed("Red"))), green),
+        ("a group of a nested one", with_hue(grouped(placed("Outermost"))), green),
+        ("a group of an adjusted one", with_hue(grouped(with_hue(placed("Red")))), blue),
+        ("a group of an adjusted one around it", with_hue(grouped(with_hue(placed("Outer")))), blue),
+    ] {
+        let mut beside = placed("Red");
+        beside.transform(Affine::translate((50.0, 0.0)), false);
+        let mut d = doc_with(vec![n, beside]);
+        for (name, art) in [("Red", red_square(10.0, 10.0)), ("Outer", grouped(placed("Red"))), ("Outermost", grouped(placed("Outer")))] {
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let img = render(&d);
+        assert_eq!((img.pixel(25, 25), img.pixel(75, 25)), (want, [255, 0, 0, 255]), "{what}");
+    }
+}
+
 /// Separations Preview shows a symbol instance (35..65 across, 10..40 down) inside its crop marks as
 /// it shows the instance without them: an adjustment recolors its own inks before the plate takes
 /// them, and its copy 45 pt below it is on the plate too.

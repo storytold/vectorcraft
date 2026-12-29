@@ -122,8 +122,8 @@ pub use group::{
     evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget, finish_solids, has_container_appearance,
     has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path,
     keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
-    pinned_container_appearance, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, solids_may_carry_raster, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    pinned_container_appearance, reaches_instances, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
+    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};

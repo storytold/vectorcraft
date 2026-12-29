@@ -54,18 +54,30 @@ pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, cop
 }
 
 /// Does baking `doc` make outlines of type in the art of a symbol instance that it expands for the
-/// instance's own effects or perspective? `baked` includes the type that [`type_back`] restores,
-/// and `put_back` tracks that type.
+/// instance's own effects or perspective, or for the effects of an object around it? `baked` includes the
+/// type that [`type_back`] restores, and `put_back` tracks that type.
 pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Document, put_back: &ExpandedType) -> bool {
     let mut types = ShownType::new(doc);
     let mut loses_type = |before: &[Arc<Node>], after: &[Arc<Node>], put_back: Option<&ExpandedType>| {
         // Instances with one id in this tree show at least the least of their counts.
         let mut shown: HashMap<NodeId, usize> = HashMap::new();
+        // The instances inside an object with a color adjustment, which each of them takes.
+        let mut adjusted: HashSet<NodeId> = HashSet::new();
+        // The shown instances inside a group or layer whose geometry effects reshape their art.
+        let mut reshaped: HashSet<NodeId> = HashSet::new();
         for root in before {
+            if root.visible {
+                note_reshaped_instances(root, false, &mut reshaped);
+            }
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if n.children().is_some() && !adjusted.contains(&n.id) && vectorcraft_effects::has_adjustment(n) {
+                    n.walk(&mut |c| {
+                        adjusted.insert(c.id);
+                    });
+                }
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                     && n.id != NodeId(0)
-                    && vectorcraft_effects::needs_bake(n)
+                    && (adjusted.contains(&n.id) || reshaped.contains(&n.id) || vectorcraft_effects::needs_bake(n))
                 {
                     let count = types.in_symbol(symbol, 0);
                     shown.entry(n.id).and_modify(|c| *c = count.min(*c)).or_insert(count);
@@ -77,13 +89,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
         let mut retained: HashMap<NodeId, usize> = HashMap::new();
         for root in after.iter().take_while(|_| !shown.is_empty()) {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
-                if !matches!(n.kind, NodeKind::SymbolInstance { .. }) && shown.contains_key(&n.id) {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    reshaped.remove(&n.id);
+                } else if shown.contains_key(&n.id) {
                     let count = types.of(n, put_back.and_then(|types| types.get(&n.id)), 0, false);
                     retained.entry(n.id).and_modify(|c| *c = count.max(*c)).or_insert(count);
                 }
             });
         }
-        shown.into_iter().any(|(id, count)| retained.get(&id).is_some_and(|&kept| kept < count))
+        // The art of a reshaped instance can have ids of its own: without its id in the baked art, its type
+        // is outlines.
+        shown.into_iter().any(|(id, count)| retained.get(&id).map_or(reshaped.contains(&id), |&kept| kept < count))
     };
     loses_type(&doc.layers, &baked.layers, Some(put_back))
         || doc
@@ -92,6 +108,17 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
             .zip(&baked.symbols)
             .any(|(before, after)| before.name == after.name && loses_type(std::slice::from_ref(&before.art), std::slice::from_ref(&after.art), None))
         || doc.patterns.iter().zip(&baked.patterns).any(|(before, after)| before.name == after.name && loses_type(&before.art, &after.art, None))
+}
+
+/// Add to `out` the symbol instances that `n`, a shown object, shows inside a group or layer whose geometry
+/// effects reshape their art ([`vectorcraft_effects::reaches_instances`]). `inside`: `n` is in such a one.
+fn note_reshaped_instances(n: &Node, inside: bool, out: &mut HashSet<NodeId>) {
+    if inside && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        out.insert(n.id);
+    }
+    let inside = inside || vectorcraft_effects::reaches_instances(&n.appearance.effects);
+    let members = n.children_over_clipping_path().skip(usize::from(n.clips())).filter(|c| c.visible);
+    members.for_each(|c| note_reshaped_instances(c, inside, out));
 }
 
 /// Counts the objects of type with visible characters that art shows.

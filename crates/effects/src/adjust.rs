@@ -426,6 +426,10 @@ impl ColorVisitor for Live<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
     }
+    // A symbol instance takes the adjustments as effects ([`adjust_instances`]).
+    fn enters(&mut self, n: &Node) -> bool {
+        !matches!(n.kind, NodeKind::SymbolInstance { .. })
+    }
     // No mask is left on the images it recolors: `show_color_masks` made the masked pixels their own.
     fn image(&mut self, key: &str, _embedded_profile: bool, _masked: bool) -> Option<String> {
         (self.images)(key, self.map)
@@ -440,17 +444,22 @@ impl ColorVisitor for Live<'_, '_> {
 /// spot swatches apart ([`crate::addons::duotone::swatch_kind`]).
 /// `has_image` tells whether the document holds an image: an image whose color mask's pixels are
 /// missing is recoloured from its own pixels, as it is drawn without the adjustment.
-pub fn adjust(
-    n: &Node,
-    outer: Option<&ColorMap>,
-    swatches: &SwatchKinds,
-    images: &mut ImageHook<'_>,
-    has_image: &dyn Fn(&str) -> bool,
-) -> Option<Node> {
+/// The symbol instances inside `n` keep their own adjustments, and get those of the objects around them
+/// after their own ([`adjust_instances`]): drawing or baking such an instance applies them to its
+/// symbol's art. Of their colors, only the paints of fills and strokes with adjustments change.
+pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut ImageHook<'_>, has_image: &dyn Fn(&str) -> bool) -> Option<Node> {
     let mut m: Option<Node> = None;
     if let Some(ch) = n.children() {
         for (i, c) in ch.iter().enumerate() {
-            if let Some(new) = adjust(c, None, swatches, images, has_image)
+            let new = if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                // The adjustments of its top fill change the paint that stains it.
+                let mut new = None;
+                adjust_rows(c, &mut new, swatches);
+                new
+            } else {
+                adjust(c, &[], swatches, images, has_image)
+            };
+            if let Some(new) = new
                 && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
             {
                 *slot = Arc::new(new);
@@ -458,20 +467,34 @@ pub fn adjust(
         }
     }
     adjust_rows(n, &mut m, swatches);
-    let map = match (color_map(&n.appearance.effects), outer) {
-        (Some(own), Some(outer)) => Some(own.then(outer)),
-        (own, None) => own,
-        (None, Some(outer)) => Some(outer.clone()),
-    };
-    if let Some(map) = map {
+    let adjustments: Vec<Effect> = n.appearance.effects.iter().chain(outer).filter(|e| visible_adjustment(e)).cloned().collect();
+    if let Some(map) = color_map(&adjustments) {
         let mm = m.get_or_insert_with(|| n.clone());
         mm.appearance.effects.retain(|e| !is_adjustment(&e.id));
         show_color_masks(mm, has_image);
         crate::marks::keeping_marks(mm, |mm| {
             recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
         });
+        adjust_instances(mm, &adjustments);
     }
     m
+}
+
+/// Add `adjustments` to the effects of each symbol instance inside `n`, after its own, at any depth of its
+/// members. Recoloring the instance's appearance would change its stain alone and leave its symbol's art.
+fn adjust_instances(n: &mut Node, adjustments: &[Effect]) {
+    for c in n.children_mut().into_iter().flatten() {
+        if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+            Arc::make_mut(c).appearance.effects.extend_from_slice(adjustments);
+        } else if holds_instance(c) {
+            adjust_instances(Arc::make_mut(c), adjustments);
+        }
+    }
+}
+
+/// Does `n` hold a symbol instance, at any depth of its members?
+fn holds_instance(n: &Node) -> bool {
+    n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }) || holds_instance(c))
 }
 
 /// Apply row adjustments to the drawn paints and the paints kept for generated art.
@@ -602,7 +625,7 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
         }
         Some(k)
     };
-    adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
+    adjust(src, &[], &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
 }
 
 /// Maximum number of recent copies cached per embedded image.
@@ -772,20 +795,68 @@ mod tests {
         let mut g = Node::group(NodeId(1), vec![leaf(2), leaf(3)]);
         g.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
         assert!(has_adjustment(&g));
-        let out = adjust(&g, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&g, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
         assert!(out.appearance.effects.is_empty());
         for c in out.children().unwrap() {
             assert_eq!(c.appearance.fill_paint().color().unwrap().to_hex(), "#00ff00");
         }
         // A hidden effect does nothing; a stroke's own effect recolours just that stroke.
         g.appearance.effects[0].visible = false;
-        assert!(!has_adjustment(&g) && adjust(&g, None, &|_| None, &mut |_, _| None, &|_| true).is_none());
+        assert!(!has_adjustment(&g) && adjust(&g, &[], &|_| None, &mut |_, _| None, &|_| true).is_none());
         let mut p = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
         p.appearance.items[1].effects_mut().push(Effect { id: "adjust.levels".into(), params: json!({"outputBlack": 255}), visible: true });
-        let out = adjust(&p, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&p, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
         assert_eq!(out.appearance.items[1].paint().color().unwrap().to_hex(), "#ffffff");
         assert_eq!(out.appearance.items[0].paint(), p.appearance.items[0].paint());
         assert!(out.appearance.items[1].effects().is_empty());
+    }
+
+    /// A symbol instance in an adjusted group, or in the art of an adjusted instance (`outer`), gets the
+    /// adjustments of each object around it after its own, innermost first, and keeps the fill that
+    /// stains its art.
+    #[test]
+    fn instances_take_the_adjustments_around_them_after_their_own() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        instance.appearance.effects.push(effect("adjust.temperatureTint", json!({"temperature": 50})));
+        let stain = instance.appearance.fill_paint().clone();
+        let mut inner = Node::group(NodeId(2), vec![Arc::new(instance)]);
+        inner.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        let group = Node::group(NodeId(1), vec![Arc::new(inner)]);
+        let around = [
+            effect("adjust.levels", json!({"outputBlack": 50})),
+            Effect { visible: false, ..effect("adjust.brightnessContrast", json!({"brightness": 40})) },
+            effect("stylize.dropShadow", json!({})),
+        ];
+
+        let out = adjust(&group, &around, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+
+        let inner = &out.children().unwrap()[0];
+        assert!(inner.appearance.effects.is_empty(), "{:?}", inner.appearance.effects);
+        let instance = &inner.children().unwrap()[0];
+        let ids: Vec<&str> = instance.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["adjust.temperatureTint", "adjust.hueSaturation", "adjust.levels"]);
+        assert_eq!(*instance.appearance.fill_paint(), stain);
+    }
+
+    /// An adjustment of the fill that stains a symbol instance in an adjusted group changes the stain. That
+    /// of the group stays an effect of the instance.
+    #[test]
+    fn a_nested_instances_fill_adjustment_changes_its_stain() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        instance.appearance.fill_mut().unwrap().effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        let mut group = Node::group(NodeId(1), vec![Arc::new(instance)]);
+        group.appearance.effects.push(effect("adjust.levels", json!({"outputBlack": 50})));
+
+        let out = adjust(&group, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
+
+        let instance = &out.children().unwrap()[0].appearance;
+        assert_eq!(instance.fill_paint().color().unwrap().to_hex(), "#00ff00");
+        assert!(instance.fill().unwrap().effects.is_empty(), "{:?}", instance.fill());
+        assert_eq!(instance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["adjust.levels"]);
     }
 
     /// Adjustments recolor the source paints that generated art uses on a separation plate.
@@ -797,7 +868,7 @@ mod tests {
         let stroke = line.appearance.stroke_mut().unwrap();
         (stroke.paint, stroke.plate_source) = (Paint::solid(Color::WHITE), Some(Box::new(red())));
         let source = |n: &Node| n.appearance.stroke().unwrap().plate_source.as_deref().unwrap().color().unwrap().to_hex();
-        let adjusted = |n: &Node| adjust(n, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let adjusted = |n: &Node| adjust(n, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
 
         let mut group = Node::group(NodeId(2), vec![Arc::new(line.clone())]);
         group.appearance.effects.push(turn());
@@ -830,7 +901,7 @@ mod tests {
         let fill = Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 0.0);
         let mut p = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill);
         p.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
-        let out = adjust(&p, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let out = adjust(&p, &[], &|_| None, &mut |_, _| None, &|_| true).unwrap();
         let Paint::Gradient(g) = out.appearance.fill_paint() else { panic!("a gradient fill") };
         // The points are what a freeform gradient draws from, not its stops.
         let hexes: Vec<String> = g.freeform.as_ref().unwrap().points.iter().map(|p| p.color.to_hex()).collect();
