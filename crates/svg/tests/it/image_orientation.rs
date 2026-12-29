@@ -288,6 +288,22 @@ fn a_gray_tiff_with_alpha_imports_turned_or_not() {
     }
 }
 
+/// A gray TIFF with an extra channel and a 1-bit one compressed with CCITT Group 3 are stored as gray,
+/// so a fill can color them.
+#[test]
+fn gray_and_fax_tiffs_are_stored_as_gray() {
+    use vectorcraft_testkit::tiff::{Group3, group3};
+    let rows = [vec![true, false], vec![false, true]];
+    let fax =
+        group3(&Group3 { rows: &rows, compression: 2, t4_options: 0, photometric: 0, fill_order: 1, rows_per_strip: 2, tile: None, rtc: false });
+    let alpha = tiff(2, 1, 2, &[0, 255, 90, 128], 1);
+    for (what, file, has_alpha) in [("fax", fax, false), ("gray with alpha", alpha, true)] {
+        let href = format!("data:image/tiff;base64,{}", base64_encode(&file));
+        let (d, im) = import_one(&format!(r#"<image href="{href}" width="20" height="20"/>"#), None);
+        assert_eq!(d.images[&im.key].gray_source().map(|gray| gray.alpha), Some(has_alpha), "{what}");
+    }
+}
+
 /// A CMYK TIFF with alpha converts its inks through the CMYK profile it embeds, and through the
 /// active color settings without one.
 #[test]
@@ -544,8 +560,8 @@ fn stored_icc(d: &Document, im: &ImageObject) -> (Option<Vec<u8>>, u16) {
 /// A raster that import writes again as PNG keeps the gray or RGB ICC profile its file carries,
 /// byte for byte, linked and as a data URL: a TIFF, turned or not, and a turned PNG and JPEG, with
 /// 16-bit samples kept at 16 bits and the resolution kept beside the profile. A profile of another
-/// color space than the written samples', one too short to be a profile, and one on a TIFF whose
-/// pixels are read as RGBA by its own reader are left out, and the image still imports.
+/// color space than the written samples' and one too short to be a profile are left out, and the
+/// image still imports.
 #[test]
 fn a_raster_written_again_as_png_keeps_its_icc_profile() {
     use image::{DynamicImage, ImageEncoder as _};
@@ -600,7 +616,8 @@ fn a_raster_written_again_as_png_keeps_its_icc_profile() {
         ("gray TIFF with an RGB profile", tiff_of(&gray8, &rgb_icc), None, 8, None),
         ("RGB TIFF with a CMYK profile", tiff_of(&rgb8, &cmyk_icc), None, 8, None),
         ("RGB TIFF with a profile too short to be one", tiff_of(&rgb8, &rgb_icc[..40]), None, 8, None),
-        ("gray TIFF with alpha, read as RGBA", tiff_with_icc(&tiff(4, 2, 2, &gray_alpha, 1), &rgb_icc), None, 8, None),
+        ("gray TIFF with alpha", tiff_with_icc(&tiff(4, 2, 2, &gray_alpha, 1), &gray_icc), Some(&gray_icc), 8, None),
+        ("gray TIFF with alpha and an RGB profile", tiff_with_icc(&tiff(4, 2, 2, &gray_alpha, 1), &rgb_icc), None, 8, None),
     ];
     let dir = folder("icc");
     for (what, file, icc, bits, ppi) in cases {

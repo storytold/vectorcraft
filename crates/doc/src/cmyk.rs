@@ -585,7 +585,7 @@ pub fn tiff_channels_left_out(bytes: &[u8]) -> usize {
     let extras = extra_samples(&mut d);
     let alpha = if extras.is_empty() {
         // One more sample than the color is alpha without a tag that says so, except in a gray
-        // image [`extra_samples_tiff_srgb`] reads: one it takes, within the allowance.
+        // image [`extra_samples_tiff_image`] reads: one it takes, within the allowance.
         let read_opaque = |mut t: ExtraTiff<'_>| {
             t.alpha.is_none() && bytes_held(&mut t.d, t.n, t.samples, t.bits, 4).is_some_and(|held| held <= crate::raster_allowance(bytes))
         };
@@ -2353,22 +2353,24 @@ pub fn untagged_cmyk_tiff(
 /// those are refused from the file's tags, before any decoding. An error when there isn't enough
 /// memory for the samples or the pixels.
 pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Result<Option<image::RgbaImage>, TooLarge> {
-    extra_samples_tiff_rgba_within(bytes, u64::MAX, rgb)
-}
-
-/// [`extra_samples_tiff_rgba`] within `most` bytes when [`crate::raster_allowance`] is more.
-fn extra_samples_tiff_rgba_within(bytes: &[u8], most: u64, rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Result<Option<image::RgbaImage>, TooLarge> {
-    let pixels = extra_samples_tiff_pixels(bytes, most, rgb, false).transpose()?;
+    let pixels = extra_samples_tiff_pixels(bytes, rgb, false).transpose()?;
     Ok(pixels.and_then(|(w, h, rgba, _)| image::RgbaImage::from_raw(w, h, rgba)))
 }
 
-/// [`extra_samples_tiff_rgba`] with CMYK converted through the CMYK profile the TIFF embeds, or
-/// the active color settings when it has no usable one ([`crate::source_icc::cmyk_source`]), read
-/// within `most` bytes when [`crate::raster_allowance`] is more. The profile is read only for a TIFF
-/// with CMYK pixels to convert.
-pub fn extra_samples_tiff_srgb(bytes: &[u8], most: u64) -> Result<Option<image::RgbaImage>, TooLarge> {
+/// The image of a TIFF that [`extra_samples_tiff_rgba`] reads, with the ICC profile its samples are
+/// in, read within `most` bytes when [`crate::raster_allowance`] is more. A grayscale one is 8-bit
+/// gray, with alpha when one of its extra samples is the alpha, and comes with the profile the file
+/// embeds. A CMYK one is RGBA in sRGB, without a profile: its inks are converted through the CMYK
+/// profile the file embeds, or the active color settings when it has no usable one
+/// ([`crate::source_icc::cmyk_source`]).
+pub fn extra_samples_tiff_image(bytes: &[u8], most: u64) -> Result<Option<crate::decode::DecodedImage>, TooLarge> {
+    let Some(samples) = read_extra_samples(bytes, most, 4, false).transpose()? else { return Ok(None) };
+    if samples.color == 1 {
+        return Ok(samples.gray()?.map(|gray| (gray, tiff_icc_profile(bytes))));
+    }
     let cms = std::cell::LazyCell::new(|| crate::source_icc::cmyk_source(tiff_icc_profile(bytes).as_deref()));
-    extra_samples_tiff_rgba_within(bytes, most, |c| cms.cmyk_to_srgb(c, false))
+    let pixels = extra_pixels(&samples, |c| cms.cmyk_to_srgb(c, false), false).transpose()?;
+    Ok(pixels.and_then(|(w, h, rgba, _)| image::RgbaImage::from_raw(w, h, rgba)).map(|rgba| (rgba.into(), None)))
 }
 
 /// CMYK TIFF extra samples decoded as straight 8-bit inks and a separate alpha plane.
@@ -2379,7 +2381,7 @@ pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, 
     if !has_cmyk_alpha(bytes) {
         return Ok(None);
     }
-    let pixels = extra_samples_tiff_pixels(bytes, u64::MAX, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
+    let pixels = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
     let (w, h, inks, alpha) = pixels.map_err(|_| TooLarge::MESSAGE)?;
     Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
 }
@@ -2427,6 +2429,40 @@ impl TiffExtraSamples {
             _ => v,
         }
     }
+
+    /// The gray, 0 black to 1 white, of the grayscale pixel whose samples start at `first`.
+    fn gray_level(&self, first: usize, opacity: f32) -> f32 {
+        let v = self.level(first, 0, opacity);
+        if self.white_is_zero { 1.0 - v } else { v }
+    }
+
+    /// These grayscale samples as 8-bit gray, with alpha when the pixels have one. `None` when the
+    /// size can't be counted.
+    fn gray(&self) -> Result<Option<image::DynamicImage>, TooLarge> {
+        let (w, h) = (self.width, self.height);
+        let channels = if self.alpha.is_some() { 2 } else { 1 };
+        let Some((n, len)) = usize::try_from(u64::from(w) * u64::from(h)).ok().and_then(|n| Some((n, n.checked_mul(channels)?))) else {
+            return Ok(None);
+        };
+        let mut out = reserved(len)?;
+        for i in 0..n {
+            let (first, opacity) = self.pixel(i);
+            out.push(eight_bits(self.gray_level(first, opacity)));
+            if self.alpha.is_some() {
+                out.push(eight_bits(opacity));
+            }
+        }
+        Ok(if self.alpha.is_some() {
+            image::GrayAlphaImage::from_raw(w, h, out).map(Into::into)
+        } else {
+            image::GrayImage::from_raw(w, h, out).map(Into::into)
+        })
+    }
+}
+
+/// Level `v`, 0 to 1, as an 8-bit sample.
+fn eight_bits(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// A TIFF whose samples after its color [`read_extra_samples`] reads, and how it reads them.
@@ -2517,11 +2553,16 @@ fn read_extra_samples(bytes: &[u8], most: u64, output: u64, strict_alpha: bool) 
     Some(Ok(TiffExtraSamples { width, height, data, samples, white_is_zero, color, alpha }))
 }
 
-fn extra_samples_tiff_pixels(bytes: &[u8], most: u64, rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<Result<ExtraPixels, TooLarge>> {
-    let image = match read_extra_samples(bytes, most, if keep_inks { INKS_AND_ALPHA } else { 4 }, keep_inks)? {
-        Ok(image) => image,
-        Err(e) => return Some(Err(e)),
-    };
+fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<Result<ExtraPixels, TooLarge>> {
+    match read_extra_samples(bytes, u64::MAX, if keep_inks { INKS_AND_ALPHA } else { 4 }, keep_inks)? {
+        Ok(image) => extra_pixels(&image, rgb, keep_inks),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// The pixels of `image`: RGBA, its inks converted by `rgb`, or with `keep_inks` its inks and its
+/// alpha apart. `None` when the size can't be counted.
+fn extra_pixels(image: &TiffExtraSamples, rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<Result<ExtraPixels, TooLarge>> {
     let n = usize::try_from(u64::from(image.width) * u64::from(image.height)).ok()?;
     let (mut out, mut alphas) = match (reserved(n.checked_mul(4)?), reserved(if keep_inks { n } else { 0 })) {
         (Ok(out), Ok(alphas)) => (out, alphas),
@@ -2529,19 +2570,18 @@ fn extra_samples_tiff_pixels(bytes: &[u8], most: u64, rgb: impl Fn([f32; 4]) -> 
     };
     for i in 0..n {
         let (first, alpha) = image.pixel(i);
-        let opacity = (alpha * 255.0).round() as u8;
+        let opacity = eight_bits(alpha);
         let level = |s| image.level(first, s, alpha);
         if keep_inks {
-            out.extend([level(0), level(1), level(2), level(3)].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+            out.extend([level(0), level(1), level(2), level(3)].map(eight_bits));
             alphas.push(opacity);
             continue;
         }
         let [r, g, b] = match image.color {
             4 => rgb([level(0), level(1), level(2), level(3)]),
-            _ if image.white_is_zero => [1.0 - level(0); 3],
-            _ => [level(0); 3],
+            _ => [image.gray_level(first, alpha); 3],
         };
-        out.extend([r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+        out.extend([r, g, b].map(eight_bits));
         out.push(opacity);
     }
     Some(Ok((image.width, image.height, out, alphas)))
@@ -2585,6 +2625,23 @@ fn damage(kind: craft_stream_codecs::CcittErrorKind) -> &'static str {
 /// ends before its last row.
 pub fn group3_tiff_rgba(bytes: &[u8]) -> Option<Result<image::RgbaImage, Group3Error>> {
     group3_tiff_rgba_within(bytes, u64::MAX)
+}
+
+/// The pixels [`group3_tiff_rgba_within`] reads, as 8-bit gray in the memory of the RGBA ones.
+pub fn group3_tiff_gray_within(bytes: &[u8], most: u64) -> Option<Result<image::GrayImage, Group3Error>> {
+    let fax = match group3_tiff_rgba_within(bytes, most)? {
+        Ok(fax) => fax,
+        Err(e) => return Some(Err(e)),
+    };
+    let (w, h) = fax.dimensions();
+    let mut pixels = fax.into_raw();
+    let len = pixels.len() / 4;
+    for i in 0..len {
+        pixels[i] = pixels[4 * i];
+    }
+    pixels.truncate(len);
+    pixels.shrink_to_fit();
+    image::GrayImage::from_raw(w, h, pixels).map(Ok)
 }
 
 /// [`group3_tiff_rgba`], its image and its tiles within `most` bytes as RGBA when
@@ -3857,9 +3914,10 @@ mod tests {
     #[test]
     fn extra_samples_are_read_within_the_callers_limit() {
         let bytes = tall_gray_tiff(2, 2, 2);
-        let px = extra_samples_tiff_srgb(&bytes, 24).unwrap().expect("fits");
-        assert_eq!(px.into_raw(), [255, 255, 255, 128].repeat(4));
-        assert!(extra_samples_tiff_srgb(&bytes, 23).unwrap().is_none());
+        let (img, _) = extra_samples_tiff_image(&bytes, 24).unwrap().expect("fits");
+        let image::DynamicImage::ImageLumaA8(px) = img else { panic!("read as {:?}", img.color()) };
+        assert_eq!(px.into_raw(), [255, 128].repeat(4));
+        assert!(extra_samples_tiff_image(&bytes, 23).unwrap().is_none());
     }
 
     /// Gray with an extra sample, 65,536 × 16,640 pixels that take more than 4 GiB as RGBA, is read

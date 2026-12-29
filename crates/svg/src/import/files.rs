@@ -1945,23 +1945,23 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Result<Option<Pixels>, T
 }
 
 /// The pixels of TIFF `bytes`, as stored, read as Open and Place read them: a TIFF with extra
-/// samples (CMYK or gray with alpha) as RGBA, CMYK converted through the CMYK profile it embeds or
-/// the active color settings ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]); a 1-bit TIFF
-/// compressed with CCITT Group 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
+/// samples (gray with them, or CMYK with alpha) as gray, or as RGBA through the CMYK profile it
+/// embeds or the active color settings ([`vectorcraft_doc::cmyk::extra_samples_tiff_image`]); a
+/// 1-bit TIFF compressed with CCITT Group 3 as gray
+/// ([`vectorcraft_doc::cmyk::group3_tiff_gray_within`]); others by [`decoded`], a CMYK TIFF
 /// that stores one plane per ink with its inks written together first
-/// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Pixels the image decoder reads come with the
-/// TIFF's ICC profile; the other readers give sRGB pixels, without one. `None` when they can't be
-/// read, and an error when there isn't enough memory for extra samples, inks or a Group 3 image's
-/// pixels, or when the decoder's pixels would take more than the allowance.
+/// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Gray with extra samples and pixels the image
+/// decoder reads come with the TIFF's ICC profile; the others are sRGB pixels, without one. `None`
+/// when they can't be read, and an error when there isn't enough memory for extra samples, inks or a
+/// Group 3 image's pixels, or when the decoder's pixels would take more than the allowance.
 fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
-    use image::DynamicImage::ImageRgba8;
     use vectorcraft_doc::cmyk::Group3Error;
-    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes, u64::MAX)? {
-        return Ok(Some((ImageRgba8(img), None)));
+    if let Some(read) = vectorcraft_doc::cmyk::extra_samples_tiff_image(bytes, u64::MAX)? {
+        return Ok(Some(read));
     }
-    if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_rgba(bytes) {
+    if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_gray_within(bytes, u64::MAX) {
         return match read {
-            Ok(img) => Ok(Some((ImageRgba8(img), None))),
+            Ok(img) => Ok(Some((img.into(), None))),
             Err(Group3Error::TooLarge { .. }) => Err(TooLarge),
             Err(Group3Error::Damaged(_)) => Ok(None),
         };

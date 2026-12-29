@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays, gray PSDs, and gray TIFFs with extra channels have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays and gray PSDs have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
             has_doc,
             update
         ),
@@ -1514,6 +1514,8 @@ pub(super) fn output_linked_images_with_cache<'a>(
     decoded: &mut OutputImageCache,
 ) -> (Cow<'a, Document>, Vec<String>) {
     let mut keys = BTreeSet::new();
+    // The images that `art` includes and that show their previews.
+    let mut included = BTreeSet::new();
     let mut svg_candidates = SvgHrefCandidates::new();
     let mut svg_plates = BTreeMap::new();
     let svg_checks = match art {
@@ -1529,6 +1531,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
             let Some(blob) = d.image_blob(im).filter(|_| im.link.is_some()) else { return };
             if blob.is_proxy() {
                 keys.insert(im.key.clone());
+                included.insert(n.id);
                 let hash = im.link.as_ref().and_then(|link| link.hash.clone());
                 let recorded = decoded.key_hashes.entry(im.key.clone()).or_insert_with(|| hash.clone());
                 if *recorded != hash {
@@ -1596,7 +1599,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
             };
             use_raster_sources(
                 doc,
-                &recovered,
+                (&recovered, &included),
                 base,
                 (&svg_candidates, svg_checks),
                 verify_primary,
@@ -1752,10 +1755,10 @@ impl SvgLinkChecks {
 type SvgHrefCandidates = BTreeMap<NodeId, (String, Arc<Vec<PlateFile>>)>;
 
 /// The linked images of `d` show the files in `sources`, by the key of their preview. `refused`
-/// collects what those files leave off ([`LinkColors::settle`]).
+/// collects what those files leave off ([`LinkColors::settle`]) of the images `included` in the output.
 fn use_raster_sources(
     d: &mut Document,
-    sources: &BTreeMap<String, RecoveredImage>,
+    (sources, included): (&BTreeMap<String, RecoveredImage>, &BTreeSet<NodeId>),
     base: LinkBase<'_>,
     (svg_candidates, svg_checks): (&SvgHrefCandidates, Option<&SvgLinkChecks>),
     verify_primary: bool,
@@ -1844,20 +1847,22 @@ fn use_raster_sources(
         // Only a source never read has its colors here.
         let Some(colors) = colors.get(im.key.as_str()) else { return (out, ClipTo::Keep) };
         let img = &source.image;
+        // A hidden image takes the pixels too, but its color is not missing from a print.
+        let mut settle = |out: &mut Node| {
+            if let Some(loss) = colors.settle(out, awaits_file_color(n)).filter(|_| included.contains(&n.id)) {
+                refused.add(&source.link.path, loss.to_owned());
+            }
+        };
         if n.is_distorted_image() {
             let link = im.link.clone();
             let clip = refill_distorted(&mut out, None, link.as_ref(), img, held);
-            if let Some(loss) = colors.settle(&mut out, awaits_file_color(n)) {
-                refused.add(&source.link.path, loss.to_owned());
-            }
+            settle(&mut out);
             return (out, clip);
         }
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width) / f64::from(img.width), f64::from(im.height) / f64::from(img.height));
         let clip = clip_to(im.xf, None, None, img, xf, held);
         (im.width, im.height, im.xf) = (img.width, img.height, xf);
-        if let Some(loss) = colors.settle(&mut out, awaits_file_color(n)) {
-            refused.add(&source.link.path, loss.to_owned());
-        }
+        settle(&mut out);
         (out, clip)
     };
     Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);

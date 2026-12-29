@@ -2190,7 +2190,7 @@ A colorized image whose link is missing shows the placeholder, and a color set o
 process color is refused there when the image is colorized with a spot color, black or white. On the first read, a file
 with black-and-white or gray pixels takes the color. A color file keeps its own colors. A gray file with an alpha channel
 leaves off a process color with a warning. It falls back to black when its white is see-through, and keeps its own look
-when its white is solid. Files with a palette of grays, gray PSDs, and gray TIFFs with extra channels have pixels
+when its white is solid. Files with a palette of grays and gray PSDs have pixels
 stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than
 black is left off.
 For `draw_shape` and `draw_path`, omitted paint fields inherit the current [new-art appearance](#new-art).
