@@ -1498,19 +1498,25 @@ impl HandleShape {
     }
 }
 
+/// Whether `which` names the outgoing handle, the default. A saved step that is not `proportional`
+/// plays as it was recorded, when every value but "in" stood for that handle.
+fn moves_outgoing(p: &Value, proportional: bool, cmd: &str) -> Result<bool> {
+    let which =
+        if super::is_reading_saved_step() && !proportional { str_param(p, "which") } else { super::object::choice(p, cmd, "which", &["in", "out"])? };
+    Ok(which != Some("in"))
+}
+
 fn set_handle(s: &mut Session, p: &Value, both: bool) -> Result<Value> {
     const C: &str = "path.setHandle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
     let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    if is_proportional(p, pos, C)? {
-        let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
-        if !both {
-            return scale_handle_pair(s, p, id, si, ai, out, pos);
-        }
+    let proportional = is_proportional(p, pos, C)?;
+    let out = moves_outgoing(p, proportional, C)?;
+    if proportional && !both {
+        return scale_handle_pair(s, p, id, si, ai, out, pos);
     }
-    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, C)? {
         if switch_or(p, "independent", false, C)? {
             return Err(bad(C, "`link` and `independent` cannot both be true"));
@@ -3229,6 +3235,12 @@ pub(super) fn anchor_targets(s: &Session) -> Result<AnchorTargets> {
 /// Average: the selected anchors, or every anchor of the paths selected whole, move to the average
 /// of the places the canvas draws them at. A turned blend key keeps its placement ([`holding`]).
 fn average(s: &mut Session, p: &Value) -> Result<Value> {
+    let axis = if super::is_reading_saved_step() {
+        str_param(p, "axis")
+    } else {
+        super::object::choice(p, "path.average", "axis", &["horizontal", "vertical", "both"])?
+    }
+    .unwrap_or("both");
     let st = s.doc()?;
     let t: AnchorTargets = if st.selection.anchors.is_empty() {
         let editable = st.doc.editable();
@@ -3250,7 +3262,6 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let count = paths.iter().map(|path| path.points.len()).sum::<usize>() as f64;
     let c = Point::new(points().map(|p| p.x).sum::<f64>() / count, points().map(|p| p.y).sum::<f64>() / count);
-    let axis = str_param(p, "axis").unwrap_or("both");
     let offset = |q: Point| match axis {
         "horizontal" => Vec2::new(0.0, c.y - q.y),
         "vertical" => Vec2::new(c.x - q.x, 0.0),
