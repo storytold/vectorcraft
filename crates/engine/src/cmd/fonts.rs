@@ -2,6 +2,7 @@
 //! another everywhere or in the selection, and selecting the text that uses a font. Also the fonts
 //! available (the bundled and installed ones) and rescanning the installed fonts.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
@@ -22,6 +23,10 @@ use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, recorded_switch_or, str_param, switch_or};
 
+mod kept;
+
+pub(super) use kept::KeptType;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -29,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks. A letter and its marks in one run are left out when the font draws them with composed letters",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters",
             has_doc,
             fonts
         ),
@@ -549,9 +554,16 @@ pub(super) fn art_fonts(d: &Document, art: &[Node]) -> BTreeSet<UsedFont> {
 fn add_fonts(n: &Node, fonts: &mut BTreeSet<UsedFont>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         if let NodeKind::Text(t) = &n.kind {
-            fonts.extend(t.runs.iter().flat_map(run_fonts));
+            fonts.extend(type_fonts(t));
         }
     });
+}
+
+/// The fonts of all the runs of `t` ([`run_fonts`]) and of the Ruby readings over them, which a
+/// composite font can set in other parts than their base text.
+pub(super) fn type_fonts(t: &TextObject) -> BTreeSet<UsedFont> {
+    let readings = vectorcraft_text::FontDb::global().composite_ruby_fonts(t);
+    t.runs.iter().flat_map(run_fonts).chain(readings.into_iter().map(|(family, style)| (family, style, None))).collect()
 }
 
 /// The type of `d` that prints on pages showing `areas` (document space): the fonts (family, style,
@@ -967,6 +979,7 @@ struct Printed<'a> {
 /// it returns true so Print keeps the warning.
 enum PrintAreas<'a> {
     Sheet(&'a [Rect]),
+    ImageClip(&'a PathData, &'a craft_geom::BezPath, Rect),
     Clip(Rect, Option<&'a Self>),
     Translated(Vec2, &'a Self),
     /// The placed art in the file's original coordinates, with the map to its parent.
@@ -980,7 +993,7 @@ impl PrintAreas<'_> {
     /// Whether an effect of a container moves the art that is asked about.
     fn is_moved(&self) -> bool {
         match *self {
-            Self::Sheet(_) => false,
+            Self::Sheet(_) | Self::ImageClip(..) => false,
             Self::Clip(_, parent) => parent.is_some_and(Self::is_moved),
             Self::Translated(..) => true,
             Self::Placed(_, parent) | Self::Spread(_, parent) | Self::Knockout(_, _, parent) => parent.is_moved(),
@@ -996,6 +1009,7 @@ impl PrintAreas<'_> {
                 parent.clip().filter(|_| back.is_finite()).map(|clip| back.transform_rect_bbox(clip))
             }
             Self::Spread(reach, parent) => parent.clip().map(|clip| clip.inflate(reach, reach)),
+            Self::ImageClip(_, _, bounds) => Some(bounds),
             Self::Sheet(_) | Self::Translated(..) | Self::Knockout(..) => None,
         }
     }
@@ -1008,6 +1022,12 @@ impl PrintAreas<'_> {
     fn meets_with_budget(&self, query: Rect, remaining: &mut usize) -> bool {
         match *self {
             Self::Sheet(rects) => rects.iter().any(|&rect| meets_rect(rect, query)),
+            Self::ImageClip(path, outline, bounds) => {
+                meets_rect(bounds, query) && {
+                    let cut = bounds.intersect(query);
+                    craft_geom::hit::fill_contains(outline, FillRule::NonZero, cut.center()) || craft_geom::hit::intersects_rect(path, cut)
+                }
+            }
             Self::Clip(rect, parent) => meets_rect(rect, query) && parent.is_none_or(|p| p.meets_with_budget(rect.intersect(query), remaining)),
             Self::Translated(offset, parent) => parent.meets_with_budget(query + offset, remaining),
             Self::Placed(xf, parent) => parent.meets_with_budget(xf.transform_rect_bbox(query), remaining),
@@ -1397,7 +1417,10 @@ impl<'a> Printed<'a> {
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !brushes_only && (!self.omit_masks || enclosing_effect));
         let drawn = match &n.kind {
-            NodeKind::Text(t) => laid_out_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
+            NodeKind::Text(t) => {
+                let check_ruby = (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty();
+                laid_out_runs(t, check_ruby || vectorcraft_text::FontDb::global().has_composite_ruby(t))
+            }
             _ => DrawnRuns::default(),
         };
         let own_paint = n.appearance.items.iter().any(|i| paints(i) && !i.paint().is_none());
@@ -1569,19 +1592,11 @@ impl<'a> Printed<'a> {
             }
         }
         self.note_cut_type(n);
-        let file = in_file_fonts(t);
+        if !self.mask_only && !brushes_only {
+            self.add_drawn_fonts(t, drawn);
+        }
+        // Inline graphics draw their symbols' art.
         for &r in &drawn.runs {
-            // Drawn in a font its file carried: printed as the file drew it.
-            if !self.mask_only && !brushes_only && !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
-                let fonts = run_fonts(r);
-                if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
-                    for font in &fonts {
-                        p.fonts.entry(font.clone()).or_default().insert(owner);
-                    }
-                }
-                self.fonts.extend(fonts);
-            }
-            // Inline graphics draw their symbols' art.
             if self.inline_art != InlineArt::LeftOut
                 && let Some(art) = r.inline.as_ref().filter(|_| draws_inline(r))
             {
@@ -2214,56 +2229,18 @@ impl<'a> Printed<'a> {
         if self.mask_only {
             return;
         }
-        let file = in_file_fonts(t);
-        let runs = drawn_runs(t);
-        let fonts: Vec<UsedFont> =
-            runs.into_iter().filter(|r| !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str()))).flat_map(run_fonts).collect();
+        self.add_drawn_fonts(t, &laid_out_runs(t, vectorcraft_text::FontDb::global().has_composite_ruby(t)));
+    }
+
+    /// Adds the fonts of the `drawn` runs of `t`, attributed to the object that draws them.
+    fn add_drawn_fonts(&mut self, t: &TextObject, drawn: &DrawnRuns<'_>) {
+        let fonts = drawn.fonts(t);
         if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
             for font in &fonts {
                 p.fonts.entry(font.clone()).or_default().insert(owner);
             }
         }
         self.fonts.extend(fonts);
-    }
-
-    /// Adds the fonts of the type objects in `layers`, and in the symbols and patterns that the walk of
-    /// them showed, that aren't in `live`: a symbol's art keeps its ids where it is written.
-    fn lost_type(&mut self, layers: &[Arc<Node>], live: &HashSet<NodeId>) {
-        let d = self.d;
-        let hidden = matches!(self.hidden, HiddenArtwork::Included);
-        self.lost_type_fonts(layers, hidden, live);
-        let symbols: BTreeSet<String> =
-            self.symbols.iter().map(|(name, _)| name).chain(self.overridden.iter().map(|(name, ..)| name)).cloned().collect();
-        for name in &symbols {
-            if let Some(s) = self.boxes.symbol(name) {
-                self.lost_type_fonts(std::slice::from_ref(&s.art), hidden, live);
-            }
-        }
-        let patterns: BTreeSet<String> = self.patterns.iter().map(|(name, _)| name.clone()).collect();
-        for p in patterns.iter().filter_map(|name| d.pattern(name)) {
-            self.lost_type_fonts(&p.art, hidden, live);
-        }
-    }
-
-    /// Adds the fonts of the type objects in `nodes`, their groups, layers and enabled opacity masks,
-    /// that aren't in `live`, and those whose outlines clip them, hidden or not. Template layers
-    /// are left out, and other hidden objects unless `hidden`.
-    fn lost_type_fonts(&mut self, nodes: &[Arc<Node>], hidden: bool, live: &HashSet<NodeId>) {
-        for n in nodes.iter().filter(|n| (n.visible || hidden) && !n.is_template()) {
-            if let Some(clip) = n.clipping_path() {
-                self.clip_fonts(clip);
-            }
-            if !self.omit_masks
-                && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
-            {
-                self.lost_type_fonts(std::slice::from_ref(&mask.drawn_art()), hidden, live);
-            }
-            match &n.kind {
-                NodeKind::Text(t) if !live.contains(&n.id) => self.text_fonts(t),
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => self.lost_type_fonts(children, hidden, live),
-                _ => {}
-            }
-        }
     }
 
     /// Adds the fonts of symbol `name`'s art, the first time it is shown.
@@ -2955,22 +2932,47 @@ fn drawn_runs(t: &vectorcraft_doc::TextObject) -> Vec<&TextRun> {
 #[derive(Default)]
 struct DrawnRuns<'a> {
     runs: Vec<&'a TextRun>,
+    /// The index of each of [`Self::runs`] among the runs of the type.
+    places: Vec<usize>,
     /// Whether the text of area type or type on a path doesn't fit.
     overflows: bool,
     layout: Option<TextLayout>,
+}
+
+impl DrawnRuns<'_> {
+    /// The fonts that these runs of `t` are drawn in, without those of runs drawn in a font its file
+    /// carried, which are printed as the file drew them. With a layout, a composite font counts as the
+    /// parts that the glyphs, Ruby readings and list markers use.
+    fn fonts(&self, t: &TextObject) -> Vec<UsedFont> {
+        let db = vectorcraft_text::FontDb::global();
+        let file = in_file_fonts(t);
+        let composite = |r: &TextRun| r.inline.is_none() && db.composite_font(&r.style.font_family).is_some();
+        let parts = self.layout.as_ref().filter(|_| self.runs.iter().any(|r| composite(r))).map(|lay| db.drawn_fonts(t, lay));
+        let mut fonts = vec![];
+        for (&r, &i) in self.runs.iter().zip(&self.places) {
+            if file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
+                continue;
+            }
+            match parts.as_ref().and_then(|parts| parts.get(i)).filter(|_| composite(r)) {
+                Some(parts) => fonts.extend(parts.iter().map(|(family, style)| (family.clone(), style.clone(), None))),
+                None => fonts.extend(run_fonts(r)),
+            }
+        }
+        fonts
+    }
 }
 
 /// [`drawn_runs`], whether the text of `t` doesn't fit, and its layout, which point type has only with
 /// `check_ruby`.
 fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns<'_> {
     if matches!(t.kind, TextKind::Point) && !check_ruby {
-        return DrawnRuns { runs: t.runs.iter().collect(), ..Default::default() };
+        return DrawnRuns { runs: t.runs.iter().collect(), places: (0..t.runs.len()).collect(), ..Default::default() };
     }
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point) && layout.overflow)
         .then(|| layout.glyphs.iter().map(|g| g.run).chain(layout.inlines.iter().map(|i| i.run)).collect());
-    let runs = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).map(|(_, r)| r).collect();
-    DrawnRuns { runs, overflows: drawn.is_some(), layout: Some(layout) }
+    let (places, runs) = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).unzip();
+    DrawnRuns { runs, places, overflows: drawn.is_some(), layout: Some(layout) }
 }
 
 /// What an export that draws type (as outlines, embedded fonts or pixels) says when `d` uses font
@@ -2997,31 +2999,39 @@ fn export_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidd
     walk.fonts
 }
 
-/// The fonts of type a legacy .ai draws, including clipping outlines and hidden art it writes.
-/// Opacity masks count only inside art made into an image.
-pub(super) fn legacy_ai_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> BTreeSet<UsedFont> {
+/// The fonts in the visible backdrop within the outline of a flattened image.
+pub(super) fn flattened_image_fonts(d: &Document, clip: &PathData) -> BTreeSet<UsedFont> {
+    let Some(bounds) = clip.bounds() else { return BTreeSet::new() };
+    let bounds = d.artboards.first().map_or(bounds, |a| bounds.intersect(a.rect));
+    if bounds.area() <= 0.0 {
+        return BTreeSet::new();
+    }
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
+    let outline = clip.to_bezpath();
+    let mut walk = Printed::new(d);
+    vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
+        walk.children(&d.layers, Some(&PrintAreas::ImageClip(clip, &outline, bounds)));
+    });
+    walk.fonts
+}
+
+/// The fonts of the type that a legacy .ai of `layers` holds as outlines or pixels, clipping outlines
+/// and the hidden art it writes included. Opacity masks count only inside art made into an image.
+/// `kept`: the type of a file that keeps type as text ([`KeptType`]). `None`: every font counts.
+pub(super) fn legacy_ai_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, kept: Option<&KeptType<'_>>) -> BTreeSet<UsedFont> {
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
     let mut walk = Printed::new(d);
     walk.hidden = HiddenArtwork::Included;
     walk.count_clip_fonts = true;
     walk.omit_masks = true;
     walk.images = Some(BTreeMap::new());
-    walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
-    walk.fonts
+    walk.outlined_fonts(layers, areas, kept)
 }
 
 /// [`export_font_warnings`] for an SVG of `layers`, those of `d` before raster preparation. `tiny`:
-/// SVG Tiny, which holds no opacity masks. `written` is what the writer reports of the type of a file
-/// that keeps type as text, where only the fonts of type it holds as outlines or pixels count (live
-/// text names its font, which a reader draws when it has it): those the writer outlined type in,
-/// those no live text has, and those of the type objects that aren't live. `None`: every font counts.
-pub(super) fn svg_font_warnings(
-    d: &Document,
-    layers: &[Arc<Node>],
-    hidden: HiddenArtwork,
-    tiny: bool,
-    written: Option<&vectorcraft_svg::WrittenType>,
-) -> Vec<String> {
+/// SVG Tiny, which holds no opacity masks. `kept`: the type of a file that keeps type as text
+/// ([`KeptType`]). `None`: every font counts.
+pub(super) fn svg_font_warnings(d: &Document, layers: &[Arc<Node>], hidden: HiddenArtwork, tiny: bool, kept: Option<&KeptType<'_>>) -> Vec<String> {
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
     let mut walk = Printed::new(d);
     walk.hidden = hidden;
@@ -3029,16 +3039,7 @@ pub(super) fn svg_font_warnings(
     if tiny {
         walk.images = Some(BTreeMap::new());
     }
-    walk.children(layers, None);
-    let mut fonts = std::mem::take(&mut walk.fonts);
-    if let Some(written) = written {
-        walk.lost_type(layers, &written.live);
-        fonts.retain(|font| {
-            let face = (font.0.clone(), font.1.clone());
-            written.outlined_fonts.contains(&face) || !written.live_fonts.contains(&face) || walk.fonts.contains(font)
-        });
-    }
-    export_font_warnings_of(fonts)
+    export_font_warnings_of(walk.outlined_fonts(layers, None, kept))
 }
 
 /// The fonts that [`export_font_warnings`] counts for a PSD of `area`: the type of its merged image
@@ -3234,6 +3235,7 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let (ids, masked) = scope(s, selected.is_some(), selected)?;
     let d = &s.doc()?.doc;
     let db = vectorcraft_text::FontDb::global();
+    let _lent = db.lend_document_composite_fonts(&d.composite_fonts);
     // The type in the art of the opacity masks of the objects in scope, and of the symbols and
     // patterns in scope: all of them and the graph designs, or those the selection shows.
     let resources = if selected.is_some() { Some(selected_art(s, selected)?.0) } else { None };
@@ -3241,46 +3243,24 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
     texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
-    // Each font's runs, objects, the text of its runs, and the grapheme clusters they are drawn in
-    // (in the numeral system, All Caps and Small Caps) by the font that draws them: the font itself,
-    // or a composite font's parts. A cluster across runs has a part in each, marked as not whole.
-    let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
-    type Drawn = BTreeMap<(UsedFont, Option<u32>), BTreeSet<(String, bool)>>;
-    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
+    let mut found = BTreeMap::<UsedFont, InventoryFont<'_>>::new();
     for t in texts {
         let mut seen = BTreeSet::new();
         for r in &t.runs {
             let font = font_of(&r.style);
             let e = found.entry(font.clone()).or_default();
-            e.0 += 1;
-            e.2.push(&r.text);
+            e.runs += 1;
+            e.texts.push(Cow::Borrowed(&r.text));
             if seen.insert(font) {
-                e.1 += 1;
+                e.objects += 1;
             }
         }
-        // Layout splits composite type by part, then shapes the runs.
-        let split = db.composite_split(t);
-        let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
-        let file_faces = db.file_faces(t);
-        let clusters = vectorcraft_text::drawn_clusters(split_runs);
-        // The cluster each character is in, with its length and whether it is drawn as capitals.
-        let mut places = clusters.into_iter().enumerate().flat_map(|(n, (len, capitals))| std::iter::repeat_n((n, len, capitals), len));
-        for (i, r) in split_runs.iter().enumerate() {
-            let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
-            let Some(named) = t.runs.get(source) else { continue };
-            let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
-            let drawn = found.entry(font_of(&named.style)).or_default().3.entry((font_of(&r.style), file)).or_default();
-            let chars: Vec<_> = r.text.chars().zip(places.by_ref()).collect();
-            // An inline graphic is drawn without a glyph.
-            if r.inline.is_some() {
-                continue;
-            }
-            for cluster in chars.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
-                let Some(&(_, (_, len, capitals))) = cluster.first() else { continue };
-                let typed: String = cluster.iter().map(|(c, _)| *c).collect();
-                drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len));
-            }
-        }
+        add_inventory_text(db, t, &mut found);
+        db.for_each_composite_ruby(t, |run, reading| {
+            found.entry(font_of(&run.style)).or_default().texts.push(Cow::Owned(reading.to_owned()));
+            let reading = TextObject::point(craft_geom::Point::ZERO, reading, run.style.clone());
+            add_inventory_text(db, &reading, &mut found);
+        });
     }
     // The face type is set in: the version it names when that one is installed.
     let face_of = |(family, style, version): &UsedFont| {
@@ -3288,7 +3268,7 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     };
     let list: Vec<Value> = found
         .into_iter()
-        .map(|(font, (runs, objects, texts, drawn))| {
+        .map(|(font, InventoryFont { runs, objects, texts, drawn })| {
             let lacking: BTreeSet<char> = drawn
                 .into_iter()
                 .flat_map(|((font, file), clusters)| {
@@ -3302,6 +3282,7 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
                 .collect();
             let mut resolved = face_of(&font);
             let (family, style, version) = font;
+            let texts: Vec<_> = texts.iter().map(Cow::as_ref).collect();
             let status = match db.composite_coverage(&family, &texts) {
                 // A composite font: each character is drawn by the font of the part it falls in, and
                 // the row names the face of the first part that isn't there as named.
@@ -3327,6 +3308,42 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         })
         .collect();
     Ok(json!(list))
+}
+
+#[derive(Default)]
+struct InventoryFont<'a> {
+    runs: usize,
+    objects: usize,
+    texts: Vec<Cow<'a, str>>,
+    /// The drawn clusters for each face. A cluster split across runs is marked as partial.
+    drawn: BTreeMap<(UsedFont, Option<u32>), BTreeSet<(String, bool)>>,
+}
+
+/// Add glyph coverage for base text or a Ruby reading in the run that sets it.
+fn add_inventory_text(db: &vectorcraft_text::FontDb, t: &TextObject, found: &mut BTreeMap<UsedFont, InventoryFont<'_>>) {
+    // Layout splits composite type by part, then shapes the runs.
+    let split = db.composite_split(t);
+    let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
+    let file_faces = db.file_faces(t);
+    let clusters = vectorcraft_text::drawn_clusters(split_runs);
+    // The cluster each character is in, with its length and whether it is drawn as capitals.
+    let mut places = clusters.into_iter().enumerate().flat_map(|(n, (len, capitals))| std::iter::repeat_n((n, len, capitals), len));
+    for (i, r) in split_runs.iter().enumerate() {
+        let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
+        let Some(named) = t.runs.get(source) else { continue };
+        let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
+        let drawn = found.entry(font_of(&named.style)).or_default().drawn.entry((font_of(&r.style), file)).or_default();
+        let chars: Vec<_> = r.text.chars().zip(places.by_ref()).collect();
+        // An inline graphic is drawn without a glyph.
+        if r.inline.is_some() {
+            continue;
+        }
+        for cluster in chars.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
+            let Some(&(_, (_, len, capitals))) = cluster.first() else { continue };
+            let typed: String = cluster.iter().map(|(c, _)| *c).collect();
+            drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len));
+        }
+    }
 }
 
 fn font_param(p: &Value, k: &str, c: &str) -> Result<(String, Option<String>)> {
@@ -4245,6 +4262,36 @@ mod tests {
         assert_eq!(r, json!({"runs": 1}));
         assert_eq!(steps(&s), before + 2);
         assert_eq!(family(&s), "Source Serif 4");
+    }
+
+    #[test]
+    fn find_font_checks_ruby_in_the_composite_font_that_sets_it() {
+        const MIX: &str = "Ruby Inventory Mix";
+        const INSTALLED: &str = "Source Sans 3";
+        const UNASSIGNED: &str = "\u{0378}";
+        for (reading, start, status, glyphs) in
+            [(None, 0, "exact", 0), (Some("ab"), 0, "exact", 0), (Some(UNASSIGNED), 1, "exact", 0), (Some("\u{0378}\u{0378}"), 0, "missing", 1)]
+        {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let font = json!({
+                "name": MIX,
+                "parts": {"kanji": {"font": INSTALLED}},
+                "custom": [{"name": "Reading", "characters": UNASSIGNED, "font": "No Such Ruby Part Family"}]
+            });
+            s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+            let id = s.execute("text.create", &json!({"x": 40, "y": 100, "text": "AB", "size": 40, "font": MIX})).unwrap()["id"].clone();
+            s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 2, "font": INSTALLED})).unwrap();
+            if let Some(reading) = reading {
+                s.execute("type.ruby", &json!({"ids": [id], "text": reading, "start": start, "end": start + 1})).unwrap();
+            }
+            let inventory = s.execute("text.fonts", &json!({})).unwrap();
+            let row = inventory.as_array().unwrap().iter().find(|f| f["family"] == MIX).unwrap();
+            assert_eq!(row["status"], status, "{inventory}");
+            assert_eq!(row["missingGlyphs"], glyphs, "{inventory}");
+            assert_eq!(row["runs"], 1, "{inventory}");
+            assert_eq!(row["objects"], 1, "{inventory}");
+        }
     }
 
     /// The fonts of the symbols' art: Find Font lists them, and Change All replaces them, leaving

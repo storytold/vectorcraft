@@ -776,6 +776,7 @@ fn layout_once(db: &FontDb, t: &TextObject, opts: &LayoutOptions) -> MeasuredLay
     let original = |run: &mut usize| *run = from.get(*run).copied().unwrap_or(*run);
     l.glyphs.iter_mut().chain(l.ruby.iter_mut()).for_each(|g| original(&mut g.run));
     l.inlines.iter_mut().for_each(|i| original(&mut i.run));
+    l.ruby_readings.iter_mut().for_each(|r| original(&mut r.run));
     let mut run_ink: Vec<Option<Rect>> = vec![None; t.runs.len()];
     for (mut run, bounds) in std::mem::take(&mut l.run_ink_bounds).into_iter().enumerate() {
         original(&mut run);

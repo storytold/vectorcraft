@@ -303,7 +303,7 @@ impl Writer<'_> {
                 w.text(n, t, &lay);
             }
             let as_outlines = std::mem::replace(&mut w.outlined_type, outer);
-            w.note_type(n.id, t, &lay, as_outlines, painted);
+            w.note_type(t, &lay, as_outlines, painted);
             w.carried = carried;
             (w.stroke_first, w.exact_type, w.decimals) = saved;
         };
@@ -372,31 +372,19 @@ impl Writer<'_> {
         self.line("</g>");
     }
 
-    /// Note in [`crate::WrittenType`] how `t`, the type of object `id` laid out as `lay`, was written:
-    /// its characters as outlines (`outlined`) or as live text, where the outlines of its glyphs can
-    /// still hold the fills and strokes of the object (`painted`) and strokes that aren't centered
+    /// Note in [`crate::WrittenType`] how `t`, laid out as `lay`, was written: its characters as
+    /// outlines (`outlined`) or as live text, where the outlines of its glyphs can still hold the
+    /// fills and strokes of the object (`painted`) and strokes that aren't centered
     /// ([`Self::aligned_char_strokes`]).
-    fn note_type(&mut self, id: NodeId, t: &TextObject, lay: &vectorcraft_text::TextLayout, outlined: bool, painted: bool) {
-        let drawn: BTreeSet<usize> = lay.glyphs.iter().map(|g| g.run).collect();
-        let written = &mut self.written_type;
+    fn note_type(&mut self, t: &TextObject, lay: &vectorcraft_text::TextLayout, outlined: bool, painted: bool) {
+        let db = FontDb::global();
+        let by_file = &self.carried;
+        let carried = |st: &CharStyle| by_file.iter().any(|(family, style, _)| *family == st.font_family && *style == st.font_style);
         if !outlined {
-            written.live.insert(id);
+            self.written_type.note_live(db, t, &carried);
         }
-        for (i, r) in t.runs.iter().enumerate().filter(|(_, r)| r.inline.is_none()) {
-            let (family, style) = (&r.style.font_family, &r.style.font_style);
-            if self.carried.iter().any(|(f, s, _)| f == family && s == style) {
-                continue;
-            }
-            let fonts = || {
-                let parts = FontDb::global().composite_fonts_for(family, &r.text);
-                parts.unwrap_or_else(|| vec![(family.clone(), style.clone())])
-            };
-            if !outlined {
-                written.live_fonts.extend(fonts());
-            }
-            if (outlined || painted || aligned(&r.style)) && drawn.contains(&i) {
-                written.outlined_fonts.extend(fonts());
-            }
+        if outlined || painted || t.runs.iter().any(|r| aligned(&r.style)) {
+            self.written_type.note_outlined(db, t, lay, &|st| outlined || painted || aligned(st), &carried);
         }
     }
 

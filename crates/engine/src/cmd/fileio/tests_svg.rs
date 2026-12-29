@@ -34,10 +34,14 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
                 }
                 s.execute("symbol.new", &json!({"name": "Sign", "ids": [id]})).unwrap();
             }
-            "effect" | "raster effect" => {
+            "effect" | "raster effect" | "raster shadow" => {
                 let id = create(json!({"x": 40, "y": 200, "text": "Ab", "size": 40, "font": FONT}));
-                let effect = if outlined == "effect" { "warp.arc" } else { "blur.radial" };
-                s.execute("effect.apply", &json!({"id": id, "effect": effect, "item": null})).unwrap();
+                let (effect, params) = match outlined {
+                    "effect" => ("warp.arc", json!({})),
+                    "raster effect" => ("blur.radial", json!({})),
+                    _ => ("stylize.dropShadow", json!({"shade": "darkness", "darkness": 50})),
+                };
+                s.execute("effect.apply", &json!({"id": id, "effect": effect, "params": params, "item": null})).unwrap();
             }
             "inside stroke" => {
                 let id = create(json!({"x": 40, "y": 200, "text": "Ab", "size": 40, "font": LIVE}));
@@ -72,7 +76,7 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
             assert!(!warnings.iter().any(|w| w.contains(MIX)), "PSD: {warnings:?}");
         }
         let (svg, warnings) = super::encode::encode_with_warnings(&doc, "svg", &params).unwrap();
-        if outlined == "raster effect" {
+        if outlined.starts_with("raster") {
             assert!(String::from_utf8(svg).unwrap().contains("<image"));
         }
         assert!(!warnings.iter().any(|w| w.contains(MIX)), "{outlined}: {warnings:?}");
@@ -82,9 +86,112 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
     assert_eq!(warned("none", true, json!({})), 0, "live type names its font");
     assert_eq!(warned("none", true, json!({"embedFonts": true})), 1, "SVG 1.1 names the missing live font when embedding fonts");
     assert_eq!(warned("none", true, json!({"profile": "tiny12", "embedFonts": true})), 0, "SVG Tiny keeps type live without embedding fonts");
-    for outlined in ["vertical", "symbol", "effect", "raster effect", "effect in a symbol", "inside stroke", "clip", "mask", "composite"] {
+    let all = ["vertical", "symbol", "effect", "raster effect", "raster shadow", "effect in a symbol", "inside stroke", "clip", "mask", "composite"];
+    for outlined in all {
         for live in [false, true] {
             assert_eq!(warned(outlined, live, json!({})), 1, "{outlined}, beside live type: {live}");
+        }
+    }
+}
+
+#[test]
+fn svg_attributes_raster_images_to_the_effects_that_make_them() {
+    const LIVE: &str = "No Such Svg Live Filter Family";
+    const RASTER: &str = "No Such Svg Radial Blur Family";
+    for (effect, params, warns_live) in
+        [("blur.gaussian", json!({"radius": 4}), false), ("stylize.dropShadow", json!({"shade": "darkness", "darkness": 50}), true)]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let live = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "Live", "size": 30, "font": LIVE})).unwrap()["id"].clone();
+        let radial = s.execute("text.create", &json!({"x": 40, "y": 160, "text": "Blur", "size": 30, "font": RASTER})).unwrap()["id"].clone();
+        s.execute("effect.apply", &json!({"id": radial, "effect": "blur.radial", "item": null})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"x": 40, "y": 200, "width": 40, "height": 40})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [radial, rect]})).unwrap();
+        let inner = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [live, inner]})).unwrap();
+        let outer = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+        s.execute("effect.apply", &json!({"id": outer, "effect": effect, "params": params, "item": null})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let (svg, warnings) = super::encode::encode_with_warnings(doc, "svg", &json!({"profile": "svg11"})).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        assert!(svg.contains("<text") && svg.contains("<image"), "{effect}");
+        if !warns_live {
+            assert!(svg.contains("<feGaussianBlur"), "{effect}");
+        }
+        assert_eq!(warnings.iter().filter(|w| w.contains(RASTER)).count(), 1, "{effect}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.contains(LIVE)), warns_live, "{effect}: {warnings:?}");
+    }
+}
+
+/// An instance of a symbol that a raster effect or a warp makes other art is checked apart from the
+/// live instances of the same symbol.
+#[test]
+fn an_svg_names_the_missing_font_of_one_outlined_instance_beside_a_live_one() {
+    const FONT: &str = "No Such Svg Symbol Family";
+    for (effect, named) in [(None, 0), (Some("blur.radial"), 1), (Some("warp.arc"), 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let create = json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT});
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        s.execute("symbol.new", &json!({"name": "Sign", "ids": [id]})).unwrap();
+        let placed = s.execute("symbol.place", &json!({"name": "Sign", "x": 200, "y": 300})).unwrap()["id"].as_u64().unwrap();
+        if let Some(effect) = effect {
+            s.execute("effect.apply", &json!({"id": placed, "effect": effect, "item": null})).unwrap();
+        }
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: {effect:?} leaves the other instance live");
+        assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), named, "{effect:?}: {warnings:?}");
+    }
+}
+
+/// A symbol whose art holds plain and warped type in one missing font is written with the plain type
+/// live, and the warped type still names the font. Moved type stays live and names none.
+#[test]
+fn an_svg_names_the_missing_font_of_warped_type_beside_live_type_in_one_symbol() {
+    const FONT: &str = "No Such Svg Mixed Symbol Family";
+    for (effect, params, named) in [("warp.arc", json!({}), 1), ("distort.transform", json!({"moveH": 20}), 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut create = |y: u32| {
+            let create = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": FONT});
+            s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap()
+        };
+        let ids = [create(60), create(160)];
+        s.execute("effect.apply", &json!({"id": ids[1], "effect": effect, "params": params, "item": null})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Sign", "ids": ids})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: {effect} leaves the plain type live");
+        assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), named, "{effect}: {warnings:?}");
+    }
+}
+
+/// The parts of a composite font count where the file draws them: a Ruby reading can be the only
+/// type in its part, and characters that don't fit their frame draw nothing.
+#[test]
+fn an_svg_names_the_missing_part_of_a_reading_but_not_of_overset_type() {
+    const FONT: &str = "No Such Reading Family";
+    const MIX: &str = "Svg Reading Mix";
+    for (ruby, small, named) in [(false, false, 0), (true, false, 1), (false, true, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let font = json!({"name": MIX, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": FONT}}});
+        s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+        let mut create = json!({"x": 40, "y": 60, "text": "漢字", "size": 40, "font": MIX});
+        if small {
+            create["text"] = json!("漢字Ab");
+            create["area"] = json!({"width": 50, "height": 60});
+        }
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        if ruby {
+            s.execute("type.ruby", &json!({"ids": [id], "text": "ab", "start": 0, "end": 3})).unwrap();
+        }
+        let doc = s.doc().unwrap().doc.clone();
+        let used = crate::cmd::fonts::used_fonts(&doc).into_iter().any(|(family, ..)| family == FONT);
+        assert_eq!(used, ruby || small, "the fonts of the whole type, ruby {ruby}, overset {small}");
+        for format in ["svg", "psd"] {
+            let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &json!({})).unwrap();
+            assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), named, "{format}, ruby {ruby}, overset {small}: {warnings:?}");
         }
     }
 }

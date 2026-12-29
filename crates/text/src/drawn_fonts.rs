@@ -1,0 +1,170 @@
+//! The fonts that laid out type is drawn in, and how the files of an export hold that type.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use unicode_segmentation::UnicodeSegmentation;
+use vectorcraft_doc::{CharStyle, RubySpan, TextKind, TextObject, TextRun};
+
+use crate::{FontDb, TextLayout};
+
+/// A font as type names it: a family and a style.
+pub type FontName = (String, String);
+
+impl FontDb {
+    /// Whether layout sets run `r` in the parts of a composite font.
+    fn sets_in_parts(&self, r: &TextRun) -> bool {
+        r.inline.is_none() && r.style.file_font_id.is_none() && self.composite_font(&r.style.font_family).is_some()
+    }
+
+    /// Whether some of the Ruby readings of `t` can be set in parts of a composite font that their
+    /// base text doesn't use.
+    pub fn has_composite_ruby(&self, t: &TextObject) -> bool {
+        !t.ruby.is_empty() && t.runs.iter().any(|r| self.sets_in_parts(r))
+    }
+
+    /// The fonts of the parts that the Ruby readings of `t` over type in a composite font fall in. The
+    /// part of a reading on each line takes the font of its first base character there. A reading that
+    /// isn't laid out, as when its base text doesn't fit, counts whole in the font of its first base
+    /// character. Type on a path draws no readings.
+    pub fn composite_ruby_fonts(&self, t: &TextObject) -> BTreeSet<FontName> {
+        let mut fonts = BTreeSet::new();
+        self.for_each_composite_ruby(t, |run, reading| {
+            fonts.extend(self.composite_fonts_for(&run.style.font_family, reading).unwrap_or_default());
+        });
+        fonts
+    }
+
+    /// Visit each composite Ruby reading with the run that sets it.
+    pub fn for_each_composite_ruby(&self, t: &TextObject, mut visit: impl FnMut(&TextRun, &str)) {
+        if matches!(t.kind, TextKind::OnPath { .. }) || !self.has_composite_ruby(t) {
+            return;
+        }
+        let lay = crate::layout(self, t);
+        for reading in &lay.ruby_readings {
+            if let Some(r) = t.runs.get(reading.run).filter(|r| self.sets_in_parts(r)) {
+                visit(r, &reading.text);
+            }
+        }
+        if !lay.overflow && !lay.ruby_omitted {
+            return;
+        }
+        // Where each run ends, so that long text with many readings does not walk its runs for each one.
+        let mut end = 0;
+        let mut ends = Vec::with_capacity(t.runs.len());
+        for r in &t.runs {
+            end += r.text.len();
+            ends.push(end);
+        }
+        let placed: HashSet<(usize, usize)> = lay.ruby_readings.iter().map(|r| (r.base.start, r.base.end)).collect();
+        let left = |s: &&RubySpan| s.start < s.end && !s.text.trim().is_empty() && !placed.contains(&(s.start, s.end));
+        for span in t.ruby.iter().filter(left) {
+            if let Some(r) = t.runs.get(ends.partition_point(|end| *end <= span.start)).filter(|r| self.sets_in_parts(r)) {
+                visit(r, span.text.trim());
+            }
+        }
+    }
+
+    /// The fonts that the glyphs of each run of `t` are drawn in, for `t` laid out as `lay`: the
+    /// run's own font, or in a composite font those of the parts that the characters with glyphs and the
+    /// Ruby readings over them fall in. A list marker takes the part of its paragraph's first
+    /// character. A run without glyphs, such as an inline graphic, text that doesn't fit or text off
+    /// the ends of its path, has none.
+    pub fn drawn_fonts(&self, t: &TextObject, lay: &TextLayout) -> Vec<BTreeSet<FontName>> {
+        let mut spans: Vec<Vec<(usize, usize)>> = vec![vec![]; t.runs.len()];
+        for g in lay.glyphs.iter().filter(|g| !g.off_path) {
+            if let Some(run) = spans.get_mut(g.run) {
+                run.push((g.byte, g.byte.saturating_add(g.len.max(1))));
+            }
+        }
+        let mut readings: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        for reading in &lay.ruby_readings {
+            readings.entry(reading.run).or_default().push(&reading.text);
+        }
+        let mut start = 0;
+        let mut fonts = Vec::with_capacity(t.runs.len());
+        for ((i, r), mut drawn) in t.runs.iter().enumerate().zip(spans) {
+            let at = start;
+            start += r.text.len();
+            if drawn.is_empty() || r.inline.is_some() {
+                fonts.push(BTreeSet::new());
+                continue;
+            }
+            if !self.sets_in_parts(r) {
+                fonts.push(BTreeSet::from([(r.style.font_family.clone(), r.style.font_style.clone())]));
+                continue;
+            }
+            drawn.sort_unstable();
+            let shown = characters_in(&r.text, at, &drawn);
+            let texts = std::iter::once(shown.as_str()).chain(readings.get(&i).into_iter().flatten().copied());
+            let parts = texts.filter(|text| !text.is_empty()).filter_map(|text| self.composite_fonts_for(&r.style.font_family, text));
+            fonts.push(parts.flatten().collect());
+        }
+        fonts
+    }
+}
+
+/// The grapheme clusters of `text`, whose first byte is `at`, that one of `spans` covers a byte of.
+/// `spans` are sorted.
+fn characters_in(text: &str, at: usize, spans: &[(usize, usize)]) -> String {
+    let mut next = 0;
+    let mut reach = 0;
+    let mut shown = String::new();
+    for (i, cluster) in text.grapheme_indices(true) {
+        let (start, end) = (at + i, at + i + cluster.len());
+        while let Some(&(_, to)) = spans.get(next).filter(|(from, _)| *from < end) {
+            reach = reach.max(to);
+            next += 1;
+        }
+        if reach > start {
+            shown.push_str(cluster);
+        }
+    }
+    shown
+}
+
+/// Which type an export keeps as text and which it writes as outlines. A composite font counts as
+/// those of its parts that the type uses, and a font that only the document carries doesn't count.
+/// Type used as a clipping path is excluded from this report. Its outlines shape the clipping region.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrittenType {
+    /// The fonts of all runs of the type objects whose characters are live text, including runs that
+    /// don't fit. Fills and strokes beside those characters can be outlines.
+    pub live_fonts: BTreeSet<FontName>,
+    /// The fonts of the glyphs written as outlines, those that fills and strokes beside live text
+    /// paint included.
+    pub outlined_fonts: BTreeSet<FontName>,
+}
+
+impl WrittenType {
+    /// Add the type of `other`, another file of the same document.
+    pub fn add(&mut self, other: Self) {
+        self.live_fonts.extend(other.live_fonts);
+        self.outlined_fonts.extend(other.outlined_fonts);
+    }
+
+    /// Note that the characters of `t` are live text. `carried`: whether only the document carries the
+    /// font of a style.
+    pub fn note_live(&mut self, db: &FontDb, t: &TextObject, carried: &dyn Fn(&CharStyle) -> bool) {
+        for r in t.runs.iter().filter(|r| r.inline.is_none() && !carried(&r.style)) {
+            let own = || vec![(r.style.font_family.clone(), r.style.font_style.clone())];
+            self.live_fonts.extend(db.composite_fonts_for(&r.style.font_family, &r.text).unwrap_or_else(own));
+        }
+    }
+
+    /// Note that the glyphs of `t`, laid out as `lay`, are outlines in the runs whose style `outlined`
+    /// holds for. `carried` is as in [`Self::note_live`].
+    pub fn note_outlined(
+        &mut self,
+        db: &FontDb,
+        t: &TextObject,
+        lay: &TextLayout,
+        outlined: &dyn Fn(&CharStyle) -> bool,
+        carried: &dyn Fn(&CharStyle) -> bool,
+    ) {
+        for (r, fonts) in t.runs.iter().zip(db.drawn_fonts(t, lay)) {
+            if outlined(&r.style) && !carried(&r.style) {
+                self.outlined_fonts.extend(fonts);
+            }
+        }
+    }
+}

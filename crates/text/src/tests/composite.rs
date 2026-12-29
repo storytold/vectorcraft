@@ -1,7 +1,8 @@
 //! Composite fonts: each class of character set in its part's font.
 
 use crate::*;
-use vectorcraft_doc::{CharStyle, CompositeFont, TextRun};
+use craft_geom::PathData;
+use vectorcraft_doc::{CharStyle, CompositeFont, TextKind, TextRun};
 
 /// Base (Kanji) Source Sans 3; Roman in JetBrains Mono at half size, raised by a tenth of the size;
 /// Numerals in Inter, scaled to 80% across; Kana scaled to 50% up from the center.
@@ -500,4 +501,81 @@ fn composite_fonts_resolve_to_their_base_and_list_first() {
     assert!(!db.remove_composite_font("Zeta Mixed"));
     assert!(!db.menu_family_list().iter().any(|f| f == "Zeta Mixed"));
     assert!(!db.has_family("Zeta Mixed"));
+}
+
+/// The families that `t` draws each run in, in name order.
+fn drawn_families(db: &FontDb, t: &TextObject) -> Vec<Vec<String>> {
+    let fonts = db.drawn_fonts(t, &layout(db, t));
+    fonts.into_iter().map(|run| run.into_iter().map(|(family, _)| family).collect()).collect()
+}
+
+/// Laid out type in a composite font counts only the parts of the characters it draws: those past
+/// the frame don't count, and the readings and list markers do.
+#[test]
+fn drawn_fonts_are_those_of_the_characters_ruby_and_markers_with_glyphs() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Drawn"));
+    let mut t = TextObject::point(Point::ZERO, "漢字12", style("Drawn", 20.0));
+    assert_eq!(drawn_families(&db, &t), [["Inter", "Source Sans 3"]]);
+    let frame = Rect::new(0.0, 0.0, 24.0, 30.0);
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    let lay = layout(&db, &t);
+    assert!(!lay.glyphs.is_empty() && lay.glyphs.iter().all(|g| g.byte < 6), "CONTROL: the numerals don't fit");
+    assert_eq!(drawn_families(&db, &t), [["Source Sans 3"]]);
+
+    // A run in a font of its own that doesn't fit draws nothing.
+    t.runs.push(TextRun::new("A", style("Inter", 20.0)));
+    assert_eq!(drawn_families(&db, &t), [vec!["Source Sans 3".to_string()], vec![]]);
+
+    let mut ruby = TextObject::point(Point::ZERO, "漢字", style("Drawn", 20.0));
+    ruby.runs.push(TextRun::new("1", style("Drawn", 20.0)));
+    ruby.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "ab")];
+    assert!(db.has_composite_ruby(&ruby));
+    assert_eq!(drawn_families(&db, &ruby), [vec!["JetBrains Mono", "Source Sans 3"], vec!["Inter"]]);
+    let readings: Vec<String> = db.composite_ruby_fonts(&ruby).into_iter().map(|(family, _)| family).collect();
+    assert_eq!(readings, ["JetBrains Mono"]);
+    ruby.runs[0].style.font_family = "Inter".into();
+    assert!(db.composite_ruby_fonts(&ruby).is_empty(), "a reading over type in a plain font uses that font");
+
+    let mut listed = TextObject::point(Point::ZERO, "漢", style("Drawn", 20.0));
+    listed.para.list = Some(vectorcraft_doc::text::ParaList::numbered(vectorcraft_doc::text::NumberStyle::Arabic));
+    let lay = layout(&db, &listed);
+    let marker = lay.glyphs[lay.markers.first().expect("a list marker").glyphs.start].font_id;
+    assert_eq!(marker, face_id(&db, "Source Sans 3"), "CONTROL: the marker takes the part of the first character");
+    assert_eq!(drawn_families(&db, &listed), [["Source Sans 3"]]);
+}
+
+/// A reading over a base on two lines is split between them, and each piece is set in the font of its
+/// own line's base text.
+#[test]
+fn drawn_fonts_split_a_reading_between_the_lines_of_its_base() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Split"));
+    let mut t = TextObject::point(Point::ZERO, "漢", style("Split", 20.0));
+    t.runs.push(TextRun::new("字", style("Source Sans 3", 20.0)));
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 24.0, 200.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 6, "a1")];
+    let lay = layout(&db, &t);
+    let parts: Vec<(usize, &str)> = lay.ruby_readings.iter().map(|r| (r.run, r.text.as_str())).collect();
+    assert_eq!(parts, [(0, "a"), (1, "1")]);
+    assert_eq!(drawn_families(&db, &t), [vec!["JetBrains Mono", "Source Sans 3"], vec!["Source Sans 3"]]);
+    let readings = |t: &TextObject| -> Vec<String> { db.composite_ruby_fonts(t).into_iter().map(|(family, _)| family).collect() };
+    assert_eq!(readings(&t), ["JetBrains Mono"]);
+    // Text after the base that doesn't fit leaves the parts of a reading that does as they are.
+    let mut longer = t.clone();
+    longer.runs.push(TextRun::new("漢".repeat(20), style("Source Sans 3", 20.0)));
+    assert!(layout(&db, &longer).overflow, "CONTROL: the text after the base doesn't fit");
+    assert_eq!(readings(&longer), ["JetBrains Mono"]);
+    // The composite font on the second line sets only the numeral.
+    t.runs[0].style.font_family = "Source Sans 3".into();
+    t.runs[1].style.font_family = "Split".into();
+    assert_eq!(readings(&t), ["Inter"]);
+    // The line of the base doesn't fit: the whole reading counts in the font of its first base character.
+    t.ruby[0].start = 3;
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 24.0, 30.0).to_path(0.1)) };
+    let lay = layout(&db, &t);
+    assert!(lay.overflow && lay.ruby_readings.is_empty(), "CONTROL: only the first line fits");
+    assert_eq!(readings(&t), ["Inter", "JetBrains Mono"]);
 }
