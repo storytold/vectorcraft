@@ -10590,6 +10590,7 @@ fn a_placed_gradient_of_a_paragraph_style_on_labels_follows_the_style() {
     let before = spec(&s, id).label_styles.values.map_or(Paint::solid(vectorcraft_color::Color::BLACK), |st| st.fill);
     apply(&mut s, "Fade");
     assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    assert!(fitted(&drawn(&s)), "the label before the graph is drawn again: {:?}", drawn(&s));
     redraw(&mut s, 4);
     assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
     apply(&mut s, "Plain");
@@ -10611,6 +10612,27 @@ fn a_placed_gradient_of_a_paragraph_style_on_labels_follows_the_style() {
     let picks = json!({"appearance": false, "character": false, "paragraph": true});
     s.execute("appearance.copyFrom", &json!({"source": source.0, "ids": [label.0], "apply": picks})).unwrap();
     assert_eq!(drawn(&s), before, "the drawn label follows the picked style");
+
+    // One paragraph of a label of two takes the style and leaves it again.
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ|1,4,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let label = text_id(&s, id, "Axes", "Q\n1");
+    let second = |s: &Session| {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        t.runs.last().unwrap().style.fill.clone()
+    };
+    let own = second(&s);
+    for (name, gradient) in [("Fade", true), ("Plain", false)] {
+        s.execute("paraStyle.apply", &json!({"name": name, "id": label.0, "start": 2, "end": 3})).unwrap();
+        assert_eq!(fitted(&second(&s)), gradient, "{name}: {:?}", second(&s));
+    }
+    assert_eq!(second(&s), own, "the second paragraph follows Plain");
+
+    // The style's gradient fits the label as a fill although the stroke holds the placed gradient.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(label).unwrap().kind else { panic!("not text") };
+    t.runs.iter_mut().for_each(|r| r.style.stroke = fill.clone());
+    s.execute("paraStyle.apply", &json!({"name": "Fade", "id": label.0, "start": 2, "end": 3})).unwrap();
+    assert!(fitted(&second(&s)), "{:?}", second(&s));
 }
 
 #[test]

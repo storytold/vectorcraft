@@ -655,7 +655,7 @@ fn restyle_chars(t: &mut TextObject, changes: &mut TypeChanges, clear: bool, mov
 /// Give the characters of the paragraphs `paras` of `t` what paragraph style `to` sets where they
 /// follow the style they are in ([`TypeChanges::follow`]), before those paragraphs are put in `to`.
 /// For a graph label, `label` supplies the document styles used to temporarily place its gradients
-/// as the first paragraph's style places them.
+/// as each paragraph's style places them.
 /// Returns the first character that got another leading.
 pub(crate) fn follow_paragraph_style(
     t: &mut TextObject,
@@ -670,12 +670,7 @@ pub(crate) fn follow_paragraph_style(
     let moves: Vec<Option<StyleMove>> =
         para_names(t).into_iter().enumerate().map(|(i, from)| paras.contains(&i).then(|| (from, to.clone()))).collect();
     let mut follow = |t: &mut TextObject| restyle_chars(t, changes, false, &moves).1;
-    if let Some(styles) = label {
-        let para = t.para_at(0).style_name.clone();
-        with_label_gradients_placed(styles, para.as_deref(), t, follow)
-    } else {
-        follow(t)
-    }
+    if let Some(styles) = label { with_label_gradients_placed(styles, &para_names(t), t, follow) } else { follow(t) }
 }
 
 /// The style name of each paragraph of `t`.
@@ -972,18 +967,11 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         // The labels of a graph follow when it is drawn again too.
         if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
             super::graph::update_kept_labels(g, mode, &mut |t| {
-                let (kept, para) = (t.first_style(), t.para.style_name.clone());
-                with_label_gradients_placed(&was, para.as_deref(), t, &mut update);
-                t.runs.iter_mut().for_each(|r| without_new_placement(&mut r.style, &kept));
+                with_label_gradients_placed(&was, &para_names(t), t, &mut update);
             });
         }
         if let NodeKind::Text(t) = &mut n.kind {
-            let updated = if labels.contains(&n.id) {
-                let para = t.para_at(0).style_name.clone();
-                with_label_gradients_placed(&was, para.as_deref(), t, &mut update)
-            } else {
-                update(t)
-            };
+            let updated = if labels.contains(&n.id) { with_label_gradients_placed(&was, &para_names(t), t, &mut update) } else { update(t) };
             // With Block on, a leading the new definition gives goes to the frame's line gap.
             match updated {
                 (true, Some(at)) => super::typecmd::refresh_with_given_leading(t, at),
@@ -1652,6 +1640,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         let mut ends: HashMap<NodeId, (bool, bool)> = HashMap::new();
         for id in &ids {
             let Some(t) = text_mut(d, *id) else { continue };
+            let label_runs = labels.contains_key(id).then(|| t.runs.clone());
             // The first character given the style's leading.
             let mut leading_at = None;
             match kind {
@@ -1700,7 +1689,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                         _ => 0..v.len(),
                     };
                     ends.insert(*id, (span.start == 0, span.end >= v.len()));
-                    let first_para = v.first().and_then(|st| st.style_name.clone());
+                    let names = para_names(t);
                     let mut moves: Vec<Option<StyleMove>> = vec![None; v.len()];
                     for (st, to) in v.iter_mut().zip(&mut moves).take(span.end).skip(span.start) {
                         *to = Some((st.style_name.clone(), style_name.clone()));
@@ -1710,9 +1699,11 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                     // The characters follow, keeping their own styles and, without
                     // `clearOverrides`, their overrides.
                     let mut follow = |t: &mut TextObject| restyle_chars(t, &mut changes, clear, &moves).1;
-                    leading_at =
-                        if labels.contains_key(id) { with_label_gradients_placed(&styles, first_para.as_deref(), t, follow) } else { follow(t) };
+                    leading_at = if labels.contains_key(id) { with_label_gradients_placed(&styles, &names, t, follow) } else { follow(t) };
                 }
+            }
+            if let Some(before) = label_runs {
+                fit_new_gradients(t, &before);
             }
             // With Block on, a leading the style sets goes to the frame's line gap.
             match leading_at {
@@ -1811,30 +1802,32 @@ fn graph_labels(d: &Document) -> HashSet<NodeId> {
 }
 
 /// Run `change`, which gives the characters of `t` another style, on graph label `t` with its gradients placed as
-/// `styles` place them in paragraph style `para` ([`with_style_placement`]): a graph draws its labels with gradients
-/// that have no placement. A gradient that `change` leaves alone loses that placement again.
-pub(crate) fn with_label_gradients_placed<R>(
-    styles: &TypeStyles,
-    para: Option<&str>,
-    t: &mut TextObject,
-    change: impl FnOnce(&mut TextObject) -> R,
-) -> R {
-    let own = t.first_style();
-    let placed = with_style_placement(styles, para, &own);
-    // A generated label is one run.
-    if t.runs.len() != 1 || placed == own {
-        return change(t);
-    }
-    t.runs.iter_mut().for_each(|r| r.style.clone_from(&placed));
+/// `styles` place them in the paragraph styles `paras`, by paragraph ([`with_style_placement`]): a graph draws its labels
+/// with gradients that have no placement. The gradients that `change` sets lose their placement ([`fit_new_gradients`]).
+fn with_label_gradients_placed<R>(styles: &TypeStyles, paras: &[Option<String>], t: &mut TextObject, change: impl FnOnce(&mut TextObject) -> R) -> R {
+    let before = t.runs.clone();
+    restyle_paragraphs(
+        &mut t.runs,
+        0,
+        usize::MAX,
+        |i| paras.get(i).and_then(Option::as_deref),
+        |_, para, cur| Some(with_style_placement(styles, *para, cur)),
+    );
     let out = change(t);
-    for r in &mut t.runs {
-        for (now, placed, own) in [(&mut r.style.fill, &placed.fill, &own.fill), (&mut r.style.stroke, &placed.stroke, &own.stroke)] {
-            if now == placed {
-                now.clone_from(own);
-            }
-        }
-    }
+    fit_new_gradients(t, &before);
     out
+}
+
+/// Take the placement off the fill and stroke gradients on the characters of graph label `t` that differ from those the
+/// same characters have in `before`, its runs before an edit of their styles, so that they fit the label as they do when
+/// the graph is drawn again.
+fn fit_new_gradients(t: &mut TextObject, before: &[vectorcraft_doc::TextRun]) {
+    let mut at = 0;
+    for run in before {
+        let end = at + run.text.len();
+        vectorcraft_text::edit::restyle_range(&mut t.runs, at, end, |st| without_new_placement(st, &run.style));
+        at = end;
+    }
 }
 
 /// Take the placement off the gradients of `st` that differ from those of `kept`, the style a graph keeps for its
