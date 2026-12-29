@@ -719,8 +719,9 @@ fn stroked_square(id: u64, filled: bool) -> Node {
     n
 }
 
-/// Outline Stroke keeps the stroke of a path with a fill under a 3D effect that builds solids, and a brushed stroke
-/// under any 3D effect. It outlines the stroke of a path without a fill, of one under Rotate, and of other selected paths.
+/// Outline Stroke keeps the stroke of a path with a fill under a 3D effect that builds solids, a brushed stroke and a
+/// stroke with a geometry effect of its own under any 3D effect, and any stroke under Revolve. It outlines the stroke of
+/// a path without a fill under Extrude & Bevel, of one under Rotate, and of other selected paths.
 #[test]
 fn outline_stroke_keeps_the_strokes_that_faces_are_built_from() {
     const COMMAND: &str = "object.path.outlineStroke";
@@ -730,6 +731,10 @@ fn outline_stroke_keeps_the_strokes_that_faces_are_built_from() {
     let mut brushed = stroked_square(100, false);
     brushed.appearance.stroke_mut().unwrap().brush = Some("10 pt. Oval".into());
     stays_for_the_faces(&mut in_3d_group(brushed, "threeD.rotate"), COMMAND, json!({}), "a brushed stroke");
+    let mut moved = stroked_square(100, false);
+    moved.appearance.stroke_mut().unwrap().effects.push(effect("distort.transform", json!({"moveH": 20})));
+    stays_for_the_faces(&mut in_3d_group(moved, "threeD.rotate"), COMMAND, json!({}), "a stroke with an effect of its own");
+    stays_for_the_faces(&mut in_3d_group(stroked_square(100, false), "threeD.revolve"), COMMAND, json!({}), "a turned path without a fill");
 
     for (filled, id) in [(false, "threeD.extrude"), (true, "threeD.rotate")] {
         let mut s = in_3d_group(stroked_square(100, filled), id);
@@ -756,7 +761,10 @@ fn outline_stroke_keeps_the_strokes_that_faces_are_built_from() {
 fn expand_info_leaves_out_what_3d_faces_keep() {
     let ramp = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
     let mut graded = stroked_square(100, true);
-    graded.appearance.set_fill(ramp);
+    graded.appearance.set_fill(ramp.clone());
+    let mut moved = Node::clone(&square(100, 60.0, 60.0));
+    moved.appearance = Appearance::basic(ramp, Paint::None, 0.0).into();
+    moved.appearance.fill_mut().unwrap().effects.push(effect("distort.transform", json!({"moveH": 20})));
     // Type in one color, which is outlined in a group without effects. The faces leave out the group's own stroke.
     let of_type = || painted_group(100, vec![Arc::new(type_of_two_runs(101, Color::rgb8(255, 0, 0)))]);
     let mut held = of_type();
@@ -769,6 +777,8 @@ fn expand_info_leaves_out_what_3d_faces_keep() {
         ("a stroke alone", stroked_square(100, false), "threeD.extrude", [false, false, true, false]),
         ("a gradient and a stroke", graded.clone(), "threeD.extrude", [false; 4]),
         ("a gradient and a stroke, turned", graded, "threeD.rotate", [false, true, true, true]),
+        ("a gradient with an effect of its own", moved, "threeD.rotate", [false; 4]),
+        ("a stroke alone, revolved", stroked_square(100, false), "threeD.revolve", [false; 4]),
         ("type in two colors", type_of_two_runs(100, Color::BLACK), "threeD.rotate", [false; 4]),
     ];
     for (what, n, id, expected) in cases {

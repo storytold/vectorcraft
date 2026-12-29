@@ -8894,4 +8894,12 @@ fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
     for (what, runs, more) in cases {
         assert_eq!(paints_type_in_more_than_one_look(&of(runs)), more, "{what}");
     }
+
+    let mut framed = of(vec![letters()]);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 70.0)) };
+    assert!(!paints_type_in_more_than_one_look(&framed), "a frame without paint");
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(0, 128, 0)), Paint::None, 0.0)));
+    assert!(paints_type_in_more_than_one_look(&framed), "a painted frame");
 }

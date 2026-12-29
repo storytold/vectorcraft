@@ -43,10 +43,11 @@ impl KeptFaces {
         self.around.hold(d, id, false, || true)
     }
 
-    /// Is there a 3D effect around object `id` of `d` that builds faces, and is there one that builds solids?
-    /// The same art in the place of two objects with the same answers keeps the same paths and type.
-    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> [bool; 2] {
-        [false, true].map(|solids| self.around.hold(d, id, solids, || true))
+    /// Is there a 3D effect around object `id` of `d` that builds faces, is there one that builds solids, and is
+    /// there a Revolve? The same art in the place of two objects with the same answers keeps the same paths and type.
+    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> [bool; 3] {
+        let kinds: [fn(&str) -> bool; 3] = [effects::is_three_d, effects::is_solid_effect, effects::is_revolve];
+        kinds.map(|counts| self.around.hold_by(d, id, counts, || true))
     }
 
     /// Does path `l` have more than one fill or stroke that paints, and a 3D effect around object `at` that builds
@@ -58,16 +59,25 @@ impl KeptFaces {
         self.note(l, splits)
     }
 
-    /// Does path `l` keep its strokes: because of [`Self::splits_solid`], or because the 3D effect draws a brushed
-    /// stroke of it as a plain one? The outlines of that stroke are the art of its brush. `false` for a path
-    /// without strokes to outline.
+    /// Does path `l` keep its fills: because of [`Self::splits_solid`], or because a fill has geometry effects of its
+    /// own? The faces leave those out, and expanding the fill applies them. `at` as for [`Self::splits_solid`].
+    pub(super) fn keeps_fills(&mut self, d: &Document, l: &Node, at: NodeId) -> bool {
+        let moved = !only_shapes(d, l) && self.around.hold(d, at, false, || reshapes_paint(l, |i| matches!(i, AppearanceItem::Fill(_))));
+        self.note(l, moved) || self.splits_solid(d, l, at)
+    }
+
+    /// Does path `l` keep its strokes? It does because of [`Self::splits_solid`], and where the 3D effect draws a
+    /// brushed stroke of it as a plain one, as the outlines of that stroke are the art of its brush. It does where a
+    /// stroke has geometry effects of its own, which the faces leave out and the outlines have. Revolve turns the
+    /// path of a stroke, and would turn the outlines of the stroke. `false` for a path without strokes to outline.
     pub(super) fn keeps_strokes(&mut self, d: &Document, l: &Node, at: NodeId) -> bool {
         let stroked = l.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
         if !stroked {
             return false;
         }
-        let hides_brush = !only_shapes(d, l) && self.around.hold(d, at, false, || effects::paints_with_a_brush(l));
-        self.note(l, hides_brush) || self.splits_solid(d, l, at)
+        let other_shape = || effects::paints_with_a_brush(l) || reshapes_paint(l, |i| matches!(i, AppearanceItem::Stroke(_)));
+        let keeps = !only_shapes(d, l) && (self.around.hold(d, at, false, other_shape) || self.around.hold_by(d, at, effects::is_revolve, || true));
+        self.note(l, keeps) || self.splits_solid(d, l, at)
     }
 
     /// Does type `n` stay type? It does where its outlines would give a 3D effect around object `at` more fills and
@@ -95,6 +105,11 @@ impl KeptFaces {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Has one of the fills and strokes of `l` that `picked` picks and that draw a geometry effect of its own?
+fn reshapes_paint(l: &Node, picked: fn(&AppearanceItem) -> bool) -> bool {
+    l.appearance.items.iter().any(|i| picked(i) && effects::draws_effects(l, i) && effects::has_geometry(i.effects()))
 }
 
 /// What Expand leaves as it is in the selection to keep the faces of the 3D effects around it.
@@ -173,7 +188,7 @@ impl Unexpanded {
             self.strokes.insert(l.id);
         }
         // The fills of a compound shape expand once its strokes are outlined, which makes it a path.
-        if faces.splits_solid(d, l, at) || (strokes && l.is_compound_shape()) {
+        if faces.keeps_fills(d, l, at) || (strokes && l.is_compound_shape()) {
             self.fills.insert(l.id);
         }
     }

@@ -1415,12 +1415,12 @@ impl FillEffects {
     }
 
     /// Does path `l` keep its fills because Expand Appearance left it to keep 3D faces, because it is in a
-    /// compound shape ([`only_shapes`]), or because its fill would get a solid of its own
-    /// ([`KeptFaces::splits_solid`])? `own_fill` tells whether it has a fill to expand.
+    /// compound shape ([`only_shapes`]), or because the art of its fill would change the faces
+    /// ([`KeptFaces::keeps_fills`])? `own_fill` tells whether it has a fill to expand.
     fn stays(&mut self, d: &Document, l: &Node, own_fill: bool) -> bool {
         self.objects.held.contains(&l.id)
             || ((own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l))
-            || (own_fill && self.faces.splits_solid(d, l, l.id))
+            || (own_fill && self.faces.keeps_fills(d, l, l.id))
     }
 
     /// Does type `n` stay type? It does in an object that Expand Appearance left to keep 3D faces, and where
