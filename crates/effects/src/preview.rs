@@ -381,6 +381,28 @@ pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
     Drawn::new(symbols).bounds_in(n, a)
 }
 
+/// The box, in the frame `a` maps document coordinates to, of what the raster effects in `n` (its own,
+/// those of its fills and strokes and those of the objects in it) paint, with the paint they are made
+/// from. A shadow counts on the side where it falls, and a blur as far as the renderer draws it. Strokes
+/// count by their weights in the document, without brushes. `None` when no raster effect in `n` paints.
+pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
+    let drawn = Drawn { blurs: BlurReach::Drawn, ..Drawn::new(symbols) };
+    let measured = |frame: Affine| {
+        let measure = |c: &Node| drawn.bounds_in(c, frame);
+        drawn.apart(|| drawn.paint(n, frame, &mut || measure(n), &measure, false)).filter(|p| p.raster)?.bounds
+    };
+    let [p, q, s, t, ..] = a.as_coeffs();
+    let along_axes = (q == 0.0 && s == 0.0) || (p == 0.0 && t == 0.0);
+    if along_axes {
+        return measured(Affine::IDENTITY).map(|b| a.transform_rect_bbox(b));
+    }
+    // Strokes keep their weights in any frame. Along each axis of this one, a distance in the document
+    // to every side spans as much as in the document ([`grown_in`]).
+    let (across, down) = (p.hypot(s), q.hypot(t));
+    let frame = Affine::scale_non_uniform(1.0 / across, 1.0 / down) * a;
+    measured(frame).map(|b| Affine::scale_non_uniform(across, down).transform_rect_bbox(b))
+}
+
 /// `n` as plain art with the geometry effects in it applied, at every depth, symbol instances
 /// measured by `symbols`, for clicks and marquees. Raster effects stay on the art. A group, layer or
 /// intertwine without a clip is rebuilt with the drawn art of each member that has one. A clip group
@@ -990,7 +1012,7 @@ impl RasterBounds {
     /// grid at `ppi`: on white over the whole [`Self::extent`], else over the paint. With Create
     /// Clipping Mask it paints only inside `clip`. Empty paint stays empty through an effect that
     /// paints only where its input has pixels.
-    fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64) -> Self {
+    fn spread(self, fx: &RasterFx, clip: Option<Self>, a: Affine, ppi: f64, blurs: BlurReach) -> Self {
         let empty = self.empty && needs_paint(fx);
         let extent = self.grown_extent(fx, ppi);
         if let RasterFx::Rasterize(z) = fx {
@@ -1025,7 +1047,8 @@ impl RasterBounds {
             };
             return Self { frame, page: self.page.map(|_| whole), extent, empty };
         }
-        Self { frame: spread_in(fx, self.frame, a), page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY)), extent, empty }
+        let blurred = |blur| blurs.of(fx, blur, 72.0 / ppi);
+        Self { frame: spread_in(fx, self.frame, a, blurred), page: self.page.map(|p| spread_in(fx, p, Affine::IDENTITY, blurred)), extent, empty }
     }
 
     /// [`Self::extent`] after `fx`.
@@ -1036,14 +1059,14 @@ impl RasterBounds {
 
 /// The paint of one raster stack: each effect spreads what the effects before it paint. Rasterize can
 /// clip that to the original outline, or to the image of an earlier Rasterize on white without a
-/// clipping mask.
-fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64) -> RasterBounds {
+/// clipping mask. `blurs` says how far the blurs in it reach.
+fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64, blurs: BlurReach) -> RasterBounds {
     let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
         if fx.is_below() && !reaches(fx) {
             // It paints nothing, and still gives the next ones more room.
             return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
-        let next = s.spread(fx, clip, a, ppi);
+        let next = s.spread(fx, clip, a, ppi, blurs);
         let image_clips = matches!(fx, RasterFx::Rasterize(z) if z.white && !z.clipping_mask);
         (next, if image_clips { Some(next) } else { clip })
     };
@@ -1057,16 +1080,37 @@ fn grown_in(r: Rect, d: f64, a: Affine) -> Rect {
     r.inflate(d * p.hypot(s), d * q.hypot(t))
 }
 
-/// The reach of a raster effect in the measurement frame. Rasterize is handled by
-/// [`RasterBounds::spread`].
-fn spread_in(fx: &RasterFx, r: Rect, a: Affine) -> Rect {
+/// How far the blur of a shadow, glow or Gaussian Blur counts past what it blurs.
+#[derive(Clone, Copy)]
+enum BlurReach {
+    /// As far as its size, where little of it is left: Use Preview Bounds.
+    Preview,
+    /// As far as the renderer draws it ([`RasterFx::outset`]), with the growth of an Outer Glow's
+    /// silhouette ([`RasterFx::silhouette_growth`]).
+    Drawn,
+}
+
+impl BlurReach {
+    /// The reach in points of a blur of size `blur` that `fx` draws, with lines of the document's raster
+    /// grid `line` apart.
+    fn of(self, fx: &RasterFx, blur: f64, line: f64) -> f64 {
+        match self {
+            BlurReach::Preview => blur,
+            BlurReach::Drawn => 1.5 * blur + fx.silhouette_growth(line),
+        }
+    }
+}
+
+/// The reach of a raster effect in the measurement frame. `blurred` gives how far a blur of a size
+/// reaches ([`BlurReach::of`]). Rasterize is handled by [`RasterBounds::spread`].
+fn spread_in(fx: &RasterFx, r: Rect, a: Affine, blurred: impl Fn(f64) -> f64) -> Rect {
     let [p, q, s, t, _, _] = a.as_coeffs();
     let linear = [p, q, s, t] == [1.0, 0.0, 0.0, 1.0];
     let grow = |r: Rect, d: f64| grown_in(r, d, a);
     match fx {
-        RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), *blur)),
-        RasterFx::OuterGlow { blur, .. } => grow(r, *blur),
-        RasterFx::GaussianBlur { radius, .. } => grow(r, *radius),
+        RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), blurred(*blur))),
+        RasterFx::OuterGlow { blur, .. } => grow(r, blurred(*blur)),
+        RasterFx::GaussianBlur { radius, .. } => grow(r, blurred(*radius)),
         RasterFx::InnerGlow { .. } | RasterFx::Feather { .. } | RasterFx::Rasterize(_) => r,
         RasterFx::Pixel(px) => {
             let in_doc = if linear { r } else { a.inverse().transform_rect_bbox(r) };
@@ -1287,6 +1331,7 @@ struct Drawn<'s, 'd> {
     three_d: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
     trim: bool,
+    blurs: BlurReach,
 }
 
 impl<'s, 'd> Drawn<'s, 'd> {
@@ -1310,6 +1355,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             bent: Cell::new(false),
             three_d: true,
             trim: stroke::trims_inner_lobes(),
+            blurs: BlurReach::Preview,
         }
     }
 
@@ -1782,7 +1828,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let Some(base) = RasterBounds::painted(frame, page, extent, a) else { return Painted { bounds: None, raster: true } };
         let clip =
             clip.map(|g| outline_bounds(&g, a, base.page.is_some())).or_else(|| clipped_stroke.then_some(RasterBounds { empty: false, ..base }));
-        Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
+        Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi(), self.blurs).reach(), raster: true }
     }
 
     /// [`Self::paint`] of `n`, which a 3D effect draws as `solids`, with the raster effects `around`
@@ -1899,7 +1945,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clip = clip
                 .map(|g| outline_bounds(&g, a, base.page.is_some()))
                 .or_else(|| clipped_stroke.then_some(RasterBounds { empty: !paints(item), ..base }));
-            out.add(Painted { bounds: spread_stack(fx, base, clip, a, ppi).reach(), raster: true });
+            out.add(Painted { bounds: spread_stack(fx, base, clip, a, ppi, self.blurs).reach(), raster: true });
         }
         out
     }

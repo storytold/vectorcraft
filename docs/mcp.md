@@ -16625,7 +16625,8 @@ text, descriptions or other attributes. An image in a filter is drawn only when 
 within the pixel limit. A filter region in user space given in percentages is measured against the object's box (x
 and y from its top-left corner), and one in em or ex or left out takes the default region of that box (10% beyond
 each side); these are VectorCraft's own rules. SVG export measures that box with the art that brushed strokes draw
-in place of their weights. Scale Strokes & Effects scales
+in place of their weights, and with the shadows, glows, blurs and other raster effects of the object's fills, strokes
+and members. Scale Strokes & Effects scales
 `scale`. SVG export writes the filter as a `<filter>` element when it is the object's last effect and its only pixel
 effect (with a region measured against the object's box, its only raster effect) and SVG import can store its user
 space again (`scale` and `axes` together within the import limits below), with the object in a

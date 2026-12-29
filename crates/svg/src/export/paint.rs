@@ -1,4 +1,5 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
+use super::filter_box::{raster_paint_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
@@ -1712,32 +1713,38 @@ impl Writer<'_> {
     }
 
     /// The box of `n` in the user space of its live SVG filter `sf`, which a region given against the
-    /// object's box is measured against. The filter runs on the object alone ([`live_svg_filter`]), so
-    /// the box leaves out raster effects, those of its fills, strokes and members too. Brushed strokes
+    /// object's box is measured against. The filter is the only raster effect of the object itself
+    /// ([`live_svg_filter`]) and runs on what its fills, strokes and members paint with their own raster
+    /// effects, so the box holds their shadows, glows and blurs ([`raster_paint_box`]). Brushed strokes
     /// count by the brush art they draw ([`Self::brush_box_in`]) and not by their weights. An object that
     /// paints nothing has the box of its shape.
     fn live_filter_box(&self, n: &Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Rect {
         let symbols = self.symbol_lookup.unmeasured();
-        let mut input = n.clone();
-        input.appearance.effects.clear();
-        let mut brushed = vectorcraft_render::can_hold_brush(&symbols, &input);
-        input.walk(&mut |c| brushed |= vectorcraft_brush::has_brush(c));
-        if !brushed {
-            return plain_filter_box(&symbols, input, sf).unwrap_or_default();
-        }
-        let mut art = without_raster_effects(n);
-        // What a kept hidden or faded object paints.
-        (art.visible, art.opacity) = (true, 1.0);
         let brushes = vectorcraft_brush::BrushLookup::default();
         let to = sf.to_doc().inverse();
+        let mut shown = without_template_layers(n);
+        // What a kept hidden or faded object paints.
+        (shown.visible, shown.opacity) = (true, 1.0);
+        shown.appearance.effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
+        let mut brushed = vectorcraft_render::can_hold_brush(&symbols, &shown);
+        shown.walk(&mut |c| brushed |= vectorcraft_brush::has_brush(c));
+        if !brushed {
+            let raster = raster_paint_box(&symbols, &brushes, &shown, to);
+            shown.appearance.effects.clear();
+            return craft_geom::union_opt(plain_filter_box(&symbols, shown, sf), raster).unwrap_or_default();
+        }
         let mut left = MAX_BOX_OBJECTS;
+        let shown = with_live_brush_art(&symbols, &shown, &mut left);
+        let raster = raster_paint_box(&symbols, &brushes, &shown, to);
+        let mut art = without_raster_effects(&shown);
+        left = MAX_BOX_OBJECTS;
         let drawn = self.brush_box_in(&symbols, &brushes, &art, to, &mut left);
         let drawn = if left == 0 { vectorcraft_render::brush_art_bounds_with(&symbols, &art).map(|b| to.transform_rect_bbox(b)) } else { drawn };
         art.appearance.effects.clear();
         left = MAX_BOX_OBJECTS;
         let others = without_brushed_strokes(&symbols, &brushes, &art, false, &mut left);
         let others = others.and_then(|n| plain_filter_box(&symbols, n, sf));
-        craft_geom::union_opt(others, drawn)
+        craft_geom::union_opt(craft_geom::union_opt(others, drawn), raster)
             .or_else(|| {
                 left = MAX_BOX_OBJECTS;
                 let shape = without_brushed_strokes(&symbols, &brushes, &art, true, &mut left)?;
@@ -2011,7 +2018,7 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
 
 /// The most objects that the symbol instances, live objects and inline graphics in one filtered
 /// object may expand to while its box is measured ([`box_with_type`]). Nesting can multiply them.
-const MAX_BOX_OBJECTS: usize = 65_536;
+pub(super) const MAX_BOX_OBJECTS: usize = 65_536;
 
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
@@ -2114,7 +2121,7 @@ fn has_visible_effects(n: &Node) -> bool {
 }
 
 /// Has `n` or an object in it a visible effect ([`has_visible_effects`])?
-fn holds_effects(n: &Node) -> bool {
+pub(super) fn holds_effects(n: &Node) -> bool {
     let mut holds = false;
     n.walk(&mut |c| holds = holds || has_visible_effects(c));
     holds
@@ -2136,7 +2143,13 @@ fn without_raster_effects(n: &Node) -> Node {
 /// A path that only such strokes paint is left out, unless `keep` is set or its place among the
 /// members has a meaning, as in a clip group. A symbol instance or live object that shows brushed
 /// strokes is given as the art it draws, whose objects come off `left`. Past `left` it stays as it is.
-fn without_brushed_strokes(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node, keep: bool, left: &mut usize) -> Option<Node> {
+pub(super) fn without_brushed_strokes(
+    symbols: &SymbolBoxes,
+    brushes: &vectorcraft_brush::BrushLookup,
+    n: &Node,
+    keep: bool,
+    left: &mut usize,
+) -> Option<Node> {
     let doc = symbols.document();
     if let Some(art) = vectorcraft_render::live_brush_art(symbols, n, left) {
         return without_brushed_strokes(symbols, brushes, &art, keep, left);

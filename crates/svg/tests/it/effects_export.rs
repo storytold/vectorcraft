@@ -327,6 +327,138 @@ fn a_live_filters_region_is_measured_against_brush_art() {
     );
 }
 
+/// The region of a live SVG filter given in percentages of the object's box holds what the raster effects
+/// of the object's fills, strokes and members paint, each on the side where it paints, in every user
+/// space, and follows the brush art of brushed strokes.
+#[test]
+fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+
+    // Shadows and blurs are written without a color matrix, which tells this filter from theirs.
+    let xml = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feColorMatrix type="saturate" values="1"/></filter>"#;
+    let shadow = |x: f64, y: f64| Effect { params: json!({ "x": x, "y": y, "blur": 0.0 }), ..fx("stylize.dropShadow") };
+    let line = || {
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 100H150").unwrap());
+        let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        n
+    };
+    let line_with = |effect: Effect| {
+        let mut n = line();
+        n.appearance.stroke_mut().unwrap().effects.push(effect);
+        n
+    };
+    // Measure the region written for `n` in the user space with `space` among its parameters.
+    let region = |n: Node, space: serde_json::Value| {
+        let mut d = Document::new(400.0, 400.0);
+        let nib = BrushKind::Calligraphic(Calligraphic { size: 24.0, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind: nib }]);
+        let art = std::sync::Arc::new(line_with(shadow(30.0, 0.0)));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shadowed".into(), art });
+        let mut n = Node { id: d.alloc_id(), ..n };
+        let mut params = space;
+        params["xml"] = json!(xml);
+        n.appearance.effects.push(Effect { params, ..fx("svg.filter") });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let measured = xml.descendants().find(|n| {
+            n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))
+                && n.children().any(|c| c.has_tag_name(("http://www.w3.org/2000/svg", "feColorMatrix")))
+        });
+        let filter = measured.unwrap_or_else(|| panic!("no live filter in {svg}"));
+        ["x", "y", "width", "height"].map(|a| filter.attribute(a).unwrap().parse::<f64>().unwrap())
+    };
+    let group = |members: Vec<Node>, clip: bool| {
+        let children = members.into_iter().enumerate().map(|(i, n)| std::sync::Arc::new(Node { id: NodeId(1000 + i as u64), ..n })).collect();
+        Node::new(NodeId(0), NodeKind::Group { children, clip })
+    };
+    let square = || {
+        let path = shapes::rectangle(Rect::new(100.0, 100.0, 150.0, 150.0));
+        Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let filled = |effect: Effect| {
+        let mut n = square();
+        n.appearance.fill_mut().unwrap().effects.push(effect);
+        n
+    };
+    let outlined = |effect: Effect| {
+        let path = shapes::rectangle(Rect::new(100.0, 100.0, 150.0, 150.0));
+        let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+        n.appearance.stroke_mut().unwrap().effects.push(effect);
+        n
+    };
+    let member = |mut n: Node, effect: Effect| {
+        n.appearance.effects.push(effect);
+        group(vec![n], false)
+    };
+    let mut frame = line_with(shadow(0.0, 40.0));
+    let NodeKind::Path { path, .. } = &mut frame.kind else { panic!("a line is a path") };
+    *path = shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 140.0));
+    frame.set_clipping_path(true);
+    let shadowed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Shadowed".into(), xf: Affine::IDENTITY });
+    let blur = Effect { params: json!({ "radius": 10.0 }), ..fx("blur.gaussian") };
+    let hidden = Effect { visible: false, ..shadow(30.0, 0.0) };
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let (page, diagonal) = (json!({}), json!({ "axes": [h, h, -h, h] }));
+    for (what, n, space, expected) in [
+        ("a fill's shadow", filled(shadow(30.0, 0.0)), &page, [100.0, 100.0, 80.0, 50.0]),
+        ("a fill's hidden shadow", filled(hidden), &page, [100.0, 100.0, 50.0, 50.0]),
+        ("a stroke's shadow", outlined(shadow(0.0, 20.0)), &page, [95.0, 95.0, 60.0, 80.0]),
+        // The canvas draws a blur one and a half times its radius past the art.
+        ("a blurred member", member(square(), blur), &page, [85.0, 85.0, 80.0, 80.0]),
+        // Along the diagonals the square goes from (200, -50) to (300, 50), and its shadow 60 further
+        // along the first one, all divided by the root of 2.
+        ("a fill's shadow, turned", filled(shadow(30.0, 30.0)), &diagonal, [200.0 * h, -50.0 * h, 160.0 * h, 100.0 * h]),
+        // The nib draws 12 past the line on every side.
+        ("a brushed stroke's shadow", line_with(shadow(0.0, 40.0)), &page, [38.0, 88.0, 124.0, 64.0]),
+        ("a brushed member's shadow", member(line(), shadow(0.0, 40.0)), &page, [38.0, 88.0, 124.0, 64.0]),
+        ("a brushed symbol's shadow", shadowed, &page, [38.0, 88.0, 154.0, 24.0]),
+        ("a brushed clipping path's shadow", group(vec![square(), frame], true), &page, [38.0, 48.0, 124.0, 144.0]),
+        (
+            "a brushed stroke's shadow, turned",
+            line_with(shadow(0.0, 40.0)),
+            &diagonal,
+            [150.0 * h - 12.0, -50.0 * h - 12.0, 140.0 * h + 24.0, 140.0 * h + 24.0],
+        ),
+    ] {
+        let found = region(n, space.clone());
+        assert!(largest_difference(found, expected) < 0.5, "{what}: {found:?}, not {expected:?}");
+    }
+    // A brushed line that a geometry effect reshapes counts whole, with its shadow, and only as far as a
+    // clip around it shows.
+    let reshaped = || {
+        let mut n = line();
+        n.appearance.effects.extend([Effect { params: json!({ "offset": 5.0 }), ..fx("path.offsetPath") }, shadow(0.0, 80.0)]);
+        n
+    };
+    let [_, y, _, height] = region(group(vec![reshaped()], false), json!({}));
+    assert!(y <= 88.5 && y + height >= 191.5, "a reshaped brushed member's shadow: {y} and {height}");
+    let mut plain = Node::path(NodeId(0), shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 140.0)), Appearance::default());
+    plain.set_clipping_path(true);
+    let clipped = region(group(vec![reshaped(), plain], true), json!({}));
+    assert!(largest_difference(clipped, [50.0, 60.0, 100.0, 80.0]) < 0.5, "a clipped brushed member: {clipped:?}");
+    // In a skewed space, a point (x, y) of the document is at (x - y, y).
+    let skewed = region(filled(shadow(30.0, 30.0)), json!({ "axes": [1.0, 0.0, 1.0, 1.0] }));
+    assert!(largest_difference(skewed, [-50.0, 100.0, 100.0, 80.0]) < 0.5, "a fill's shadow, skewed: {skewed:?}");
+    // The file leaves out template layers.
+    let layer = |id: u64, members: Vec<Node>, is_template: bool| {
+        let mut layer = Node::layer(NodeId(id), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { children, template, .. } = &mut layer.kind else { panic!("a layer is a layer") };
+        *children = members.into_iter().map(std::sync::Arc::new).collect();
+        *template = is_template;
+        layer
+    };
+    let traced = Node { id: NodeId(1002), ..filled(shadow(200.0, 0.0)) };
+    let art = Node { id: NodeId(1003), ..square() };
+    let found = region(layer(1000, vec![layer(1001, vec![traced], true), art], false), json!({}));
+    assert!(largest_difference(found, [100.0, 100.0, 50.0, 50.0]) < 0.5, "a layer with a template layer: {found:?}");
+    // A user space with units twice as large has half the numbers, the stroke's weight included.
+    let once = region(outlined(shadow(30.0, 30.0)), diagonal);
+    let twice = region(outlined(shadow(30.0, 30.0)), json!({ "axes": [h, h, -h, h], "scale": 2.0 }));
+    assert!(largest_difference(twice.map(|v| 2.0 * v), once) < 0.1, "{twice:?} is not half of {once:?}");
+}
+
 /// The largest difference between a number of `a` and the one of `b` in its place.
 fn largest_difference(a: [f64; 4], b: [f64; 4]) -> f64 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
