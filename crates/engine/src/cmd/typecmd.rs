@@ -1134,11 +1134,28 @@ fn outline_shapes(
     Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
 }
 
+/// The letters and ruby glyphs of `t`, laid out as `lay`, on one path that paints nothing, as clipping
+/// type clips by them. `None` when a path for each letter covers the same area, which it doesn't where
+/// letters whose contours run against each other overlap.
+fn letters_on_one_path(d: &mut Document, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<Arc<Node>> {
+    let mut paths = vectorcraft_render::effects::TypePaths::default();
+    lay.glyphs.iter().chain(&lay.ruby).for_each(|g| paths.push(&g.outline, false));
+    if paths.is_empty() || paths.letters_fill_alone() {
+        return None;
+    }
+    let whole = PathData::from_bezpath(paths.fill()).transformed(t.xf);
+    Some(unpainted(shape_node(d, whole, None)))
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
-/// region to clip by. Type in a clipping path (`clipping`) gives no inline graphics and no frame.
+/// region to clip by ([`letters_on_one_path`] where those paths cover more). Type in a clipping path
+/// (`clipping`) gives no inline graphics and no frame.
 fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> Vec<Arc<Node>> {
+    if letters && let Some(whole) = letters_on_one_path(d, t, lay) {
+        return vec![whole];
+    }
     let mut children = vec![];
     // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
     // run, before the runs after it, so its outlines go there too.
@@ -1217,7 +1234,9 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     let all = if own.is_empty() {
         Default::default()
     } else {
-        vectorcraft_render::effects::whole_type_outline_under(lay, &bars, own, &n.appearance.effects)
+        // An Outline Stroke effect around the type takes strokes that show nothing too.
+        let whole = || vectorcraft_render::effects::whole_type_outline_under(lay, &bars, own, &n.appearance.effects);
+        vectorcraft_render::effects::outlining_clip_in(d, d.parent_of(n.id), whole)
     };
     if !all.is_empty() {
         let (below, above) = n.appearance.split_contents();

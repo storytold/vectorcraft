@@ -1901,7 +1901,7 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     if path.subpaths.iter().any(|part| !part.closed) {
         return None;
     }
-    let mut contours: Vec<_> = path
+    let contours: Vec<_> = path
         .subpaths
         .iter()
         .map(|part| {
@@ -1910,11 +1910,7 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
             (curve.area(), curve.bounding_box())
         })
         .collect();
-    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
-    let overlaps = contours.iter().enumerate().any(|(i, (a, box_a))| {
-        contours[i + 1..].iter().take_while(|(_, box_b)| box_b.x0 < box_a.x1).any(|(b, box_b)| a * b > 0.0 && box_a.intersect(*box_b).area() > 0.0)
-    });
-    if !overlaps {
+    if !same_way_boxes_overlap(&contours) {
         return None;
     }
     let mut boundary = craft_pathops::try_normalize(&path, FillRule::NonZero).ok()?.to_bezpath();
@@ -1930,6 +1926,33 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
         part.to_bezpath_into(&mut boundary);
     }
     Some(boundary)
+}
+
+/// Do the boxes of two of `contours`, each a signed area and a box, overlap where both areas have the
+/// same sign? The boxes are swept from left to right. Those open at once with one sign lie above one
+/// another, so each box is compared only with its neighbors there, however many are open.
+fn same_way_boxes_overlap(contours: &[(f64, Rect)]) -> bool {
+    let encloses = |(area, b): &&(f64, Rect)| area.abs() > 0.0 && b.area() > 0.0;
+    let mut boxes: Vec<(bool, Rect)> = contours.iter().filter(encloses).map(|(area, b)| (*area > 0.0, *b)).collect();
+    boxes.sort_unstable_by(|(_, a), (_, b)| a.y0.total_cmp(&b.y0));
+    let mut from_left: Vec<_> = boxes.iter().enumerate().map(|(at, (forward, b))| (at, *forward, *b)).collect();
+    from_left.sort_unstable_by(|(_, _, a), (_, _, b)| a.x0.total_cmp(&b.x0));
+    // By their place in `boxes`, from the lowest `y0`.
+    let (mut forward_open, mut backward_open) = (BTreeMap::<usize, Rect>::new(), BTreeMap::<usize, Rect>::new());
+    for (at, forward, b) in from_left {
+        let open = if forward { &mut forward_open } else { &mut backward_open };
+        loop {
+            let before = open.range(..at).next_back().filter(|(_, o)| o.y1 > b.y0);
+            let beside = before.or_else(|| open.range(at..).next().filter(|(_, o)| o.y0 < b.y1));
+            let Some((beside, right)) = beside.map(|(beside, o)| (*beside, o.x1)) else { break };
+            if right > b.x0 {
+                return true;
+            }
+            open.remove(&beside);
+        }
+        open.insert(at, b);
+    }
+    false
 }
 
 /// Do all `anchors` and their handles lie at one point or on one straight line, but for rounding?
@@ -1959,14 +1982,14 @@ pub fn whole_type_outline(layout: &vectorcraft_text::TextLayout, bars: &[(usize,
 }
 
 /// [`whole_type_outline`] for the `effects` of the object to reshape: an Outline Stroke effect among
-/// them takes a hidden stroke in `items` too.
+/// them, or around the type ([`OutlinedMembers`]), takes a stroke in `items` that shows nothing too.
 pub fn whole_type_outline_under(
     layout: &vectorcraft_text::TextLayout,
     bars: &[(usize, kurbo::BezPath)],
     items: &[AppearanceItem],
     effects: &[Effect],
 ) -> TypePaths {
-    let stroked = paints_a_stroke(items, outlines_stroke(effects));
+    let stroked = follows_a_stroke(items, outlines_stroke(effects) || OutlinedMembers::on());
     let mut all = TypePaths::default();
     for outline in layout.glyphs.iter().chain(&layout.ruby).map(|g| &g.outline).chain(bars.iter().map(|(_, bar)| bar)) {
         all.push(outline, stroked);
@@ -1974,9 +1997,14 @@ pub fn whole_type_outline_under(
     all
 }
 
-/// Does a stroke paint, or does the object's Outline Stroke effect take the top stroke's settings?
-fn paints_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
-    items.iter().any(|i| !i.is_fill() && crate::paints(i)) || (outlines && items.iter().rfind(|i| !i.is_fill()).is_some_and(crate::paints_when_shown))
+/// Does a stroke among `items` show, or does an Outline Stroke effect take the settings of the top one,
+/// hidden or at 0% opacity as it can be? The effect is on the object or around it (`outlines`), or on a
+/// fill that shows.
+fn follows_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
+    let shows = |i: &AppearanceItem| crate::paints(i) && i.opacity() > 0.0;
+    let outlined = || outlines || items.iter().any(|i| i.is_fill() && shows(i) && outlines_stroke(i.effects()));
+    let taken = || items.iter().rfind(|i| !i.is_fill()).is_some_and(crate::paints_when_shown);
+    items.iter().any(|i| !i.is_fill() && shows(i)) || (outlined() && taken())
 }
 
 /// Collect the paths of each painted run, reserving one when its first contour is encountered, and
@@ -3057,10 +3085,10 @@ impl LetterOutlines {
         // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
         let hidden = n.extras().hidden_text_strokes;
         // Type clips by the contours of its fonts. An Outline Stroke effect takes the outside of its letters.
-        let outlines = outlines_stroke(&n.appearance.effects);
-        let outside = drawn || outlines || OutlinedMembers::on();
+        let outlines = outlines_stroke(&n.appearance.effects) || OutlinedMembers::on();
+        let outside = drawn || outlines;
         let stroked = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
-        let all_stroked = outside && paints_a_stroke(&n.appearance.items, outlines);
+        let all_stroked = outside && follows_a_stroke(&n.appearance.items, outlines);
         let (runs, all) = collect_glyph_outlines(t, db, layout, (stroked, all_stroked), drawn, reserve)?;
         Ok(Self { runs, all, combined })
     }
