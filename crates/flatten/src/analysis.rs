@@ -3031,12 +3031,14 @@ fn separate_in_place(
     // Retrying without effects always gives a glyph region, empty when there are no letters.
     let region = effects::clip_region_path(text).is_some();
     let frame = first.clip_paint().background;
+    let marks = first.clip_crop_marks();
     if !region {
-        first.appearance.effects.clear();
+        // The Crop Marks stay, so that they are a piece of their own.
+        first.appearance.effects.retain(|e| marks.is_some() && e.id == effects::CROP_MARKS);
     }
     let mut separated = effects::separate_type_clip(&shown)?;
     if !region {
-        clip_all_away(&mut separated, text, frame.as_ref());
+        clip_all_away(&mut separated, text, frame.as_ref(), marks.as_ref());
     }
     keep_sublayers(&mut separated);
     let mut out = OutlinedInPlace { wrap_dropped: false, id: text.id, painted: vec![], moved: None };
@@ -3049,18 +3051,27 @@ fn separate_in_place(
 }
 
 /// Empty the region in `n`, the group or layer that `text` clipped, put in pieces without its
-/// effects, and give the pieces that paint those effects: `frame` is the type's frame with them.
-fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>) {
+/// effects but Crop Marks, and give the pieces that paint those effects: `frame` is the type's frame with
+/// them, below the clip group in `n`, and `marks` the box of its Crop Marks, above it.
+fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>, marks: Option<&Node>) {
     let (holder, clip_at) = (n.id, n.clipping_path_index());
+    let mut above = false;
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
-            clip_all_away(Arc::make_mut(c), text, frame);
+            clip_all_away(Arc::make_mut(c), text, frame, marks);
+            above = true;
         } else if c.id == text.id {
             let c = Arc::make_mut(c);
-            match (&mut c.kind, frame) {
+            match (&mut c.kind, if above { marks } else { frame }) {
                 (NodeKind::Path { path, .. }, _) if clip_at == Some(i) => *path = Default::default(),
-                (NodeKind::Text(_), _) => c.appearance.effects = text.appearance.effects.clone(),
-                (_, Some(frame)) => *c = frame.clone(),
+                (NodeKind::Text(_), _) => {
+                    c.appearance.effects = text.appearance.effects.clone();
+                    if !above {
+                        // The fills are in the clip group, and the marks draw over it.
+                        c.appearance.effects.retain(|e| !e.visible || e.id != effects::CROP_MARKS);
+                    }
+                }
+                (_, Some(piece)) => *c = piece.clone(),
                 _ => {}
             }
         }

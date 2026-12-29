@@ -5270,7 +5270,8 @@ pub fn separate_type_clip(n: &Node) -> Option<Node> {
 
 /// Separate clipping type as in [`separate_type_clip`]. Visit the painted pieces and original
 /// contents at their source depth before assembling any wrapper groups. When there is no glyph
-/// region, only the frame paint, the stroke and trailing guides survive.
+/// region, only the frame paint, the stroke and trailing guides survive, and of the stroke of a group of
+/// a clipping path's pieces only the Crop Marks.
 pub fn try_separate_type_clip<E>(n: &Node, visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
     separate_type_clip_with(n, None, visit)
 }
@@ -5369,7 +5370,12 @@ fn separate_clip_with<E>(
     let mut m = n.clone();
     reserve(1)?;
     let empty = |clip: &Node| charge.is_some() && clip.path_data().is_some_and(|path| path.subpaths.is_empty());
-    let Some(clip) = clip_region_path(first).filter(|clip| !empty(clip)) else {
+    let region = clip_region_path(first);
+    // The canvas draws only the Crop Marks of pieces that have no region.
+    if region.is_none() && matches!(first.kind, NodeKind::Group { .. }) {
+        paint.stroke = first.clip_crop_marks();
+    }
+    let Some(clip) = region.filter(|clip| !empty(clip)) else {
         let mut stroke = paint.stroke.map(Arc::new);
         if let Some(stroke) = &mut stroke {
             visit(stroke)?;
@@ -5693,7 +5699,7 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
     let _frames = (takes_shapes || paints && frames == MarkedFrames::LeftOut).then(MarkedFramesLeftOut::enter);
     let _type_shapes = TypeOnOnePath::in_members_of(n);
     if !clipping {
-        paint_type_clip(doc, n);
+        paint_type_clip_with(doc, n, frames);
     }
     let clip = n.clipping_path_index();
     let Some(ch) = n.children_mut() else { return };
@@ -5740,8 +5746,15 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, (keep_i
 /// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
 /// clip group. The other members stay as they are. Hidden type paints nothing.
 /// When type has both fills and strokes, Expand Appearance keeps its slice on the fills alone,
-/// while document export keeps it on both parts so each link has its description.
+/// while document export keeps it on both parts so each link has its description. Type without a region
+/// to clip to keeps its frame artwork and its Crop Marks.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
+    paint_type_clip_with(doc, n, MarkedFrames::Members);
+}
+
+/// [`paint_type_clip`], with `frames` for how `n` has the Crop Marks of type without a region to clip
+/// to: it can carry them ([`carry_marks`]) or leave them out.
+fn paint_type_clip_with(doc: Option<&Document>, n: &mut Node, frames: MarkedFrames) {
     let Some(at) = n.clipping_path_index() else { return };
     let Some(text) = n.children().and_then(|ch| ch.get(at)) else { return };
     if !text.clips_as_type() || !text.visible {
@@ -5769,9 +5782,13 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
         })
     };
     let Some(clip) = clip_region_path(text) else {
-        let stroke = if text.strokes_as_clip() { None } else { art(paint.stroke) };
-        *n = without_clip_region(n.clone(), background, stroke);
+        let marks = art(text.clip_crop_marks().filter(|_| frames != MarkedFrames::LeftOut));
+        let id = text.id;
+        *n = without_clip_region(n.clone(), background, marks);
         drop_clip_group_pathfinder(n);
+        if frames == MarkedFrames::Carried {
+            carry_marks(n, id);
+        }
         return;
     };
     let (fill, stroke) = (art(paint.fill), art(paint.stroke));
@@ -5796,6 +5813,27 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
         *clip = false;
     }
     drop_clip_group_pathfinder(n);
+}
+
+/// Make the members of `n` that paint nothing, the boxes of Crop Marks in what is left of a clip group
+/// without a region ([`without_clip_region`]), marks that an object with `id` carries
+/// ([`crate::marks::carrying`]), so that a fill or stroke of an object around `n` does not paint them.
+/// That object holds the members that paint below them.
+fn carry_marks(n: &mut Node, id: NodeId) {
+    fn paints(n: &Node) -> bool {
+        n.appearance.items.iter().any(|i| crate::paints(i) || i.paints_without_input())
+            || crate::raster::paints_without_input(&n.appearance.effects)
+            || n.children().into_iter().flatten().any(|c| paints(c))
+    }
+    let Some(members) = n.children_mut() else { return };
+    let guides = members.split_off(Node::guide_run_start(members));
+    let (painted, boxes): (Vec<_>, Vec<_>) = std::mem::take(members).into_iter().partition(|c| paints(c));
+    if boxes.is_empty() {
+        members.extend(painted);
+    } else {
+        members.push(Arc::new(crate::marks::carrying(Node::group(id, painted), boxes)));
+    }
+    members.extend(guides);
 }
 
 /// Group `n` with each object in it and in its plain groups replaced by what `art` makes of it. One
@@ -5965,10 +6003,9 @@ fn marked_frame_group(doc: Option<&Document>, n: &Node, outline: bool) -> Option
 
 /// [`marked_frame_art`] with the characters as outlines and the frame as the marks that they carry
 /// ([`crate::marks::with_frame_marks`]): the frame follows the Transform effects on the art, and is no
-/// part of its shapes or bounds. `None` also for type in the art of a live object, which has no id to
-/// tell the marks by.
+/// part of its shapes or bounds.
 fn carried_frame_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if n.id == NodeId(0) || has_painted_type_frame(n) {
+    if has_painted_type_frame(n) {
         return None;
     }
     let mut group = marked_frame_group(doc, n, true)?;
