@@ -12,6 +12,7 @@ use vectorcraft_doc::hit::drawn_transform;
 
 /// An edit of handles or of curves that the anchors at the same places follow.
 pub(in crate::cmd) struct Followed {
+    /// The command ID used in parameter error messages.
     pub cmd: &'static str,
     /// The handles the edit places, those whose shape the others take first: the anchor, and the outgoing side.
     pub edited: Vec<(AnchorAt, bool)>,

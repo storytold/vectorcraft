@@ -4397,6 +4397,28 @@ fn move_follows_the_while_moving_option() {
     assert!(Targets::for_move(&pixels, &pixels.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), pixels.snap_tol()).is_none());
 }
 
+#[test]
+fn a_move_snaps_to_its_neighbors_only_when_copying() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_rect();
+    let neighbor = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let smart = ToolContext { snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let point = ToolContext { smart_guides: false, ..smart };
+    let held = Point::new(200.0, 200.0);
+    let by = Vec2::new(99.0, 99.0);
+    for context in [&smart, &point] {
+        let mut snap = MoveSnap::with_neighbors(context, false, vec![neighbor]);
+        assert_eq!(snap.snap(context, held, by, false), (by, vec![]));
+        assert_eq!(snap.snap(context, held, by, true).0, Vec2::new(100.0, 100.0));
+    }
+}
+
 /// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
 /// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
 /// to Point, moved or copied, freely or along Shift's line.

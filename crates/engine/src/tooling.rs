@@ -2539,21 +2539,13 @@ impl Session {
             return None;
         }
         let (cmd, p) = it.preview.as_ref()?;
-        // A drag of whole shapes that takes points of their neighbors along moves the same box.
-        let by = |key: &str| p.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-        let with_neighbors = cmd == "path.moveAnchors" && it.selection.anchors.is_empty() && p.get("with").is_some();
-        let (e, f) = if with_neighbors {
-            (by("dx"), by("dy"))
-        } else {
-            if cmd != "object.transform" || p.get("objects").and_then(Value::as_bool) == Some(false) {
-                return None;
-            }
-            let [a, b, c, d, e, f] = crate::cmd::matrix_param(p, "matrix")?.as_coeffs();
-            if !(a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0) {
-                return None;
-            }
-            (e, f)
-        };
+        if cmd != "object.transform" || p.get("objects").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let [a, b, c, d, e, f] = crate::cmd::matrix_param(p, "matrix")?.as_coeffs();
+        if !(a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0) {
+            return None;
+        }
         let (measure, square) = (self.bounds_measure(), self.prefs.bounding_box_stays_square);
         let start = (*it.move_box.get_or_init(|| {
             let objects = crate::cmd::outermost(&it.doc, it.selection.objects.clone());

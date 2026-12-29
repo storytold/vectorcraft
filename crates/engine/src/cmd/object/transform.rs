@@ -1349,7 +1349,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
     };
     let objects = transforms_objects(p);
-    let with = p.get("with").is_some_and(|v| !v.is_null());
+    let with = p.get("with").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
     let anchors = !s.doc()?.selection.anchors.is_empty();
     if mesh_points && !objects {
@@ -1378,8 +1378,8 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with", "meshPoints", "drawn"]);
         (q["dx"], q["dy"]) = (json!(dx), json!(dy));
-        // Selected anchors, and those that move with the selection, always move by the step on the canvas.
-        if anchors || with {
+        // Selected anchors move on the canvas. With neighbors, whole-object moves default to canvas offsets.
+        if anchors || (with && crate::cmd::given(&q, "drawn").is_none()) {
             q["drawn"] = json!(true);
         }
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));

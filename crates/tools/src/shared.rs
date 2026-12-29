@@ -491,6 +491,7 @@ pub(crate) fn items(anchors: &SharedAnchors) -> Vec<Value> {
 /// The anchors that a move takes along.
 #[derive(Clone, Default)]
 pub(crate) struct Joined {
+    /// All joined anchors, including those of paths in `apart`.
     pub anchors: SharedAnchors,
     /// The paths among them that move without joining the selection: neighbors of a shape selected whole.
     pub apart: BTreeSet<NodeId>,

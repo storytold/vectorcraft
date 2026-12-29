@@ -1195,11 +1195,10 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
 /// share with those that move or turn ([`keeping_shared`]).
 fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.setHandle";
-    let out = if p["with"].as_array().is_some_and(|list| !list.is_empty()) {
-        super::object::choice(p, C, "which", &["in", "out"])? != Some("in")
-    } else {
-        true
-    };
+    if p["with"].as_array().is_some_and(|list| !list.is_empty()) || !p["follow"].is_null() {
+        super::object::choice(p, C, "which", &["in", "out"])?;
+    }
+    let out = str_param(p, "which") != Some("in");
     let listed = listed_with(s, p, C, |w, path, i| {
         let ai = index_opt(w, "anchor", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing anchor")))?;
         let si = usize_opt(w, "subpath", C)?.unwrap_or(0);
@@ -1215,10 +1214,10 @@ fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let moved = (id, usize_opt(p, "subpath", C)?.unwrap_or(0), index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?);
-    let main_out = str_param(p, "which") != Some("in");
-    let edited = std::iter::once((moved, main_out)).chain(listed.iter().map(|&(id, (si, ai, out))| ((id, si, ai), out))).collect();
+    let edited = std::iter::once((moved, out)).chain(listed.iter().map(|&(id, (si, ai, out))| ((id, si, ai), out))).collect();
     let turns = !switch_or(p, "independent", false, C)?;
-    let followed = Followed { cmd: C, edited, between_edited: false, turns, in_steps: !listed.is_empty() };
+    let has_with = !listed.is_empty();
+    let followed = Followed { cmd: C, edited, between_edited: has_with, turns, in_steps: has_with };
     if listed.is_empty() {
         return keeping_shared(s, p, followed, |s| on_canvas(s, p, C, |s, p| set_handle(s, p, false)));
     }
@@ -1359,7 +1358,7 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let listed = |(at, (inn, out)): (AnchorAt, (bool, bool))| [(at, inn, false), (at, out, true)];
     let edited = listed_sides(p).into_iter().flat_map(listed).filter(|(_, listed, _)| *listed).map(|(at, _, out)| (at, out)).collect();
     let turns = !switch_or(p, "independent", false, C)?;
-    let followed = Followed { cmd: C, edited, between_edited: false, turns, in_steps: shared };
+    let followed = Followed { cmd: C, edited, between_edited: shared, turns, in_steps: shared };
     if !shared {
         return keeping_shared(s, p, followed, |s| move_each_handle(s, p));
     }

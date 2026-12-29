@@ -16510,8 +16510,9 @@ the same as no `with`. A bend that would take a listed path past the canvas limi
 `path.reshapeSegment`, `path.setHandle` and `path.moveHandles` take `follow: [{id, anchors: [[subpath, anchor], ...]}]`:
 anchors of other paths at the places of the anchors whose handles the command changes. In the same undo step, each handle
 of theirs that ended where a moved or turned handle did takes its new end. A smooth anchor among them turns its other
-handle too, except with `independent: true`, and the listed anchors that share that one follow in turn. An anchor whose
-handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
+handle too, except with `independent: true`, and the listed anchors that share that one follow in turn. If the other
+handle is shared with one the edit leaves in place, it stays in place and the smooth anchor becomes a corner.
+An anchor whose handles are no longer in line becomes a corner. Listed anchors at other places stay. A bad `follow` is refused as a bad
 `with` is. `path.moveAnchors`
 takes `with: [{id, anchors: [[subpath, anchor], ...], select?}]`: anchors of other paths that move with the selection and are
 selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing, and neither does one that the pixel
@@ -16523,6 +16524,9 @@ objects are selected, and refuses it otherwise, and with `copy: true` or `typeAr
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
 in place of or beside `anchors`: curved segments that bend as a selected one does, without joining the selection. One
 whose path or both ends move goes along with them, and a segment that is not there or is straight is refused.
+For `object.nudge`, `with: []` is the same as omitting `with`. When only whole objects are selected, a nonempty
+`with` defaults to a canvas offset (`drawn: true`) and honors `drawn: false`. Selected anchors always move by
+the canvas offset.
 Both commands take `meshPoints: [{id, index | points: [index, ...]}, ...]`, points of gradient meshes and envelopes
 numbered as in `object.mesh.movePoints`: those points move in the same undo step, and the other points of a listed
 object stay, also when the object is selected. A listed object inside one that moves whole goes along with it. A point
