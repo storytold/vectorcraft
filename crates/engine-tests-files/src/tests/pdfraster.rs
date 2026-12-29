@@ -367,12 +367,13 @@ fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
 fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
     for (rasterized, template) in [(false, false), (true, false), (false, true)] {
         let mut d = two_wide_artboards();
-        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+        // SVG Tiny has no filters and makes no image of a blur, but it does of a Rasterize effect.
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), rasterize());
         let warning = format!("raster effects on object {}:", strip.id.0);
         d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
         let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
         if rasterized {
-            instance.appearance.effects.push(hard_blur());
+            instance.appearance.effects.push(rasterize());
         }
         let beside = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
         if template {
@@ -407,7 +408,7 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
 }
 
 #[test]
-fn svg_tiny_names_a_symbols_reduced_image_in_a_blurred_groups_masked_member() {
+fn svg_tiny_names_a_symbols_reduced_image_in_a_rasterized_groups_masked_member() {
     let mut d = two_wide_artboards();
     let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
     strip.appearance.effects = moved_image();
@@ -418,7 +419,7 @@ fn svg_tiny_names_a_symbols_reduced_image_in_a_blurred_groups_masked_member() {
     let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
     member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
     let group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
-    add(&mut d, with(group, blur()));
+    add(&mut d, with(group, rasterize()));
 
     let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
     assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), 1, "{warnings:?}");
@@ -596,12 +597,14 @@ fn hard_blur() -> Effect {
     Effect { params: json!({"radius": 0.0}), ..blur() }
 }
 
+/// A Rasterize effect at the resolution of the document.
+fn rasterize() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }
+}
+
 /// A Rasterize effect and a Transform effect that moves its image, which is made before other images.
 fn moved_image() -> Vec<Effect> {
-    vec![
-        Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
-        Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true },
-    ]
+    vec![rasterize(), Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true }]
 }
 
 /// A line for `d` whose stroke draws with a scatter brush of `art`, the only brush of `d`.

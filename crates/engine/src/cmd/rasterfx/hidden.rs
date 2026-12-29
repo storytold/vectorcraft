@@ -673,7 +673,8 @@ mod tests {
     /// hidden objects, also when the type is a hidden piece of a hidden or shown clipping path.
     #[test]
     fn the_frame_of_hidden_clipping_type_stays_beside_the_image() {
-        for (piece, shown, nested) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+        let cases = [(false, false, false), (false, false, true), (true, false, false), (true, true, false), (true, true, true)];
+        for (piece, shown, nested) in cases {
             let mut d = Document::new(200.0, 200.0);
             let style = vectorcraft_doc::CharStyle { fill: vectorcraft_color::Paint::None, ..Default::default() };
             let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "H", style);
@@ -705,6 +706,16 @@ mod tests {
             let _written = WrittenHidden::enter(HiddenArtwork::Included);
             let flat = flatten_pixel_effects(&d).unwrap();
 
+            if nested && !piece {
+                // A clip group beside the image keeps the hidden type, which has the frame.
+                let beside = flat.node(id).unwrap().children().unwrap();
+                let images = beside.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
+                let kept = beside.iter().find_map(|n| n.clipping_path()).unwrap();
+                let frame = kept.clip_paint_kept(true).background.unwrap();
+                assert_eq!((images, kept.visible, frame.visible), (1, false, false));
+                assert_eq!(frame.appearance.items, look.items);
+                continue;
+            }
             let mut images = 0;
             let mut frames = vec![];
             let is_frame = |n: &Node| {

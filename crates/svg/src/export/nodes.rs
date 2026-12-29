@@ -4351,9 +4351,11 @@ fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
             }
             let keeps_group = if let Some(clip) = clipping {
                 // The imported clip group always contains its clipping path. If export adds an
-                // outer wrapper for paint outside the clip, that paint must also fold safely.
+                // outer wrapper for paint outside the clip, that paint must also fold safely. Paint
+                // that is not displayed, such as the frame of hidden type, is in no knockout shape.
                 let paint = clip.clip_paint();
-                [paint.background, paint.stroke].iter().flatten().all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
+                let mut displayed = [&paint.background, &paint.stroke].into_iter().flatten().filter(|c| c.visible);
+                displayed.all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
             } else {
                 // A group that keeps its members includes their opacity and masks in its shape.
                 survivors >= 2
