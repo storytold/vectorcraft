@@ -4083,6 +4083,101 @@ fn an_instances_canvas_effects_follow_the_fill_and_stroke_of_stretched_type() {
     }
 }
 
+/// The horizontal moves on the painted fills and strokes of `art` in `color`. The returned art
+/// carries neither temporary mark.
+fn moves_on(art: &Node, color: Color) -> Vec<f64> {
+    let mut moves = vec![];
+    art.walk(&mut |n| {
+        assert!(!n.extras().outlined_text_stroke && !n.extras().clip_type_paint, "markers must stay out of returned artwork");
+        for item in n.appearance.items.iter().filter(|item| crate::paints(item) && item.paint().color() == Some(color)) {
+            moves.extend(item.effects().iter().filter_map(|effect| effect.params["moveH"].as_f64()));
+        }
+    });
+    moves
+}
+
+/// Unevenly stretched type in a symbol takes part in an operation with the instance's fill effects on
+/// its characters' fills and the stroke effects on their strokes, with and without an effect on the
+/// instance itself, and through an instance inside the symbol. Type that clips takes neither, also in
+/// an instance inside the symbol whose own fill has a shadow. The same rules apply to type bent
+/// by an envelope.
+#[test]
+fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let mut stretched = type_h();
+    let NodeKind::Text(text) = &mut stretched.kind else { panic!("type fixture") };
+    text.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0);
+    text.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    text.runs[0].style.stroke_width = 2.0;
+    let mut clipping = stretched.clone();
+    clipping.set_clipping_path(true);
+    let clip = Node::new(NodeId(22), NodeKind::Group { children: vec![Arc::new(clipping)], clip: true });
+    let mut empty = TextObject::point(Point::ZERO, "", CharStyle::default());
+    empty.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    empty.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(blue), Paint::solid(Color::BLACK), 2.0)));
+    let mut empty = Node::new(NodeId(28), NodeKind::Text(Box::new(empty)));
+    empty.set_clipping_path(true);
+    assert!(crate::clip_outline(&empty).is_some_and(|(region, _)| region.elements().is_empty()), "no characters give an empty glyph region");
+    let empty_clip = Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(empty)], clip: true });
+    let up = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
+    let mut shadow = FillLayer::new(Paint::None);
+    shadow.effects.push(effect("stylize.dropShadow", serde_json::json!({})));
+    let mut shadowed = instance_of(9, "clip");
+    let mut shadowed_bent = instance_of(10, "bent type");
+    shadowed_bent.appearance.items = vec![AppearanceItem::Fill(shadow.clone())];
+    shadowed.appearance.items = vec![AppearanceItem::Fill(shadow)];
+    let doc = doc_with_symbols(vec![
+        ("nested clip", Node::group(NodeId(26), vec![Arc::new(shadowed)])),
+        ("nested bent type", Node::group(NodeId(27), vec![Arc::new(shadowed_bent)])),
+        ("bent type", in_an_envelope(Arc::new(stretched.clone()))),
+        ("bent clip", in_an_envelope(Arc::new(clip.clone()))),
+        ("type", Node::group(NodeId(20), vec![Arc::new(stretched)])),
+        ("clip", Node::group(NodeId(23), vec![Arc::new(clip)])),
+        ("empty clip", Node::group(NodeId(30), vec![Arc::new(empty_clip)])),
+        ("nested", Node::group(NodeId(24), vec![Arc::new(instance_of(7, "type"))])),
+        ("nested effect", Node::group(NodeId(25), vec![Arc::new(with_effect(instance_of(8, "type"), up()))])),
+    ]);
+    let hook = |n: &Node| crate::outline_object(Some(&doc), n);
+    let moved = |symbol: &str| {
+        let move_by = |x| effect("distort.transform", serde_json::json!({"moveH": x}));
+        let mut fill = FillLayer::new(Paint::None);
+        fill.effects.push(move_by(3.0));
+        let mut stroke = StrokeLayer::new(Paint::None, 1.0);
+        stroke.effects.push(move_by(7.0));
+        let mut instance = instance_of(6, symbol);
+        instance.appearance.items = vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)];
+        instance
+    };
+    for symbol in ["type", "nested", "nested effect", "nested bent type"] {
+        for instance in [moved(symbol), with_effect(moved(symbol), up())] {
+            let own = !instance.appearance.effects.is_empty();
+            let art = instance_as_drawn(Some(&doc), &instance, &hook, &SymbolNodes::default()).unwrap();
+            assert_eq!(moves_on(&art, blue), [3.0], "fill in {symbol:?}, own effect: {own}");
+            assert_eq!(moves_on(&art, Color::BLACK), [7.0], "stroke in {symbol:?}, own effect: {own}");
+        }
+    }
+    for symbol in ["clip", "nested clip", "bent clip", "empty clip"] {
+        for instance in [moved(symbol), with_effect(moved(symbol), up())] {
+            let own = !instance.appearance.effects.is_empty();
+            let art = instance_as_drawn(Some(&doc), &instance, &hook, &SymbolNodes::default()).unwrap();
+            assert_eq!(moves_on(&art, blue), Vec::<f64>::new(), "fill of clipping type in {symbol:?}, own effect: {own}");
+            assert_eq!(moves_on(&art, Color::BLACK), Vec::<f64>::new(), "stroke of clipping type in {symbol:?}, own effect: {own}");
+            if matches!(symbol, "bent clip" | "empty clip") {
+                for color in [blue, Color::BLACK] {
+                    let mut painted = false;
+                    art.walk(&mut |n| {
+                        painted |= n.appearance.items.iter().any(|item| crate::paints(item) && item.paint().color() == Some(color));
+                    });
+                    assert!(painted, "{symbol:?} keeps its paint in {color:?}, own effect: {own}");
+                }
+            }
+        }
+    }
+}
+
 /// Under an instance's Offset Path, a blend's drawn art keeps its URL and text wrap once, including as a clipping path.
 #[test]
 fn an_instances_effect_keeps_a_blends_url_and_text_wrap() {
