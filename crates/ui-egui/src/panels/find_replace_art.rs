@@ -573,7 +573,7 @@ pub enum Status {
     /// A message in English; [`crate::i18n::msg`] shows it.
     Message(Tone, String),
     /// The Find color of the condition `row`, or with `replace` its Replace color, as it is now. Nothing shows while that
-    /// color is empty or the condition is gone.
+    /// color is empty, or while the condition is gone or of another kind.
     Color {
         /// The id of the condition.
         row: u64,
