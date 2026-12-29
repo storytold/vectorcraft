@@ -78,6 +78,7 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
 /// gets a new thumbnail key.
 #[test]
 fn symbol_thumbnail_keys_follow_dont_fill_open_paths() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut off = Document::new(100.0, 100.0);
     let art = Node::group(off.alloc_id(), vec![]);
     off.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false });
@@ -113,6 +114,7 @@ fn a_variant_has_a_picture_key() {
 fn symbol_thumbnails_follow_the_document_color_mode() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut rgb = Document::new(100.0, 100.0);
     let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let art = Node::path(rgb.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));

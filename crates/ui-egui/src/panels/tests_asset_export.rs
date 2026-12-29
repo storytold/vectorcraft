@@ -1150,6 +1150,7 @@ fn thumbnail_uploads(
 #[test]
 fn asset_thumbnail_cache_follows_color_settings() {
     use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA51_CMYK, with_active};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let (doc, mut asset) = thumbnail_fixture();
     let ctx = egui::Context::default();
     let draw = |asset: &vectorcraft_doc::ExportAsset, revision| thumbnail_uploads(&ctx, &doc, asset, revision);
@@ -1177,6 +1178,7 @@ fn an_asset_thumbnail_made_again_replaces_the_one_before() {
     use crate::canvas::INKS_RETRY_SECS;
     use vectorcraft_doc::cmyk::{Inks, with_image_room};
     use vectorcraft_doc::{Document, ExportAsset, ImageBlob, ImageObject, Node, NodeKind};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut doc = Document::new(20.0, 20.0);
     doc.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 203, 31, 77].repeat(16)).unwrap()).unwrap());
     let xf = craft_geom::Affine::scale(5.0);

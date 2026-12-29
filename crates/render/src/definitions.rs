@@ -1,5 +1,6 @@
 //! [`DefinitionsKey`]: the version of what the art of a document draws by name.
 
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -11,9 +12,9 @@ use vectorcraft_doc::{Document, Node, Shared};
 /// object that did not change is current while this key and the object stay the same.
 pub struct DefinitionsKey {
     key: u64,
-    /// The art, the pixels and the map with the brush library that `key` counts by address, held weakly: no other value
-    /// gets one of those addresses while the key is kept.
-    _held: (Held, Weak<Map<String, Value>>),
+    /// The art and the pixels that `key` counts by address, held weakly: no other value gets one of those addresses while
+    /// the key is kept.
+    _held: Held,
 }
 
 /// Art and pixels, held weakly.
@@ -23,16 +24,46 @@ impl DefinitionsKey {
     /// The key of `doc`. It is worked out from every definition of the document, so keep it for a document version.
     pub fn of(doc: &Document) -> Self {
         let mut h = DefaultHasher::new();
-        (DefinitionHashes::of(doc), crate::fx::paint_names(doc), doc.raster_ppi().to_bits()).hash(&mut h);
-        // The brush library is an entry of this map, which a changed copy of the document shares until it edits the map.
-        (std::ptr::from_ref(&*doc.unknown) as usize).hash(&mut h);
-        Self { key: h.finish(), _held: (held(doc), Shared::downgrade(&doc.unknown)) }
+        (DefinitionHashes::of(doc), crate::fx::paint_names(doc), doc.raster_ppi().to_bits(), stored_entries(doc)).hash(&mut h);
+        Self { key: h.finish(), _held: held(doc) }
     }
 
     /// The key: the same for two versions of a document whose definitions are the same.
     pub fn key(&self) -> u64 {
         self.key
     }
+}
+
+/// The entries of [`Document::unknown`] with the brush and the symbol picked in their panels, which new art uses and the
+/// art of the document does not.
+const PICKED: [&str; 2] = [vectorcraft_brush::CURRENT_KEY, "currentSymbol"];
+
+/// The hash of the entries of [`Document::unknown`] that art can draw with, the brush library among them. A changed copy
+/// of a document shares the map until it edits it, so the hash is worked out once for a version of the map.
+fn stored_entries(doc: &Document) -> u64 {
+    type Kept = RefCell<Vec<(Weak<Map<String, Value>>, u64)>>;
+    /// How many versions are remembered. The oldest goes first.
+    const VERSIONS: usize = 8;
+    thread_local! {
+        static KEPT: Kept = const { RefCell::new(Vec::new()) };
+    }
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        // The weak reference moves an edited map to another address, so the address names the version.
+        if let Some((_, hash)) = kept.iter().find(|(map, _)| std::ptr::eq(map.as_ptr(), &*doc.unknown)) {
+            return *hash;
+        }
+        let mut h = DefaultHasher::new();
+        for entry in doc.unknown.iter().filter(|(key, _)| !PICKED.contains(&key.as_str())) {
+            entry.hash(&mut h);
+        }
+        kept.retain(|(map, _)| map.strong_count() > 0);
+        if kept.len() >= VERSIONS {
+            kept.remove(0);
+        }
+        kept.push((Shared::downgrade(&doc.unknown), h.finish()));
+        h.finish()
+    })
 }
 
 /// Hashes of the definitions a document's art shows. Art and pixels are hashed by the addresses of their shared values.
@@ -92,8 +123,8 @@ mod tests {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look))
     }
 
-    /// Each definition or option a symbol, a pattern, a brush, an ink or an effect draws with changes the key; a copy of
-    /// the document and the document's title do not.
+    /// Each definition or option a symbol, a pattern, a brush, an ink or an effect draws with changes the key. The
+    /// document's title and the brush or symbol picked in a panel do not.
     #[test]
     fn the_key_changes_with_each_definition_that_art_draws_by_name() {
         let mut doc = Document::new(100.0, 100.0);
@@ -120,5 +151,10 @@ mod tests {
         let mut renamed = doc.clone();
         renamed.title = "Another".into();
         assert_eq!(DefinitionsKey::of(&renamed).key(), first.key(), "a title is no definition");
+        for picked in ["currentBrush", "currentSymbol"] {
+            let mut edited = doc.clone();
+            edited.unknown.insert(picked.into(), vectorcraft_brush::serde_json::json!("Badge"));
+            assert_eq!(DefinitionsKey::of(&edited).key(), first.key(), "{picked} is no definition");
+        }
     }
 }

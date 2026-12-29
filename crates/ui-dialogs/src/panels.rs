@@ -23,7 +23,6 @@ pub use vectorcraft_tools::params::color_json;
 
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use craft::color_ui::ui::ChannelRule;
@@ -32,7 +31,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::sections::{HeaderStrength, Section};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node};
 use vectorcraft_render::DefinitionsKey;
 
 /// [`crate::i18n::label_or_name`] in the UI language.
@@ -92,11 +91,46 @@ pub fn picture_key() -> u64 {
 }
 
 /// The version of the symbols, patterns, brushes, images and swatches that art of `doc` draws by name, worked out once
-/// for a version of the document.
-pub fn definitions(doc: &Arc<Document>) -> Rc<DefinitionsKey> {
+/// for a version of the document. Other definitions never get the same number, so a picture can be kept under it.
+pub fn definitions(doc: &Arc<Document>) -> u64 {
     thread_local! {
-        static MEMO: RefCell<memo::Memo<Document, DefinitionsKey>> = RefCell::new(memo::Memo::default());
+        static MEMO: RefCell<memo::Memo<Document, u64>> = RefCell::new(memo::Memo::default());
     }
     // The memo's weak reference moves an edited document to another address, so the address alone names the version.
-    MEMO.with(|m| m.borrow_mut().get(doc, 0, || DefinitionsKey::of(doc)))
+    *MEMO.with(|m| m.borrow_mut().get(doc, 0, || definitions_version(DefinitionsKey::of(doc))))
+}
+
+/// The number of the definitions `key` stands for: the one they had, while they are among the last [`DEFINITIONS`], or
+/// else a new one.
+fn definitions_version(key: DefinitionsKey) -> u64 {
+    thread_local! {
+        static KNOWN: RefCell<Vec<(DefinitionsKey, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        // A kept key holds the addresses it counts, so an equal key counts the same art and pixels.
+        if let Some(at) = known.iter().position(|(kept, _)| kept.key() == key.key()) {
+            let hit = known.remove(at);
+            let version = hit.1;
+            known.push(hit);
+            return version;
+        }
+        if known.len() >= DEFINITIONS {
+            known.remove(0);
+        }
+        let version = memo::next_version();
+        known.push((key, version));
+        version
+    })
+}
+
+/// How many versions of definitions [`definitions`] remembers, across the open documents and their edits.
+const DEFINITIONS: usize = 32;
+
+/// The version of object `node`: the same number while the object is unchanged, and never another object's.
+pub fn node_version(node: &Arc<Node>) -> u64 {
+    thread_local! {
+        static VERSIONS: RefCell<memo::Versions<Node>> = RefCell::new(memo::Versions::default());
+    }
+    VERSIONS.with(|v| v.borrow_mut().of(node))
 }

@@ -1,9 +1,7 @@
 use craft::layers::ui::thumbs::{LayerThumb, LayerThumbKind}; // PLAN: assumed path of craft-layers' thumbnail key
 use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft_geom::PathData;
-use std::rc::Rc;
 use vectorcraft_doc::{ColorMode, NodeKind, TextKind};
-use vectorcraft_render::DefinitionsKey;
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use super::model::RowId; // PLAN: assumed document-panels-w7's `RowId::{Node(NodeId), Guide(usize), Spine(NodeId)}`
@@ -58,21 +56,21 @@ pub fn retain_open(ctx: &egui::Context, uids: &[u64]) {
     link_thumbnails(ctx).retain(ctx, |key| uids.contains(&key.uid));
 }
 
-/// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
-/// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
+/// The version of `node`'s picture in `doc`: the node's version
+/// ([`crate::panels::node_version`]), the paper it is drawn on, and whether `doc` is a
 /// CMYK document, whose nodes are drawn through ink planes, plus what the node draws by name
 /// ([`Drawing`]), the active color settings, profiles, plug-ins and stroke trimming, and
 /// Document Setup › Don't Fill Open Paths.
 fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>, drawing: &Drawing) -> Revision {
     let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
-    let by_name = (drawing.definitions.key(), crate::panels::picture_key());
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, drawn, by_name, drawing.trim))
+    let by_name = (drawing.definitions, crate::panels::picture_key());
+    Revision::of(&(crate::panels::node_version(node), request.side, paper, drawn, by_name, drawing.trim))
 }
 
 /// What the thumbnails of one document's rows are drawn with, found once for a source.
 struct Drawing {
     /// The version of the document's symbols, patterns, brushes, images and swatches, which rows draw by name.
-    definitions: Rc<DefinitionsKey>,
+    definitions: u64,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
 }

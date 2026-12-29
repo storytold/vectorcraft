@@ -2186,6 +2186,7 @@ fn a_library_panels_gradient_tile_mixes_evenly_between_two_names_of_one_ink() {
 #[test]
 fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     use crate::tests::panel_harness::Panel;
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
     app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
@@ -2215,6 +2216,7 @@ fn a_pattern_swatch_made_again_replaces_the_image_before() {
     use vectorcraft_doc::cmyk::{Inks, with_image_room};
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, NodeId, NodeKind};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
     d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 207, 37, 79].repeat(16)).unwrap()).unwrap());
@@ -2256,6 +2258,7 @@ fn the_panel_renders_a_pattern_swatch_again_after_its_gradients_spot_ink_changes
     use crate::tests::panel_harness::duotone;
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, NodeId};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let [warm, ink, duo] = duotone("Duotone");
     let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));

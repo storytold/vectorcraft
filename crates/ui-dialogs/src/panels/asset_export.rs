@@ -7,13 +7,11 @@ use egui::{Color32, Rect};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
-use vectorcraft_render::DefinitionsKey;
 
-/// The addresses of an asset's objects, back to front: the identity of its look.
-type Look = Vec<usize>;
+/// The versions of an asset's objects ([`super::node_version`]), back to front: the identity of its look.
+type Look = Vec<u64>;
 
 /// A document (uid) at one revision.
 type Revision = (u64, u64);
@@ -24,13 +22,11 @@ type Revision = (u64, u64);
 type ThumbKey = (Look, u32, (bool, bool), (u64, u64), u64);
 
 /// The asset thumbnails kept, each with which making of it this is
-/// ([`crate::ink_retry::KeptPicture::tries`]): one made again takes the place of the one before. The definitions'
-/// key is kept with its picture, so that no other document's definitions get the same key meanwhile.
-type Thumbs = HashMap<ThumbKey, (u64, egui::TextureHandle, Rc<DefinitionsKey>)>;
+/// ([`crate::ink_retry::KeptPicture::tries`]): one made again takes the place of the one before.
+type Thumbs = HashMap<ThumbKey, (u64, egui::TextureHandle)>;
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
-/// per size and look of its objects (an edited object is a new allocation, so its address is a free change
-/// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
+/// per size and look of its objects and of the document's color mode (a CMYK document's objects
 /// are drawn through ink planes), its symbols, patterns, brushes, images and swatches, the active color settings and
 /// profile generation, the installed plug-ins and stroke trimming,
 /// and again while it lacks a CMYK image for want of memory ([`crate::ink_retry`]). The panel and Export
@@ -38,7 +34,7 @@ type Thumbs = HashMap<ThumbKey, (u64, egui::TextureHandle, Rc<DefinitionsKey>)>;
 pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Document>, a: &ExportAsset, r: Rect) {
     thread_local! {
         static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
-        /// The addresses of each asset's objects in one document revision (no tree walks per frame).
+        /// The versions of each asset's objects in one document revision (no tree walks per frame).
         static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
         static CACHE: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
     }
@@ -52,15 +48,15 @@ pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Docume
         if k.0 != revision {
             *k = (revision, HashMap::new());
         }
-        k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
+        k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node_arc(*id)).map(super::node_version).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
     let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
-    let by_name = super::definitions(doc);
-    let key = (nodes, px, drawn, (by_name.key(), super::picture_key()), vectorcraft_render::effects::stroke::trim_generation());
+    let by_name = (super::definitions(doc), super::picture_key());
+    let key = (nodes, px, drawn, by_name, vectorcraft_render::effects::stroke::trim_generation());
     let kept = crate::ink_retry::KeptPicture::new(painter.ctx(), "asset-thumbs", &key);
     let tries = kept.tries();
-    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone())).or_else(|| {
+    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, _)| *made == tries).map(|(_, tex)| tex.clone())).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = kept.draw(|| RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px)))?;
         let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
@@ -69,7 +65,7 @@ pub fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Arc<Docume
             if c.len() > 512 {
                 c.clear();
             }
-            c.insert(key, (tries, tex.clone(), by_name));
+            c.insert(key, (tries, tex.clone()));
         });
         Some(tex)
     });

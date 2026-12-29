@@ -1531,6 +1531,7 @@ mod tests {
     /// Library memoization includes rendering settings and keeps empty libraries empty.
     #[test]
     fn library_style_thumbnails_follow_color_settings() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let lib = Arc::new(StyleLibrary {
             name: "Plain".into(),
             styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],
