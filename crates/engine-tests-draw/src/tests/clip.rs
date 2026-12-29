@@ -239,6 +239,14 @@ fn a_marquee_reaches_letters_outside_an_uncached_type_path() {
     let mask = Node::new(id, NodeKind::Text(Box::new(text)));
     let art = d.alloc_id();
     let layer = d.layers[0].id;
+    let mut alone = d.clone();
+    alone.insert(Some(layer), 0, mask.clone()).unwrap();
+    let [hole, ring] = counter_and_ring(&alone, id);
+    let around = |p| Rect::from_center_size(p, (1.0, 1.0));
+    assert!(!craft_geom::hit::intersects_rect(&PathData::from_bezpath(&baseline), around(ring)));
+    // A marquee takes a path by its edges, not by its fill: the art's top edge runs through both points.
+    let rect = craft_geom::shapes::rectangle(Rect::new(0.0, hole.y, 150.0, 150.0));
+    assert_eq!([hole, ring].map(|p| craft_geom::hit::intersects_rect(&rect, around(p))), [true, true]);
     for grouped in [false, true] {
         let mut d = d.clone();
         let mut clip = mask.clone();
@@ -246,15 +254,11 @@ fn a_marquee_reaches_letters_outside_an_uncached_type_path() {
             clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
             clip.extras_mut().clip_pieces = true;
         }
-        let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 150.0));
-        let clipped = Node::path(art, rect, Appearance::default_art());
+        let clipped = Node::path(art, rect.clone(), Appearance::default_art());
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
         group.set_clips(true);
         d.insert(Some(layer), 0, group).unwrap();
 
-        let [hole, ring] = counter_and_ring(&d, id);
-        let around = |p| Rect::from_center_size(p, (1.0, 1.0));
-        assert!(!craft_geom::hit::intersects_rect(&PathData::from_bezpath(&baseline), around(ring)));
         assert!(marquee(&d, around(ring), None, true).contains(&art), "grouped: {grouped}");
         assert!(!marquee(&d, around(hole), None, true).contains(&art), "grouped: {grouped}");
     }
