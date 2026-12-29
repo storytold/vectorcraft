@@ -1169,6 +1169,7 @@ impl Clipboard {
     /// Runs `f`, which makes a format of the clipboard, with the file access of both the Copy and the
     /// calling thread: it reads no linked file that the script or automation that copied could not.
     fn with_copy_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
         match &self.copy_scope.access {
             Some(scope) => scope.clone().within_current().run(f),
             None => f(),

@@ -331,7 +331,11 @@ const ROWS: &[Row] = &[
                 function: "show_in_file_manager",
                 why: "`reveal_path` calls it after the check, and an export that a person asked for calls it when it ends",
             },
-            Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_in_app", why: "it is a shared method" },
+            Keep {
+                file: "crates/ui-egui/src/io/export.rs",
+                function: "open_in_app_for_person",
+                why: "`open_in_app` calls it after the check, and a PDF save that a person asked for calls it when it ends",
+            },
             Keep { file: "crates/ui-egui/src/io/export.rs", function: "open_original", why: "it is a shared method" },
             Keep { file: "crates/ui-egui/src/original_editor.rs", function: "launch", why: "`open_original` calls it after the check" },
             Keep {
@@ -354,11 +358,10 @@ const ROWS: &[Row] = &[
         instead: "`io::save::view_written(app, reply)` in `ui-egui`, which a dialog's reply goes to",
         reason: "it opens the written file only for a person, and once the file is there",
         keeps: &[
-            Keep { file: "crates/ui-egui/src/io/save.rs", function: "view_written", why: "it is the shared method" },
             Keep {
                 file: "crates/ui-egui/src/io/save.rs",
-                function: "view_file",
-                why: "the shared method calls it, and it opens nothing for automation",
+                function: "open_written_pdf",
+                why: "`view_written` and `view_file` call it only for a person, once the file is written",
             },
             Keep {
                 file: "crates/ui-egui/src/dialogs/save_for_web.rs",
