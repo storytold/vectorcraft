@@ -14,12 +14,13 @@ use super::adopt::{adopt_beside, each_mut, placed_documents};
 
 /// A copy of `d` in which the placed documents that the objects in `n`, a live object of `d`, show
 /// give art that names the copy's resources; `None` when they show no placed document. The files
-/// in the opacity mask and effects of `n` itself, which stay live, are left out. No object of
-/// that art has an id in `own`, the ids `n` holds. A file that can't be read shows its
-/// preview, as on the canvas. An error when the preview of a file placed in the objects themselves
-/// can't be read either, when resources can't join the document, when the files show each other or
-/// go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested files need
-/// to be read.
+/// in the opacity mask and effects of `n` itself, which stay live, are left out. The objects of
+/// that art get new ids in place of those in `own`, the ids `n` holds, and its random Transform
+/// effects keep the results they have on the canvas ([`super::settle_random`]). A file that can't be read shows
+/// its preview, as on the canvas. An error when the preview of a file placed in the objects
+/// themselves can't be read either, when resources can't join the document, when the files show each
+/// other or go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested
+/// files need to be read.
 /// [`super::adopt::copy_added`] brings the resources that the expanded art uses into `d`.
 pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str) -> Result<Option<Document>> {
     if !crate::plates::with_brush_art(d).has_placed() {

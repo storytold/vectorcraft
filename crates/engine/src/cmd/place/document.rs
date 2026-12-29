@@ -680,6 +680,11 @@ impl ColorsShown {
     }
 }
 
+/// Whether the preview of a file shows the same colors in the color settings `a` and `b`.
+pub(crate) fn previews_alike(a: &cms::Cms, b: &cms::Cms) -> bool {
+    ColorsShown::of(a) == ColorsShown::of(b)
+}
+
 /// A file read for placing.
 #[derive(Clone)]
 struct Remembered {
@@ -1331,7 +1336,8 @@ fn verified_placed_file(
 /// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
-/// does, and `warnings` get the notes of that, each once.
+/// does, and `warnings` get the notes of that, each once. Random Transform
+/// effects keep the results they have on the canvas ([`vectorcraft_flatten::placed::settle_random`]).
 pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
     let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
     let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));

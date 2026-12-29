@@ -2284,6 +2284,60 @@ impl ShownInks {
     }
 }
 
+/// `d` as a file that stores only the previews of its linked images holds it. Where linked objects
+/// show one CMYK image both through the document's profile and through the one its file embeds, each
+/// way of showing it has an image with a preview of its own: the objects that show it through the
+/// embedded profile get a copy of the image, its key with a copy number ([`matches_image_key`]).
+/// An image whose pixels `d` does not have stays as it is, and one whose previews can't both be made,
+/// such as for lack of memory, is stored whole.
+pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
+    if d.color_mode == ColorMode::Cmyk || d.images.values().all(|b| b.proxy.is_none()) {
+        return Cow::Borrowed(d);
+    }
+    let stored = with_brush_art(d);
+    // By key: whether an object shows the image through the document's profile, and through its own.
+    let mut shown: BTreeMap<&str, [bool; 2]> = BTreeMap::new();
+    stored.visit_images(|n, im| {
+        shown.entry(im.key.as_str()).or_default()[usize::from(n.extras().embedded_profile)] = true;
+    });
+    shown.retain(|_, ways| *ways == [true; 2]);
+    if shown.is_empty() {
+        return Cow::Borrowed(d);
+    }
+    let linked = stored.linked_only_images();
+    let mut out: Option<Document> = None;
+    for key in shown.into_keys().filter(|key| linked.contains(*key)) {
+        let Some(blob) = d.images.get(key).filter(|b| b.proxy.is_some() && !b.is_proxy() && shows_inks(b)) else { continue };
+        let [plain, own] =
+            [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+        if plain.proxy == own.proxy && plain.proxy.is_some() {
+            if plain.proxy != blob.proxy {
+                out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), plain);
+            }
+            continue;
+        }
+        let out = out.get_or_insert_with(|| d.clone());
+        if plain.proxy.is_none() || own.proxy.is_none() {
+            out.images.insert(key.to_owned(), ImageBlob { proxy: None, ..blob.clone() });
+            continue;
+        }
+        let Some(copy) = (2..).map(|n: u32| format!("{key} {n}")).find(|copy| !out.images.contains_key(copy)) else { continue };
+        out.images.insert(key.to_owned(), plain);
+        out.images.insert(copy.clone(), own);
+        editing_brush_art(out, |d| {
+            d.edit_nodes_where(
+                |n| matches!(&n.kind, NodeKind::Image(im) if im.key == key) && n.extras().embedded_profile,
+                |n| {
+                    if let NodeKind::Image(im) = &mut n.kind {
+                        im.key.clone_from(&copy);
+                    }
+                },
+            );
+        });
+    }
+    out.map_or(Cow::Borrowed(d), Cow::Owned)
+}
+
 /// The linked image file `bytes` (read from `path`, when there is one): a DCS file's plates, else its
 /// image ([`super::place::dcs::raster`]); an error when its pixels can't be read ([`readable`]). With
 /// `inks`, it has its preview, a CMYK image's in the colors they show ([`ShownInks::preview`]); an
@@ -4907,7 +4961,7 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
 
 /// How the new file takes the image's place this time (default: its Placement Options).
 fn preserve_param(p: &Value, command: &str) -> Result<Option<Preserve>> {
-    let Some(v) = str_param(p, "preserve") else { return Ok(None) };
+    let Some(v) = text_param(p, "preserve", command)? else { return Ok(None) };
     let preserve = Preserve::from_id(v);
     preserve.map(Some).ok_or_else(|| bad(command, format!("preserve `{v}` is not transforms|bounds|fileDimensions|fit|fill")))
 }
@@ -5546,11 +5600,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
-    let show = str_param(p, "show").unwrap_or("all");
+    let show = text_param(p, "show", C)?.unwrap_or("all");
     if !matches!(show, "all" | "missing" | "modified" | "embedded") {
         return Err(bad(C, format!("show `{show}`: all, missing, modified or embedded")));
     }
-    let sort = str_param(p, "sort");
+    let sort = text_param(p, "sort", C)?;
     if let Some(x) = sort.filter(|x| !matches!(*x, "name" | "kind" | "status" | "size")) {
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }

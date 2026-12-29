@@ -98,6 +98,122 @@ fn reverse_traps_spread_the_darker_colour_into_the_lighter() {
     assert_eq!(t[0].appearance.fill_paint().color(), Some(BLUE));
 }
 
+/// No trap where it would take ink away or add none: at white, and between yellow and a red with as much
+/// yellow, also from a global swatch. The yellow of a spot swatch is another ink.
+#[test]
+fn a_trap_that_adds_no_ink_is_not_made() {
+    let red = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+    let linked = Paint::Solid { color: YELLOW, swatch: Some("Sun".into()), tint: 1.0 };
+    for (what, fill, beside, spot, made) in [
+        ("white and blue", Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 }), BLUE, false, false),
+        ("yellow and red", Paint::solid(YELLOW), red, false, false),
+        ("a global yellow and red", linked.clone(), red, false, false),
+        ("a spot yellow and red", linked, red, true, true),
+    ] {
+        let (mut s, a, b) = abutting();
+        s.edit("colors", |d, _| {
+            d.swatches.push(vectorcraft_color::Swatch { name: "Sun".into(), paint: Paint::solid(YELLOW), global: true, spot });
+            d.node_mut(a).unwrap().appearance.set_fill(fill.clone());
+            d.node_mut(b).unwrap().appearance.set_fill(Paint::solid(beside));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2}));
+        assert_eq!(r.is_ok(), made, "{what}: {r:?}");
+        assert_eq!(s.doc().unwrap().doc != before, made, "{what}");
+    }
+}
+
+/// Beside an object or a group at 50%, the trap has only the ink it adds. In a group that holds both, it has
+/// the inks of the two.
+#[test]
+fn a_trap_takes_no_ink_from_an_object_that_is_not_opaque() {
+    let (green, orange) = (Color::Cmyk { c: 0.5, m: 0.0, y: 1.0, k: 0.0 }, Color::Cmyk { c: 0.0, m: 1.0, y: 0.5, k: 0.2 });
+    let (whole, added) = ([0.2, 1.0, 0.5, 0.2], [0.2, 0.0, 0.0, 0.0]);
+    for (what, grouped, want) in
+        [("opaque", None, whole), ("an object at 50%", Some(0), added), ("a group at 50%", Some(1), added), ("both in it", Some(2), whole)]
+    {
+        let (mut s, a, b) = abutting();
+        let mut half = b;
+        if let Some(n @ 1..) = grouped {
+            let ids: Vec<u64> = [b.0, a.0].into_iter().take(n).collect();
+            half = NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+        }
+        s.edit("colors", |d, _| {
+            d.node_mut(a).unwrap().appearance.set_fill(Paint::solid(green));
+            d.node_mut(b).unwrap().appearance.set_fill(Paint::solid(orange));
+            d.node_mut(half).unwrap().opacity = if grouped.is_some() { 0.5 } else { 1.0 };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+        let t = traps(&s, &r);
+        assert_eq!(t.len(), 1, "{what}");
+        assert_eq!(t[0].appearance.fill_paint().color().unwrap().to_cmyk(), want, "{what}");
+    }
+}
+
+/// Another selected object outside a group at 50% does not change the trap between two objects in it, and an
+/// object at 0% does not keep a trap away. In a trap from outside the group, an object in it still hides what it
+/// covers in the group.
+#[test]
+fn a_trap_in_a_group_does_not_depend_on_what_else_is_selected() {
+    let (mut s, a, b) = abutting();
+    let add = |s: &mut Session, x: f64, y: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("fill", |d, _| {
+            let n = d.node_mut(NodeId(id)).unwrap();
+            n.appearance.set_fill(Paint::solid(YELLOW));
+            Ok(())
+        })
+        .unwrap();
+        id
+    };
+    let (ground, far) = (add(&mut s, 50.0, 0.0), add(&mut s, 200.0, 200.0));
+    s.execute("select.set", &json!({"ids": [ground]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({"ids": [ground, a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    let mut count = |ids: &[u64], group_opacity: f32, blue: f32, ground_opacity: f32| {
+        s.edit("opacity", |d, _| {
+            for (id, opacity) in [(group, group_opacity), (b, blue), (NodeId(ground), ground_opacity)] {
+                d.node_mut(id).unwrap().opacity = opacity;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).ok().map_or(0, |r| traps(&s, &r).len());
+        if made > 0 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        made
+    };
+    for ids in [vec![ground, a.0, b.0], vec![ground, a.0, b.0, far]] {
+        assert_eq!(count(&ids, 0.5, 1.0, 1.0), 1, "the blue hides the yellow below it: {ids:?}");
+        assert_eq!(count(&ids, 0.5, 0.5, 1.0), 0, "that yellow shows through the blue: {ids:?}");
+        assert_eq!(count(&ids, 0.5, 0.5, 0.0), 1, "that yellow is not drawn: {ids:?}");
+    }
+    // The left yellow lies outside of the group with the blue and the yellow below it.
+    for (blue, want) in [(1.0, 1), (0.5, 0)] {
+        let (mut s, a, b) = abutting();
+        let ground = add(&mut s, 50.0, 0.0);
+        s.execute("select.set", &json!({"ids": [ground]})).unwrap();
+        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({"ids": [ground, b.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("opacity", |d, _| {
+            d.node_mut(group).unwrap().opacity = 0.5;
+            d.node_mut(b).unwrap().opacity = blue;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [ground, a.0, b.0]})).unwrap();
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).ok().map_or(0, |r| traps(&s, &r).len());
+        assert_eq!(made, want, "blue at {blue}");
+    }
+}
+
 #[test]
 fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     let (mut s, a, b) = abutting();

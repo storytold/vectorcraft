@@ -2182,7 +2182,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let inside_isolation = all_isolated(s.doc()?, &roots);
     let ids = s.edit(TRAP_LABEL, |d, sel| {
         let art = trap::TrapArt::of(d, &roots)?;
-        let scopes = art.scopes()?;
+        let scopes = art.scopes(d)?;
         if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| pathfinder_leaves_nothing(d, n))) {
             let label = "Trap";
             return Err(EngineError::Other(format!("{label}: the effects of the selected art leave nothing")));
