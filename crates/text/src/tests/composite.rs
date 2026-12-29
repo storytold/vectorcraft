@@ -1,5 +1,7 @@
 //! Composite fonts: each class of character set in its part's font.
 
+use std::collections::BTreeSet;
+
 use crate::*;
 use craft_geom::PathData;
 use vectorcraft_doc::{CharStyle, CompositeFont, TextKind, TextRun};
@@ -507,6 +509,35 @@ fn composite_fonts_resolve_to_their_base_and_list_first() {
 fn drawn_families(db: &FontDb, t: &TextObject) -> Vec<Vec<String>> {
     let fonts = db.drawn_fonts(t, &layout(db, t));
     fonts.into_iter().map(|run| run.into_iter().map(|(family, _)| family).collect()).collect()
+}
+
+#[test]
+fn inline_graphic_counts_only_its_reading_fonts() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let mut font = mixed("Inline Reading");
+    font.parts.roman.font = "Missing Inline Reading Part".into();
+    db.set_composite_font(&font);
+    let mut t = TextObject::point(Point::ZERO, "漢", style("Source Sans 3", 20.0));
+    let art = vectorcraft_doc::InlineArt { bounds: Some(Rect::new(0.0, 0.0, 20.0, 10.0)), ..vectorcraft_doc::InlineArt::new("Mark") };
+    t.runs.push(TextRun::inline(art, style(&font.name, 20.0)));
+    assert!(drawn_families(&db, &t)[1].is_empty());
+
+    t.ruby.push(vectorcraft_doc::RubySpan::new(3, 6, "ab"));
+    let lay = layout(&db, &t);
+    assert_eq!(lay.ruby_readings.first().map(|r| r.run), Some(1));
+    let expected = BTreeSet::from([(font.parts.roman.font, "Regular".into())]);
+    assert_eq!(db.drawn_fonts(&t, &lay)[1], expected);
+    assert_eq!(db.composite_ruby_fonts(&t), expected);
+
+    let mut written = WrittenType::default();
+    written.note_outlined(&db, &t, &lay, &|st| st.font_family == font.name, &|_| false);
+    assert_eq!(written.outlined_fonts, expected);
+
+    let omitted = crate::layout::with_ruby_work_limit(0, || layout(&db, &t));
+    assert!(omitted.ruby_omitted && !omitted.overflow);
+    assert!(omitted.ruby_readings.is_empty());
+    assert_eq!(crate::layout::with_ruby_work_limit(0, || db.composite_ruby_fonts(&t)), expected);
+    assert!(db.drawn_fonts(&t, &omitted)[1].is_empty());
 }
 
 /// Laid out type in a composite font counts only the parts of the characters it draws: those past

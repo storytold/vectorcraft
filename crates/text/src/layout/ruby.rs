@@ -40,7 +40,8 @@ pub(super) fn ruby_layout(cx: &mut Ctx<'_>, t: &TextObject, work_limit: usize) {
     // Phase A: shape each reading, place it relative to the (unshifted) baseline, and note how
     // far above/below the baseline its ink reaches.
     let placed = place_ruby_pieces(cx, &pieces, &base_baselines, &old_descent);
-    cx.out.ruby_readings = pieces.into_iter().map(|piece| crate::RubyReading { base: piece.base, run: piece.run, text: piece.reading }).collect();
+    cx.out.ruby_readings =
+        pieces.into_iter().map(|piece| crate::RubyReading { base: piece.base, run: piece.run, byte: piece.byte, text: piece.reading }).collect();
     if !placed.is_empty() {
         grow_ruby_lines(cx, t, placed, &old_ascent, &old_descent);
     }

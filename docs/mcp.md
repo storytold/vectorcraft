@@ -28091,8 +28091,9 @@ The commands that set type in a font (`text.create`, `text.createInPath`, `text.
 `text.newTypeStyle`, `text.keepFont`, `text.replaceFont` and `type.insert`) and the commands that add from a library,
 such as `library.use`, join their warnings with `; ` in `warning`, and `warningDetails` lists them as separate strings.
 `type.insert` checks fonts only when `font` or `style` is given. Fonts that aren't available and font styles that aren't
-available are separate warnings. The `warnings` of Print and of the exports that check fonts (SVG does with
-`outlineText` or `embedFonts`) also list them separately. The `warnings` field of `library.use` is a separate list
+available are separate warnings. The `warnings` of Print and of exports that draw type as outlines or images or
+embed its fonts also list them separately. SVG checks type it writes in any of these forms.
+The `warnings` field of `library.use` is a separate list
 of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own

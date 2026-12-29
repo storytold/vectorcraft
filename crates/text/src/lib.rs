@@ -469,6 +469,8 @@ pub struct RubyReading {
     pub base: std::ops::Range<usize>,
     /// The run of the first base glyph on the line, whose font sets this part.
     pub run: usize,
+    /// The byte of the base glyph whose style sets this part.
+    pub byte: usize,
     /// The characters of this part.
     pub text: String,
 }
@@ -485,7 +487,7 @@ pub struct TextLayout {
     /// they are not characters of the text (their `len` is 0 and their `run` is the base text's
     /// run, for the fill and stroke). Empty when the type has no ruby.
     pub ruby: Vec<PositionedGlyph>,
-    /// The Ruby readings laid out, one for each line that their base text is on.
+    /// Nonempty parts of laid out Ruby readings. A line of base text can have none.
     pub ruby_readings: Vec<RubyReading>,
     pub lines: Vec<LineInfo>,
     /// Ink/advance bounds in text space.

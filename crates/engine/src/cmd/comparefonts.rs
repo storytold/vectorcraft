@@ -20,7 +20,7 @@ use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextKind, TextObject};
 use vectorcraft_text::{FontDb, FontFace, FontMatch, is_format_control};
 
-use super::fonts::{font_unavailable, run_fonts, type_fonts, warn_set_fonts};
+use super::fonts::{changed_ruby_fonts, font_unavailable, run_fonts, warn_set_fonts};
 use super::typecmd::{change_font, edit_if_nodes_changed, refresh_bounds, with_overflow};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, named_id, text_param};
 
@@ -500,12 +500,13 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
             }
             taken.add(&before, t, &kept);
             if kept.is_empty() {
-                set.extend(type_fonts(t));
+                set.extend(t.runs.iter().flat_map(run_fonts));
             } else {
                 let len = vectorcraft_text::edit::runs_len(&t.runs);
                 let styled = super::textedit::unprotected_runs(&t.runs, 0, len, &kept);
                 set.extend(styled.iter().flat_map(run_fonts));
             }
+            set.extend(changed_ruby_fonts(t, &before));
         }
         let changes = RefCell::new(changes);
         let labels_changed = super::graph::capture_label_styles_given(d, &changed_ids, &|st| {

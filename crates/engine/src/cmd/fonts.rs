@@ -566,6 +566,35 @@ pub(super) fn type_fonts(t: &TextObject) -> BTreeSet<UsedFont> {
     t.runs.iter().flat_map(run_fonts).chain(readings.into_iter().map(|(family, style)| (family, style, None))).collect()
 }
 
+/// Collect the composite part fonts for readings whose setting font changed.
+pub(super) fn changed_ruby_fonts(t: &TextObject, before: &[TextRun]) -> impl Iterator<Item = UsedFont> + use<> {
+    let db = vectorcraft_text::FontDb::global();
+    let fonts = if db.has_composite_ruby(t) {
+        let mut end = 0;
+        let ends: Vec<_> = before
+            .iter()
+            .map(|r| {
+                end += r.text.len();
+                end
+            })
+            .collect();
+        db.composite_ruby_fonts_where(t, |run, byte| {
+            before.get(ends.partition_point(|&end| end <= byte)).is_some_and(|old| {
+                let (a, b) = (&old.style, &run.style);
+                !vectorcraft_doc::CompositeFont::same_name(&a.font_family, &b.font_family)
+                    || a.font_style != b.font_style
+                    || a.font_version != b.font_version
+                    || a.file_font_id != b.file_font_id
+                    || a.font_postscript != b.font_postscript
+                    || a.font_axes != b.font_axes
+            })
+        })
+    } else {
+        BTreeSet::new()
+    };
+    fonts.into_iter().map(|(family, style)| (family, style, None))
+}
+
 /// The type of `d` that prints on pages showing `areas` (document space): the fonts (family, style,
 /// version) it is set in, and the ids of the area type and type on a path among the objects of the
 /// document whose text doesn't fit (not those in the art of symbols, opacity masks, patterns,
@@ -2946,26 +2975,30 @@ impl DrawnRuns<'_> {
     fn fonts(&self, t: &TextObject) -> Vec<UsedFont> {
         let db = vectorcraft_text::FontDb::global();
         let file = in_file_fonts(t);
-        let composite = |r: &TextRun| r.inline.is_none() && db.composite_font(&r.style.font_family).is_some();
-        let parts = self.layout.as_ref().filter(|_| self.runs.iter().any(|r| composite(r))).map(|lay| db.drawn_fonts(t, lay));
+        let composite = |r: &TextRun| db.composite_font(&r.style.font_family).is_some();
+        let uses_layout = |r: &TextRun| r.inline.is_some() || composite(r);
+        let parts = self.layout.as_ref().filter(|_| self.runs.iter().any(|r| uses_layout(r))).map(|lay| db.drawn_fonts(t, lay));
         let mut fonts = vec![];
         for (&r, &i) in self.runs.iter().zip(&self.places) {
             if file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
                 continue;
             }
-            match parts.as_ref().and_then(|parts| parts.get(i)).filter(|_| composite(r)) {
+            match parts.as_ref().and_then(|parts| parts.get(i)).filter(|_| uses_layout(r)) {
+                Some(parts) if r.inline.is_some() && !composite(r) => fonts.extend((!parts.is_empty()).then(|| font_of(&r.style))),
                 Some(parts) => fonts.extend(parts.iter().map(|(family, style)| (family.clone(), style.clone(), None))),
-                None => fonts.extend(run_fonts(r)),
+                None if r.inline.is_none() => fonts.extend(run_fonts(r)),
+                None => {}
             }
         }
         fonts
     }
 }
 
-/// [`drawn_runs`], whether the text of `t` doesn't fit, and its layout, which point type has only with
-/// `check_ruby`.
+/// Return the drawn runs, overflow state and layout. Point type needs layout for Ruby checks and
+/// readings over inline graphics.
 fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns<'_> {
-    if matches!(t.kind, TextKind::Point) && !check_ruby {
+    let inline_ruby = !t.ruby.is_empty() && t.runs.iter().any(|r| r.inline.is_some());
+    if matches!(t.kind, TextKind::Point) && !check_ruby && !inline_ruby {
         return DrawnRuns { runs: t.runs.iter().collect(), places: (0..t.runs.len()).collect(), ..Default::default() };
     }
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -3407,6 +3440,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit("Replace Font", |d, _| {
             let mut n = 0;
             let mut replace_in = |t: &mut TextObject| {
+                let before = (composite && !t.ruby.is_empty()).then(|| t.runs.clone());
                 let mut changed = false;
                 for r in &mut t.runs {
                     if let Some(style) = new_style(&r.style) {
@@ -3423,6 +3457,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if changed {
                     vectorcraft_text::edit::normalize(&mut t.runs);
+                    set.extend(before.iter().flat_map(|runs| changed_ruby_fonts(t, runs)));
                     refresh_bounds(t);
                 }
             };

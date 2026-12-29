@@ -1874,6 +1874,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
                 set.extend(styled.iter().flat_map(super::fonts::run_fonts));
+                set.extend(super::fonts::changed_ruby_fonts(t, &before.runs));
             }
             // With Block on, the leading goes to the frame's line gap.
             match change.leading.filter(|_| !keep_line_gap).and_then(|l| super::typecmd::styled_start(t, a, b).map(|at| (at, l))) {

@@ -279,7 +279,7 @@ fn the_budget_counts_frames_paths_and_markers() {
     l.markers = vec![ListMarker { glyphs: 0..0, tab: 0, text: "x".repeat(1000) }];
     let with_markers = bytes_of(&t, &l);
     let mut read = l.clone();
-    read.ruby_readings = vec![RubyReading { base: 0..1, run: 0, text: "x".repeat(1000) }];
+    read.ruby_readings = vec![RubyReading { base: 0..1, run: 0, byte: 0, text: "x".repeat(1000) }];
     let mut area = t.clone();
     let wide = kurbo::BezPath::from_vec(
         std::iter::once(kurbo::PathEl::MoveTo(kurbo::Point::ZERO))

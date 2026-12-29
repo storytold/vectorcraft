@@ -758,10 +758,15 @@ pub(crate) fn layout_faces_per_call(db: &FontDb, t: &TextObject) -> TextLayout {
 
 #[cfg(test)]
 pub(crate) fn layout_with_ruby_work_limit(db: &FontDb, t: &TextObject, opts: &LayoutOptions, limit: usize) -> TextLayout {
+    with_ruby_work_limit(limit, || layout_with(db, t, opts))
+}
+
+#[cfg(test)]
+pub(crate) fn with_ruby_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
     let prior = RUBY_WORK_LIMIT.with(|cell| cell.replace(Some(limit)));
-    let layout = layout_with(db, t, opts);
+    let result = f();
     RUBY_WORK_LIMIT.with(|cell| cell.set(prior));
-    layout
+    result
 }
 
 /// One layout pass, without fitting. Warichu runs are set at their Warichu Settings Scale of

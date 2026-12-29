@@ -11,9 +11,9 @@ use crate::{FontDb, TextLayout};
 pub type FontName = (String, String);
 
 impl FontDb {
-    /// Whether layout sets run `r` in the parts of a composite font.
+    /// Whether the run's style sets text in the parts of a composite font.
     fn sets_in_parts(&self, r: &TextRun) -> bool {
-        r.inline.is_none() && r.style.file_font_id.is_none() && self.composite_font(&r.style.font_family).is_some()
+        r.style.file_font_id.is_none() && self.composite_font(&r.style.font_family).is_some()
     }
 
     /// Whether some of the Ruby readings of `t` can be set in parts of a composite font that their
@@ -27,22 +27,33 @@ impl FontDb {
     /// isn't laid out, as when its base text doesn't fit, counts whole in the font of its first base
     /// character. Type on a path draws no readings.
     pub fn composite_ruby_fonts(&self, t: &TextObject) -> BTreeSet<FontName> {
+        self.composite_ruby_fonts_where(t, |_, _| true)
+    }
+
+    /// Collect the composite part fonts for readings selected by their setting run and base byte.
+    pub fn composite_ruby_fonts_where(&self, t: &TextObject, mut includes: impl FnMut(&TextRun, usize) -> bool) -> BTreeSet<FontName> {
         let mut fonts = BTreeSet::new();
-        self.for_each_composite_ruby(t, |run, reading| {
-            fonts.extend(self.composite_fonts_for(&run.style.font_family, reading).unwrap_or_default());
+        self.for_each_composite_ruby_setting(t, |run, byte, reading| {
+            if includes(run, byte) {
+                fonts.extend(self.composite_fonts_for(&run.style.font_family, reading).unwrap_or_default());
+            }
         });
         fonts
     }
 
     /// Visit each composite Ruby reading with the run that sets it.
     pub fn for_each_composite_ruby(&self, t: &TextObject, mut visit: impl FnMut(&TextRun, &str)) {
+        self.for_each_composite_ruby_setting(t, |run, _, reading| visit(run, reading));
+    }
+
+    fn for_each_composite_ruby_setting(&self, t: &TextObject, mut visit: impl FnMut(&TextRun, usize, &str)) {
         if matches!(t.kind, TextKind::OnPath { .. }) || !self.has_composite_ruby(t) {
             return;
         }
         let lay = crate::layout(self, t);
         for reading in &lay.ruby_readings {
             if let Some(r) = t.runs.get(reading.run).filter(|r| self.sets_in_parts(r)) {
-                visit(r, &reading.text);
+                visit(r, reading.byte, &reading.text);
             }
         }
         if !lay.overflow && !lay.ruby_omitted {
@@ -59,16 +70,15 @@ impl FontDb {
         let left = |s: &&RubySpan| s.start < s.end && !s.text.trim().is_empty() && !placed.contains(&(s.start, s.end));
         for span in t.ruby.iter().filter(left) {
             if let Some(r) = t.runs.get(ends.partition_point(|end| *end <= span.start)).filter(|r| self.sets_in_parts(r)) {
-                visit(r, span.text.trim());
+                visit(r, span.start, span.text.trim());
             }
         }
     }
 
     /// The fonts that the glyphs of each run of `t` are drawn in, for `t` laid out as `lay`: the
     /// run's own font, or in a composite font those of the parts that the characters with glyphs and the
-    /// Ruby readings over them fall in. A list marker takes the part of its paragraph's first
-    /// character. A run without glyphs, such as an inline graphic, text that doesn't fit or text off
-    /// the ends of its path, has none.
+    /// Ruby readings fall in. A list marker takes the part of its paragraph's first character.
+    /// An inline graphic contributes only the fonts of its laid out readings.
     pub fn drawn_fonts(&self, t: &TextObject, lay: &TextLayout) -> Vec<BTreeSet<FontName>> {
         let mut spans: Vec<Vec<(usize, usize)>> = vec![vec![]; t.runs.len()];
         for g in lay.glyphs.iter().filter(|g| !g.off_path) {
@@ -85,7 +95,10 @@ impl FontDb {
         for ((i, r), mut drawn) in t.runs.iter().enumerate().zip(spans) {
             let at = start;
             start += r.text.len();
-            if drawn.is_empty() || r.inline.is_some() {
+            if r.inline.is_some() {
+                drawn.clear();
+            }
+            if drawn.is_empty() && !readings.contains_key(&i) {
                 fonts.push(BTreeSet::new());
                 continue;
             }
