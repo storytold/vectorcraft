@@ -1033,16 +1033,7 @@ fn keep_painted_look(d: &mut Document, texts: Vec<NodeId>, left: &mut Vec<NodeId
 pub(super) fn outline_plane_effects(s: &mut Session) -> Result<()> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
-    let texts: Vec<_> = text_ids(d, &roots)
-        .into_iter()
-        .filter(|id| {
-            let Some(n) = d.node(*id) else { return false };
-            matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_none())
-                && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
-                && !super::flatten::in_clipping_path(d, n.id)
-                && outline_on_plane(&mut n.clone())
-        })
-        .collect();
+    let texts: Vec<_> = text_ids(d, &roots).into_iter().filter(|id| d.node(*id).is_some_and(|n| outlined_on_plane_first(d, n))).collect();
     if texts.is_empty() {
         return Ok(());
     }
@@ -1050,6 +1041,14 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<()> {
         Err(EngineError::Other(message)) if message == LEFT_AS_THEY_ARE => Ok(()),
         outlined => outlined.map(drop),
     }
+}
+
+/// Whether [`outline_plane_effects`] outlines `n`, also in an envelope.
+pub(super) fn outlined_on_plane_first(d: &Document, n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_none())
+        && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+        && !super::flatten::in_clipping_path(d, n.id)
+        && outline_on_plane(&mut n.clone())
 }
 
 /// Whether the first ancestor with visible geometry effects reshapes the type's run paths.

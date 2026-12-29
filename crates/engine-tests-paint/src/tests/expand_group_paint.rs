@@ -725,15 +725,18 @@ fn text_objects(s: &Session) -> usize {
 fn envelopes(id: u64) -> [(&'static str, Node); 2] {
     let mut stroked = Node::clone(&square(id + 1, 90.0, 20.0));
     stroked.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::solid(Color::rgb8(0, 128, 0)), 12.0).into();
-    [("stroked square", stroked), ("symbol instance", Node::clone(&dot(id + 1, 90.0, 20.0)))].map(|(what, content)| {
-        let inside = content.id.0;
-        let mut s = holding(vec![content], &[inside]);
-        let made = run(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
-        let envelope = made["ids"][0].as_u64().or(made["id"].as_u64()).unwrap();
-        let mut envelope = node(&s, NodeId(envelope));
-        envelope.id = NodeId(id);
-        (what, envelope)
-    })
+    [("stroked square", stroked), ("symbol instance", Node::clone(&dot(id + 1, 90.0, 20.0)))]
+        .map(|(what, content)| (what, envelope_around(id, content)))
+}
+
+/// Envelope `id` with a mesh around `content`.
+fn envelope_around(id: u64, content: Node) -> Node {
+    let inside = content.id.0;
+    let mut s = holding(vec![content], &[inside]);
+    let made = run(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
+    let mut envelope = node(&s, NodeId(made["ids"][0].as_u64().or(made["id"].as_u64()).unwrap()));
+    envelope.id = NodeId(id);
+    envelope
 }
 
 #[test]
@@ -758,6 +761,20 @@ fn expand_info_counts_group_strokes_that_type_and_envelope_expansion_make_into_p
             assert_eq!(info["symbolArt"]["stroke"], json!(true), "{what}: the stroke requires Object");
         }
     }
+}
+
+/// An envelope of type with a painted frame draws the frame before and after it expands, so the type alone
+/// is no reason to count the group's stroke: the Stroke option is reported when Expand makes a path of it.
+#[test]
+fn expand_info_counts_the_group_stroke_around_type_in_an_envelope_as_expand_does() {
+    let [(_, framed), _] = type_with_more_than_letters(103);
+    let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope_around(102, framed))]);
+    let mut s = holding(vec![group], &[100]);
+    let info = run(&mut s, "object.expand.info", json!({}));
+    run(&mut s, "object.expand", json!({"stroke": false}));
+    assert_eq!((envelope_objects(&s), text_objects(&s)), (0, 0), "the envelope is expanded with its type");
+    let made_path = node(&s, NodeId(100)).appearance.items.is_empty();
+    assert_eq!(info["stroke"], json!(made_path), "{info}");
 }
 
 /// The group's stroke goes around the square that the envelope bends, and not around the outline of the square's
@@ -847,20 +864,40 @@ fn outlining_strokes_leaves_those_of_a_compound_shapes_members() {
         shape.appearance = red_fill().into();
         shape
     };
-    for selected in [100, 102] {
-        let mut s = holding(vec![compound()], &[selected]);
-        assert!(!can_outline_stroke(s.doc().unwrap()), "object {selected}");
-        let info = run(&mut s, "object.expand.info", json!({}));
-        assert_eq!(info["stroke"], json!(false), "object {selected}: {info}");
-        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
-        let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err().to_string();
-        assert!(error.contains("no stroked paths"), "{error}");
-        assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "object {selected}: nothing changed");
-    }
+    let mut s = holding(vec![compound()], &[100]);
+    assert!(!can_outline_stroke(s.doc().unwrap()));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(info["stroke"], json!(false), "{info}");
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    let error = s.execute("object.path.outlineStroke", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("no stroked paths"), "{error}");
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
     for (command, params) in [("object.path.outlineStroke", json!({})), ("object.flattenTransparency", json!({"strokesToOutlines": true}))] {
         let mut s = holding(vec![compound(), stroked(104, 100.0, 120.0)], &[100, 104]);
         command_keeps_look(&mut s, command, params, "a compound shape beside a stroked path");
         assert_eq!(node(&s, NodeId(102)).appearance.items, stroked(102, 40.0, 40.0).appearance.items, "{command}: the member keeps its stroke");
         assert_eq!(stroke_colors(&s).len(), 1, "{command}: the other stroke is an outline");
+    }
+}
+
+/// A line adds no area to a compound shape. Selected on its own in the shape, it is outlined, and the shape
+/// then draws the outline with its red fill.
+#[test]
+fn outlining_a_selected_line_in_a_compound_shape_adds_its_area() {
+    for command in ["object.path.outlineStroke", "object.expand"] {
+        let stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 128, 0)), 10.0);
+        let line = Node::path(NodeId(102), shapes::line(Point::new(35.0, 35.0), Point::new(120.0, 35.0)), stroke);
+        let mut shape = Node::group(NodeId(100), vec![square(101, 20.0, 20.0), Arc::new(line)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = red_fill().into();
+        let mut s = holding(vec![shape], &[102]);
+        assert!(can_outline_stroke(s.doc().unwrap()), "{command}");
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!(info["stroke"], json!(true), "{command}: {info}");
+        assert_eq!(render(&s).pixel(100, 35), [255, 255, 255, 255], "{command}: the line adds no area");
+        run(&mut s, command, json!({}));
+        assert_eq!(render(&s).pixel(100, 35), [255, 0, 0, 255], "{command}: the outline is in the area");
+        assert_eq!(stroke_colors(&s), vec![], "{command}: no stroke is left");
+        assert!(node(&s, NodeId(100)).is_compound_shape(), "{command}: the shape stays a compound shape");
     }
 }
