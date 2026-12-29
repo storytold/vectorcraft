@@ -3992,19 +3992,6 @@ impl<'a> Writer<'a> {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
                 let (from, xf, full) = self.symbol_placement(&art.symbol, t.xf * ig.xf);
                 let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol) else { continue };
-                if self.copy_left_out([&*sym.art], true) {
-                    // Type in a copy goes with a graphic there is no room for, not with one that shows nothing.
-                    whole = self.copied == 0 || self.missing_anchors == missing;
-                    if whole {
-                        continue;
-                    }
-                    break;
-                }
-                // The limit on symbol art leaves out the graphic alone, as it does a symbol instance.
-                if !self.take_symbol(&sym.art, full) {
-                    continue;
-                }
-                self.warn(LIVE);
                 // Strokes scale with the type, as on the canvas. Those of a large canvas's reduced art
                 // are at its scale already, so they take the scale that `xf` has besides it.
                 let mut placement = doc.inline_placement(&art.symbol, xf);
@@ -4013,24 +4000,18 @@ impl<'a> Writer<'a> {
                 }
                 // Effects that change its shape are applied where the type puts the graphic.
                 let live = self.live_shaped_art(&art.symbol, placement.xf);
-                let mut art_node = (*self.art_to_copy(live.unwrap_or(&sym.art))).clone();
-                #[cfg(test)]
-                NAMES_COPIED.with(|c| c.set(c.get() + copies::long_names(&art_node)));
-                placement.place(&mut art_node);
-                if live.is_some() {
-                    let placed = art_node.count_with_masks();
-                    let over = self.over_budget_baked_symbols.contains(&art.symbol) || {
-                        art_node = self.baked_where_placed(art_node, false);
-                        let added = art_node.count_with_masks().saturating_sub(placed) as u64;
-                        vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, added, || ((), added)).is_none()
-                    };
-                    if over {
-                        self.over_budget_baked_symbols.insert(art.symbol.clone());
-                        self.symbols_left_out += 1;
-                        self.warn(SYMBOL_LIMIT);
+                if self.copy_left_out([&**live.unwrap_or(&sym.art)], true) {
+                    // Type in a copy goes with a graphic there is no room for, not with one that shows nothing.
+                    whole = self.copied == 0 || self.missing_anchors == missing;
+                    if whole {
                         continue;
                     }
+                    break;
                 }
+                // The limit on symbol art leaves out the graphic alone, as it does a symbol instance.
+                let source = live.map_or((&sym.art, false), |live| (live, true));
+                let Some(mut art_node) = self.placed_inline_art(&art.symbol, source, full, |art| placement.place(art)) else { continue };
+                self.warn(LIVE);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;

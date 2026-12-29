@@ -367,6 +367,49 @@ impl<'a> Writer<'a> {
         Some((art, lent))
     }
 
+    /// The art of an inline graphic of `symbol`, put in place by `place`. `source` is the symbol's art, and
+    /// whether it is the art before baking ([`Self::live_shaped_art`]), which is baked in place then. It is
+    /// charged as an instance's is ([`Self::place_expanded_instance`]): the objects of `source`, with those
+    /// of its masks when it is placed at the document's own size (`full`), and then those that baking adds.
+    /// `None`, with a warning, when it doesn't fit.
+    pub(super) fn placed_inline_art(
+        &mut self,
+        symbol: &str,
+        (source, unbaked): (&Arc<Node>, bool),
+        full: bool,
+        place: impl FnOnce(&mut Node),
+    ) -> Option<Node> {
+        if unbaked && self.over_budget_baked_symbols.contains(symbol) {
+            return self.over_symbol_limit(symbol);
+        }
+        if !self.take_symbol(source, full) {
+            return None;
+        }
+        let mut art = (*self.art_to_copy(source)).clone();
+        #[cfg(test)]
+        super::NAMES_COPIED.with(|c| c.set(c.get() + super::copies::long_names(&art)));
+        place(&mut art);
+        if unbaked {
+            let count = |art: &Node| if full { art.count_with_masks() as u64 } else { art.count() as u64 };
+            let placed = count(&art);
+            art = self.baked_where_placed(art, false);
+            let added = count(&art).saturating_sub(placed);
+            if charge_symbol_art(&mut self.symbol_nodes, added, || ((), added)).is_none() {
+                return self.over_symbol_limit(symbol);
+            }
+        }
+        Some(art)
+    }
+
+    /// Leave out an inline graphic of `symbol` whose effects make more art than fits, and those of it that
+    /// come after.
+    fn over_symbol_limit(&mut self, symbol: &str) -> Option<Node> {
+        self.over_budget_baked_symbols.insert(symbol.to_owned());
+        self.symbols_left_out += 1;
+        self.warn(SYMBOL_LIMIT);
+        None
+    }
+
     /// Warn when the live guides cut reshaped art whose effects are applied before placement.
     fn warn_sliced_effects(&mut self, symbol: &str, art: &Node, map: Option<NineSliceMap>, live: &Document) {
         let Some(map) = map else { return };
@@ -650,6 +693,33 @@ mod tests {
         assert_eq!(w.symbol_nodes, start + 25);
         assert!(w.place_expanded_instance(&one, "Badge", xf, &doc.symbols[0].art, true).is_none());
         assert_eq!(w.symbol_nodes, start + 25);
+    }
+
+    /// The copies that a Transform effect makes in an inline graphic count once: it fits with room for
+    /// exactly the objects it is written as. With less room it is left out, and so are later ones, uncharged.
+    #[test]
+    fn the_copies_in_an_inline_graphic_are_charged_once() {
+        let mut live = badge(&[Rect::new(0.0, 0.0, 10.0, 10.0)], fx("distort.transform", serde_json::json!({"moveH": 5, "copies": 40})));
+        live.set_symbol_nine_slice("Badge", None);
+        let mut doc = live.clone();
+        doc.symbols[0].art = Arc::new(vectorcraft_effects::bake_art(&mut live.clone(), &live.symbols[0].art).unwrap());
+        let source = (&live.symbols[0].art, true);
+        let place = |art: &mut Node| art.transform(Affine::scale(2.0), false);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        w.live = &live;
+        let objects = w.placed_inline_art("Badge", source, false, place).expect("room for the graphic").count() as u64;
+        assert!(objects > 40, "{objects}");
+        assert_eq!(w.symbol_nodes, objects);
+        w.symbol_nodes = MAX_SYMBOL_NODES - objects;
+        assert!(w.placed_inline_art("Badge", source, false, place).is_some());
+        assert_eq!(w.symbol_nodes, MAX_SYMBOL_NODES);
+        let start = MAX_SYMBOL_NODES - objects + 1;
+        w.symbol_nodes = start;
+        assert!(w.placed_inline_art("Badge", source, false, place).is_none());
+        let charged = w.symbol_nodes;
+        assert!(charged > start && charged < MAX_SYMBOL_NODES);
+        assert!(w.placed_inline_art("Badge", source, false, place).is_none());
+        assert_eq!(w.symbol_nodes, charged);
     }
 
     /// Type that lies in one 9-slice cell counts as the objects that baking makes of its one piece, not as
