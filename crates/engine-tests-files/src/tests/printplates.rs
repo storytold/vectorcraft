@@ -780,6 +780,7 @@ fn an_expanded_gradient_prints_on_its_own_plates() {
                 json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "color": process}]}),
             ),
             ("process", json!({"stops": red_to(json!({"offset": 1, "color": process}))})),
+            ("process, diamond", json!({"kind": "diamond", "stops": red_to(json!({"offset": 1, "color": process}))})),
             ("two inks, conic", json!({"kind": "conic", "stops": red_to(blue())})),
             ("two inks, diamond", json!({"kind": "diamond", "stops": red_to(blue())})),
             ("two inks, repeated", json!({"stops": red_to(blue()), "spread": "reflect", "repeats": 2})),

@@ -15984,7 +15984,8 @@ Colors between two tints of one global or spot swatch, or between a tint and pap
 tint. Where two spot inks mix, each ink has a part of its own in the clip group, named after the ink, and the upper part
 multiplies over the lower one: the inks stay on their plates and show printed over each other, as the gradient does. With
 translucent stops these parts share an opacity mask, and so does a mesh of a spot ink. A solid shape between a spot ink and process colors is filled with a
-gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. A mesh point can't
+gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. The shapes of a gradient that overprints lie side by side, and one without ink holds
+0.01% of a spot ink, so the inks below it print. A mesh point can't
 hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
 look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of a Lab ink that fades. Spot colors in a freeform gradient, in a gradient mixed around the hue
 wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes

@@ -4,6 +4,7 @@
 //! inks mix, each goes in a layer of its own, and the upper layers multiply over the lowest one: the
 //! canvas shows and the plates print the inks over each other, as they do for the gradient.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use vectorcraft_color::cms::{Cms, Intent, Model};
@@ -16,9 +17,10 @@ use vectorcraft_doc::{ColorMode, Document, Knockout, Node, OpacityMask};
 use vectorcraft_engine_art::doc_cms;
 
 /// The warning for a gradient whose spot colors its expanded art can't keep ([`InkNotes::lost`]).
-pub const SPOTS_TO_PROCESS: &str = "Spot colors in freeform gradients, in gradients mixed around the hue wheel and in gradients that mix Registration became process colors, as they are exported";
-/// The warning for art in layers that shows other colors than its gradient ([`InkNotes::shifted`]).
-pub const MIXES_SHIFTED: &str = "Some gradients became art with each spot color in a part of its own, so that it stays on its plate: the colors in between look a little different";
+pub const SPOTS_TO_PROCESS: &str = "Spot colors became process colors in gradients that can't keep them when expanded, such as freeform gradients and gradients mixed around the hue wheel";
+/// The warning for art that shows other colors than its gradient ([`InkNotes::shifted`]).
+pub const MIXES_SHIFTED: &str =
+    "Some gradients were expanded with each spot color kept on its plate, and the colors in between look a little different";
 
 /// An amount of ink that prints nothing.
 const NO_INK: f32 = 1e-4;
@@ -289,7 +291,7 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     let lab = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| matches!(spot_color(d, n), Some(Color::Lab { .. })));
     let fades =
         |a: &GradientStop, b: &GradientStop| lab(a) && if b.swatch == a.swatch { b.tint != a.tint } else { b.swatch.is_none() && is_white(&b.color) };
-    let lab_fades = g.stops.windows(2).any(|w| fades(&w[0], &w[1]) || fades(&w[1], &w[0]));
+    let lab_fades = g.stops.windows(2).any(|w| w[0].offset < w[1].offset && (fades(&w[0], &w[1]) || fades(&w[1], &w[0])));
     let shifted = (!names.is_empty() && !g.method.is_classic())
         || lab_fades
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
@@ -380,46 +382,46 @@ pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opac
     Some(group)
 }
 
-/// The art a gradient becomes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Expanded {
-    /// Solid shapes.
-    Steps,
-    /// A mesh over a fill.
-    Mesh,
-    /// The meshes of a gradient along or across a stroke ([`InkParts::Apart`]).
-    StrokeMeshes,
-}
-
 /// What expanding gradients changes about their inks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct InkNotes {
     /// Spot inks become process colors.
     pub lost: bool,
-    /// Colors between a spot ink and other colors look different ([`InkLayers::shifted`]).
+    /// Colors beside a spot ink look different ([`InkLayers::shifted`]).
     pub shifted: bool,
 }
 
-impl InkNotes {
-    /// Note what happens to `g`, expanded to `art`.
-    pub fn add(&mut self, d: &Document, g: &Gradient, art: Expanded) {
-        if spot_names(d, g).is_empty() {
-            return;
-        }
-        // The points of a mesh along a line are at the stops, so between two stops with one kind of
-        // ink each, it holds both without a point that prints them together.
-        let at_stops = g.kind == GradientKind::Linear && g.method.is_classic() && !g.moves_midpoints() && !g.stops.iter().any(prints_both);
-        let parts = match art {
-            Expanded::Steps => InkParts::Steps,
-            Expanded::Mesh if at_stops => InkParts::Mesh,
-            Expanded::Mesh | Expanded::StrokeMeshes => InkParts::Apart,
-        };
-        match ink_layers(d, g, parts) {
-            Some(kept) => self.shifted |= kept.shifted,
-            None => self.lost = true,
+thread_local! {
+    static NOTES: Cell<Option<InkNotes>> = const { Cell::new(None) };
+}
+
+/// Runs `f` and gives with its result what the gradients expanded in it changed about their inks
+/// ([`note_inks`]). Nested runs and unwinding leave the notes of the run around them as they were.
+pub fn noting_inks<T>(f: impl FnOnce() -> T) -> (T, InkNotes) {
+    struct Restore(Option<InkNotes>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NOTES.set(self.0);
         }
     }
+    let _outer = Restore(NOTES.replace(Some(InkNotes::default())));
+    let made = f();
+    (made, NOTES.get().unwrap_or_default())
+}
 
+/// Adds `notes` to those of the innermost [`noting_inks`] around the call.
+pub fn note_inks(notes: InkNotes) {
+    if let Some(noted) = NOTES.get() {
+        NOTES.set(Some(InkNotes { lost: noted.lost || notes.lost, shifted: noted.shifted || notes.shifted }));
+    }
+}
+
+/// Notes that `g` became art without links, which loses the spot inks it has.
+pub fn note_unlinked(d: &Document, g: &Gradient) {
+    note_inks(InkNotes { lost: !spot_names(d, g).is_empty(), shifted: false });
+}
+
+impl InkNotes {
     /// The warnings, in order.
     pub fn warnings(self) -> impl Iterator<Item = &'static str> {
         [(self.lost, SPOTS_TO_PROCESS), (self.shifted, MIXES_SHIFTED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text)

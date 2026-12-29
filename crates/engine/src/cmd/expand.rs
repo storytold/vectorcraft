@@ -34,7 +34,8 @@ pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, 
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
 use vectorcraft_flatten::gradient_inks::{
-    Expanded, InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked, unprinted_paint,
+    InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, note_inks, note_unlinked, noting_inks, prints_both, settle_links, stacked,
+    unprinted_paint,
 };
 use vectorcraft_flatten::outline::stand_in;
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
@@ -1066,38 +1067,29 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     {
         return Err(error);
     }
-    let stroke_inks = if stroke && e.stroke { super::pathops::stroke_ink_notes(&s.doc()?.doc, &selected_roots(s)?) } else { InkNotes::default() };
-    if stroke
-        && e.stroke
-        && let Err(e) = outline_stroke_except(s, &json!({}), &mut |d, l| fill_effects.keep_strokes(d, l))
+    let (outlined, stroke_inks) = noting_inks(|| {
+        if stroke && e.stroke { outline_stroke_except(s, &json!({}), &mut |d, l| fill_effects.keep_strokes(d, l)).map(|_| ()) } else { Ok(()) }
+    });
+    if let Err(e) = outlined
         && !super::pathops::is_no_stroked_paths(&e)
     {
         return Err(e);
     }
     let mut brought = BTreeSet::new();
-    // What happens to the inks of the gradients in the strokes above and the fills below.
-    let mut inks = stroke_inks;
+    let mut fill_inks = InkNotes::default();
     if fill {
         let doc = &s.doc()?.doc;
         let mut contour = false;
-        let art = if to == GradientTo::Mesh { Expanded::Mesh } else { Expanded::Steps };
         for root in selected_roots(s)?.iter().filter_map(|id| doc.node(*id)) {
             root.walk(&mut |n| {
                 let holds = |i: &AppearanceItem| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some());
-                let drawn = doc.leaf_with_open_fills_hidden(n);
-                if drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some()) && !only_shapes(doc, n) {
-                    contour = contour || drawn.appearance.items.iter().any(holds);
-                    // A clipping path keeps its fills, and so does a path whose gradient needs too many runs.
-                    if !n.is_clipping_path() && gradient_expands(doc, &drawn) {
-                        drawn.appearance.items.iter().filter_map(gradient_fill).for_each(|(_, g)| inks.add(doc, &g.gradient, art));
-                    }
-                }
+                contour = contour || (doc.leaf_with_open_fills_hidden(n).appearance.items.iter().any(holds) && !only_shapes(doc, n));
             });
         }
         if contour {
             return Err(bad(C, "Contour gradients cannot be expanded to vector objects or gradient meshes. Use Rasterize to bake their appearance."));
         }
-        let _ = with_dropped(|| expand_gradient_fills(s, to, &mut fill_effects));
+        fill_inks = noting_inks(|| _ = with_dropped(|| expand_gradient_fills(s, to, &mut fill_effects))).1;
         let held = super::intertwine::refused_under(&s.doc()?.doc, &selected_roots(s)?);
         let _ = with_dropped(|| expand_pattern_fills(s, &mut fill_effects));
         brought.extend(super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &held));
@@ -1147,6 +1139,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     for note in &passes.warnings {
         append_warning(&mut reply, note);
     }
+    let inks = InkNotes { lost: stroke_inks.lost || fill_inks.lost, shifted: stroke_inks.shifted || fill_inks.shifted };
     for note in inks.warnings() {
         append_warning(&mut reply, note);
     }
@@ -1370,7 +1363,14 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
                     return Ok(None);
                 }
                 let objects = if own_fill { effects.objects_of(d, &drawn, |i| gradient_fill(i).is_some()) } else { 0 };
-                Ok(with_whole_effects(effects, objects, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art))))
+                let (art, inks) = noting_inks(|| {
+                    with_whole_effects(effects, objects, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art)))
+                });
+                // A path that keeps its fills keeps their inks.
+                if art.is_some() {
+                    note_inks(inks);
+                }
+                Ok(art)
             })?;
             ids.push(id);
             changed += n;
@@ -1598,6 +1598,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
 fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &FillLayer, g: &GradientPaint, to: GradientTo) -> Option<Node> {
     let content = if g.gradient.kind == GradientKind::Freeform {
         let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d))?;
+        note_unlinked(d, &g.gradient);
         vec![Node::new(d.alloc_id(), NodeKind::Mesh(m))]
     } else {
         gradient_content(d, g, bounds, f.overprint, to)?
@@ -1622,7 +1623,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
 fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint: bool, to: GradientTo) -> Option<Vec<Node>> {
     let all = &g.gradient;
     // `None` as well for a mesh whose points would print process inks with a spot ink.
-    let art_of = |d: &mut Document, gradient: &Gradient, in_layers: bool| -> Option<Vec<Node>> {
+    let art_of = |d: &mut Document, gradient: &Gradient, in_layers: bool, overprint: bool| -> Option<Vec<Node>> {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
         // stays a gradient when the box needs more runs than are written).
         let g = GradientPaint { gradient: gradient.clone(), ..g.clone() };
@@ -1637,7 +1638,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                 vec![Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
             }
             GradientTo::Objects(n) => frame
-                // An overprinting step leaves the ink of one that it lies over, and of a stronger tint of its own ink.
+                // Steps that overprint lie side by side: over each other, the ink of one would print through the next.
                 .pieces(&mixed, n as usize, runs, in_layers && overprint)
                 .into_iter()
                 .map(|(shape, stop)| {
@@ -1653,15 +1654,16 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     };
     let kinds = if to == GradientTo::Mesh { [InkParts::Mesh, InkParts::Apart].as_slice() } else { &[InkParts::Steps] };
     for parts in kinds {
-        let Some(InkLayers { layers, opacity, .. }) = ink_layers(d, &g.gradient, *parts) else { break };
-        let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true)).collect::<Option<Vec<_>>>() else { continue };
+        let Some(InkLayers { layers, opacity, shifted }) = ink_layers(d, &g.gradient, *parts) else { break };
+        let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true, overprint)).collect::<Option<Vec<_>>>() else { continue };
+        note_inks(InkNotes { lost: false, shifted });
         if arts.len() == 1 && opacity.is_none() {
             return arts.pop();
         }
         let parts = arts.into_iter().map(|art| one_part(d, art)).collect::<Option<Vec<_>>>()?;
         let opacity = match opacity {
             Some(grays) => {
-                let art = art_of(d, &grays, true)?;
+                let art = art_of(d, &grays, true, false)?;
                 Some(one_part(d, art)?)
             }
             None => None,
@@ -1670,7 +1672,9 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     }
     // Without links to swatches, any two stops mix as one stop, so the runs of a gradient that
     // repeats keep the curve of Smooth midpoints between two swatches.
-    art_of(d, &g.gradient.without_links(), false)
+    let art = art_of(d, &g.gradient.without_links(), false, overprint)?;
+    note_unlinked(d, &g.gradient);
+    Some(art)
 }
 
 /// Replace every pattern fill of the selected paths by the tiles it paints (see [`expand_patterns`]).
