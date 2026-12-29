@@ -600,3 +600,41 @@ fn shift_space_momentary_rotate_view_uses_angle_guide() {
     run(&mut app, &ctx, vec![key(egui::Key::Space, false, egui::Modifiers::NONE)]);
     assert!(!view_tool_held(&app), "releasing Space ends momentary hold");
 }
+
+#[test]
+fn shift_space_same_pass_press_rotates_and_refuses_arrows() {
+    fn run(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    let mut rotate = RotateViewCanvasTool { 5: true, ..Default::default() };
+    let mut cx = context(view());
+    let nudge = ToolKey::nudge(egui::vec2(1.0, 0.0), craft::keymap::Mods::NONE);
+    assert!(!rotate.key(&nudge, &mut cx), "momentary Rotate View refuses arrow keys");
+    assert!(rotate.1.is_empty());
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    run(&mut app, &ctx, vec![]);
+
+    let shift = egui::Modifiers { shift: true, ..Default::default() };
+    let key = |k, pressed, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
+    let before = app.canvas_view().unwrap();
+    let start = before.rect.center() + egui::vec2(0.0, -80.0);
+    let end = before.rect.center() + egui::vec2(80.0, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: shift };
+
+    // Space + Shift + primary press all arriving in one pass must rotate, not pan.
+    run(&mut app, &ctx, vec![key(egui::Key::Space, true, shift), egui::Event::PointerMoved(start), button(start, true)]);
+    run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    let after = app.canvas_view().unwrap();
+    assert!((after.rotation - 90.0).abs() < 1.0, "expected ~90° rotation on same-pass press, got {}", after.rotation);
+    assert_eq!(after.center, before.center, "same-pass Shift+Space press must not pan");
+    run(&mut app, &ctx, vec![button(end, false), key(egui::Key::Space, false, egui::Modifiers::NONE)]);
+}

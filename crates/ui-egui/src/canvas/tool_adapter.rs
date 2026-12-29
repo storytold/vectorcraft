@@ -970,12 +970,14 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
+fn has_canvas_keys(ctx: &egui::Context, canvas: egui::Id) -> bool {
+    ctx.memory(|m| m.focused()).is_none_or(|id| id == canvas) && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx)
+}
+
 /// Whether the canvas `canvas` has the keys: nothing has the focus or the canvas itself has it (after a click on it),
 /// and the menu bar is neither focused nor open.
 pub(crate) fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
-    app.ui_ctx.as_ref().is_some_and(|ctx| {
-        ctx.memory(|m| m.focused()).is_none_or(|id| id == canvas) && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx)
-    })
+    app.ui_ctx.as_ref().is_some_and(|ctx| has_canvas_keys(ctx, canvas))
 }
 
 /// An arrow key the canvas took and the tool left. An arrow an application command is bound to runs it, as
@@ -1090,6 +1092,7 @@ pub(crate) struct RotateViewCanvasTool(
     bool,
     Option<(ViewTurn, CanvasView, f64)>,
     bool,
+    bool,
 );
 
 impl CanvasTool for RotateViewCanvasTool {
@@ -1144,6 +1147,9 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 
     fn key(&mut self, key: &ToolKey, _cx: &mut ToolContext<'_>) -> bool {
+        if self.5 {
+            return false;
+        }
         let ToolKey::Nudge { direction, mods, held, .. } = key else {
             return false;
         };
@@ -1257,8 +1263,9 @@ fn format_rotate_degrees(deg: f64) -> String {
     if (clean - clean.round()).abs() < 0.05 { format!("{clean:.0}°") } else { format!("{clean:.1}°") }
 }
 
-/// Whether momentary Rotate View (`Space+Shift` or the Rotate View hold key) should run through
-/// [`RotateViewCanvasTool`] instead of the framework's internal compass-rose rotate tool.
+/// Whether `Space+Shift` momentary Rotate View should run through [`RotateViewCanvasTool`] instead
+/// of the framework's internal compass-rose rotate tool. Dedicated `MomentaryCommands::RotateView`
+/// stays on `ToolHost`'s momentary handler so arbitrary rebound key releases are reconciled cleanly.
 fn want_momentary_rotate(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, momentary: &Momentary) -> bool {
     if app.session.tool_id() == "rotateView" {
         return false;
@@ -1267,18 +1274,23 @@ fn want_momentary_rotate(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, momenta
     if in_gesture {
         return app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.3.is_some());
     }
-    if !ui.input(|i| i.key_down(egui::Key::Space)) && momentary.held() == Some(MomentaryCommands::Hand) {
+    let held = momentary
+        .held()
+        .or_else(|| (has_canvas_keys(ui.ctx(), pass.id) && ui.input(|i| i.key_pressed(egui::Key::Space))).then_some(MomentaryCommands::Hand));
+    if held != Some(MomentaryCommands::Hand) || !ui.input(|i| i.key_down(egui::Key::Space)) {
         return false;
     }
     let (ui_mods, pass_mods) = (ui.input(|i| i.modifiers), pass.press.mods);
     let shift = ui_mods.shift || pass_mods.shift;
     let other = ui_mods.alt || ui_mods.command || ui_mods.ctrl || ui_mods.mac_cmd || pass_mods.alt || pass_mods.cmd || pass_mods.ctrl;
-    let shift_only = shift && !other;
-    momentary.held() == Some(MomentaryCommands::RotateView) || (momentary.held() == Some(MomentaryCommands::Hand) && shift_only)
+    shift && !other
 }
 
-fn keep_momentary_rotate(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass) -> bool {
-    ToolHost::in_gesture(ui.ctx(), pass.id) && app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.3.is_some())
+fn clear_unused_rotate_view(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
+    let keep = ToolHost::in_gesture(ui.ctx(), pass.id) && app.canvas.rotate_view_tool.as_ref().is_some_and(|r| r.3.is_some());
+    if !keep {
+        app.canvas.rotate_view_tool = None;
+    }
 }
 
 /// Runs the tool host on `tool` with the app's momentary set, which the app keeps across passes. A finger, once a pen
@@ -1291,6 +1303,7 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     let response = if want_momentary_rotate(app, ui, pass, &momentary) {
         let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
         rotate.2 = canvas_has_keys(app, pass.id);
+        rotate.5 = true;
         let response = ToolHost::new().navigates(crate::touch::finger_navigates_only()).run(ui, pass, &mut rotate);
         app.canvas.rotate_view_tool = Some(rotate);
         response
@@ -1450,9 +1463,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         let response = match app.session.tool_id() {
             "zoom" => {
                 app.canvas.hand = None;
-                if !keep_momentary_rotate(app, ui, pass) {
-                    app.canvas.rotate_view_tool = None;
-                }
+                clear_unused_rotate_view(app, ui, pass);
                 let mut zoom = app.canvas.zoom_tool.take().unwrap_or_else(|| craft::ui::canvas::ZoomTool::new(options));
                 zoom.options = options;
                 let response = host_run(app, ui, pass, &mut zoom);
@@ -1464,6 +1475,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
                 rotate.2 = canvas_has_keys(app, pass.id);
+                rotate.5 = false;
                 let response = host_run(app, ui, pass, &mut rotate);
                 for (direction, mods, arrow, patterns_only) in std::mem::take(&mut rotate.1) {
                     canvas_arrow(app, direction, mods, arrow, patterns_only);
@@ -1473,9 +1485,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
             }
             _ => {
                 app.canvas.zoom_tool = None;
-                if !keep_momentary_rotate(app, ui, pass) {
-                    app.canvas.rotate_view_tool = None;
-                }
+                clear_unused_rotate_view(app, ui, pass);
                 let mut hand = app.canvas.hand.take().unwrap_or_else(|| craft::ui::canvas::HandTool::new(options));
                 hand.options = options;
                 let response = host_run(app, ui, pass, &mut hand);
@@ -1490,9 +1500,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     } else {
         app.canvas.hand = None;
         app.canvas.zoom_tool = None;
-        if !keep_momentary_rotate(app, ui, pass) {
-            app.canvas.rotate_view_tool = None;
-        }
+        clear_unused_rotate_view(app, ui, pass);
         let mut tool = SessionTool::new(app, view_info, ui, pass.id);
         let response = host_run_session(&mut tool, ui, pass);
         rehover = tool.rehover.take();
@@ -1748,6 +1756,7 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let response = if want_momentary_rotate(&app, ui, pass, &momentary) {
         let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
         rotate.2 = canvas_has_keys(&app, pass.id);
+        rotate.5 = true;
         drop(app);
         let response = ToolHost::new().navigates(crate::touch::finger_navigates_only()).run(ui, pass, &mut rotate);
         let mut app = tool.app();
