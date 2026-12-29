@@ -127,11 +127,12 @@ fn export_with_report_inner(
         masks: true,
         tiles: true,
     };
-    // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
-    // on the baked pieces so only pieces that survive export report lost ink.
+    // Keep mesh and ink sources on pieces that geometry effects make before the page walk.
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let doc = scoped.as_ref();
-    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
+    let baked = vectorcraft_doc::with_mesh_sources(|| {
+        vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers))
+    });
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
