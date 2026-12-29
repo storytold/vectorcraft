@@ -2530,6 +2530,84 @@ mod tests {
         assert_eq!(updated["frequency"].as_f64(), Some(25.0), "entry params updated in place: {updated}");
     }
 
+    /// Sets `field` in the open Effect Settings dialog `dialog` and presses OK; the entry's params after it.
+    fn confirm_with(app: &mut VectorcraftApp, dialog: craft::ui::dialog::DialogId, entry: u64, field: &str, value: Value) -> Value {
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value)).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+        crate::dialogs::host::pump(app, &ctx);
+        app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone()
+    }
+
+    /// Sets `field` in the open Effect Settings dialog `dialog` and shows its preview for one frame; the previewed params.
+    fn previewed_with(app: &mut VectorcraftApp, dialog: craft::ui::dialog::DialogId, field: &str, value: Value) -> Value {
+        let ctx = app.ui_ctx.clone().unwrap();
+        let show = |app: &mut VectorcraftApp, on: bool| {
+            app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "preview", json!(on))).unwrap();
+            crate::dialogs::host::pump(app, &ctx);
+        };
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value)).unwrap();
+        show(app, true);
+        let previewed = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone().unwrap().1;
+        show(app, false);
+        previewed
+    }
+
+    #[test]
+    fn effect_settings_keeps_a_recorded_color_until_it_is_edited() {
+        let cmyk = serde_json::to_value(Color::cmyk(0.1, 0.9, 0.2, 0.0)).unwrap();
+        for color in [json!("#ff000080"), cmyk, json!([1.0, 0.0, 0.0])] {
+            let effect = "stylize.dropShadow";
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+            run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+            run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+            run(&mut app, "effect.apply", json!({ "effect": effect, "params": { "color": color, "blur": 3.0 } }));
+            let entry = entry_ids(&app, "effect.apply")[0];
+            let open = |app: &mut VectorcraftApp| {
+                let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+                crate::dialogs::effect::open_for_action_studio(app, entry, effect, recorded).unwrap();
+                app.effect_dialogs.effect.as_ref().unwrap().id
+            };
+            let dialog = open(&mut app);
+            let previewed = previewed_with(&mut app, dialog, "blur", json!(8.0));
+            assert_eq!(previewed["params"]["color"], color, "the preview draws the recorded color");
+            let updated = confirm_with(&mut app, dialog, entry, "blur", json!(9.0));
+            assert_eq!(updated["params"]["blur"].as_f64(), Some(9.0));
+            assert_eq!(updated["params"]["color"], color, "an edit of Blur keeps the recorded color");
+
+            let dialog = open(&mut app);
+            let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
+            assert_eq!(updated["params"]["color"], "#00ff00", "an edited color replaces {color}");
+        }
+    }
+
+    #[test]
+    fn vector_halftone_settings_keep_a_recorded_color_until_it_is_edited() {
+        let color = json!({ "c": 10, "m": 90, "y": 20, "k": 0 });
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "object.vectorHalftone", json!({ "frequency": 15.0, "color": color }));
+        let entry = entry_ids(&app, "object.vectorHalftone")[0];
+        let open = |app: &mut VectorcraftApp| {
+            let recorded = app.session.active().unwrap().action_studio.find_entry(entry).unwrap().params.clone();
+            crate::dialogs::halftone::open_for_action_studio(app, entry, recorded).unwrap();
+            app.effect_dialogs.halftone.as_ref().unwrap().id
+        };
+        let dialog = open(&mut app);
+        let previewed = previewed_with(&mut app, dialog, "frequency", json!(24.0));
+        assert_eq!(previewed["color"], color, "the preview draws the recorded color");
+        let updated = confirm_with(&mut app, dialog, entry, "frequency", json!(25.0));
+        assert_eq!(updated["frequency"].as_f64(), Some(25.0));
+        assert_eq!(updated["color"], color, "an edit of Frequency keeps the recorded color");
+
+        let dialog = open(&mut app);
+        let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
+        assert_eq!(updated["color"], "#00ff00", "an edited color replaces the recorded one");
+    }
+
     #[test]
     fn record_on_start_menu_item_toggles_pref() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());

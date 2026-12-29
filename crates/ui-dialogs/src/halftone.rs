@@ -18,7 +18,7 @@ use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_effects::addons::halftone::{INKS, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, ink_keys};
 
-use super::form::{fields_of, json_of};
+use super::form::{Recorded, fields_of, json_of};
 use super::halftone_pictures;
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
@@ -40,6 +40,8 @@ pub struct Open {
     pub preview: LivePreview,
     /// When opened from Action Studio's Effect Settings…, the entry id updated on OK.
     action_studio_entry: Option<u64>,
+    /// The entry's values, which the preview and OK keep until their rows are edited.
+    recorded: Recorded,
 }
 
 impl Open {
@@ -220,12 +222,13 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
     let ctx = app.ui_ctx().ok_or("no window")?;
     let document = app.session().active().map(|doc| (doc.uid, doc.reverts)).ok_or("no document")?;
     let mut defaults = fields().as_object().cloned().unwrap_or_default();
-    if let Some(seed) = seed {
-        defaults.extend(seed);
+    if let Some(seed) = &seed {
+        defaults.extend(seed.clone());
         canonical_choices(&mut defaults);
     }
     let rows = screen_params(false, &DialogFields::new());
     let initial = fields_of(&rows, &defaults);
+    let recorded = seed.map(|seed| Recorded::new(seed, &defaults, command_params(&initial))).unwrap_or_default();
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let keep_last = action_studio_entry.is_none();
     let dialog = HostedParamDialog::command(&ctx, CMD, initial, move |fields| {
@@ -248,7 +251,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
             };
             return Err(why.into());
         }
-        let params = command_params(&result.fields);
+        let params = open.params(&result.fields);
         if let Some(entry_id) = open.action_studio_entry {
             let mut merged = app
                 .session()
@@ -289,7 +292,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
         }
     });
     let id = open_held_with(app, dialog, ok, HeldOptions { cancel: Some(cancel), ..Default::default() }).ok_or("no window")?;
-    *app.effect_dialogs_halftone_mut() = Some(Open { id, document, preview: LivePreview::default(), action_studio_entry });
+    *app.effect_dialogs_halftone_mut() = Some(Open { id, document, preview: LivePreview::default(), action_studio_entry, recorded });
     Ok(Value::Null)
 }
 
@@ -326,7 +329,7 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let shown = app.dialogs().and_then(|host| {
         host.with(|h| {
             h.get_by_id::<HostedParamDialog>(open.id).map(|d| {
-                let params = command_params(d.fields());
+                let params = open.params(d.fields());
                 (d.is_previewing(), Value::Object(params))
             })
         })
@@ -349,6 +352,13 @@ pub fn previewing(app: &VectorcraftApp) -> bool {
 }
 
 impl Open {
+    /// The command's parameters from the dialog's `fields`, with the entry's own values where no row was edited.
+    fn params(&self, fields: &DialogFields) -> serde_json::Map<String, Value> {
+        let mut params = command_params(fields);
+        self.recorded.restore(&mut params);
+        params
+    }
+
     fn in_source(&self, app: &VectorcraftApp) -> bool {
         app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == self.document)
     }

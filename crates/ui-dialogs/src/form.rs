@@ -12,6 +12,7 @@ use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::cmd::color_value;
 use vectorcraft_plugins::{Manifest, Param as PluginParam, ParamSpec};
 
 use crate::i18n::LangExt as _;
@@ -180,12 +181,14 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
 }
 
 /// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
-/// RGB space ([`vectorcraft_plugins::manifest::color_value`]).
+/// RGB space ([`vectorcraft_plugins::manifest::color_value`]). Any other form is read as the commands read it, `[r, g, b]`
+/// among them ([`color_value`]).
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
-        Value::String(hex) => vectorcraft_color::Color::from_hex(hex)?,
-        _ => vectorcraft_plugins::manifest::color_value(value)?,
-    };
+        Value::String(hex) => vectorcraft_color::Color::from_hex(hex),
+        _ => vectorcraft_plugins::manifest::color_value(value),
+    }
+    .or_else(|| color_value(value))?;
     let [r, g, b, _] = color.to_rgba8(1.0);
     Some([r, g, b].map(|v| f32::from(v) / 255.0))
 }
@@ -297,6 +300,35 @@ pub fn json_of(params: &[Param], fields: &DialogFields) -> Map<String, Value> {
         .filter(|(k, _)| !k.starts_with("__") && *k != "preview")
         .map(|(k, v)| (k.to_owned(), json_value(params.iter().find(|p| p.key == k), v)))
         .collect()
+}
+
+/// The recorded values that a dialog's rows show, to keep until their rows are edited: a row can write the same value in
+/// another form, as a color row writes `#rrggbb` for every color. The default keeps nothing.
+#[derive(Default)]
+pub struct Recorded {
+    /// The recorded values.
+    values: Map<String, Value>,
+    /// What the rows of those values write before an edit.
+    opening: Map<String, Value>,
+}
+
+impl Recorded {
+    /// The values of `recorded` that a dialog opened on `shown` shows unchanged; `opening` is what its rows write then.
+    pub fn new(mut recorded: Map<String, Value>, shown: &Map<String, Value>, opening: Map<String, Value>) -> Self {
+        recorded.retain(|key, value| shown.get(key) == Some(value));
+        Self { values: recorded, opening }
+    }
+
+    /// Puts the recorded values back into `params`, which the rows write, where a row still writes what it opened with.
+    pub fn restore(&self, params: &mut Map<String, Value>) {
+        for (key, value) in params {
+            if let Some(recorded) = self.values.get(key)
+                && self.opening.get(key) == Some(&*value)
+            {
+                *value = recorded.clone();
+            }
+        }
+    }
 }
 
 /// The (label, value) choices of a parameter that picks one of some values.
@@ -674,6 +706,44 @@ mod plugin_field_tests {
         json.insert("preserve".into(), json!(false));
         assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false", "relative": [1, 0, 0]}));
         assert_eq!(fields_of(&params, &json).get("preserve"), Some(&FieldValue::Bool(false)));
+    }
+
+    #[test]
+    fn a_color_row_reads_the_forms_the_commands_take() {
+        let params = [Param::new("color", "Color", ParamKind::color(None))];
+        let read = |color: Value| fields_of(&params, &Map::from_iter([("color".to_owned(), color)])).color("color");
+        for red in [json!("#ff0000"), json!("#ff000080"), json!([1, 0.0, 0]), json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0})] {
+            assert_eq!(read(red.clone()), Some([1.0, 0.0, 0.0]), "{red}");
+        }
+        assert_eq!(read(json!({"gray": 0})), read(json!({"model": "gray", "k": 0.0})));
+        assert_eq!(read(json!({"c": 0, "m": 100, "y": 100, "k": 0})), read(json!({"model": "cmyk", "c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0})));
+        for bad in [json!([1, 0]), json!([1, "0", 0]), json!("red-ish")] {
+            assert_eq!(read(bad.clone()), None, "{bad}");
+        }
+    }
+
+    /// Only a row that is edited, or that showed another value than the recorded one, replaces the recorded value.
+    #[test]
+    fn an_unedited_row_keeps_the_recorded_value() {
+        let map = |value: Value| value.as_object().cloned().unwrap();
+        let values = map(json!({"color": "#ff000080", "mode": "CMYK", "size": 3}));
+        let shown = map(json!({"color": "#ff000080", "mode": "cmyk", "size": 3, "clip": true}));
+        let opening = map(json!({"color": "#ff0000", "mode": "cmyk", "size": 3, "clip": true}));
+        let recorded = Recorded::new(values, &shown, opening.clone());
+
+        let mut params = opening.clone();
+        params.insert("size".into(), json!(4));
+        recorded.restore(&mut params);
+        assert_eq!(Value::Object(params), json!({"color": "#ff000080", "mode": "cmyk", "size": 4, "clip": true}));
+
+        let mut params = opening.clone();
+        params.insert("color".into(), json!("#00ff00"));
+        recorded.restore(&mut params);
+        assert_eq!(params["color"], "#00ff00", "an edited color is written");
+
+        let mut params = opening.clone();
+        Recorded::default().restore(&mut params);
+        assert_eq!(params, opening, "without recorded values the rows' values stay");
     }
 
     #[test]
