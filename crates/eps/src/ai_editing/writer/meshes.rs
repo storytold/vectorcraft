@@ -22,7 +22,9 @@
 //! art cut to a clipping object is written whole, in a clipping group of the region it is cut to, as
 //! an image there is. On a large canvas a mesh is written at the canvas's scale, as paths are. A
 //! point linked to a spot or global process swatch is written in the swatch's named color at its tint
-//! ([`MeshInk`]). The reader reads no Lab colors in a mesh: a point in a Lab color, also one linked
+//! ([`MeshInk`]). A mesh in the tints of a CMYK ink's RGB color has the ink in its RGB form, and one in
+//! its CMYK tints in the CMYK form; one with both is written as its drawn look. The reader reads no Lab
+//! colors in a mesh: a point in a Lab color, also one linked
 //! to a Lab global swatch, is written in RGB, as a Lab fill is (in a CMYK document a point in an RGB
 //! or Lab color is written in CMYK). A mesh whose colors then mix to clearly other ones or that mixes
 //! two spot colors ([`same_between`]), or with a point in a Lab spot color or in a Lab swatch's color
@@ -34,7 +36,7 @@
 //! would change which part shows, so a folded mesh most of whose corners turn the negative way is
 //! written as its drawn look.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, Vec2};
@@ -111,19 +113,38 @@ struct MeshInk {
     own: Color,
     /// The color as the reader reads it from `space`.
     full: Color,
-    /// The RGB color its tints below 100% are mixed from ([`ai_ops::rgb_ink`]).
+    /// The RGB color its tints below 100% are mixed from ([`ai_ops::rgb_ink`]), also one that is its own.
     rgb: Option<Color>,
     spot: bool,
 }
 
 impl MeshInk {
     /// Whether `p`, linked to this swatch, shows its color at its tint: below 100%, the tint of its RGB
-    /// color where it has one, as the reader shows it.
+    /// color where it is written in that, as the reader shows it.
     fn shows(&self, p: &MeshPoint) -> bool {
         let tint = unit(p.tint);
-        let own = self.rgb.filter(|_| tint < 1.0).unwrap_or(self.own).tinted(tint);
-        p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
+        shows_tint(p, self.rgb.filter(|_| tint < 1.0).unwrap_or(self.own).tinted(tint))
     }
+
+    /// Write an ink with an RGB color for a mesh in which it has the tints of that color (`in_rgb`), in the
+    /// RGB form of its color space, or for one in its CMYK tints, in the CMYK form. The reader shows each
+    /// form in its own tints, whatever the swatch's are.
+    fn take_form(&mut self, in_rgb: bool) {
+        match self.rgb {
+            Some(rgb) if in_rgb => {
+                let mut space = String::from("[");
+                ps::push_nums(&mut space, &ai_ops::rgb_values(rgb).map(f64::from));
+                let _ = write!(space, "/DeviceRGB {} /Spot]", ps::bytes(self.name.as_bytes()));
+                (self.space, self.full) = (space, rgb);
+            }
+            _ => self.rgb = None,
+        }
+    }
+}
+
+/// Whether `p` shows `tint`, the tint of its swatch: that color, or one of its model that looks alike.
+fn shows_tint(p: &MeshPoint, tint: Color) -> bool {
+    p.color == tint || (p.color.model() == tint.model() && shows_alike(p.color, tint))
 }
 
 /// Whether `a` and `b` show within [`SETTLE_SHOWN`] of each other in each channel.
@@ -308,7 +329,12 @@ impl Writer<'_> {
             };
             let kind = if spot { "/Spot" } else { "/Process" };
             let _ = write!(space, "{model} {} {kind}]", ps::bytes(read_name.as_bytes()));
-            MeshInk { space, name: read_name, own, full, rgb: ai_ops::rgb_ink(self.doc, name), spot }
+            // An ink that the swatch itself has in RGB is written in CMYK too in a CMYK document.
+            let rgb = match own {
+                Color::Rgb { .. } if spot && self.doc.color_mode == ColorMode::Cmyk => Some(ai_ops::as_written(own)),
+                _ => ai_ops::rgb_ink(self.doc, name),
+            };
+            MeshInk { space, name: read_name, own, full, rgb, spot }
         });
         MeshSwatch { ink, keep: spot, global }
     }
@@ -333,6 +359,21 @@ impl Writer<'_> {
         let mut swatches: HashMap<&str, MeshSwatch> = HashMap::new();
         for name in m.points.iter().filter_map(|p| p.swatch.as_deref()) {
             swatches.entry(name).or_insert_with(|| self.mesh_swatch(name));
+        }
+        // The inks with an RGB color that a point has another tint of than a CMYK one.
+        let mut in_rgb: HashSet<&str> = HashSet::new();
+        for p in m.points.iter().filter(|p| unit(p.tint) < 1.0) {
+            if let Some(name) = p.swatch.as_deref()
+                && let Some(ink) = swatches.get(name).and_then(|s| s.ink.as_ref()).filter(|ink| ink.rgb.is_some())
+                && (matches!(ink.own, Color::Rgb { .. }) || !shows_tint(p, ink.own.tinted(unit(p.tint))))
+            {
+                in_rgb.insert(name);
+            }
+        }
+        for (name, swatch) in &mut swatches {
+            if let Some(ink) = &mut swatch.ink {
+                ink.take_form(in_rgb.contains(name));
+            }
         }
         let swatch_of = |p: &MeshPoint| p.swatch.as_deref().and_then(|name| swatches.get(name));
         let mut inks: Vec<Option<&MeshInk>> = m.points.iter().map(|p| swatch_of(p).and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p))).collect();

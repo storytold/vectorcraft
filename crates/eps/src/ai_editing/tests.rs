@@ -1540,6 +1540,27 @@ fn rgb_tints_of_a_cmyk_spot_ink_are_read_back_in_rgb() {
     }
 }
 
+/// The stop written for a moved midpoint between such an ink and white is read back in the ink's RGB tint.
+#[test]
+fn a_moved_midpoint_of_an_rgb_ink_is_read_back_in_rgb() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    doc.swatches.push(Swatch { name: "Harbor".into(), paint: solid(ink), global: true, spot: true });
+    doc.set_tint_source("Harbor", rgb);
+    let harbor = GradientStop { swatch: Some("Harbor".into()), midpoint: 0.25, ..GradientStop::new(0.0, ink) };
+    let mut ramp = Gradient::new(GradientKind::Linear, vec![harbor, GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    assert!(doc.source_stops(&mut ramp));
+    let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(ramp))), Paint::None, 0.0);
+    let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), look);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let Paint::Gradient(g) = back.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    let middle = g.gradient.stops.iter().find(|s| (s.offset - 0.25).abs() < 1e-3).unwrap_or_else(|| panic!("no stop at the midpoint: {g:?}"));
+    assert_eq!((middle.tint, middle.color, middle.tint_source()), (0.5, rgb.tinted(0.5), Some(rgb)));
+}
+
 /// A graphic style in a full CMYK spot ink is written when art has a tint of the ink mixed in RGB, and
 /// is read back in CMYK.
 #[test]
@@ -45798,20 +45819,35 @@ fn a_cmyk_documents_mesh_on_an_rgb_swatch_is_linked_to_its_cmyk_equivalent() {
     assert_mesh_links(mesh_of(&meshes_in(&again)[0]), &want, "saved again");
 }
 
-/// Points in the CMYK tints of a spot ink are written linked to it only while the reader shows them so:
-/// with an RGB color for the ink's tints, the mesh is written as its drawn look, with a warning.
+/// A mesh in the tints of an ink's RGB color and one in its CMYK tints are both read back in their own, also
+/// when the ink has the RGB color in the document, and the ink keeps it. A mesh that has tints of both is
+/// written as its drawn look.
 #[test]
-fn a_mesh_in_the_cmyk_tints_of_an_ink_with_rgb_tints_is_written_as_drawn() {
-    let ink = Color::cmyk(1.0, 0.7, 0.0, 0.1);
-    let mut doc = mesh_with_swatches(&painted_patch([1.0, 0.5, 0.25, 0.75].map(|t| linked("Harbor", ink, t))), &[("Harbor", ink, true)]);
-    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-    for rgb_tints in [false, true] {
-        if rgb_tints {
-            assert!(doc.set_tint_source("Harbor", Color::rgb(0.0, 0.25, 0.75)));
-        }
+fn a_mesh_keeps_its_rgb_or_cmyk_tints_of_an_ink() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let tints = [1.0, 0.5, 0.25, 0.75];
+    let in_cmyk = tints.map(|t| linked("Harbor", ink, t));
+    let in_rgb = tints.map(|t| if t < 1.0 { linked("Harbor", rgb, t) } else { linked("Harbor", ink, t) });
+    let mut in_both = in_cmyk.clone();
+    in_both[1] = in_rgb[1].clone();
+    for (what, paints, source, kept) in [
+        ("CMYK tints, no RGB color", &in_cmyk, false, true),
+        ("CMYK tints", &in_cmyk, true, true),
+        ("RGB tints", &in_rgb, true, true),
+        ("both", &in_both, true, false),
+    ] {
+        let mesh = painted_patch(paints.clone());
+        let mut doc = mesh_with_swatches(&mesh, &[("Harbor", ink, true)]);
+        doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        assert!(!source || doc.set_tint_source("Harbor", rgb));
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == writer::MESHES), rgb_tints, "{:?}", out.warnings);
-        assert_eq!(holds_a_mesh(&read_back(&doc)), !rgb_tints);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::MESHES), !kept, "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(holds_a_mesh(&back), kept, "{what}");
+        assert_eq!(back.ink_color("Harbor").and_then(|ink| ink.tints), source.then_some(rgb), "{what}");
+        if kept {
+            assert_mesh_exact(mesh_of(&meshes_in(&back)[0]), &mesh, what);
+        }
     }
 }
 

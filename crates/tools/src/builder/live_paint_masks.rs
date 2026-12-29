@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use kurbo::{ParamCurve, PathSeg};
+use kurbo::{Line, ParamCurve, PathSeg};
 use vectorcraft_doc::GapOptions;
 use vectorcraft_doc::hit::{AncestorClips, HitOptions, WHOLE_SEGMENT};
 
@@ -228,8 +228,7 @@ fn take_shown_outline(masks: &AncestorClips, pd: &PathData, left: &mut usize) ->
     let mut subpaths = vec![];
     for sp in &pd.subpaths {
         let mut whole = true;
-        let mut shown = (0..sp.segment_count()).flat_map(|i| {
-            let seg = PathSeg::Cubic(sp.segment(i));
+        let mut shown = outline_segments(sp).flat_map(|seg| {
             let ranges = masks.shown_ranges(&seg);
             whole &= ranges == [WHOLE_SEGMENT];
             ranges.into_iter().map(move |(from, to)| if (from, to) == WHOLE_SEGMENT { seg } else { seg.subsegment(from..to) })
@@ -247,9 +246,19 @@ fn take_shown_outline(masks: &AncestorClips, pd: &PathData, left: &mut usize) ->
     Ok(PathData::new(subpaths))
 }
 
+/// The segments of `sp`, each one without handles as a line. A piece cut from a line is then a line too.
+/// Cut from the curve that [`SubPath::segment`] gives, the piece gets a handle at one end, and the planar
+/// map of that piece and a line in the same place can miss the faces along them.
+fn outline_segments(sp: &SubPath) -> impl Iterator<Item = PathSeg> {
+    (0..sp.segment_count()).map(move |i| {
+        let c = sp.segment(i);
+        if sp.segment_is_line(i) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) }
+    })
+}
+
 /// The segments of the outline of `pd` that `masks` show, in path order.
 fn shown_outline(masks: &AncestorClips, pd: &PathData) -> impl Iterator<Item = PathSeg> {
-    pd.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |i| PathSeg::Cubic(sp.segment(i)))).flat_map(move |seg| {
+    pd.subpaths.iter().flat_map(outline_segments).flat_map(move |seg| {
         masks.shown_ranges(&seg).into_iter().map(move |(from, to)| if (from, to) == WHOLE_SEGMENT { seg } else { seg.subsegment(from..to) })
     })
 }
@@ -543,6 +552,48 @@ mod tests {
             let outline = HitOptions { outline: true, ..Default::default() };
             assert_eq!(made_face_shows(&d, &roots, p, outline), Ok(true), "{name}: Outline view has no masks");
         }
+    }
+
+    /// Lines that show enclose a face also with lines in the same place that a mask cuts, below or above.
+    #[test]
+    fn shown_lines_enclose_a_face_over_cut_lines_in_the_same_place() {
+        let cut = Some(Rect::new(-20.0, -20.0, 20.0, 120.0));
+        let [left, _, level] = TRIANGLE;
+        for (name, hidden) in [("left", &[left][..]), ("level", &[level]), ("all", &TRIANGLE)] {
+            for below in [true, false] {
+                let mut d = Document::new(500.0, 500.0);
+                let mut roots = if below { lines(&mut d, hidden, cut) } else { vec![] };
+                roots.extend(lines(&mut d, &TRIANGLE, None));
+                if !below {
+                    roots.extend(lines(&mut d, hidden, cut));
+                    // The group takes the place of the front-most object, which shows.
+                    roots.extend(lines(&mut d, &[[200.0, 0.0, 200.0, 50.0]], None));
+                }
+                let mut faces = MadeFaces::new(&d, &roots, HitOptions::default());
+                assert_eq!(faces.shows_face(Point::new(50.0, 30.0)), Ok(true), "{name}, below: {below}");
+                assert_eq!(faces.shows_face(Point::new(150.0, 30.0)), Ok(false), "{name}, below: {below}: beside the triangle");
+            }
+        }
+    }
+
+    /// What a mask shows of a line is a line without handles; what it shows of a curve is a curve.
+    #[test]
+    fn a_piece_cut_from_a_line_is_a_line() {
+        let mut d = Document::new(500.0, 500.0);
+        let [x0, y0, x1, y1] = TRIANGLE[0];
+        let mut path = shapes::line(Point::new(x0, y0), Point::new(x1, y1));
+        let curve = kurbo::CubicBez::new((5.0, 0.0), (10.0, 40.0), (30.0, 70.0), (55.0, 100.0));
+        path.subpaths.extend(PathData::from_bezpath(&BezPath::from_path_segments([PathSeg::Cubic(curve)].into_iter())).subpaths);
+        let node = Node::path(d.alloc_id(), path.clone(), Appearance::default());
+        let id = node.id;
+        clipped(&mut d, node, shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 120.0)));
+        let masks = masks_around(&d, id, HitOptions::default());
+
+        let taken = take_shown_outline(&masks, &path, &mut 10).unwrap();
+        assert_eq!(taken.subpaths.iter().map(|sp| (sp.segment_count(), sp.segment_is_line(0))).collect::<Vec<_>>(), [(1, true), (1, false)]);
+        let end = taken.subpaths[0].segment(0).p3;
+        assert!(end.distance(Point::new(20.0, 30.0)) < 1e-3, "{end:?}");
+        assert_eq!(shown_outline(&masks, &path).map(|seg| matches!(seg, PathSeg::Line(_))).collect::<Vec<_>>(), [true, false]);
     }
 
     /// Lines that show enclose a face together, also where a closed path that is hidden there encloses it.
