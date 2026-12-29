@@ -146,23 +146,31 @@ impl Renderer {
         ctx.pop_layer();
     }
 
-    /// [`Self::group`] of the art that a clipping path clips. With `over_frame`, the art is the
-    /// elements of a knockout group over the frame the clipping path has painted. When they blend,
-    /// they are drawn offscreen inside the bounds of the clip, over a copy of what `ctx` holds there,
-    /// so they replace each other over the frame and blend with it. With a layer open around them,
-    /// which can't be copied, a layer of their own keeps their knockout shapes from erasing the
-    /// frame. The clip cuts the finished drawing once, so no element shows through from under
-    /// another at the edge of the clip.
+    /// [`Self::group`] of the art that a clipping path clips. With `knockout`, the art is the
+    /// elements of a knockout group, and with `over_frame` they lie over the frame the clipping path
+    /// has painted. The clip cuts their finished drawing once, so no element shows through from under
+    /// another at the edge of the clip. Elements that blend with the frame or with the backdrop of
+    /// their group are drawn offscreen inside the bounds of the clip, over a copy of what `ctx` holds
+    /// there, so they replace each other and blend with what is below them. With neither below them,
+    /// or with a layer open around them, which can't be copied, they are drawn in a layer of their
+    /// own, which also keeps their knockout shapes from erasing the frame.
     ///
     /// This drawing happens regardless of the budget. Its pixels, like those of
     /// [`Self::knockout_over`], aren't charged to the groups in the art. The clip's own group is
     /// drawn offscreen and charged for a region that contains the clip's region, so this drawing
     /// adds at most two pixmaps of the clip's region for each such charged group.
-    pub(crate) fn clipped_group(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, over_frame: bool, draw: &mut Content) {
-        if !over_frame || !c.blends {
+    pub(crate) fn clipped_group(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        c: Composite,
+        (knockout, over_frame): (bool, bool),
+        draw: &mut Content,
+    ) {
+        if !knockout || !c.blends {
             return self.group(ctx, f, c, draw);
         }
-        if self.nested > 0 {
+        if self.nested > 0 || !over_frame && self.backdrop.is_none() {
             return self.group(ctx, f, Composite { blends: false, ..c }, draw);
         }
         let Some(r) = region(ctx, f, c.bounds) else { return };
