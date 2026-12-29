@@ -30,6 +30,8 @@ const MAX_HOST_FONT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 thread_local! {
     /// The background fetch runs once per page, though a graphics restart creates the app again.
     static BACKGROUND_STARTED: Cell<bool> = const { Cell::new(false) };
+    // Registrations can outlive a graphics runner. The next live runner takes them up together.
+    static DOCUMENT_FONTS_CHANGED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Fetches the interface font stack's served faces with the browser's `fetch`, and keeps its time.
@@ -75,7 +77,7 @@ pub async fn load_startup_fonts() -> usize {
 }
 
 /// Start the bundled background faces and optional host manifest once per page. When a face
-/// registers, wake the current runner so the font menus and canvas pick it up.
+/// registers, wake the current runner so the font menus and document layouts pick it up.
 pub fn spawn_background_fonts(ctx: crate::keys::ContextSlot) {
     if BACKGROUND_STARTED.with(|s| s.replace(true)) {
         return;
@@ -91,18 +93,24 @@ pub fn spawn_background_fonts(ctx: crate::keys::ContextSlot) {
                 next.set(i + 1);
                 let Some(f) = queue.get(i) else { break };
                 if load(f, BACKGROUND_TIMEOUT_MS).await {
-                    request_background_repaint(&ctx);
+                    note_document_font_ready(&ctx);
                 }
             }
         });
     }
 }
 
-/// The document font database survives graphics restarts. Wake whichever runner can draw it now.
-fn request_background_repaint(ctx: &crate::keys::ContextSlot) {
+/// Register the pending reflow before waking whichever runner can draw the new font.
+fn note_document_font_ready(ctx: &crate::keys::ContextSlot) {
+    DOCUMENT_FONTS_CHANGED.with(|changed| changed.set(true));
     if let Some(ctx) = ctx.borrow().as_ref() {
         ctx.request_repaint();
     }
+}
+
+/// Takes the pending reflow for the runner's next app tick.
+pub(crate) fn take_document_font_refresh() -> bool {
+    DOCUMENT_FONTS_CHANGED.with(|changed| changed.replace(false))
 }
 
 /// The optional host manifest is fetched after startup. Keep its requests sequential so
@@ -126,7 +134,7 @@ async fn load_host_fonts(ctx: crate::keys::ContextSlot) {
         match result {
             Ok(bytes) => {
                 if FontDb::global().add_font(bytes) > 0 {
-                    request_background_repaint(&ctx);
+                    note_document_font_ready(&ctx);
                 }
             }
             Err(error) => log::warn!("host document font {}: {error}", file.path),

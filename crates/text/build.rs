@@ -21,9 +21,9 @@
 //! It also writes `WEB_FONTS`: the faces listed in `web-fonts.txt`, which web builds fetch from
 //! `fonts/<sha16>/` beside the wasm instead of embedding (`cargo xtask web-fonts` copies them
 //! there; `apps/vectorcraft-web/src/fonts.rs` fetches them). A list line the manifest lacks is left
-//! out with a warning, never an error, and never costs the desktop its fonts. Web builds also get
-//! The interface font table, `SERVED_FONTS`, uses the same content-addressed URLs as `WEB_FONTS`.
-//! `LANGUAGE_NAME_FACES` embeds a few kilobytes cut from the Chinese face
+//! out with a warning, never an error, and never costs the desktop its fonts.
+//! Web builds also get the interface font table, `SERVED_FONTS`, which shares the content-addressed
+//! URLs in `WEB_FONTS`, and `LANGUAGE_NAME_FACES`, which embeds a few kilobytes cut from the Chinese face
 //! (`build/language_names.rs`), so listing the languages does not fetch that face.
 
 use std::fmt::Write as _;

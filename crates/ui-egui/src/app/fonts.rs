@@ -100,9 +100,14 @@ impl VectorcraftApp {
         let _ = (ctx, now);
     }
 
-    /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
-    /// or the Fonts panel scanned them after an install or a removal,
-    /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
+    /// Schedules a font rescan for the next frame after a background document font registers.
+    pub fn note_document_fonts_changed(&self) {
+        self.fonts_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the
+    /// watch, Fonts panel or browser loader found a font change, runs `text.rescanFonts` so
+    /// documents and lists take it up. It reads no input, so a second pass
     /// of a frame changes nothing. While a script or a plug-in holds the documents, the fonts wait, so the layout stays as it is.
     /// The command is not added to an action being recorded, since nobody chose it.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
@@ -259,7 +264,7 @@ mod tests {
         app.session.script_frames = true;
         app.run("script.run", json!({"source": "$.writeln('running')", "name": "fonts.js"})).unwrap();
         assert!(app.session.script_running());
-        app.fonts_changed.store(true, Ordering::Release);
+        app.note_document_fonts_changed();
 
         app.follow_fonts();
         assert!(app.fonts_changed.load(Ordering::Acquire), "the change waits for the script");
@@ -267,6 +272,66 @@ mod tests {
         assert!(app.session.script_abandon());
         app.follow_fonts();
         assert!(!app.fonts_changed.load(Ordering::Acquire), "the fonts are read again");
+    }
+
+    #[test]
+    fn a_late_document_font_remeasures_korean_point_type_and_linked_frames() {
+        use craft_geom::kurbo::Shape as _;
+        use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        let family = "Late Hangul Reflow 12677";
+        let fonts = FontDb::global();
+        assert!(fonts.styles(family).is_empty(), "the named face is unavailable when type is created");
+        let point = app.run("text.create", json!({"x": 10, "y": 200, "text": "한한한", "font": family, "size": 12})).unwrap()["id"].as_u64().unwrap();
+        let story = "한 ".repeat(48);
+        let first = app
+            .run(
+                "text.create",
+                json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "fit": "none", "area": {"width": 120, "height": 36}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let last = app.run("text.thread.add", json!({"from": first, "rect": [300, 10, 150, 500]})).unwrap()["id"].as_u64().unwrap();
+        let point_width =
+            |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(point)).unwrap().geometric_bounds().unwrap().width();
+        let object_range = |app: &mut VectorcraftApp, id| app.run("text.getRange", json!({"id": id})).unwrap();
+        let width_before = point_width(&app);
+        let point_range = object_range(&mut app, point);
+        let first_range = object_range(&mut app, first);
+        let last_range = object_range(&mut app, last);
+        assert_eq!(point_range["runs"][0]["style"]["font_family"], family);
+        assert_eq!(first_range["runs"][0]["style"]["font_family"], family);
+        let first_before = first_range["text"].as_str().unwrap();
+        let last_before = last_range["text"].as_str().unwrap();
+        assert!(!first_before.is_empty() && !last_before.is_empty(), "the story already spans both frames");
+        assert_eq!(format!("{first_before}{last_before}"), story);
+
+        let info = FileFontInfo {
+            family: family.into(),
+            style: "Regular".into(),
+            postscript: "LateHangulReflow12677-Regular".into(),
+            ascent: 800.0,
+            descent: -200.0,
+            ..Default::default()
+        };
+        let glyphs = [FileGlyph { ch: '한', outline: craft_geom::Rect::new(0.0, 0.0, 2000.0, 700.0).to_path(0.1), advance: 2200.0 }];
+        assert_eq!(fonts.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+        assert_eq!(point_width(&app), width_before);
+
+        app.note_document_fonts_changed();
+        app.follow_fonts();
+
+        assert!(point_width(&app) > width_before, "point type takes up the wider face");
+        let first_range = object_range(&mut app, first);
+        let last_range = object_range(&mut app, last);
+        let first_after = first_range["text"].as_str().unwrap();
+        let last_after = last_range["text"].as_str().unwrap();
+        assert!(first_after.len() < first_before.len(), "some text flows from the first frame into the second");
+        assert!(last_after.len() > last_before.len(), "the second frame takes up the overflow");
+        assert_eq!(format!("{first_after}{last_after}"), story, "reflow preserves the whole story");
     }
 
     #[test]
