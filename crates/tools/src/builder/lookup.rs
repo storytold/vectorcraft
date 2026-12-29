@@ -1,8 +1,9 @@
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
-use vectorcraft_doc::hit::{AncestorClips, HitOptions};
+use vectorcraft_doc::hit::HitOptions;
 
 use super::clipped::{lines_of, shown, shows_an_outline};
 use super::fill_area::Masks;
+use super::live_paint_masks::masks_around;
 use super::*;
 
 pub use vectorcraft_doc::live_paint::{EDGE_NAME, FACE_NAME, LIVE_PAINT_NAME, SOURCES_NAME};
@@ -597,7 +598,7 @@ pub fn live_paint_at(doc: &Document, p: Point) -> Option<NodeId> {
 pub(super) fn live_paint_at_where(doc: &Document, p: Point, opt: HitOptions, takes: impl Fn(NodeId) -> bool) -> Option<NodeId> {
     let mut hit = None;
     doc.walk(|n| {
-        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) && AncestorClips::new(doc, n.id, opt).contains(p) {
+        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) && masks_around(doc, n.id, opt).contains(p) {
             hit = Some(n.id);
         }
     });

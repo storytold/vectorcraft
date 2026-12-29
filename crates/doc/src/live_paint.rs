@@ -95,6 +95,14 @@ impl GapOptions {
     pub fn max_gap(&self) -> Option<f64> {
         self.detect.then(|| self.size.points())
     }
+
+    /// The Gap Options of Live Paint groups merged into one, given bottom-most first: the bottom-most
+    /// group's when its Gap Detection is on; else Gap Detection on with Small Gaps when another
+    /// group's is on; else the bottom-most group's.
+    pub fn merged(groups: &[Self]) -> Self {
+        let Some(&bottom) = groups.first() else { return Self::default() };
+        if !bottom.detect && groups.iter().any(|g| g.detect) { Self { detect: true, size: GapSize::Small, ..bottom } } else { bottom }
+    }
 }
 
 impl Node {

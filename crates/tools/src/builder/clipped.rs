@@ -1,6 +1,6 @@
 //! What clipping masks show of the art that the Shape Builder and Live Paint take.
 
-use super::fill_area::{Masks, clip_to_with, mask_of, mask_outline, middle, shown_pieces, shows_through, split};
+use super::fill_area::{Masks, clip_to_with, mask_in, mask_of, mask_outline, middle, shown_pieces, shows_through, split};
 use super::lookup::{fill_closes, node_outline};
 use super::mask::Area;
 use super::*;
@@ -87,7 +87,7 @@ pub(super) fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks
     let Some((_, around)) = line.split_last() else { return Ok(Some(shape)) };
     let mut out = shape;
     for a in around {
-        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| doc.node(*a).and_then(mask_of)) else { continue };
+        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| mask_in(doc, *a)) else { continue };
         if line.contains(mask) {
             continue;
         }
