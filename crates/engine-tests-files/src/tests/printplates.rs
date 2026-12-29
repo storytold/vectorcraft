@@ -783,21 +783,18 @@ fn an_expanded_gradient_prints_on_its_own_plates() {
             ("two inks, conic", json!({"kind": "conic", "stops": red_to(blue())})),
             ("two inks, diamond", json!({"kind": "diamond", "stops": red_to(blue())})),
             ("two inks, repeated", json!({"stops": red_to(blue()), "spread": "reflect", "repeats": 2})),
-            ("white, Perceptual", json!({"method": "perceptual", "stops": red_to(json!({"offset": 1, "color": "#ffffff"}))})),
             (
                 "a hard edge",
                 json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.55, "swatch": "Red Ink", "tint": 40}, {"offset": 0.55, "swatch": "Blue Ink"}, {"offset": 1, "color": {"gray": 0}}]}),
             ),
         ];
         for (name, gradient) in gradients {
-            // A tint of an ink isn't quite the color a Perceptual gradient shows.
-            let tints = name.contains("Perceptual");
             for to in ["objects", "mesh"] {
                 let mut s = two_inks(mode);
                 square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
                 let what = format!("{mode}, {name}, {to}");
-                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), if tints { 20 } else { 4 });
-                assert_eq!(reply["warning"].is_null(), !tints, "{what}: {reply}");
+                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), 4);
+                assert!(reply["warning"].is_null(), "{what}: {reply}");
             }
         }
     }
@@ -831,6 +828,7 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
         (json!({"method": "hue-clockwise", "stops": red_to(process.clone())}), "objects", "became process colors"),
         (json!({"kind": "radial", "stops": red_to(process.clone())}), "mesh", "look a little different"),
         (json!({"stops": red_to(process.clone())}), "along", "look a little different"),
+        (json!({"method": "perceptual", "stops": red_to(json!({"offset": 1, "color": "#ffffff"}))}), "objects", "look a little different"),
     ] {
         let mut s = two_inks("rgb");
         square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
@@ -855,6 +853,7 @@ fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
         square(&mut s, 0.0, 200.0, json!({"color": {"c": 0, "m": 0, "y": 60, "k": 0}}));
         let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));
         run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
-        check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({})), 255);
+        // The 40 steps are 4 pt wide, so no pixel lies on an edge between two.
+        check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({"steps": 40})), 8);
     }
 }

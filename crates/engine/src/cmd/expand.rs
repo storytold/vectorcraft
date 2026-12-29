@@ -1633,7 +1633,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                 vec![Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
             }
             GradientTo::Objects(n) => frame
-                // An overprinting step leaves the inks it doesn't print in the ones under it.
+                // An overprinting step leaves the ink of one that it lies over, and of a stronger tint of its own ink.
                 .pieces(&mixed, n as usize, runs, in_layers && overprint)
                 .into_iter()
                 .map(|(shape, stop)| {
@@ -2008,36 +2008,19 @@ impl Frame {
     /// end, for a radial one, nested ellipses (largest first), for a conic one, wedges around the
     /// center from each band's start to the seam, for a diamond one, nested squares (largest
     /// first). Each paints over the ones below except its band, so no seam shows between bands.
-    /// With translucent stops each shape is just its band, so nothing doubles up. With `inks_apart`
-    /// each paints over the ones of its own ink only (a wedge is just its band). Stops repeated
+    /// With translucent stops, or `apart`, each shape is just its band, so nothing doubles up. Stops repeated
     /// in `runs` ([`padded_on`]) get the same whole number of bands in each run ([`band_edges`]).
-    fn pieces(&self, g: &Gradient, n: usize, runs: Option<(f64, usize)>, inks_apart: bool) -> Vec<(PathData, GradientStop)> {
-        let opaque = g.stops.iter().all(|s| s.opacity >= 1.0);
+    fn pieces(&self, g: &Gradient, n: usize, runs: Option<(f64, usize)>, apart: bool) -> Vec<(PathData, GradientStop)> {
+        let opaque = !apart && g.stops.iter().all(|s| s.opacity >= 1.0);
         let color = |e: &[f64], k: usize| {
             let (a, b) = (e.get(k).copied().unwrap_or(0.0), e.get(k + 1).copied().unwrap_or(1.0));
             g.stop_at(((a + b) / 2.0) as f32)
-        };
-        // The bands that the shape of band `k` can lie over and under: from the first to before the last.
-        let shared = |bands: &[GradientStop]| -> Vec<(usize, usize)> {
-            if !opaque {
-                return (0..bands.len()).map(|k| (k, k + 1)).collect();
-            }
-            let one_ink = |a: &GradientStop, b: &GradientStop| !inks_apart || (a.swatch == b.swatch && prints_both(a) == prints_both(b));
-            let mut at = 0;
-            bands
-                .chunk_by(one_ink)
-                .flat_map(|run| {
-                    let from = at;
-                    at += run.len();
-                    std::iter::repeat_n((from, at), run.len())
-                })
-                .collect()
         };
         if let Some((geom, b, _)) = &self.conic {
             // Evenly spaced around the turn, as the wedges are.
             let n = band_edges(0.0, 1.0, n, runs).len().saturating_sub(1);
             return geom
-                .conic_wedges(*b, n, opaque && !inks_apart)
+                .conic_wedges(*b, n, opaque)
                 .into_iter()
                 .map(|(pts, t)| (PathData::single(SubPath::polyline(&pts, true)), g.stop_at(t as f32)))
                 .collect();
@@ -2052,48 +2035,47 @@ impl Frame {
                 let pts: Vec<Point> = [0.0, 0.25, 0.5, 0.75].iter().map(|&u| *frame * (diamond_perimeter(u).to_vec2() * t).to_point()).collect();
                 SubPath::polyline(&pts, true)
             };
-            let stops: Vec<GradientStop> = (0..edges.len().saturating_sub(1)).map(|k| color(&edges, k)).collect();
-            return (shared(&stops).into_iter().zip(stops).enumerate().rev())
-                .map(|(k, ((from, _), stop))| {
+            return (0..edges.len().saturating_sub(1))
+                .rev()
+                .map(|k| {
                     let mut shape = PathData::single(square(edges.get(k + 1).copied().unwrap_or(*reach)));
-                    if from > 0 {
-                        let mut hole = square(edges.get(from).copied().unwrap_or(0.0));
+                    if !opaque && k > 0 {
+                        let mut hole = square(edges.get(k).copied().unwrap_or(0.0));
                         hole.reverse();
                         shape.subpaths.push(hole);
                     }
-                    (shape, stop)
+                    (shape, color(&edges, k))
                 })
                 .collect();
         }
         let edges = band_edges(self.t0, self.t1, n, runs);
         let bands = edges.len().saturating_sub(1);
         let edge = |k: usize| edges.get(k).copied().unwrap_or(self.t1);
-        let stops: Vec<GradientStop> = (0..bands).map(|k| color(&edges, k)).collect();
-        let shapes_of = shared(&stops).into_iter().zip(stops).enumerate();
         if self.radial {
             let ellipse = |t: f64| {
                 let c = self.focal + (self.start - self.focal) * t;
                 let m = Affine::new([self.along.x * t, self.along.y * t, self.across.x * t, self.across.y * t, c.x, c.y]);
                 shapes::ellipse(Rect::new(-1.0, -1.0, 1.0, 1.0)).transformed(m)
             };
-            return shapes_of
+            return (0..bands)
                 .rev()
-                .map(|(k, ((from, _), stop))| {
+                .map(|k| {
                     let mut shape = ellipse(edge(k + 1));
-                    if from > 0 {
-                        let mut hole = ellipse(edge(from)).subpaths.remove(0);
+                    if !opaque && k > 0 {
+                        let mut hole = ellipse(edge(k)).subpaths.remove(0);
                         hole.reverse();
                         shape.subpaths.push(hole);
                     }
-                    (shape, stop)
+                    (shape, color(&edges, k))
                 })
                 .collect();
         }
-        shapes_of
-            .map(|(k, ((_, to), stop))| {
-                let (a, b) = (edge(k), edge(to));
+        (0..bands)
+            .map(|k| {
+                let a = edge(k);
+                let b = if opaque { self.t1 } else { edge(k + 1) };
                 let pts = [self.at(a, self.s0), self.at(b, self.s0), self.at(b, self.s1), self.at(a, self.s1)];
-                (PathData::single(SubPath::polyline(&pts, true)), stop)
+                (PathData::single(SubPath::polyline(&pts, true)), color(&edges, k))
             })
             .collect()
     }
