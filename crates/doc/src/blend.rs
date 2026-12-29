@@ -81,8 +81,10 @@ use crate::text::TextObject;
 
 mod contours;
 mod keys;
+mod turned;
 
 pub use keys::rekeyed_spec;
+pub use turned::most_blend_steps_at;
 
 // =====================================================================================
 // Colour / paint interpolation
@@ -7792,9 +7794,11 @@ fn spatial_steps(ba: Rect, bb: Rect, scale: f64) -> usize {
     let dx = (ba.x0 - bb.x0).abs().max((ba.x1 - bb.x1).abs()) * scale;
     let dy = (ba.y0 - bb.y0).abs().max((ba.y1 - bb.y1).abs()) * scale;
     let q = (dx / w).max(dy / h);
-    if !q.is_finite() {
-        return 1;
-    }
+    if q.is_finite() { ratio_steps(q) } else { 1 }
+}
+
+/// The steps between keys whose edges are `q` mean key widths apart: `q` rounded, less one, from 1 to 1000.
+fn ratio_steps(q: f64) -> usize {
     ((q + 0.5).floor() - 1.0).clamp(1.0, 1000.0) as usize
 }
 
@@ -7810,9 +7814,14 @@ fn level_steps(d: f64) -> f64 {
 /// [`level_steps`], and at most eight per point of the largest of the keys' widths and heights
 /// and the distance between their centers along either axis.
 fn color_steps(d: f64, ba: Rect, bb: Rect, scale: f64) -> usize {
-    let by_color = level_steps(d);
     let (ca, cb) = (ba.center(), bb.center());
     let reach = [(ca.x - cb.x).abs(), (ca.y - cb.y).abs(), ba.width(), ba.height(), bb.width(), bb.height()].into_iter().fold(0.0f64, f64::max);
+    density_steps(d, reach, scale)
+}
+
+/// [`level_steps`], and at most eight per point of `reach` at `scale`.
+fn density_steps(d: f64, reach: f64, scale: f64) -> usize {
+    let by_color = level_steps(d);
     let by_density = (8.0 * reach * scale + 0.5).floor().clamp(1.0, 254.0);
     if !by_density.is_finite() {
         return by_color as usize;
@@ -8973,17 +8982,15 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, pl
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
-            [a, b] => match spec.plate_color_distances.get(i) {
-                Some(distance) if matches!(spec.spacing, BlendSpacing::SmoothColor) => {
-                    let (source_a, source_b) = spec.plate_source_keys.get(i).zip(spec.plate_source_keys.get(i + 1)).unwrap_or((a, b));
-                    smooth_steps(source_a, source_b, *distance, scale)
-                }
-                _ => {
-                    let by_length = matches!(spec.spacing, BlendSpacing::Distance(_));
-                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed) } else { 0.0 };
-                    blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
-                }
-            },
+            [a, b] if matches!(spec.spacing, BlendSpacing::SmoothColor) => {
+                let (a, b, distance) = turned::smooth_sources(a, b, i, spec);
+                smooth_steps(a, b, distance, scale)
+            }
+            [a, b] => {
+                let by_length = matches!(spec.spacing, BlendSpacing::Distance(_));
+                let len = if by_length { spaced_length(a, b, i, spec, rail, placed) } else { 0.0 };
+                blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
+            }
             _ => 0,
         })
         .collect()
