@@ -894,6 +894,33 @@ fn both_inks_share_the_letters_and_the_comparisons_of_one_command() {
 }
 
 #[test]
+fn a_centered_letter_gets_the_last_near_key_before_an_earlier_ink_group() {
+    let mut s = session();
+    let edge = letter_at(&mut s, "B", 36.0, (40.0, 100.0));
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "y", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(img)).unwrap();
+    let (traced, ..) = retype_pieces(d, &[NodeId(img)], Some(128)).unwrap();
+    let letter = traced[0].path.clone();
+    let (edge_box, letter_box) = (edge.bounding_box(), letter.bounding_box());
+    let left = letter_box.x0 - edge_box.width();
+    let area = Rect::new(left, letter_box.y0, letter_box.x1, letter_box.y1);
+    // The area starts one quarter of the way from the middle of the B to its right edge.
+    let edge = Affine::translate((left - edge_box.width() / 8.0 - edge_box.center().x, letter_box.center().y - edge_box.center().y)) * edge;
+    let piece = |group, path| inks::pieces_of(n, None, group, std::iter::once(path), &Appearance::default());
+    let mut pieces = piece(0, edge);
+    pieces.extend(piece(1, letter));
+    let db = FontDb::global();
+    let search = inks::Search { db, d, first: &[], read: &[], script: None, tolerance: DEFAULT_TOLERANCE, area: Some(area) };
+    let faces = || vec![db.face("Source Sans 3", "Regular").unwrap()];
+    let near = near_with_used(MAX_NEAR_KEYS - 1, &[]);
+    let read = inks::read_for_list(&search, pieces, near, touching::Room::new(0), faces).unwrap();
+    assert_eq!(read.from, [1]);
+    assert!(read.limited);
+    assert!(read.found[0].iter().flatten().any(|m| m.ch == 'y' && !m.exact));
+}
+
+#[test]
 fn the_other_ink_reports_keys_left_out_at_the_command_limit() {
     let mut s = session();
     let (img, _) = placed_image(&mut s, &Raster::from_fn(16, 16, |_, _| WHITE).encode_png());

@@ -710,11 +710,22 @@ fn matched(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<FontFace>
     Ok((indexes, found, near_keys, share, limited))
 }
 
+/// The piece numbers, with those centered in the area first and each set in input order.
+fn piece_order(others: &[Piece], area: Option<Rect>) -> Vec<usize> {
+    let numbers = 0..others.len();
+    if area.is_none() {
+        return numbers.collect();
+    }
+    let (mut centered, nearby): (Vec<_>, Vec<_>) = numbers.partition(|&i| is_centered_in(&others[i], area));
+    centered.extend(nearby);
+    centered
+}
+
 /// The near keys of `others` that take a slot of `near`, and whether some find none.
 fn admitted_keys(s: &Search, others: &[Piece], near: &mut Near) -> (Vec<NearKey>, bool) {
     let (mut keys, mut slots, mut limited) = (vec![], HashSet::new(), false);
     if s.tolerance > 0.0 {
-        for key in others.iter().filter_map(|pc| near_key(&pc.path)) {
+        for key in piece_order(others, s.area).into_iter().filter_map(|i| near_key(&others[i].path)) {
             match near.slot(key) {
                 Some(slot) if slots.insert(slot) => keys.push(key),
                 Some(_) => {}
@@ -735,11 +746,12 @@ fn matched_in_all(s: &Search, others: &[Piece], near: &mut Near, faces: &[Arc<Fo
     let tolerance = if near_keys.is_empty() { 0.0 } else { s.tolerance };
     let mut indexes: Vec<RetypeIndex> = vec![];
     let mut every: Vec<Vec<GlyphMatch>> = vec![vec![]; others.len()];
+    let order = piece_order(others, s.area);
     for faces in sets {
         let index = RetypeIndex::build_near_in(s.db, faces.iter().cloned(), &keys, &near_keys, s.script).with_near_work(share);
-        for (pc, matches) in others.iter().zip(&mut every) {
+        for &i in &order {
             vectorcraft_doc::cancel::check()?;
-            matches.extend(candidates(&[&index], &pc.path, tolerance));
+            every[i].extend(candidates(&[&index], &others[i].path, tolerance));
         }
         limited |= tolerance > 0.0 && index.near_work_is_spent();
         if indexes.is_empty() {
