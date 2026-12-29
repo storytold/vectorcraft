@@ -2439,7 +2439,7 @@ fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
     let page = Rect::new(0.0, 0.0, 80.0, 80.0);
     let warned = |copies: usize| {
         let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), red(), Paint::None, 0.0);
-        let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+        let params = format!(r#"{{"moveH": 0.1, "copies": {copies}}}"#).parse().unwrap();
         art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
         let mut line = path(shapes::line(Point::new(2.0, 5.0), Point::new(7.0, 5.0)), Paint::None, red(), 1.0);
         line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
