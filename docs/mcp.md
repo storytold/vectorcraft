@@ -3746,7 +3746,10 @@ Such objects in the art of a symbol are left out of its instances too, and an in
 else is left out unless the instance has one of the effects above of its own, or a fill or stroke with a live-effect plug-in that
 paints its pieces. The instance's own fill only stains solid colors in the art and its stroke draws nothing. A repeat whose
 source holds nothing else is left out too, unless the repeat has one of these effects or paint of its own, is distorted by its
-boundary's effects, colors its copies so that they draw, or is in a layer or group whose own fill or stroke paints. A group in the art of a
+boundary's effects, colors its copies so that they draw, or is in a layer or group whose own fill or stroke paints. By the same
+rule, an HP-GL plot is measured without clip groups, clipping layers, blends, envelopes, Intertwine groups and placed files that
+hold nothing else. A blend is still measured when a hidden key has a fill, a stroke or an effect, which its steps can show, and so
+is a placed file whose art has a symbol instance, another placed file, a brushed stroke or an effect. A group in the art of a
 symbol whose own fill or stroke paints, or that has a geometry, Pathfinder, 3D, Crop Marks or Vector Halftone effect, is
 measured with all it holds, except as Don't Fill Open Paths changes it above. In the art of a dynamic
 symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
@@ -24438,7 +24441,10 @@ limits of one 4 MB part and needs more memory than is free is refused with an er
 (or `artboard`) for pen plotters and cutters; `useArtboards: true` writes one file per chosen artboard
 (`{stem}-{artboard}.plt`), `false` the bounds of the art it plots. Each visible path is drawn once along its own line:
 a filled shape is its closed outline, also when a stroke gives its color, and a stroked path is its center line, so
-fills, stroke widths, dashes, brushes and arrowheads are not painted. Type is drawn as its glyph outlines, also where
+fills, stroke widths, dashes, brushes and arrowheads are not painted. The fills and strokes of a group or layer draw
+the outline of each member once as well, in the color of the top stroke, or of the top fill when no stroke paints, and
+closed where they have a fill. A fill or stroke whose own effect changes its outline is drawn too, and the groups that
+the steps of a blend make draw one outline for each of their fills and strokes. Type is drawn as its glyph outlines, also where
 its frame or path lies off the artboard and its glyphs reach the artboard, and a gradient mesh as its outline, also
 inside a blend (a mesh whose every point is at 0% opacity draws nothing). An envelope off the artboard that enlarges the
 type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
@@ -24497,13 +24503,16 @@ with a coordinate outside −32,768 to 32,767 units (about 82 cm from the origin
 as it is, with a warning that older devices may not read it; this check is VectorCraft's own. `warnings` names
 type drawn as outlines, inline graphics in type (left out), placed images, opacity masks, raster effects, stroke
 looks that are not drawn, art past the plotter's range, HP-GL coordinates past 16-bit numbers, colors past 255 pens,
-and the limits on points, clipping work, symbols, live art, nesting depth and sorting. When the box of a layer or
-object lies off the artboard, or a clipping mask hides that box there, its opacity mask is named only when some of its
-art is plotted, and its raster effects then or when they can reach the artboard through the clipping masks around it.
+and the limits on points, clipping work, group and layer outline comparisons, symbols, live art, nesting depth and sorting.
+When the box of a layer or object lies off the artboard, or a clipping mask hides that box there, its opacity mask
+is named only when some of its art is plotted, and its raster effects then or when they can reach the artboard
+through the clipping masks around it.
 Any opacity mask inside a clipping mask is named only when some of the art under it is plotted. Raster effects go by
 the box of the clipping mask, so they can be named where the mask's shape hides all of the art. The raster effects of
-a path, type, group or symbol instance beside the artboard are not named, even when its shadow falls on the artboard,
-unless the layer or group around it has raster effects too or its type can hang onto the artboard. Sorting and finding
+an object beside the artboard, and of the objects in it, are named the same way when they can reach the artboard, for
+example when the object's shadow falls on it. How far effects reach is measured the same on all sides, so a shadow that
+points away from the artboard can be named too. A symbol instance or live object is measured as a whole, so the shadow of
+one object in it can be named because other art in it lies nearer the artboard. Sorting and finding
 which paths lie inside which share one work budget for the plot, 500 million box and point comparisons. When sorting
 runs out of it, the paths not yet drawn keep paint order, each after the paths inside it with `insideFirst`. When it
 runs out while the writer is finding which paths lie inside which, the paths of that pen and of the later
