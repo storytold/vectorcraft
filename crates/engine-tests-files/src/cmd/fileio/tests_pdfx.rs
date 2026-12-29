@@ -861,6 +861,23 @@ fn the_bleed_check_measures_art_after_its_geometry_effects() {
     }
 }
 
+/// A Transform effect on the clipping path moves the edge that clips the art.
+#[test]
+fn the_bleed_check_uses_the_reshaped_clipping_path() {
+    use vectorcraft_doc::{Appearance, Document};
+    for (x1, count) in [(191.0, 1), (200.0, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut look = Appearance::default();
+        look.effects.push(effect("distort.transform", json!({"moveH": 9})));
+        let clip = band(&mut d, [100.0, x1], look);
+        let art = band(&mut d, [150.0, 209.0], fill_look());
+        let mut group = holder(&mut d, false, vec![clip, art], Appearance::default());
+        group.set_clips(true);
+        // The moved edge reaches the trim at 200 pt or covers the bleed at 209 pt.
+        assert_eq!(short_of_9pt(&put(d, group)), count, "clipping path to {x1}");
+    }
+}
+
 /// The members of a layer with a geometry effect count one by one, as those of other layers do: the one
 /// that covers the bleed does not hide the ones that end at the trim.
 #[test]
@@ -1041,6 +1058,18 @@ fn the_bleed_check_counts_non_printing_layers_that_are_not_pdf_layers() {
     }
 }
 
+/// PDF 1.4 reports a page-size error with Create Acrobat Layers on.
+#[test]
+fn a_page_too_long_for_pdf_1_4_fails_with_create_layers() {
+    let d = vectorcraft_doc::Document::new(40_000.5, 300.0);
+    let options = json!({"compatibility": "1.4", "createLayers": true});
+    let e = super::pdf::encode("document.exportPdf", &d, &options).unwrap_err();
+    assert!(
+        e.to_string().contains("PDF 1.4 files hold real numbers up to 32,767, and the page of artboard 1, 40001 pt long, needs larger ones"),
+        "{e}"
+    );
+}
+
 /// An instance in perspective is measured where its projection draws it.
 #[test]
 fn the_bleed_check_measures_an_instance_in_perspective_as_projected() {
@@ -1073,6 +1102,32 @@ fn the_bleed_check_leaves_non_printing_layers_in_clip_groups_out() {
     group.set_clips(true);
     let d = put(d, group);
     for (non_printing, count) in [(false, 0), (true, 1)] {
+        assert_eq!(super::pdf::short_of_bleed(&d, [9.0; 4], None, non_printing), count, "include non-printing: {non_printing}");
+    }
+}
+
+/// The clipping path keeps the shapes of its non-printing members when a non-printing sibling is left out.
+#[test]
+fn the_bleed_check_keeps_non_printing_shapes_in_the_clipping_path() {
+    use vectorcraft_doc::{Appearance, Document, NodeKind};
+    let mut d = Document::new(200.0, 200.0);
+    let near = band(&mut d, [100.0, 180.0], Appearance::default());
+    let far = band(&mut d, [100.0, 209.0], Appearance::default());
+    let mut clip_layer = holder(&mut d, true, vec![far], Appearance::default());
+    let bleed = band(&mut d, [150.0, 209.0], fill_look());
+    let mut sibling = holder(&mut d, true, vec![bleed], Appearance::default());
+    for n in [&mut clip_layer, &mut sibling] {
+        if let NodeKind::Layer { printable, .. } = &mut n.kind {
+            *printable = false;
+        }
+    }
+    let clip = holder(&mut d, false, vec![near, clip_layer], Appearance::default());
+    let trim = band(&mut d, [150.0, 200.0], fill_look());
+    let mut group = holder(&mut d, false, vec![clip, trim, sibling], Appearance::default());
+    group.set_clips(true);
+    let d = put(d, group);
+    // The clip reaches 209 pt either way. Including the sibling brings the group to the bleed edge.
+    for (non_printing, count) in [(false, 1), (true, 0)] {
         assert_eq!(super::pdf::short_of_bleed(&d, [9.0; 4], None, non_printing), count, "include non-printing: {non_printing}");
     }
 }
