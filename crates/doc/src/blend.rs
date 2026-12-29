@@ -20216,6 +20216,7 @@ mod tests {
     #[test]
     fn reach_holds_every_kind_of_paint_that_steps_take_from_the_keys() {
         use vectorcraft_color::{ContourDirection, ContourGradient};
+        type Keys = (Arc<Node>, Arc<Node>);
         let black = || Paint::solid(Color::BLACK);
         let contour = || {
             let contour = ContourGradient { distance: 60.0, direction: ContourDirection::Outward, ..Default::default() };
@@ -20258,7 +20259,7 @@ mod tests {
             let point = Node::path(NodeId(5), PathData::single(SubPath::polyline(&[Point::new(x, 0.0)], false)), Appearance::default());
             framed(with(compound_shape_of(vec![(point, ShapeMode::Add)], Color::BLACK), rows), vec![fill(contour())])
         };
-        let rows: Vec<(&str, (Arc<Node>, Arc<Node>))> = vec![
+        let rows: Vec<(&str, Keys)> = vec![
             ("a centered stroke", copied(square(room(100.0), vec![stroke(40.0, StrokeAlign::Center)]))),
             ("an outside stroke", copied(square(room(100.0), vec![stroke(40.0, StrokeAlign::Outside)]))),
             ("a contour fill", copied(square(room(100.0), vec![fill(contour())]))),
