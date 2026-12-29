@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Knockout, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -2499,15 +2499,32 @@ fn brush_has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         _ => return false,
     }
-    n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| {
-        item.visible()
-            && item.opacity() > 0.0
-            && item.blend() == BlendMode::Normal
-            && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
-            && discards_white(item.paint())
-    }) || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
-        r.inline.is_none() && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
-    }))
+    n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| item_knocks_out(item, discards_white))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+            r.inline.is_none() && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
+        }))
+}
+
+/// Whether `item` paints in the Normal blend mode with a white that must knock out.
+fn item_knocks_out(item: &AppearanceItem, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
+    item.visible()
+        && item.opacity() > 0.0
+        && item.blend() == BlendMode::Normal
+        && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
+        && discards_white(item.paint())
+}
+
+/// Give the fills and strokes of `n` in the Normal blend mode Darken, but for a white that must knock out.
+fn darken_items(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+    for item in brush_paint_items(n) {
+        if item.paint().is_none() || discards_white(item.paint()) || item.blend() != BlendMode::Normal {
+            continue;
+        }
+        match item {
+            AppearanceItem::Fill(f) => f.blend = BlendMode::Darken,
+            AppearanceItem::Stroke(s) => s.blend = BlendMode::Darken,
+        }
+    }
 }
 
 /// Where a brush has a knockout, composite its other paints individually in drawing order.
@@ -2531,15 +2548,7 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
             return;
         }
     }
-    for item in brush_paint_items(n) {
-        if item.paint().is_none() || discards_white(item.paint()) || item.blend() != BlendMode::Normal {
-            continue;
-        }
-        match item {
-            AppearanceItem::Fill(f) => f.blend = BlendMode::Darken,
-            AppearanceItem::Stroke(s) => s.blend = BlendMode::Darken,
-        }
-    }
+    darken_items(n, discards_white);
     if let NodeKind::Text(t) = &mut n.kind {
         for run in &mut t.runs {
             run.style.overprint_fill = !run.style.fill.is_none() && !discards_white(&run.style.fill);
@@ -2552,24 +2561,43 @@ fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
 /// overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
 /// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. An
 /// isolated or knockout group without such a white darkens as one picture, as in the separations to PDF:
-/// what its members darken is not the art below the group. An object with a blend mode of its own blends
-/// as one picture in that mode.
-pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+/// what its members darken is not the art below the group. So does an object whose effects make pixels of it
+/// (`makes_pixels`), which are drawn over nothing. An object with a blend mode of its own blends as one picture
+/// in that mode.
+pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool, makes_pixels: &dyn Fn(&[Effect]) -> bool) {
     if n.blend != BlendMode::Normal {
         return;
     }
-    if (n.isolate || n.knockout == Knockout::On) && !brush_has_knockout(n, discards_white) {
+    if (n.isolate || n.knockout == Knockout::On || makes_pixels(&n.appearance.effects)) && !art_knocks_out(n, discards_white) {
         n.blend = BlendMode::Darken;
         return;
     }
     match &mut n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for child in children {
-                darken_overprinting_art(Arc::make_mut(child), discards_white);
+                darken_overprinting_art(Arc::make_mut(child), discards_white, makes_pixels);
             }
+            // The group's own fills and strokes.
+            darken_items(n, discards_white);
         }
         _ => darken_brush_paints(n, discards_white),
     }
+}
+
+/// [`brush_has_knockout`], or a group in `n` has a white fill or stroke of its own that knocks out.
+fn art_knocks_out(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
+    fn group_paints(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
+        n.visible
+            && n.opacity > 0.0
+            && match &n.kind {
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    n.appearance.items.iter().any(|item| item_knocks_out(item, discards_white))
+                        || children.iter().any(|c| group_paints(c, discards_white))
+                }
+                _ => false,
+            }
+    }
+    brush_has_knockout(n, discards_white) || group_paints(n, discards_white)
 }
 
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.

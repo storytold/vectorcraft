@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_doc::overprint::DiscardWhite;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -39,7 +39,7 @@ pub(crate) struct Entry {
     /// their own.
     separation: Option<Separation>,
     /// The whites that knock out in the art of an overprinting stroke ([`shows_overprinting`]).
-    overprints: Option<DiscardWhite>,
+    overprints: Option<Arc<DiscardWhite>>,
 }
 
 /// Whether the art of stroke `st`'s brush shows overprinting in frame `f`: each paint of the art then
@@ -140,6 +140,9 @@ pub(crate) struct BrushCache {
     /// The areas of the brush art of strokes with effects of their own, kept apart from the art so
     /// that a frame that draws a kept image needs no art, whether or not `entries` has room for it.
     pub(crate) bounds: FrameCache<BrushKey, ArtBounds>,
+    /// The whites that knock out in the document last drawn with overprinting brush art, for this frame
+    /// ([`Renderer::discard_white`]).
+    white: Option<((u64, usize), Arc<DiscardWhite>)>,
     /// How many times [`Renderer::brush_pieces`] made brush art.
     #[cfg(test)]
     pub(crate) made: usize,
@@ -165,6 +168,7 @@ impl Default for BrushCache {
             definitions: Default::default(),
             entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
+            white: None,
             #[cfg(test)]
             made: 0,
             #[cfg(test)]
@@ -501,6 +505,19 @@ impl Renderer {
         self.brushes.stroke(f.doc, st)
     }
 
+    /// The whites of `doc` that Discard White Overprint knocks out: those the frame was prepared with, else read
+    /// once for the frame.
+    fn discard_white(&mut self, doc: &Document) -> Arc<DiscardWhite> {
+        if let Some(white) = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(doc)) {
+            return white;
+        }
+        let key = (self.stamp, std::ptr::from_ref(doc) as usize);
+        match &self.brushes.white {
+            Some((of, white)) if *of == key => white.clone(),
+            _ => self.brushes.white.insert((key, Arc::new(DiscardWhite::of(doc)))).1.clone(),
+        }
+    }
+
     /// Where the brush art of stroke `st` of `n` along `bp` paints, with its outline when `outlined`
     /// asks for it, measured once while it is used and nothing the art is made from or shows
     /// changes. `source` is the item of `n` that `st` comes from. `None` when the stroke has no
@@ -561,7 +578,7 @@ impl Renderer {
         let st = st.as_ref();
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
         let separation = self.separation(f, f.doc);
-        let overprints = shows_overprinting(f, st).then(|| DiscardWhite::of(f.doc));
+        let overprints = shows_overprinting(f, st).then(|| self.discard_white(f.doc));
         let definitions = &self.brushes.definitions[0];
         if let Some(e) = self.brushes.entries.get(&key, stamp)
             && Arc::ptr_eq(&e.brush, &brush)
@@ -587,7 +604,10 @@ impl Renderer {
         }
         // While the paints have their own inks: a color with none on the visible plates looks white too.
         if let Some(white) = &overprints {
-            made.iter_mut().for_each(|piece| vectorcraft_brush::darken_overprinting_art(piece, &|paint| white.discards(paint)));
+            let makes_pixels = |fx: &[Effect]| crate::effects::raster_effects(fx).iter().any(crate::effects::changes_pixels);
+            for piece in &mut made {
+                vectorcraft_brush::darken_overprinting_art(piece, &|paint| white.discards(paint), &makes_pixels);
+            }
         }
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
@@ -639,8 +659,11 @@ impl Renderer {
             let editor_marks =
                 f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
             // A piece without bounds leaves the group without them.
-            let bounds =
-                if editor_marks { pieces.iter().map(|p| self.offscreen_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
+            let bounds = if blends || editor_marks {
+                pieces.iter().map(|p| self.offscreen_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten()
+            } else {
+                None
+            };
             let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut draw);
         } else {

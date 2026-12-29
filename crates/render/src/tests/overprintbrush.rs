@@ -4,7 +4,7 @@
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
-use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeId, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Node, NodeId, StrokeLayer};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -39,7 +39,7 @@ const KINDS: [fn(Node) -> BrushKind; 3] = [
 
 /// A page with 100% magenta on its left half and the spot color "Red Ink" on its right half, below an
 /// overprinting stroke. Its brush covers the page with 50% black, and that with `top` but for 20 at each side.
-fn under_brush(kind: fn(Node) -> BrushKind, top: Paint) -> Document {
+fn under_brush(kind: impl Fn(Node) -> BrushKind, top: Paint) -> Document {
     let mut d = Document::new(100.0, 100.0);
     d.color_mode = ColorMode::Cmyk;
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
@@ -127,6 +127,59 @@ fn half_opaque_overprinting_brush_art_knocks_out_half() {
     stroke(&mut d).opacity = 0.5;
     let [beside, on_magenta, on_spot] = inks(&mut Renderer::new(), &d);
     assert_eq!((beside, on_magenta, on_spot), ([100.0, 0.0, 25.0, 0.0], [50.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 50.0]));
+}
+
+/// A fill that the brush's group has of its own overprints as the fills of its members do, but for a white that
+/// knocks out.
+#[test]
+fn a_fill_of_the_group_in_overprinting_brush_art_leaves_the_inks_below_it() {
+    let filled_group = |fill: Paint| {
+        move |mut n: Node| {
+            n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(fill.clone())));
+            art(n)
+        }
+    };
+    let mut r = Renderer::new();
+    let d = under_brush(filled_group(cmyk(0.0, 0.0, 1.0, 0.0)), cmyk(0.0, 0.0, 0.0, 0.2));
+    assert_eq!(inks(&mut r, &d), [[100.0, 100.0, 50.0, 0.0], [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]);
+    for isolate in [false, true] {
+        let white = filled_group(cmyk(0.0, 0.0, 0.0, 0.0));
+        let isolated = |mut n: Node| {
+            n.isolate = isolate;
+            white(n)
+        };
+        let mut d = under_brush(isolated, cmyk(0.0, 0.0, 0.0, 0.2));
+        assert_eq!(inks(&mut r, &d), [[0.0; 4]; 3], "a discarded white, isolated {isolate}");
+        d.setup.discard_white_overprint = false;
+        assert_eq!(inks(&mut r, &d)[2][3], 100.0, "an overprinting white, isolated {isolate}");
+    }
+}
+
+/// An effect that makes pixels draws the object over nothing: the pixels darken what is below them. With a white
+/// that knocks out in it, the object covers what is below.
+#[test]
+fn pixels_in_overprinting_brush_art_leave_the_inks_below_them() {
+    let effects = [
+        ("rasterize", serde_json::json!({"background": "transparent"})),
+        ("blur.gaussian", serde_json::json!({"radius": 1})),
+        ("stylize.feather", serde_json::json!({"radius": 1})),
+    ];
+    for (id, params) in effects {
+        // On the box over the bar, and on the group of both.
+        for on_group in [false, true] {
+            let with_effect = |mut n: Node| {
+                let object = if on_group { &mut n } else { Arc::make_mut(&mut n.children_mut().unwrap()[1]) };
+                object.appearance.effects.push(Effect { id: id.into(), params: params.clone(), visible: true });
+                art(n)
+            };
+            let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &under_brush(&with_effect, cmyk(0.0, 0.0, 1.0, 0.0)));
+            let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
+            let kept = [on_magenta[0], on_magenta[1], on_spot[1], on_spot[3]].map(|ink| close(ink, 100.0));
+            assert_eq!(kept, [true; 4], "{id}, on the group {on_group}: {on_magenta:?}, {on_spot:?}");
+            let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &under_brush(&with_effect, cmyk(0.0, 0.0, 0.0, 0.0)));
+            assert_eq!([on_magenta, on_spot].map(|v| v.map(|ink| close(ink, 0.0))), [[true; 4]; 2], "{id}, on the group {on_group}: white");
+        }
+    }
 }
 
 /// An isolated group starts from nothing, so its members can't darken the art below it. Its picture does.
