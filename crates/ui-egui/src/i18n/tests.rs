@@ -1918,7 +1918,7 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// items, headers, command labels and menu paths), `tl!` and `tl_later!` literals and those given to `tr` (all under
 /// "tl! strings"), the plural forms given to `trn`, undo step names and their templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
 /// status and error messages, text item loss names, PostScript error meanings, default swatch names,
-/// run-time choice names and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
+/// PDF page box names (their `page-box` rows), run-time choice names and the words of the Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1989,6 +1989,7 @@ fn untranslated_report() {
         let render_site =
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
+        add(code, "page box names", page_box_gaps(&catalog, lang));
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
         add(code, "profile question words", framework_word_gaps(&catalog, lang));
         add(code, "run-time choice names", choice_names.iter().filter(|n| !has(lang, n)).cloned().collect());
@@ -2176,6 +2177,29 @@ fn untranslated_report_checks_the_names_of_background_jobs() {
     for title in ["Opening {name}", "Converting {name}"] {
         assert!(reported.contains(title), "the report skips {title:?}");
     }
+}
+
+/// The page box names whose context has no row in `lang`.
+fn page_box_gaps(catalog: &I18n, lang: Lang) -> std::collections::BTreeSet<String> {
+    use vectorcraft_pdf::{Choice as _, CropTo};
+    CropTo::LABELS.iter().filter(|name| catalog.get(lang, PAGE_BOX_CONTEXT, name).is_none()).map(|name| name.to_string()).collect()
+}
+
+/// A page box is named by its `page-box` row. The plain row of the same English word has another meaning, so a box
+/// without a row of its own keeps its English name, and the report lists it.
+#[test]
+fn page_boxes_are_named_by_their_own_rows() {
+    use vectorcraft_pdf::{Choice as _, CropTo};
+    let rows = "page-box\tTrim\tEndformat-Rahmen\n\tTrim\tÜberlappungsbereich entfernen\n\tCrop\tSchnittmengenfläche";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").unwrap();
+    assert_eq!(page_box_name_in(&catalog, de, CropTo::Trim), "Endformat-Rahmen");
+    assert_eq!(page_box_name_in(&catalog, de, CropTo::Crop), "Crop");
+    let gaps = page_box_gaps(&catalog, de);
+    assert!(!gaps.contains("Trim"), "a translated box is not listed");
+    assert!(gaps.contains("Crop"), "a box translated in another context only is listed");
+    assert_eq!(gaps.len() + 1, CropTo::LABELS.len(), "every other box is listed: {gaps:?}");
 }
 
 /// The text item setting names whose context has no row in `lang`.
