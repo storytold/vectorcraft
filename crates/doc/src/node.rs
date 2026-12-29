@@ -46,7 +46,7 @@ pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
 pub(crate) use wire::with_separate_node_budget;
-pub use wire::{MAX_READ_NODES, with_node_budget, with_node_budget_in_chunks};
+pub use wire::{MAX_READ_NODES, SAVE_LIMITS, with_node_budget, with_node_budget_in_chunks};
 
 fn yes() -> bool {
     true

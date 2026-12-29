@@ -126,9 +126,11 @@ impl Builder {
         !self.no_memory
     }
 
-    /// Whether `doc`, the document made, has more than the objects and anchors of `most`, with which a
-    /// saved document is read. Only a document that took more than one chunk may hold is counted.
-    pub(super) fn is_too_large_to_save(&self, doc: &Document, most: (usize, usize)) -> bool {
+    /// Whether `doc`, the document made, has more than the objects and anchors of `most`, the limits a
+    /// save has ([`SAVE_LIMITS`](vectorcraft_doc::node::SAVE_LIMITS)). Only a document that took more than
+    /// one chunk may hold is counted.
+    pub(super) fn is_too_large_to_save(&self, doc: &Document, most: Option<(usize, usize)>) -> bool {
+        let Some(most) = most else { return false };
         let taken = self.taken();
         if taken.anchors <= Room::FULL.anchors && taken.objects <= Room::FULL.objects {
             return false;
@@ -482,11 +484,12 @@ pub(super) mod tests {
         let mut b = Builder::in_chunks(Chunks::of(2, 1));
         let doc = b.document(&drawing(vec![curve(2), curve(3)], vec![]));
         let (objects, anchors) = doc.native_read_size();
-        assert!(!b.is_too_large_to_save(&doc, (0, 0)), "it took no more than one chunk may hold");
+        assert!(!b.is_too_large_to_save(&doc, Some((0, 0))), "it took no more than one chunk may hold");
         b.room.objects -= Room::FULL.objects;
-        assert!(!b.is_too_large_to_save(&doc, (objects, anchors)));
-        assert!(b.is_too_large_to_save(&doc, (objects - 1, anchors)));
-        assert!(b.is_too_large_to_save(&doc, (objects, anchors - 1)));
+        assert!(!b.is_too_large_to_save(&doc, Some((objects, anchors))));
+        assert!(b.is_too_large_to_save(&doc, Some((objects - 1, anchors))));
+        assert!(b.is_too_large_to_save(&doc, Some((objects, anchors - 1))));
+        assert!(!b.is_too_large_to_save(&doc, vectorcraft_doc::node::SAVE_LIMITS), "a desktop save has no limit for the whole file");
     }
 
     /// Storing a bitmap needs free memory when the drawing has more than one chunk.
