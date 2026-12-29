@@ -27060,6 +27060,50 @@ fn a_pattern_brush_with_settings_that_arent_read_is_noted() {
     }
 }
 
+/// An Art brush that comes in without some of its settings is noted: a spacing, an adjustment or a
+/// width that isn't read, both ways of scaling at once, another first number, guides that leave no
+/// art between them, or numbers of the older form other than those of the default settings. Its
+/// colorization and `FoldAdjustment` have notes of their own. One left out isn't counted, and one
+/// whose settings are all read has no note.
+#[test]
+fn an_art_brush_with_settings_that_arent_read_is_noted() {
+    let notes = |params: &str| {
+        let r = read_ok(&format!("{}{}{}", brush_art("Post art", 4.0), plugin_object(ART_BRUSH, "Ribbon", params), layer("")));
+        r.warnings.into_iter().filter(|w| w.starts_with("Art brushes")).collect::<Vec<_>>()
+    };
+    let newer = |art: &str, numbers: &str| notes(&format!("2 / {art}/ / / / / 0 0/ 0 1 /  {numbers}"));
+    let older = |numbers: &str| notes(&format!("2 / Post art/ / / / / 0 1 /  {numbers}"));
+    let noted = [brush::art_settings_unread_note(1)];
+    for numbers in [
+        "1 1 1 0.5 1 0 0 0 1 1 0 0 0 0 1",
+        "1 1 1 0 2 0 0 0 1 1 0 0 0 0 1",
+        "1 1 20 0 1 0 0 0 1 1 0 0 0 0 1",
+        "1 1 1 0 1 0 0 0 0.5 1.5 1 0 0 0 1",
+        "1 1 1 0 1 0 0 1 1 1 0 1 1 1 1",
+        "3 1 1 0 1 0 0 0 1 1 0 0 0 0 1",
+        "1 1 1 0 1 0 0 0 1 1 0 1 3 1 1",
+        "1 1 1 0.5 1 0 0 0 1 1 0 0 0 0 0",
+    ] {
+        assert_eq!(newer("Post art", numbers), noted, "{numbers}");
+        assert!(newer("Nowhere", numbers).is_empty(), "{numbers}: the file doesn't hold its art, so it is left out");
+    }
+    let unfit = newer("Post art", "1 1 1 0 1 0 0 0 1 1 0 1 3 1 0");
+    assert_eq!(unfit, [brush::art_settings_unread_note(1), brush::folds_unread_note(1)], "guides without art between them and a fold");
+    for numbers in ["1 1 1 0 1 0 0 0 1 1 0 0 0 0 1", "1 0 2 0 1 1 1 0 1 1 0 1 1 1 1", "1 1 1 0 1 0 0 0 1 1 0 0 3 1 1"] {
+        assert!(newer("Post art", numbers).is_empty(), "{numbers}");
+    }
+    for extra in ["3 2/ 0 1", "0 0/ 0 1 / 3"] {
+        let params = format!("2 / Post art/ / / / / {extra} /  1 1 1 0 1 0 0 0 1 1 0 0 0 0 1");
+        assert_eq!(notes(&params), noted, "{extra}: a field that isn't known");
+    }
+    for numbers in ["1 0 1 0 1 0 0 0", "1 1 0.5 0 1 0 0 0", "3 1 1 0 1 0 0 0"] {
+        assert_eq!(older(numbers), noted, "{numbers}: the older form");
+    }
+    assert!(older("1 1 1 0 1 0 0 0").is_empty(), "the older form at the default settings");
+    let default = vectorcraft_brush::ArtBrush::default();
+    assert_eq!((default.colorization, default.width), (vectorcraft_brush::Colorization::Tints, 100.0));
+}
+
 /// A Pattern brush needs only its first 3 numbers, its scale the third (as a percentage), so the
 /// older form's 8 numbers read too, without a colorization; fewer than 3 aren't read.
 #[test]
