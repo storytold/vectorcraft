@@ -11016,6 +11016,41 @@ fn add_on_members_too_complex_to_combine_draws_them() {
     assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)));
     let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
     assert_eq!(taken, [1, 2], "the shapes that take part in an operation around it");
+    assert_eq!(combined_paths(&group), None, "letters that cross as often stay apart");
+}
+
+/// A path whose coordinates no operation takes is left out, and the other shapes are combined: in a
+/// member that takes part as one shape, in the object that Crop crops to, and in Add.
+#[test]
+fn a_path_with_unusable_coordinates_leaves_the_others_combined() {
+    let square = |x: f64| (*sq(1, x, Color::BLACK)).clone();
+    let spoiled = |spoil: fn(&mut craft_geom::Anchor)| {
+        let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        spoil(&mut path.subpaths[0].anchors[1]);
+        path
+    };
+    let far = shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 1000.0, 1e14 + 1000.0));
+    for (what, path) in [
+        ("an anchor that is not finite", spoiled(|a| a.p.x = f64::NAN)),
+        ("a handle that is not finite", spoiled(|a| a.h_out.y = f64::INFINITY)),
+        ("coordinates past the limit of the path operations", far),
+    ] {
+        let member = || vec![square(0.0), Node::path(NodeId(2), path.clone(), black()), square(5.0)];
+        let bounds = |op: PathfinderOp, all: Vec<Vec<Node>>, front: Option<usize>, at: usize| {
+            let taken = operand_shapes(op, all, front, 0.01).unwrap().unwrap();
+            combine_shapes(PathfinderOp::Unite, &taken.shapes[at..=at], &[], 0.01).unwrap()[0].path.bounds().unwrap().round()
+        };
+        let both = Rect::new(0.0, 0.0, 15.0, 10.0);
+        assert_eq!(bounds(PathfinderOp::MinusFront, vec![member(), vec![square(20.0)]], None, 0), both, "{what}: a member");
+        let mut front = member();
+        for l in &mut front {
+            l.extras_mut().shape_source = Some(vectorcraft_doc::ShapeSource { object: Some(1), stroke: true });
+        }
+        assert_eq!(bounds(PathfinderOp::Crop, vec![vec![square(20.0)], front], Some(1), 1), both, "{what}: the object Crop crops to");
+        let taken: Vec<po::Shape> = member().iter().filter_map(geometry).zip(0..).map(|((p, r), key)| po::Shape::new(p, r, key)).collect();
+        let united = combine_shapes(PathfinderOp::Unite, &taken, &[], 0.01).unwrap();
+        assert_eq!(united.iter().map(|s| s.path.bounds().unwrap().round()).collect::<Vec<_>>(), [both], "{what}: Add");
+    }
 }
 
 /// An operation leaves the members as they are when the shapes of one member that takes part as one
