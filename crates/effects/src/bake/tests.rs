@@ -206,7 +206,7 @@ fn a_groups_adjustment_recolors_the_art_of_its_effects_or_its_members() {
         (vec![offset.clone()], [true, true]),
         (vec![("pathfinder.add", json!({}))], [true, true]),
         (vec![copies.clone()], [false, true]),
-        (vec![marks.clone(), copies.clone()], [false, false]),
+        (vec![marks.clone(), copies.clone()], [false, true]),
         (vec![marks, copies, offset.clone()], [true, true]),
         (vec![offset.clone(), ("threeD.extrude", json!({"depth": 10}))], [false, false]),
     ];
@@ -222,21 +222,151 @@ fn a_groups_adjustment_recolors_the_art_of_its_effects_or_its_members() {
     }
 }
 
-/// A group's color adjustment recolors the symbol art that its Transform effect moves, whether Offset Path
-/// reshapes the instance through an inner group or directly on the instance.
+/// Instance 52 of the symbol "Mark" with an Offset Path on its fill, which has no paint and leaves the art
+/// its colors.
+fn instance_with_offset_fill() -> Node {
+    let mut n = instance(52, "Mark", craft_geom::Affine::IDENTITY);
+    n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    n.appearance.items.retain(|i| i.is_fill());
+    if let AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+        f.paint = Paint::None;
+        f.effects.push(fx("path.offsetPath", json!({"offset": 8.0})));
+    }
+    n
+}
+
+/// A group's color adjustment recolors the symbol art that its Transform effect moves, whether an effect
+/// reshapes the instance through an inner group, directly on the instance or on the instance's fill.
 #[test]
 fn a_moving_groups_adjustment_recolors_the_instance_reshaped_in_it() {
     let offset = [("path.offsetPath", json!({"offset": 8.0}))];
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
-    let inner = with_effects(Node::group(NodeId(51), vec![Arc::new(mark.clone())]), &offset);
-    let reshaped = with_effects(mark, &offset);
+    let members = [
+        ("a group with Offset Path", with_effects(Node::group(NodeId(51), vec![Arc::new(mark.clone())]), &offset)),
+        ("Offset Path", with_effects(mark.clone(), &offset)),
+        ("Transform", with_effects(mark, &[("distort.transform", json!({"rotate": 90}))])),
+        ("Offset Path on the fill", instance_with_offset_fill()),
+    ];
     let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
-    for member in [inner, reshaped] {
+    for (what, member) in members {
         let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects));
         add_symbol(&mut d, "Mark", blue_square(2, 10.0));
         let fills: Vec<String> = path_fills(&bake_document(&d).unwrap()).iter().map(Color::to_hex).collect();
-        assert_eq!(fills, ["#ffff00"]);
+        assert_eq!(fills, ["#ffff00"], "{what}");
     }
+}
+
+/// In a group that Transform effects move, the adjustment recolors the evaluated art when a symbol instance
+/// becomes paths in it. An instance that stays one, as it does when its Transform effect places at most 64
+/// Rasterize images of it, does not count, and neither does a live object or a solid without instances.
+#[test]
+fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
+    let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
+    let turn = ("distort.transform", json!({"rotate": 90}));
+    let image = with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), turn.clone()]);
+    let copies = ("distort.transform", json!({"moveH": 30, "copies": 64}));
+    let flat = ("distort.transform", json!({"scaleH": 0, "copies": 1}));
+    let extrude = ("threeD.extrude", json!({"depth": 10}));
+    let offset = ("path.offsetPath", json!({"offset": 8.0}));
+    let warped = |n: Node| {
+        let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(n)],
+            kind: Box::new(warp),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 0.0,
+            editing: false,
+        };
+        Node::new(NodeId(51), kind)
+    };
+    let blend = |n: Node| Node::new(NodeId(51), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let cases = [
+        ("a plain instance", mark.clone(), false),
+        ("a turned instance", with_effects(mark.clone(), &[turn]), true),
+        ("a turned image of an instance", image.clone(), false),
+        ("65 images of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), copies]), true),
+        ("a flattened image of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), flat.clone()]), true),
+        ("a turned image in a flattened copy of a group", with_effects(Node::group(NodeId(51), vec![Arc::new(image)]), &[flat]), true),
+        ("a solid of an instance", with_effects(mark.clone(), std::slice::from_ref(&extrude)), true),
+        ("a solid of a path", with_effects(blue_square(53, 10.0), &[extrude]), false),
+        ("an envelope of an instance", warped(mark.clone()), true),
+        ("an envelope of a path", warped(blue_square(53, 10.0)), false),
+        ("a blend of an instance", blend(mark.clone()), false),
+        ("a reshaped blend of an instance", with_effects(blend(mark), std::slice::from_ref(&offset)), true),
+        ("a reshaped blend of a path", with_effects(blend(blue_square(53, 10.0)), &[offset]), false),
+    ];
+    let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+    for (what, member, art) in cases {
+        let group = with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects);
+        assert_eq!(adjusts_evaluated_art(&group), art, "{what}");
+    }
+}
+
+/// The copies of a group that carry Crop Marks take the group's color adjustment with the instance that is
+/// reshaped in them, and their marks keep the Registration color.
+#[test]
+fn copies_with_crop_marks_take_the_adjustment_and_their_marks_do_not() {
+    let effects =
+        [(crate::CROP_MARKS, json!({})), ("distort.transform", json!({"moveH": 200, "copies": 1})), (crate::addons::color::INVERT, json!({}))];
+    let reshaped = Arc::new(wide(instance(52, "Mark", craft_geom::Affine::IDENTITY)));
+    let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![reshaped]), &effects));
+    add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+    let baked = bake_document(&d).unwrap();
+    let fills: Vec<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+    assert_eq!(fills, ["#ffff00", "#ffff00"]);
+    let mut strokes = vec![];
+    baked.walk(|n| strokes.extend(n.appearance.stroke().map(|s| s.paint.clone()).filter(|p| !p.is_none())));
+    strokes.dedup();
+    assert_eq!(strokes, [Paint::registration()]);
+}
+
+/// In a group with Crop Marks whose copies keep type as type, the adjustment recolors the members first.
+/// Hidden type becomes no type in the copies and does not count.
+#[test]
+fn type_in_copies_with_crop_marks_has_the_members_recolored_first() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let effects =
+        [(crate::CROP_MARKS, json!({})), ("distort.transform", json!({"moveH": 200, "copies": 1})), (crate::addons::color::INVERT, json!({}))];
+    let adjusted = with_effects(type_node(53), &[("adjust.hueSaturation", json!({"hue": 120}))]);
+    let hidden = Node { visible: false, ..type_node(53) };
+    for (what, text, art) in [("type", type_node(53), false), ("adjusted type", adjusted, false), ("hidden type", hidden, true)] {
+        let members = vec![Arc::new(wide(instance(52, "Mark", craft_geom::Affine::IDENTITY))), Arc::new(text)];
+        let group = with_effects(Node::group(NodeId(50), members), &effects);
+        assert_eq!(adjusts_evaluated_art(&group), art, "{what}");
+    }
+}
+
+/// Type with a color adjustment of its own stays type beside an instance that is reshaped, and takes its own
+/// adjustment and then the group's.
+#[test]
+fn adjusted_type_stays_type_beside_a_reshaped_instance() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut text = with_effects(type_node(53), &[("adjust.hueSaturation", json!({"hue": 120}))]);
+    if let NodeKind::Text(t) = &mut text.kind {
+        for run in &mut t.runs {
+            run.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        }
+    }
+    let nested = Node::group(NodeId(51), vec![Arc::new(text)]);
+    let reshaped = wide(instance(52, "Mark", craft_geom::Affine::IDENTITY));
+    let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+    let mut d = doc_with(with_effects(Node::group(NodeId(50), vec![Arc::new(reshaped), Arc::new(nested)]), &effects));
+    add_symbol(&mut d, "Mark", blue_square(2, 10.0));
+    let baked = bake_document(&d).unwrap();
+    let mut type_fills = vec![];
+    baked.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            type_fills.extend(t.runs.iter().filter_map(|r| r.style.fill.color()).map(|c| c.to_hex()));
+        }
+    });
+    let fills: Vec<String> = path_fills(&baked).iter().map(Color::to_hex).collect();
+    // Hue 120 turns blue into red, and Invert Colors turns that into cyan.
+    assert_eq!((type_fills, fills), (vec!["#00ffff".to_string()], vec!["#ffff00".to_string()]));
 }
 
 /// A group whose copies do not fit keeps its effects, with its members recolored once.

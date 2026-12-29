@@ -1,6 +1,14 @@
 # Color adjustments of groups with geometry and Pathfinder effects
 
-A color adjustment of a group or layer recolors what the group's geometry and Pathfinder effects make of its members. Exports and Expand Appearance now do this in the same order as the canvas. The art of a symbol instance that Offset Path or a Pathfinder effect reshapes takes the adjustment, wherever the adjustment is in the list of effects. A group with Transform effects alone moves its recolored members, unless one of them is, or holds, a group or symbol instance with such an effect.
+A color adjustment of a group or layer recolors what the group's geometry and Pathfinder effects make of its members. Exports and Expand Appearance now do this in the same order as the canvas. The art of a symbol instance that Offset Path or a Pathfinder effect reshapes takes the adjustment, wherever the adjustment is in the list of effects.
+
+A group with Transform effects alone moves its recolored members, unless it holds one of these at any depth:
+
+- a group or layer with a Pathfinder effect or a geometry effect other than Transform;
+- a symbol instance that becomes paths, because the instance, its active fill or its active stroke has a geometry effect. An instance whose Transform effect places its Rasterize image stays an instance and does not count, up to 64 images;
+- a symbol instance in an envelope, in another live object with a geometry effect other than Transform, or in an object with a 3D effect. An instance with a 3D effect of its own counts too.
+
+The adjustment then recolors the art after the move. Type that only moves stays type in exports, also when it has a color adjustment of its own. A group with Crop Marks whose copies keep type as type is the exception: its members are recolored first, so the paths of its symbol instances keep the colors of the symbol.
 
 A Pathfinder effect combines the members by their own fills and strokes. The result does not take a color adjustment that a member has on the object itself, on the canvas, in exports and in Expand Appearance.
 

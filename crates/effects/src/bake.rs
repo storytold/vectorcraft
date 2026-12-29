@@ -3025,9 +3025,11 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
 /// [`bake_adjustment`].
 fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool) -> Option<Node> {
     let recolors = adjusts_evaluated_art(n);
+    let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
+    let source = recolored_type.as_ref().unwrap_or(n);
     let mut repeaters_refused = false;
     let evaluated = made::made(n, || {
-        evaluated_container(d, n, false).unwrap_or_else(|RepeaterRefused| {
+        evaluated_container(d, source, false).unwrap_or_else(|RepeaterRefused| {
             repeaters_refused = true;
             None
         })
@@ -3042,6 +3044,45 @@ fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_r
         return Some(baked.unwrap_or(m));
     }
     bake_unevaluated(d, n, place, (faces, steps_refused), repeaters_refused)
+}
+
+/// Group or layer `n`, whose geometry effects are Transform effects that only move, with the color
+/// adjustments that type in it has on the object itself applied to that type. [`moved_type`] keeps type
+/// without effects as type. `None` when `n` has other effects that make art, and when no type changes.
+fn with_moved_type_recolored(d: &mut Document, n: &Node) -> Option<Node> {
+    if has_pathfinder(n) || has_own_paint(n) || transform_moves(&geometry_effects(n)).is_none() {
+        return None;
+    }
+    without_type_adjustments(n, &mut |text| copies::adjusted(d, text, None))
+}
+
+/// Group or layer `n` without the color adjustments of the type in it that has no other effects, also in
+/// the groups and layers that [`container_keeping_type`] looks into. `recolored` gives that type with them
+/// applied, or `None` to leave its colors. `None` when `n` holds no such type.
+fn without_type_adjustments(n: &Node, recolored: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Node> {
+    let mut m: Option<Node> = None;
+    for (i, c) in n.children()?.iter().enumerate() {
+        let effects = &c.appearance.effects;
+        let new = match c.kind {
+            NodeKind::Text(_) if !effects.is_empty() && effects.iter().all(|e| crate::is_adjustment(&e.id)) => {
+                let mut text = recolored(c).unwrap_or_else(|| Node::clone(c));
+                text.appearance.effects.clear();
+                Some(text)
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. }
+                if !has_pathfinder(c) && !has_own_paint(c) && !has_geometry(effects) && !crate::exports_three_d(c) =>
+            {
+                without_type_adjustments(c, recolored)
+            }
+            _ => None,
+        };
+        if let Some(new) = new
+            && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(new);
+        }
+    }
+    m
 }
 
 /// [`bake_evaluated`] for `n` without art of its own. `repeaters_refused`: the distorted Repeaters in it do
@@ -4217,6 +4258,16 @@ pub(crate) fn holds_type(n: &Node) -> bool {
     let mut text = false;
     n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
     text
+}
+
+/// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type once the color
+/// adjustments of that type are applied?
+pub(crate) fn may_keep_moved_type(n: &Node) -> bool {
+    if has_pathfinder(n) || has_own_paint(n) || !holds_type(n) {
+        return false;
+    }
+    let plain = without_type_adjustments(n, &mut |_| None);
+    transform_moves(&geometry_effects(n)).is_some_and(|moves| may_keep_type(plain.as_ref().unwrap_or(n), &moves))
 }
 
 /// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
