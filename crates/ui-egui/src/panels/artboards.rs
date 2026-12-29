@@ -218,7 +218,7 @@ pub(crate) fn move_art(app: &VectorcraftApp) -> bool {
 
 /// The Fill list of an artboard (Properties › Artboards › Fill, Artboard Options): no background
 /// color, White and Black.
-pub(crate) const FILLS: [&str; 3] = ["None", "White", "Black"];
+pub(crate) const FILLS: [&str; 3] = [tl_later!("None"), tl_later!("White"), tl_later!("Black")];
 
 /// The background colors [`FILLS`] stand for in the active document.
 pub(crate) fn fill_colors(app: &VectorcraftApp) -> [Option<Color>; 3] {
