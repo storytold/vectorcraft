@@ -1816,6 +1816,158 @@ fn distribution_spacing_refuses_live_null_and_replays_as_omitted() {
     }
 }
 
+/// An optional param of the wrong type is refused with an error that names its key, and is not read as
+/// its default. The document, the preferences and the undo history stay as they were.
+#[test]
+fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
+    let (mut s, id) = square();
+    s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch =
+        |key: &str, value: Value| json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [id], key: value});
+    let mixed = json!(["A", 5]);
+    let cases: [(&str, Value, &str); _] = [
+        // Words that choose what a command does.
+        ("path.average", json!({"axis": 5}), "axis"),
+        ("path.average", json!({"axis": "sideways"}), "axis"),
+        ("path.mirrorCut", json!({"axis": 5}), "axis"),
+        ("path.mirrorCut", json!({"keep": 5}), "keep"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": 5, "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "outer", "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": 5}), "with"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": [{"id": id, "anchor": 1, "which": 5}]}), "which"),
+        ("select.sharedPoints", json!({"x": 0, "y": 0, "mode": 5}), "mode"),
+        ("object.repeater.make", json!({"ids": [id], "createMode": 5}), "createMode"),
+        ("art.find", json!({"mode": 5}), "mode"),
+        ("art.find", json!({"scope": 5}), "scope"),
+        ("action.batch", json!({"commands": [{"command": "edit.copy"}], "source": 5}), "source"),
+        ("select.magicWand", json!({"id": id, "mode": 5}), "mode"),
+        ("layer.highlight", json!({"ids": [id], "mode": 5}), "mode"),
+        ("links.list", json!({"show": 5}), "show"),
+        ("links.list", json!({"sort": 5}), "sort"),
+        ("document.info", json!({"category": 5}), "category"),
+        ("document.info", json!({"format": 5}), "format"),
+        ("perspective.plane.move", json!({"plane": "left", "by": 5, "objects": 5}), "objects"),
+        ("perspective.attach", json!({"plane": 5}), "plane"),
+        ("perspective.move", json!({"from": [0, 0], "to": [5, 5], "plane": 5}), "plane"),
+        ("path.curvatureEdit", json!({"id": id, "op": "move", "anchor": 0, "x": 5, "y": 5, "from": 5}), "from"),
+        ("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": 5}), "mode"),
+        ("view.drawMode", json!({"mode": 5}), "mode"),
+        ("object.mesh.create", json!({"appearance": 5}), "appearance"),
+        ("flattener.preview", json!({"highlight": 5}), "highlight"),
+        ("flattener.preview", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"options": 5}), "options"),
+        ("text.spelling.suggest", json!({"word": "teh", "lang": 5}), "lang"),
+        ("file.newPresets", json!({"category": 5}), "category"),
+        ("document.exportForScreens", json!({"exportPreset": 5}), "exportPreset"),
+        ("document.exportForWeb", json!({"preset": 5, "format": "png24", "width": 16}), "preset"),
+        ("prefs.get", json!({"key": 5}), "key"),
+        ("colorTheme.save", json!({"colors": ["#ff0000"], "rule": 5}), "rule"),
+        ("file.formatOptions", json!({"format": 5}), "format"),
+        ("file.new", json!({"orientation": 5}), "orientation"),
+        // Names and text.
+        ("file.new", json!({"title": 5}), "title"),
+        ("text.create", json!({"x": 0, "y": 0, "text": 5}), "text"),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi", "font": 5}), "font"),
+        ("text.fontList", json!({"family": 5}), "family"),
+        ("importMatches.list", json!({"query": 5}), "query"),
+        ("library.create", json!({"name": 5}), "name"),
+        ("graphicStyle.new", json!({"name": 5}), "name"),
+        ("symbol.new", json!({"name": 5}), "name"),
+        ("symbol.place", json!({"name": 5}), "name"),
+        ("paraStyle.new", json!({"name": 5}), "name"),
+        ("brush.new", json!({"type": "calligraphic", "name": 5}), "name"),
+        ("brush.saveLibrary", json!({"name": 5}), "name"),
+        ("symbol.saveLibrary", json!({"name": 5}), "name"),
+        ("assets.add", json!({"ids": [id], "name": 5}), "name"),
+        ("dataset.new", json!({"name": 5}), "name"),
+        ("colorTheme.save", json!({"colors": ["#ff0000"], "name": 5}), "name"),
+        ("print.presets.save", json!({"name": 5}), "name"),
+        ("print.presets.save", json!({"preset": 5}), "preset"),
+        ("pdf.preset.save", json!({"name": 5}), "name"),
+        ("pdf.preset.save", json!({"description": 5}), "description"),
+        ("webExport.presets.save", json!({"name": "Test Web", "newName": 5}), "newName"),
+        ("flattener.presets.save", json!({"name": 5}), "name"),
+        ("perspective.presets.save", json!({"name": 5}), "name"),
+        ("command.batch", json!({"label": 5, "commands": []}), "label"),
+        ("command.batch", json!({"discard": true, "label": 5, "commands": [{"command": "edit.copy", "params": {}}]}), "label"),
+        (
+            "shape.drawTrail",
+            json!({"label": 5, "commands": [{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}]}),
+            "label",
+        ),
+        ("document.patch", patch("label", json!(5)), "label"),
+        ("document.patch", patch("editLocked", json!("yes")), "editLocked"),
+        ("prefs.set", json!({"key": 5, "value": 1}), "key"),
+        // Lists, objects and whole numbers.
+        ("graphicStyle.delete", json!({"names": mixed}), "names"),
+        ("graphicStyle.merge", json!({"names": "Default"}), "names"),
+        ("print.presets.export", json!({"names": mixed}), "names"),
+        ("pdf.preset.export", json!({"names": mixed}), "names"),
+        ("flattener.presets.export", json!({"names": mixed}), "names"),
+        ("brush.saveLibrary", json!({"names": mixed}), "names"),
+        ("view.saved.edit", json!({"edits": "Front"}), "edits"),
+        ("prefs.set", json!({"values": 5}), "values"),
+        ("node.move", json!({"id": id, "index": "0"}), "index"),
+    ];
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap(), s.clipboard.is_empty())
+    };
+    let before = state(&s);
+    let mut wrong = vec![];
+    for (command, params, key) in cases {
+        match s.execute(command, &params) {
+            Err(EngineError::BadParams { msg, .. }) if msg.contains(key) => {}
+            other => wrong.push(format!("{command} {params}: {other:?}")),
+        }
+        if state(&s) != before {
+            wrong.push(format!("{command} {params}: the refused call changed something"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn saved_selection_edits_refuse_a_non_list() {
+    let (mut s, _) = square();
+    s.execute("select.save", &json!({"name": "Front"})).unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    let error = s.execute("select.editSaved", &json!({"name": "Front", "newName": "Back", "edits": 5})).unwrap_err();
+    assert!(matches!(error, EngineError::BadParams { msg, .. } if msg.contains("`edits`")));
+    assert_eq!(s.execute("select.savedList", &json!({})).unwrap(), json!(["Front"]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+/// A saved step recorded with a null for one of these params plays as if the key was left out.
+#[test]
+fn a_saved_null_text_or_list_plays_as_an_omitted_one() {
+    for (command, params, key) in [
+        ("path.average", json!({"axis": null}), "axis"),
+        ("graphicStyle.new", json!({"name": null}), "name"),
+        ("node.move", json!({"index": null}), "index"),
+        ("select.magicWand", json!({"mode": null}), "mode"),
+    ] {
+        let (mut s, id) = square();
+        let (mut other, other_id) = square();
+        assert_eq!(id, other_id);
+        let mut params = params;
+        if matches!(command, "node.move" | "select.magicWand") {
+            params["id"] = json!(id);
+        }
+        if command == "node.move" {
+            // Without a `parent` the square would go to the top level, which holds only layers.
+            params["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
+        }
+        let mut omitted = params.clone();
+        omitted.as_object_mut().unwrap().remove(key);
+        assert!(s.execute(command, &params).unwrap_err().to_string().contains(key), "{command}: a live null is refused");
+        assert_eq!(s.replay(command, &params).unwrap(), other.execute(command, &omitted).unwrap(), "{command}");
+        assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command}");
+    }
+}
+
 #[test]
 fn paint_defaults_refuse_null_targets_before_changing_state() {
     for command in ["paint.setFill", "paint.setStroke"] {

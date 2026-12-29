@@ -24,6 +24,33 @@ fn a_larger_drawing_may_expand_to_more_objects() {
     });
 }
 
+/// The art of other files that fits is looked for within the object limit of all the chunks.
+#[test]
+fn more_linked_art_fits_in_a_larger_drawing() {
+    let cap = 10;
+    let widths = |chunks: u64, large: usize| {
+        let read = |path: &str| {
+            let (id, width, count) = if path.ends_with("icon.svg") { ("icon", 6, 1) } else { ("large", 20, large) };
+            let art = format!(r#"<g id="{id}">{}</g>"#, format!(r#"<rect width="{width}" height="8"/>"#).repeat(count));
+            Some((svg(&art).into_bytes(), vectorcraft_doc::LinkInfo::new(path.to_string())))
+        };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let text = svg(r##"<use href="large.svg#large"/><use href="icon.svg#icon"/>"##);
+        let (doc, warnings) = with_at_least(chunks, || crate::import::import(&text, &opts, cap)).unwrap();
+        let mut widths = vec![];
+        doc.walk(|n| {
+            if n.appearance.has_drawn_fill() {
+                widths.extend(n.path_data().and_then(|path| path.bounds()).map(|bounds| bounds.width().round() as i64));
+            }
+        });
+        (widths, warnings.iter().filter(|w| w.contains("left out")).count())
+    };
+    let (icon, both) = (vec![6], [vec![20; cap + 1], vec![6]].concat());
+    assert_eq!(widths(1, cap + 1), (icon.clone(), 1));
+    assert_eq!(widths(2, cap + 1), (both, 0));
+    assert_eq!(widths(2, 2 * cap + 1), (icon, 1));
+}
+
 #[test]
 fn what_an_svg_may_cost_grows_with_its_chunks() {
     let limits = |chunks: u64| with_at_least(chunks, || reading("<svg/>", Cost::limits));

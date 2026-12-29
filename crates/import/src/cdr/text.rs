@@ -667,7 +667,8 @@ mod tests {
                 open_curves_filled: None,
             };
             let (_, warnings, _) =
-                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, "pages", "bitmaps", None).unwrap();
+                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, ("long", "short"), "bitmaps", None)
+                    .unwrap();
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STRAIGHT), named, "{warnings:?}");
         }
     }
@@ -851,7 +852,8 @@ mod tests {
                 open_curves_filled: None,
             };
             let (_, warnings, _) =
-                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, "pages", "bitmaps", None).unwrap();
+                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, ("long", "short"), "bitmaps", None)
+                    .unwrap();
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_REPAIRED), repaired, "{frame:?} {size:?}: {warnings:?}");
         }
     }
@@ -1054,7 +1056,8 @@ mod tests {
                 open_curves_filled: None,
             };
             let (doc, warnings, _) =
-                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, "pages", "bitmaps", None).unwrap();
+                super::super::build(&d, (&[], &[]), super::super::Portion::default(), super::super::note, ("long", "short"), "bitmaps", None)
+                    .unwrap();
             assert_eq!(doc.layers[0].children().map_or(0, |c| c.len()), 1, "{m:?}");
             assert_eq!(warnings.iter().any(|w| w == super::super::TEXT_STROKES), named, "{m:?} {scale_with}: {warnings:?}");
         }

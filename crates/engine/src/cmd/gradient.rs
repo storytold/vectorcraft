@@ -827,6 +827,11 @@ fn spread_for(kind: GradientKind, p: &Value) -> Parsed<()> {
     }
 }
 
+/// The `tint` (a percentage) of stop `i` as 0..1 ([`super::paint::tint_percent`]).
+fn stop_tint(i: usize, percent: f64) -> Parsed<f32> {
+    super::paint::tint_percent(percent).ok_or_else(|| format!("stop {i}: `{k}` must be from 0 to 100, not {percent}", k = "tint"))
+}
+
 /// The field of a resolved stop that holds the RGB color its swatch's tints are mixed from
 /// ([`Document::own_ink`]). Only [`resolve_link`] sets it: one given in params is dropped or refused.
 const TINT_SOURCE: &str = "tintSource";
@@ -871,7 +876,7 @@ pub(crate) fn link_stops(d: &Document, v: &Value) -> Parsed<Value> {
             .filter(|v| !v.is_null())
             .map(|v| v.as_f64().ok_or_else(|| format!("stop {i}: `{k}` must be a number", k = "tint")))
             .transpose()?;
-        let tint = tint.map(|t| (t / 100.0).clamp(0.0, 1.0) as f32);
+        let tint = tint.map(|t| stop_tint(i, t)).transpose()?;
         let Paint::Solid { color, swatch, tint } = swatch_solid(d, &name, tint).map_err(|e| format!("stop {i}: {e}"))? else {
             continue;
         };
@@ -941,7 +946,7 @@ pub(crate) fn parse_stops(v: &Value) -> Parsed<Vec<GradientStop>> {
             let color = st.get("color").and_then(color_value).ok_or_else(|| format!("stop {i} needs a valid `color`"))?;
             let opacity = num("opacity")?.map(|o| if o > 1.0 { o / 100.0 } else { o }).unwrap_or(1.0);
             let swatch = swatch_name(st).map_err(|e| format!("stop {i}: {e}"))?.map(str::to_string);
-            let tint = num("tint")?.filter(|_| swatch.is_some()).map_or(1.0, |t| (t / 100.0).clamp(0.0, 1.0) as f32);
+            let tint = num("tint")?.filter(|_| swatch.is_some()).map_or(Ok(1.0), |t| stop_tint(i, t))?;
             let plates = match st.get("plates").filter(|_| swatch.is_some()) {
                 None | Some(Value::Null) => None,
                 Some(p) => Some(plates_param(p).ok_or_else(|| format!("stop {i}: `plates` must be four numbers from 0 to 1 (C, M, Y, K)"))?),
