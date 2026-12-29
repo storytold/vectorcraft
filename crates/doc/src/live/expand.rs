@@ -287,9 +287,9 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 
 /// The affine map that a gradient placed at `p` in art with the box `art` follows through the projection
 /// `h`: the derivative of `h` at `p`. At or past the horizon, where `h` has no place for `p`, it is the
-/// derivative at the center of `art`, or at the corner of `art` farthest in front of the horizon, which
-/// `h` enlarges least, when that center is past the horizon too. When all of `art` is past the horizon it
-/// is the identity: the gradient stays where it is. `art` is called only when `h` has no place for `p`.
+/// derivative at the center of `art`, or at the corner of `art` farthest in front of the horizon when
+/// that center is past the horizon too. When all of `art` is past the horizon, the map is the
+/// identity and the gradient stays where it is. `art` is called only when `h` has no place for `p`.
 pub fn affine_in_front(h: &Homography, p: Point, art: impl FnOnce() -> Option<Rect>) -> Affine {
     let in_art = || {
         let b = art()?;

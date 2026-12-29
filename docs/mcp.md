@@ -18232,11 +18232,13 @@ instance past its own shape, and that art counts, also when the envelope is in a
 art, with 1 pt added on each side, reaches past the warp's horizon, the object counts by the shapes of its envelopes.
 When the center is at or past the horizon, the distort is an error and nothing changes. This rule is VectorCraft's own.
 
-A placed gradient follows the warp at its own center, and each point of a freeform gradient at its own place. When that
-place is at or past the warp's horizon, the gradient or the point follows the warp at the center of its object instead.
-When the object's center is past the horizon too, the corner of the object's box that the warp enlarges least counts.
-When the whole box is past the horizon, the gradient stays where it is. Art on a perspective plane follows the same
-rule. This rule is VectorCraft's own.
+A placed gradient follows the warp at its own center, and each point of a freeform gradient follows the warp at its
+own place. This applies to objects warped by their points, including paths, compound paths, groups, and layers. When
+that place is at or past the warp's horizon, the gradient or point follows the warp at the center of its object.
+When the object's center is past the horizon too, the gradient or point follows the warp at the corner of the object's
+box farthest in front of the horizon. When the whole box is past the horizon, the gradient stays where it is. The
+gradient of an object that moves as a whole takes the same map as the object. Art on a perspective plane follows the
+same rule. This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
@@ -20839,9 +20841,10 @@ fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpa
 `stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
-on the art) lands on its `moved` point. Every pin must be on the art's mesh, which reaches `expand` points past the
-art. A pin off the mesh is an error that names it, and nothing changes. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
-the art takes around a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
+on the art) lands on its `moved` point. The mesh covers the art and about `expand` points around it. The mesh uses
+whole cells, so its edge is approximate. Every pin must be on the mesh. A pin off the mesh is an error that names it,
+and nothing changes. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
+a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
 `angles: [90]` turns the art a quarter turn around it. `press_key` Escape between two `pointer_gesture` calls of a
 pin drag or a turn cancels it: the art, its pins and the selected pins go back to how the press found them, and no
 undo step is added.

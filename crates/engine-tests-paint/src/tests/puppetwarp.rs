@@ -340,6 +340,15 @@ fn a_direct_warp_refuses_a_pin_off_the_mesh() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.replay("object.puppetWarp", &params(120.0)).unwrap();
     assert!(bounds(&s, a) != Rect::new(100.0, 100.0, 300.0, 200.0), "the saved step warps the art");
+
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let b = rect(&mut s, 300.0, 100.0, 50.0, 50.0);
+    let steps = s.doc().unwrap().history.undo.len();
+    let params = json!({"ids": [a.0, b.0], "pins": [[125, 125], [225, 125]], "moved": [[125, 125], [225, 115]]});
+    let e = s.execute("object.puppetWarp", &params).unwrap_err().to_string();
+    assert!(e.contains("object.puppetWarp") && e.contains("pin 1 is off the artwork"), "{e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
 /// Pins given again as they are, and an empty list where there are none, add no undo step after an
