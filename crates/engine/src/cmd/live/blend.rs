@@ -9,7 +9,8 @@ use vectorcraft_doc::{Effect, Knockout};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
-    PaintScope, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under, refuse_painted,
+    LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
+    refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
 use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps, marks_around};
@@ -925,15 +926,17 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
     let expand = |d: &mut Document, sel: &mut Selection| {
         let before = d.clone();
-        for b in &blends {
+        let (ids, left) = before_expanding(d, &blends)?;
+        for b in &ids {
             expand_blend(d, *b)?;
         }
-        fit_expanded_wraps(&before, d, &blends)?;
-        sel.set(blends.iter().copied());
-        Ok(())
+        fit_expanded_wraps(&before, d, &ids)?;
+        sel.set(ids.iter().copied());
+        Ok((ids, left))
     };
-    let ((), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
-    let mut reply = ids_json(&blends);
+    let ((ids, left), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
+    let mut reply = ids_json(&ids);
+    report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
@@ -1002,8 +1005,9 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 /// The paint of the keys is available for interpolation.
 /// Those in `kept` stay blends. In the art of the others, a group's own paint becomes art where it would
 /// lose the effects of a live object in it, and what has to stay live does ([`before_steps`]).
-/// Without `kept`, both are errors: when a blend's effects can read its own paint, and when a group's own paint
-/// would lose the effects of what a blend in it holds ([`paints_around_effects`]).
+/// Without `kept`, both are errors for a blend that shows: when the faces of a 3D effect can follow its own
+/// paint, and when a group's own paint would lose the effects of what a blend in it holds
+/// ([`paints_around_effects`]).
 /// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
 /// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
 pub(crate) fn expand_blends(
@@ -1112,11 +1116,11 @@ fn expand_blend_tree(
     let in_steps;
     if is_blend(n) {
         if kept.is_none() {
-            discard_own_paint(n)?;
+            discard_own_paint(n, scope)?;
         }
         *n = blend_group(d, n);
         // The live objects in the steps become groups too, some before a group around them can paint.
-        refuse_painted(kept.is_none() && paints_around_effects(n, false))?;
+        refuse_painted(kept.is_none() && scope.shows(n) && paints_around_effects(n, false))?;
         if kept.is_some() {
             in_steps = before_steps(d, n, scope);
             kept = Some(&in_steps);

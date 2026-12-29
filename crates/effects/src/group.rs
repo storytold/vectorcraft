@@ -4282,27 +4282,32 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// row makes hidden paint, as [`evaluate_container_rows`] says.
 /// Returns `None` if the rows exceed the generation budget or a Transform effect copies the container.
 pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    evaluate_container_carrying(doc, n, None, paints_when_shown, true).map(|(art, _)| art)
+    // The rows left out are dropped, so a stroke of no weight whose effects draw is one to keep.
+    evaluate_container_carrying(doc, n, None, |i| paints_when_shown(i) || draws(i), true).map(|(art, _)| art)
 }
 
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
 /// their place in the paint order. A hidden one ([`paints_when_shown`]) makes paths whose one fill or
 /// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
-/// effects measure like the other paths. A live object in `n` that the generation budget refuses stays
-/// live and draws without the effects around it ([`put_back_refused`]), except in art of which the shapes
-/// alone are taken: an operand or part of a clipping path.
+/// effects measure like the other paths. Live objects in `n` that the generation budget refuses stay
+/// ([`keeping_refused`]).
 pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
+    keeping_refused(n, || evaluate_container_carrying(doc, n, None, keep, false).map(|(art, _)| art))
+}
+
+/// The art that `evaluate` makes of group or layer `n`. A live object in `n` that the generation budget
+/// refuses stays live and draws without the effects around it ([`put_back_refused`]), except in art of
+/// which the shapes alone are taken: an operand or part of a clipping path.
+pub(crate) fn keeping_refused(n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let refusals = generation_refusals();
-    let (mut art, _) = evaluate_container_carrying(doc, n, None, keep, false)?;
+    let art = evaluate()?;
     let shapes_only = OPERAND_ART.get() || IN_REGION.get() || crate::reshape::PathShapes::on();
-    if generation_refusals() != refusals
-        && !shapes_only
-        && let Some(whole) = put_back_refused(n, &art)
-    {
-        art = whole;
-        crate::reshape::note_unexpanded_live_art();
+    if generation_refusals() == refusals || shapes_only {
+        return Some(art);
     }
-    Some(art)
+    let Some(whole) = put_back_refused(n, &art) else { return Some(art) };
+    crate::reshape::note_unexpanded_live_art();
+    Some(whole)
 }
 
 /// `art`, what evaluation makes of group or layer `n`, with the live objects of `n` back in place of the
@@ -4670,7 +4675,8 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // marks that the copies of an earlier Transform effect carry are left out as well.
     let measure = |piece: &Node| {
         let piece = &*crate::without_carried_marks(piece);
-        if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) }
+        let bounds = if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) };
+        bounds.or_else(|| crate::reshape::apart_overlap_bounds(piece))
     };
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();

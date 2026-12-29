@@ -72,6 +72,8 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic"}))["existing"], true);
     // Placed in another document, centred where asked, selected, one undo step.
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let refused = s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100, 0]}));
+    assert!(refused.unwrap_err().to_string().contains("`center` must be [x, y]"));
     let placed = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100]}));
     let new_id = placed["ids"][0].clone();
     let st = s.doc().unwrap();
