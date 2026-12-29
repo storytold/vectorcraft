@@ -790,7 +790,7 @@ impl Exporter<'_> {
     fn covering_ink_stops(&mut self, ink: &str, stops: InkStops<f32>) -> Option<InkStops<krilla::color::Color>> {
         self.warn_gradient_knocks_out();
         let space =
-            if self.keeps_one_ink(ink) { self.one_ink_space(ink).ok_or(DeviceNRejection::IncompatibleInks) } else { Err(DeviceNRejection::Output) };
+            if self.keeps_one_ink(ink) { self.one_ink_space(ink).ok_or(DeviceNRejection::MissingColor) } else { Err(DeviceNRejection::Output) };
         let (space, at) = match space {
             Ok(space) => space,
             Err(reason) => {

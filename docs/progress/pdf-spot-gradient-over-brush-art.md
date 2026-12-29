@@ -4,7 +4,7 @@ In the art of an overprinting brush stroke, or in overprinting pattern tiles tha
 
 This applies to shadings, gradient images, gradients along or across a stroke, and the flat pieces of a mesh with see-through points. A gradient that is set to overprint itself, or whose stroke or tiles have no gradient over other art, is written in only its own inks.
 
-A gradient is written in process colors, with a warning, where one color space can't hold its spot inks and the process inks: in PDF/A, and in a file up to PDF 1.4 with more than four spot inks in the gradient. A spot ink of earlier art still prints through a gradient that covers it.
+A gradient is written in process colors, with a warning, where one color space can't hold its spot inks and the process inks: in PDF/A, and in a file up to PDF 1.4 with more than four spot inks in the gradient. In a composite print job, and along or across a stroke, this also applies to a gradient of a spot ink that is named for a process ink. A spot ink of earlier art still prints through a gradient that covers it.
 
 These rules are specific to this application.
 
