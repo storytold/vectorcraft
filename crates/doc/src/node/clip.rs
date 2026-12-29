@@ -606,18 +606,29 @@ impl Node {
     /// ([`crate::NodeExtras::hidden_text_strokes`]). Warps and Twists of the object that use stroke
     /// bounds keep the painted strokes and those weights for measurement in the same way. Type placed
     /// unevenly keeps neither: Outline Stroke outlines a 1 pt stroke there, and stroke bounds take in
-    /// no strokes, as for the region the type clips to.
+    /// no strokes, as for the region the type clips to. A hidden stroke kept for the measure of the region
+    /// ([`crate::appearance::StrokeLayer::measure_in_clip_fill`]) goes too under a plug-in effect, which is
+    /// given hidden strokes, unless one of these effects of the object needs it.
     pub fn only_fills(&self) -> Node {
+        self.fills_alone(RowReaders::default().and_on(self).plugin)
+    }
+
+    /// [`Self::only_fills`], with whether a plug-in effect is on the object or on a group of clipping pieces
+    /// around it that has no Outline Stroke effect.
+    fn fills_alone(&self, plugin: bool) -> Node {
         use crate::appearance::AppearanceItem;
         let outlines = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));
         let of_object = even && outlines(&self.appearance.effects);
         let keep = of_object || even && self.appearance.items.iter().any(|i| i.is_fill() && outlines(i.effects()));
-        let measured = |e: &crate::Effect| (e.id == "distort.twist" || e.id.starts_with("warp.")) && e.params["strokeBounds"].as_bool() == Some(true);
+        let measured = |e: &crate::Effect| {
+            (e.id == "distort.twist" || e.id.starts_with("warp.")) && crate::random_transform::flag(&e.params, "strokeBounds", false)
+        };
         let measures_strokes = even && self.appearance.effects.iter().any(|e| e.visible && measured(e));
         let mut n = self.clone();
         for i in (0..n.appearance.items.len()).rev() {
             let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
+            s.measure_in_clip_fill &= measures_strokes || !plugin;
             s.measure_in_clip_fill |= measures_strokes && s.visible && s.opacity > 0.0 && s.width > 0.0 && !s.paint.is_none();
             if keep || s.measure_in_clip_fill {
                 s.visible = false;
@@ -826,7 +837,7 @@ fn pieces_of(n: &Node, fill: bool, plate: bool, around: RowReaders) -> Option<No
     let leaves_rows_out = items.iter().any(|i| i.is_fill() != fill && (hidden_too || drawn(i)));
     let mut piece = match (leaves_rows_out, fill) {
         (false, _) => n.clone(),
-        (true, true) => n.only_fills(),
+        (true, true) => n.fills_alone(hidden_too),
         (true, false) => n.only_strokes(),
     };
     if fill && is_marked_piece(n) {

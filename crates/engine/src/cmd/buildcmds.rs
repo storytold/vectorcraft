@@ -1418,6 +1418,62 @@ mod tests {
         assert_eq!(rows, [2, 1], "the measured stroke stays with the fill");
     }
 
+    /// The hidden stroke that a copy keeps for a Warp of the stroke, or of a group of clipping pieces, counts
+    /// for the region only. A plug-in effect is given no stroke for the fills, as in the clipping path.
+    #[test]
+    fn a_stroke_measured_for_the_region_stays_out_of_the_fills_under_a_plug_in_effect() {
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let plugin = || effect("plugin.test.engine.notinstalled", json!({}));
+        let warp = || effect("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true}));
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0);
+        let plain = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), look);
+        let mut path = plain.clone();
+        path.appearance.effects.push(plugin());
+        path.appearance.items.iter_mut().find(|i| !i.is_fill()).unwrap().effects_mut().push(warp());
+        path.set_clipping_path(true);
+        let mut pieces = Node::group(NodeId(2), vec![Arc::new(plain)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.appearance.effects.extend([plugin(), warp()]);
+        // How many fills, strokes and strokes measured while hidden the paths in `n` have.
+        let rows = |n: &Node| {
+            let mut found = [0; 3];
+            n.walk(&mut |n| {
+                for item in &n.appearance.items {
+                    match item {
+                        AppearanceItem::Fill(_) => found[0] += 1,
+                        AppearanceItem::Stroke(s) => {
+                            found[1] += 1;
+                            found[2] += usize::from(!s.visible && s.measure_in_clip_fill);
+                        }
+                    }
+                }
+            });
+            found
+        };
+        for (what, mask) in [("path", &path), ("pieces", &pieces)] {
+            assert_eq!(rows(&mask.clip_paint().fill.unwrap()), [1, 0, 0], "{what}: the clipping path");
+            let copy = mask_showing(mask, (true, false), Around::default());
+            assert_eq!(rows(&copy), [1, 1, 1], "{what}: the region measures the hidden stroke");
+            assert_eq!(rows(&copy.clip_paint().fill.unwrap()), [1, 0, 0], "{what}: the copy");
+        }
+    }
+
+    /// A geometry effect of the clip group, such as Outline Stroke, keeps the stroke that the lower copy hides.
+    #[test]
+    fn a_geometry_effect_of_a_clip_group_keeps_the_stroke_that_a_copy_hides() {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 6.0);
+        let mut mask = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+        mask.set_clipping_path(true);
+        let plain = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(mask.clone())], clip: true });
+        let mut outlined = plain.clone();
+        outlined.appearance.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        let strokes = [&plain, &outlined].map(|group| {
+            let copy = mask_showing(&mask, (true, false), Around::default().and_on(group));
+            copy.appearance.stroke().map(|s| (s.visible, s.width))
+        });
+        assert_eq!(strokes, [None, Some((false, 6.0))]);
+    }
+
     /// The type path of clipping type, on its own or as a piece, paints with the fills and not again with
     /// the strokes.
     #[test]

@@ -2526,7 +2526,10 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
     let mut unmeasured = plain.clone();
     unmeasured.appearance.effects.push(warp(false));
     assert!(!unmeasured.clip_paint().fill.unwrap().extras().hidden_text_strokes, "a Warp without stroke bounds");
-    for (what, effect) in [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true))] {
+    let mut numeric = warp(true);
+    numeric.params = serde_json::json!({"strokeBounds": 1});
+    let effects = [("Outline Stroke", outline()), ("a Warp with stroke bounds", warp(true)), ("stroke bounds as a number", numeric)];
+    for (what, effect) in effects {
         let mut text = plain.clone();
         text.appearance.effects.push(effect);
         let fill = text.clip_paint().fill.unwrap();
