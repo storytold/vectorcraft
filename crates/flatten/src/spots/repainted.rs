@@ -14,6 +14,7 @@ use vectorcraft_doc::{Document, Node, NodeKind, Symbol, symbol_overrides};
 
 use super::Spots;
 use super::definitions::{Definitions, Question};
+use super::mixes::Mixes;
 
 /// How many objects all the copies hold at most. Instances past that keep the overprints of their
 /// symbol's art, and mix their stain with its amounts on a plate.
@@ -27,21 +28,35 @@ const MAX_COPIED_OBJECTS: usize = 200_000;
 pub(super) fn copy_symbols(d: &Document, spots: &Spots, out: &mut Document, art: &mut Node) -> BTreeSet<String> {
     let mut copies = Copies::new(d, spots.overprints());
     let mut made = BTreeSet::new();
-    let mut settle_pending = |copies: &mut Copies<'_>, out: &mut Document| {
-        while let Some((from, mut symbol)) = copies.pending.pop() {
-            copies.visit_shown(Arc::make_mut(&mut symbol.art));
-            out.copy_symbol_placement(d, &from, &symbol.name);
-            made.insert(symbol.name.clone());
-            out.symbols.push(symbol);
-        }
+    let mut add = |out: &mut Document, from: &str, symbol: Symbol| {
+        out.copy_symbol_placement(d, from, &symbol.name);
+        made.insert(symbol.name.clone());
+        out.symbols.push(symbol);
     };
     copies.visit(art);
-    settle_pending(&mut copies, out);
+    copies.settle_pending(&mut |from, symbol| add(out, from, symbol));
     for n in out.patterns.iter_mut().filter(|p| spots.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
         copies.visit(Arc::make_mut(n));
     }
-    settle_pending(&mut copies, out);
+    copies.settle_pending(&mut |from, symbol| add(out, from, symbol));
     made
+}
+
+/// Whether [`copy_symbols`] leaves an instance in `art`, or in the symbols and patterns that it shows,
+/// whose stain mixes the amounts of two inks on their plates ([`Mixes`]). The job prints the spot swatches
+/// `converted` in process colors.
+pub(super) fn leaves_mixes(d: &Document, spots: &Spots, art: &Node, converted: &BTreeSet<String>) -> bool {
+    let mut copies = Copies::new(d, spots.overprints());
+    copies.mixes = Some(Mixes::new(d, spots, converted));
+    let mut art = art.clone();
+    copies.visit(&mut art);
+    copies.settle_pending(&mut |_, _| ());
+    for n in d.patterns.iter().filter(|p| spots.patterns.contains(&p.name)).flat_map(|p| &p.art) {
+        let mut n = Arc::clone(n);
+        copies.visit(Arc::make_mut(&mut n));
+    }
+    copies.settle_pending(&mut |_, _| ());
+    copies.mixes.is_some_and(|mixes| mixes.found)
 }
 
 struct Copies<'a> {
@@ -56,6 +71,8 @@ struct Copies<'a> {
     /// Copies whose own art is still to be visited, each with the name of the symbol it is a copy of.
     pending: Vec<(String, Symbol)>,
     objects_left: usize,
+    /// Looks at the instances that get no copy ([`leaves_mixes`]).
+    mixes: Option<Mixes<'a>>,
 }
 
 impl<'a> Copies<'a> {
@@ -68,6 +85,24 @@ impl<'a> Copies<'a> {
             definitions: Definitions::new(d),
             pending: vec![],
             objects_left: MAX_COPIED_OBJECTS,
+            mixes: None,
+        }
+    }
+
+    /// Visit the art of the copies that wait for it, and give each to `add` with the name of the symbol it
+    /// is a copy of.
+    fn settle_pending(&mut self, add: &mut dyn FnMut(&str, Symbol)) {
+        while let Some((from, mut symbol)) = self.pending.pop() {
+            self.visit_shown(Arc::make_mut(&mut symbol.art));
+            add(&from, symbol);
+        }
+    }
+
+    /// Note whether `n`, whose instances keep their symbols, or art in those symbols mixes the amounts of
+    /// two inks.
+    fn note_left(&mut self, n: &Node) {
+        if let Some(mixes) = &mut self.mixes {
+            mixes.look_at(n);
         }
     }
 
@@ -87,18 +122,17 @@ impl<'a> Copies<'a> {
             for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
                 if let Some(copy) = self.unpainted_copy(&inline.symbol) {
                     inline.symbol = copy;
+                } else if let Some(mixes) = &mut self.mixes {
+                    mixes.look_at_symbol(&inline.symbol);
                 }
             }
         }
-        let left = match &n.kind {
+        match &n.kind {
             // The steps between two instances of one symbol differ from those between two symbols.
-            NodeKind::Blend { .. } => true,
-            // The color each copy samples replaces the instance's own paints.
-            NodeKind::Repeat(spec) => spec.samples_colors(),
-            _ => false,
-        };
-        if left {
-            return;
+            NodeKind::Blend { .. } => return self.note_left(n),
+            // The color each copy samples replaces the instance's own paints and what they mix.
+            NodeKind::Repeat(spec) if spec.samples_colors() => return,
+            _ => {}
         }
         for c in n.children_mut().into_iter().flatten() {
             self.visit(Arc::make_mut(c));
@@ -109,7 +143,7 @@ impl<'a> Copies<'a> {
         let NodeKind::SymbolInstance { symbol: from, .. } = &n.kind else { return };
         let repaints = symbol_overrides::repaints(n);
         let copy = if repaints { self.repainted_copy(n, from) } else { self.unpainted_copy(from) };
-        let Some(name) = copy else { return };
+        let Some(name) = copy else { return self.note_left(n) };
         // A Template Repeater finds the areas it fills by the names of the objects in it.
         let area = template_name_in(n, Some(self.d)).map(str::to_owned);
         n.name = area;

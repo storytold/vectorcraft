@@ -831,6 +831,68 @@ fn pdf_warns_of_a_blended_fill_under_the_objects_inner_glow() {
     }
 }
 
+/// PDF export and print say when an image that they write mixes a partial stain of a symbol in a live
+/// blend by the amounts of each ink, and not when the image is off the page.
+#[test]
+fn pdf_and_print_warn_of_a_blend_whose_stains_mix_two_inks() {
+    use crate::cmd::rasterfx::{INKS_MIXED, export_pdf_with_report};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, FillLayer};
+
+    let ink = Paint::Solid { color: Color::rgb(0.8, 0.0, 0.4), swatch: Some("Ink".into()), tint: 1.0 };
+    for (what, art, opacity, x, warned) in [
+        ("half stains", Paint::solid(Color::BLACK), 0.5, 40.0, true),
+        ("full stains", Paint::solid(Color::BLACK), 1.0, 40.0, false),
+        ("half stains in the ink of the art", ink.clone(), 0.5, 40.0, false),
+        ("half stains off the page", Paint::solid(Color::BLACK), 0.5, 2000.0, false),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let swatch = Paint::solid(Color::rgb(0.8, 0.0, 0.4));
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: swatch, global: true, spot: true });
+        let mut mark = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 30.0), Color::BLACK);
+        mark.appearance = Appearance::basic(art, Paint::None, 0.0).into();
+        d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false });
+        let children = [x, x + 60.0].map(|x| {
+            let xf = Affine::translate((x, 80.0));
+            let mut key = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
+            key.appearance.items.push(AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(ink.clone()) }));
+            Arc::new(key)
+        });
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+        let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) });
+        blend.appearance.effects.push(blur());
+
+        // The same art in a symbol that only an opacity mask shows, which prints no ink.
+        let mut masked = d.clone();
+        masked.symbols.push(Symbol { name: "Mask".into(), art: Arc::new(blend.clone()), dynamic: false });
+        let mut shown = rect(&mut masked, Rect::new(20.0, 60.0, 180.0, 140.0), Color::BLACK);
+        let mask = Node::new(masked.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
+        shown.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        add(&mut masked, shown);
+
+        add(&mut d, blend);
+        let times = usize::from(warned);
+        let exported = |d: &Document, options: &vectorcraft_pdf::PdfOptions| {
+            let warnings = export_pdf_with_report(d, options).unwrap().warnings;
+            warnings.iter().filter(|w| *w == INKS_MIXED).count()
+        };
+        assert_eq!(exported(&d, &Default::default()), times, "{what}, PDF");
+        // A PDF/A file has the ink in process colors.
+        let mut pdf_a = vectorcraft_pdf::PdfOptions { created: Some(0), ..Default::default() };
+        let standard = vectorcraft_pdf::Standard::PdfA2b;
+        (pdf_a.settings.standard, pdf_a.settings.compatibility) = (standard, standard.version());
+        assert_eq!(exported(&d, &pdf_a), 0, "{what}, PDF/A");
+        assert_eq!(exported(&masked, &Default::default()), 0, "{what} in a mask, PDF");
+        let mut s = Session::new();
+        s.add_document(d, None);
+        for format in ["pdf", "postscript"] {
+            let p = json!({"format": format, "settings": {"output": {"mode": "separations"}}});
+            let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+            let printed = warnings.as_array().unwrap().iter().filter(|w| **w == INKS_MIXED).count();
+            assert_eq!(printed, times, "{what}, print as {format}: {warnings}");
+        }
+    }
+}
+
 /// A blue square, and over it type "H" without paint on its characters or a path.
 fn over_blue_square(on_type: bool) -> (Document, Node) {
     let mut d = Document::new(200.0, 200.0);

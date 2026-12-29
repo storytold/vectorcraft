@@ -21,6 +21,8 @@ pub(super) struct FlattenReport {
     /// swatches or RGB colors, Registration and the swatches named like a process ink
     /// ([`super::spots::Spots::for_plates`]).
     pub spot_plates: BTreeSet<String>,
+    /// The spot swatches that separations print in process colors.
+    pub converted: Arc<BTreeSet<String>>,
     /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
     /// Whether the images being made are those of staging, which later effects can draw.
@@ -53,6 +55,8 @@ pub(super) struct FlattenReport {
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
     pub blends_lost: BlendLosses,
+    /// The images that mix a stain by the amounts of each ink ([`super::INKS_MIXED`]).
+    pub inks_mixed: BlendLosses,
     /// The object being staged whose image has nothing under it in an object that isolates its
     /// blending, so that it loses no blend mode.
     pub alone: Option<NodeId>,
@@ -178,6 +182,7 @@ impl FlattenReport {
             stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
             spot_plates: Default::default(),
+            converted: Default::default(),
             mask_definitions: Default::default(),
             staging: false,
             definition: None,
@@ -194,6 +199,7 @@ impl FlattenReport {
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
             blends_lost: Default::default(),
+            inks_mixed: Default::default(),
             alone: None,
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
@@ -295,15 +301,16 @@ impl FlattenReport {
     }
 
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
-        let track_blends = !self.blends_lost.is_empty();
-        if self.svg_previews.is_none() && !track_blends {
+        if self.svg_previews.is_none() && self.blends_lost.is_empty() && self.inks_mixed.is_empty() {
             return;
         }
         let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
-        if track_blends && inputs.iter().any(|key| self.blends_lost.contains_key(key)) {
-            for image in images {
-                self.record_blend_loss(doc, image);
-            }
+        if inputs.iter().any(|key| self.blends_lost.contains_key(key)) {
+            images.iter().for_each(|image| note_images(&mut self.blends_lost, doc, image));
+        }
+        // An image in process colors alone puts no spot ink where the mixed color has none.
+        if inputs.iter().any(|key| self.inks_mixed.contains_key(key)) {
+            images.iter().filter(|image| has_ink_image(image)).for_each(|image| note_images(&mut self.inks_mixed, doc, image));
         }
         let Some(report) = &mut self.svg_previews else { return };
         let mut sources = PreviewSources {
@@ -335,13 +342,14 @@ impl FlattenReport {
     }
 
     pub fn record_blend_loss(&mut self, doc: &Document, image: &Node) {
-        image.walk(&mut |n| {
-            if let NodeKind::Image(im) = &n.kind
-                && let Some(blob) = doc.image_blob(im)
-            {
-                self.blends_lost.insert(im.key.clone(), blob.bytes.clone());
-            }
-        });
+        note_images(&mut self.blends_lost, doc, image);
+    }
+
+    /// Note that `image` mixes a stain by the amounts of each ink, if it is `mixed`.
+    pub fn record_ink_mix(&mut self, doc: &Document, image: &Node, mixed: bool) {
+        if mixed {
+            note_images(&mut self.inks_mixed, doc, image);
+        }
     }
 
     /// Note that the images in `image` have the resolution their Rasterize effect asks for, so that
@@ -418,7 +426,8 @@ impl FlattenReport {
     }
 
     /// A warning for each object with a reduced image, about the image that got the smallest share of
-    /// the resolution it was asked for, and one when images lose a blend mode.
+    /// the resolution it was asked for, one when images lose a blend mode and one when images mix a stain
+    /// by the amounts of each ink.
     pub fn warnings(self) -> Vec<String> {
         let mut lowest: Vec<Reduction> = vec![];
         for reduction in self.reductions {
@@ -442,8 +451,27 @@ impl FlattenReport {
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
             })
             .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
+            .chain((!self.inks_mixed.is_empty()).then(|| super::INKS_MIXED.to_string()))
             .collect()
     }
+}
+
+/// Whether `image` holds the image of a spot ink, colorized with its swatch ([`super::spots::group`]).
+fn has_ink_image(image: &Node) -> bool {
+    let mut found = false;
+    image.walk(&mut |n| found |= n.extras().colorize.is_some());
+    found
+}
+
+/// Add the images of `doc` in `image` to `noted`.
+fn note_images(noted: &mut BlendLosses, doc: &Document, image: &Node) {
+    image.walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind
+            && let Some(blob) = doc.image_blob(im)
+        {
+            noted.insert(im.key.clone(), blob.bytes.clone());
+        }
+    });
 }
 
 #[cfg(test)]

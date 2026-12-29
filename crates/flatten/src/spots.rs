@@ -21,12 +21,13 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, I
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
 use definitions::{Definitions, Question};
-use repainted::copy_symbols;
+use repainted::{copy_symbols, leaves_mixes};
 
 use crate::inks::{InkPixels, divided};
 use crate::options::FlattenOptions;
 
 mod definitions;
+mod mixes;
 mod repainted;
 
 /// The most inks a DeviceN color space has in PDF and PostScript, which write an image with spot
@@ -505,6 +506,14 @@ impl Spots {
         let (mut out, mut art) = (d.clone(), art.clone());
         let names = copy_symbols(d, self, &mut out, &mut art);
         Copied { out, art, names }
+    }
+
+    /// Whether the images of `art` mix a partial stain with the art of its symbol by the amounts of each
+    /// ink. A spot ink can then print where the mixed color has none. Instances in a live blend do this, and
+    /// so do those past the limit on copied symbols. The job prints the spot swatches `converted` in process
+    /// colors.
+    pub fn mixes_ink_amounts(&self, d: &Document, art: &Node, converted: &BTreeSet<String>) -> bool {
+        !self.symbols.is_empty() && leaves_mixes(d, self, art, converted)
     }
 
     /// Change the art of `copied` and that of the symbols and patterns it shows with `change`.

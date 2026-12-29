@@ -1228,9 +1228,7 @@ fn draw_printed_flat_art(art: &mut Node, transfer: RowTransfer<'_>) -> bool {
         return reserve(0);
     }
     let (nodes, refusals) = (art.count_with_masks(), vectorcraft_doc::live::generation_refusals());
-    // The effects of an instance and its plane each reserve the characters of type that is still to be
-    // outlined, those that draw nothing included.
-    let room = transfer.work_room(art, nodes).map(|room| room.saturating_add(characters(art).saturating_mul(2)));
+    let room = transfer.work_room(art, nodes).map(|room| room.saturating_add(typed_room_on_planes(transfer.doc, art)));
     if transfer.within_room(room, || draw_flat_art(transfer.doc, art, &SymbolNodes::default())).is_none() {
         return false;
     }
@@ -5152,6 +5150,19 @@ fn characters(n: &Node) -> usize {
         }
     });
     count
+}
+
+/// The room that the type in `art` takes while the instances in it are drawn on their planes. The effects
+/// of an instance and its plane each reserve the characters of type that is still to be outlined, that in
+/// opacity masks and type that draws nothing included ([`draw_instance_on_plane`]). None when there are more
+/// than any limit has room for, so that drawing them is refused.
+fn typed_room_on_planes(doc: Option<&Document>, art: &Node) -> usize {
+    let symbols = vectorcraft_doc::live::subtree_has_live(art) || combines_instances(art);
+    let mut count = TypeCount::new(doc, symbols, true);
+    count.masks = Some(MovingMasks { maps: true, effects: true, ..Default::default() });
+    let typed = count.count(art);
+    let total = typed.art.max(characters(art)).saturating_add(typed.masks);
+    if total == usize::MAX { 0 } else { total.saturating_mul(2) }
 }
 
 /// The characters of `t` and of its ruby readings, which are outlined with it
@@ -16855,6 +16866,18 @@ mod row_effect_transfer_tests {
             flat.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
             draw_printed_flat_art(&mut Node::group(NodeId(5), vec![Arc::new(flat)]), transfer)
         });
+
+        // Type in the opacity mask of a member, longer than the objects left.
+        let mut words = crop_marked_type(&" ".repeat(3000));
+        if let NodeKind::Text(t) = &mut words.kind {
+            t.type_path_paint = None;
+        }
+        let mut masked = member.clone();
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(6), vec![Arc::new(words)]), true)));
+        let mut flat = with_shadowed_copies(Node::group(NodeId(7), vec![Arc::new(masked)]), 3);
+        flat.extras_mut().flat_of = Some(Box::new(craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]])));
+        let (fits, made) = print(1000, &|transfer| draw_printed_flat_art(&mut Node::group(NodeId(5), vec![Arc::new(flat.clone())]), transfer));
+        assert!(fits && made >= 3, "print takes three copies with type in a mask, {made} made");
     }
 
     /// The room for the work of effects grows with the effects that make art one after another, those in the
