@@ -3921,6 +3921,9 @@ warns), and the file reopens with those layers and sublayers. The `/BBox` of a l
 layer shows on the page, in whole units of the page. It is all of the page or bleed area, within the clips around the layer,
 when the layer shows no art or the bounds of its art aren't certain. A `.ai` file writes them unless `createLayers` is false,
 so apps that read its PDF part find the layers, hidden ones included; hidden objects aren't in the PDF part.
+A reader can turn off a sublayer of a layer with Knockout Group on, and the art below it then shows whole. A hidden
+sublayer of such a layer is written at its place among the others. Turned on in a reader, translucent and blending art in or
+above it shows the art below, and a warning says so.
 `tagged: true` (off by default) writes a tagged PDF: `/MarkInfo << /Marked true >>` and a structure tree with one
 paragraph (`/P`) for each type object that draws content. Everything else is marked as an artifact, including printer's
 marks. The reading order is VectorCraft's own rule: the pages in order, on each page the type objects from the bottom of

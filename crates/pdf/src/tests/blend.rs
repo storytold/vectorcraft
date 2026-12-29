@@ -1114,7 +1114,7 @@ fn elements_with_brushed_strokes_knock_out_a_clipping_path_fill_when_they_paint_
 
 /// The two pieces of a mesh-warped image of `pixels`, one point a pixel. The triangles clip the pieces,
 /// or mask them when `masked`.
-fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
+pub(super) fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
 
     let (width, height) = pixels.dimensions();
