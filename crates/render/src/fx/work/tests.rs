@@ -128,7 +128,8 @@ fn inner_glow() -> (&'static str, Value) {
 }
 
 /// Inner Glow draws a stroke's scattered symbols for the source of the glow and again for its mask.
-/// It charges them once, and the mask shows them also when the source takes the last of the room.
+/// They share one charge with the stroke, and the mask shows them also when the stroke takes the last
+/// of the room.
 #[test]
 fn the_mask_of_an_inner_glow_holds_the_symbols_that_cast_it() {
     let once = charged(&scattered(vec![blur()]));
@@ -136,10 +137,38 @@ fn the_mask_of_an_inner_glow_holds_the_symbols_that_cast_it() {
     let d = scattered(vec![inner_glow()]);
     let whole = draw(&mut Renderer::new(), &d, 1000, &plain());
     assert!(whole.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 40), "the glow paints red");
-    // One draw of the symbols for the stroke and one for its glow.
-    let full = draw(&mut Renderer::new(), &d, 2 * once, &plain());
-    assert!(full.pixels == whole.pixels, "the glow shows with room for its symbols once");
-    assert_eq!(charged(&d), 2 * once);
+    let full = draw(&mut Renderer::new(), &d, once, &plain());
+    assert!(full.pixels == whole.pixels, "the stroke and its glow show with room for the symbols once");
+    assert_eq!(charged(&d), once);
+}
+
+/// A shadow or glow of a scattered stroke, or of its path, shares one charge with the symbols that cast
+/// it, in the first frame and in one that reuses its raster. The symbols show whenever it does. Past the
+/// limit on repeated draws the frame is charged for it too.
+#[test]
+fn a_shadow_of_a_scattered_stroke_shares_a_charge_with_its_symbols() {
+    let once = charged(&scattered(vec![]));
+    assert!(once > 0, "the brush draws symbols");
+    let cases = [("a shadow", 1, vec![shadow()]), ("an outer glow", 1, vec![outer_glow()]), ("two shadows", 2, vec![shadow(), shadow()])];
+    for (what, again, effects) in cases {
+        let mut of_path = scattered(vec![]);
+        let layer = Some(of_path.layers[0].id);
+        Arc::make_mut(&mut of_path.children_mut(layer).unwrap()[0]).appearance.effects = applied(&effects);
+        for (on, d) in [("stroke", scattered(effects)), ("path", of_path)] {
+            let what = format!("{what} on the {on}");
+            assert_eq!(repeated(&d, 1_000, 1_000), [(once, again * once); 2], "{what}: each one draws the symbols again");
+            assert_eq!(repeated(&d, 1_000, 0), [(once + again * once, 0); 2], "{what}: the frame is charged for them");
+            let roomy = draw(&mut Renderer::new(), &d, 1_000, &plain());
+            assert!(roomy.pixels.as_chunks::<4>().0.contains(&BLACK), "{what}: the symbols paint");
+            let mut r = Renderer::new();
+            for frame in ["first", "second"] {
+                let exact = draw(&mut r, &d, once, &plain());
+                assert!(exact.pixels == roomy.pixels, "{what}: all of it shows with room for one charge, in the {frame} frame");
+            }
+            let none = draw(&mut r, &d, 0, &plain());
+            assert_eq!(none.pixels.iter().filter(|&&v| v != 0).count(), 0, "{what}: nothing shows without room for the symbols");
+        }
+    }
 }
 
 /// The source of a glow drawn offscreen also holds the symbols just outside the canvas. The mask
@@ -159,8 +188,8 @@ fn the_mask_of_an_inner_glow_leaves_out_the_symbols_its_source_does() {
         let out = draw(&mut r, &d, room, &plain());
         (out.pixel(50, 30), r.symbol_nodes - (MAX_SYMBOL_NODES - room))
     };
-    assert_eq!(glow(1000), (BLACK, 3), "the stroke draws the square on the canvas, and its glow both");
-    assert_eq!(glow(2).0, BLACK, "the glow has room for the first square only and leaves the second as it is");
+    assert_eq!(glow(1000), (BLACK, 2), "the stroke draws the square on the canvas, and its glow both");
+    assert_eq!(glow(1).0, BLACK, "the glow has room for the first square only and leaves the second as it is");
 }
 
 /// Inner Glow draws the full-opacity image that Feather made. When the feathered raster is reused,
