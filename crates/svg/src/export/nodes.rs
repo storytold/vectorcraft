@@ -3668,20 +3668,7 @@ impl Writer<'_> {
                 let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
                 // The clipped members, bottom to top, wherever the clipping path sits among them.
                 let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
-                let cid = self.clip_path_id();
-                self.def(1, &format!("<clipPath id=\"{cid}\">"));
-                // The region every output clips to; with nothing to clip by, an empty clip path
-                // hides the clipped art.
-                let region = vectorcraft_effects::clip_outline_for_output(clip);
-                if matches!(clip.kind, NodeKind::Group { .. }) {
-                    self.clip_regions.note(clip, region.is_some());
-                }
-                if let Some((bp, rule)) = &region {
-                    let d = self.path_d(&PathData::from_bezpath(bp), self.xf);
-                    let r = if *rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
-                    self.def(2, &format!("<path d=\"{d}\"{r}/>"));
-                }
-                self.def(1, "</clipPath>");
+                let (cid, has_region) = self.clip_path_def(clip);
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
                 self.warn_lost_blends(n, isolated);
@@ -3689,7 +3676,7 @@ impl Writer<'_> {
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
-                let stroke = clip.strokes_over_clip(paint.stroke, || region.is_some());
+                let stroke = clip.strokes_over_clip(paint.stroke, || has_region);
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), stroke.map(Arc::new));
                 let grouped = matches!(clip.kind, NodeKind::Group { .. }) && clip.clips_as_type();
                 let (filled, drawn) = (self.identified_with(grouped, &[&fill]), self.identified_with(grouped, &[&fill, &stroke]));
