@@ -829,8 +829,9 @@ fn holds_marks_alone(n: &Node, plate: bool) -> bool {
         }
 }
 
-/// Hide the strokes of `n` that paint, without their own effects, for Crop Marks to go around
-/// ([`crate::StrokeLayer::measure_for_marks`]). Its other fills and strokes are removed.
+/// Hide the strokes of `n` that paint, with only those of their own effects that change their shape, for
+/// Crop Marks to go around ([`crate::StrokeLayer::measure_for_marks`]). Its other fills and strokes are
+/// removed.
 fn hide_measured_strokes(n: &mut Node) {
     use crate::appearance::AppearanceItem;
     n.appearance.contents_index = None;
@@ -841,7 +842,7 @@ fn hide_measured_strokes(n: &mut Node) {
             // Warps and Twists that use stroke bounds measure it too.
             s.measure_in_clip_fill = true;
             s.plate_source = None;
-            s.effects.clear();
+            s.effects.retain(|e| reshapes_path(&e.id));
             true
         }
         _ => false,

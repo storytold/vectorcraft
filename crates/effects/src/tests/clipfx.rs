@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Rect, Shape, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Arrowhead, Document, Effect, Node, NodeId, NodeKind};
 
 use crate::{bake_document, clip_has_effects, clip_outline, expanded_clip};
 
@@ -3068,14 +3068,27 @@ fn crop_marks_without_the_strokes_go_around_the_copies_of_the_strokes() {
     let mut line = craft_geom::BezPath::new();
     line.move_to((0.0, 0.0));
     line.line_to((100.0, 100.0));
-    let shapes =
-        [("square", shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))), ("triangle", triangle()), ("line", PathData::from_bezpath(&line))];
-    for (what, shape) in shapes {
+    let square = || shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let line = PathData::from_bezpath(&line);
+    let plain = Appearance::basic(Paint::None, green(), 20.0);
+    let mut offset = plain.clone();
+    offset.stroke_mut().unwrap().effects = vec![fx("path.offsetPath", json!({"offset": 30}))];
+    let mut arrows = plain.clone();
+    let stroke = arrows.stroke_mut().unwrap();
+    (stroke.start_arrow, stroke.end_arrow) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle));
+    let cases = [
+        ("square", square(), &plain),
+        ("triangle", triangle(), &plain),
+        ("line", line.clone(), &plain),
+        ("square with an effect of the stroke", square(), &offset),
+        ("line with arrowheads", line, &arrows),
+    ];
+    for (what, shape, look) in cases {
         for reference in [0, 4] {
             let what = format!("{what}, reference {reference}");
             let turned = fx("distort.transform", json!({"rotate": 90, "reference": reference, "moveH": 300, "copies": 1}));
             let effects = vec![turned, fx(crate::CROP_MARKS, json!({}))];
-            let mut piece = Node::path(NodeId(4), shape.clone(), Appearance::basic(Paint::None, green(), 20.0));
+            let mut piece = Node::path(NodeId(4), shape.clone(), look.clone());
             let mut group = Node::group(NodeId(3), vec![Arc::new(piece.clone())]);
             piece.appearance.effects = effects.clone();
             group.appearance.effects = effects;
