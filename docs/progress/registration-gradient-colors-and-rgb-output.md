@@ -9,9 +9,10 @@ Pairs at the same written offset have no stretch between them. Stepped fills ext
 Pages that the output device separates skip the preview warning.
 (PostScript Language Reference, third edition, 4.8.4, describes DeviceN color spaces and their tint transforms.)
 
-When the Output settings of a PDF export convert colors to RGB, a gradient or gradient mesh that mixes a spot color with CMYK or gray colors
+When the Output settings of a PDF export convert colors to RGB, a gradient or gradient mesh that mixes a spot color with CMYK colors
 keeps those colors in CMYK, so each ink keeps its plate. The export now warns about it. The process plates that a spot stop prints with its tint
-stay in CMYK too, with the same warning. These are VectorCraft's own rules.
+stay in CMYK too, with the same warning. Gray stops and Registration stops do not cause the warning, because the export does not convert a gray or a
+Registration color to RGB anywhere. These are VectorCraft's own rules.
 
 EPS tests in `crates/eps/src` cover the per-stretch rule, the warning count, and the process-named swatch's plates.
 
@@ -27,3 +28,4 @@ PDF tests in `crates/pdf/src` cover plate coverage with an RGB destination.
 
 - `tests::output::spot_gradients_to_cmyk_stops_keep_the_inks_with_an_rgb_destination`
 - `the_process_plates_of_a_spot_stop_stay_with_an_rgb_destination`
+- `tests::mesh_export::a_spot_mesh_with_a_cmyk_point_keeps_its_inks_with_an_rgb_destination`

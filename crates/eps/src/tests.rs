@@ -2382,7 +2382,7 @@ fn a_registration_gradient_stop_prints_on_every_plate() {
 }
 
 const REGISTRATION_WARNING: &str = "gradients with a Registration stop are written without it";
-const REGISTRATION_ALTERNATE_WARNING: &str = "Registration darker where the file is viewed without its plates";
+const REGISTRATION_ALTERNATE_WARNING: &str = crate::scene::REGISTRATION_GRADIENT_ALTERNATE;
 
 /// Without plates, a gradient from Registration to a spot ink shows the colors of its stops: 50%
 /// Registration is 50% of each process ink, and halfway is the mix of it and Gold Ink. The tints on the
@@ -2403,7 +2403,8 @@ fn a_registration_gradient_shows_the_mix_of_its_stops_without_plates() {
     }
 }
 
-/// CMYK and Gold Ink can leave out different inks on opposite sides of Registration.
+/// CMYK and Gold Ink can leave out different inks on opposite sides of Registration. The band that ends
+/// at the Registration stop has a color within 1% of 50% of each process ink.
 #[test]
 fn a_registration_stop_between_cmyk_and_a_spot_keeps_its_color_without_plates() {
     for cmyk in [Color::cmyk(0.8, 0.0, 0.0, 0.0), Color::cmyk(0.8, 0.8, 0.8, 0.8)] {
@@ -2412,8 +2413,11 @@ fn a_registration_stop_between_cmyk_and_a_spot_keeps_its_color_without_plates() 
         d.swatches.retain(|s| s.name != "Leaf Ink");
         let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
         assert_eq!(warned(&out.warnings, REGISTRATION_ALTERNATE_WARNING), 0, "{:?}", out.warnings);
-        let colors = fill_colors(&import(&out.bytes).unwrap().document);
-        assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
+        let color = color_at(&import(&out.bytes).unwrap().document, Point::new(99.9, 70.0));
+        let Some(Color::Cmyk { c, m, y, k }) = color else { panic!("CMYK beside Registration, not {color:?}") };
+        for amount in [c, m, y, k] {
+            assert!((amount - 0.5).abs() < 1e-2, "{amount} in {color:?}");
+        }
     }
 }
 
@@ -2473,17 +2477,21 @@ fn a_last_stop_with_every_ink_at_a_shared_offset_warns_without_plates() {
 }
 
 /// A gradient from Registration to a swatch named for a process plate prints Registration on the plate
-/// of every spot ink, and the swatch's tint on the plate of its name.
+/// of every spot ink, and the swatch's tint on the plate of its name. Without plates, 50% Registration
+/// is 50% of each process ink there too.
 #[test]
 fn a_registration_gradient_to_a_process_named_swatch_keeps_every_plate() {
-    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 1.0), spot_stop(1.0, "Cyan", LEAF, 0.5)]);
+    let mut d = spot_gradient_doc(vec![registration_stop(0.0, 0.5), spot_stop(1.0, "Cyan", LEAF, 0.5)]);
     d.swatches.retain(|s| s.name != "Cyan");
     d.swatches.push(spot_swatch("Cyan", LEAF));
     let out = export(&d, &opts(&d), None, None).unwrap();
     let ps = text(&out);
     assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold Ink) cvn (Leaf Ink) cvn ]"), "{ps}");
-    assert!(checked_page(&ps).contains("/C0 [1 1 1 1 1 1] /C1 [0.5 0 0 0 0 0]"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.5 0.5 0.5 0.5 0.5 0.5] /C1 [0.5 0 0 0 0 0]"), "{ps}");
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(has_cmyk(&colors, [0.5; 4]), "{colors:?}");
 }
 
 /// Where Registration reaches the process plates alone, the export warns: a freeform gradient whose

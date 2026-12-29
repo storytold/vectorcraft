@@ -11,6 +11,7 @@ use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK, GENERIC_CMYK
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask};
 
+use crate::export::CMYK_KEPT_BESIDE_SPOT;
 use crate::*;
 
 /// A document of `mode` with a rectangle filled with each of `fills`, side by side.
@@ -872,16 +873,14 @@ fn spot_gradients_to_rgb_and_lab_stops_keep_the_ink() {
     }
 }
 
-/// The warning for CMYK colors beside a spot ink that an RGB destination would convert.
-const NOT_CONVERTED: &str = "are not converted to RGB, so the inks keep their plates";
-
 /// A CMYK stop beside a spot ink keeps its own inks when the export converts colors to RGB, with a
-/// warning. A stop of paper white has no ink to convert, and nothing is converted without a destination.
+/// warning. A stop of paper white has no ink to convert, a gray one is black ink with any destination,
+/// and nothing is converted without a destination.
 #[test]
 fn spot_gradients_to_cmyk_stops_keep_the_inks_with_an_rgb_destination() {
     let cyan = Color::cmyk(0.6, 0.0, 0.0, 0.0);
     let to_rgb = json!({"output": {"conversion": "destination", "destination": SRGB}});
-    let reported = |warnings: &[String]| warnings.iter().filter(|w| w.contains(NOT_CONVERTED)).count();
+    let reported = |warnings: &[String]| warnings.iter().filter(|w| *w == CMYK_KEPT_BESIDE_SPOT).count();
     for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
         for perceptual in [false, true] {
             let (text, warnings) = gold_to(mode, cyan, perceptual, to_rgb.clone());
@@ -892,6 +891,9 @@ fn spot_gradients_to_cmyk_stops_keep_the_inks_with_an_rgb_destination() {
             assert_eq!(reported(&warnings), 1, "{what}: {warnings:?}");
             let (_, warnings) = gold_to(mode, Color::cmyk(0.0, 0.0, 0.0, 0.0), perceptual, to_rgb.clone());
             assert_eq!(reported(&warnings), 0, "{what}, to paper: {warnings:?}");
+            let (text, warnings) = gold_to(mode, Color::gray(0.5), perceptual, to_rgb.clone());
+            assert!(text.contains("[/DeviceN[/Black/Gold]") && has_tints(&text, "/C1", &[0.5, 0.0]), "{what}, to gray: {text}");
+            assert_eq!(reported(&warnings), 0, "{what}, to gray: {warnings:?}");
             let (_, warnings) = gold_to(mode, cyan, perceptual, json!({}));
             assert_eq!(reported(&warnings), 0, "{what}, not converted: {warnings:?}");
         }
@@ -913,7 +915,7 @@ fn the_process_plates_of_a_spot_stop_stay_with_an_rgb_destination() {
         let r = pdf(&d, json!({"output": {"conversion": "destination", "destination": SRGB}}));
         let text = String::from_utf8_lossy(&r.bytes).into_owned();
         assert_eq!(has_tints(&text, "/C0", &[0.1, 0.2, 0.3, 0.4, 0.6]), count == 1, "{plates:?}: {text}");
-        assert_eq!(r.warnings.iter().filter(|w| w.contains(NOT_CONVERTED)).count(), count, "{plates:?}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().filter(|w| *w == CMYK_KEPT_BESIDE_SPOT).count(), count, "{plates:?}: {:?}", r.warnings);
     }
 }
 

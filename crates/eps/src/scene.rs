@@ -67,7 +67,7 @@ const SPOT_GRADIENTS_L2: &str =
 const SPOT_GRADIENTS_SHARED: &str = "gradients whose spot inks can't share a DeviceN color space are written without the spot inks";
 const SPOT_GRADIENTS_PERCEPTUAL: &str = "Perceptual gradients of spot colors are written in process colors";
 const SPOT_GRADIENTS_HUE: &str = "gradients of spot colors mixed around the hue wheel are written in process colors";
-const REGISTRATION_GRADIENT_ALTERNATE: &str = "gradients with a Registration stop beside stops that together print every ink show \
+pub(crate) const REGISTRATION_GRADIENT_ALTERNATE: &str = "gradients with a Registration stop beside stops that together print every ink show \
     Registration darker where the file is viewed without its plates; the plates are right";
 const REGISTRATION_SPOTS: &str = "gradients with a Registration stop are written without it on one or more spot plates";
 const REGISTRATION_MESHES: &str = "gradient meshes that mix Registration with other colors are written without it on the spot plates there";

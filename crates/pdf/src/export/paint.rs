@@ -30,6 +30,11 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
 /// The warning for overprinting process colors in PDF/A, which has no nonzero overprint mode for them.
 pub(crate) const PDFA_KNOCKS_OUT: &str = "overprinting process colors knock out every process ink below them in PDF/A files";
 
+/// The warning for CMYK colors that share a DeviceN space with a spot ink where the Output settings
+/// convert the other CMYK colors to RGB.
+pub(crate) const CMYK_KEPT_BESIDE_SPOT: &str =
+    "CMYK colors in gradients and gradient meshes with a spot color are not converted to RGB, so the inks keep their plates";
+
 /// The overprint state a tiling pattern cell sets before drawing.
 pub(super) enum CellOverprint {
     Inherit,
@@ -128,8 +133,9 @@ struct DeviceNLayout {
 struct InkedColors {
     /// Is a stop in RGB or Lab written in its CMYK amounts?
     separated: bool,
-    /// Does a CMYK or gray stop, or do the process plates of a spot stop, stay in CMYK where the Output
-    /// settings convert such colors to RGB?
+    /// Does a CMYK stop, or do the process plates of a spot stop, stay in CMYK where the Output settings
+    /// convert such colors to RGB? A gray stop is black ink with any destination, and Registration is a
+    /// tint of every plate, so neither counts.
     kept: bool,
 }
 
@@ -1051,7 +1057,7 @@ impl Exporter<'_> {
     /// stop's amount of it ([`vectorcraft_doc::inks::stop_inks`]). A Registration stop prints its tint
     /// in every ink of the space, which also has the document's other spot inks while they fit
     /// ([`Self::keeps_registration`]). Beside a spot ink, an RGB or Lab stop is separated into the
-    /// process inks, with a warning unless the Output settings write it in CMYK, and a CMYK or gray stop
+    /// process inks, with a warning unless the Output settings write it in CMYK, and a CMYK stop
     /// keeps its inks where they convert it to RGB, with a warning too.
     /// Only the stops that color something that draws
     /// ([`vectorcraft_color::Gradient::drawn_stops`]) name inks: the others are written with no
@@ -1139,9 +1145,7 @@ impl Exporter<'_> {
             self.warn("RGB and Lab colors in gradients and gradient meshes with a spot color are written in CMYK, so the spot ink keeps its plate");
         }
         if written.kept {
-            self.warn(
-                "CMYK and gray colors in gradients and gradient meshes with a spot color are not converted to RGB, so the inks keep their plates",
-            );
+            self.warn(CMYK_KEPT_BESIDE_SPOT);
         }
         for spot in &spots {
             self.note_long_ink(&spot.swatch);
