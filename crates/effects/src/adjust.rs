@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
+use vectorcraft_doc::recolor::{ColorVisitor, Reach, recolor_node, replace_links};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
@@ -416,7 +416,7 @@ struct Live<'a, 'b> {
 
 /// `p`'s colours through `map` with their swatch links ([`ColorMap::apply_link`]).
 fn map_paint(p: &mut Paint, map: &ColorMap, swatches: &SwatchKinds) -> bool {
-    map_links(p, &|c, link, tint| map.apply_link(c, link, tint, swatches))
+    replace_links(p, &|c, link, tint| map.apply_link(c, link, tint, swatches))
 }
 
 impl ColorVisitor for Live<'_, '_> {

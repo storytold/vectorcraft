@@ -10,6 +10,39 @@ fn sample_endpoints_and_mid() {
     assert!((mid - 0.5).abs() < 1e-5);
 }
 
+/// A gradient without a vector fits each box with the aspect ratio of its shape and with its focal
+/// point at the same place in the ellipse. Pinning keeps what it draws.
+#[test]
+fn a_shape_gives_a_fitted_gradient_its_aspect_and_focal_point() {
+    let paint = |kind| GradientPaint::new(Gradient { kind, ..Gradient::default() });
+    let mut placed = paint(GradientKind::Radial);
+    let mut geom = GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(90.0, 50.0), aspect: 0.5, focal: None };
+    geom.set_focal(Some(Point::new(60.0, 55.0)));
+    placed.geom = Some(geom);
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+    for on in [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(100.0, 0.0, 400.0, 80.0)] {
+        let drawn = fitted.resolve(on);
+        assert!((drawn.aspect - 0.5).abs() < 1e-9, "{drawn:?}");
+        assert!((drawn.start - on.center()).hypot() < 1e-9, "{drawn:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&geom)).hypot() < 1e-6, "{drawn:?}");
+        let mut pinned = fitted.clone();
+        pinned.pin(on);
+        assert_eq!((pinned.geom, pinned.shape), (Some(drawn), None));
+    }
+
+    // Only a conic is mirrored, and only a kind around a center has a shape.
+    let mirrored = GradientGeom { aspect: -0.5, focal: None, ..geom };
+    for (kind, aspect) in [(GradientKind::Conic, -0.5), (GradientKind::Diamond, 0.5), (GradientKind::Linear, 1.0)] {
+        let g = GradientPaint { shape: Some(mirrored), ..paint(kind) };
+        assert_eq!(g.resolve(Rect::new(0.0, 0.0, 10.0, 10.0)).aspect, aspect, "{kind:?}");
+    }
+    let round = GradientGeom { aspect: 1.0, focal: None, ..geom };
+    for (kind, geom) in [(GradientKind::Linear, mirrored), (GradientKind::Conic, round)] {
+        assert_eq!(GradientPaint { geom: Some(geom), ..paint(kind) }.own_shape(), None, "{kind:?}");
+    }
+}
+
 /// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
 fn two_swatches(a: Color, b: Color) -> Gradient {
     let stop = |c, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };

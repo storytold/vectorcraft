@@ -1751,7 +1751,9 @@ An importer that sets `readsParts` gets no bytes and [reads the file in parts](#
   `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
   color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
   "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100, "midpoints"?: "Smooth"}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
-  "inward"|"outward", "corners"?: "sharp"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors
+  "inward"|"outward", "corners"?: "sharp"}, "shape"?}`, `{"type": "pattern", "pattern", "xf"?}`. `shape` has the form of
+  `geom` and gives a radial, conic or diamond gradient without a `geom` its aspect ratio and focal point on each object
+  it fits; its vector is not used. Without `spread` the end colors
   carry on past the ends (`"Pad"`), without `repeats` the stops run once, and without `corners` an outward contour
   gradient goes round the corners of its shape. Colours are `{"model": "rgb", r, g, b}`,
   `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.

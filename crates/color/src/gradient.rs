@@ -1869,11 +1869,28 @@ pub struct GradientPaint {
     /// Distance and direction for a contour gradient, independent of any gradient vector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contour: Option<ContourGradient>,
+    /// The aspect ratio and focal point that a radial, conic or diamond gradient without a `geom`
+    /// has on each box it is fitted to: those of this placement, the focal point relative to its
+    /// ellipse. Its vector is not used. None: an aspect ratio of 1 and a centered focal point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<GradientGeom>,
 }
 
 impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
-        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
+        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None, shape: None }
+    }
+    /// The [`Self::shape`] that gives this gradient without its `geom` the aspect ratio and focal
+    /// point it has now. `None` for a kind that has neither, and for a round, centered gradient.
+    pub fn own_shape(&self) -> Option<GradientGeom> {
+        let kind = self.gradient.kind;
+        if !kind.is_centered() {
+            return None;
+        }
+        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape };
+        let mut shape = GradientGeom { aspect: geom.aspect, ..GradientGeom::fit(kind, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0) };
+        shape.keep_focal_from(&geom);
+        (shape.aspect != 1.0 || shape.focal.is_some()).then_some(shape)
     }
     /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
     pub fn contour(&self) -> Option<ContourGradient> {
@@ -1920,8 +1937,20 @@ impl GradientPaint {
         self.gradient.stops = f.stops();
         self.freeform = Some(f);
     }
+    /// The placement the gradient draws with on box `bounds`: its own, or a fit to the box at `angle`
+    /// with the aspect ratio and focal point of `shape`.
     pub fn resolve(&self, bounds: Rect) -> GradientGeom {
-        self.geom.unwrap_or_else(|| GradientGeom::fit(self.gradient.kind, bounds, self.angle))
+        if let Some(geom) = self.geom {
+            return geom;
+        }
+        let kind = self.gradient.kind;
+        let mut geom = GradientGeom::fit(kind, bounds, self.angle);
+        if let Some(shape) = self.shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
+            // Only a conic can be mirrored.
+            geom.aspect = if kind == GradientKind::Conic { shape.aspect } else { shape.aspect.abs() };
+            geom.keep_focal_from(&shape);
+        }
+        geom
     }
     /// Is the gradient placed in its paint's space (its vector, and a freeform gradient's points),
     /// rather than fitted to the object's box on each render?
@@ -1939,6 +1968,7 @@ impl GradientPaint {
         }
         if self.geom.is_none() {
             self.geom = Some(self.resolve(bounds));
+            self.shape = None;
         }
         self.seed_freeform(bounds, &|_| true);
     }

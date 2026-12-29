@@ -274,6 +274,11 @@ fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
     };
     let repeats = |n: Value| fill("Linear", json!({"spread": "Repeat", "repeats": n}), json!({}));
     let aspect = |kind: &str, a: f64| fill(kind, json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": a}}));
+    let shape = |kind: &str, set: Value| {
+        let mut g = json!({"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}});
+        g.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        fill(kind, json!({}), json!({"shape": g}))
+    };
     let contour = |c: Value| fill("Contour", json!({}), json!({"contour": c}));
     let read = |fill: &Value| decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero);
     for (fill, at) in [
@@ -285,6 +290,10 @@ fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
         (repeats(json!("3")), "gradient.repeats"),
         (aspect("Conic", -0.001), "geom.aspect"),
         (aspect("Radial", -0.5), "geom.aspect"),
+        (shape("Radial", json!({"aspect": -0.5})), "shape.aspect"),
+        (shape("Radial", json!({"aspect": "1"})), "shape.aspect"),
+        (shape("Radial", json!({"aspect": 1, "focal": {"x": 1e12, "y": 0}})), "shape.focal"),
+        (shape("Radial", json!({"aspect": 1, "angle": 30})), "shape.angle"),
         (contour(json!({"distance": 0, "direction": "inward"})), "contour.distance"),
         (contour(json!({"distance": 2.0 * ContourGradient::MAX_DISTANCE, "direction": "inward"})), "contour.distance"),
         (contour(json!({"distance": 5, "direction": "inward", "width": 2})), "contour.width"),
@@ -301,6 +310,7 @@ fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
         repeats(json!(MAX_REPEATS)),
         aspect("Conic", -300.0),
         aspect("Radial", 0.007),
+        shape("Conic", json!({"aspect": -0.5})),
         contour(json!({"distance": 5, "direction": "inward"})),
     ];
     for fill in taken {

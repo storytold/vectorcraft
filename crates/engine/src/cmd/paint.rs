@@ -1170,11 +1170,12 @@ pub(super) fn named_paint_count(p: &Value) -> usize {
 }
 
 /// `paint`, given by the params `p`, as a graph keeps it for all of its labels of a kind: without a
-/// placement in the document, which each label drawn again would read in its own text space.
+/// placement in the document, which each label drawn again would read in its own text space. A
+/// gradient has the aspect ratio and focal point it has on one label ([`super::gradient::paint_for_each`]).
 fn label_paint(paint: &Paint, p: &Value) -> Paint {
     match paint {
         Paint::Pattern { pattern, .. } if names_pattern(p) => vectorcraft_doc::pattern::pattern_paint(pattern),
-        _ => unplaced(paint),
+        _ => super::gradient::paint_for_each(paint, p),
     }
 }
 

@@ -12,7 +12,7 @@ use vectorcraft_color::{
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::node::flattens;
 use vectorcraft_doc::{Document, GraphicStyle, Node, NodeKind, StrokeGradientMode, TextObject};
-pub(crate) use vectorcraft_engine_art::unplaced;
+pub(crate) use vectorcraft_engine_art::{unplaced, unplaced_in_shape};
 use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::color_json;
 
@@ -1082,8 +1082,30 @@ pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Pai
     place_as(paint, p, applies_swatch(p), bounds)
 }
 
+/// `paint`, given by the params `p`, as a style or a graph keeps it for all the type that shares it: a
+/// gradient fits each object, at the angle and with the aspect ratio and focal point that
+/// [`place_paint`] gives it on one. Freeform points are placed afresh on each object.
+pub(crate) fn paint_for_each(paint: &Paint, p: &Value) -> Paint {
+    match paint {
+        Paint::Gradient(g) if !matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour) => {
+            unplaced_in_shape(&place_paint(paint, p, Some(GraphicStyle::UNIT_BOX)))
+        }
+        _ => unplaced(paint),
+    }
+}
+
 /// [`place_paint`] for a paint that a swatch gives (`swatch`), or one that is not a swatch.
 pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Rect>) -> Paint {
+    let pinned;
+    let paint = match paint {
+        Paint::Gradient(g) if swatch && g.geom.is_none() && g.own_shape().is_some() => {
+            let mut g = g.clone();
+            g.pin(GraphicStyle::UNIT_BOX);
+            pinned = Paint::Gradient(g);
+            &pinned
+        }
+        _ => paint,
+    };
     let Paint::Gradient(g) = paint else { return paint.clone() };
     let aspect = match g.geom {
         Some(geom) if swatch => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
@@ -1190,6 +1212,7 @@ fn apply_gradient_edit_in_model(
         if kind != gp.gradient.kind {
             gp.gradient.kind = kind;
             gp.geom = None;
+            gp.shape = None;
             gp.freeform = None;
             gp.contour = None;
             switched = true;
@@ -1230,7 +1253,7 @@ fn apply_gradient_edit_in_model(
         gp.gradient.repeats = n;
     }
     // Angle and aspect edits keep the focal point in its place in the extent ellipse.
-    let before = gp.geom;
+    let before = gp.geom.or(gp.shape);
     if let Some(a) = p.get("angle").and_then(Value::as_f64) {
         let a = ((a + 180.0).rem_euclid(360.0)) - 180.0;
         gp.angle = a;
@@ -1253,12 +1276,13 @@ fn apply_gradient_edit_in_model(
             && let Some(b) = bounds
         {
             gp.geom = Some(gp.resolve(b));
+            gp.shape = None;
         }
-        if let Some(g) = &mut gp.geom {
+        if let Some(g) = gp.geom.as_mut().or(gp.shape.as_mut()) {
             g.aspect = asp;
         }
     }
-    if let (Some(b), Some(g)) = (before, &mut gp.geom) {
+    if let (Some(b), Some(g)) = (before, gp.geom.as_mut().or(gp.shape.as_mut())) {
         g.keep_focal_from(&b);
     }
     if gp.gradient.kind == GradientKind::Freeform {
@@ -1478,7 +1502,7 @@ fn keep_label_gradient(d: &mut Document, id: NodeId, stroke: bool) -> bool {
     if !matches!(kept, Paint::Gradient(_)) || styles.any(|st| paint(st) != kept) {
         return false;
     }
-    let kept = unplaced(&kept);
+    let kept = unplaced_in_shape(&kept);
     super::graph::capture_label_styles(d, &[id], &|st| {
         if stroke {
             if st.stroke_width == 0.0 {
@@ -2211,7 +2235,8 @@ pub(super) fn paint_placement_finite(paint: &Paint) -> bool {
     match paint {
         Paint::Pattern { xf, .. } => xf.is_finite(),
         Paint::Gradient(g) => {
-            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+            let mut geoms = [&g.geom, &g.shape].into_iter().flatten();
+            geoms.all(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
                 && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite() && p.spread.is_finite()))
                 && g.contour().is_none_or(|c| c.distance.is_finite())
         }
@@ -2326,6 +2351,7 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
     let geom = map(geom, from_doc);
     gp.angle = geom.angle_deg();
     gp.geom = Some(geom);
+    gp.shape = None;
     Ok(Some(Paint::Gradient(Box::new(gp))))
 }
 
@@ -2488,6 +2514,38 @@ mod tests {
         assert_eq!(swatch(&apply_gradient_edit(&paint, &same, None).unwrap()), Some("Linked"));
         let other = json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]});
         assert_eq!(swatch(&apply_gradient_edit(&paint, &other, None).unwrap()), None, "new stops unlink the swatch");
+    }
+
+    /// An aspect edit of a gradient that fits each object keeps its focal point at the same place in
+    /// the ellipse, with a box to place it on and without one.
+    #[test]
+    fn an_aspect_edit_of_a_fitted_gradient_keeps_its_focal_point_in_the_ellipse() {
+        let mut shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 0.5, focal: None };
+        shape.set_focal(Some(Point::new(0.2, 0.2)));
+        let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+        let radial = vectorcraft_color::Gradient { kind: GradientKind::Radial, ..Default::default() };
+        let paint = Paint::Gradient(Box::new(GradientPaint { shape: Some(shape), ..GradientPaint::new(radial) }));
+        for bounds in [None, Some(Rect::new(10.0, 10.0, 90.0, 40.0))] {
+            let Paint::Gradient(g) = apply_gradient_edit(&paint, &json!({"aspect": 80}), bounds).unwrap() else { panic!("a gradient") };
+            assert_eq!((g.geom.is_some(), g.shape.is_some()), (bounds.is_some(), bounds.is_none()));
+            let edited = g.geom.or(g.shape).unwrap();
+            assert!((edited.aspect - 0.8).abs() < 1e-9, "{edited:?}");
+            assert!((in_ellipse(&edited) - in_ellipse(&shape)).hypot() < 1e-6, "{edited:?}");
+        }
+    }
+
+    #[test]
+    fn a_swatch_with_only_a_shape_keeps_its_aspect_and_focal_point() {
+        let mut shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 0.5, focal: None };
+        shape.set_focal(Some(Point::new(0.2, 0.2)));
+        let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+        let radial = Gradient { kind: GradientKind::Radial, ..Default::default() };
+        let paint = Paint::Gradient(Box::new(GradientPaint { shape: Some(shape), ..GradientPaint::new(radial) }));
+        let bounds = Rect::new(10.0, 10.0, 90.0, 40.0);
+        let Paint::Gradient(g) = place_as(&paint, &Value::Null, true, Some(bounds)) else { panic!("a gradient") };
+        let placed = g.geom.expect("a placed gradient");
+        assert!((placed.aspect - 0.5).abs() < 1e-9, "{placed:?}");
+        assert!((in_ellipse(&placed) - in_ellipse(&shape)).hypot() < 1e-6, "{placed:?}");
     }
 
     #[test]

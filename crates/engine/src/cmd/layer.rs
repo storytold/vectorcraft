@@ -1197,7 +1197,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     // A copy of a path of a compound path has the compound path's look.
                     if let Some(look) = d.parent_of(*id).and_then(|from| super::object::compound_look(d, from)) {
-                        super::object::give_compound_look(&mut n, &look);
+                        super::object::give_compound_look(d, &mut n, &look);
                     }
                     nodes.push(Arc::new(n));
                 }

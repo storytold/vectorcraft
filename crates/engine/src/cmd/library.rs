@@ -974,6 +974,7 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
     }
     g.angle = g.geom.map_or(g.angle, |geom| geom.angle_deg());
     g.geom = None;
+    g.shape = None;
     g.freeform = None;
     g.swatch = None;
     if !g.angle.is_finite() {

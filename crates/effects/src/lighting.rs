@@ -798,6 +798,7 @@ mod tests {
             swatch: None,
             freeform: None,
             contour: None,
+            shape: None,
         };
         let paint = Paint::Gradient(Box::new(g.clone()));
         let items = fills(&paint, [1.0, 0.25, 0.25], 1.0, true);

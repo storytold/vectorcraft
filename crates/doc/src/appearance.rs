@@ -662,7 +662,8 @@ impl Appearance {
     }
     /// Fit the gradients to the object's box again that `source`, the appearance this one was pinned
     /// and warped from, fits to it, each at the angle that the warp gave it. As in every fitted
-    /// gradient, a radial one is round, whatever the warp made of it.
+    /// gradient, a radial one is round, or has its [`vectorcraft_color::GradientPaint::shape`],
+    /// whatever the warp made of it.
     pub fn refit_gradients_of(&mut self, source: &Appearance) {
         for (g, fitted) in self.drawing_gradients_mut().zip(source.drawing_gradients()) {
             if !fitted.is_positioned() {
