@@ -41,8 +41,13 @@ pub(super) fn fit_spread_wraps(before: &Document, d: &mut Document, selected: &[
     for n in spread.iter().filter_map(|id| d.node(*id)).filter(|n| holds_wrap(n)) {
         n.walk(&mut |c| {
             let replaced = |from: &Node| {
-                from.extras().wrap == c.extras().wrap
-                    && (std::mem::discriminant(&from.kind) != std::mem::discriminant(&c.kind) || wrap_outline_units(c) > wrap_outline_units(from))
+                if from.extras().wrap != c.extras().wrap {
+                    return false;
+                }
+                if std::mem::discriminant(&from.kind) != std::mem::discriminant(&c.kind) {
+                    return true;
+                }
+                from.kind != c.kind && wrap_outline_units(c) > wrap_outline_units(from)
             };
             if is_wrap_object(c) && before.node(c.id).is_some_and(replaced) {
                 remade.push(c.id);
