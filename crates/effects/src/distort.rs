@@ -409,10 +409,10 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
 /// The places where the visible Transform effects of `n` draw it: the map that takes `n` to each, and
 /// what its strokes scale by there. A Transform with copies draws the original where it is and maps
 /// each copy once more than the one before; a later Transform does so with all that those before it
-/// draw, about the box round all of it. There are as many places as the effects' copies multiply to.
-/// `None` when another geometry effect of `n` shows, or when `n` isn't a path or compound path and an
-/// effect does more than move it.
-pub fn transform_places(n: &vectorcraft_doc::Node) -> Option<Vec<(Affine, f64)>> {
+/// draw, about the box round all of it, so there are as many places as the effects' copies multiply to.
+/// `None` when that is more than `most`, when another geometry effect of `n` shows, or when `n` isn't a
+/// path or compound path and an effect does more than move it.
+pub fn transform_places(n: &vectorcraft_doc::Node, most: usize) -> Option<Vec<(Affine, f64)>> {
     let path = crate::reshape::leaf_geometry(n).map(|(path, _)| path);
     let effects = &n.appearance.effects;
     let mut places = vec![(Affine::IDENTITY, 1.0)];
@@ -431,6 +431,9 @@ pub fn transform_places(n: &vectorcraft_doc::Node) -> Option<Vec<(Affine, f64)>>
         pin_reference(&e.id, &mut p, n.id.0, drawn);
         let options = TransformOptions::of(&p);
         let (map, copies) = transform_map(bounds, &p, n.id.0);
+        if places.len().saturating_mul(copies.saturating_add(1)) > most {
+            return None;
+        }
         let mut steps = vec![];
         if copies == 0 {
             steps.push((map, crate::geometry::stroke_scale(transform_affine(bounds, &p, n.id.0), options)));

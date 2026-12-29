@@ -134,7 +134,8 @@ fn transform_places_are_where_the_art_draws_each_copy() {
         // Adding zero makes a negative zero sort as zero.
         let row = |b: Rect, width: f64| [b.x0, b.y0, b.x1, b.y1, width].map(|v| (v * 1e6).round() / 1e6 + 0.0);
         let drawn = in_order(leaves(&art).iter().map(|p| row(p.geometric_bounds().unwrap(), stroke_of(p).0)).collect());
-        let places = transform_places(&n).unwrap();
+        assert!(transform_places(&n, count - 1).is_none(), "more than are asked for: {list:?}");
+        let places = transform_places(&n, count).unwrap();
         assert_eq!(places.len(), count, "{list:?}");
         let placed = in_order(places.iter().map(|(map, by)| row(n.path_data().unwrap().transformed(*map).bounds().unwrap(), 2.0 * by)).collect());
         assert_eq!(placed, drawn, "{list:?}");
@@ -148,7 +149,7 @@ fn transform_places_of_a_group_are_known_for_moves() {
     let places = |effects: Vec<Effect>| {
         let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(stroked(json!({})))]);
         g.appearance.effects = effects;
-        transform_places(&g).map(|p| p.iter().map(|(map, by)| (map.translation().x, map.translation().y, *by)).collect::<Vec<_>>())
+        transform_places(&g, 3).map(|p| p.iter().map(|(map, by)| (map.translation().x, map.translation().y, *by)).collect::<Vec<_>>())
     };
     for on in [false, true] {
         let params = json!({"moveH": 3, "moveV": 4, "copies": 2, "patterns": on, "strokes": on});

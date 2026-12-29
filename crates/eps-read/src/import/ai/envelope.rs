@@ -3078,7 +3078,8 @@ fn heads_alike(live: &Node, drawn: &Node, region: Rect, layer: NodeId, shared: &
     if heads == 0 {
         return true;
     }
-    let Some(maps) = vectorcraft_effects::transform_places(live) else { return true };
+    let most = copies(&live.appearance).saturating_add(1);
+    let Some(maps) = vectorcraft_effects::transform_places(live, most) else { return true };
     let mut original = live.clone();
     original.appearance.effects.clear();
     let scale = compare_scale(region);
@@ -3195,16 +3196,20 @@ fn pixel_sums(w: usize, h: usize, holds: impl Fn(usize) -> bool) -> Vec<u32> {
 }
 
 /// How many arrowheads the strokes of path, compound path or group `n`, painted with `appearance`,
-/// have, those of its members included. A compound path's subpaths are painted by its own strokes.
+/// have, those of its members included and those of strokes and members at 0% opacity left out. A
+/// compound path's subpaths are painted by its own strokes.
 fn arrowheads(n: &Node, appearance: &Appearance) -> usize {
     let own = appearance.items.iter().fold(0usize, |all, i| match i {
-        AppearanceItem::Stroke(s) if !s.paint.is_none() => all + usize::from(s.start_arrow.is_some()) + usize::from(s.end_arrow.is_some()),
+        AppearanceItem::Stroke(s) if !s.paint.is_none() && s.opacity > 0.0 => {
+            all + usize::from(s.start_arrow.is_some()) + usize::from(s.end_arrow.is_some())
+        }
         _ => all,
     });
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return own;
     }
-    n.children().into_iter().flatten().fold(own, |all, c| all.saturating_add(arrowheads(c, &c.appearance)))
+    let members = n.children().into_iter().flatten().filter(|c| c.opacity > 0.0);
+    members.fold(own, |all, c| all.saturating_add(arrowheads(c, &c.appearance)))
 }
 
 /// Take off the arrowhead that comes after `at` others among those [`arrowheads`] counts in `n`,
@@ -3214,7 +3219,7 @@ fn arrowheads(n: &Node, appearance: &Appearance) -> usize {
 /// takes its place, so copies of a path whose stroke has arrowheads stay objects of their own. The stroke
 /// ends where it ended under the arrowhead when `short`, else it reaches the path's end.
 fn take_head(n: &mut Node, at: &mut usize, short: bool) -> Option<BezPath> {
-    if !n.visible {
+    if !n.visible || n.opacity <= 0.0 {
         return None;
     }
     let kind = &n.kind;
@@ -3225,7 +3230,7 @@ fn take_head(n: &mut Node, at: &mut usize, short: bool) -> Option<BezPath> {
     };
     for item in &mut n.appearance.items {
         let AppearanceItem::Stroke(s) = item else { continue };
-        if !s.visible || s.paint.is_none() {
+        if !s.visible || s.paint.is_none() || s.opacity <= 0.0 {
             continue;
         }
         for start in [true, false] {
@@ -4290,6 +4295,15 @@ mod tests {
         let twist = Effect { id: "distort.twist".into(), params: serde_json::json!({"angle": 0.0}), visible: true };
         twisted.appearance.effects = vec![twist, transform(serde_json::json!({"reflectX": true, "copies": 1}))];
         assert!(copied_alike(&twisted, &twisted, 1, None, NodeId(999), &shared, &mut Spent::default()));
+        // A small arrowhead that isn't seen, on a second stroke: at 0% opacity it draws nothing.
+        for (opacity, alike) in [(0.02, false), (0.0, true)] {
+            let mut two = original(1);
+            let AppearanceItem::Stroke(mut thin) = line(2, (0.0, 0.0), (1.0, 0.0), 0.5, true).appearance.items[0].clone() else { panic!("a stroke") };
+            thin.opacity = opacity;
+            two.appearance.items.push(AppearanceItem::Stroke(thin));
+            two.appearance.effects = vec![transform(serde_json::json!({"moveV": 100.0, "copies": 1}))];
+            assert_eq!(copied_alike(&two, &two, 1, None, NodeId(999), &shared, &mut Spent::default()), alike, "{opacity}");
+        }
     }
 
     /// The drawings that compare an arrowhead take from what is left for effects too.
