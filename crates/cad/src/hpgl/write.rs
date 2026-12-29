@@ -820,6 +820,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let skips = !n.is_layer() && !self.unmeasured(n);
+        self.note_clipped_layer(n);
         // An object whose box is off the region, or that the clipping masks around it hide there, may
         // still draw on it. It gives the warnings about its own look only once something in it is
         // plotted, or for raster effects such as shadows, when they can paint on the region from art
@@ -888,6 +889,20 @@ impl<'a> Walk<'a> {
                 self.off_boards = self.holds_art_off_boards(n, b);
                 self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
             }
+        }
+    }
+
+    /// Note layer `n` as a clip group is noted when it has a clipping mask and its box is off the plotted
+    /// region: the art under the mask counts as one with the layer. The layer is still walked, as its
+    /// clipping path can plot.
+    fn note_clipped_layer(&mut self, n: &Node) {
+        if !n.is_layer() || !n.clips() || !self.notes_off() || self.unmeasured(n) {
+            return;
+        }
+        if let Some(b) = self.reach(n)
+            && !self.lies_on(n, b, self.region)
+        {
+            self.note_off(n, b);
         }
     }
 
