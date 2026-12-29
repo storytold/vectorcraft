@@ -17,7 +17,7 @@ use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Swatch};
 use craft::ui::contract::{Bind, Politeness, Props as _, Scroll, Show as _, ShowContainer as _};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -147,7 +147,24 @@ fn pens_param() -> Param {
         shown.output
     })
     .companions([SET_ASIDE, PEN_ERROR])
+    .on_set(set_pens)
     .full_width()
+}
+
+/// Sets the pens from outside the row: `null` for One Pen per Color, or the pen table as [`MAX_PENS`] `"#rrggbb"`
+/// colors at most. The row's other fields are its own.
+fn set_pens(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if key != "pens" {
+        return Err(FieldRefusal::ReadOnly.message(key));
+    }
+    let hex = |digits: &str| digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_hexdigit());
+    let color = |pen: &Value| pen.as_str().and_then(|pen| pen.strip_prefix('#')).is_some_and(hex);
+    let table = value.as_array().is_some_and(|pens| (1..=MAX_PENS).contains(&pens.len()) && pens.iter().all(color));
+    if !table && !value.is_null() {
+        return Err(format!("{}: it takes null or a list of 1 to {MAX_PENS} #rrggbb colors", FieldRefusal::Rejects(&value).message(key)));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
 }
 
 /// What the pens rows asked for in one run.

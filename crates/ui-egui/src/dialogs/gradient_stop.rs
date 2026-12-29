@@ -48,6 +48,7 @@ use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::move_stop;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_color::{Color, FreeformPoint, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::GradientEditPaints;
@@ -498,8 +499,8 @@ impl StackDialog for GradientStopPopover {
             }
             "color" => {
                 let hex = value.as_str().ok_or_else(|| rejects(field, &value))?;
-                // Hex digits only: `Color::from_hex` also takes a few colour names.
-                let color = Srgba::from_hex(hex).and_then(|_| Color::from_hex(hex));
+                // Hex digits without an alpha part: `Color::from_hex` also takes a few colour names, and drops the alpha.
+                let color = Srgba::from_hex(hex).filter(|_| !hex_with_alpha(hex)).and_then(|_| Color::from_hex(hex));
                 self.set.color = Some(color.ok_or_else(|| format!("bad colour `{hex}` (#rrggbb)"))?);
             }
             "opacity" => self.set.opacity = Some(number()?),
@@ -2091,6 +2092,7 @@ mod tests {
         // A colour that is not `#rrggbb` is refused when it is set.
         open_at(&mut app, 2, opener());
         assert!(set(&app, "color", json!("red")).is_err());
+        assert!(set(&app, "color", json!("#ff000080")).is_err());
     }
 
     /// The gradient stop popover's fields in docs/control-protocol.md.

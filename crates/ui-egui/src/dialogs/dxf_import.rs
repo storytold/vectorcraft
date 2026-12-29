@@ -42,11 +42,13 @@ use vectorcraft_doc::Unit;
 use vectorcraft_doc::cancel::{self, CancelToken};
 use vectorcraft_doc::source::Source as FileSource;
 use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile};
+use vectorcraft_ui_dialogs::drawing_options::{read_scale_unit, scale_range, scale_units};
 
 use super::host::open_held;
 use super::import_opens::Held;
 use super::import_pdf::{PlaceSource, next_token, other_place_params, place_source, preview_scale, render_preview, with_file};
 use super::missing_links::Asked;
+use super::set_rules::number_in;
 use crate::placing::{MAX_HELD, ReadOrigin};
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -471,7 +473,7 @@ impl StackDialog for DxfImportDialog {
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
         let title = if self.place.is_some() { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, tl!(u.label()))).collect();
+        let units: Vec<Entry<Unit>> = scale_units().map(|u| Entry::new(u, tl!(u.label()))).collect();
         let (revision, image) = match &self.preview {
             Some((revision, image)) => (*revision, Some(image.clone())),
             None => (Revision::default(), None),
@@ -719,10 +721,8 @@ impl StackDialog for DxfImportDialog {
         let c = &mut self.choices;
         match field {
             "layout" => c.layout = value.as_str().ok_or_else(rejected)?.to_owned(),
-            "unit" => c.unit = value.as_str().and_then(Unit::named).ok_or_else(rejected)?,
-            "scale" => {
-                c.scale = value.as_f64().ok_or_else(rejected)?.clamp(*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end())
-            }
+            "unit" => c.unit = read_scale_unit(&value).ok_or_else(rejected)?,
+            "scale" => c.scale = number_in(field, &value, scale_range())?,
             "fit" => c.fit = flag()?,
             "scaleLineweights" => c.scale_lineweights = flag()?,
             "center" => c.center = flag()?,
@@ -1332,6 +1332,17 @@ pub(super) mod tests {
     use super::*;
 
     include!("../tests/support/dialogs/dxf_import/tests.rs");
+
+    #[test]
+    fn import_scale_unit_must_be_in_the_scale_menu() {
+        let panel = actual_dialog();
+        let app = panel.app();
+        set(&app, "unit", json!("cm"));
+        let before = host::fields(&app, KIND);
+        assert_eq!(before["unit"], "Centimeters");
+        assert!(host::try_set(&app, KIND, "unit", json!(Unit::FeetInches.label())).unwrap_err().contains("`unit`"));
+        assert_eq!(host::fields(&app, KIND), before);
+    }
 
     fn preview_key(panel: &Panel) -> Option<Revision> {
         panel.app().dialogs().unwrap().with(|host| host.get::<DxfImportDialog>().unwrap().preview.as_ref().map(|(key, _)| *key))

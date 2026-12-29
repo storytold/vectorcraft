@@ -87,8 +87,8 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer};
 
 pub use adjust::{
-    ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment,
-    is_adjustment, is_channel, with_recolored_images,
+    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points,
+    has_adjustment, is_adjustment, is_channel, normalized_curve_points, with_recolored_images,
 };
 pub use bake::bake_art_for_export_within;
 #[doc(hidden)]
@@ -193,7 +193,7 @@ pub use solids::{
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_RUNS, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MAX_RUN_SURFACES, MapSurface,
     MeshMap, SIDE_STAYS_WHOLE, SurfaceKind, SurfaceMap, divide_mapped, graphics_work, map_surfaces_at, map_surfaces_at_checked, map_surfaces_with,
-    map_surfaces_with_checked, maps_runs, paths_reach, split_side_map, surface_maps, takes_map_art, with_surface_map,
+    map_surfaces_with_checked, maps_runs, paths_reach, split_side_map, surface_maps, takes_map_art, validate_map_art, with_surface_map,
 };
 pub use solids::{MappedFacets, mapped_facets, mapped_spare, spend_mapped};
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};

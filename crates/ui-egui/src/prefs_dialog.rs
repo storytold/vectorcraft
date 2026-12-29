@@ -14,7 +14,7 @@ use craft::ui::patterns::preferences::{PreferencesDraft as _, PreferencesState, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Prefs;
-use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec};
+use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PrefControl, PrefKind, PrefSpec, spec, validate};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -675,8 +675,9 @@ pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Re
     set_fields(app, &[(key.to_string(), value)])
 }
 
-/// Checks every field before changing the window, including its navigation state. `invertTextSelection` also takes
-/// `"true"` and `"false"`, and cannot be turned on in a window that cannot invert colors.
+/// Checks every field before changing the window, including its navigation state. A preference takes the values that
+/// `prefs.set` takes ([`validate`]): a menu's choice by its id or its label, and a number within its range.
+/// `invertTextSelection` cannot be turned on in a window that cannot invert colors.
 pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
@@ -693,12 +694,12 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
             }
             "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
             _ => {
-                if key == "invertTextSelection" {
-                    let on = vectorcraft_engine::cmd::prefscmds::validate(key, value)?;
-                    if on == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                if spec(key).is_some() {
+                    let checked = validate(key, value)?;
+                    if key == "invertTextSelection" && checked == Value::Bool(true) && app.services.invert_triangles.is_none() {
                         return Err(tl!("This window cannot invert the colors under selected text.").to_string());
                     }
-                    parsed = Some(on);
+                    parsed = Some(checked);
                 }
                 let value = parsed.as_ref().unwrap_or(value);
                 PrefsWindow::validate_put(&draft, key, value)?;

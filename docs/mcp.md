@@ -2454,6 +2454,26 @@ cannot be captured, the press acts at once.
 
 For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
 
+`ui.dialog.set` returns an error for a value that a field cannot use, and every field keeps its value. A number outside
+its range is not moved to the nearer end. The error names the value, and in many dialogs also the range, for example
+"`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid. A color in Swatch Options, New Swatch,
+the gradient stop options, Layer Options and the tones of Duotone cannot be a hex color with an alpha part.
+
+In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
+the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.
+OK checks preferences that are set as a group. OK also checks `recoveryFolder` and `pluginsFolder`: `ui.dialog.set`
+takes a folder that does not exist, and OK refuses it, as `prefs.set` does. In a window that cannot invert colors,
+`ui.dialog.set` refuses `true` for `invertTextSelection`, which `prefs.set` takes.
+
+In Glass, Texturizer and Rough Pastels, `textureImage` takes an image and refuses `null`. To stop using a loaded image,
+set `texture` to another choice.
+
+In Export for Screens, `boards` takes one `true` or `false` for each artboard. The dialog keeps `boards`, `select`,
+and `range` in sync for artboard selections. For example, checked artboards `[true, false, true]` give
+`select: "range"` and `range: "1, 3"`. With Full Document selected, setting `range` leaves `select` as it is, and OK
+does not read the range. With an artboard selection, an invalid `range` stays as given, leaves `boards` as it was,
+and OK refuses it.
+
 When a Preferences button opens Eyedropper, Pathfinder, Perspective Grid, Pixel Snapping or Snap to Glyph Options,
 `ui.inspect` lists the options dialog last in `dialogs`, and `ui.dialog.fields` still shows the Preferences draft.
 Use the options dialog's `id` or `"top"` with `ui.dialog.set`, `ui.dialog.confirm` or `ui.dialog.cancel`.
@@ -18843,7 +18863,7 @@ the Key Color eyedropper active, click the preview artwork to sample its source 
 In its dialog, `ui.dialog.set` refuses a value that a menu field does not offer: a pattern tile that is neither one of
 the menu's choices nor a pattern the document had when the dialog opened, an unknown variation mode or an unknown
 direction. A menu field also takes the value it already holds, and an empty tile is the brush's own tile. A number field
-refuses a value that is not a number. In Hue Shift mode `keyColor` takes a color such as `"#446688"`,
+refuses a value outside its range and gives the range. In Hue Shift mode `keyColor` takes a color such as `"#446688"`,
 `{"c": 100, "m": 50, "y": 0, "k": 25}` or a color object with a `model`, as `brush.get` returns it, whose components are
 kept as they are. It also takes the other forms of a color that commands take, such as `[0.2, 0.4, 0.5]`. It refuses an
 object with a `model` whose components are missing, belong to another model or are not finite, and a value that is no color.

@@ -40,6 +40,10 @@ mod tests {
         assert!(set(&app, &[("layout", json!("column")), ("columns", json!(2))]).is_err(), "one column has no count");
         assert!(set(&app, &[("layout", json!("row")), ("columns", json!(2))]).is_err(), "one row has no count");
         assert!(set(&app, &[("layout", json!("gridByRow")), ("columns", json!(2))]).is_ok());
+        for columns in [json!(0), json!(4), json!(1.5)] {
+            let refusal = set(&app, &[("columns", columns)]).unwrap_err();
+            assert!(refusal.contains("from 1 to 3"), "{refusal}");
+        }
     }
 
     /// The spacing confirmed last is the one the dialog opens with next time (#4558).

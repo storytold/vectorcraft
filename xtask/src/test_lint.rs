@@ -280,6 +280,10 @@
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
 //!
+//! Two more rules read the dialogs and panels that ship: `unchecked-row`, a dialog row that the app draws and that
+//! keeps any value set from outside ([`unchecked_row`]), and `dropped-range`, a number field whose range message or
+//! unread text the code drops ([`dropped_range`]).
+//!
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
 //!
@@ -374,6 +378,7 @@ mod double_borrow;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
+mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
@@ -436,6 +441,7 @@ mod thread_spawn;
 mod timed_gate;
 mod types;
 mod unbounded_wait;
+mod unchecked_row;
 mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
@@ -577,6 +583,8 @@ pub enum Rule {
     DroppedRefusal,
     IgnoredType,
     RandomSource,
+    UncheckedRow,
+    DroppedRange,
     PathSlash,
     LostSetting,
     ParamInEdit,
@@ -677,6 +685,8 @@ impl Rule {
         Rule::DroppedRefusal,
         Rule::IgnoredType,
         Rule::RandomSource,
+        Rule::UncheckedRow,
+        Rule::DroppedRange,
         Rule::PathSlash,
         Rule::LostSetting,
         Rule::ParamInEdit,
@@ -777,6 +787,8 @@ impl Rule {
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
             Rule::RandomSource => "random-source",
+            Rule::UncheckedRow => "unchecked-row",
+            Rule::DroppedRange => "dropped-range",
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
@@ -1000,6 +1012,12 @@ impl Rule {
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
             }
+            Rule::UncheckedRow => {
+                "add `.on_set(rule)`: the rule converts the value that `ui.dialog.set` gives and stores it, or returns `FieldRefusal::Rejects(&value).message(key)`. `dialogs::set_rules` has rules for a number in a range, a whole number, a check box and a list of choices. If OK or the command refuses a wrong value itself, say so in an allow comment"
+            }
+            Rule::DroppedRange => {
+                "keep the whole output of the field: show its `out_of_range` message, as `range_message` in `panels/properties/tool_rows.rs` does, and in a `Param::custom` row call `cx.unparsed(typed.edit.unparsed)`"
+            }
             Rule::ParamInEdit => {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
             }
@@ -1129,7 +1147,8 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
-/// `english-label`, which read the code that ships too.
+/// `english-label`, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose hit is on
+/// the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1142,6 +1161,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::CopiedFile
             | Rule::ThreadSpawn
             | Rule::RandomSource
+            | Rule::UncheckedRow
+            | Rule::DroppedRange
             | Rule::PathSlash
             | Rule::LostSetting
             | Rule::ParamInEdit
@@ -3879,6 +3900,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
+    hits.extend(unchecked_row::hits(&file, inherited_cfgs));
+    hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
@@ -22908,6 +22931,35 @@ mod tests {
         let refused = "fn reaches(a: &PathData, b: &PathData) -> bool {\n    area(&boolean(a, RULE, b, RULE, Intersect), RULE) > 0.0\n}\n";
         assert_eq!(counted(refused, "#[cfg(test)]\nmod child;\n", Some(refused)), [2], "the area of a refused boolean");
         assert_eq!(counted(refused, "mod child;\n", Some(refused)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_unchanged_row_or_field_counts_when_a_later_line_leads_to_its_hit() {
+        let path = "crates/ui-egui/src/panels/stroke.rs";
+        let field =
+            "fn row(ui: &mut Ui, app: &mut App) {\n    let out = NumberField::new(\"Width\", bind).show(ui);\n    apply(app, out.edit.events);\n}\n";
+        let row = "fn params() -> Vec<Param> {\n    vec![\n        Param::custom(\"tones\", \"\", draw)\n            .full_width()\n            .companions(KEYS),\n    ]\n}\n";
+        let repo = TempRepo::new("later-line");
+        std::fs::create_dir_all(repo.join("crates/ui-egui/src/panels")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (src, before, rule, at) in [
+            (field, field.replace("apply(app, out.edit.events)", "apply(app, out)"), Rule::DroppedRange, 2),
+            (row, row.replace("            .companions(KEYS),\n", ""), Rule::UncheckedRow, 3),
+        ] {
+            assert_ne!(src, before);
+            let of_rule = |src: &str| -> Vec<Hit> { lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == rule).collect() };
+            assert!(of_rule(&before).is_empty(), "{before}");
+            let hits = of_rule(src);
+            assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(rule, at)]);
+            for (base, lines) in [(before.as_str(), vec![at]), (src, vec![])] {
+                std::fs::write(repo.join(path), base).unwrap();
+                git(&repo, &["add", "-A"]).unwrap();
+                let tree = git(&repo, &["write-tree"]).unwrap();
+                std::fs::write(repo.join(path), src).unwrap();
+                let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+                assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+            }
+        }
     }
 
     #[test]

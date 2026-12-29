@@ -10,6 +10,7 @@ use craft::theme::Rgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::Picture;
 use craft::ui::form::Field;
 use craft::ui::layout::empty_cell;
@@ -21,11 +22,13 @@ use craft::ui::text::HexField;
 use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_effects::addons::duotone::{MAX_TONES, tone_curve_points};
+use vectorcraft_color::value::{color_is_finite, hex_with_alpha};
+use vectorcraft_effects::addons::duotone::{MAX_CURVE_POINTS, MAX_TONES, tone_curve_points};
 
-use super::effect_adjust::{curve_body, json_value};
+use super::effect_adjust::{curve_body, json_value, readable_curve};
 // PLAN: assumed `EffectCx` is declared in `effect_params.rs` (ef.C3, effects-w4).
 use super::effect_params::EffectCx;
+use super::set_rules::set_count_in;
 use crate::panels::srgba;
 
 /// A curve's text: linear, inverse.
@@ -38,14 +41,18 @@ pub(crate) const TONE: &str = "__tone";
 /// A tone row's columns: its switch, color chip, swatch and hex value, each as wide as its widest cell.
 const TONE_COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content; 4];
 
-/// A tone's colour (black when it has none that reads).
-fn tone_color(tone: &Value) -> Color {
+/// A tone's color, a hex code or a color object; `None` when it has none that reads.
+fn read_color(tone: &Value) -> Option<Color> {
     match tone.get("color") {
         Some(Value::String(s)) => Color::from_hex(s),
         Some(v @ Value::Object(_)) => serde_json::from_value(v.clone()).ok(),
         _ => None,
     }
-    .unwrap_or(Color::BLACK)
+}
+
+/// A tone's colour (black when it has none that reads).
+fn tone_color(tone: &Value) -> Color {
+    read_color(tone).unwrap_or(Color::BLACK)
 }
 
 /// Fills `params["tones"]` up to [`MAX_TONES`] with tones that are off, once, as the dialog opens:
@@ -75,14 +82,47 @@ fn tones(fields: &DialogFields) -> Vec<Value> {
     }
 }
 
+/// Whether `tone` is a tone the rows can show: a color that reads and has no alpha part, and a curve, swatch and switch
+/// of their own kinds where it has them.
+fn readable_tone(tone: &Value) -> bool {
+    let given = |key: &str, reads: fn(&Value) -> bool| tone.get(key).is_none_or(|v| v.is_null() || reads(v));
+    read_color(tone).is_some_and(|color| color_is_finite(&color))
+        && !tone["color"].as_str().is_some_and(hex_with_alpha)
+        && given("curve", |curve| readable_curve(curve, 100.0, MAX_CURVE_POINTS))
+        && given("swatch", Value::is_string)
+        && tone.get("active").is_none_or(Value::is_boolean)
+}
+
+/// Sets the tones, or the tone whose curve shows, from outside the rows. The tones are a list of at most
+/// [`MAX_TONES`] that [`readable_tone`] accepts; those missing are added switched off, as [`pad_tones`] does.
+fn set_tones(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if key == TONE {
+        return set_count_in(fields, key, &value, (0, MAX_TONES as i64 - 1));
+    }
+    if !value.as_array().is_some_and(|tones| (1..=MAX_TONES).contains(&tones.len()) && tones.iter().all(readable_tone)) {
+        return Err(format!(
+            "{}: it takes a list of 1 to {MAX_TONES} tones, each {{color, curve?, swatch?, active?}}",
+            FieldRefusal::Rejects(&value).message(key)
+        ));
+    }
+    let mut padded = Map::from_iter([("tones".to_owned(), value)]);
+    pad_tones(&mut padded);
+    if let Some(tones) = padded.remove("tones") {
+        fields.set("tones", FieldValue::Json(tones));
+    }
+    Ok(())
+}
+
 /// The rows of the Duotone dialog: the tones, the curve of one of them and the option.
 pub(crate) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let swatches = cx.swatches.clone();
     let profiles = cx.profiles.clone();
     vec![
-        Param::custom(TONES_ROW, tl!("Tones"), move |ui, fields, cx| profiles.scoped(|| tones_row(ui, fields, &swatches, cx))).full_width(),
+        Param::custom(TONES_ROW, tl!("Tones"), move |ui, fields, cx| profiles.scoped(|| tones_row(ui, fields, &swatches, cx)))
+            .on_set(set_tones)
+            .full_width(),
         Param::section(tl!("Curve")),
-        Param::custom(TONE, tl!("Curve"), |ui, fields, _| curve_rows(ui, fields)).companions(["tones"]).full_width(),
+        Param::custom(TONE, tl!("Curve"), |ui, fields, _| curve_rows(ui, fields)).companions(["tones"]).on_set(set_tones).full_width(),
         Param::new("skipSpot", tl!("Skip Objects with Spot Colors"), ParamKind::bool(false)),
     ]
 }
@@ -191,8 +231,8 @@ fn curve_rows(ui: &mut Ui, fields: &mut DialogFields) -> Response {
                 set_tone = Some(*i);
             }
         });
-        // PLAN: the sheet has Duotone call `curve_row(100, ..)`; that row reads a top-level key and a tone's curve lives inside `tones`, so the shared graph-and-text body is called.
-        set_curve = curve_body(ui, 100, &pts).1;
+        // Duotone uses the shared graph and text controls for a curve stored inside a tone.
+        set_curve = curve_body(ui, 100, MAX_CURVE_POINTS, &pts).1;
         Row::new().show(ui, |ui, _| {
             for (label, curve) in [(tl!("Reset to Linear"), LINEAR), (tl!("Reset to Inverse"), INVERSE)] {
                 if Button::new(label).id_salt(curve).show(ui).clicked() {

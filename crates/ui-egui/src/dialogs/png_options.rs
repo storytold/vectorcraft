@@ -17,7 +17,9 @@ use vectorcraft_render::encode::jpeg::ColorModel;
 use vectorcraft_render::encode::quantize::PaletteOptions;
 pub(crate) use vectorcraft_ui_dialogs::png_options::raster_params;
 use vectorcraft_ui_dialogs::png_options::{IMAGE_MAPS, WEBP_QUALITY};
-pub(super) use vectorcraft_ui_dialogs::png_options::{MATTES, RESOLUTION_LABELS, RESOLUTIONS, check, choice, color_choice, raster_rows};
+pub(super) use vectorcraft_ui_dialogs::png_options::{
+    MATTES, RESOLUTION_LABELS, RESOLUTIONS, check, choice, color_choice, raster_rows, set_color_choice,
+};
 
 use super::export_host::{self, After, Export, Open};
 use super::form::{fields_of, json_of};

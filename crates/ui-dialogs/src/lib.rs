@@ -138,6 +138,7 @@ pub mod screen_formats;
 pub mod script_run;
 pub mod script_window;
 pub mod select_by_path_options;
+pub mod set_rules;
 pub mod shape_builder_options;
 pub mod simplify_slider;
 pub mod slices;

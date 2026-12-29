@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 // runtime; the form-dialog items live under `patterns::form_dialogs`; `Field` and `NumberField` under craft-ui-widgets).
 use craft::behavior::ColumnWidth;
 use craft::ui::contract::{Bind, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout::GridFit;
@@ -28,6 +28,7 @@ use super::form;
 // PLAN: assumed `LivePreview` is exported by `dialogs::form` (wg.A20, widgets-w11).
 use super::host::{HeldOptions, PreviewsOn as _, open_held, open_held_with, preview_canvas};
 use super::preview::LivePreview;
+use super::set_rules::set_count_in;
 use crate::VectorcraftApp;
 
 /// Simplify's Corner Point Angle Threshold when the dialog opens, in degrees. An anchor whose
@@ -238,10 +239,13 @@ pub(crate) fn split_fields(width: f64, height: f64) -> DialogFields {
     f
 }
 
+/// The rows or columns Split Into Grid takes.
+const SPLIT_COUNTS: (i64, i64) = (1, 500);
+
 /// What one of Split Into Grid's fields holds.
 #[derive(Clone, Copy)]
 enum CellKind {
-    /// A number of rows or columns: a whole number from 1 to 500.
+    /// A number of rows or columns: a whole number in [`SPLIT_COUNTS`].
     Count,
     /// A row's height or a column's width, in these units. A size of 0 or less makes OK show the command's error.
     Size(LengthUnits),
@@ -258,7 +262,9 @@ fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, v
     Field::new(label).side(SideLabel::new().role(role)).id_salt(name.as_str()).show(ui, |ui, _| {
         let bind = Bind::given(Some(value));
         let field = match kind {
-            CellKind::Count => NumberField::new(name.clone(), bind).range(1.0..=500.0).commit_decimals(0).step(1.0).whole_steps(),
+            CellKind::Count => {
+                NumberField::new(name.clone(), bind).range(SPLIT_COUNTS.0 as f64..=SPLIT_COUNTS.1 as f64).commit_decimals(0).step(1.0).whole_steps()
+            }
             CellKind::Size(l) => NumberField::length(name.clone(), bind, l),
             CellKind::Distance(l) => NumberField::length(name.clone(), bind, l).range(0.0..=f64::MAX),
         };
@@ -317,12 +323,28 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
     shown.output
 }
 
+/// Sets a value of the grid from outside it, within the range of its cell: a count, or a gutter or total in points.
+/// The row's own key holds no value.
+fn set_split_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match key {
+        "rows" | "columns" => set_count_in(fields, key, &value, SPLIT_COUNTS),
+        "grid" => Err(FieldRefusal::Unknown.message(key)),
+        _ => match value.as_f64().filter(|n| *n >= 0.0) {
+            Some(points) => {
+                fields.set(key, points);
+                Ok(())
+            }
+            None => Err(format!("{}: it takes a number of points from 0", FieldRefusal::Rejects(&value).message(key))),
+        },
+    }
+}
+
 /// Split Into Grid's rows: the grid and Add Guides.
 fn split_rows(lengths: LengthUnits) -> Vec<Param> {
     vec![
-        // PLAN: `companions` is assumed to take the keys of the values a custom row owns.
         Param::custom("grid", tl!("Grid"), move |ui, f, _| split_grid(ui, f, lengths))
             .companions(["rows", "columns", "rowGutter", "columnGutter", "totalHeight", "totalWidth"])
+            .on_set(set_split_field)
             .full_width(),
         Param::new("addGuides", tl!("Add Guides"), ParamKind::bool(false)),
     ]

@@ -2855,7 +2855,7 @@ fn a_dimension_color_picked_in_the_section_goes_to_new_dimensions() {
         });
         let drawn = artwork(&panel);
         let mut expected = dimension_style(&panel);
-        panel.click("Line Color");
+        panel.click("Color, Dimension Lines");
         panel.frame();
         let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
         let id = dialogs.with(|host| host.get::<ColorPickerDialog>().map(|picker| picker.id())).unwrap();
@@ -2932,7 +2932,7 @@ fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() 
             panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.304));
             type_over(&mut panel, field, "30");
-            // The field proposes the percentage it already shows when it commits, which follows a press on the canvas.
+            // A row with whole steps gives a typed percentage when its field commits, which follows a press on the canvas.
             if press {
                 commit_tool_draft(&mut panel.app());
             }

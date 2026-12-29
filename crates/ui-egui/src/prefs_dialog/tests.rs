@@ -345,7 +345,10 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     assert_eq!(a.session.prefs.to_json(), saved, "focus alone changes no value");
 
     set_field(&mut a, "keyHoldDelay", json!(0.25)).unwrap();
-    set_field(&mut a, "selectionTolerance", json!(42.0)).unwrap();
+    // OK checks the draft too: `ui.dialog.set` refuses this number, and a preferences file can hold it.
+    assert!(set_field(&mut a, "selectionTolerance", json!(42.0)).is_err());
+    assert_eq!(field(&a, "selectionTolerance"), saved["selectionTolerance"]);
+    a.prefs.as_mut().unwrap().draft.set("selectionTolerance", &42.0);
     assert!(confirm(&mut a).is_err());
     assert!(is_open(&a));
     assert_eq!(a.session.prefs.to_json(), saved, "a refused value leaves the other edit unapplied");
@@ -418,7 +421,8 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     reset_section(&mut a, "Performance");
     assert_eq!(threads_rows(&mut a), (true, false, in_use), "Reset Section turns Automatic back on");
 
-    set_field(&mut a, "renderThreads", json!(65)).unwrap();
+    assert!(set_field(&mut a, "renderThreads", json!(65)).is_err());
+    a.prefs.as_mut().unwrap().draft.set("renderThreads", &65);
     assert!(confirm(&mut a).is_err());
     assert_eq!(a.session.prefs.render_threads, -1);
     assert!(a.run("prefs.set", json!({"key": "renderThreads", "value": -2})).is_err());
@@ -1402,14 +1406,29 @@ fn a_search_result_shows_the_icon_of_what_it_opens() {
     assert_eq!(icon("exportForScreensExtended"), Some("dc-export-for-screens"));
 }
 
+/// Puts a Keyboard Increment outside its range in the open window's draft. The field and `ui.dialog.set` do not let one
+/// in, so the window meets it when it applies its changes.
+fn hold_a_refused_increment(panel: &crate::tests::panel_harness::Panel) {
+    panel.app().prefs.as_mut().expect("open").draft.set("keyboardIncrement", &-5.0);
+}
+
+/// Preferences is still open, says that it does not take the Keyboard Increment, and did not save it.
+fn assert_kept_open_with_the_reason(panel: &crate::tests::panel_harness::Panel) {
+    let a = panel.app();
+    let window = a.prefs.as_ref().expect("the window stays open");
+    let reason = window.state.error.as_deref();
+    assert!(reason.is_some_and(|reason| reason.contains("keyboardIncrement")), "the window says why: {reason:?}");
+    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
+}
+
 /// A change that Preferences cannot apply keeps the window open, and the panel does not open.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_to_a_panel() {
-    let mut panel = searching_for_the_repeater_option(json!(-5.0));
+    let mut panel = searching_for_the_repeater_option(json!(7.0));
+    hold_a_refused_increment(&panel);
     panel.click("Open Repeater");
+    assert_kept_open_with_the_reason(&panel);
     let a = panel.app();
-    assert!(is_open(&a));
-    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
     assert!(!crate::panel_docking::showing(&a.ui, "repeater"));
 }
 
@@ -3611,12 +3630,12 @@ fn warn_type_over_artboard_edge_turns_the_export_warning_on_and_off() {
 /// A change that Preferences cannot apply keeps the window open, and a panel that is not in view stays closed.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_elsewhere() {
-    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(-5.0));
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(7.0));
+    hold_a_refused_increment(&panel);
     let before = crate::panel_docking::showing(&panel.app().ui, "threeD");
     panel.click("Open 3D and Materials");
+    assert_kept_open_with_the_reason(&panel);
     let a = panel.app();
-    assert!(is_open(&a));
-    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
     assert_eq!(crate::panel_docking::showing(&a.ui, "threeD"), before);
 }
 

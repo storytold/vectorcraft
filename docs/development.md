@@ -849,6 +849,16 @@ A method row matches the name on every type, and so does a field assignment row:
 
 The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports a statement that drops the result (`.ok();`, `let _ = …;`) of a `run` with a literal id that starts with `ui.` or that `OPENERS` in `xtask/src/test_lint/dropped_refusal.rs` lists. It also reports a call whose result is dropped of a function in `LIVE_EDITS` of that file, such as `try_live_run`, which returns why an edit is refused. The rule does not report the other commands of the app, such as `view.setZoom`, or a `run` whose id is not a literal. When the refusal needs no message, write `// test-lint: allow dropped-refusal <reason>` above the statement.
 
+### Dialog rows and number fields that take a wrong value
+
+`ui.dialog.set` sets the fields of an open dialog. The dialog framework checks the values of its own rows. It stores any value for a row that the app draws with `Param::custom`, unless the row has `.on_set(rule)`. The rule converts and stores the value, or returns the refusal. `crates/ui-dialogs/src/set_rules.rs` has the common ones: `set_number_in`, `set_count_in`, `set_flag` and `set_choice`. A refused number names the range it takes.
+
+The lint fails on a hit of `unchecked-row` in the shipped code of `crates/ui-egui` and `crates/ui-dialogs`: a `Param::custom` row without `.on_set(…)` that has `.companions(…)`, or that shows a `Select`, a `Segmented` or an `id_select`, also through a function of the file. When OK refuses a wrong value itself, write `// test-lint: allow unchecked-row <reason>` above the row.
+
+It also fails on a hit of `dropped-range` in the same code. A `NumberField` that holds a typed value within its range gives the message for it in `out_of_range`. The rule reports code that reads only the events of the field, such as `NumberField::new(…).show(ui).edit.events`. It also reports a `Param::custom` row that shows a `NumberField` and calls `cx.gesture(…)` without `cx.unparsed(typed.edit.unparsed)`: OK would then use the value from before the text. A custom row that calls `cx.unparsed(…)` passes, as it cannot pass the range message on. Allow a case with `// test-lint: allow dropped-range <reason>`.
+
+A hit of either rule on an unchanged line also fails the lint when the base did not have it, for example after a change to a later statement that reads the field's events.
+
 ### Menu choices that stay in English
 
 The `label()` of a type outside the interface, such as `Dither::label`, gives an English text. Translate it where a menu or a radio row shows it: `Entry::new(dither, tl!(dither.label()))`.
