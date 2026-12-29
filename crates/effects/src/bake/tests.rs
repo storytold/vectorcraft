@@ -2175,6 +2175,10 @@ fn place_symbol_s() -> Restore {
         most_nodes: 1_000,
         layers: ALL.into(),
         masks: Default::default(),
+        graphics: Default::default(),
+        inline_moves: Default::default(),
+        symbol_names: Default::default(),
+        graphic_objects: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
     };
@@ -2256,6 +2260,10 @@ fn placing_no_symbols(layers: WrittenLayers) -> Placing {
         most_nodes: u64::MAX,
         layers: layers.into(),
         masks: Default::default(),
+        graphics: Default::default(),
+        inline_moves: Default::default(),
+        symbol_names: Default::default(),
+        graphic_objects: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
     }
@@ -8633,6 +8641,200 @@ fn a_bake_with_its_own_allowance_counts_added_objects_apart() {
     let restored = made::Counts::now();
     made::Counts::default().put_back();
     assert_eq!((inside, restored), (made::Counts::default(), around));
+}
+
+/// Type `id` that shows each of `graphics` inline, twice the size of its characters.
+fn showing_inline(id: u64, graphics: Vec<vectorcraft_doc::InlineArt>) -> Node {
+    let mut text = TextObject::point(Point::new(10.0, 40.0), "A", CharStyle::default());
+    text.xf = craft_geom::Affine::scale(2.0);
+    text.runs.extend(graphics.into_iter().map(|art| vectorcraft_doc::TextRun::inline(art, CharStyle::default())));
+    Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+}
+
+/// The symbols that type `n` shows inline in `d`, each with the box of its art where the type draws it.
+fn inline_art(d: &Document, n: &Node) -> Vec<(String, Rect)> {
+    let NodeKind::Text(t) = &n.kind else { panic!("expected type") };
+    let t = d.inline_resolved(t);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let shown = laid.inlines.iter().map(|graphic| {
+        let name = t.runs[graphic.run].inline.as_ref().unwrap().symbol.clone();
+        let mut art = Node::clone(&d.symbols.iter().find(|s| s.name == name).unwrap().art);
+        d.inline_placement(&name, t.xf * graphic.xf).place(&mut art);
+        (name, art.geometric_bounds().unwrap())
+    });
+    shown.collect()
+}
+
+/// Type shows the art of an inline graphic with the effects in it applied at the size the type gives it, as
+/// the canvas does: a Transform effect moves the scaled art its 100 pt. Graphics of the same size share one
+/// symbol, and the symbol of the document keeps its art.
+#[test]
+fn placing_symbols_bakes_the_art_of_inline_graphics_at_their_size() {
+    use vectorcraft_doc::InlineArt;
+    let small = InlineArt { scale: 0.5, ..InlineArt::new("S") };
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S"), small]));
+    add_symbol(&mut d, "S", moved_square(800));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let unmoved = inline_art(&d, d.node(NodeId(900)).unwrap());
+    let shown = inline_art(&out, out.node(NodeId(900)).unwrap());
+    assert_eq!((unmoved.len(), shown.len()), (3, 3));
+    for ((_, before), (name, after)) in unmoved.iter().zip(&shown) {
+        assert!(near_rect(*after, *before + craft_geom::Vec2::new(100.0, 0.0)), "{name}: {before:?} to {after:?}");
+    }
+    assert_eq!(shown[0].0, shown[1].0);
+    assert_ne!(shown[0].0, shown[2].0);
+    assert_eq!(out.symbols.len(), 3);
+    assert_eq!(out.symbols[0].art.appearance.effects.len(), 1);
+}
+
+/// Inline graphics at different positions keep separate baked art when a nested mask stays in place.
+#[test]
+fn inline_graphics_with_an_unlinked_mask_bake_at_each_position() {
+    use vectorcraft_doc::{InlineArt, OpacityMask};
+
+    let text = showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S")]);
+    let mut d = doc_with(text);
+    let mut art = moved_square(800);
+    let mut mask = OpacityMask::new(moved_square(801), false);
+    mask.linked = false;
+    art.extras_mut().mask = Some(Box::new(mask));
+    add_symbol(&mut d, "S", Node::group(NodeId(802), vec![Arc::new(art)]));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.iter().all(|name| *name != "S"));
+    assert_ne!(names[0], names[1]);
+}
+
+/// Inline graphics share baked art only when their effects move with them.
+#[test]
+fn inline_graphics_with_page_position_effects_bake_at_each_position() {
+    use vectorcraft_doc::InlineArt;
+
+    let cases = [
+        (crate::addons::halftone::HALFTONE, false),
+        ("video.deinterlace", false),
+        ("pixelate.colorHalftone", true),
+        ("sketch.halftonePattern", true),
+    ];
+    for (id, shares) in cases {
+        for layer in ["object", "fill", "stroke"] {
+            let mut art = moved_square(800);
+            let look = &mut art.appearance;
+            let effects = match layer {
+                "fill" => &mut look.fill_mut().unwrap().effects,
+                "stroke" => &mut look.stroke_mut().unwrap().effects,
+                _ => &mut look.effects,
+            };
+            effects.push(fx(id, json!({})));
+            let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S")]));
+            add_symbol(&mut d, "S", art);
+
+            let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.iter().all(|name| *name != "S"), "{id} on {layer}");
+            assert_eq!(names[0] == names[1], shares, "{id} on {layer}");
+        }
+    }
+}
+
+/// A collapsed inline graphic leaves the placed and dropped art allowances alone.
+#[test]
+fn a_collapsed_inline_graphic_spends_no_placed_art_allowance() {
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    let placing = Rc::new(placing_no_symbols(ALL));
+    let counts = (5, 7);
+    let _restore = Restore(
+        PLACING.with(|p| p.replace(Some(placing.clone()))),
+        PLACED_NODES.replace(counts.0),
+        DROPPED_NODES.replace(counts.1),
+        LEVEL.get(),
+        UNWRITTEN.get(),
+        COUNTING.get(),
+        CLIPPING_PATH.get(),
+        DRAWN_HEIGHTS.with(|heights| heights.take()),
+    );
+    let placement = d.inline_placement("S", craft_geom::Affine::scale_non_uniform(1.0, 0.0));
+
+    assert!(graphics::symbol_for(&mut d, &placing, "S", placement).is_none());
+    assert_eq!((PLACED_NODES.get(), DROPPED_NODES.get()), counts);
+}
+
+/// A discarded bake removes the inline symbols it adds and keeps those made before it.
+#[test]
+fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
+    use vectorcraft_doc::InlineArt;
+
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"S": [30, 20]}));
+    let placing = Rc::new(Placing { symbols: HashSet::from(["S".into()]), ..placing_no_symbols(ALL) });
+    let _restore = Restore(PLACING.with(|p| p.replace(Some(placing.clone()))), 0, 0, 0, false, false, false, OnceCell::new());
+    let show = |d: &mut Document, scale| {
+        let text = showing_inline(900, vec![InlineArt { scale, ..InlineArt::new("S") }]);
+        let baked = graphics::bake_inline_graphics(d, &text).unwrap();
+        inline_symbols(&baked).next().unwrap().to_owned()
+    };
+    let kept = show(&mut d, 1.0);
+    let attempt = copies::ImageAdditions::start(&d);
+    let dropped = show(&mut d, 0.5);
+    assert_ne!(dropped, kept);
+    assert!(d.inline_art_bounds(&dropped).is_some());
+    let natural = d.symbol_natural_xf("S");
+    assert_eq!([&kept, &dropped].map(|name| d.symbol_natural_xf(name)), [natural; 2]);
+    attempt.discard(&mut d);
+
+    assert_eq!(d.symbols.len(), 2);
+    assert_eq!(d.inline_art_bounds(&dropped), None);
+    assert_eq!([&kept, &dropped].map(|name| d.symbol_natural_xf(name)), [natural, craft_geom::Affine::IDENTITY]);
+    assert_eq!(placing.graphics.borrow().len(), 1);
+    assert!(!placing.graphic_objects.borrow().contains_key(&dropped));
+    assert_eq!(show(&mut d, 1.0), kept);
+}
+
+/// The type in the art of a symbol that other type shows inline shows its own graphics baked too.
+#[test]
+fn placing_symbols_bakes_inline_graphics_in_inline_graphics() {
+    use vectorcraft_doc::InlineArt;
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("Outer")]));
+    add_symbol(&mut d, "Inner", moved_square(800));
+    add_symbol(&mut d, "Outer", showing_inline(801, vec![InlineArt::new("Inner")]));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let shown = |n: &Node| {
+        let name = inline_symbols(n).next().unwrap().to_string();
+        out.symbols.iter().find(|s| s.name == name).unwrap()
+    };
+    let outer = shown(out.node(NodeId(900)).unwrap());
+    assert_ne!(outer.name, "Outer");
+    let inner = shown(&outer.art);
+    assert_ne!(inner.name, "Inner");
+    assert!(inner.art.appearance.effects.is_empty());
+
+    // The type in the art and the square that it shows take two objects from the limit.
+    for (most, own) in [(1, false), (2, true)] {
+        let out = bake(&d, Some((true, most, ALL))).unwrap_or_else(|| d.clone());
+        let name = inline_symbols(out.node(NodeId(900)).unwrap()).next().unwrap();
+        let shown = &out.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_eq!(inline_symbols(shown).next().unwrap() != "Inner", own, "room for {most} objects");
+    }
+}
+
+/// Inline graphics take their art from the objects that the art of symbol instances can have, and one that
+/// does not fit keeps the symbol it shows.
+#[test]
+fn inline_graphics_keep_to_the_limit_on_placed_art() {
+    let mut d = doc_with(showing_inline(900, vec![vectorcraft_doc::InlineArt::new("S")]));
+    add_symbol(&mut d, "S", moved_square(800));
+    for (most, own) in [(0, false), (1, true)] {
+        let out = bake(&d, Some((true, most, ALL))).unwrap_or_else(|| d.clone());
+        let name = inline_symbols(out.node(NodeId(900)).unwrap()).next().unwrap();
+        assert_eq!(name != "S", own, "room for {most} objects");
+    }
 }
 
 /// Hidden instances that the export omits have their own allowance for copies.

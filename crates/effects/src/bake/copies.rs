@@ -379,13 +379,13 @@ thread_local! {
 
 /// Notes the recolored images that a bake adds to a document ([`adjusted`]) until it is dropped. The
 /// images are then noted for the bake of that document around it.
-pub(super) struct ImageAdditions;
+pub(super) struct ImageAdditions(usize);
 
 impl ImageAdditions {
     pub(super) fn start(d: &Document) -> Self {
         let added = AddedImages { doc: std::ptr::from_ref(d), keys: HashSet::new() };
         ADDED_IMAGES.with_borrow_mut(|bakes| bakes.push(added));
-        Self
+        Self(d.symbols.len())
     }
 
     /// The keys of the images noted so far, which the bake around does not get.
@@ -393,8 +393,9 @@ impl ImageAdditions {
         ADDED_IMAGES.with_borrow_mut(|bakes| bakes.last_mut().map(|added| std::mem::take(&mut added.keys)).unwrap_or_default())
     }
 
-    /// Takes the images noted so far out of `d`.
+    /// Removes the images and inline symbols the bake adds to `d`.
     pub(super) fn discard(self, d: &mut Document) {
+        super::graphics::discard_since(d, self.0);
         for key in self.take() {
             if let Some(blob) = d.images.remove(&key) {
                 forget_shared_copies(&blob.bytes);
@@ -454,14 +455,17 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     };
     let (first_id, spent) = (d.peek_next_id(), Spent::now());
+    let first_symbol = d.symbols.len();
     let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
     if !made.copied && !made.cut {
         counting(|c| c.keep(object, Some(Held::default())));
         return baked;
     }
     // The form without copies is baked in the document as it was, which is put back rather than copied
-    // before: a bake only takes ids of it and adds recolored images to it.
+    // before. Inline symbols for both forms remain available while their art is counted. FreshMasks
+    // gives the form without copies its own cache.
     let (next_id, whole) = (d.peek_next_id(), Spent::since(&spent));
+    let whole_symbols = d.symbols.len();
     let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
     d.take_back_ids(first_id);
     spent.put_back();
@@ -496,11 +500,13 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     });
     // What the form that is dropped added to the document goes with it.
     if copies.is_none() {
+        super::graphics::discard(d, first_symbol..whole_symbols);
         for key in whole_images.difference(&plain_images) {
             d.images.remove(key);
         }
         return plain;
     }
+    super::graphics::discard_since(d, whole_symbols);
     for key in plain_images.difference(&whole_images) {
         d.images.remove(key);
     }

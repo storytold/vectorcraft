@@ -45,6 +45,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc};
 
+mod inline;
 mod lost;
 mod masks;
 mod placed_rasters;
@@ -2081,7 +2082,8 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// ([`StagedSymbols::reshapes_own_art`]). The color adjustments
 /// of a group, layer or symbol instance recolor what is in it before the images are made
 /// ([`placed_instance`] for an instance), so that the white behind an image stays white, as on the
-/// canvas. In the art of a symbol whose instances change its parts, adjusted and live objects stay as they
+/// canvas. Inline graphics of type get symbols of their own for such art ([`inline::staged_graphics`]). In the
+/// art of a symbol whose instances change its parts, adjusted and live objects stay as they
 /// are ([`FlattenReport::keeps_parts`]). `None` when nothing in `n` changes; hidden objects and template
 /// layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
@@ -2195,7 +2197,8 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
     let changed = staged_for(n, nested, report, |report| {
         let mask = staged_mask(out, &mut m, report);
         let members = is_container(&m) && staged_members(out, &mut m, report);
-        mask || members
+        let graphics = inline::staged_graphics(out, &mut m, report);
+        mask || members || graphics
     });
     (evaluated || changed).then_some(m)
 }
@@ -2340,7 +2343,8 @@ fn drawn_before_images(d: &Document, n: &Node, report: &mut FlattenReport) -> Op
     let drawn = effects::drawn_container_before_raster(d, n)?;
     if nested && reserve_added_images(d, n, &drawn, report).is_none() {
         report.record_staging_fallback(n);
-        if effects::has_pathfinder(n) || !direct() {
+        // Only instances can stay in place, not the inline graphics of type.
+        if effects::has_pathfinder(n) || !direct() || report.symbols.shows_moving_inline(n) {
             return None;
         }
         drop(drawn);
@@ -2475,11 +2479,13 @@ fn holds_raster_clip(n: &Node) -> bool {
 /// that its other objects took are free again. Their pixels stay taken, which limits the drawing in one export.
 fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_own: bool) -> Option<Node> {
     let LiveRasterBudget { images, placements, .. } = report.live_raster;
+    let graphics = report.symbols.graphics.checkpoint();
     let (group, stage_group_own) = live_images_group(out, n, report)?;
     let before = report.checkpoint();
     let made = staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group);
     if !moves_live_images(n) && report.checkpoint().2 > before.2 {
         report.forget_since(before);
+        inline::forget_graphics_since(graphics, out, report);
         report.record_staging_fallback(n);
         (report.live_raster.images, report.live_raster.placements) = (images, placements);
         return None;
@@ -2924,6 +2930,7 @@ type Prepare = fn(&mut Document, &Node, &mut FlattenReport) -> Option<Node>;
 /// `masks`: the tiles of the patterns that the art with its new symbols does not paint with keep
 /// their geometry effects live ([`FlattenReport::keeps_live`]), and whether opacity masks paint.
 /// The live art of symbols that staged objects show ([`symbols::live_art`]) is added here, and stays as it is.
+/// So do the symbols that staging has made for inline graphics, without `masks`: their art is staged.
 fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: Prepare, (tile, masks): (Prepare, Option<bool>)) -> bool {
     fn put(symbols: &mut [vectorcraft_doc::Symbol], art: &[Option<Arc<Node>>]) {
         for (symbol, art) in symbols.iter_mut().zip(art) {
@@ -2938,7 +2945,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     let symbols: Vec<Option<Arc<Node>>> = symbols
         .iter()
         .map(|(name, art)| {
-            if report.symbols.is_live_art(name) {
+            if report.symbols.is_live_art(name) || (masks.is_none() && report.symbols.graphics.is_staged(name)) {
                 return None;
             }
             report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)
@@ -4350,6 +4357,196 @@ mod tests {
         for (place, art) in [("mask", mask), ("tile", &out.patterns[0].art[0])] {
             assert_eq!(images_and_effects(art), (1, vec![]), "{place}");
             assert!(drawn_width(art) > alone + 10.0, "{place}");
+        }
+    }
+
+    /// Type that shows symbol `name` inline.
+    fn type_showing(doc: &mut vectorcraft_doc::Document, name: &str) -> vectorcraft_doc::Node {
+        use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+
+        let mut text = TextObject::point(craft_geom::Point::new(10.0, 40.0), "A", CharStyle::default());
+        text.runs.push(TextRun::inline(InlineArt::new(name), CharStyle::default()));
+        vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+    }
+
+    /// A document with the symbol "S", a group with Offset Path around an image that moves.
+    fn offset_group_in_a_symbol() -> vectorcraft_doc::Document {
+        use std::sync::Arc;
+
+        let (mut doc, turned) = turned_square();
+        let mut art = vectorcraft_doc::Node::group(doc.alloc_id(), vec![Arc::new(turned)]);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        doc
+    }
+
+    /// An inline graphic of a symbol with a group that reshapes an image that moves shows a symbol of its own,
+    /// whose image has the effect of the group at the size of the graphic. Two of one size share it, and the
+    /// type stays type.
+    #[test]
+    fn an_inline_graphic_applies_the_effects_of_groups_in_its_symbol_before_the_images() {
+        let mut doc = offset_group_in_a_symbol();
+        for _ in 0..2 {
+            let text = type_showing(&mut doc, "S");
+            doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+        }
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let out = super::effects::evaluating_before_raster(|| super::staged_document(&doc, &mut report)).unwrap();
+        let shown = |n: &vectorcraft_doc::Node| super::effects::inline_symbols(n).next().unwrap().to_string();
+        let members = out.layers[0].children().unwrap();
+        let names = [shown(&members[0]), shown(&members[1])];
+        assert_eq!(names[0], names[1]);
+        assert_ne!(names[0], "S");
+        assert_eq!(out.symbols.len(), 2);
+
+        // The graphic draws the images at the size of its line, where the effect adds its 5 pt on each side.
+        let NodeKind::Text(text) = &members[0].kind else { panic!("expected type") };
+        let graphic = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &out.inline_resolved(text)).inlines[0].xf;
+        let [plain, staged] = ["S", names[0].as_str()].map(|name| {
+            let mut art = vectorcraft_doc::Node::clone(&out.symbols.iter().find(|s| s.name == name).unwrap().art);
+            assert_eq!(images_and_effects(&art).0, 1, "{name:?}");
+            art.appearance.effects.clear();
+            out.inline_placement(name, text.xf * graphic).place(&mut art);
+            art
+        });
+        assert_eq!(images_and_effects(&staged), (1, vec![]));
+        assert!(drawn_width(&staged) > drawn_width(&plain) + 9.0, "{} and {}", drawn_width(&staged), drawn_width(&plain));
+
+        let flat = super::flatten_raster_effects(&doc).unwrap();
+        let written = shown(&flat.layers[0].children().unwrap()[0]);
+        assert_eq!(images_and_effects(&flat.symbols.iter().find(|s| s.name == written).unwrap().art), (1, vec![]));
+    }
+
+    /// Past the image limit, an inline graphic keeps showing its symbol, and the fallback is recorded.
+    #[test]
+    fn an_inline_graphic_past_the_image_limit_shows_its_symbol() {
+        let mut doc = offset_group_in_a_symbol();
+        let text = type_showing(&mut doc, "S");
+        for room in [0, 1] {
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.images = room;
+            let staged = super::staged(&mut doc.clone(), &text, &mut report);
+            assert_eq!(staged.is_some(), room > 0, "room for {room} images");
+            assert_eq!(report.checkpoint(), (0, 0, usize::from(room == 0)), "room for {room} images");
+        }
+    }
+
+    /// Each inline graphic takes a place from the limits, also when it shares its images. A repeat in which one
+    /// graphic does not fit leaves no symbols of its graphics behind, and has given their places back.
+    #[test]
+    fn inline_graphics_that_share_images_keep_to_the_limit_on_places() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, RepeatSpec};
+
+        for (room, in_repeat) in [(2, false), (1, false), (1, true)] {
+            let mut doc = offset_group_in_a_symbol();
+            let members = [(); 2].map(|()| Arc::new(type_showing(&mut doc, "S"))).to_vec();
+            let object = if in_repeat {
+                Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(members, 0.0, 0.0)))
+            } else {
+                Node::group(doc.alloc_id(), members)
+            };
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.placements = room;
+            let staged = super::staged(&mut doc, &object, &mut report);
+            let case = format!("room for {room} places, in a repeat: {in_repeat}");
+            assert_eq!(staged.is_some(), !in_repeat, "{case}");
+            assert_eq!(report.checkpoint().2, usize::from(room < 2), "{case}");
+            assert_eq!(doc.symbols.len(), if in_repeat { 1 } else { 2 }, "{case}");
+            assert_eq!(report.live_raster.placements, usize::from(in_repeat), "{case}");
+        }
+    }
+
+    /// Each use of a partially staged inline graphic records its own fallback.
+    #[test]
+    fn inline_graphics_with_a_staging_fallback_do_not_share_art() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, OpacityMask, Symbol};
+
+        let mut doc = offset_group_in_a_symbol();
+        let original = doc.symbols[0].art.clone();
+        let inner = Node::group(doc.alloc_id(), vec![original.clone(); 8]);
+        doc.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(inner) });
+        let mask = type_showing(&mut doc, "Inner");
+        let mut outer = Node::group(doc.alloc_id(), vec![original]);
+        outer.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+        doc.symbols[0].art = Arc::new(outer);
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+        report.live_left = 2 * doc.symbols[0].art.count_with_masks();
+        let names = [(); 2].map(|()| {
+            let text = type_showing(&mut doc, "S");
+            let staged = super::staged(&mut doc, &text, &mut report).unwrap();
+            super::effects::inline_symbols(&staged).next().unwrap().to_owned()
+        });
+        assert!(names.iter().all(|name| name != "S"));
+        assert_ne!(names[0], names[1]);
+        assert_eq!(report.checkpoint().2, 2);
+    }
+
+    /// Offset Path on type reshapes the image that moves in a symbol the type shows inline: it takes the live
+    /// art of the symbol, which is gone from the finished document.
+    #[test]
+    fn an_effect_on_type_takes_the_live_art_of_its_inline_graphics() {
+        use std::sync::Arc;
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+        let mut text = type_showing(&mut doc, "S");
+        text.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        doc.insert(Some(doc.layers[0].id), 0, text).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let out = super::effects::evaluating_before_raster(|| super::staged_document(&doc, &mut report)).unwrap();
+        let name = super::effects::inline_symbols(&out.layers[0].children().unwrap()[0]).next().unwrap();
+        assert!(report.symbols.is_live_art(name), "{name:?}");
+        let flat = super::flatten_raster_effects(&doc).unwrap();
+        assert_eq!(flat.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["S"]);
+    }
+
+    /// The opacity mask of an object in a symbol, in a symbol that the symbol shows, or in a repeat applies the
+    /// effects of a group in it to the art of the images that move there, the group's own member or that of a
+    /// symbol its member shows.
+    #[test]
+    fn a_group_in_the_mask_of_an_object_in_a_symbol_or_a_repeat_reshapes_the_images() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, OpacityMask, RepeatSpec, Symbol};
+
+        for (place, through) in [("symbol", false), ("symbol", true), ("two symbols", true), ("repeat", true)] {
+            let case = format!("in a {place}, through a symbol: {through}");
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(turned.clone()) });
+            let member = if through { instance_of(&mut doc, "Inner") } else { turned };
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+            group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+            let mut object = Node::path(doc.alloc_id(), square, Appearance::default_art());
+            object.extras_mut().mask = Some(Box::new(OpacityMask::new(group, true)));
+            if place == "repeat" {
+                object = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(object)], 0.0, 0.0)));
+            } else {
+                doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(object) });
+                object = instance_of(&mut doc, "S");
+                if place == "two symbols" {
+                    doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(object) });
+                    object = instance_of(&mut doc, "Outer");
+                }
+            }
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let out = super::effects::evaluating_before_raster(|| super::staged_document(&doc, &mut report)).unwrap();
+            let alone = drawn_width(&out.symbols[0].art);
+            let mut masks = vec![];
+            out.layers[0].walk(&mut |n| masks.extend(n.extras().mask.as_ref().map(|m| m.art.clone())));
+            assert!(!masks.is_empty(), "{case}");
+            for art in &masks {
+                assert_eq!(images_and_effects(art), (1, vec![]), "{case}");
+                assert!(drawn_width(art) > alone + 10.0, "{case}");
+            }
         }
     }
 

@@ -4812,6 +4812,20 @@ impl Document {
         }
     }
 
+    /// Copy the natural size of symbol `from` of this document to a transient resource name.
+    pub(crate) fn copy_own_symbol_size(&mut self, from: &str, to: &str) {
+        if let Some(size) = self.symbol_size_metadata(from).cloned() {
+            Arc::make_mut(&mut self.placed_reads.symbol_sizes).insert(to.to_owned(), size);
+        }
+    }
+
+    /// Drop the natural sizes copied to the transient resource names `dropped`.
+    pub(crate) fn drop_transient_symbol_sizes(&mut self, dropped: impl Fn(&str) -> bool) {
+        if self.placed_reads.symbol_sizes.keys().any(|name| dropped(name)) {
+            Arc::make_mut(&mut self.placed_reads.symbol_sizes).retain(|name, _| !dropped(name));
+        }
+    }
+
     /// Copy a symbol's natural size, kept inline size, and 9-slice guides to a transient resource name.
     pub fn copy_symbol_placement(&mut self, source: &Document, from: &str, to: &str) {
         self.copy_symbol_natural_size(source, from, to);

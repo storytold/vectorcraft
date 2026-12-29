@@ -37,6 +37,19 @@ pub(crate) fn holds_instances(art: &Node) -> bool {
         || art.children().into_iter().flatten().any(|c| holds_instances(c))
 }
 
+/// A name for a copy of symbol `symbol` that is not in `taken`, the names of the document's symbols, and is
+/// added to it.
+pub fn name_symbol_copy(symbol: &str, taken: &mut HashSet<String>) -> String {
+    let mut at = taken.len();
+    loop {
+        let name = format!("{symbol} {at}");
+        if taken.insert(name.clone()) {
+            return name;
+        }
+        at += 1;
+    }
+}
+
 /// How an inline graphic places its symbol's art ([`Document::inline_placement`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InlinePlacement {
@@ -57,6 +70,26 @@ impl InlinePlacement {
     /// Places `art`, a copy of the symbol's art in symbol space.
     pub fn place(self, art: &mut Node) {
         art.transform(self.xf, self.scaling());
+    }
+
+    /// Checks whether the placement can return art to symbol space.
+    pub fn can_take_back(self) -> bool {
+        self.reversed().is_some()
+    }
+
+    /// Takes `art`, which is where [`Self::place`] puts it, back to symbol space, so that placing it again
+    /// gives `art`. Returns `false` and leaves `art` alone when the placement cannot be reversed.
+    pub fn take_back(self, art: &mut Node) -> bool {
+        let Some(back) = self.reversed() else { return false };
+        back.place(art);
+        true
+    }
+
+    /// Returns the placement that takes the geometry and strokes back to symbol space, if it exists.
+    fn reversed(self) -> Option<Self> {
+        let xf = self.xf.inverse();
+        let stroke_scale = self.stroke_scale.recip();
+        (xf.is_finite() && stroke_scale.is_finite() && stroke_scale > 0.0).then_some(Self { xf, stroke_scale })
     }
 }
 
@@ -153,6 +186,28 @@ impl Document {
         if let Some(kept) = source.kept_inline_sizes.get(from) {
             Arc::make_mut(&mut self.kept_inline_sizes.0).insert(to.to_owned(), kept.clone());
         }
+    }
+
+    /// Add to this copy of a document for output a symbol named `name` with art `art` for inline graphics
+    /// that show symbol `from`. They keep the size and layout that graphics of `from` have here. The new
+    /// symbol has no 9-slice guides, which type does not use.
+    pub fn add_inline_symbol(&mut self, from: &str, name: &str, art: Node) {
+        if self.kept_inline_sizes.get(from).is_none() {
+            let source = self.clone();
+            self.keep_inline_sizes_of(&source);
+        }
+        if let Some(kept) = self.kept_inline_sizes.get(from).cloned() {
+            Arc::make_mut(&mut self.kept_inline_sizes.0).insert(name.to_owned(), kept);
+        }
+        self.copy_own_symbol_size(from, name);
+        self.symbols.push(Symbol { name: name.to_owned(), art: Arc::new(art), dynamic: false });
+    }
+
+    /// Removes the symbols that [`Self::add_inline_symbol`] added under the names `dropped`, with their sizes.
+    pub fn drop_inline_symbols(&mut self, dropped: impl Fn(&str) -> bool) {
+        self.symbols.retain(|s| !dropped(&s.name));
+        self.drop_kept_inline_sizes(&dropped);
+        self.drop_transient_symbol_sizes(&dropped);
     }
 
     /// Give the inline graphics of symbol `to`, whose art is a changed copy of symbol `from` of the
@@ -845,6 +900,53 @@ mod tests {
         CYCLE_CHECKS.set(0);
         assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
         assert_eq!(CYCLE_CHECKS.get(), 1);
+    }
+
+    /// Art that an inline graphic places goes back to symbol space with the box and stroke weight it had,
+    /// and a graphic that the type flattens leaves the art where it is.
+    #[test]
+    fn placed_inline_art_goes_back_to_symbol_space() {
+        let doc = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0));
+        let art = crate::Node::path(NodeId(900), square, crate::Appearance::default_art());
+        let weight = |n: &Node| n.appearance.stroke().unwrap().width;
+        let xf = Affine::translate((5.0, 7.0)) * craft_geom::rotate_deg(90.0) * Affine::scale(3.0);
+        for (xf, back) in [(xf, true), (Affine::scale_non_uniform(1.0, 0.0), false)] {
+            let placement = doc.inline_placement("S", xf);
+            assert_eq!(placement.can_take_back(), back);
+            let mut placed = art.clone();
+            placement.place(&mut placed);
+            let there = placed.clone();
+            assert_eq!(placement.take_back(&mut placed), back);
+            let want = if back { &art } else { &there };
+            let (got, expected) = (placed.geometric_bounds().unwrap(), want.geometric_bounds().unwrap());
+            assert!((got.x0 - expected.x0).abs() < 1e-9 && (got.y1 - expected.y1).abs() < 1e-9, "{got:?} for {expected:?}");
+            assert!((weight(&placed) - weight(want)).abs() < 1e-9);
+        }
+        let bad_weight = InlinePlacement { xf, stroke_scale: 0.0 };
+        assert!(!bad_weight.can_take_back());
+        assert!(!bad_weight.take_back(&mut art.clone()));
+    }
+
+    /// A symbol added for inline graphics gives them the room of the symbol they showed, whatever the size of
+    /// its own art, and its name is new.
+    #[test]
+    fn a_symbol_added_for_inline_graphics_keeps_their_size() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id, side| {
+            crate::Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), crate::Appearance::default_art())
+        };
+        for (name, side) in [("S", 10.0), ("S 2", 30.0)] {
+            doc.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(square(900, side)) });
+        }
+        let mut taken = doc.symbols.iter().map(|s| s.name.clone()).collect();
+        let name = name_symbol_copy("S", &mut taken);
+        assert_eq!((doc.symbols.iter().filter(|s| s.name == name).count(), taken.len()), (0, 3));
+
+        let before = doc.inline_art_bounds("S");
+        doc.add_inline_symbol("S", &name, square(901, 50.0));
+        assert_eq!(doc.inline_art_bounds(&name), before);
+        assert_ne!(doc.symbol_art_bounds(&name), before);
     }
 
     /// The check for symbols that show themselves reads every symbol, so type without inline graphics
