@@ -597,7 +597,7 @@ pub struct Renderer {
     moved_slices: PtrMap<frame::MovedSliceKey, frame::SliceKey>,
     /// What the image keys colour adjustments give their recoloured images name: the image
     /// recoloured and the adjustment, with its hash (see [`Self::adjusted_image`]).
-    adjusts: HashMap<String, (String, u64, vectorcraft_effects::ColorMap)>,
+    adjusts: HashMap<String, (String, u64, Arc<vectorcraft_effects::ColorMap>)>,
     /// Layer Options → Dim Images to, of the layer being drawn (screen views only): images show
     /// faded to this opacity over white.
     dim_images: Option<f32>,
@@ -676,6 +676,14 @@ pub struct Renderer {
     /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
     /// of an image: neighboring pieces can draw from different levels.
     kept_tiles: Vec<renderer::KeptTiles>,
+    /// The tiles read from the files of the mesh-warped images whose pieces are being drawn
+    /// ([`Self::read_warp_tiles`]).
+    warp_tiles: Vec<renderer::WarpTiles>,
+    /// The tiles made from the files of stacks' images ([`Self::stack_of`]), each with its stack's
+    /// address, held until the last image of the stack is drawn.
+    stack_tiles: Vec<(usize, Arc<Pixmap>)>,
+    /// The files of the stack drawn last in this frame.
+    stack_files: Option<renderer::FoundStack>,
     /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,

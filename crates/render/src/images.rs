@@ -213,7 +213,7 @@ pub fn physical_memory() -> Option<u64> {
 pub(crate) struct ImageKey {
     /// The encoded image's content ([`ImageBlob::content_key`] and length).
     pub content: Arc<str>,
-    /// Recoloured by the colour adjustment with this hash (see `Renderer::adjusted_image`).
+    /// Recolored by the chain of color adjustments with this hash (see `Renderer::adjusted_image`).
     pub adjust: Option<u64>,
     /// Greyscale (outline mode).
     pub grey: bool,
@@ -380,6 +380,11 @@ impl ImageStore {
             note_taken(key, &e.pm);
             e.pm.clone()
         })
+    }
+
+    /// Reports whether the store holds the pixels of `key` without marking them used.
+    pub(crate) fn contains(&self, key: &ImageKey) -> bool {
+        self.entries.contains_key(key)
     }
 
     /// Drop `key`'s pixels, as the budget drops the least recently used.
@@ -1030,43 +1035,82 @@ pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, 
     if w == 0 || h == 0 || x0.checked_add(w)? > u32::from(first.width()) || y0.checked_add(h)? > u32::from(first.height()) {
         return None;
     }
-    let (x0, y0, w, h) = (x0 as usize, y0 as usize, w as usize, h as usize);
+    let (x0, y0, row_len) = (x0 as usize, y0 as usize, w as usize);
     let stride = usize::from(first.width());
-    let (mut ow, mut oh) = (w, h);
-    for _ in 0..level {
-        (ow, oh) = (ow.div_ceil(2).max(1), oh.div_ceil(2).max(1));
+    let mut sums = StackSums::new(tints, level, (w, h));
+    for y in 0..h as usize {
+        sums.add_row(|at| images.get(at).and_then(|im| im.data().get((y0 + y) * stride + x0..(y0 + y) * stride + x0 + row_len)).unwrap_or_default());
     }
-    let side = 1usize << level.min(16);
-    let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
-    let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
-    let mut open = vec![1.0f64; w];
-    // Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
-    // One source row and one output row per image, plus an opaque image's fixed tint table.
-    let mut sums = vec![[0.0f64; 10]; ow * images.len()];
-    #[cfg(test)]
-    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
-    for oy in 0..oh {
-        sums.fill([0.0; 10]);
-        for y in oy * side..((oy + 1) * side).min(h) {
-            open.fill(1.0);
-            for (((im, tint), table), row_sums) in images.iter().zip(tints).zip(&tables).zip(sums.chunks_mut(ow.max(1))).rev() {
-                let row = im.data().get((y0 + y) * stride + x0..(y0 + y) * stride + x0 + w).unwrap_or_default();
-                for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
-                    let rgba = tint.rgba(*px, table.as_deref());
-                    let alpha = rgba[3] / 255.0;
-                    if let Some(s) = row_sums.get_mut(x >> level) {
-                        for (i, v) in rgba.into_iter().enumerate() {
-                            s[i] += v * *t;
-                            s[4 + i] += v;
-                        }
-                        s[8] += *t;
-                        s[9] += 1.0;
+    sums.finish()
+}
+
+/// The pixels of a stack's images at a mip level ([`stacked`]) while the rows of a rectangle of
+/// theirs are given from the top ([`Self::add_row`]).
+pub(crate) struct StackSums<'a> {
+    tints: &'a [Tint],
+    tables: Vec<Option<Box<[[f32; 3]; 256]>>>,
+    level: u8,
+    /// The rectangle's height, and the rows given.
+    rows: (u32, u32),
+    /// The size of the result.
+    size: (usize, usize),
+    /// How much of each pixel of a row the images above leave uncovered.
+    open: Vec<f64>,
+    /// Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
+    /// One output row per image.
+    sums: Vec<[f64; 10]>,
+    out: Vec<Vec<PremulRgba8>>,
+}
+
+impl<'a> StackSums<'a> {
+    /// For a rectangle of `w` × `h` pixels of one image for each of `tints`, bottom first.
+    pub(crate) fn new(tints: &'a [Tint], level: u8, (w, h): (u32, u32)) -> Self {
+        let side = 1u32 << level.min(16);
+        let size = (w.div_ceil(side) as usize, h.div_ceil(side) as usize);
+        let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
+        let (open, sums) = (vec![1.0f64; w as usize], vec![[0.0f64; 10]; size.0 * tints.len()]);
+        #[cfg(test)]
+        STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
+        let out = tints.iter().map(|_| Vec::with_capacity(size.0 * size.1)).collect();
+        Self { tints, tables, level, rows: (h, 0), size, open, sums, out }
+    }
+
+    /// The bytes that [`Self::new`] takes for `images` images, the result included.
+    pub(crate) fn bytes(images: u64, level: u8, (w, h): (u32, u32)) -> u64 {
+        let side = 1u32 << level.min(16);
+        let (across, down) = (u64::from(w.div_ceil(side)), u64::from(h.div_ceil(side)));
+        let per_image = across * down * 4 + across * std::mem::size_of::<[f64; 10]>() as u64 + std::mem::size_of::<[[f32; 3]; 256]>() as u64;
+        images.saturating_mul(per_image).saturating_add(u64::from(w) * 8)
+    }
+
+    /// Add the rectangle's next row: `row` gives that of each image, by its place in the stack.
+    pub(crate) fn add_row<'p>(&mut self, row: impl Fn(usize) -> &'p [PremulRgba8]) {
+        self.open.fill(1.0);
+        let across = self.size.0.max(1);
+        for (at, ((tint, table), row_sums)) in self.tints.iter().zip(&self.tables).zip(self.sums.chunks_mut(across)).enumerate().rev() {
+            for (x, (px, t)) in row(at).iter().zip(self.open.iter_mut()).enumerate() {
+                let rgba = tint.rgba(*px, table.as_deref());
+                let alpha = rgba[3] / 255.0;
+                if let Some(s) = row_sums.get_mut(x >> self.level) {
+                    for (i, v) in rgba.into_iter().enumerate() {
+                        s[i] += v * *t;
+                        s[4 + i] += v;
                     }
-                    *t *= 1.0 - alpha;
+                    s[8] += *t;
+                    s[9] += 1.0;
                 }
+                *t *= 1.0 - alpha;
             }
         }
-        for (pixels, row_sums) in out.iter_mut().zip(sums.chunks(ow.max(1))) {
+        self.rows.1 += 1;
+        if self.rows.1 == self.rows.0 || self.rows.1.is_multiple_of(1 << self.level.min(16)) {
+            self.end_row();
+        }
+    }
+
+    /// Finish a row of the result.
+    fn end_row(&mut self) {
+        for (pixels, row_sums) in self.out.iter_mut().zip(self.sums.chunks(self.size.0.max(1))) {
             pixels.extend(row_sums.iter().map(|s| {
                 let channel = |i: usize| {
                     let v = if s[8] > 1e-9 { s[i] / s[8] } else { s[4 + i] / s[9].max(1.0) };
@@ -1075,9 +1119,17 @@ pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, 
                 PremulRgba8 { r: channel(0), g: channel(1), b: channel(2), a: channel(3) }
             }));
         }
+        self.sums.fill([0.0; 10]);
     }
-    let (ow, oh) = (u16::try_from(ow).ok()?, u16::try_from(oh).ok()?);
-    Some(out.into_iter().map(|data| Pixmap::from_parts(data, ow, oh)).collect())
+
+    /// The pixels of each image, bottom first, once every row was given.
+    pub(crate) fn finish(self) -> Option<Vec<Pixmap>> {
+        if self.rows.0 != self.rows.1 {
+            return None;
+        }
+        let (w, h) = (u16::try_from(self.size.0).ok()?, u16::try_from(self.size.1).ok()?);
+        Some(self.out.into_iter().map(|data| Pixmap::from_parts(data, w, h)).collect())
+    }
 }
 
 /// Whether an image drawn with `m` (image pixels → device pixels) is magnified: each of its

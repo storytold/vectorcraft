@@ -29,7 +29,7 @@ pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_
 
 mod clipped_art;
 mod images;
-pub(crate) use images::{KeptTiles, image_tint};
+pub(crate) use images::{FoundStack, KeptTiles, WarpTiles, image_tint};
 mod nodes;
 pub(crate) use nodes::geom_key;
 #[cfg(test)]
@@ -296,6 +296,9 @@ impl Renderer {
             stacked: None,
             piece_clip: None,
             kept_tiles: Vec::new(),
+            warp_tiles: Vec::new(),
+            stack_tiles: Vec::new(),
+            stack_files: None,
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
@@ -769,6 +772,9 @@ impl Renderer {
         self.masks_retried = 0;
         self.placed_frame = None;
         self.kept_tiles.clear();
+        self.warp_tiles.clear();
+        self.stack_tiles.clear();
+        self.stack_files = None;
         self.stack_work = self.stack_spent;
         // Swept here because a frame can be started and never ended.
         self.sweep_blends();
@@ -833,6 +839,8 @@ impl Renderer {
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         self.kept_tiles.clear();
+        self.stack_tiles.clear();
+        self.stack_files = None;
         self.frame_placed_composite_proof = None;
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);

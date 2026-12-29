@@ -119,6 +119,12 @@ fn pixel_step(f: &Frame) -> Option<(usize, f64)> {
     Some(((step + 256.0) as usize, (-step / 4.0).exp2()))
 }
 
+/// The furthest that [`Renderer::widened_piece`] makes a piece of a mesh-warped image reach past its
+/// triangle in frame `f`, in points.
+pub(crate) fn warp_run_spread(f: &Frame) -> f64 {
+    pixel_step(f).map_or(0.0, |(_, pixel)| SPREAD * pixel)
+}
+
 /// Is piece `c` of a mesh-warped image nothing but its image painted into its triangle, by a clip
 /// group or by a white opacity mask, at full opacity in Normal mode?
 pub(crate) fn painted_straight(c: &Node) -> bool {
