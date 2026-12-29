@@ -146,9 +146,9 @@ fn other_selections_show_no_shape_fields() {
     assert!(panel.shows_role("Points", Role::SPIN_BUTTON));
     for ids in [&[][..], &[path], &[star, rectangle], &[star, path]] {
         select(&mut panel, ids);
-        assert_eq!(text(&panel, "Points"), None, "{ids:?}");
-        assert_eq!(text(&panel, "Radius"), None, "{ids:?}");
-        assert_eq!(text(&panel, "Start"), None, "{ids:?}");
+        for name in ["Points", "Radius", "Start"] {
+            assert!(!panel.shows_role(name, Role::SPIN_BUTTON), "{name} {ids:?}");
+        }
     }
 }
 
