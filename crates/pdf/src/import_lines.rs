@@ -413,6 +413,13 @@ fn stroke_replaces_fill(below: &LineFacts, above: &LineFacts) -> bool {
         || (above.knockout_object.is_some() && above.knockout_object == below.knockout_object)
 }
 
+/// Does the line `below` take the stroke of the line `above`, drawn right after it, as its own
+/// ([`join_fills_and_strokes`])?
+pub(crate) fn takes_stroke(below: &Node, above: &Node, lines: &HashMap<NodeId, LineFacts>) -> bool {
+    let Some((under, over)) = lines.get(&below.id).zip(lines.get(&above.id)).filter(|(_, over)| !over.leaning_pen) else { return false };
+    stroked_only(above).is_some_and(|stroke| filled_and_stroked(below, above, &stroke, stroke_replaces_fill(under, over)).is_some())
+}
+
 /// Does type `t` draw glyphs that are images or layers of their own, whatever their characters'
 /// paint?
 fn has_color_glyphs(t: &TextObject) -> bool {
