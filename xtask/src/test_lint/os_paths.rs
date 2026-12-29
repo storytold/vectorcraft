@@ -1054,7 +1054,7 @@ fn path_parameter_type(ty: &[u8]) -> bool {
 }
 
 /// Whether the `(` opens a group rather than a call or macro argument list.
-fn grouping_paren(m: &[u8], open: usize) -> bool {
+pub(super) fn grouping_paren(m: &[u8], open: usize) -> bool {
     let head = m[..open].trim_ascii_end();
     let word = head.len() - head.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
     matches!(&head[word..], b"return" | b"break" | b"if" | b"while" | b"match" | b"yield")
