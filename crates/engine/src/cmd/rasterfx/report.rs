@@ -12,8 +12,18 @@ use super::placed_rasters::PlacedRasters;
 use super::{BlendLosses, ShadowCache, Stored, Which};
 use crate::cmd::fonts::SharedArt;
 
+/// The warning for [`FlattenReport::unsized_symbols`].
+pub(crate) const UNSIZED_SYMBOLS: &str =
+    "the document has too many different sizes of symbols with raster effects: some of the effects are scaled with their instances";
+
 pub(super) struct FlattenReport {
     pub which: Which,
+    /// Whether the writer clips art to the cells of 9-slice guides it crosses. One that can't places
+    /// it in the cell of its center.
+    pub clips: bool,
+    /// Whether images in the art of a symbol are made at the size of the symbol's art, for lack of
+    /// room for art at the size of every instance.
+    pub unsized_symbols: bool,
     /// Whether the objects being walked are elements of a knockout group.
     pub knocked_out: bool,
     pub stored: Stored,
@@ -40,6 +50,8 @@ pub(super) struct FlattenReport {
     /// The group that holds the art has this id, and the objects in it have the ids of the file, which can
     /// be the same id. With `true` the group itself is looked at, and with `false` an object in it.
     baked_file: Option<(NodeId, bool)>,
+    /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
+    pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
     pub staging: bool,
     /// The symbol or pattern whose art is being looked at.
@@ -235,6 +247,8 @@ impl FlattenReport {
         }
         Self {
             which,
+            clips: true,
+            unsized_symbols: false,
             knocked_out: false,
             // SVG has no CMYK images.
             stored: Stored { inks: which == Which::All, ..Default::default() },
@@ -248,6 +262,7 @@ impl FlattenReport {
             own_definitions: symbols.chain(patterns).collect(),
             placed_files,
             baked_file: None,
+            sized_from: Default::default(),
             staging: false,
             definition: None,
             instance: None,
@@ -374,10 +389,15 @@ impl FlattenReport {
     }
 
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
-    /// [`Self::in_shared_art`] does.
+    /// [`Self::in_shared_art`] does. An image that staging makes for a symbol of `sized_from` counts for
+    /// the document's own symbol.
     pub fn in_definition<T>(&mut self, pattern: bool, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
-        let key = (pattern, name.to_owned());
-        let definition = Definition { staged: self.staging, own: self.own_definitions.contains(&key), key };
+        // Art made for a size keeps the ids of the objects in its source.
+        let source = if pattern { None } else { self.sized_from.get(name) };
+        let source = (pattern, source.map_or_else(|| name.to_owned(), String::clone));
+        let own = self.own_definitions.contains(&source);
+        let key = if self.staging { source } else { (pattern, name.to_owned()) };
+        let definition = Definition { staged: self.staging, own, key };
         self.in_shared_art(name, Some(definition), make)
     }
 
@@ -623,6 +643,7 @@ impl FlattenReport {
                 lowest.push(reduction);
             }
         }
+        let unsized_symbols = self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned());
         lowest
             .into_iter()
             .map(|r| {
@@ -634,6 +655,7 @@ impl FlattenReport {
                 let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
             })
+            .chain(unsized_symbols)
             .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
             .collect()
     }
