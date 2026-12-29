@@ -1,6 +1,6 @@
 //! Targa layouts and alpha.
 
-use super::load::raster_image;
+use super::load::{raster_image, tiff_profile};
 
 /// A Targa header: no image id or color map, image type `kind`, `w` × `h` pixels of `depth` bits,
 /// image descriptor `descriptor`.
@@ -22,6 +22,45 @@ fn an_image_is_opened_within_the_current_limit() {
     assert_eq!(open(2 << 20), Ok((600, 600)));
     let refused = "an image of 600 × 600 pixels is too large to draw: it needs 2 MB of memory, and one image can use up to 1 MB";
     assert_eq!(open(1 << 20), Err(refused.into()));
+}
+
+/// The first page of a classic TIFF uses the file's ICC profile if present and returns `None` if it
+/// is missing. A BigTIFF, a later page, or an unreadable first directory uses the decoder's profile.
+#[test]
+fn a_tiffs_profile_is_the_files_own_only_for_the_first_page_of_a_classic_tiff() {
+    use tiff::encoder::{TiffEncoder, TiffKind, colortype::RGB8};
+    use tiff::tags::Tag;
+    /// Writes an image of one pixel for each NewSubfileType in `kinds`, all with one profile.
+    fn write<K: TiffKind>(mut enc: TiffEncoder<&mut std::io::Cursor<Vec<u8>>, K>, kinds: &[u32]) {
+        for &kind in kinds {
+            let mut image = enc.new_image::<RGB8>(1, 1).unwrap();
+            image.encoder().write_tag(Tag::NewSubfileType, kind).unwrap();
+            image.encoder().write_tag(Tag::IccProfile, &[5u8; 9][..]).unwrap();
+            image.write_data(&[1, 2, 3]).unwrap();
+        }
+    }
+    let file = |big: bool, kinds: &[u32]| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        if big {
+            write(TiffEncoder::new_big(&mut file).unwrap(), kinds)
+        } else {
+            write(TiffEncoder::new(&mut file).unwrap(), kinds)
+        }
+        file.into_inner()
+    };
+    let decoded = Some(vec![7u8; 3]);
+    let profile = |bytes: &[u8]| tiff_profile(bytes, decoded.clone());
+    assert_eq!(profile(&file(false, &[0, 0])), Some(vec![5; 9]), "the first page");
+    let big_endian_without_profile = [
+        0x4d, 0x4d, 0, 42, 0, 0, 0, 8, // Classic TIFF header and first directory offset.
+        0, 1, // One directory entry.
+        1, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 1, // ImageWidth, LONG, one value of 1.
+        0, 0, 0, 0, // No next directory.
+    ];
+    assert_eq!(profile(&big_endian_without_profile), None, "the first page of a big-endian classic TIFF without a profile");
+    assert_eq!(profile(&file(false, &[1, 0])), decoded, "a later page");
+    assert_eq!(profile(&file(true, &[0])), decoded, "a BigTIFF");
+    assert_eq!(profile(b"II*\0\x08\0\0\0"), decoded, "no directory");
 }
 
 /// A 64 × 64 RGB TIFF at 300 pixels per inch, with an ICC profile and optional layer data.
