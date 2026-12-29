@@ -310,26 +310,16 @@ mod tests {
         assert!(!option_enabled(info, &fields(&app), "stroke"), "Stroke can't reach the art with Object off");
     }
 
-    /// Fill for the gradient fill of a compound shape with a stroke is enabled only while Stroke is on,
-    /// since Stroke makes the shape a path.
+    /// Fill for a gradient fill that only a compound shape with a stroke has is enabled only while Stroke
+    /// is on, since Stroke makes the shape a path.
     #[test]
     fn fill_for_a_stroked_compound_shape_needs_stroke() {
-        let mut app = app();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("path.create", json!({"d": "M20 20H120V80H20Z"})).unwrap();
-        app.run("path.create", json!({"d": "M60 40H160V100H60Z"})).unwrap();
-        app.run("select.all", json!({})).unwrap();
-        app.run("object.compoundShape.make", json!({"mode": "add"})).unwrap();
-        app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
-        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
-        app.run("ui.expandDialog", json!({})).unwrap();
-        let info = ExpandInfo::read(&mut app).unwrap();
-        assert!(option_enabled(info, &fields(&app), "fill") && gradient_to_enabled(info, &fields(&app)));
-        set(&app, "stroke", json!(false)).unwrap();
-        assert!(!option_enabled(info, &fields(&app), "fill") && !gradient_to_enabled(info, &fields(&app)));
-        assert!(app.session.execute("object.expand", &json!({"stroke": false})).is_err(), "Fill alone has nothing to expand");
-        app.session.execute("object.expand", &json!({})).unwrap();
-        assert_eq!(app.session.execute("object.expand.info", &json!({})).unwrap()["gradient"], false, "with Stroke on it is expanded");
+        let info = ExpandInfo { fill: true, stroke: true, gradient: true, fill_stroked: true, gradient_stroked: true, ..Default::default() };
+        let mut fields = DialogFields::new();
+        assert!(option_enabled(info, &fields, "fill") && gradient_to_enabled(info, &fields));
+        fields.set("stroke", false);
+        assert!(!option_enabled(info, &fields, "fill") && !gradient_to_enabled(info, &fields));
+        assert!(option_enabled(info, &fields, "stroke"));
     }
 
     /// A line with a stroke and a Zig Zag effect is selected (#3089).

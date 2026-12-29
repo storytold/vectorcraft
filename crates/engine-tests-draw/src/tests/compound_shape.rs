@@ -839,3 +839,26 @@ fn a_compound_shape_without_a_stroke_keeps_its_members() {
     assert_eq!(run(&mut s, "object.expand.info", json!({}))["stroke"], false);
     assert!(s.execute("object.path.outlineStroke", &json!({})).is_err());
 }
+
+/// Fill reaches the gradient fill of a compound shape with a stroke only with Stroke on, and
+/// `object.expand.info` says so unless something else has a gradient too.
+#[test]
+fn the_fill_of_a_stroked_compound_shape_expands_with_its_stroke() {
+    let (mut s, _, _) = two_squares();
+    let shape = make(&mut s, "add");
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear"}}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["strokeArt"], json!({"fill": true, "gradient": true}));
+    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "Fill alone has nothing to expand");
+    let other = square(&mut s, 200.0, "#00ff00");
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear"}}));
+    run(&mut s, "select.set", json!({"ids": [shape.0, other.0]}));
+    assert!(run(&mut s, "object.expand.info", json!({}))["strokeArt"].is_null());
+    run(&mut s, "select.set", json!({"ids": [shape.0]}));
+    let before = picture(&s);
+    run(&mut s, "object.expand", json!({}));
+    let after = picture(&s);
+    let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+    assert!(off < 40, "{off} values differ");
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["gradient"], false, "it is expanded");
+}
