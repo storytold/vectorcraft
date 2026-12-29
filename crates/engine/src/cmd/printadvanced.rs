@@ -832,7 +832,7 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(pieces) = group.children_mut()
             && let [frame, text] = pieces.as_mut_slice()
         {
-            rows.apply_to_art(self.doc, Arc::make_mut(frame));
+            rows.apply_to_art(Some(self.doc), Arc::make_mut(frame));
             // The characters are at the drawing level of the type.
             self.outline(text, OutlineDepth { remaining: depth.remaining + 1, clip_groups: None, ..depth }, inline_depth, rows)?;
         }
