@@ -16601,7 +16601,8 @@ With `ids`, as with a selection, Join takes every open subpath of each path: `pa
 one path to one another, the nearest ends first, and closes the path when it has a single open subpath. A single join can
 include up to 20,000 open subpaths. `ends` needs exactly two subpaths to join: the two that `subpaths` names, or the only
 two open ones. `subpaths: [i, j]` needs `ids`, and without them is an error. It joins only those two, both of one path or one of each of two paths, and `path.join {ids: [a], subpaths: [i, i]}` closes one subpath.
-Every path in `ids` must have an open subpath, while Join with a selection skips closed paths.
+Every path in the `ids` of `path.join` and `path.averageJoin` must have an open subpath and be listed once, while both
+skip the closed paths of a selection.
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
 the IDs of the paths themselves.
 Join and Average & Join (`path.averageJoin`) keep the first of the open paths they join, with its ID and appearance. When one of the others is

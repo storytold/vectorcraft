@@ -786,6 +786,39 @@ fn one_point_brush_continuations_update_compound_path_selection() {
     }
 }
 
+/// Average & Join refuses `ids` that list an open path with a closed one, with a compound path that has no
+/// open member, or with itself, and changes nothing; it closes the open path when that is listed alone,
+/// or selected with the closed one.
+#[test]
+fn average_join_refuses_ids_with_a_closed_or_repeated_path() {
+    let mut s = session();
+    let a = open_path(&mut s, "M300 300 L340 300 L340 340 Z");
+    let b = open_path(&mut s, "M400 300 L440 300 L440 340 Z");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let closed_compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let empty_compound = id_of(&s.execute("object.newGroup", &json!({"compound": true})).unwrap());
+    let closed = open_path(&mut s, "M200 200 L240 200 L240 240 Z");
+    let open = open_path(&mut s, "M0 0 L50 100 L100 10");
+    let average_join = |s: &mut Session, ids: &[NodeId]| {
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        s.execute("path.averageJoin", &json!({"to": "corner", "ids": ids}))
+    };
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    for ids in [[closed, open], [open, closed], [closed_compound, open], [empty_compound, open], [open, open]] {
+        assert!(average_join(&mut s, &ids).is_err(), "{ids:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{ids:?}: nothing changed");
+        assert_eq!(undo_len(&s), undo, "{ids:?}: no undo step");
+    }
+
+    let joined = (vec![Point::new(50.0, 5.0), Point::new(50.0, 100.0)], true);
+    average_join(&mut s, &[open]).unwrap();
+    assert_eq!(anchors(&s, open), joined);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [closed.0, open.0]})).unwrap();
+    s.execute("path.averageJoin", &json!({"to": "corner"})).unwrap();
+    assert_eq!(anchors(&s, open), joined);
+}
+
 /// `extend` and `connect` of `path.freehand` take the open subpath that `subpath` names; an index that names
 /// none is an error, and nothing changes.
 #[test]
