@@ -52,7 +52,7 @@ fn metafile(format: &'static vectorcraft_engine_base::Format, bytes: &[u8]) -> s
     let mut doc = read.doc;
     let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
     let layers = std::mem::take(&mut doc.layers);
-    let (nodes, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
+    let (nodes, _, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
     let copy = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
     Ok(Metafile { src: Box::new(doc), nodes, frame, copy, warnings: read.warnings })
 }

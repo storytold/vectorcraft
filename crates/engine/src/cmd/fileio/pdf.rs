@@ -656,11 +656,15 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
 /// thousandth of a point for rounding.
 const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
 
-/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]?
+/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]? Also true, without
+/// measuring, when the copies in the clipping paths do not fit in the limit on generated objects.
 ///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
 pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
+    if vectorcraft_render::effects::clip_copies_pass_limit(doc, &doc.layers) {
+        return true;
+    }
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();

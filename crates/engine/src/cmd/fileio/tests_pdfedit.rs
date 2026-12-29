@@ -115,6 +115,28 @@ fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
     assert_eq!(s.doc().unwrap().doc.art_bounds(), Some(artwork));
 }
 
+/// Copies over the limit require an editing copy even when the art fits on the page.
+#[test]
+fn copied_clipping_paths_past_the_limit_keep_the_editing_copy() {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::live::with_max_generated;
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let shape = shapes::rectangle(Rect::new(20.0, 20.0, 10.0, 10.0));
+    let mut clip = Node::path(doc.alloc_id(), shape.clone(), Appearance::default());
+    clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": 2}), visible: true });
+    let member = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+    group.set_clips(true);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+    let _limit = crate::cmd::place::GENERATED_LIMIT_TEST.lock().unwrap();
+    let pasteboard = |limit| with_max_generated(limit, || pdf::has_pasteboard_art(&doc));
+    assert_eq!((pasteboard(3), pasteboard(2)), (false, true));
+}
+
 #[test]
 fn an_editable_pdf_keeps_art_a_layer_effect_moves_to_the_pasteboard() {
     let mut s = Session::new();

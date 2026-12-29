@@ -301,7 +301,10 @@ fn loaded_art(
     let layers = std::mem::take(&mut l.doc.layers);
     let drawn = l.doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
-    let (nodes, bounds) = super::on_artboard(&symbols, &layers, board, !bounding);
+    let (nodes, bounds, approximated) = super::on_artboard(&symbols, &layers, board, !bounding);
+    if approximated {
+        l.warnings.push(super::OPENED_CLIP_BOUNDS.into());
+    }
     let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };

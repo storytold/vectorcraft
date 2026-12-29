@@ -23,6 +23,10 @@ mod left_clips;
 mod made;
 pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
+pub use left_clips::{
+    clip_copies_pass_limit, clip_without_copies, clips_without_copies, layers_without_clip_copies, measured_layers_without_clip_copies,
+    measured_without_clip_copies,
+};
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -1682,6 +1686,11 @@ impl WrittenLayers {
 /// outside it.
 fn left_out(n: &Node) -> Option<bool> {
     PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get().leave_out(n)))
+}
+
+/// What the export writes of the top-level layer that baking is in. `None` in a bake that places no symbols.
+fn written_layers() -> Option<WrittenLayers> {
+    PLACING.with_borrow(|p| p.as_ref().map(|p| p.layers.get()))
 }
 
 /// Does the export leave `n` and everything in it out ([`left_out`])? A hidden object in a blend does
@@ -5238,6 +5247,22 @@ fn bake_all(
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
+    // Before anything is baked, as the art of a file is taken in by what is baked around it. A caller that
+    // takes the files' art itself draws none from here.
+    if (files.is_some() || written.is_some())
+        && let Cow::Owned(d) = &mut placed
+    {
+        let past = left_clips::files_pass_limit(d, files.unwrap_or_default(), &enter_layer);
+        if let Some(first) = d.layers.first() {
+            enter_layer(first);
+        }
+        if past {
+            left_clips::drop_file_clip_copies(d);
+            crate::note_incomplete_effect();
+            note_left_out();
+            count_left_out_art();
+        }
+    }
     // A document without placed files is borrowed here.
     let mut files = match &placed {
         Cow::Owned(d) => files.map(|masks| PlacedFiles::of(d, masks)),

@@ -23,8 +23,8 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, FillLayer, Node, NodeKind, PatternDef, RepeatKind, RepeatSpec,
-    StrokeLayer, Symbol,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, FillLayer, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PatternDef,
+    PlacedDocument, PlacementOptions, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
@@ -171,12 +171,18 @@ fn copies_of_copies_are_written_within_the_limit() {
     check(copies_of_copies, &["eps"]);
 }
 
-/// An export that leaves the copies of clipping paths out does not make them again for the regions. The
-/// formats named here first measure what each clip group shows, with the effects of its clipping path,
-/// and the editing data of `ai` holds the region with them too. No limit counts either.
+/// An export that leaves the copies of clipping paths out does not make them again for the regions, nor
+/// to measure what each clip group shows.
 #[test]
 fn copied_clipping_paths_are_written_within_the_limit() {
-    check(copied_clips, &["vectorcraft", "svg", "pdf", "ai", "eps", "emf", "wmf", "hpgl", "cmx", "pict", "document.save"]);
+    check(copied_clips, &[]);
+}
+
+/// The same holds for the clipping paths in the art of a linked file, which the document places twice.
+/// Flattening, also before EPS export, makes their copies, which are not counted.
+#[test]
+fn copied_clipping_paths_of_a_linked_file_are_written_within_the_limit() {
+    check(linked_copied_clips, &["eps", "object.flattenTransparency"]);
 }
 
 /// EPS export draws the copies when it flattens them, which takes memory that no limit counts.
@@ -446,6 +452,30 @@ fn copied_clips(copies: usize) -> Document {
         };
         let groups = (0..64).map(|_| clipped(d)).collect();
         group(d, groups)
+    })
+}
+
+/// Two placements of a linked file whose art is that of [`copied_clips`].
+fn linked_copied_clips(copies: usize) -> Document {
+    let file = fileio::encode(&copied_clips(copies), "vectorcraft", &json!({"preview": false})).unwrap();
+    let placed = PlacedDocument {
+        link: LinkInfo { page: Some(1), ..LinkInfo::new("clips.vectorcraft") },
+        key: format!("clips-{copies}"),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 200.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: PlacementOptions::default(),
+    };
+    let blob = ImageBlob::new("application/json", file);
+    holding(|d| {
+        d.images.insert(placed.key.clone(), blob);
+        let twice = [0.0, 20.0].map(|x| {
+            let placed = PlacedDocument { xf: Affine::translate((x, 0.0)), ..placed.clone() };
+            node(d, NodeKind::PlacedDocument(Box::new(placed)))
+        });
+        group(d, twice.into())
     })
 }
 

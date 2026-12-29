@@ -8554,6 +8554,246 @@ fn a_bake_with_its_own_allowance_counts_added_objects_apart() {
     assert_eq!((inside, restored), (made::Counts::default(), around));
 }
 
+/// A clip group whose clipping path is a square with `copies` copies, each 1 pt to the right.
+fn clipped_by_copies(copies: usize) -> Node {
+    let mut n = Node::group(NodeId(700), vec![Arc::new(copied_square(701, copies)), Arc::new(copied_square(702, 0))]);
+    n.set_clips(true);
+    n
+}
+
+/// The box of the region that clip group `n` clips to.
+fn clipped_region(n: &Node) -> Rect {
+    crate::clip_outline(n.clipping_path().unwrap()).unwrap().0.bounding_box()
+}
+
+/// The clipping paths in the art of a placed file count toward the object limit wherever an export places
+/// the file, and lose their copies when those do not fit.
+#[test]
+fn clipping_paths_of_placed_files_keep_to_the_limit() {
+    let mut d = doc_with(Node::group(NodeId(600), vec![]));
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let first = placed_in(&mut d, "copied-clips", 710, Affine::IDENTITY, file);
+    let second = Node { id: NodeId(711), ..first.clone() };
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, first).unwrap();
+    d.insert(Some(layer), 2, second).unwrap();
+
+    // The square and its copies are 16 objects at each place.
+    for (limit, width, lost) in [(32, 25.0, 0), (31, 10.0, 1)] {
+        let (out, left_out, _) = baked_within(&d, limit);
+        let art = out.placed_file_art("copied-clips").unwrap();
+        assert_eq!((clipped_region(&art.children().unwrap()[0]).width(), left_out), (width, lost), "limit {limit}");
+    }
+}
+
+/// Only the places where an export draws a placed file count: not a hidden one or a pattern that nothing
+/// uses, but each inline graphic that shows it.
+#[test]
+fn clipping_paths_of_placed_files_count_where_they_are_drawn() {
+    let layers = WrittenLayers { hidden: false, hidden_objects: false, ..ALL };
+    let region = |d: &Document, limit| {
+        let before = made::LIMIT.replace(limit);
+        let out = bake(d, Some((true, u64::MAX, layers))).unwrap();
+        made::LIMIT.set(before);
+        clipped_region(&out.placed_file_art("clips-by-place").unwrap().children().unwrap()[0]).width()
+    };
+    let placed = |d: &mut Document, id| {
+        let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+        placed_in(d, "clips-by-place", id, Affine::IDENTITY, file)
+    };
+    let mut d = doc_with(Node::group(NodeId(600), vec![]));
+    let layer = d.layers[0].id;
+    let shown = placed(&mut d, 710);
+    d.insert(Some(layer), 1, shown.clone()).unwrap();
+    d.insert(Some(layer), 2, Node { id: NodeId(711), visible: false, ..shown.clone() }).unwrap();
+    d.insert(Some(layer), 3, Node { id: NodeId(715), opacity: 0.0, ..shown.clone() }).unwrap();
+    let tile = Node { id: NodeId(712), ..shown.clone() };
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Unused", vec![Arc::new(tile)]));
+    assert_eq!((region(&d, 16), region(&d, 15)), (25.0, 10.0));
+
+    add_symbol(&mut d, "Shown", Node { id: NodeId(713), ..shown });
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+    let inline = vectorcraft_doc::InlineArt::new("Shown");
+    text.runs = vec![vectorcraft_doc::TextRun::inline(inline, vectorcraft_doc::CharStyle::default()); 2];
+    d.insert(Some(layer), 3, Node::new(NodeId(714), NodeKind::Text(Box::new(text)))).unwrap();
+    assert_eq!((region(&d, 48), region(&d, 47)), (25.0, 10.0));
+}
+
+/// The clipping paths of a file that is not mounted are found in the symbols of the file.
+#[test]
+fn clipping_paths_in_the_symbols_of_a_placed_file_count() {
+    let mut file = Document::new(100.0, 100.0);
+    add_symbol(&mut file, "Clipped in the file", clipped_by_copies(15));
+    let mut d = doc_with(Node::group(NodeId(600), vec![]));
+    let placed = placed_in(&mut d, "clips-in-symbols", 710, Affine::IDENTITY, (file, instance(720, "Clipped in the file", Affine::IDENTITY)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, placed).unwrap();
+    assert!(!clip_copies_over(&d, 16));
+    assert!(clip_copies_over(&d, 15));
+}
+
+fn clip_copies_over(d: &Document, limit: usize) -> bool {
+    let before = made::LIMIT.replace(limit);
+    let over = clip_copies_pass_limit(d, &d.layers);
+    made::LIMIT.set(before);
+    over
+}
+
+/// The clipping paths in the tiles of a pattern count once, in a placed file too, and each fill of a
+/// clipping path makes copies of its own.
+#[test]
+fn clipping_paths_in_patterns_and_the_copies_of_each_fill_count() {
+    let mut file = Document::new(100.0, 100.0);
+    file.patterns.push(vectorcraft_doc::PatternDef::new("Clipped tile", vec![Arc::new(clipped_by_copies(15))]));
+    file.patterns.push(vectorcraft_doc::PatternDef::new("Outer tile", vec![Arc::new(patterned(723, "Clipped tile"))]));
+    let art = Node::group(NodeId(720), vec![Arc::new(patterned(721, "Outer tile")), Arc::new(patterned(722, "Outer tile"))]);
+    let mut d = doc_with(Node::group(NodeId(600), vec![]));
+    let placed = placed_in(&mut d, "clips-in-patterns", 710, Affine::IDENTITY, (file, art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, placed.clone()).unwrap();
+    assert!(!clip_copies_over(&d, 16));
+    d.insert(Some(layer), 2, Node { id: NodeId(711), ..placed }).unwrap();
+    assert!(!clip_copies_over(&d, 32));
+    assert!(clip_copies_over(&d, 31));
+
+    let mut twice = clipped_by_copies(15);
+    let clip = Arc::make_mut(&mut twice.children_mut().unwrap()[0]);
+    clip.appearance.items.push(clip.appearance.items[0].clone());
+    let twice = doc_with(twice);
+    // The square and 15 copies for each fill.
+    assert!(!clip_copies_over(&twice, 31));
+    assert!(clip_copies_over(&twice, 30));
+}
+
+/// Each Repeat instance in a clipping path counts the objects made by its source.
+#[test]
+fn repeats_in_copying_clipping_paths_count_each_instance() {
+    let mut group = clipped_by_copies(15);
+    let clip = &mut group.children_mut().unwrap()[0];
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![clip.clone()], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 3);
+    }
+    *clip = Arc::new(Node::new(NodeId(710), NodeKind::Repeat(grid)));
+    let d = doc_with(group);
+    // Each instance counts the Repeat, its source and the 15 Transform copies.
+    assert!(!clip_copies_over(&d, 51));
+    assert!(clip_copies_over(&d, 50));
+}
+
+/// A tile reached through shared symbol or mask art counts once.
+#[test]
+fn pattern_tiles_count_once_through_cached_art() {
+    for via_mask in [false, true] {
+        let tile = patterned(710, "Tile");
+        let mut d = doc_with(Node::group(NodeId(720), vec![]));
+        let first = if via_mask {
+            masked_square(721, tile, false)
+        } else {
+            add_symbol(&mut d, "Patterned", tile);
+            instance(721, "Patterned", Affine::IDENTITY)
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, first.clone()).unwrap();
+        d.insert(Some(layer), 2, Node { id: NodeId(722), ..first }).unwrap();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(clipped_by_copies(15))]));
+        assert!(!clip_copies_over(&d, 16), "via mask: {via_mask}");
+        assert!(clip_copies_over(&d, 15), "via mask: {via_mask}");
+    }
+}
+
+/// A placed file in a tile counts only when the export writes tiles.
+#[test]
+fn unwritten_pattern_tiles_take_no_clip_copies() {
+    let mut d = doc_with(patterned(720, "Tile"));
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let placed = placed_in(&mut d, "clips-in-tile", 710, Affine::IDENTITY, file);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, placed.clone()).unwrap();
+    let tile = Node { id: NodeId(711), ..placed };
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+
+    for (tiles, width) in [(false, 25.0), (true, 10.0)] {
+        let before = made::LIMIT.replace(16);
+        let out = bake(&d, Some((true, u64::MAX, WrittenLayers { tiles, ..ALL }))).unwrap();
+        made::LIMIT.set(before);
+        let art = out.placed_file_art("clips-in-tile").unwrap();
+        assert_eq!(clipped_region(&art.children().unwrap()[0]).width(), width, "tiles: {tiles}");
+    }
+}
+
+/// A count cut short on a deep walk is made again when the same art is reached higher up.
+#[test]
+fn depth_limited_clip_counts_are_refreshed_for_shallower_art() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+
+    let check = |mut d: Document, mut shared: Node| {
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, shared.clone()).unwrap();
+        // The last symbol shows `shared` at the last level, too deep to draw its referenced art.
+        let links = MAX_DRAWN_DEPTH - 2;
+        for i in 0..links - 1 {
+            add_symbol(&mut d, &i.to_string(), instance(800 + i as u64, &(i + 1).to_string(), Affine::IDENTITY));
+        }
+        shared.id = NodeId(999);
+        add_symbol(&mut d, &(links - 1).to_string(), shared);
+        assert!(!clip_copies_over(&d, 16));
+        assert!(clip_copies_over(&d, 15));
+    };
+    let doc = || doc_with(instance(600, "0", Affine::IDENTITY));
+
+    let mut symbols = doc();
+    add_symbol(&mut symbols, "Shared", clipped_by_copies(15));
+    check(symbols, instance(710, "Shared", Affine::IDENTITY));
+
+    check(doc(), masked_square(710, clipped_by_copies(15), false));
+
+    let mut files = doc();
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let placed = placed_in(&mut files, "clips-at-depth", 710, Affine::IDENTITY, file);
+    check(files, placed);
+}
+
+/// Symbols that show one another as inline graphics are looked into only as deep as art draws.
+#[test]
+fn a_long_chain_of_inline_graphics_is_measured() {
+    let shows = |id, name: String| {
+        let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(name), CharStyle::default())];
+        Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+    };
+    let mut d = doc_with(shows(900, "0".into()));
+    for i in 0..20_000 {
+        add_symbol(&mut d, &i.to_string(), shows(1000 + i, (i + 1).to_string()));
+    }
+    assert!(measured_without_clip_copies(&d).is_none());
+}
+
+/// A document is measured without the copies in its clipping paths only when all of them do not fit, with
+/// those in each place that shows a symbol, and the copies that a group makes of a clip group.
+#[test]
+fn documents_are_measured_without_clip_copies_past_the_limit() {
+    let measured = |d: &Document, limit| {
+        let before = made::LIMIT.replace(limit);
+        let out = measured_without_clip_copies(d);
+        made::LIMIT.set(before);
+        out
+    };
+    let mut twice = doc_with(instance(900, "Clipped", Affine::IDENTITY));
+    let layer = twice.layers[0].id;
+    twice.insert(Some(layer), 1, instance(901, "Clipped", Affine::IDENTITY)).unwrap();
+    add_symbol(&mut twice, "Clipped", clipped_by_copies(15));
+    assert!(measured(&twice, 32).is_none());
+    assert_eq!(clipped_region(&measured(&twice, 31).unwrap().symbols[0].art).width(), 10.0);
+
+    let copied = with_effects(Node::group(NodeId(720), vec![Arc::new(clipped_by_copies(15))]), &[("distort.transform", json!({"copies": 2}))]);
+    let copied = doc_with(copied);
+    assert!(measured(&copied, 48).is_none());
+    let fits = measured(&copied, 47).unwrap();
+    assert_eq!(clipped_region(fits.node(NodeId(700)).unwrap()).width(), 10.0);
+    assert_eq!(clipped_region(copied.node(NodeId(700)).unwrap()).width(), 25.0, "the document keeps its copies");
+}
+
 /// Hidden instances that the export omits have their own allowance for copies.
 #[test]
 fn copies_in_omitted_instances_leave_room_for_visible_instances() {

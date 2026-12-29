@@ -812,6 +812,20 @@ enum ImagePixels {
     None,
 }
 
+/// A document whose clipping paths make no copies, to measure objects in.
+struct WithoutClipCopies {
+    d: Document,
+    /// The symbols of `d` by name, found once for all the objects.
+    symbols: vectorcraft_doc::SymbolIndex,
+}
+
+impl WithoutClipCopies {
+    fn new(d: Document) -> Self {
+        let symbols = d.symbol_boxes().index();
+        Self { d, symbols }
+    }
+}
+
 /// The art that an object's fills, strokes and effects draw from the document's resources.
 struct PaintArt<'a> {
     /// The patterns that paint it.
@@ -847,6 +861,8 @@ struct Printed<'a> {
     /// `d`'s symbols, found by name. Each object is measured in boxes of its own made from these
     /// ([`vectorcraft_doc::SymbolBoxes::unmeasured`]).
     boxes: vectorcraft_doc::SymbolBoxes<'a>,
+    /// [`Self::without_clip_copies`], once an object is measured.
+    measured: std::cell::OnceCell<Option<WithoutClipCopies>>,
     /// The brushes of `d` that the strokes walked so far draw with.
     brushes: Rc<vectorcraft_brush::BrushLookup>,
     /// Whether the walk is among the objects of the document, not in art drawn for one.
@@ -1087,6 +1103,7 @@ impl<'a> Printed<'a> {
         Self {
             d,
             boxes,
+            measured: std::cell::OnceCell::new(),
             brushes: Rc::default(),
             own: true,
             fonts: BTreeSet::new(),
@@ -1335,7 +1352,7 @@ impl<'a> Printed<'a> {
         let draws_art = !self.region_only && (mask.is_some() || !paint.is_empty() || !frame.is_empty());
         if draws_art && areas.is_none_or(|a| !open || self.meets(n, a)) {
             let clipped = (container_clip == Some(true) && paint.brushed)
-                .then(|| Self::own_paint_clip(n))
+                .then(|| self.own_paint_clip(n))
                 .flatten()
                 .map(|bounds| PrintAreas::Clip(bounds, areas));
             self.drawn_art(n, mask.map(|m| &*m.art), (&paint, &frame), layout.as_ref(), clipped.as_ref().or(areas));
@@ -1458,8 +1475,10 @@ impl<'a> Printed<'a> {
                     match hidden_clip {
                         Some(c) => self.clip_fonts(c),
                         None => {
-                            self.template_clip_fonts(mask, false, areas);
-                            self.node(mask, areas);
+                            // The walk measures the clipping path too.
+                            let mask = self.measured_clip(mask);
+                            self.template_clip_fonts(&mask, false, areas);
+                            self.node(&mask, areas);
                         }
                     }
                     self.children(&rest, areas);
@@ -1507,6 +1526,12 @@ impl<'a> Printed<'a> {
         let _reads = read.doc.use_prepared_placed_reads();
         let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         let mut inner = Printed::new(&read.doc);
+        // The copies that the clipping paths of the file make were counted with those around it.
+        let fits = self.without_clip_copies().map(|_| {
+            let art = std::slice::from_ref(&read.art);
+            WithoutClipCopies::new(vectorcraft_render::effects::layers_without_clip_copies(&read.doc, art))
+        });
+        inner.measured = fits.into();
         inner.fallbacks = Some(PrintedFallbacks::default());
         inner.mask_only = true;
         inner.knockout = self.knockout;
@@ -1931,7 +1956,8 @@ impl<'a> Printed<'a> {
         if self.own && self.drawn.is_none() {
             self.shift += offset.unwrap_or(Vec2::ZERO);
             let path = vectorcraft_doc::clipping_path_in(children).filter(|_| clip).and_then(|i| children.get(i));
-            self.clips.extend(path.map(|path| Clip::new(ClipShape::Path(path.clone()), self.shift)));
+            let clip = path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(path)), self.shift));
+            self.clips.extend(clip);
             self.clips.extend(cut_area(n, self.shift));
         }
     }
@@ -2035,7 +2061,7 @@ impl<'a> Printed<'a> {
         if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &art.kind {
             let depth = clips.len();
             let path = vectorcraft_doc::clipping_path_in(children).filter(|_| *clip).and_then(|i| children.get(i));
-            clips.extend(path.map(|path| Clip::new(ClipShape::Path(path.clone()), look.shift)));
+            clips.extend(path.map(|path| Clip::new(ClipShape::Path(self.measured_clip(path)), look.shift)));
             for c in children {
                 self.find_drawn(c, look, true, false, clips, found);
             }
@@ -2086,14 +2112,34 @@ impl<'a> Printed<'a> {
 
     /// The bounds of the outline that clips the own fills and strokes of `n` after the clipping
     /// path's effects. With no outline bounds, the caller keeps the existing page query.
-    fn own_paint_clip(n: &Node) -> Option<Rect> {
-        vectorcraft_render::effects::preview::clip_region_box(n.clipping_path()?)
+    fn own_paint_clip(&self, n: &Node) -> Option<Rect> {
+        vectorcraft_render::effects::preview::clip_region_box(&self.measured_clip(n.clipping_path()?))
+    }
+
+    /// Clipping path `clip`, without its copies when those of the document do not fit
+    /// ([`Self::without_clip_copies`]).
+    fn measured_clip(&self, clip: &Arc<Node>) -> Arc<Node> {
+        match self.without_clip_copies() {
+            Some(_) => Arc::new(vectorcraft_render::effects::clip_without_copies(clip)),
+            None => clip.clone(),
+        }
+    }
+
+    /// The document to measure objects in when the copies that its clipping paths make do not fit in the
+    /// limit of the output ([`vectorcraft_render::effects::measured_without_clip_copies`]).
+    fn without_clip_copies(&self) -> Option<&WithoutClipCopies> {
+        let measured = || vectorcraft_render::effects::measured_without_clip_copies(self.d).map(WithoutClipCopies::new);
+        self.measured.get_or_init(measured).as_ref()
     }
 
     /// Where `n` paints, its effects applied as far as the output applies them
     /// ([`vectorcraft_render::bounds_within_limit`]).
     fn painted_bounds(&self, n: &Node) -> Option<Rect> {
-        vectorcraft_render::bounds_within_limit(&self.boxes.unmeasured(), n, vectorcraft_render::painted_bounds_with)
+        use vectorcraft_render::{bounds_within_limit, painted_bounds_with};
+
+        let Some(fits) = self.without_clip_copies() else { return bounds_within_limit(&self.boxes.unmeasured(), n, painted_bounds_with) };
+        let changed = vectorcraft_render::effects::clips_without_copies(n);
+        bounds_within_limit(&fits.d.symbol_boxes_by(&fits.symbols), changed.as_ref().unwrap_or(n), painted_bounds_with)
     }
 
     /// Whether what `n` paints, its effects applied, meets one of `areas`.

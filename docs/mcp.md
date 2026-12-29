@@ -14753,8 +14753,15 @@ opacity masks and pattern tiles prepared after that, each have limits of their o
 objects share counts for each of them. An object that does not fit, such as a
 symbol instance, an envelope, a blend, a repeat or a group with effects, is written without the effects and copies that
 it and the objects in it have, and so are the later objects whose copies count toward the same limit. The clipping
-paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The steps of a
-blend can differ from the canvas. The reply has a warning for each of these. The images that Transform effects place of
+paths in it then clip without the copies too, and so do those in symbols that are drawn inline in type. The clipping
+paths in placed files share a limit of the same size and count at each place that shows the file. When their copies do
+not fit, those clipping paths clip without the copies. The count includes Repeat instances within clipping paths and
+counts each written pattern tile once per document that defines it. When the copies in a whole document's clipping paths
+exceed the limit, export warnings use measurements without those copies and the Illustrator editing data in AI and PDF
+files omits them. A PDF saved with Preserve Editing includes the editing copy in this case. File Place measures the art
+with copying clips open, keeps the original clipping paths in the placed art, and warns when it uses the approximate
+bounds for the placement frame. The steps of a blend can differ from the canvas. The reply has a
+warning for each of these. The images that Transform effects place of
 rasterized objects may add another 4,000,000 objects; an object whose placements do not fit is written as one image that
 holds its copies, or one for each ink when it has spot inks. A distorted Repeater that does not fit is written without the distortion and without
 geometry effects or color adjustments of its own, and the reply's `warnings`

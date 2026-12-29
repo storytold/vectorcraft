@@ -1048,7 +1048,10 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         let pages = if n == 1 { "page" } else { "pages" };
         let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
         // An EPS file's art is whatever lies on the artboard.
-        let (nodes, bounds) = on_artboard(&symbols, &layers, board, crop);
+        let (nodes, bounds, approximated) = on_artboard(&symbols, &layers, board, crop);
+        if approximated {
+            warnings.push(OPENED_CLIP_BOUNDS.into());
+        }
         (nodes, crop.then_some(board), bounds)
     };
     let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
@@ -1348,7 +1351,10 @@ pub(crate) fn pdf_art(
     let pages = if n == 1 { "page" } else { "pages" };
     let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
-    let (nodes, bounds) = on_artboard(&symbols, pages, board, !bounding);
+    let (nodes, bounds, approximated) = on_artboard(&symbols, pages, board, !bounding);
+    if approximated {
+        warnings.push(OPENED_CLIP_BOUNDS.into());
+    }
     let clip = (!bounding).then_some(board);
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
@@ -1407,6 +1413,47 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
     vectorcraft_render::encode::drawn_layout_bounds(symbols, &n)
 }
 
+/// Takes the clipping paths that make copies out of the groups and layers in `n`, which then show all of their
+/// other members. Returns whether there were any.
+fn open_copied_clips(n: &mut Arc<Node>) -> bool {
+    if !vectorcraft_render::effects::holds_copying_effects(n) {
+        return false;
+    }
+    let n = Arc::make_mut(n);
+    let copied = |n: &Node| n.clipping_path().is_some_and(|clip| vectorcraft_render::effects::holds_copying_effects(clip));
+    let at = n.clipping_path_index().filter(|_| copied(n));
+    if let Some(at) = at {
+        if let Some(children) = n.children_mut() {
+            children.remove(at);
+        }
+        n.set_clips(false);
+    }
+    let mut opened = at.is_some();
+    for c in n.children_mut().into_iter().flatten() {
+        opened |= open_copied_clips(c);
+    }
+    opened
+}
+
+/// The warning for a frame measured with clipping paths open ([`on_artboard`]).
+const OPENED_CLIP_BOUNDS: &str = "Placement bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// Opens copying clips in the symbols and placed files used to measure placement.
+fn open_clip_resources(doc: &Document, layers: &[Arc<Node>]) -> Document {
+    let mut doc = doc.clone();
+    doc.layers = layers.to_vec();
+    let mut doc = doc.with_placed_art().into_owned();
+    for symbol in &mut doc.symbols {
+        open_copied_clips(&mut symbol.art);
+    }
+    for (key, mut art) in doc.placed_art() {
+        if open_copied_clips(&mut art) {
+            doc.set_placed_art(&key, art);
+        }
+    }
+    doc
+}
+
 /// The placeable art of `layers` that lies on `board`, as [`layer_objects`] gives it, and without
 /// `cropped` the bounds of what its objects draw. An object lies on it when its drawn bounds
 /// ([`exported_bounds`]) do, or, for an object that draws nothing, its visual bounds. A clipping
@@ -1414,10 +1461,24 @@ fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
 /// strokes or effects draw: they can fit the bounds of all its objects and draw on `board` from
 /// beside it. The bounds leave out what those fills, strokes and effects of a layer that doesn't
 /// clip add: the size of a linked file placed at its art's bounds is stored, and other bounds would
-/// scale its art.
-fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>) {
+/// scale its art. When the copies in the clipping paths do not fit in the limit on generated objects,
+/// objects are measured with those paths open ([`open_copied_clips`]); the last value is whether the
+/// bounds are such.
+fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped: bool) -> (Vec<Node>, Option<Rect>, bool) {
+    let past = vectorcraft_render::effects::clip_copies_pass_limit(symbols.document(), layers);
+    let opened = past.then(|| open_clip_resources(symbols.document(), layers));
+    let opened_symbols = opened.as_ref().map(Document::symbol_boxes);
+    let symbols = opened_symbols.as_ref().unwrap_or(symbols);
+    let measured = |n: &Arc<Node>| {
+        let mut art = n.clone();
+        if past {
+            open_copied_clips(&mut art);
+        }
+        art
+    };
     let on_board = |n: &Arc<Node>| {
-        let b = exported_bounds(symbols, Arc::clone(n)).or_else(|| n.visual_bounds_with(symbols));
+        let n = measured(n);
+        let b = exported_bounds(symbols, n.clone()).or_else(|| n.visual_bounds_with(symbols));
         b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
     };
     let (mut art, mut bounds) = (vec![], None);
@@ -1439,15 +1500,15 @@ fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect, cropped
         if !cropped {
             let drawn = if !clips && layer_looks(layer) {
                 let objects = nodes.iter().flat_map(|group| group.children().into_iter().flatten());
-                objects.fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, Arc::clone(n))))
+                objects.fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, measured(n))))
             } else {
-                shown_bounds(symbols, &nodes)
+                nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, measured(&Arc::new(n.clone())))))
             };
             bounds = craft_geom::union_opt(bounds, drawn);
         }
         art.extend(nodes);
     }
-    (art, bounds)
+    (art, bounds, past && bounds.is_some())
 }
 
 /// The placeable art of the top-level layer `layer`, without guides ([`art_with_guides`]): its
@@ -3151,12 +3212,45 @@ pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
+pub(super) static GENERATED_LIMIT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use craft_geom::shapes;
     use vectorcraft_color::Paint;
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// Placement uses open copying clips for the artboard query and the frame when copies exceed the limit.
+    #[test]
+    fn placement_opens_copying_clips_for_bounds_past_the_limit() {
+        use vectorcraft_doc::live::with_max_generated;
+
+        let mut doc = Document::new(200.0, 100.0);
+        let paint = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let mut clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"moveH": 25, "copies": 2}),
+            visible: true,
+        });
+        let extent = Rect::new(0.0, 0.0, 100.0, 10.0);
+        let member = Node::path(doc.alloc_id(), shapes::rectangle(extent), paint.clone());
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(member)]);
+        group.set_clips(true);
+        let outside = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(120.0, 0.0, 10.0, 10.0)), paint);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group.clone()).unwrap();
+        doc.insert(Some(layer), 1, outside).unwrap();
+
+        let symbols = doc.symbol_boxes();
+        let board = Rect::new(50.0, 0.0, 10.0, 10.0);
+        let _limit = GENERATED_LIMIT_TEST.lock().unwrap();
+        let placed = |cropped| with_max_generated(2, || on_artboard(&symbols, &doc.layers, board, cropped));
+        assert_eq!(placed(false), (vec![group.clone()], Some(extent), true));
+        assert_eq!(placed(true), (vec![group], None, false));
+    }
 
     /// In a clip group whose marked clipping path lies above its members, a hidden object or a guide
     /// below the path is not taken for the path, nor the path for art.

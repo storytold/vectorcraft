@@ -530,16 +530,23 @@ struct Written {
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art. The data holds one brush library, which the brushes of placed files join
-/// ([`vectorcraft_brush::carry_placed_brushes`]).
+/// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
+/// fit in the limit on generated objects, the clipping paths are written without them.
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default()));
+    // The writer holds the region of each clip group.
+    let fits = vectorcraft_effects::measured_without_clip_copies(&source);
+    let source = fits.as_ref().unwrap_or(&source);
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &Refused::default()));
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    if fits.is_some() && !out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
+        out.warnings.push(writer::OBJECT_LIMIT.into());
     }
     Ok(out)
 }

@@ -89,7 +89,6 @@ pub use adjust::{
     ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment,
     is_adjustment, is_channel, with_recolored_images,
 };
-pub use bake::bake_art_for_export_within;
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
@@ -103,6 +102,10 @@ pub use bake::{
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, needs_bake, needs_reshaping,
     preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, separate_type_path, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
+};
+pub use bake::{
+    bake_art_for_export_within, clip_copies_pass_limit, clip_without_copies, clips_without_copies, layers_without_clip_copies,
+    measured_layers_without_clip_copies, measured_without_clip_copies,
 };
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{

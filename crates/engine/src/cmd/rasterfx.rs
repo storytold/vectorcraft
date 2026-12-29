@@ -1011,9 +1011,6 @@ fn rasterize_effect_image(
         *placements_refused = true;
         return None;
     }
-    if !reserve_placement_work(|| added) {
-        return None;
-    }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
         "colorModel": r.color_model.id(),
@@ -1044,10 +1041,18 @@ fn rasterize_effect_image(
         Some(image)
     };
     let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
-    let mut image = match (report.as_deref_mut(), key) {
-        (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
-        (report, _) => make(d, report.map(|r| &r.spot_plates))?,
-    };
+    let made = vectorcraft_doc::live::undoing_failed_work(|| {
+        if !reserve_placement_work(|| added) {
+            return Ok(None);
+        }
+        let image = match (report.as_deref_mut(), key) {
+            (Some(report), Some(key)) => shared_raster(d, report, key, make),
+            (report, _) => make(d, report.map(|r| &r.spot_plates)),
+        };
+        // Without an image nothing is placed, so the placements take nothing. A refusal stays.
+        if image.is_none() && reserve_placement_work(|| 0) { Err(()) } else { Ok(image) }
+    });
+    let mut image = made.ok().flatten()?;
     // A shared raster can cost more than the remaining allowance.
     let cost = placement_cost(&image);
     if cost > room {
@@ -2899,6 +2904,70 @@ mod tests {
         assert_eq!((short.iter().map(|(n, _)| *n).collect::<Vec<_>>(), left), (vec![5, 1, 4], 1));
         // The one image shows all the copies, with the 2 pt around them that `effect_region` adds.
         assert_eq!((whole[1].1, short[1].1), (130.0, 134.0));
+    }
+
+    /// A square in a new document that Rasterize makes an image of and Transform copies four times.
+    fn placed_square() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut d = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 20, "copies": 4}))];
+        (d, n)
+    }
+
+    /// An image that cannot be made places no copies, so they take nothing from an expansion's limit.
+    #[test]
+    fn copies_of_an_image_that_cannot_be_made_take_nothing_from_the_limit() {
+        let left_after = |ppi: f64| {
+            let (mut d, n) = placed_square();
+            d.raster_effects_ppi = ppi;
+            let mut left = 100;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                (super::rasterize_effect_image(&mut d, &n, false, None, &mut false).is_some(), 0)
+            });
+            (made.unwrap().0, left)
+        };
+        assert_eq!(left_after(72.0), (true, 96));
+        // Rasterize takes at most 2400 pixels per inch.
+        assert_eq!(left_after(5000.0), (false, 100));
+    }
+
+    /// The copies of an image that another object has already had made are refused like those of the first.
+    #[test]
+    fn copies_of_a_shared_image_are_refused_past_the_limit() {
+        let (mut d, n) = placed_square();
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        let mut place = |left: &mut usize| {
+            let make = || (super::rasterize_effect_image(&mut d, &n, false, Some(&mut report), &mut false), 0);
+            vectorcraft_doc::live::with_placement_work(left, make).and_then(|(image, _)| image)
+        };
+        let mut left = 6;
+        assert_eq!(place(&mut left).unwrap().children().unwrap().len(), 5);
+        assert_eq!(left, 2);
+        assert!(place(&mut left).is_none());
+    }
+
+    /// The opacity masks of the images placed count toward an expansion's limit with the copies.
+    #[test]
+    fn copies_that_fit_without_their_masks_are_refused() {
+        let placed_within = |room: usize| {
+            let (mut d, mut n) = placed_square();
+            d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+            n.appearance.effects[0].params = json!({"background": "transparent"});
+            let mut left = room;
+            let make = || (super::rasterize_effect_image(&mut d, &n, true, None, &mut false), 0);
+            vectorcraft_doc::live::with_placement_work(&mut left, make).and_then(|(image, _)| image)
+        };
+        let whole = placed_within(100).unwrap();
+        let one = whole.children().unwrap()[0].count_with_masks();
+        assert!(one > 1, "each image has a mask");
+        assert!(placed_within(4 * one).is_some());
+        assert!(placed_within(4 * one - 1).is_none());
     }
 
     #[test]
