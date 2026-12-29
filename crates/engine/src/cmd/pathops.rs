@@ -250,7 +250,8 @@ pub(crate) fn number_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64
 }
 
 /// The number `p` gives `cmd` for `key`, as [`number_given`] reads it, or `default` when `p` leaves it
-/// out. A number outside `range` is an error ([`super::in_range`]).
+/// out. A number outside `range` is an error ([`super::in_range`]). While a saved step plays, the
+/// nearest end is used.
 pub(crate) fn number_given_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &str) -> Result<f64> {
     number_given(p, key, cmd)?.map_or(Ok(default), |n| super::in_range(n, key, range, cmd))
 }

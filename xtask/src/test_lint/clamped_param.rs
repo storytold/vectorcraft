@@ -160,6 +160,20 @@ fn clamped_in_closure(m: &[u8], argument: Span) -> Option<usize> {
 
 /// Whether `==`, `!=` or an order comparison has the expression as an operand.
 fn compared(m: &[u8], (from, to): Span) -> bool {
+    let (mut from, mut to) = (from, to);
+    while let Some(open) = m[..from].trim_ascii_end().len().checked_sub(1)
+        && m[open] == b'('
+        && m.get(skip_ws(m, to)) == Some(&b')')
+    {
+        let before = m[..open].trim_ascii_end();
+        if before
+            .last()
+            .is_some_and(|&c| is_ident(c) && !after_keyword(m, open) || matches!(c, b'!' | b')' | b']') || c == b'>' && !before.ends_with(b" >"))
+        {
+            break;
+        }
+        (from, to) = (open, skip_ws(m, to) + 1);
+    }
     let before = String::from_utf8_lossy(&m[..from]);
     let after = String::from_utf8_lossy(&m[to..]);
     ["==", "!=", "<=", ">=", " <", " >"].iter().any(|sign| before.trim_end().ends_with(sign))
@@ -191,6 +205,7 @@ mod tests {
             "    let miter = number_given(p, \"miterLimit\", C)?.unwrap_or(4.0).clamp(1.0, 500.0);",
             "    let weight = p.get(\"weight\").and_then(Value::as_f64).map(|w| w.clamp(0.0, 1000.0));",
             "    let rows = p.get(\"rows\").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));",
+            "    let k = number_given(p, \"k\", C)?.map(|k| retain::<f64>(k.clamp(0.0, 1.0)) == k);",
             "    let k = (number_or(p, \"k\", 1.0, C)? as f32).clamp(0.0, 1.0);",
             "    let expand = params\n        .get(\"expand\")\n        .and_then(Value::as_f64)\n        .unwrap_or(3.0)\n        .clamp(0.0, 1000.0);",
             "    apply(Some(number_or(p, \"spacing\", 0.0, C)?.clamp(-1000.0, 1000.0)));",
@@ -211,6 +226,8 @@ mod tests {
             "    let n = p.get(\"ids\").and_then(Value::as_array).map(|a| a.len().min(size.clamp(1, 9)));",
             "    let k = p.get(\"k\").and_then(Value::as_f64).filter(|k| *k == k.clamp(0.0, 1.0)).ok_or_else(|| bad(C, \"k\"))?;",
             "    let inside = number_given(p, \"k\", C)?.map(|k| k == k.clamp(0.0, 1.0));",
+            "    let inside = number_given(p, \"k\", C)?.map(|k| k == (k.clamp(0.0, 1.0)));",
+            "    let inside = number_given(p, \"k\", C)?.map(|k| ((k.clamp(0.0, 1.0))) == k);",
             "    let inside = number_given(p, \"k\", C)?.map(|k| k.clamp(0.0, 1.0) == k);",
             "    let c = scaled(number_or(p, \"c\", 0.0, C)? / 2.0).clamp(0.0, 1.0);",
             "    let t = stop.get(\"offset\").and_then(Value::as_f64).map(|t| t.clamp(0.0, 1.0));",

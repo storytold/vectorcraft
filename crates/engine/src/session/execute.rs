@@ -848,8 +848,9 @@ impl Session {
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
     /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
     /// `data` in `object.repeater.make`, reads as
-    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
-    /// checks it.
+    /// omitted, as it did before those readers refused it. A number outside a range checked by
+    /// `in_range` reads as the nearest end. Grid-repeat counts are truncated first. Everything else
+    /// is checked as `execute` checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);

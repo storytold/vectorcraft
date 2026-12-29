@@ -51,14 +51,15 @@ pub fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
 }
 
 /// The number `p` gives for `key`, as [`number_or`] reads it, or `default` when `p` leaves it out. A
-/// number outside `range` is an error, as [`in_range`] words it.
+/// number outside `range` is an error, as [`in_range`] words it. While a saved step plays, the
+/// nearest end is used.
 pub fn number_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &str) -> Result<f64> {
     if given(p, key).is_none() { Ok(default) } else { in_range(number_or(p, key, default, cmd)?, key, range, cmd) }
 }
 
 /// `v`, which a command was given for `key`, or an error when it is outside `lo` to `hi`: "`{key}`
 /// must be from {lo} to {hi}, not {v}". While a saved step plays, the nearest end is used, as when
-/// the step was recorded.
+/// the step was recorded. The lower bound `lo` must be at most `hi`.
 pub fn in_range(v: f64, key: &str, (lo, hi): (f64, f64), cmd: &str) -> Result<f64> {
     if (lo..=hi).contains(&v) {
         Ok(v)

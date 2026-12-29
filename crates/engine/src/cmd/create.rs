@@ -233,7 +233,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangular Grid",
             [],
             None,
-            "{x, y, width, height, rows=5, columns=5 (whole numbers; at most 999), rowSkew=0, columnSkew=0 (−500…500 %: + crowds the horizontal dividers toward the top, the vertical ones toward the right), frame=true (the outside as one rectangle, else its four sides), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, rows=5, columns=5 (whole numbers from 0 to 999), rowSkew=0, columnSkew=0 (−500…500 %: + crowds the horizontal dividers toward the top, the vertical ones toward the right), frame=true (the outside as one rectangle, else its four sides), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             rect_grid
         ),
@@ -242,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polar Grid",
             [],
             None,
-            "{x, y, width, height, concentric=5, radial=5 (whole numbers; at most 999), concentricSkew=0, radialSkew=0 (−500…500 %: + crowds the ellipses toward the outside, the radial dividers clockwise of the top one), compound=false (the ellipses pair up into compound-path rings), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, concentric=5, radial=5 (whole numbers from 0 to 999), concentricSkew=0, radialSkew=0 (−500…500 %: + crowds the ellipses toward the outside, the radial dividers clockwise of the top one), compound=false (the ellipses pair up into compound-path rings), fill=false (the current fill, else none), rotation?: deg clockwise about the centre (0: upright), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polar_grid
         ),
@@ -861,9 +861,8 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The whole-number count `p` gives for `key` (`5` or `5.0`), or `default` when it is left out or
-/// null. A fraction, a negative, a non-finite or a non-number is an error rather than the default.
-fn count_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+/// The nonnegative whole-number count `p` gives for `key` (`5` or `5.0`), read by [`number_or`].
+pub(super) fn count_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
     let n = number_or(p, key, default, cmd)?;
     if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
         Ok(n)
@@ -1327,7 +1326,8 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
 /// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
 /// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
-    let n = count_or(p, count, 5.0, cmd)?.min(999.0) as u32;
+    let n = count_or(p, count, 5.0, cmd)?;
+    let n = super::in_range(n, count, (0.0, 999.0), cmd)? as u32;
     let skew = match super::given(p, key) {
         None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,

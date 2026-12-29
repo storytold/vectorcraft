@@ -183,6 +183,15 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let history_restores = guarded_doc.map(|st| st.history_restores);
     let rollbacks = guarded_doc.filter(|_| guard_rollbacks).map(|st| st.rollbacks);
     params.retain(|k, _| !k.starts_with("__"));
+    if matches!(command, "object.repeat.grid" | "object.repeat.options") {
+        for key in ["rows", "cols"] {
+            if let Some(value) = params.get_mut(key)
+                && let Some(count) = value.as_f64()
+            {
+                *value = form::typed_number(count.trunc().clamp(1.0, 500.0));
+            }
+        }
+    }
     let previews = if repeat_targets.is_some() { first_selected_previews(app) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
@@ -894,6 +903,11 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     Some(match value {
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
+            if matches!((command, key), ("object.repeat.grid" | "object.repeat.options", "rows" | "cols"))
+                && let Some(count) = n.as_i64()
+            {
+                return Some(Param::new(key, label, ParamKind::int(Some(1), Some(500), count)));
+            }
             let whole = n.is_i64() || n.is_u64();
             let range = number_range(command, key);
             // A ranged number (a fold angle) is shown to every place it keeps.
@@ -1302,6 +1316,20 @@ mod tests {
             app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {key: value}})).unwrap();
             assert!(app.command_dialog.open.as_ref().unwrap().previews, "{make}");
         }
+    }
+
+    #[test]
+    fn repeat_options_sends_bounded_whole_grid_counts() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("object.repeat.grid", json!({})).unwrap();
+        app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"rows": 2.5, "cols": 501}})).unwrap();
+
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        assert_eq!(repeat_value(&app, "rows"), Some(json!(2)));
+        assert_eq!(cols(&app), 500);
     }
 
     /// With a Radial repeat selected before an older Grid repeat, Repeat Options shows the Radial repeat's fields

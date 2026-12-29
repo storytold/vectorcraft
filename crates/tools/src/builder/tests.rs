@@ -2656,6 +2656,12 @@ fn a_line_tolerance_stays_in_the_commands_range_at_the_smallest_zoom() {
     t.set_option("paintStrokes", &json!(true));
     let edge = Some(("livePaint.strokeEdge".to_owned(), json!(1000.0)));
     assert_eq!(click(&mut t, &far, Point::new(50.0, 25.0), Mods::default()), edge);
+    let acts = t.pointer(&far, &ev(PointerKind::DoubleClick, 50.0, 25.0));
+    assert!(
+        matches!(&acts[..], [Action::Exec(id, v)] if id == "livePaint.strokeEdge"
+        && v["scope"] == json!("connected") && v["tolerance"] == json!(1000.0)),
+        "{acts:?}"
+    );
 }
 
 #[test]

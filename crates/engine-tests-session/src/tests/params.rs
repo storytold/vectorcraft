@@ -1545,9 +1545,16 @@ fn a_number_outside_its_range_is_refused() {
         ("shape.spiral", json!({"cx": 50, "cy": 50, "radius": 20, "segments": 1}), "`segments` must be from 2 to 1000, not 1"),
         ("path.insertAnchor", json!({"id": id, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
         ("path.reshapeSegment", json!({"id": id, "segment": 0, "t": -0.5, "dx": 5, "dy": 5}), "`t` must be from 0 to 1, not -0.5"),
+        ("object.blend.spine.reshapeSegment", json!({"segment": 0, "t": 1.5, "dx": 5, "dy": 5}), "`t` must be from 0 to 1, not 1.5"),
         ("stroke.widthPoint.set", json!({"id": id, "t": 2, "left": 1, "right": 1}), "`t` must be from 0 to 1, not 2"),
+        ("stroke.widthPoint.copy", json!({"id": id, "index": 0, "t": 2}), "`t` must be from 0 to 1, not 2"),
         ("object.repeat.grid", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
         ("object.repeat.grid", json!({"cols": 501}), "`cols` must be from 1 to 500, not 501"),
+        ("object.repeat.grid", json!({"cols": 3.5}), "`cols` must be a whole number of at least 0, not 3.5"),
+        ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": 1000}), "`rows` must be from 0 to 999, not 1000"),
+        ("shape.rectangularGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "columns": 1000}), "`columns` must be from 0 to 999, not 1000"),
+        ("shape.polarGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "concentric": 1000}), "`concentric` must be from 0 to 999, not 1000"),
+        ("shape.polarGrid", json!({"x": 0, "y": 0, "width": 10, "height": 10, "radial": 1000}), "`radial` must be from 0 to 999, not 1000"),
         ("object.puppetWarp", json!({"pins": [[0, 0]], "moved": [[5, 5]], "expand": -1}), "`expand` must be from 0 to 1000, not -1"),
         ("object.puppetWarp.pins", json!({"expand": 1001}), "`expand` must be from 0 to 1000, not 1001"),
         ("object.envelope.makeWithWarp", json!({"bend": 150}), "`bend` must be from -100 to 100, not 150"),
@@ -1557,6 +1564,7 @@ fn a_number_outside_its_range_is_refused() {
         ("addon.contour.set", json!({"offset": 5, "miterLimit": 501}), "`miterLimit` must be from 1 to 500, not 501"),
         ("object.path.simplify", json!({"cornerAngle": 181}), "`cornerAngle` must be from 0 to 180, not 181"),
         ("shapeBuilder.merge", json!({"points": [[50, 50]], "erase": true, "tolerance": -1}), "`tolerance` must be from 0 to 1000, not -1"),
+        ("livePaint.strokeEdge", json!({"group": id, "point": [50, 0], "tolerance": 1001}), "`tolerance` must be from 0 to 1000, not 1001"),
         ("edit.colors.adjustBalance", json!({"r": 200}), "`r` must be from -100 to 100, not 200"),
         ("edit.colors.overprintBlack", json!({"percentage": 101}), "`percentage` must be from 0 to 100, not 101"),
         ("symbol.adjust", json!({"tool": "size", "points": [[0, 0]], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
@@ -1574,6 +1582,32 @@ fn a_number_outside_its_range_is_refused() {
     for sides in [3, 1000] {
         s.execute("shape.polygon", &polygon(sides)).unwrap();
     }
+}
+
+#[test]
+fn a_grid_repeat_option_or_symbol_spray_number_outside_its_range_is_refused() {
+    use vectorcraft_doc::{NodeKind, RepeatKind};
+
+    let (mut s, id) = square();
+    let symbol = s.execute("symbol.new", &json!({"ids": [id], "name": "Square", "keepArt": true})).unwrap();
+    let grid = s.execute("object.repeat.grid", &json!({"ids": [id]})).unwrap();
+    let grid = crate::NodeId(grid["id"].as_u64().unwrap());
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in [
+        ("object.repeat.options", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
+        ("object.repeat.options", json!({"rows": 4, "cols": 501}), "`cols` must be from 1 to 500, not 501"),
+        ("object.repeat.options", json!({"rows": 2.5}), "`rows` must be a whole number of at least 0, not 2.5"),
+        ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
+        ("symbol.spray", json!({"points": [[50, 50]], "name": symbol["name"], "scale": 101}), "`scale` must be from 0.01 to 100, not 101"),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    s.replay("object.repeat.options", &json!({"rows": 2.5, "cols": 501})).unwrap();
+    let node = s.doc().unwrap().doc.node(grid).unwrap();
+    assert!(matches!(&node.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { rows: 2, cols: 500, .. })));
 }
 
 /// A saved step recorded with a number outside its range, as older versions accepted it, plays with
@@ -1595,6 +1629,9 @@ fn a_saved_step_with_a_number_outside_its_range_still_plays() {
     };
     let polygon = |sides: u32| json!({"cx": 50, "cy": 50, "radius": 20, "sides": sides});
     after("shape.polygon", polygon(2), polygon(3));
+    after("object.repeat.grid", json!({"rows": 2.5, "cols": 501}), json!({"rows": 2, "cols": 500}));
+    let grid = |rows: u32| json!({"x": 0, "y": 0, "width": 10, "height": 10, "rows": rows, "columns": 0});
+    after("shape.rectangularGrid", grid(1000), grid(999));
     after("edit.colors.adjustBalance", json!({"r": 200}), json!({"r": 100}));
 }
 
