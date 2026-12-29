@@ -525,8 +525,11 @@ fn replaced_status(n: usize) -> String {
 /// Relink images `ids` (none: every missing one) to the files of their names in a picked folder.
 fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let asked = ask(app, PickRequest::folder("links"), move |app, folder| {
-        let ids = Some(ids).filter(|i| !i.is_empty());
-        let r = app.run("links.relink", json!({ "ids": ids, "folder": folder }));
+        let mut p = json!({ "folder": folder });
+        if !ids.is_empty() {
+            p["ids"] = json!(ids);
+        }
+        let r = app.run("links.relink", p);
         report(app, r, |v| {
             let missed: Vec<&str> = v["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             relinked_status_missed(v["relinked"].as_array().map_or(0, Vec::len), &missed)
@@ -753,7 +756,9 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
         }),
         Some(value) => Some(value.as_u64().ok_or_else(|| format!("`id` is {value}, expected a non-negative integer object id"))?),
     };
-    let info = app.session.execute("links.info", &json!({ "id": id })).map_err(|e| e.to_string())?;
+    // Without an id the engine answers for the selection, or says what to select.
+    let p = id.map_or_else(|| json!({}), |id| json!({ "id": id }));
+    let info = app.session.execute("links.info", &p).map_err(|e| e.to_string())?;
     if info["status"] == "embedded" {
         return Err("select a linked image: an embedded one has no file".into());
     }

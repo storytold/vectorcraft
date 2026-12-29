@@ -1,0 +1,1 @@
+Links panel › Relink to Folder… looks for every missing file again when no link is selected. It gave an error, as the panel sent `links.relink` a null `ids`, which commands refuse. Edit Original and Show in Folder run without a linked image selected say again to select one. Headline numbers unchanged.

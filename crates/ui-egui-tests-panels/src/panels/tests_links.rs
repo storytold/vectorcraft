@@ -46,7 +46,8 @@ fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
         Ok(())
     }));
     assert!(!crate::menus::enabled(&app, "links.editOriginal"), "the embedded image is selected");
-    assert!(app.run("links.editOriginal", json!({})).is_err());
+    let error = app.run("links.editOriginal", json!({})).unwrap_err();
+    assert!(error.contains("select a linked image"), "{error}");
     app.run("select.set", json!({"ids": [linked, embedded]})).unwrap();
     assert!(crate::menus::enabled(&app, "links.editOriginal"));
     for command in ["links.reveal", "links.editOriginal"] {
@@ -682,6 +683,29 @@ fn unembed_rejects_a_path_after_undo() {
     assert!(!output.exists());
     assert!(is_embedded(&mut app, embedded));
     assert_eq!(app.ui.status, "Choose the command again after Undo, Redo or a canceled edit.");
+}
+
+/// With nothing selected, Relink to Folder… finds every missing file in the picked folder.
+#[test]
+fn relink_to_folder_without_a_selection_finds_the_missing_files() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-unselected");
+    let (mut app, linked, _) = app(&dir);
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["status"], "missing");
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    let info = app.run("links.info", json!({"id": linked})).unwrap();
+    assert_ne!(info["status"], "missing", "{}: {info}", app.ui.status);
+    let path = std::path::Path::new(info["path"].as_str().unwrap());
+    assert!(path.ends_with("moved/linked.png"), "{info}");
 }
 
 #[test]
