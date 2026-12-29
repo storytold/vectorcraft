@@ -196,6 +196,53 @@ fn effect(g: &mut Node, id: &str, params: serde_json::Value) {
     g.appearance.effects.push(Effect { id: id.into(), params, visible: true });
 }
 
+/// An instance of a symbol that holds more art than the effects of a group take, 262,144 objects.
+fn vast_instance(s: &mut Session) -> NodeId {
+    let square = rect(s, Rect::new(200.0, 20.0, 210.0, 30.0), RED);
+    let instance = id_of(&s.execute("symbol.new", &json!({"ids": [square.0], "name": "Vast"})).unwrap());
+    s.edit("Change", |d, _| {
+        let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let squares = (0..262_144).map(|_| std::sync::Arc::new(Node::path(d.alloc_id(), path.clone(), Default::default()))).collect();
+        let art = Node::group(d.alloc_id(), squares);
+        d.symbols.iter_mut().find(|symbol| symbol.name == "Vast").unwrap().art = std::sync::Arc::new(art);
+        Ok(())
+    })
+    .unwrap();
+    instance
+}
+
+/// Shapes in a group with a Transform effect trap with each other where the effect shows them, whatever art
+/// the symbol instances beside them hold. A compound shape takes the art of the instances in it, so there
+/// the limit on that art stops Trap.
+#[test]
+fn symbols_past_the_limit_stop_trap_only_for_a_combined_shape() {
+    for combined in [false, true] {
+        let mut s = session();
+        let instance = vast_instance(&mut s);
+        let [yellow, blue] = pair(&mut s);
+        let back = if combined {
+            let more = rect(&mut s, Rect::new(5.0, 20.0, 20.0, 80.0), YELLOW);
+            self::made(&mut s, "object.compoundShape.make", &[more, yellow])
+        } else {
+            yellow
+        };
+        let group = self::made(&mut s, "object.group", &[instance, back, blue]);
+        change(&mut s, group, |g| {
+            effect(g, "distort.transform", json!({"moveH": 5.0}));
+            g.knockout = Knockout::On;
+        });
+        if combined {
+            select(&mut s, &[back, blue]);
+            let error = s.execute("object.pathfinder.trap", &json!({"thickness": REACH})).unwrap_err().to_string();
+            assert!(error.ends_with("select fewer objects"), "{error}");
+            continue;
+        }
+        let new = trap(&mut s, &[back, blue]);
+        let made: Vec<Rect> = new.iter().flat_map(|g| traps(&s, *g)).filter_map(|t| t.geometric_bounds()).collect();
+        assert!(made.iter().any(|b| b.x0 < 55.1 && b.x1 > 54.9), "no trap at the moved edge: {made:?}");
+    }
+}
+
 /// A group whose own stroke would be drawn round the traps, whose effect would trap or reshape them
 /// or whose knockout would clear the color under them keeps its members, as does a locked one. Their
 /// traps go above the selected object at the group's opacity.

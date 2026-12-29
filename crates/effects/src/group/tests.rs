@@ -11686,6 +11686,33 @@ fn a_compound_shape_in_a_repeat_or_type_in_a_symbol_takes_part_as_one_shape() {
     }
 }
 
+/// Type takes part with the shapes of its inline graphics, which count toward the limit on symbol art. Past
+/// that limit, and in a clipping path, it is its letters alone, and the type here has none. The same goes for
+/// type with a Transform effect.
+#[test]
+fn the_inline_graphics_of_type_take_part_up_to_the_limit_on_symbol_art() {
+    let two = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK), sq(22, 30.0, Color::BLACK)]);
+    let doc = doc_with_symbols(vec![("two", two)]);
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "", CharStyle::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("two"), CharStyle::default()));
+    let text = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (what, room, region, want) in [("on the page", 100, false, (2, false)), ("no room", 2, false, (0, true)), ("clipping", 100, true, (0, false))]
+    {
+        for n in [text.clone(), with_effect(text.clone(), scaled(50.0))] {
+            let nodes = SymbolNodes::default();
+            nodes.restart_with(room);
+            let mut found = vec![];
+            in_region(region, || leaves(Some(&doc), &n, Some(&hook), &nodes, &mut found));
+            let effects = n.appearance.effects.len();
+            assert_eq!((found.len(), nodes.spent()), want, "{what} with {effects} effects");
+            if want.0 > 0 {
+                assert!(nodes.left() < room, "{what} with {effects} effects: {} left", nodes.left());
+            }
+        }
+    }
+}
+
 /// A path without paint beside the compound shape takes part as a shape of its own and still cuts, and
 /// a compound shape without paint takes part as its area.
 #[test]

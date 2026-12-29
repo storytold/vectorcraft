@@ -53,13 +53,29 @@ pub(super) struct Operands<'a> {
     pub(super) raised: Vec<Vec<po::Raised>>,
     area_segments: usize,
     compared: Cell<usize>,
+    /// Do objects with geometry effects take part as the canvas shows them when the symbols in them hold
+    /// more art than the limit? Otherwise they give an error.
+    takes_no_symbols: bool,
+    /// Has that limit left out symbol art so far?
+    pub(super) symbols_left_out: bool,
 }
 
 impl<'a> Operands<'a> {
     pub(super) fn new(d: &'a Document, op: PathfinderOp, precision: f64, shape_mode: bool) -> Self {
         let graphics = if shape_mode { Graphics::Joined } else { Graphics::Apart };
         let ordered = matches!(op, PathfinderOp::Divide | PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop);
-        Self { d, precision, graphics, ordered, leaves: vec![], raised: vec![], area_segments: 0, compared: Cell::new(0) }
+        Self {
+            d,
+            precision,
+            graphics,
+            ordered,
+            leaves: vec![],
+            raised: vec![],
+            area_segments: 0,
+            compared: Cell::new(0),
+            takes_no_symbols: false,
+            symbols_left_out: false,
+        }
     }
 
     /// The shapes for one that takes type as its letters alone and the area of each shape, whichever is in
@@ -68,9 +84,17 @@ impl<'a> Operands<'a> {
         Self { graphics: Graphics::LeftOut, ..Self::new(d, PathfinderOp::Unite, UNITE_RUN_PRECISION, true) }
     }
 
+    /// [`Self::of_letters`] for Trap, which takes no symbol instances. Those in an object with geometry
+    /// effects that hold more art than the limit are left out ([`Self::symbols_left_out`]), and the other
+    /// shapes in it are as the canvas shows them.
+    pub(super) fn of_trap(d: &'a Document) -> Self {
+        Self { takes_no_symbols: true, ..Self::of_letters(d) }
+    }
+
     /// Add [`super::pf_leaves`] of `n` to the shapes, each with the region the clip groups it is in show
     /// it through (#8093). An error when the symbol instances in an object with geometry effects hold more
-    /// art than the limit of the live effects, which would leave some of it out.
+    /// art than the limit of the live effects, which would leave some of it out, but not for Trap
+    /// ([`Self::of_trap`]).
     /// A clip group's clipping path is not a leaf, and the members of one whose
     /// clipping path clips by nothing are hidden, as on the canvas: their region is empty. An object whose
     /// effects leave nothing of the shapes it shows gives an [`empty_operand`], and one whose effects leave
@@ -83,7 +107,10 @@ impl<'a> Operands<'a> {
         let budget = SymbolArtBudget::default();
         let art = reshaped_art(self.d, n, self.graphics, &budget);
         if budget.spent() {
-            return Err(EngineError::Other("the symbols in a selected object with effects hold too much art; select fewer objects".into()));
+            if !self.takes_no_symbols || art.is_none() {
+                return Err(symbols_past_limit());
+            }
+            self.symbols_left_out = true;
         }
         if let Some(art) = art {
             if self.graphics.includes_inline() {
@@ -95,6 +122,9 @@ impl<'a> Operands<'a> {
                 *leaf = empty_operand(leaf);
             }
             return Ok(());
+        }
+        if self.graphics.includes_inline() && (n.is_compound_shape() || last_operation(n).is_some()) {
+            check_graphics(self.d, n, self.graphics)?;
         }
         let graphics = if self.graphics.includes_inline() { inline_graphics(self.d, n, false)? } else { vec![] };
         if let Some(mut lv) = operated_leaves(self.d, n) {
@@ -216,6 +246,12 @@ impl<'a> Operands<'a> {
     }
 }
 
+/// The error for an object with geometry effects whose symbol instances hold more art than the limit of the
+/// live effects.
+pub(super) fn symbols_past_limit() -> EngineError {
+    EngineError::Other("the symbols in a selected object with effects hold too much art; select fewer objects".into())
+}
+
 /// Does the object show an operand before its Pathfinder effects? Inline graphics are taken separately.
 fn shows_before_operation(d: &Document, n: &Node) -> bool {
     match &n.kind {
@@ -311,16 +347,17 @@ pub(super) fn inline_graphics(d: &Document, n: &Node, drawn: bool) -> Result<Vec
 }
 
 /// The error of [`inline_graphics`], and with [`Graphics::Joined`] that of [`joined_graphics`], for the type
-/// that takes part in `n`, a group with geometry effects.
+/// that takes part in `n`, a group with geometry effects, a compound shape or an object with a Pathfinder
+/// effect.
 fn check_graphics(d: &Document, n: &Node, graphics: Graphics) -> Result<()> {
     if !n.visible {
         return Ok(());
     }
     let NodeKind::Text(t) = &n.kind else {
-        // A Pathfinder effect gives shapes of its own, except past its limits.
-        if n.is_compound_shape() || operated_leaves(d, n).is_some() {
-            return Ok(());
-        }
+        // A Pathfinder effect gives shapes of its own, except past its limits, and a compound shape its area:
+        // the graphics in them are not joined here.
+        let combined = n.is_compound_shape() || operated_leaves(d, n).is_some();
+        let graphics = if combined { Graphics::Apart } else { graphics };
         return unclipping_shapes(n).try_for_each(|c| check_graphics(d, c, graphics));
     };
     let drawn = inline_graphics(d, n, true)?;
@@ -387,7 +424,8 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
 /// where traps stay outside the group with the effect or a group around it, and type as its letters alone.
 /// For the others type counts as one shape with its inline graphics, or as one for its letters and those of
 /// the symbol of each graphic in `d` for a Pathfinder, and for a Shape Mode when its Pathfinder effects
-/// combine its letters.
+/// combine its letters. In a compound shape or an object with a Pathfinder effect, type counts for all of
+/// them as one shape for its letters and one for each inline graphic.
 fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node], traps_outside: bool) -> usize {
     // Counted without copying the shapes: the panel asks every frame.
     struct Count<'a> {
@@ -395,8 +433,10 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         taker: OperandTaker,
         total: usize,
         copied: bool,
-        /// Do inline graphics take part here?
+        /// Do inline graphics take part here as the shapes of their symbols?
         graphics: bool,
+        /// Does a compound shape or a Pathfinder effect around the shapes take their art?
+        combined: bool,
         /// The symbols of the inline graphics and instances around the shapes.
         inside: Vec<&'a str>,
         /// The inline graphics and instances looked into.
@@ -419,6 +459,17 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
     }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
+        if let NodeKind::Text(t) = &leaf.kind
+            && out.combined
+        {
+            let letters = t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty());
+            let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
+            // Two shapes are enough for every operation. A graphic without a symbol draws nothing.
+            let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
+            out.total += if shown == 0 { 1 } else { shown + usize::from(letters) };
+            out.copied = out.total == 1 && is_copied(leaf, around);
+            return;
+        }
         if let NodeKind::Text(t) = &leaf.kind
             && out.graphics
             && (out.taker == OperandTaker::Pathfinder || !out.inside.is_empty() || operates_on_letters(leaf))
@@ -482,9 +533,9 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
                 let here = Around(n, around);
                 let around = if reshaped && (out.taker != OperandTaker::Trap || traps_outside) { Some(&here) } else { around };
                 let clip = n.clipping_path().map(Arc::as_ptr);
-                let kept = out.graphics;
-                // The area of a compound shape and a Pathfinder effect take the letters alone.
-                out.graphics = kept && !operates && !n.is_compound_shape();
+                let kept = (out.graphics, out.combined);
+                out.combined |= operates || n.is_compound_shape();
+                out.graphics &= !out.combined;
                 for c in shape_members(n) {
                     if clip != Some(Arc::as_ptr(c)) {
                         count(c, in_shape, around, c.visible, traps_outside, out);
@@ -492,7 +543,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
                         out.total += 1;
                     }
                 }
-                out.graphics = kept;
+                (out.graphics, out.combined) = kept;
             }
             // Geometry effects and inline graphics take the shapes of the instance, and other effects its area.
             NodeKind::SymbolInstance { symbol, .. } if in_shape && out.graphics => {
@@ -511,7 +562,8 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             count(n, false, around, n.visible, traps_outside, out);
         }
     }
-    let mut out = Count { d, taker, total: 0, copied: false, graphics: taker != OperandTaker::Trap, inside: vec![], looked_at: 0 };
+    let graphics = taker != OperandTaker::Trap;
+    let mut out = Count { d, taker, total: 0, copied: false, graphics, combined: false, inside: vec![], looked_at: 0 };
     count_root(n, ancestors, None, traps_outside, &mut out);
     out.total + usize::from(out.total == 1 && out.copied)
 }

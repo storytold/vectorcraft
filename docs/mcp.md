@@ -15255,19 +15255,20 @@ A shape that its own effects leave nothing of stays without area whatever effect
 Convert to Shape effect. The symbol instances in a selected object with geometry effects can hold 262,144 objects
 together, as on the canvas; past that the operation reports an error that ends in "select fewer objects" and leaves the
 art unchanged. Trap also takes the paths, compound paths and type in the group as those effects show them, with the
-copies of a Transform, but no symbol instance, blend or envelope, as without the effects. Trap reshapes such a group
-with everything in it, so the limit counts the symbol instances in it that are not selected too. For a member that is
-selected without its group, it takes the shapes that keep the style of that member; an area that a Pathfinder effect
-gives the style of another member is that member's. Its traps inside a
-group with a Transform effect are the exception: they are made from the shapes without the effect, which moves the traps
+copies of a Transform, but no symbol instance, blend or envelope, as without the effects.
+Symbol instances past that limit do not stop Trap, unless one of the shapes it takes in the group is of a compound shape
+or of an object with a Pathfinder effect. For a member that is selected without its group, it takes the shapes that keep
+the style of that member; an area that a Pathfinder effect gives the style of another member is that member's. Its traps
+inside a group with a Transform effect are the exception: they are made from the shapes without the effect, which moves the traps
 with the members.
 Type takes part with its inline graphics. In a Shape Mode the letters and the graphics are one shape in the style of
 the type; the graphics of type whose own Pathfinder effect combines its letters are shapes of their own there. In
 Divide, Trim, Merge, Crop and Outline the art of each graphic is in front of the letters as shapes with their own fills
 and strokes and the opacity and blend mode of the type. An operation stops with an error and leaves the art unchanged
-when a limit leaves out some of that art. Trap, and a live Pathfinder effect or compound shape around the type, take the
-letters alone. Members of an expanded Intertwine that are raised over others in some areas stay in front there in Divide,
-Trim, Merge and Crop. When the raised objects are too complex to compare, or the shapes and those areas are too complex
+when a limit leaves out some of that art. Trap takes the letters alone, except in a compound shape or a group with a
+Pathfinder effect, whose area has the graphics too.
+Members of an expanded Intertwine that are raised over others in some areas stay in front there in Divide, Trim, Merge
+and Crop. When the raised objects are too complex to compare, or the shapes and those areas are too complex
 for one planar map, the operation reports an error that ends in "select fewer objects". Divide with open paths keeps the
 stacking order where cutting its pieces by those areas is too complex, and the reply then includes a `warning` that the
 raised objects may not be in front.
@@ -15278,7 +15279,8 @@ Transform copies into separate shapes counts as two. For Trap, this applies when
 group around it, including when a member is selected on its own. Where traps go inside the transformed group, the
 count uses the members before the effect. In a group with geometry effects, Trap counts paths, compound paths and the
 letters of type. It leaves out symbol instances, blends and envelopes, except those in a compound shape or in an object
-with a Pathfinder effect, whose area takes their art. For the other operations a live object that a group's Transform
+with a Pathfinder effect, whose area takes their art. There type counts as one shape for its letters and one for each of
+its inline graphics, for all operations. For the other operations a live object that a group's Transform
 copies counts as two, and a symbol instance in a group with geometry effects counts as the shapes of its symbol.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to
@@ -15409,6 +15411,11 @@ On a group or layer, a Pathfinder effect combines its members as they draw. A gr
 Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the
 limits of a live Pathfinder, its members take part with their own shapes instead, which count toward the limits of the
 effect around it.
+Type in the group, and in a compound shape, takes part with its inline graphics where the canvas draws them. Add,
+Intersect, Exclude, Subtract and Minus Back take the letters and the graphics as one shape in the style of the type (in
+the style of the front graphic when the type has no letters), and the other operations take the art of each graphic as
+shapes with their own fills and strokes. The graphics count toward the 262,144 objects that the symbol instances in the
+group can hold together. In a clipping path type is its letters alone. These are VectorCraft's own rules.
 A clip group is the exception: its own Pathfinder effect does not run. How a clip group or clipping layer inside it takes
 part depends on the operation. Add, Intersect, Exclude, Subtract, Minus Back and Trap take the art it clips whole, with the
 clipping path as a shape below it. Divide, Trim, Merge, Crop, Outline, Hard Mix and Soft Mix take only what the clipping

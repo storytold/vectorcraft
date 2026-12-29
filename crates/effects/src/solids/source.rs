@@ -941,7 +941,12 @@ fn anchors_to_place(art: &Node) -> usize {
 /// they do not fit. An object other than a symbol instance counts nothing.
 pub(crate) fn spend_symbol_anchors(doc: Option<&Document>, n: &Node) -> bool {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return true };
-    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == *symbol)).map(|s| &s.art);
+    spend_art_anchors(doc, symbol)
+}
+
+/// [`spend_symbol_anchors`] for the art of the symbol named `symbol`, placed once.
+pub(crate) fn spend_art_anchors(doc: Option<&Document>, symbol: &str) -> bool {
+    let art = doc.and_then(|d| d.symbols.iter().find(|s| s.name == symbol)).map(|s| &s.art);
     art.is_none_or(|art| spend_geometry_work(anchors_to_place(art).saturating_mul(ANCHOR_WORK)))
 }
 
