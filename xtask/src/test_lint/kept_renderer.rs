@@ -6,10 +6,11 @@
 //! `vectorcraft_render::KeptRenderer` of the thread, and only those.
 //!
 //! The rule reads the type of each `static` in the code that ships, in each build by itself ([`builds`]).
-//! It finds the renderer inside other types (`RefCell<Option<Renderer>>`), through the imports of the file,
-//! and through the type aliases, the structs and the enums that the file declares. A `Weak` keeps nothing,
-//! and neither does the type of a function that takes a renderer. The arguments of a type of the file count
-//! as held, whatever the type does with them.
+//! It finds the renderer inside other types (`RefCell<Option<Renderer>>`) and through the type aliases,
+//! structs, and enums that the file declares. It follows names through at most eight imports. A `Weak`
+//! keeps nothing, and neither does the type of a function that takes a renderer. The arguments of a type
+//! of the file count as held, whatever the type does with them. The rule does not read a default type
+//! argument (`struct Cache<T = Renderer>`).
 //!
 //! It does not find a renderer in a type that another file declares or exports again, one that a path leads
 //! to through an inline module (`preview::Cache`, `super::Cache`), or one in a value that is no `static`,
@@ -34,6 +35,7 @@ const STEPS: usize = 8;
 /// The name of a type that a file declares, and the brace of the block or the module that declares it.
 type OwnName = (String, Option<usize>);
 
+/// Returns one hit for each `static` that ships and holds a renderer in some build, using the `cfg`s the module inherits.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let may_hold = contains(&file.m, b"static") && contains(&file.m, RENDERER[1].as_bytes());
     if !may_hold || file.path.starts_with("crates/render/") {
@@ -312,6 +314,11 @@ mod tests {
             (
                 "#[cfg(windows)]\nuse vectorcraft_render::KeptRenderer as Cache;\n#[cfg(not(windows))]\nuse vectorcraft_render::Renderer as Cache;\nstatic A: Cache = make();\n",
                 vec![5],
+            ),
+            (
+                "use vectorcraft_render as render;\n#[cfg(windows)]\nuse vectorcraft_render::Renderer as Cache;\n\
+                 #[cfg(not(windows))]\nuse render::Renderer as Cache;\nstatic A: Cache = make();\n",
+                vec![6],
             ),
             // A `*` import of another crate beside the renderer's.
             ("use egui::*;\nuse vectorcraft_render::*;\nstatic A: Renderer = make();\n", vec![3]),
