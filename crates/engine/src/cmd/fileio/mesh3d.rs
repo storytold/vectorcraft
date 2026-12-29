@@ -46,6 +46,10 @@ use unrolled::{Layout, MAX_STEPS};
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
+/// The extensions of the files [`mesh_files`] writes: those of [`FORMATS_3D`], an OBJ's materials and the
+/// textures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const EXTENSIONS_3D: [&str; 6] = ["usda", "usdz", "gltf", "obj", "mtl", "png"];
 /// The format a new 3D asset exports to.
 pub const DEFAULT_FORMAT_3D: &str = "usda";
 /// The meters in a point (1/72 inch).

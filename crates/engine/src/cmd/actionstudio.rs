@@ -3,10 +3,10 @@
 //! not an undo step, and is not saved with the document. These commands are not journaled: an
 //! action or a replay naming entries by id would name another document's list.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, Selection};
+use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, SavedSelection, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pause Recording a Command Type",
             [],
             None,
-            "{id: an entry's id, paused?: bool (default true)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entry. An unknown id is an error → {id, paused}",
+            "{id: an entry's id, paused?: bool (default true), sameType?: bool (default false)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. With paused false, sameType true unticks every entry of the type at once, so its recording resumes. The history limit does not remove a ticked entry. Unticking applies the history limit, which can remove the entries. An unknown id is an error, and so is sameType true while paused is true → {id, paused}",
             has_doc,
             set_pause_type
         ),
@@ -225,7 +225,13 @@ fn set_pause_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "actionStudio.setPauseType";
     let id = u64_req(p, "id", C)?;
     let paused = switch_or(p, "paused", true, C)?;
-    if !live(s, C)?.set_pause_type(id, paused) {
+    let same_type = switch_or(p, "sameType", false, C)?;
+    if same_type && paused {
+        return Err(bad(C, "`sameType` resumes a command type: give `paused` false with it"));
+    }
+    let live = live(s, C)?;
+    let found = if same_type { live.resume_type(id) } else { live.set_pause_type(id, paused) };
+    if !found {
         return Err(bad(C, format!("no Action Studio entry {id}")));
     }
     Ok(json!({ "id": id, "paused": paused }))
@@ -349,6 +355,16 @@ pub(crate) struct StrokeSelectionSnapshot {
     /// The stroke's art and the groups and layer it is in.
     holders: Vec<NodeId>,
     selection: StrokeSelection,
+    /// Whether recalling each saved selection, by its name, selects the stroke.
+    saved: HashMap<String, bool>,
+}
+
+/// What the steps of a batch so far left selected, and saved, of the stroke.
+struct StrokePick {
+    /// Whether the selection holds the stroke.
+    selected: bool,
+    /// [`StrokeSelectionSnapshot::saved`] now.
+    saved: HashMap<String, bool>,
 }
 
 impl StrokeSelectionSnapshot {
@@ -363,7 +379,16 @@ impl StrokeSelectionSnapshot {
         } else {
             StrokeSelection::Unselected
         };
-        Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection })
+        let mut saved = HashMap::new();
+        if !doc.saved_selections.is_empty() {
+            // Recall leaves out locked and hidden objects, and finds the first selection of a name.
+            let locks = doc.locked_artboards();
+            let picked: Vec<NodeId> = holders.iter().copied().filter(|id| super::select::is_selectable(doc, st.isolation, &locks, *id)).collect();
+            for set in doc.saved_selections.iter() {
+                saved.entry(set.name.clone()).or_insert_with(|| set.objects.iter().any(|id| picked.contains(id)));
+            }
+        }
+        Some(Self { doc_uid: st.uid, entry: stroke.entry, holders, selection, saved })
     }
 
     /// Return the stroke's entry if the command ran on it and it is still the newest entry.
@@ -377,8 +402,12 @@ impl StrokeSelectionSnapshot {
     /// `ids` or a numeric `id` ran on those objects, whatever was selected, and one with
     /// `defaultsOnly` ran on none.
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
-        let mut selected = !matches!(self.selection, StrokeSelection::Unselected);
-        if command == "command.batch" { self.batch_runs_on(params, &mut selected) } else { self.runs_on(params, selected) }
+        let selected = !matches!(self.selection, StrokeSelection::Unselected);
+        if command == "command.batch" {
+            self.batch_runs_on(params, &mut StrokePick { selected, saved: self.saved.clone() })
+        } else {
+            self.runs_on(params, selected)
+        }
     }
 
     /// Does a command with `params` run on the stroke, which the selection holds when `selected`?
@@ -397,18 +426,25 @@ impl StrokeSelectionSnapshot {
     }
 
     /// Does a step of the batch `params` run on the stroke? A step that picks objects runs on none: it only changes
-    /// `selected`, whether the selection holds the stroke, for the steps after it. A `select.all` or `select.none` needs
+    /// `pick`, whether the selection holds the stroke, for the steps after it. A `select.all` or `select.none` needs
     /// no stroke selected at playback, and neither do the steps that act on what it leaves selected.
-    fn batch_runs_on(&self, params: &Value, selected: &mut bool) -> bool {
+    fn batch_runs_on(&self, params: &Value, pick: &mut StrokePick) -> bool {
         steps_of(params).any(|(command, params)| {
             let named = self.names(params);
             match command {
-                "command.batch" => return self.batch_runs_on(params, selected),
-                "select.set" => *selected = named == Some(true),
+                "command.batch" => return self.batch_runs_on(params, pick),
+                "select.set" => pick.selected = named == Some(true),
+                "select.recall" => pick.selected = params["name"].as_str().is_some_and(|name| pick.saved.get(name) == Some(&true)),
+                "select.save" => {
+                    if let Some(name) = params["name"].as_str().and_then(SavedSelection::clean_name) {
+                        pick.saved.insert(name, pick.selected);
+                    }
+                    return self.runs_on(params, pick.selected);
+                }
                 "select.remove" if named.is_some() => {}
-                _ if replaces_selection(command, params) => *selected = false,
-                _ if command.starts_with("select.") && named.is_some() => *selected |= named == Some(true),
-                _ => return self.runs_on(params, *selected),
+                _ if replaces_selection(command, params) => pick.selected = false,
+                _ if command.starts_with("select.") && named.is_some() => pick.selected |= named == Some(true),
+                _ => return self.runs_on(params, pick.selected),
             }
             false
         })
@@ -438,7 +474,7 @@ fn steps_of(params: &Value) -> impl Iterator<Item = (&str, &Value)> {
 fn replaces_selection(command: &str, params: &Value) -> bool {
     match command {
         "select.all" => params["editing"] != true,
-        _ => matches!(command, "select.none" | "select.set"),
+        _ => matches!(command, "select.none" | "select.set" | "select.recall"),
     }
 }
 
@@ -749,6 +785,10 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The commands that are on in every document and, without `ids`, change only what is selected.
+const ON_THE_SELECTION: [&str; 6] =
+    ["object.transform", "object.setProps", "object.setOverprint", "object.distort", "object.puppetWarp", "object.tag.removeAll"];
+
 /// Why an entry or group whose recorded batches are empty does not play.
 const NOTHING_TO_PLAY: &str = "nothing to play";
 
@@ -775,7 +815,7 @@ pub fn play_off_reason(s: &Session, id: u64) -> Option<String> {
     if has_ids || s.names_its_target(command, params, false) {
         return None;
     }
-    if stripped_ids {
+    if stripped_ids || ON_THE_SELECTION.contains(&command) {
         let selection = match command {
             "object.transform" | "object.move" | "object.rotate" | "object.transformAgain" | "object.nudge" | "object.align" => {
                 super::has_selection_or_guides(s)

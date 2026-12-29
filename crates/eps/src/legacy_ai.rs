@@ -563,7 +563,7 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
             found.push(symbol);
         }
         let source = omit.and_then(|_| source_child(n));
-        // A Repeater takes its boundary only from a path or compound path, and draws no other object there.
+        // A Repeater takes only the outline of a boundary that is type or an image, and draws no symbol in it.
         let unused = match &n.kind {
             NodeKind::Repeat(r) if omit.is_some() => {
                 r.boundary().filter(|b| !matches!(b.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).map(|b| b.id)

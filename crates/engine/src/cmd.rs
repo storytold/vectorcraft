@@ -161,6 +161,7 @@ pub(crate) mod typepath;
 mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
+pub mod find_replace_art;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -415,6 +416,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(path::specs());
         v.extend(select::specs());
         v.extend(globaledit::specs());
+        v.extend(find_replace_art::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command
@@ -1022,8 +1024,9 @@ pub use patterncmds::selected_repeats;
 /// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
 
-/// The reason Make Repeater gives for text that would show no letter in the path it would fill.
-pub use repeater::REPEATER_LARGEST_IS_TEXT;
+/// The reason Make Repeater gives when no object can be the boundary, and the Create Mode it takes from the
+/// preferences.
+pub use repeater::{REPEATER_BOUNDARY_KINDS, repeater_create_mode};
 
 /// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
 pub use repeater::last::{RepeaterStartKey, repeater_start_key};
@@ -1061,10 +1064,8 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 /// An Image Trace made off the UI thread, and what it traced (#3098).
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
-/// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
-pub use buildcmds::{
-    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
-};
+/// The Image Trace setting that saved settings can hold and that has no effect.
+pub use buildcmds::REMOVED_TRACE_SETTING;
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
@@ -1122,8 +1123,9 @@ pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
 pub use variablecmds::utf16_order_without_mark;
 
 /// How the Graph Data window's Import Data and Import Data Sets' `%` columns read a graph data
-/// file: its size limit, its text, its cells and the data `graph.setData` takes from them.
-pub use graph::{MAX_GRAPH_DATA_FILE, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
+/// file: its size limit, its text, its cells (those of a pasted block too) and the data
+/// `graph.setData` takes from them.
+pub use graph::{MAX_GRAPH_DATA_FILE, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
 
 /// The kind of variable that drives an object's content (`variable.setBinding`).
 pub(crate) use variablecmds::content_kind;

@@ -35,6 +35,8 @@ struct Preview {
 #[derive(Default)]
 struct Version {
     stamp: Option<FileStamp>,
+    /// The real path of the file that was opened, when the system gave it. The path in the list can lead elsewhere later.
+    real: Option<PathBuf>,
     preview: Option<Preview>,
 }
 
@@ -54,19 +56,86 @@ enum Found {
     Keep,
     /// Keep the version shown and retry soon because another probe is reading a preview.
     Busy,
+    /// Keep the version shown, which has this stamp. The request the probe ran for may read the file.
+    Current(FileStamp),
+    /// Keep the version shown for other requests. The one the probe ran for may not read the file.
+    Refused,
     /// Replace the version shown with the result of this check.
     New(Version),
+}
+
+/// What a probe found.
+struct Probed {
+    /// The limited request the probe ran for ([`limited_request`]).
+    reader: Option<ScopeHandle>,
+    found: Found,
 }
 
 #[derive(Default)]
 struct Entry {
     shown: Version,
+    /// The limited request that a probe found may read the file of `shown`. Another limited request gets the icon.
+    reader: Option<ScopeHandle>,
+    /// The limited request that the newest probe for one ran for.
+    asked_by: Option<ScopeHandle>,
+    /// The newest probe was refused the file, so it did not look for a newer version.
+    refused: bool,
     /// The side the newest probe was asked to fit.
     side: u32,
     /// None while a probe is queued or running.
     next_check: Option<Instant>,
-    /// Wait until `next_check` even if Home asks for a different size.
+    /// Wait until `next_check` even if Home asks for a different size or draws for another request.
     waiting_for_turn: bool,
+}
+
+impl Entry {
+    /// Whether Home may draw the version shown for `limited`, or for the user without one.
+    fn may_show(&self, limited: Option<&ScopeHandle>) -> bool {
+        limited.is_none_or(|here| self.reader.as_ref().is_some_and(|reader| reader.same_reads(here)))
+    }
+
+    /// Whether no probe has looked at the file for `limited`, or since one was refused it, for the user.
+    fn unchecked_for(&self, limited: Option<&ScopeHandle>) -> bool {
+        match limited {
+            Some(here) => self.asked_by.as_ref().is_none_or(|asked| !asked.same_reads(here)),
+            None => self.refused,
+        }
+    }
+
+    /// The revision of what Home draws for `limited`: the version shown, or the icon.
+    fn revision_for(&self, limited: Option<&ScopeHandle>) -> Revision {
+        if self.may_show(limited) { self.shown.revision() } else { Revision::default() }
+    }
+
+    /// Takes the result of a finished probe. Returns whether it changed the version shown.
+    fn take(&mut self, probed: Probed, now: Instant) -> bool {
+        self.waiting_for_turn = matches!(&probed.found, Found::Busy);
+        self.refused = matches!(&probed.found, Found::Refused);
+        self.next_check = Some(now + if self.waiting_for_turn { PROBE_RETRY } else { REFRESH });
+        match probed.found {
+            Found::Keep | Found::Busy => false,
+            Found::Current(stamp) => {
+                if probed.reader.is_some() && self.shown.stamp == Some(stamp) {
+                    self.reader = probed.reader;
+                }
+                false
+            }
+            Found::Refused => {
+                self.reader = None;
+                false
+            }
+            Found::New(version) => {
+                let changed = version.revision() != self.shown.revision();
+                // The user's probe says nothing about who else may read the new version, so a limited request asks again.
+                if probed.reader.is_none() {
+                    self.asked_by = None;
+                }
+                self.reader = probed.reader;
+                self.shown = version;
+                changed
+            }
+        }
+    }
 }
 
 /// Home's recent-file preview cache and background probes for one egui context.
@@ -75,7 +144,7 @@ pub(crate) struct RecentPreviews {
     pub(super) ctx: Arc<egui::Context>,
     /// Cached thumbnails for this context's recent files.
     pub(super) thumbnails: Thumbnails<ThumbKey>,
-    probes: JobQueue<PathBuf, Found>,
+    probes: JobQueue<PathBuf, Probed>,
     probes_pending: Cell<bool>,
     /// Held by the one probe that may read a preview. The other lane still reads stamps.
     turn: Arc<Mutex<()>>,
@@ -130,7 +199,7 @@ impl RecentPreviews {
     }
 
     /// Take finished background probes and update the cache for `recent` without reading files on the calling thread.
-    /// A picture of a file the request being served may not read is dropped, so its icon is drawn.
+    /// A drawn picture that no probe has allowed for the limited request being served is dropped, so its icon is drawn.
     pub(super) fn refresh(&mut self, recent: &[RecentFile]) {
         self.collect(recent, Instant::now());
     }
@@ -139,7 +208,8 @@ impl RecentPreviews {
         if craft::ui::runtime::measure::active(&self.ctx) {
             return;
         }
-        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| holds_preview(path) && may_read(path)).collect();
+        let wanted: HashSet<_> = recent.iter().map(|file| file.path.as_path()).filter(|path| holds_preview(path)).collect();
+        let limited = limited_request();
         let entries = self.entries.get_mut();
         let previous_count = entries.len();
         entries.retain(|path, _| wanted.contains(path.as_path()));
@@ -150,15 +220,8 @@ impl RecentPreviews {
 
         let mut changed = HashSet::new();
         while let Some(finished) = self.probes.try_recv() {
-            if let Some(entry) = entries.get_mut(&finished.key) {
-                entry.waiting_for_turn = matches!(&finished.result, Found::Busy);
-                entry.next_check = Some(now + if entry.waiting_for_turn { PROBE_RETRY } else { REFRESH });
-                if let Found::New(version) = finished.result {
-                    if version.revision() != entry.shown.revision() {
-                        changed.insert(finished.key);
-                    }
-                    entry.shown = version;
-                }
+            if entries.get_mut(&finished.key).is_some_and(|entry| entry.take(finished.result, now)) {
+                changed.insert(finished.key);
             }
         }
         if !changed.is_empty() {
@@ -167,9 +230,13 @@ impl RecentPreviews {
                 entry.next_check = Some(now);
             }
         }
-        if removed || !changed.is_empty() {
-            self.thumbnails
-                .retain(&self.ctx, |key| matches!(key, ThumbKey::Recent(path) if wanted.contains(path.as_path()) && !changed.contains(path)));
+        let may_show = |path: &PathBuf| entries.get(path).is_none_or(|entry| entry.may_show(limited.as_ref()));
+        let hides = entries.iter().any(|(path, entry)| entry.shown.preview.is_some() && !may_show(path));
+        if removed || hides || !changed.is_empty() {
+            self.thumbnails.retain(
+                &self.ctx,
+                |key| matches!(key, ThumbKey::Recent(path) if wanted.contains(path.as_path()) && !changed.contains(path) && may_show(path)),
+            );
         }
         self.retry_waiting_probes(now);
     }
@@ -193,31 +260,42 @@ impl RecentPreviews {
     }
 
     /// The version of `key`'s picture that is ready, after asking for a probe when one is due.
-    /// Check every [`REFRESH`] or when the size changes, and wait [`PROBE_RETRY`] after a busy probe.
-    /// `stamp_of` reads the file's stamp on the worker.
+    /// Check every [`REFRESH`], when the size changes or for another request, and wait [`PROBE_RETRY`] after a busy probe.
+    /// Whether a limited request may read the file can need a look at the disk, so the probe finds out, and the revision
+    /// is that of the icon until then. `stamp_of` reads the file's stamp on the worker.
     fn revision_with(&self, key: &ThumbKey, side: u32, now: Instant, stamp_of: impl FnOnce(&Path) -> Option<FileStamp> + Send + 'static) -> Revision {
         let ThumbKey::Recent(path) = key else { return Revision::default() };
         if !holds_preview(path) {
             return Revision::default();
         }
+        let limited = limited_request();
         let mut entries = self.entries.borrow_mut();
         if craft::ui::runtime::measure::active(&self.ctx) {
-            return entries.get(path).map_or_else(|| Version::default().revision(), |entry| entry.shown.revision());
+            return entries.get(path).map_or_else(|| Version::default().revision(), |entry| entry.revision_for(limited.as_ref()));
         }
         let entry = entries.entry(path.clone()).or_insert_with(|| Entry { next_check: Some(now), ..Entry::default() });
         if let Some(next) = entry.next_check {
             let resized = !entry.waiting_for_turn && entry.shown.preview.is_some() && entry.side != side;
-            if now >= next || resized {
+            let unchecked = !entry.waiting_for_turn && entry.unchecked_for(limited.as_ref());
+            if now >= next || resized || unchecked {
                 entry.next_check = None;
                 entry.side = side;
+                if limited.is_some() {
+                    entry.asked_by.clone_from(&limited);
+                }
                 let (path, stamp, shown_side) = (path.clone(), entry.shown.stamp, entry.shown.side());
-                let (scope, turn) = (ScopeHandle::capture(), Arc::clone(&self.turn));
+                let shown_real = entry.shown.real.clone();
+                let (scope, turn, reader) = (ScopeHandle::capture_now(), Arc::clone(&self.turn), limited.clone());
                 self.probes_pending.set(true);
                 self.probes.submit(path.clone(), Priority::VISIBLE, move |cancel| {
-                    scope.run(|| {
-                        let current = |found: FileStamp| Some(found) == stamp && shown_side.is_none_or(|shown| shown == side);
+                    let found = scope.run(|| {
+                        // The request must be allowed the file the version shown was read from too.
+                        let current = |found: FileStamp| {
+                            Some(found) == stamp && shown_side.is_none_or(|shown| shown == side) && check_read_opened(shown_real.as_deref()).is_ok()
+                        };
                         read_version(&path, side, &turn, cancel, current, stamp_of)
-                    })
+                    });
+                    Probed { reader, found }
                 });
                 if self.probe_retry_at.get().is_none() {
                     self.retry_waiting_probes(now);
@@ -226,19 +304,20 @@ impl RecentPreviews {
                 self.ctx.request_repaint_after(next.duration_since(now));
             }
         }
-        entry.shown.revision()
+        entry.revision_for(limited.as_ref())
     }
 }
 
-fn open_checked(path: &Path) -> Result<File, QuickLookError> {
+/// Open `path` if the request may read the file it leads to. Returns the file with its real path, when the system gives it.
+fn open_checked(path: &Path) -> Result<(File, Option<PathBuf>), QuickLookError> {
     let file = open_regular(path)?;
     let real = opened_path(&file, path).ok();
     check_read_opened(real.as_deref()).map_err(QuickLookError::Read)?;
-    Ok(file)
+    Ok((file, real))
 }
 
-/// Read a preview fitted to `side`. Keep the version shown if it is `current`, the probe is canceled,
-/// or the file changes during the read. Retry soon if another probe is reading a preview.
+/// Read a preview fitted to `side`. Keep the version shown if it is `current`, the request may not read the file, the
+/// probe is canceled, or the file changes during the read. Retry soon if another probe is reading a preview.
 /// `turn` is held while the preview is read, since a document's JSON can take up to 256 MiB in memory.
 fn read_version(
     path: &Path,
@@ -249,12 +328,13 @@ fn read_version(
     stamp_of: impl FnOnce(&Path) -> Option<FileStamp>,
 ) -> Found {
     if !may_read(path) {
-        return Found::New(Version::default());
+        return Found::Refused;
     }
     let Some(stamp) = stamp_of(path) else { return Found::New(Version::default()) };
     if current(stamp) {
-        return Found::Keep;
+        return Found::Current(stamp);
     }
+    let mut real = None;
     let read = {
         let _one = match turn.try_lock() {
             Ok(guard) => guard,
@@ -264,13 +344,16 @@ fn read_version(
         if cancel.is_cancelled() {
             return Found::Keep;
         }
-        open_checked(path).and_then(|file| thumbnail_from_opened(file, MAX_FILE, f64::from(side), f64::from(side), || cancel.is_cancelled()))
+        open_checked(path).and_then(|(file, opened)| {
+            real = opened;
+            thumbnail_from_opened(file, MAX_FILE, f64::from(side), f64::from(side), || cancel.is_cancelled())
+        })
     };
     if cancel.is_cancelled() {
         return Found::Keep;
     }
     if !may_read(path) {
-        return Found::New(Version::default());
+        return Found::Refused;
     }
     if FileStamp::at(path) != Some(stamp) {
         return Found::Keep;
@@ -284,25 +367,27 @@ fn read_version(
         let size = [picture.width as usize, picture.height as usize];
         Preview { side, image: visible.then(|| egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba)) }
     });
-    Found::New(Version { stamp: Some(stamp), preview })
+    Found::New(Version { stamp: Some(stamp), real, preview })
 }
 
 fn holds_preview(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()).is_some_and(vectorcraft_format::is_native_or_template_ext)
 }
 
-/// Whether the request being served, or the user when none is, may read `path`. Only a check under read roots looks
-/// the path up.
+/// The limits of the request being served, or `None` when it may read every file, as the user may. No file is looked up.
+fn limited_request() -> Option<ScopeHandle> {
+    check_read_opened(None).is_err().then(ScopeHandle::capture_now)
+}
+
+/// Whether the request a probe runs for may read `path`. Under read roots this looks the path up, which can wait on an
+/// unresponsive drive, so only probes call it.
 fn may_read(path: &Path) -> bool {
     check_read(&path.to_string_lossy()).is_ok()
 }
 
 impl ThumbSource<ThumbKey> for RecentPreviews {
-    /// A file the request being served may not read is not probed: it has the revision of a file without a preview.
+    /// A file that no probe has allowed for the limited request being served has the revision of a file without a preview.
     fn revision(&self, key: &ThumbKey, request: &ThumbRequest) -> Revision {
-        if matches!(key, ThumbKey::Recent(path) if !may_read(path)) {
-            return Revision::default();
-        }
         self.revision_with(key, request.side, Instant::now(), FileStamp::at)
     }
 
@@ -310,7 +395,8 @@ impl ThumbSource<ThumbKey> for RecentPreviews {
     fn render(&self, key: &ThumbKey, _: &ThumbRequest) -> ThumbRender {
         let ThumbKey::Recent(path) = key else { return ThumbRender::Blank };
         let entries = self.entries.borrow();
-        let image = entries.get(path).and_then(|entry| entry.shown.preview.as_ref()?.image.clone());
+        let entry = entries.get(path).filter(|entry| entry.may_show(limited_request().as_ref()));
+        let image = entry.and_then(|entry| entry.shown.preview.as_ref()?.image.clone());
         image.map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
 }

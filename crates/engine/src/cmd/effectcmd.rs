@@ -2077,13 +2077,16 @@ pub(crate) struct RasterBudget {
     /// The objects that expansions may still make, starting from
     /// [`vectorcraft_doc::live::max_generated`]. An object whose expansion makes more stays as it is.
     /// What is made and then discarded stays counted, except the paint of a clipping path that expands
-    /// once to check it, which counts twice inside another expansion.
+    /// once to check it. While an expansion that takes from them is running, its placement limit holds
+    /// what is left ([`Self::room`]).
     objects_left: usize,
     /// Whether an expansion that takes from [`Self::objects_left`] is running
     /// ([`Self::within_object_limit`]).
     counting_objects: bool,
-    /// Whether an expansion made more objects than were left ([`Self::objects_for_fills`]).
-    objects_refused: bool,
+    /// How many expansions made more objects than were left.
+    refusals: usize,
+    /// The objects left as they are because of that ([`Self::note_refused`]).
+    refused: HashSet<NodeId>,
     /// The rendering that art may still take, discarded art included. `None`: no such limit.
     pub(crate) renders: Option<Renders>,
     pub(crate) left: usize,
@@ -2154,11 +2157,22 @@ fn counted_art(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
 
 impl RasterBudget {
     fn room(&self) -> Room {
-        Room { images: self.images, pixels: self.pixels, objects: self.objects_left }
+        let objects = if self.counting_objects { vectorcraft_doc::live::placement_unspent() } else { self.objects_left };
+        Room { images: self.images, pixels: self.pixels, objects }
     }
 
     fn set_room(&mut self, room: Room) {
-        (self.images, self.pixels, self.objects_left) = (room.images, room.pixels, room.objects);
+        (self.images, self.pixels) = (room.images, room.pixels);
+        self.set_objects_left(room.objects);
+    }
+
+    /// Set how many objects expansions may still make, the one running included.
+    fn set_objects_left(&mut self, objects: usize) {
+        if self.counting_objects {
+            vectorcraft_doc::live::set_placement_left(objects);
+        } else {
+            self.objects_left = objects;
+        }
     }
 
     pub(crate) fn new() -> Self {
@@ -2167,7 +2181,8 @@ impl RasterBudget {
             pixels: MAX_RASTER_PIXELS,
             objects_left: vectorcraft_doc::live::max_generated(),
             counting_objects: false,
-            objects_refused: false,
+            refusals: 0,
+            refused: HashSet::new(),
             renders: None,
             left: 0,
             strokes_left: 0,
@@ -2179,10 +2194,12 @@ impl RasterBudget {
         }
     }
 
-    /// The objects that the effects of fills may still make when Expand expands those next. None once an
-    /// object stayed as it is because its effects made too many: it keeps them then too.
-    fn objects_for_fills(&self) -> usize {
-        if self.objects_refused { 0 } else { self.objects_left }
+    /// Object `id` stays as it is. When effects made too many objects since [`Self::refusals`] was
+    /// `before`, that is why, and Expand keeps the fills and strokes in it too.
+    fn note_refused(&mut self, id: NodeId, before: usize) {
+        if self.refusals > before {
+            self.refused.insert(id);
+        }
     }
 
     /// Go back to `before` for expansions that are discarded, but for what they rendered.
@@ -2254,14 +2271,14 @@ impl RasterBudget {
         if self.counting_objects {
             let art = evaluate(self);
             let fits = reserve_placement_work(|| 0);
-            self.objects_refused |= !fits;
+            self.refusals += usize::from(!fits);
             return fits.then_some(art);
         }
         self.counting_objects = true;
         let mut left = self.objects_left;
         let made = with_placement_work_limiting_copies(&mut left, || (evaluate(self), 0));
         (self.objects_left, self.counting_objects) = (left, false);
-        self.objects_refused |= made.is_none();
+        self.refusals += usize::from(made.is_none());
         made.map(|(art, _)| art)
     }
 
@@ -2713,7 +2730,11 @@ fn expand_node_except(
                         item.effects_mut().clear();
                     }
                 }
-                let Some(m) = raster.try_complete(|_| effects::expanded_clip(&n)) else { return };
+                let refusals = raster.refusals;
+                let Some(m) = raster.try_complete(|_| effects::expanded_clip(&n)) else {
+                    raster.note_refused(id, refusals);
+                    return;
+                };
                 raster.wrap_dropped |= m.as_ref().is_some_and(|m| clip_lost_wrap(&n, [m], None));
                 let mut m = m.unwrap_or(n);
                 fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
@@ -3169,8 +3190,11 @@ fn expanded_parts(
     if skip.keeps(&n) || !expandable(&n) {
         return None;
     }
+    let refusals = raster.refusals;
     let Some(parts) = raster.try_complete(|_| separate_expandable_parts(d, &n, skip)) else {
-        let clip = n.clipping_path()?.id;
+        let clip = n.clipping_path().map(|c| c.id);
+        raster.note_refused(clip.unwrap_or(id), refusals);
+        let clip = clip?;
         // Without its clipping path too, an expansion inside one that is past the object limit fails.
         if !skip.other.insert(clip) {
             return None;
@@ -3217,13 +3241,14 @@ fn expanded_parts(
             *skip = saved;
             if raster.left_counts() != left {
                 raster.leave_parent(left);
+                raster.note_refused(clip, refusals);
                 skip.other.insert(clip);
                 let result = expanded_node(d, n, brushes, skip, out, raster);
                 skip.other.remove(&clip);
                 return result;
             }
             // The paint is made again below, in place of what the check made.
-            raster.objects_left = start.objects;
+            raster.set_objects_left(start.objects);
             // Frame and fill paint precede these members; reserve the remaining paint.
             for c in n.children_over_clipping_path().skip(1) {
                 let used = trial_remaining.get(&c.id).copied().unwrap_or(start).past(remaining);
@@ -3261,6 +3286,7 @@ fn expanded_parts(
         if raster.left_counts() != left && has_seeded_frame(&group) {
             restore(d, out, raster);
             raster.leave_parent(left);
+            raster.note_refused(id, refusals);
             return None;
         }
         // Export preparation shares the source id between the group, frame and text. Editable
@@ -3481,6 +3507,7 @@ fn expanded_art(
     // What the raster budget had left before those expansions: it gets back what they took.
     let budget_before = (raster.images, raster.pixels, raster.blends_lost);
     let left_before = raster.left_counts();
+    let refusals = raster.refusals;
     // The document before the solids of a placed document in `n` bring resources of its file in.
     let document_before = joins_resources(d, &n).then(|| d.clone());
     // `n` stays as it is: `out` lists nothing of it, and the document and the raster budget lose
@@ -3497,6 +3524,7 @@ fn expanded_art(
         }
         (raster.images, raster.pixels, raster.blends_lost) = budget_before;
         raster.leave_parent(left_before);
+        raster.note_refused(id, refusals);
     };
     if effects::has_adjustment(&n) {
         let Some(adjusted) = raster
@@ -4002,18 +4030,32 @@ fn draws_plugin_effect(d: &Document, n: &Node, seen: &mut std::collections::Hash
 }
 
 fn expand_appearance(s: &mut Session, p: &Value) -> Result<Value> {
-    expand_appearance_except(s, p, &mut Vec::new(), false, &mut vectorcraft_doc::live::max_generated())
+    expand_appearance_except(s, p, &mut Vec::new(), false, &mut EffectObjects::new())
 }
 
-/// Object Expand keeps sampled copies with projection or visible row effects linked. `objects` is how many
-/// objects the effects may make, and then how many those of fills may still make
-/// ([`RasterBudget::objects_for_fills`]).
+/// The objects that the effects of one Expand make: those of Expand Appearance, and then those of the
+/// strokes, gradient fills and pattern fills that it expands.
+pub(super) struct EffectObjects {
+    /// How many objects they may still make.
+    pub(super) left: usize,
+    /// The objects that stay as they are because their effects made more than that, and what is in them.
+    pub(super) whole: HashSet<NodeId>,
+}
+
+impl EffectObjects {
+    pub(super) fn new() -> Self {
+        Self { left: vectorcraft_doc::live::max_generated(), whole: HashSet::new() }
+    }
+}
+
+/// Object Expand keeps sampled copies with projection or visible row effects linked. The effects take from
+/// `objects`, which gets the objects that stay as they are because they made too many.
 pub(super) fn expand_appearance_except(
     s: &mut Session,
     p: &Value,
     linked: &mut Vec<NodeId>,
     select_paint: bool,
-    objects: &mut usize,
+    objects: &mut EffectObjects,
 ) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
     with_trim_param(s, p, C, |s| {
@@ -4053,7 +4095,13 @@ fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
 /// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
 /// [`expand_appearance_except`].
-fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>, select_paint: bool, objects: &mut usize) -> Result<Value> {
+fn expand_appearance_of(
+    s: &mut Session,
+    roots: Vec<NodeId>,
+    linked: &mut Vec<NodeId>,
+    select_paint: bool,
+    objects: &mut EffectObjects,
+) -> Result<Value> {
     let doc = &s.doc()?.doc;
     // Mask art is not in the document's node index.
     let (keep, sampled_in_clip): (HashSet<_>, HashSet<_>) =
@@ -4094,7 +4142,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = rasterfx::contour_counts();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
-    let mut raster = RasterBudget { objects_left: *objects, ..RasterBudget::new() };
+    let mut raster = RasterBudget { objects_left: objects.left, ..RasterBudget::new() };
     let expanded = s.edit("Expand Appearance", |d, sel| {
         let before = d.clone();
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
@@ -4156,7 +4204,13 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
         Ok((out, skip.sampled_copies))
     });
-    *objects = raster.objects_for_fills();
+    objects.left = raster.objects_left;
+    let d = &s.doc()?.doc;
+    for n in raster.refused.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            objects.whole.insert(c.id);
+        });
+    }
     let (ids, copies) = expanded?;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });

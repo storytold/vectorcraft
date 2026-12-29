@@ -270,7 +270,7 @@ impl Gradient {
     pub fn without_links(&self) -> Gradient {
         let mut g = self.clone();
         for s in &mut g.stops {
-            (s.swatch, s.tint, s.plates) = (None, 1.0, None);
+            (s.swatch, s.tint, s.plates, s.tints) = (None, 1.0, None, None);
         }
         g
     }

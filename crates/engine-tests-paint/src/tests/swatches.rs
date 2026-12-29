@@ -984,6 +984,28 @@ fn any_kind_refuses_paints_a_swatch_cannot_hold() {
     assert_eq!(s.doc().unwrap().history.undo.len(), depth);
 }
 
+/// Renaming keeps a spot swatch's tint source, and undo restores it after a color or type change.
+#[test]
+fn a_swatch_edit_keeps_its_tint_source_only_for_the_same_spot_color() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let ink = Color::cmyk(0.2, 0.9, 0.4, 0.1);
+    let rgb = Color::rgb(0.7, 0.2, 0.5);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": ink, "spot": true}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_tint_source("Ink", rgb);
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Harbor"}));
+    assert!(!doc(&s).tint_sources.contains_key("Ink"));
+    let source = doc(&s).tint_sources["Harbor"];
+    assert_eq!(source.ink, rgb);
+
+    for params in [json!({"name": "Harbor", "color": {"c": 70, "m": 20, "y": 10, "k": 0}}), json!({"name": "Harbor", "spot": false})] {
+        run(&mut s, "swatch.edit", params);
+        assert!(!doc(&s).tint_sources.contains_key("Harbor"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(doc(&s).tint_sources["Harbor"], source);
+    }
+}
+
 #[test]
 fn renaming_a_gradient_swatch_relinks_the_paints_that_name_it() {
     let mut s = session();

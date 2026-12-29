@@ -216,6 +216,8 @@
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
 //!   it ([`held_wait`]).
+//! - `idle-frame`: a test expects the app to ask for no more frames while the scan of the system's fonts
+//!   can still run ([`idle_frame`]).
 //! - `unheld-answer`: a test turns `hold_answers` off and then asserts that the comparison of a save is
 //!   still pending ([`unheld_answer`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
@@ -281,6 +283,15 @@
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
 //!
+//! `path-slash` also reads code that ships: a path of the file system whose `\` becomes `/` on every
+//! system, though only Windows writes `\` between names ([`path_slash`]).
+//!
+//! Two rules read code that ships, for a part of a file that is left out without a warning:
+//! - `lost-setting`: a reader of the document that drops a value it cannot read and does not count it
+//!   ([`lost_setting`]).
+//! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
+//!   ([`dropped_notes`]).
+//!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -338,6 +349,7 @@ mod direct_files;
 mod document_date;
 mod double_borrow;
 mod dropped_frame;
+mod dropped_notes;
 mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
@@ -355,10 +367,12 @@ mod font_version;
 mod hand_caption;
 mod held_wait;
 pub mod icons;
+mod idle_frame;
 mod inexact_turn;
 mod last_by_name;
 mod link_time;
 mod loops;
+mod lost_setting;
 mod memo;
 mod message_borrow;
 mod moved_code;
@@ -368,6 +382,7 @@ mod os_paths;
 mod paired_search;
 mod panel_dialog;
 mod parallel;
+mod path_slash;
 mod path_word;
 mod plugin_time;
 mod private_guides;
@@ -529,6 +544,10 @@ pub enum Rule {
     RandomSource,
     UncheckedRow,
     DroppedRange,
+    PathSlash,
+    LostSetting,
+    DroppedNotes,
+    IdleFrame,
 }
 
 impl Rule {
@@ -616,6 +635,10 @@ impl Rule {
         Rule::RandomSource,
         Rule::UncheckedRow,
         Rule::DroppedRange,
+        Rule::PathSlash,
+        Rule::LostSetting,
+        Rule::DroppedNotes,
+        Rule::IdleFrame,
     ];
 
     pub fn id(self) -> &'static str {
@@ -703,6 +726,10 @@ impl Rule {
             Rule::RandomSource => "random-source",
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
+            Rule::PathSlash => "path-slash",
+            Rule::LostSetting => "lost-setting",
+            Rule::DroppedNotes => "dropped-notes",
+            Rule::IdleFrame => "idle-frame",
         }
     }
 
@@ -911,6 +938,14 @@ impl Rule {
             Rule::DroppedRange => {
                 "keep the whole output of the field: show its `out_of_range` message, as `range_message` in `panels/properties/tool_rows.rs` does, and in a `Param::custom` row call `cx.unparsed(typed.edit.unparsed)`"
             }
+            Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
+            Rule::LostSetting => {
+                "count the value with `crate::lost::count` when it is dropped, so opening the file warns, or return the error. If leaving it out changes nothing the user can see, say so in an allow comment"
+            }
+            Rule::DroppedNotes => {
+                "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
+            }
+            Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
         }
     }
 
@@ -1010,9 +1045,10 @@ fn route_gate_changed(
 /// Whether `hit` is a slow loop, a copied file or a thread start, which also counts on an unchanged line
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
-/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean` and
-/// `random-source`, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose hit is on the
-/// row or the field while a later call or statement can lead to it.
+/// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
+/// `random-source`, `path-slash`, `lost-setting` and `dropped-notes`, which read the code that ships too, and of
+/// `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a later call or statement can
+/// lead to it. An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1024,6 +1060,10 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RandomSource
             | Rule::UncheckedRow
             | Rule::DroppedRange
+            | Rule::PathSlash
+            | Rule::LostSetting
+            | Rule::DroppedNotes
+            | Rule::IdleFrame
     )
 }
 
@@ -3710,6 +3750,10 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));
+    hits.extend(path_slash::hits(&file, inherited_cfgs));
+    hits.extend(lost_setting::hits(&file, inherited_cfgs));
+    hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(idle_frame::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
