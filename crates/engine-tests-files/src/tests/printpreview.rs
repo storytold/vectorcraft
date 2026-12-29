@@ -1455,6 +1455,133 @@ fn the_type_of_brushes_in_live_objects_and_instances_is_named_where_it_shows() {
     }
 }
 
+/// How many fallback font warnings the pages of two artboards give: `inside`, and one around `outside`.
+fn named_on(s: &mut Session, inside: (f64, f64), outside: craft_geom::Rect) -> [usize; 2] {
+    for board in [
+        json!({"index": 0, "x": inside.0 - 3.0, "y": inside.1 - 3.0, "width": 6, "height": 6}),
+        json!({"index": 1, "x": outside.x0, "y": outside.y0, "width": outside.width(), "height": outside.height()}),
+    ] {
+        s.execute("artboard.setProps", &board).unwrap();
+    }
+    ["1", "2"].map(|range| preview_fallback(s, json!({"artboards": "range", "range": range})).len())
+}
+
+/// A raster effect, color adjustment or Vector Halftone draws the brushes in an object again near where
+/// they are, and a Vector Bevel draws them on the strokes it keeps. Their type is named on a page with
+/// the copies and not on a page inside the brushed rectangle, away from them. A Radial Blur can move the
+/// copies and Crystallize spreads their colors, so there the type is named on both pages.
+#[test]
+fn the_type_of_brushes_beneath_kept_effects_is_named_near_the_brushes() {
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 10, "blur": 0}), 0);
+    let bevel = ("stylize.vectorBevel", json!({}), 0);
+    let cases = [
+        ("path", vec![shadow.clone(), bevel.clone()]),
+        ("compound path", vec![bevel.clone()]),
+        ("symbol", vec![shadow.clone()]),
+        ("repeat", vec![shadow.clone()]),
+        (
+            "group",
+            vec![
+                shadow,
+                ("adjust.brightnessContrast", json!({"brightness": 10}), 0),
+                ("addon.color.halftone", json!({"frequency": 20}), 0),
+                bevel,
+                ("blur.radial", json!({}), 1),
+                ("pixelate.crystallize", json!({"cellSize": 10}), 1),
+            ],
+        ),
+    ];
+    for (kind, effects) in cases {
+        for (effect, params, inside) in effects {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+            scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+            let mut id = brushed_art(&mut s, kind);
+            if kind == "group" {
+                id = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+            } else if kind == "compound path" {
+                let beside = s.execute("shape.rectangle", &json!({"x": 250, "y": 60, "width": 20, "height": 60})).unwrap()["id"].clone();
+                let made = s.execute("object.compoundPath.make", &json!({"ids": [id.0, beside]})).unwrap();
+                s.execute("brush.apply", &json!({"name": "Words", "ids": [made["id"]]})).unwrap();
+                id = NodeId(made["id"].as_u64().unwrap());
+            }
+            s.edit("Add an effect", |d, _| {
+                let effect = vectorcraft_doc::Effect { id: effect.into(), params, visible: true };
+                d.node_mut(id).unwrap().appearance.effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            let named = named_on(&mut s, (140.0, 90.0), craft_geom::Rect::new(20.0, 20.0, 260.0, 160.0));
+            assert_eq!(named, [inside, 1], "{kind} with {effect}");
+        }
+    }
+}
+
+/// The brushes in a placed file draw along the paths of the file where the document places them, also
+/// when the document scales the file, and with a shadow of the placed file. A clipping path inside the
+/// brushed rectangle of the file leaves the type out of every page.
+#[test]
+fn the_type_of_brushes_in_a_placed_file_is_named_where_it_shows() {
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    scatter_of_type(&mut src, "Words", "Nonexistent Sans Probe");
+    brushed_rectangle(&mut src, "Words");
+    let folder = crate::tests_links::Folder::new("brushes-of-a-placed-file");
+    let path = folder.file("brushed.vectorcraft");
+    crate::tests_links::save(&mut src, &path);
+    for (scale, shadow, clipped) in [(1.0, false, false), (2.0, false, false), (1.0, true, false), (1.0, false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200, "artboards": 2})).unwrap();
+        let id = NodeId(s.execute("file.place", &json!({"path": path, "at": [150, 100]})).unwrap()["ids"][0].as_u64().unwrap());
+        let mut placed = craft_geom::Rect::ZERO;
+        s.edit("Scale the file", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            if shadow {
+                let params = json!({"x": 0, "y": 10, "blur": 0});
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("the file is placed") };
+            p.xf = craft_geom::Affine::scale(scale) * p.xf;
+            placed = p.bounds();
+            Ok(())
+        })
+        .unwrap();
+        // The center of the rectangle in the file, 300 by 200 pt.
+        let inside = (placed.x0 + placed.width() * 140.0 / 300.0, placed.y0 + placed.height() * 90.0 / 200.0);
+        if clipped {
+            let clip = json!({"x": inside.0 - 20.0, "y": inside.1 - 10.0, "width": 40, "height": 20});
+            let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].clone();
+            s.execute("object.clippingMask.make", &json!({"ids": [id.0, clip]})).unwrap();
+        }
+        let named = named_on(&mut s, inside, placed);
+        assert_eq!(named, [0, usize::from(!clipped)], "scaled by {scale}, with a shadow: {shadow}, clipped: {clipped}");
+    }
+}
+
+/// The art that a symbol instance in perspective draws has its brushed stroke on the plane.
+#[test]
+fn the_brush_art_of_an_instance_in_perspective_is_on_its_plane() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+    let id = brushed_art(&mut s, "symbol");
+    s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let instance = d.node(id).unwrap();
+    assert!(instance.projection().is_some(), "the instance is on a plane");
+    let art = vectorcraft_render::live_brush_art(&d.symbol_boxes(), instance, &mut 1000).unwrap();
+    let mut brushed = vec![];
+    art.walk(&mut |n| {
+        if n.appearance.items.iter().any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.brush.as_deref() == Some("Words"))) {
+            brushed.extend(n.geometric_bounds());
+        }
+    });
+    let plane = instance.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+    assert_eq!(brushed.len(), 1, "one brushed rectangle");
+    assert!(plane.inflate(2.0, 2.0).contains_rect(brushed[0]), "{:?} on the plane in {plane:?}", brushed[0]);
+    assert_ne!(brushed[0], craft_geom::Rect::new(40.0, 40.0, 240.0, 140.0), "as flat art");
+}
+
 /// The art of a live object or symbol instance is made while the objects in it fit in what is left, and
 /// each object made comes off that.
 #[test]
