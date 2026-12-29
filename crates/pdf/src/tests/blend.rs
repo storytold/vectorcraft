@@ -1564,14 +1564,16 @@ fn blending_warp_pieces_knock_out_the_pieces_below() {
 
 /// Pieces that all have one blend mode blend with the art below the warped image and not with each other,
 /// on the canvas and in the PDF opened again. When the warped image is isolated, they do not blend with that
-/// art either. The file has them in one group with that blend mode and no PDF knockout group.
+/// art either, nor when it is over a green square in a knockout group that is isolated. The file has them in
+/// one group with that blend mode, and no PDF knockout group for a warped image that is alone.
 #[test]
 fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
-    for (isolated, alpha, upper_want, lower_want) in [
-        (false, 255, [200, 0, 0], [0, 200, 0]),
-        (false, 128, [227, 127, 0], [127, 227, 0]),
-        (true, 255, [200, 0, 200], [0, 200, 200]),
-        (true, 128, [227, 127, 100], [127, 227, 100]),
+    for (isolated, over_square, alpha, upper_want, lower_want) in [
+        (false, false, 255, [200, 0, 0], [0, 200, 0]),
+        (false, false, 128, [227, 127, 0], [127, 227, 0]),
+        (true, false, 255, [200, 0, 200], [0, 200, 200]),
+        (true, false, 128, [227, 127, 100], [127, 227, 100]),
+        (true, true, 255, [200, 0, 200], [0, 200, 200]),
     ] {
         for masked in [false, true] {
             let mut d = Document::new(100.0, 100.0);
@@ -1580,10 +1582,17 @@ fn warp_pieces_with_one_blend_mode_are_one_blending_group() {
             let mut upper = half_piece(&mut d, "upper", [200, 0, 200, alpha], masked, true);
             (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
             let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
-            (group.knockout, group.isolate) = (vectorcraft_doc::Knockout::On, isolated);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            if over_square {
+                let mut square = rect(Rect::new(0.0, 0.0, 100.0, 100.0), (0.0, 0.6, 0.0));
+                (square.id, group.id) = (d.alloc_id(), d.alloc_id());
+                group = Node::group(NodeId(0), vec![square.into(), group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+            group.isolate = isolated;
             add(&mut d, group);
-            let case = format!("isolated {isolated}, alpha {alpha}, masked {masked}");
-            assert!(!text(&d).contains("/Ktrue"), "{case}");
+            let case = format!("isolated {isolated}, over a square {over_square}, alpha {alpha}, masked {masked}");
+            assert!(over_square || !text(&d).contains("/Ktrue"), "{case}");
             let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
             for (what, drawn) in [("canvas", &d), ("file", &back)] {
                 let image = vectorcraft_testkit::raster::render_artboard(drawn);

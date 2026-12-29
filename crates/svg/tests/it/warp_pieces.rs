@@ -1238,6 +1238,52 @@ fn scaled_pieces_of_an_opaque_distorted_image_take_no_knockout_masks() {
     }
 }
 
+/// The pieces of the opaque distorted image `key`, scaled up by `scale` and moved right by `right`, without the
+/// triangles that they were cut with. They reach past their triangles in proportion to the scale.
+fn pieces_without_cuts(d: &mut Document, key: &str, scale: f64, right: f64) -> Vec<Node> {
+    let q = [(10.0, 10.0), (90.0, 20.0), (90.0, 80.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y));
+    let n = distorted_image(d, q, 64);
+    let blob = d.images["pic"].clone();
+    d.images.insert(key.into(), blob);
+    let mut art = vectorcraft_doc::image_quad::distorted_art(&n).unwrap();
+    art.transform(Affine::translate((right, 0.0)) * Affine::scale(scale), true);
+    let mut pieces: Vec<Node> = vectorcraft_doc::image_quad::distorted_pieces(&art).iter().map(|piece| Node::clone(piece)).collect();
+    for piece in &mut pieces {
+        piece.extras_mut().warp_outline = None;
+        let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+        im.key = key.into();
+    }
+    pieces
+}
+
+/// In a file without the triangles that the pieces were cut with, the pieces of two opaque warped images of
+/// different scales in one knockout group take no knockout masks. They do when the image inside one piece of the
+/// smaller image was shrunk, also when the group has more pieces of the larger image.
+#[test]
+fn pieces_of_two_warped_images_are_compared_with_their_own_image() {
+    for shrunk in [false, true] {
+        let mut d = Document::new(1200.0, 1000.0);
+        let mut pieces = pieces_without_cuts(&mut d, "small", 2.0, 0.0);
+        let large = pieces_without_cuts(&mut d, "large", 10.0, 200.0);
+        assert!(large.len() > 4, "{}", large.len());
+        if shrunk {
+            pieces.truncate(4);
+            // The upper piece of the cell in the image's corner, shrunk about its incenter.
+            let corners = vectorcraft_doc::live::warp_piece_corners(&pieces[1]).unwrap();
+            let sides = [0, 1, 2].map(|i| corners[(i + 1) % 3].distance(corners[(i + 2) % 3]));
+            let perimeter: f64 = sides.iter().sum();
+            let center = corners.iter().zip(sides).fold(craft_geom::Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+            let image = std::sync::Arc::make_mut(&mut pieces[1].children_mut().unwrap()[1]);
+            let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+            im.xf = Affine::translate(center) * Affine::scale(0.95) * Affine::translate(-center) * im.xf;
+        }
+        pieces.extend(large);
+        let svg = export_full(&knockout_page(d, pieces, false), &ExportOptions::default(), None).svg;
+        assert_eq!(svg.contains("id=\"knockout"), shrunk, "shrunk {shrunk}");
+    }
+}
+
 /// The start of the warning that pieces are written without knockout masks.
 // test-lint: allow copied-message an integration test sees only the public API, and the crate keeps this text private
 const CROWDED_PIECES: &str = "pieces of warped images with too many overlapping neighbors";
