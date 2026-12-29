@@ -812,6 +812,10 @@ The rule follows the locals of one function, also into the text of `format!("{no
 
 `path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
 
+### Links read without their namespace
+
+`foreign-href` reads the code that ships. It reports `attribute("href")` and `attribute_node("href")`, which give the first `href` of an XML element in any namespace: `old` on `<a xlink:href="old" href="new">`. A plain `href` wins over an `xlink:href` in either order (<https://www.w3.org/TR/SVG2/linking.html#XLinkRefAttrs>). In the SVG import, take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`. The rule does not follow a name from a constant or a local. When the code has to read the link as a library does, write `// test-lint: allow foreign-href <reason>` on the line above.
+
 ### Settings of a file that cannot be used
 
 A document opens without a value that this version cannot read, and a warning says what is missing. `vectorcraft_doc::lost` counts such values, and `vectorcraft_format::load_file` gives the warnings in `depth_notes`.
