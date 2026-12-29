@@ -1443,8 +1443,8 @@ fn the_palette_starts_with_registration() {
 }
 
 /// A CMYK document's spot color defined in RGB is written with its CMYK equivalent, and opens again
-/// in it: its swatch and the art linked to it at a tint. Without the document's color model it
-/// opens in RGB.
+/// in it: its swatch and the art linked to it. A tint of it, and without the document's color model
+/// all of it, opens in RGB.
 #[test]
 fn a_cmyk_documents_rgb_spot_color_opens_again_in_its_cmyk_values() {
     let mut doc = sample();
@@ -1469,13 +1469,122 @@ fn a_cmyk_documents_rgb_spot_color_opens_again_in_its_cmyk_values() {
         }
         found
     };
+    let sources = crate::ai_alone(text.as_bytes()).unwrap().0.tint_sources;
+    assert_eq!(sources.get("Sky").map(|source| source.ink), Some(SKY));
     for (data, ink) in [(text.clone(), sky), (text.replace("%AI9_ColorModel: 2\n", ""), SKY)] {
         let back = crate::ai_alone(data.as_bytes()).unwrap().0;
         assert_eq!(back.swatch("Sky").and_then(|s| s.paint.color()), Some(ink));
         let art = linked_to_sky(&back);
         assert_eq!(art.iter().map(|(_, tint)| *tint).collect::<Vec<_>>(), linked_to_sky(&doc).iter().map(|(_, tint)| *tint).collect::<Vec<_>>());
-        assert!(!art.is_empty() && art.iter().all(|(color, tint)| *color == ink.tinted(*tint)), "{art:?}");
+        assert!(!art.is_empty() && art.iter().all(|(color, tint)| *color == if *tint < 1.0 { SKY.tinted(*tint) } else { ink }), "{art:?}");
+        // Most of its colors are CMYK, so it is a CMYK document without the color model too. Saved from
+        // there, the data has the model: the full ink opens in its CMYK values, its tints as before.
+        assert_eq!(back.color_mode, vectorcraft_doc::ColorMode::Cmyk);
+        let again = read_back(&back);
+        assert_eq!(again.swatch("Sky").and_then(|s| s.paint.color()), Some(sky));
+        let want: Vec<_> = art.iter().map(|(color, tint)| (if *tint < 1.0 { *color } else { sky }, *tint)).collect();
+        assert_eq!((linked_to_sky(&again), &again.tint_sources), (want, &sources));
     }
+}
+
+/// A CMYK spot ink whose tints are mixed in RGB is written with its RGB values, so that its tints come
+/// back as they are, in a solid, in the art's gradient and in a gradient swatch, and the gradients go
+/// through the same colors. The ink stays in CMYK at 100%. A second save keeps all of it.
+#[test]
+fn rgb_tints_of_a_cmyk_spot_ink_are_read_back_in_rgb() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    doc.swatches.push(Swatch { name: "Harbor".into(), paint: solid(ink), global: true, spot: true });
+    doc.set_tint_source("Harbor", rgb);
+    let mut harbor = GradientStop::new(0.0, rgb.tinted(0.5));
+    (harbor.swatch, harbor.tint) = (Some("Harbor".into()), 0.5);
+    let mut ramp = Gradient::new(GradientKind::Linear, vec![harbor, GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    assert!(doc.source_stops(&mut ramp));
+    let fade = Paint::Gradient(Box::new(GradientPaint::new(ramp.clone())));
+    doc.swatches.push(Swatch { name: "Fade".into(), paint: fade.clone(), global: false, spot: false });
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0));
+    let layer = doc.layers[0].id;
+    for fill in [linked("Harbor", ink, 1.0), fade, doc.tint_paint("Harbor", 0.25).unwrap()] {
+        let n = Node::path(doc.alloc_id(), square.clone(), Appearance::basic(fill, Paint::None, 0.0));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let text = program(&doc);
+    let cms = vectorcraft_color::cms::active();
+    let tint_inks = cms.to_cmyk(&rgb.tinted(0.25), cms.settings().intent);
+    for (suffix, want) in [(" (Harbor) 0 1 Xx", ink.to_cmyk()), (" (Harbor) 0.75 1 Xx", tint_inks)] {
+        let operands = text.lines().find_map(|line| line.strip_suffix(suffix)).unwrap();
+        let got: Vec<f32> = operands.split_whitespace().take(4).map(|v| v.parse().unwrap()).collect();
+        assert_eq!(got.len(), want.len());
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.000_1), "{operands}{suffix}: {want:?}");
+    }
+    let middle = vectorcraft_doc::inks::shown_gradient(&doc, &ramp).unwrap().sample(0.5).0;
+    let ramp_in = |doc: &Document, paint: &Paint, what: &str| {
+        let Paint::Gradient(g) = paint else { panic!("{what}: {paint:?}") };
+        let stop = g.gradient.stops.iter().find(|s| s.swatch.as_deref() == Some("Harbor")).unwrap_or_else(|| panic!("{what}: no linked stop"));
+        assert_eq!((stop.color, stop.tint_source()), (rgb.tinted(0.5), Some(rgb)), "{what}");
+        let shown = vectorcraft_doc::inks::shown_gradient(doc, &g.gradient).unwrap_or_else(|| panic!("{what}: no mix"));
+        let (got, want) = (shown.sample(0.5).0.to_rgb(), middle.to_rgb());
+        assert_eq!(got.len(), want.len());
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01), "{what}: {got:?}, not {want:?}");
+    };
+    let back = read_back(&doc);
+    for (doc, save) in [(&back, "saved once"), (&read_back(&back), "saved again")] {
+        assert_eq!(doc.swatch("Harbor").and_then(|s| s.paint.color()), Some(ink), "{save}");
+        assert_eq!(doc.tint_paint("Harbor", 0.75).and_then(|p| p.color()), Some(rgb.tinted(0.75)), "{save}: a new tint");
+        let art = doc.layers[0].children().unwrap();
+        assert_eq!(art[0].appearance.fill_paint().color(), Some(ink), "{save}: the full ink");
+        ramp_in(doc, &art[1].appearance.fill_paint(), save);
+        ramp_in(doc, &doc.swatch("Fade").unwrap().paint, &format!("{save}: the gradient swatch"));
+        assert_eq!(art[2].appearance.fill_paint().color(), Some(rgb.tinted(0.25)), "{save}: a solid tint");
+    }
+}
+
+/// A graphic style in a full CMYK spot ink is written when art has a tint of the ink mixed in RGB, and
+/// is read back in CMYK.
+#[test]
+fn a_graphic_style_keeps_the_full_cmyk_ink_when_its_tint_is_rgb() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    doc.swatches.push(Swatch { name: "Harbor".into(), paint: solid(ink), global: true, spot: true });
+    doc.set_tint_source("Harbor", rgb);
+    let full = linked("Harbor", ink, 1.0);
+    let style = Appearance::basic(full.clone(), Paint::None, 0.0);
+    doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Full Harbor", style));
+    let tint = Appearance::basic(doc.tint_paint("Harbor", 0.5).unwrap(), Paint::None, 0.0);
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), tint);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, art).unwrap();
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let style = back.graphic_style("Full Harbor").expect("the graphic style");
+    assert_eq!(style.appearance.fill_paint(), full);
+}
+
+/// A path with a fill in a full CMYK spot ink under one in a tint of it mixed in RGB stays one path
+/// with both fills, not its drawn look.
+#[test]
+fn a_path_keeps_its_fills_in_a_full_ink_and_in_its_rgb_tint() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let ink = Color::cmyk(1.0, 0.7, 0.0, 0.1);
+    doc.swatches.push(Swatch { name: "Harbor".into(), paint: solid(ink), global: true, spot: true });
+    doc.set_tint_source("Harbor", Color::rgb(0.0, 0.25, 0.75));
+    let mut over = FillLayer::new(doc.tint_paint("Harbor", 0.5).unwrap());
+    over.opacity = 0.5;
+    let items = vec![AppearanceItem::Fill(FillLayer::new(linked("Harbor", ink, 1.0))), AppearanceItem::Fill(over)];
+    let look = Appearance { items, ..Appearance::default() };
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), look.clone());
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, art).unwrap();
+
+    let back = read_back(&doc);
+    let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", back.layers[0]) };
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{:?}", n.kind);
+    assert!(writer::same_appearance(&n.appearance, &look), "{:?}", n.appearance);
 }
 
 #[test]
@@ -26729,6 +26838,141 @@ fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     }
 }
 
+/// A document whose layer has a Pathfinder Trim, and with `halftone` a Vector Halftone after it, over
+/// two shown squares, with the member that `hidden` makes, if any, at `at` among them. The halftone
+/// makes a group of dots of the layer.
+fn trimmed_layer(halftone: bool, at: usize, hidden: impl FnOnce(&mut Document) -> Option<Node>) -> Document {
+    use vectorcraft_effects::addons::halftone;
+    // The renderer makes the dots, as in the app, which registers the same function.
+    halftone::set_art(vectorcraft_render::addons::halftone::art);
+    let mut doc = Document::new(200.0, 100.0);
+    let mut members = vec![
+        Arc::new(square(&mut doc, Rect::new(10.0, 10.0, 65.0, 65.0), Color::BLACK)),
+        Arc::new(square(&mut doc, Rect::new(30.0, 20.0, 80.0, 70.0), Color::BLACK)),
+    ];
+    if let Some(hidden) = hidden(&mut doc) {
+        members.insert(at, Arc::new(hidden));
+    }
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    *layer.children_mut().unwrap() = members;
+    layer.appearance.effects.push(fx("pathfinder.trim", serde_json::json!({})));
+    layer.appearance.effects.extend(halftone.then(|| fx(halftone::HALFTONE, serde_json::json!({"frequency": 10.0}))));
+    doc
+}
+
+/// The layer `name` with `children`.
+fn layer_of(doc: &mut Document, name: &str, children: Vec<Node>) -> Node {
+    let mut layer = Node::layer(doc.alloc_id(), name, LayerColor::Preset(3));
+    *layer.children_mut().unwrap() = children.into_iter().map(Arc::new).collect();
+    layer
+}
+
+/// The hidden and locked sublayer `Hidden sublayer`, which holds the sublayer `Nested`, which holds the
+/// square `Hidden artwork`.
+fn hidden_sublayers(doc: &mut Document) -> Node {
+    let art = named(square(doc, Rect::new(110.0, 10.0, 150.0, 45.0), Color::rgb(1.0, 0.0, 0.0)), "Hidden artwork");
+    let nested = layer_of(doc, "Nested", vec![art]);
+    let mut hidden = layer_of(doc, "Hidden sublayer", vec![nested]);
+    (hidden.visible, hidden.locked) = (false, true);
+    hidden
+}
+
+/// The members of the baked art of [`trimmed_layer`] with [`hidden_sublayers`] at `at`, `members`, are
+/// `pieces` and these sublayers below or above them, one in the other with the square in its place,
+/// and are all layers or all groups (`layers`).
+fn check_hidden_sublayers(members: &[Arc<Node>], pieces: usize, at: usize, layers: bool) {
+    let what = format!("at {at}, layers {layers}");
+    assert_eq!(members.len(), pieces + 1, "{what}");
+    let hidden = &members[if at == 0 { 0 } else { pieces }];
+    let state = |n: &Node| (n.name.clone().unwrap_or_default(), n.is_layer(), matches!(n.kind, NodeKind::Group { .. }), n.visible, n.locked);
+    assert_eq!(state(hidden), ("Hidden sublayer".into(), layers, !layers, false, true), "{what}");
+    let [nested] = hidden.children().unwrap().as_slice() else { panic!("{what}: {hidden:?}") };
+    assert_eq!(state(nested), ("Nested".into(), layers, !layers, true, false), "{what}");
+    let [art] = nested.children().unwrap().as_slice() else { panic!("{what}: {nested:?}") };
+    assert_eq!(art.name.as_deref(), Some("Hidden artwork"), "{what}");
+    let b = art.geometric_bounds().unwrap();
+    let off = [b.x0 - 110.0, b.y0 - 10.0, b.x1 - 150.0, b.y1 - 45.0];
+    assert!(off.iter().all(|d| d.abs() < 0.01), "{what}: {b:?}");
+}
+
+/// The hidden sublayers of a layer that Vector Halftone makes a group of dots of, after a Pathfinder
+/// effect, are read back as hidden groups beside the dots, below or above them as they were.
+#[test]
+fn a_pathfinder_layer_baked_to_a_group_keeps_hidden_sublayers() {
+    let members = |doc: &Document| {
+        let back = read_back(doc);
+        let [baked] = back.layers[0].children().unwrap().as_slice() else { panic!("{:?}", all_looks(&back)) };
+        assert!(matches!(baked.kind, NodeKind::Group { .. }), "{baked:?}");
+        baked.children().unwrap().clone()
+    };
+    let dots = members(&trimmed_layer(true, 0, |_| None)).len();
+    for at in [0, 1] {
+        let doc = trimmed_layer(true, at, |doc| Some(hidden_sublayers(doc)));
+        check_hidden_sublayers(&members(&doc), dots, at, false);
+    }
+}
+
+/// The hidden sublayers of a layer that stays a layer when its Pathfinder effect is applied are read
+/// back as hidden sublayers beside the pieces.
+#[test]
+fn a_pathfinder_layer_that_stays_a_layer_keeps_hidden_sublayers_as_layers() {
+    let members = |doc: &Document| read_back(doc).layers[0].children().unwrap().clone();
+    let pieces = members(&trimmed_layer(false, 0, |_| None)).len();
+    for at in [0, 1] {
+        let doc = trimmed_layer(false, at, |doc| Some(hidden_sublayers(doc)));
+        check_hidden_sublayers(&members(&doc), pieces, at, true);
+    }
+}
+
+/// In a hidden sublayer that is read back as a group, a sublayer with Crop Marks is a group beside its
+/// marks, and a template sublayer stays one with its art, also when the hidden sublayer has a fill,
+/// which is baked without the template's art.
+#[test]
+fn a_hidden_sublayer_read_back_as_a_group_keeps_its_template_art() {
+    for filled in [false, true] {
+        let doc = trimmed_layer(true, 1, |doc| {
+            let art = named(square(doc, Rect::new(110.0, 10.0, 130.0, 30.0), Color::rgb(1.0, 0.0, 0.0)), "Marked artwork");
+            let mut marked = layer_of(doc, "Marked", vec![art]);
+            marked.appearance.effects.push(fx(vectorcraft_effects::CROP_MARKS, serde_json::json!({})));
+            let traced = named(square(doc, Rect::new(140.0, 50.0, 170.0, 80.0), Color::rgb(0.0, 0.0, 1.0)), "Traced artwork");
+            let mut notes = layer_of(doc, "Notes", vec![traced]);
+            if let NodeKind::Layer { template, .. } = &mut notes.kind {
+                *template = true;
+            }
+            let mut hidden = layer_of(doc, "Hidden sublayer", vec![marked, notes]);
+            hidden.visible = false;
+            if filled {
+                hidden.appearance.set_fill(solid(Color::rgb(0.0, 1.0, 0.0)));
+            }
+            Some(hidden)
+        });
+        let back = read_back(&doc);
+        let (mut hidden, mut marked, mut layers, mut traced) = (vec![], vec![], vec![], vec![]);
+        for n in back.layers[0].children().unwrap() {
+            n.walk(&mut |n| {
+                if n.name.as_deref() == Some("Hidden sublayer") {
+                    hidden.push((matches!(n.kind, NodeKind::Group { .. }), n.visible));
+                }
+                if n.name.as_deref() == Some("Marked") {
+                    // The sublayer, then its marks.
+                    let [object, marks] = n.children().unwrap().as_slice() else { panic!("filled {filled}: {n:?}") };
+                    let art = object.children().unwrap().iter().map(|c| c.name.clone().unwrap_or_default());
+                    marked.push((art.collect::<Vec<_>>(), marks.children().map_or(0, Vec::len) > 1));
+                }
+                if n.is_layer() {
+                    layers.push((n.name.clone().unwrap_or_default(), n.is_template()));
+                    let art = n.children().unwrap().iter();
+                    traced.extend(art.filter_map(|c| c.name.clone()));
+                }
+            });
+        }
+        assert_eq!(hidden, [(true, false)], "filled {filled}");
+        assert_eq!(marked, [(vec!["Marked artwork".to_string()], true)], "filled {filled}");
+        assert_eq!(layers, [("Notes".to_string(), true)], "filled {filled}");
+        assert_eq!(traced, ["Traced artwork"], "filled {filled}");
+    }
+}
+
 /// The group at the root of an opacity mask's art is written as its members, and the warnings are the
 /// ones it gives on the layers: about its hidden member, which its Transform effect doesn't move, and
 /// about a Gaussian Blur. In a symbol's art, the hidden type in such a group is left out with the
@@ -45440,7 +45684,8 @@ fn a_mesh_that_mixes_two_spot_colors_is_written_as_drawn() {
 }
 
 /// In a CMYK document, a mesh on an RGB swatch is written in the swatch's CMYK equivalent, which its
-/// swatch has there: the points come back linked to it, each showing its color at the point's tint.
+/// swatch has there: the points come back linked to it, a point in the full ink in that color and the
+/// others in the tints of the RGB color.
 #[test]
 fn a_cmyk_documents_mesh_on_an_rgb_swatch_is_linked_to_its_cmyk_equivalent() {
     use vectorcraft_doc::ColorMode;
@@ -45454,8 +45699,28 @@ fn a_cmyk_documents_mesh_on_an_rgb_swatch_is_linked_to_its_cmyk_equivalent() {
     let back = read_back(&doc);
     let full = back.swatch("Sky").unwrap().paint.color().unwrap();
     assert!(matches!(full, Color::Cmyk { .. }), "{full:?}");
-    let want = painted_patch(tints.map(|t| linked("Sky", full, t)));
+    let want = painted_patch(tints.map(|t| linked("Sky", if t < 1.0 { sky } else { full }, t)));
     assert_mesh_links(mesh_of(&meshes_in(&back)[0]), &want, "the CMYK equivalent");
+    // Saved from there, it is still a mesh in those colors.
+    let again = read_back(&back);
+    assert_mesh_links(mesh_of(&meshes_in(&again)[0]), &want, "saved again");
+}
+
+/// Points in the CMYK tints of a spot ink are written linked to it only while the reader shows them so:
+/// with an RGB color for the ink's tints, the mesh is written as its drawn look, with a warning.
+#[test]
+fn a_mesh_in_the_cmyk_tints_of_an_ink_with_rgb_tints_is_written_as_drawn() {
+    let ink = Color::cmyk(1.0, 0.7, 0.0, 0.1);
+    let mut doc = mesh_with_swatches(&painted_patch([1.0, 0.5, 0.25, 0.75].map(|t| linked("Harbor", ink, t))), &[("Harbor", ink, true)]);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for rgb_tints in [false, true] {
+        if rgb_tints {
+            assert!(doc.set_tint_source("Harbor", Color::rgb(0.0, 0.25, 0.75)));
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::MESHES), rgb_tints, "{:?}", out.warnings);
+        assert_eq!(holds_a_mesh(&read_back(&doc)), !rgb_tints);
+    }
 }
 
 /// Export to CMYK preserves the mesh's flat color when it keeps the mesh and reports when it leaves the mesh out.

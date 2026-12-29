@@ -317,8 +317,8 @@ fn recent_preview_workers_keep_the_captured_read_scope() {
     assert!(shown(&source, &key).is_some(), "a check outside the scope reads the preview");
 }
 
-/// Home drawn for a request that may not read a recent file shows its icon, also when the preview was ready, and asks
-/// for no probe. The preview comes back once Home is drawn without the limit.
+/// Home drawn for a limited request shows the icon of a file whose preview was ready until a probe finds that the request
+/// may read the file, and leaves that look at the disk to the worker. The user keeps every preview.
 #[test]
 fn a_ready_preview_is_not_drawn_for_a_request_that_may_not_read_the_file() {
     let dir = TempDir::new("home-recent-preview-confined");
@@ -340,20 +340,49 @@ fn a_ready_preview_is_not_drawn_for_a_request_that_may_not_read_the_file() {
     }
 
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[allowed.as_path()], &[]).unwrap().unwrap();
-    let request = ThumbRequest::for_cell(32.0, 1.0);
-    let revision = vectorcraft_engine::file_access::confine(Some(&roots), || {
-        source.collect(&recent, now);
-        source.revision(&key, &request)
-    });
-    assert_eq!(revision, Revision::default());
-    assert_eq!(shown(&source, &key), None);
-    assert!(source.thumbnails.cache().state(&ctx, &key, revision).shown().is_none(), "the picture drawn before does not stand in");
-    assert_eq!(source.probes.counts().queued, 0, "no probe for the denied file");
-    let revision = source.revision_with(&kept, SIDE, now, FileStamp::at);
-    assert!(source.thumbnails.cache().state(&ctx, &kept, revision).shown().is_some(), "a file the request may read keeps its picture");
+    // The revision and the picture of each file as Home draws them for the limited request.
+    let drawn = |source: &mut RecentPreviews, now: Instant| {
+        vectorcraft_engine::file_access::confine(Some(&roots), || {
+            source.collect(&recent, now);
+            [&key, &kept].map(|key| (source.revision_with(key, SIDE, now, FileStamp::at), shown(source, key)))
+        })
+    };
+    for (key, (revision, picture)) in [&key, &kept].into_iter().zip(drawn(&mut source, now)) {
+        assert_eq!((revision, picture), (Revision::default(), None), "no probe has allowed the file yet");
+        assert!(source.thumbnails.cache().state(&ctx, key, revision).shown().is_none(), "the picture drawn before does not stand in");
+        assert!(shown(&source, key).is_some(), "the user keeps the preview");
+    }
+    assert_eq!(source.probes.counts().queued, 2, "the worker looks the files up");
+    jobs.run_all();
+    let [(outside, denied), (revision, allowed)] = drawn(&mut source, now);
+    assert_eq!((outside, denied), (Revision::default(), None));
+    assert_ne!(revision, Revision::default());
+    assert_eq!(allowed, shown(&source, &kept));
+    assert!(allowed.is_some(), "the request may read the file");
+    assert_eq!(source.probes.counts().queued, 0, "a finding holds until the next regular check");
 
-    finish_probe(&mut source, &recent, &key, &jobs, now + REFRESH);
+    // The user's check of a file that a request was refused does not wait for the next regular one.
+    source.revision_with(&key, SIDE, now, FileStamp::at);
+    assert_eq!(source.probes.counts().queued, 1);
+    jobs.run_all();
+    source.collect(&recent, now);
     assert!(shown(&source, &key).is_some());
+
+    // A version that the user's check read is looked up again for the limited request.
+    write_document(&inside, Some((RED, 3)));
+    finish_probe(&mut source, &recent, &kept, &jobs, now + REFRESH);
+    assert_eq!(drawn(&mut source, now + REFRESH)[1], (Revision::default(), None));
+    jobs.run_all();
+    let (_, picture) = &drawn(&mut source, now + REFRESH)[1];
+    assert_eq!(picture, &shown(&source, &kept));
+    assert!(picture.is_some());
+
+    // A picture read from a file outside the folder does not pass for the file there now: that one is read.
+    source.entries.borrow_mut().get_mut(&inside).unwrap().shown.real = Some(path.clone());
+    drawn(&mut source, now + REFRESH * 2);
+    jobs.run_all();
+    assert!(drawn(&mut source, now + REFRESH * 2)[1].1.is_some());
+    assert_ne!(source.entries.borrow()[&inside].shown.real.as_deref(), Some(path.as_path()));
 }
 
 /// A preview that is ready stays while it is read at the size of the other view, without waiting for the next check.

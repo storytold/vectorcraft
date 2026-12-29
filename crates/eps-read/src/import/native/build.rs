@@ -4122,8 +4122,9 @@ fn make_room(object: usize, candidates: &[Vec<usize>], owners: &mut [Option<usiz
 }
 
 /// Can live effects draw `n` away from its path: a visible Transform or another effect that distorts
-/// or warps, on the object, or on each fill and stroke that shows? A Transform that leaves the
-/// geometry in place doesn't.
+/// or warps, on the object, or on each fill and stroke that shows of a path or a compound path? The fills
+/// and strokes of a group or a layer are drawn apart from its contents, which stay. A Transform that leaves
+/// the geometry in place doesn't move it.
 fn moved_by_effects(n: &Node) -> bool {
     let stays = |e: &vectorcraft_doc::Effect| {
         if e.id != "distort.transform" {
@@ -4143,8 +4144,9 @@ fn moved_by_effects(n: &Node) -> bool {
             e.visible && distorts && !stays(e)
         })
     };
+    let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let mut rows = n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).peekable();
-    moves(&n.appearance.effects) || (rows.peek().is_some() && rows.all(|i| moves(i.effects())))
+    moves(&n.appearance.effects) || (outline && rows.peek().is_some() && rows.all(|i| moves(i.effects())))
 }
 
 /// Does the outline of `contour` pass through `clip`, the line that closes an open contour for its fill
@@ -5527,6 +5529,12 @@ mod candidate_tests {
             let mut around = outlines_at(4.0, &[100.0], &|_| {});
             Arc::make_mut(&mut around.layers[0]).appearance.effects = vec![effect.clone()];
             assert_eq!(outlined_in(&[words(100.0)], &around), found, "{effect:?} on the layer");
+            // A fill of the layer's own is drawn apart from the paths in it.
+            let mut beside = outlines_at(4.0, &[100.0], &|_| {});
+            let mut fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            *fill[0].effects_mut() = vec![effect.clone()];
+            Arc::make_mut(&mut beside.layers[0]).appearance.items = fill;
+            assert_eq!(outlined_in(&[words(100.0)], &beside), Some(1), "{effect:?} on the layer's own fill");
         }
     }
 

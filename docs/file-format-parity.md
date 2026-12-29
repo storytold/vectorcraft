@@ -68,7 +68,7 @@ Ordinary File > Save offers Save As when its own location refuses writes with a 
 | Formats opened or placed | ~30 | 39 | partial FreeHand import |
 | Formats saved (Save As) | 6 (AI, AIT, PDF, EPS, SVG, SVGZ) | 6 + native | `.ai` written PDF-compatible (with an editing copy of the art: layers, groups, paths, colors, gradients, patterns, images, type, symbols, artboards, transparency, opacity masks, clipping, text wrap options) or as legacy version 7 (layers and groups, one artboard per file); the editing copy can have the form of version 14, 15 or 16 |
 | Formats exported | ~16 | 21 | extra: GIF/PNG-8 palette export, DXF up to 2018, layered PSD |
-| **Overall (weighted by use)** | | **~90%** | scored 2026-12-27, 10–19 h left; `.ai` and PDF dominate the weighting |
+| **Overall (weighted by use)** | | **~95%** | scored 2026-12-28, 10–19 h left; `.ai` and PDF dominate the weighting |
 
 EPS editing-data follow-up (2026-10-16): both mesh-corner layouts (with and without opacity)
 read in RGB, CMYK and gray. Vector opacity-mask art and its Clip, Invert, Disabled and Linked
@@ -168,6 +168,10 @@ private editing data. VectorCraft:
   A spot or global process color that the file defines in RGB, with CMYK values beside them, takes its CMYK values in a CMYK
   document and its RGB values in an RGB one (#13740): its swatch, and the art, type, gradient stops, patterns, images and
   gradient meshes in it. One without CMYK values keeps its RGB values in both.
+  A tint of such a spot color in art, type, gradient stops and gradient mesh points is its RGB color mixed with white, and
+  so are the colors of its gradients to white, to another tint and over another such ink (#15996). The document keeps the
+  RGB color with the swatch for tints made after opening, and a saved file holds it. Tints of images and of global process
+  colors are scaled from the CMYK values.
   RGB in the PDF page's `ICCBased` spaces keeps the file's numbers in a `.ai` (the `uncalibrated_rgb`
   import option, on for editor documents, off for PDFs), so `.ai` files tagged with a non-sRGB RGB profile
   open with different, unconverted RGB colours than before.
@@ -253,7 +257,9 @@ private editing data. VectorCraft:
   then written once. Its hidden members are kept hidden beside the pieces, without the group's effects (with a warning when
   one of them moves or reshapes the pieces). A hidden member's own Pathfinder and geometry effects are applied, and so
   are those of the hidden members that its operations cut, down to eight levels; those nested deeper are kept as they are. The
-  hidden members of a group in the group are in a hidden copy of that group, and in symbols and patterns only hidden
+  hidden members of a group in the group are in a hidden copy of that group. The hidden sublayers of a layer that another
+  effect makes a group of, such as Vector Halftone, become hidden groups, without the settings that only layers have; template
+  layers in them stay layers. In symbols and patterns only hidden
   paths painted with colors and plain lines, within a pattern's tile, are kept, when they have no effects (a Drop Shadow
   or Gaussian Blur, for example), opacity mask or rounded live corners, and are not in a hidden group with effects, fills
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a

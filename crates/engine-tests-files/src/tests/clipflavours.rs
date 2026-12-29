@@ -152,6 +152,35 @@ fn a_copied_pdf_has_the_documents_color_mode_and_effect_resolution() {
     assert_eq!((doc.color_mode, doc.raster_effects_ppi), (vectorcraft_doc::ColorMode::Rgb, 72.0));
 }
 
+/// A copy read by another VectorCraft pastes an image without a distortion that can't be used, and the
+/// paste warns.
+#[test]
+fn a_pasted_copy_that_lost_settings_warns() {
+    let mut s = session();
+    let png = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [128, 128, 128, 255]).encode_png();
+    run(&mut s, "file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+    run(&mut s, "edit.copy", json!({}));
+    let whole = s.clipboard.to_private();
+    let image = s.doc().unwrap().selection.objects[0];
+    s.edit("Distort", |d, _| {
+        // Two corners swapped, so the sides cross.
+        let crossed = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)].map(Point::from);
+        d.node_mut(image).unwrap().extras_mut().image_quad = Some(Box::new(crossed));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "edit.copy", json!({}));
+    let note = vectorcraft_doc::lost::Lost { distortions: 1, ..Default::default() }.notes().concat();
+    for (copy, warns) in [(whole, false), (s.clipboard.to_private(), true)] {
+        let mut other = session();
+        other.clipboard = Clipboard::from_private(&copy).unwrap();
+        let reply = run(&mut other, "edit.paste", json!({}));
+        assert_eq!(reply.to_string().contains(&note), warns, "{reply}");
+        let pasted = pasted(&other);
+        assert!(matches!(pasted[..], [ref image] if matches!(image.kind, NodeKind::Image(_)) && image.extras().image_quad.is_none()));
+    }
+}
+
 /// The PNG and SVG of a copy show its colors through the profile they showed through in the document
 /// it came from, here a working space, whichever document is in front while they are made and whatever
 /// the working space is then.

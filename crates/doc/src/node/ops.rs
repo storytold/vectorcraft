@@ -474,9 +474,7 @@ impl Node {
                 EnvelopeKind::Warp { .. } => 0,
             },
             NodeKind::Repeat(r) => match &r.kind {
-                crate::RepeatKind::Repeater(g) => {
-                    g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
-                }
+                crate::RepeatKind::Repeater(g) => g.boundary_outline_anchors(),
                 _ => 0,
             },
             _ => 0,

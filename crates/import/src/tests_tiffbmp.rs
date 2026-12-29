@@ -74,6 +74,8 @@ fn a_tiff_past_the_limit_opens_a_group_of_strips_at_a_time() {
     let mut cut = striped.clone();
     cut[table + 28..table + 32].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(open(&cut, Some(1 << 40)).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT));
+    assert_eq!(raster_image(&cut).unwrap().note.as_deref(), Some(super::large_tiff::CUT_SHORT), "within the limit");
+    assert_eq!(raster_image(&striped).unwrap().note, None);
     let layered = open(&striped_tiff(8, Some(b"layers"), 1), Some(1 << 40)).unwrap();
     assert_eq!(layered.note.as_deref(), Some(super::large_tiff::LAYERS_LEFT_OUT));
 }
@@ -258,17 +260,14 @@ fn a_large_tiff_with_a_damaged_strip_gives_an_error_after_admission() {
 }
 
 #[test]
-fn a_turned_tiff_and_a_read_with_a_finite_byte_budget_require_the_whole_image() {
-    let upright = striped_tiff(8, None, 1);
-    let turned = striped_tiff(8, None, 6);
+fn a_tiff_read_with_a_finite_byte_budget_requires_the_whole_image() {
+    let file = striped_tiff(8, None, 1);
     vectorcraft_doc::source::with_free(Some(1 << 40), None, || {
         vectorcraft_doc::with_max_raster_alloc(8_000, || {
-            assert!(raster_image(&upright).is_ok());
-            let refused = raster_image(&turned).err().unwrap().to_string();
-            assert!(refused.contains("an image of 64 × 64 pixels is too large to draw"));
+            assert_eq!(raster_image(&file).unwrap().note, None);
         });
         vectorcraft_doc::with_max_raster_alloc(32_000, || {
-            let refused = super::load::read_raster(&upright, None, 8_000).err().unwrap().to_string();
+            let refused = super::load::read_raster(&file, None, 8_000).err().unwrap().to_string();
             assert!(refused.contains("an image of 64 × 64 pixels is too large to draw"));
         });
     });

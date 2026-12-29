@@ -391,6 +391,13 @@ mod tests {
         assert!(!url.contains('\\'), "{url}");
     }
 
+    /// Outside Windows a `\` is a character of a file's name, so the URL names that file.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_in_a_name_stays_in_the_file_url() {
+        assert_eq!(super::file_url("/tmp/a\\b.svg"), "file:///tmp/a%5Cb.svg");
+    }
+
     /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are
     /// resolved when a file with the same file name is noted: another spelling of the opened file is
     /// dropped, entries with other file names are not looked up, and a file that no longer exists

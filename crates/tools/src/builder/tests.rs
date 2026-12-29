@@ -4704,7 +4704,7 @@ fn fill_area_press_does_not_search_a_hover_position_it_passed() {
 fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     let unit = Rect::new(0.0, 0.0, 100.0, 100.0);
     let clip = |shape: PathData, mask: &PathData, rule: FillRule| {
-        super::fill_area::clip_to(po::Shape::new(shape, FillRule::NonZero, 1), false, mask, rule, &mut vec![])
+        super::fill_area::clip_to(po::Shape::new(shape, FillRule::NonZero, 1), false, &super::mask::Area::new(mask.clone(), rule), &mut vec![])
     };
     let kept = clip(shapes::rectangle(unit), &shapes::rectangle(unit), FillRule::NonZero).expect("the sides on the mask's edge");
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
@@ -4734,11 +4734,11 @@ fn fill_area_clip_preserves_narrow_mask_bands() {
             let inner = outline(Rect::new(band, band, 100.0 - band, 100.0 - band));
             let mut ring = outer.clone();
             ring.subpaths.extend(inner.subpaths.clone());
+            let ring = super::mask::Area::new(ring, FillRule::EvenOdd);
             for edge in [&outer, &inner] {
                 let mut unresolved = vec![];
-                let kept =
-                    super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, FillRule::EvenOdd, &mut unresolved)
-                        .expect("both contours beside the narrow band stay");
+                let kept = super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, &mut unresolved)
+                    .expect("both contours beside the narrow band stay");
                 assert!(
                     (kept.path.length() - edge.length()).abs() < 1e-6,
                     "the whole outline remains: round {round}, band {band}, kept {}, original {}",
