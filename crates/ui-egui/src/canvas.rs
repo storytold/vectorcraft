@@ -747,6 +747,10 @@ fn show_body(
     vectorcraft_render::placed_document::end_due_pauses();
     let bitmaps = vectorcraft_render::placed_document::generation();
     raster::picture(app, ui, space, win, kind);
+    // A placed file that could not be read is tried again by the frame drawn after its pause.
+    if let Some(left) = vectorcraft_render::placed_document::next_pause_end() {
+        ui.ctx().request_repaint_after(left);
+    }
     raster::show_bitmaps_made(ui.ctx(), bitmaps, vectorcraft_render::placed_document::generation());
     out
 }

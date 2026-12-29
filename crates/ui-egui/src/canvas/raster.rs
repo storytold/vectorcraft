@@ -1235,10 +1235,6 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     if vectorcraft_render::placed_document::busy() || vectorcraft_render::placed_document::generation() != made {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
-    // A placed file that could not be read is tried again by the frame drawn after its pause.
-    if let Some(left) = vectorcraft_render::placed_document::next_pause_end() {
-        ui.ctx().request_repaint_after(left);
-    }
     report_deferred(app, &effects);
     // The status bar reports each image that a renderer (this thread's or the worker's) could not
     // decode, once per image in the process.

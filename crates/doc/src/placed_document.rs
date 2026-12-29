@@ -1246,6 +1246,12 @@ fn file_key(key: &str) -> &str {
     if key.starts_with(RESOURCE_PREFIX) { key.rsplit_once('/').map_or(key, |(_, name)| name) } else { key }
 }
 
+/// Whether the last try to read `p`'s file again at its path failed. `false` for a caller whose work is
+/// canceled or that may not read that path: it did not try the file.
+pub fn could_not_be_read(p: &PlacedDocument) -> bool {
+    !crate::cancel::is_cancelled() && may_read(&p.link.path) && unreadable().holds(file_key(&p.key), &p.link.path)
+}
+
 /// Note that the file of `key` could not be read at `path`.
 fn note_unreadable(key: &str, path: &str) {
     if unreadable().note(file_key(key), path) {

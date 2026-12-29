@@ -941,6 +941,57 @@ fn a_canvas_at_rest_is_told_when_the_pause_of_a_file_it_shows_ends() {
     }
 }
 
+/// A bitmap keeps showing the preview during a failed read's pause and shows the file's art
+/// after a successful retry at the same zoom.
+#[test]
+fn a_bitmap_retries_its_own_file_and_an_ordinary_nested_file_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let own = "later-back-waits-own-bitmap";
+    for (key, file, d) in [
+        ("waits-ordinary-bitmap", "later-back-waits-ordinary-bitmap", doc_with("waits-ordinary-bitmap", b"places later-back-waits-ordinary-bitmap")),
+        (own, own, preview_only_doc(own)),
+    ] {
+        let can_read = |on| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+        let frame = || {
+            let pixel = render(&d, true).pixel(50, 30);
+            settle();
+            pixel
+        };
+        let end_pause = || {
+            let from = placed_document::generation();
+            placed_document::end_pauses();
+            placed_document::end_due_pauses();
+            let told = placed_document::made_between(from, placed_document::generation()).expect("what was made");
+            assert!(told.contains(key), "{key}: the canvas is told to redraw");
+            assert_eq!(placed_document::next_pause_end(), None, "{key}: told once");
+        };
+        placed_document::end_pauses();
+        placed_document::end_due_pauses();
+        can_read(false);
+        frame();
+        assert_eq!(frame(), [255; 4], "{key}: the preview");
+        assert_eq!(later_reads(file).len(), 1, "{key}: one read");
+        assert_eq!(placed_document::scheduled(key), 1, "{key}: one bitmap");
+        assert!(placed_document::next_pause_end().is_some(), "{key}: a pause");
+
+        end_pause();
+        assert_eq!(frame(), [255; 4], "{key}: the preview stays during the retry");
+        assert_eq!(later_reads(file).len(), 2, "{key}: one retry while still missing");
+        assert!(placed_document::next_pause_end().is_some(), "{key}: a new pause");
+        can_read(true);
+        assert_eq!(frame(), [255; 4], "{key}: the preview stays during the new pause");
+        assert_eq!(later_reads(file).len(), 2, "{key}: no read during the pause");
+        assert_eq!(placed_document::scheduled(key), 2, "{key}: no new bitmap during the pause");
+
+        end_pause();
+        frame();
+        assert_ne!(frame(), [255; 4], "{key}: the file's art");
+        assert_eq!(later_reads(file).len(), 3, "{key}: one retry after the new pause");
+        assert_eq!(placed_document::scheduled(key), 3, "{key}: one new bitmap");
+    }
+}
+
 /// Canvas frames that read files at once, as in the browser, share a pattern tile that shows the
 /// preview of a file that can't be read. An export draws the tile for itself.
 #[test]
