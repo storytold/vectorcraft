@@ -294,6 +294,9 @@ pub struct Structure {
     pub unread: Vec<(NodeId, Vec<String>)>,
     /// Other bounds for previewless placed files whose page art uses the file box's corner.
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
+    /// The symbol instances that another app gave a fill for hidden type, with the path of that type's slot
+    /// in the symbol's art. The fill doesn't overprint, which the type may.
+    pub type_fills: Vec<(NodeId, Vec<u32>)>,
     /// The names of text objects, by their slot's id.
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
@@ -999,6 +1002,8 @@ struct Reader<'a> {
     custom_more: Option<bool>,
     /// The last header comment, when its string goes on in a `%%+` line.
     open_comment: Option<directives::OpenComment>,
+    /// How many of the header's custom colors have a name that no line ends.
+    unended_strings: usize,
     /// The header ended (`%%EndComments`).
     header_done: bool,
     /// The `/Document` dictionary's variable library.
@@ -1400,6 +1405,8 @@ struct Reader<'a> {
     /// See [`Structure::placed_eps`].
     placed_eps: Vec<PlacedEps>,
     unread_elsewhere: Vec<(NodeId, Rect)>,
+    /// See [`Structure::type_fills`].
+    type_fills: Vec<(NodeId, Vec<u32>)>,
     /// A `/ForeignObject`'s `/Data`: its PDF as ASCII85 in comment lines, until the object closes.
     foreign_data: Option<Vec<u8>>,
     /// The page ended: what follows isn't art.
@@ -1750,6 +1757,7 @@ impl<'a> Reader<'a> {
             custom_colors_left_out: false,
             custom_more: None,
             open_comment: None,
+            unended_strings: 0,
             header_done: false,
             variables: VariableRead::default(),
             on_path: on_path::OnPath::default(),
@@ -1907,6 +1915,7 @@ impl<'a> Reader<'a> {
             placed_eps: vec![],
             placed_tails: vec![],
             unread_elsewhere: vec![],
+            type_fills: vec![],
             mesh: None,
             mesh_link_bytes: 0,
             mixed_inks: false,

@@ -14039,7 +14039,7 @@ fn character_styles_the_reader_would_not_take_are_reported() {
         (json!({"stroke_width": 1e9}), vec![]),
         (json!({"stroke_width": -2.0, "stroke_cap": "Round"}), vec!["stroke_cap"]),
         (json!({"stroke_miter_limit": 0.5}), vec![]),
-        (json!({"stroke": red, "stroke_miter_limit": 0.5}), vec!["stroke", "stroke_width"]),
+        (json!({"stroke": red, "stroke_miter_limit": 0.5}), vec!["stroke"]),
         // Written as an RGB color.
         (json!({"fill": lab}), vec!["fill"]),
         (json!({"size": 1e9}), vec![]),
@@ -14624,19 +14624,41 @@ fn a_paragraph_style_with_half_a_font_reports_the_lost_inheritance() {
     }
 }
 
-/// A paragraph style with a stroke and no weight comes back with the inherited weight set too, which the
-/// export reports. One that sets both loses nothing.
+/// A paragraph style with a stroke and no weight leaves the weight to the Normal style when it comes back,
+/// and nothing is reported. One that sets the weight Normal has comes back setting it.
 #[test]
-fn a_paragraph_style_with_a_stroke_alone_reports_the_lost_weight_inheritance() {
+fn a_paragraph_style_with_a_stroke_alone_leaves_the_weight_to_normal() {
     use serde_json::json;
     let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
     let normal = json!({"stroke": blue, "stroke_width": 3.0});
-    for (set, warnings) in [(json!({"stroke": red}), vec![writer::PARAGRAPH_STYLES]), (json!({"stroke": red, "stroke_width": 3.0}), vec![])] {
+    for (set, width) in [(json!({"stroke": red}), None), (json!({"stroke": red, "stroke_width": 3.0}), Some(json!(r3(3.0))))] {
         let line = vectorcraft_doc::TextRun::new("Line", style(12.0, Color::BLACK));
         let doc = in_type_styles((200.0, 100.0), &[(NORMAL_PARAGRAPH, normal.clone()), ("Body", set.clone())], &[None], vec![line]);
-        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, warnings, "{set}");
-        assert_eq!(type_attributes(&read_back(&doc), "Body")["stroke_width"], json!(r3(3.0)), "{set}");
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{set}: {warnings:?}");
+        let read = type_attributes(&read_back(&doc), "Body");
+        assert!(read.get("stroke").is_some(), "{set}");
+        assert_eq!(read.get("stroke_width"), width.as_ref(), "{set}");
     }
+}
+
+/// A character style with a stroke and no weight comes back without one: type in it has the weight of its
+/// paragraph style, or none where nothing gives it a weight, without an override of its styles. The Normal
+/// character style comes back with the weight it gives type.
+#[test]
+fn a_character_style_with_a_stroke_alone_leaves_the_weight_to_the_styles_under_it() {
+    use serde_json::json;
+    let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
+    let set = json!({"stroke": red});
+    let styles = [(Some("Heavy"), Some("Red")), (Some("Heavy"), Some("Red")), (None, Some("Red"))];
+    let doc = stroked_by_styles(&[("Heavy", json!({"stroke_width": 2.5}))], &[("Red", set.clone())], styles);
+    let widths = |doc: &Document| first_type(doc).runs.iter().map(|r| r3(r.style.stroke_width)).collect::<Vec<_>>();
+    assert_eq!(widths(&doc), [2.5, 2.5, 0.0].map(r3));
+    let back = strokes_read_back(&doc, styles, &set);
+    assert_eq!(character_style_attributes(&back, "Red"), ["stroke"]);
+
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"stroke": blue}))], vec![]);
+    assert_eq!(character_style_number(&read_back(&doc), NORMAL_CHARACTER, "stroke_width"), r3(0.0));
 }
 
 /// The line end that closes a story whose type ends in one is in the empty last paragraph: it keeps the

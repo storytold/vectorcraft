@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::super::brush;
 use super::art::{MESH_LINKS_LIMIT, four, sane, two};
@@ -450,21 +450,12 @@ impl<'a> Reader<'a> {
     /// in the next `%%+` lines.
     fn string_comment(&mut self, c: &[u8], more: Option<bool>) -> bool {
         let next = c.strip_prefix(b"%+");
-        if let Some(mut open) = self.open_comment.take() {
+        if let Some(kind) = self.open_comment.as_ref().map(|open| open.kind) {
             if let Some(v) = next {
-                let ended = open.add(v.strip_prefix(b" ").unwrap_or(v));
-                if !ended && is_full(c) {
-                    self.open_comment = Some(open);
-                    return true;
-                }
-                self.whole_comment(open.kind, &open.text);
-                // A string that no line ends: this line can hold a color of its own.
-                if !ended && matches!(open.kind, StringComment::Color { .. }) {
-                    self.whole_comment(open.kind, v);
-                }
+                self.string_lines(kind, VecDeque::from([(kept_line(v.strip_prefix(b" ").unwrap_or(v)), is_full(c))]));
                 return true;
             }
-            self.whole_comment(open.kind, &open.text);
+            self.end_open_comment();
             self.custom_more = None;
         }
         let (kind, v) = if let (Some(cmyk), Some(v)) = (more, next) {
@@ -478,21 +469,53 @@ impl<'a> Reader<'a> {
         } else {
             return false;
         };
-        if is_full(c) {
-            let mut open = OpenComment { kind, text: Vec::new(), depth: 0 };
-            if !open.add(v) {
+        if is_full(c) && !(OpenComment { kind, lines: Vec::new(), size: 0, depth: 0 }).ends_in(v) {
+            self.string_lines(kind, VecDeque::from([(kept_line(v), true)]));
+        } else {
+            self.whole_comment(kind, v);
+        }
+        true
+    }
+
+    /// Read the values `lines` of header comments of kind `kind`, each with whether its line is full,
+    /// after the lines of [`Self::open_comment`]. A string that they don't end stays open there when the
+    /// last line is full.
+    fn string_lines(&mut self, kind: StringComment, mut lines: VecDeque<(Vec<u8>, bool)>) {
+        while let Some((line, full)) = lines.pop_front() {
+            let mut open = self.open_comment.take().unwrap_or(OpenComment { kind, lines: Vec::new(), size: 0, depth: 0 });
+            let ended = open.add(line);
+            if ended || (!full && open.lines.len() == 1) {
+                self.whole_comment(kind, &open.lines.concat());
+            } else if full && open.size <= MAX_OPEN {
                 self.open_comment = Some(open);
-                return true;
+            } else {
+                self.unended_string(open, full, &mut lines);
             }
         }
-        self.whole_comment(kind, v);
-        true
+    }
+
+    /// Leave out the string of `open`, which no line ends, the last one full or not (`full`). The lines after
+    /// its first can hold colors of their own: they go to the front of `lines`. Past [`MAX_CUSTOM_COLORS`]
+    /// such strings only the last line does.
+    fn unended_string(&mut self, open: OpenComment, full: bool, lines: &mut VecDeque<(Vec<u8>, bool)>) {
+        self.whole_comment(open.kind, &open.lines.concat());
+        if !matches!(open.kind, StringComment::Color { .. }) {
+            return;
+        }
+        let last = open.lines.len().saturating_sub(1);
+        let from = if self.unended_strings < MAX_CUSTOM_COLORS { 1 } else { last.max(1) };
+        self.unended_strings += 1;
+        for (i, line) in open.lines.into_iter().enumerate().skip(from).rev() {
+            lines.push_front((line, full || i < last));
+        }
     }
 
     /// Read a header comment whose string goes on when nothing follows it.
     pub(super) fn end_open_comment(&mut self) {
         if let Some(open) = self.open_comment.take() {
-            self.whole_comment(open.kind, &open.text);
+            let (kind, mut lines) = (open.kind, VecDeque::new());
+            self.unended_string(open, false, &mut lines);
+            self.string_lines(kind, lines);
         }
     }
 
@@ -1602,17 +1625,25 @@ enum StringComment {
 /// A header comment whose string its lines so far don't end.
 pub(super) struct OpenComment {
     kind: StringComment,
-    /// Its value so far, at most [`MAX_OPEN`] bytes.
-    text: Vec<u8>,
+    /// What its lines so far hold, at most [`MAX_OPEN`] bytes.
+    lines: Vec<Vec<u8>>,
+    /// The length of `lines` in bytes.
+    size: usize,
     /// How many parentheses are open.
     depth: usize,
 }
 
 impl OpenComment {
-    /// Add `v`, what a line of the comment holds. True when no string is open after it.
-    fn add(&mut self, v: &[u8]) -> bool {
-        let room = MAX_OPEN.saturating_sub(self.text.len());
-        self.text.extend_from_slice(v.get(..room).unwrap_or(v));
+    /// Add `line`, what a line of the comment holds. True when no string is open after it.
+    fn add(&mut self, line: Vec<u8>) -> bool {
+        let ended = self.ends_in(&line);
+        self.size = self.size.saturating_add(line.len());
+        self.lines.push(line);
+        ended
+    }
+
+    /// Count the parentheses that `v` opens and closes. True when no string is open after it.
+    fn ends_in(&mut self, v: &[u8]) -> bool {
         let mut bytes = v.iter();
         while let Some(b) = bytes.next() {
             match b {
@@ -1627,6 +1658,11 @@ impl OpenComment {
         }
         self.depth == 0
     }
+}
+
+/// What is kept of `v`, a line of a header comment: no more than shows that it is past [`MAX_OPEN`].
+fn kept_line(v: &[u8]) -> Vec<u8> {
+    v.get(..=MAX_OPEN).unwrap_or(v).to_vec()
 }
 
 /// Is comment `c` (without its first `%`) as long as a line that goes on in a `%%+` one?
@@ -1828,19 +1864,31 @@ mod tests {
     use super::*;
 
     /// A header string that no line ends takes [`MAX_OPEN`] bytes at most, however many lines go on
-    /// with it.
+    /// with it, also when each of them opens a string of its own. The rereading of such lines is limited.
     #[test]
     fn an_open_header_string_keeps_a_limited_length() {
+        let start = format!("%CMYKCustomColor: 0 1 0 0 ({}", "n".repeat(227));
+        let kept = |reader: &Reader<'_>| reader.open_comment.as_ref().map(|open| (open.lines.concat().len(), open.size));
         let mut reader = Reader::new(b"");
-        reader.string_comment(format!("%CMYKCustomColor: 0 1 0 0 ({}", "n".repeat(227)).as_bytes(), None);
+        reader.string_comment(start.as_bytes(), None);
         let more = format!("%+ {}", "n".repeat(251));
-        let kept = |reader: &Reader<'_>| reader.open_comment.as_ref().map(|open| open.text.len());
         reader.string_comment(more.as_bytes(), None);
-        assert_eq!(kept(&reader), Some(" 0 1 0 0 (".len() + 227 + 251), "within the limit");
+        let size = " 0 1 0 0 (".len() + 227 + 251;
+        assert_eq!(kept(&reader), Some((size, size)), "within the limit");
         for _ in 0..100 {
             reader.string_comment(more.as_bytes(), None);
         }
-        assert_eq!(kept(&reader), Some(MAX_OPEN));
+        assert_eq!(kept(&reader), None, "past the limit");
+
+        let mut reader = Reader::new(b"");
+        reader.string_comment(start.as_bytes(), None);
+        let opens = format!("%+ ({}", "n".repeat(250));
+        for _ in 0..MAX_CUSTOM_COLORS + 200 {
+            reader.string_comment(opens.as_bytes(), None);
+            let (length, size) = kept(&reader).expect("a full line leaves its string open");
+            assert!(length == size && size <= MAX_OPEN, "{length}, {size}");
+        }
+        assert!(reader.unended_strings > MAX_CUSTOM_COLORS, "{}", reader.unended_strings);
     }
 
     #[test]
