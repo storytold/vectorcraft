@@ -1077,6 +1077,13 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// How many times as large the caller may still draw the effects that are read at the file's size.
+    /// The art of a pattern or a brush isn't scaled itself: the paint or the stroke places it at the
+    /// document's size, its effects drawn at the size they have in the file.
+    fn effects_still_scaled(&self) -> f64 {
+        if self.pattern.is_some() { 1.0 } else { self.outlines.scale }
+    }
+
     /// An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
     fn end_object_state(&mut self, code: f64) {
         if code == 6.0 {
@@ -1123,6 +1130,7 @@ impl<'a> Reader<'a> {
         // of their own read, aren't compared with the page, so no look is kept for the objects in them.
         let in_mask = self.subreader_depth == 0 && self.in_mask();
         let containers_show = self.containers_show();
+        let still = self.effects_still_scaled();
         let in_compound = self.in_compound();
         // A part of a compound path on the layers: that path is compared with its parts' looks.
         let is_part = !hidden && !in_mask && in_compound;
@@ -1192,16 +1200,14 @@ impl<'a> Reader<'a> {
         // comes in in place of the look, and without it the layers can't be used.
         let unread = self.unread.any_in(look);
         let own_size = self.symbols_own_size;
-        // How many times as large the caller may still draw what is read at the file's size.
-        let still = self.outlines.scale;
         let (look_comparisons, outlines) = (&mut self.look_comparisons, &mut self.outlines);
         let mut painted = |object: &Node| {
             let st = read?;
             let appearance =
                 styled(object, look, st, &paints, outlines).filter(|_| shaded_as_look(object, look, st, &paints, paints.copies, look_comparisons));
             appearance.filter(|_| !unread).map(|appearance| at_document_scale(appearance, space, own_size)).filter(|appearance| {
-                let in_range = slot_of(object.name.as_deref()).is_some() || row_lengths_in_range(appearance, still);
-                in_range && rasterize_fits(object, appearance)
+                let in_range = slot_of(object.name.as_deref()).is_some() || effect_lengths_in_range(appearance, still);
+                in_range && rasterize_fits(object, appearance, still)
             })
         };
         let mut appearance = painted(put_back.as_ref().map_or(object, |p| &p.group));
@@ -4061,11 +4067,11 @@ fn member_has_stroke(n: &Node, depth: usize) -> bool {
             || (!matches!(n.kind, NodeKind::Compound { .. }) && n.drawn_children().any(|c| member_has_stroke(c, depth + 1))))
 }
 
-/// Can `object` be drawn at the resolution of the Rasterize effect in `appearance`: is the image at
-/// most 64 million pixels and [`vectorcraft_render::MAX_RASTER_SIDE`] to a side? `true` without one.
-/// Unresolved art, effects under Rasterize, strokes with a brush, whose art can reach past the stroke's
-/// bounds, or missing bounds keep the drawn look.
-fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
+/// Can `object`, drawn `times` as large, be drawn at the resolution of the Rasterize effect in
+/// `appearance`: is the image at most 64 million pixels and [`vectorcraft_render::MAX_RASTER_SIDE`] to
+/// a side? `true` without one. Unresolved art, effects under Rasterize, strokes with a brush, whose art
+/// can reach past the stroke's bounds, or missing bounds keep the drawn look.
+fn rasterize_fits(object: &Node, appearance: &Appearance, times: f64) -> bool {
     let Some(effect) = appearance.effects.iter().find(|e| e.visible && e.id == vectorcraft_effects::RASTERIZE) else { return true };
     fn has_item_effects(appearance: &Appearance) -> bool {
         appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
@@ -4095,8 +4101,8 @@ fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
     source.appearance = Appearance { effects: vec![], ..appearance.clone() }.into();
     source.visual_bounds().is_some_and(|bounds| {
         let cell = raster.cell(1.0);
-        let padding = 2.0 * raster.add_around;
-        let pixels = |side| vectorcraft_effects::Rasterize::whole_pixels((side + padding) / cell);
+        let padding = 2.0 * (raster.add_around * times).min(vectorcraft_doc::rastersettings::MAX_ADD_AROUND);
+        let pixels = |side| vectorcraft_effects::Rasterize::whole_pixels((side * times + padding) / cell);
         let (cols, rows) = (pixels(bounds.width()), pixels(bounds.height()));
         let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
         // The catalog's pixel limit includes banded rendering.
@@ -4104,16 +4110,19 @@ fn rasterize_fits(object: &Node, appearance: &Appearance) -> bool {
     })
 }
 
-/// Are the lengths of the shadows, glows, feathers and blurs that show on `appearance`'s fills and
-/// strokes, drawn `times` as large, within the ranges the renderer draws them in
+/// Are the lengths of the shadows, glows, feathers, blurs and Rasterize that show on `appearance`'s
+/// object, fills and strokes, drawn `times` as large, within the ranges the renderer draws them in
 /// (`vectorcraft_effects`' raster effects)? It draws a longer one at the end of its range.
-fn row_lengths_in_range(appearance: &Appearance, times: f64) -> bool {
+fn effect_lengths_in_range(appearance: &Appearance, times: f64) -> bool {
     const MAX_BLUR: f64 = 1000.0;
     const MAX_SHADOW_OFFSET: f64 = 1e4;
+    // A length written at a Large Canvas file's size is rounded, and can be scaled this far past the end.
+    const ROUNDING: f64 = 1e-6;
     let rows = appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
-    rows.filter(|e| e.visible).all(|e| {
-        let within = |key: &str, max: f64| e.params[key].as_f64().is_some_and(|v| (v * times).abs() <= max);
+    appearance.effects.iter().chain(rows).filter(|e| e.visible).all(|e| {
+        let within = |key: &str, max: f64| e.params[key].as_f64().is_some_and(|v| (v * times).abs() <= max * (1.0 + ROUNDING));
         match e.id.as_str() {
+            vectorcraft_effects::RASTERIZE => within("addAround", vectorcraft_doc::rastersettings::MAX_ADD_AROUND),
             "stylize.dropShadow" => within("blur", MAX_BLUR) && within("x", MAX_SHADOW_OFFSET) && within("y", MAX_SHADOW_OFFSET),
             "stylize.innerGlow" | "stylize.outerGlow" => within("blur", MAX_BLUR),
             "stylize.feather" => within("radius", MAX_BLUR),
@@ -6156,17 +6165,19 @@ mod tests {
     }
 
     #[test]
-    fn shown_row_effect_lengths_stay_within_the_scaled_limits() {
+    fn shown_effect_lengths_stay_within_the_scaled_limits() {
+        // GUARDS: an effect on the whole object wasn't checked, so its length stopped at the limit.
         use serde_json::json;
 
         let scale = 2.0;
+        let on_object = |effect: &Effect| Appearance { effects: vec![effect.clone()], ..Default::default() };
         let appearance = |effect, visible| {
             let mut fill = FillLayer::new(Paint::solid(default_black(ColorMode::Rgb)));
             fill.visible = visible;
             fill.effects.push(effect);
             Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }
         };
-        let cases: [(&str, &str, f64); 7] = [
+        let cases: [(&str, &str, f64); _] = [
             ("stylize.dropShadow", "blur", 1000.0),
             ("stylize.dropShadow", "x", 10_000.0),
             ("stylize.dropShadow", "y", -10_000.0),
@@ -6174,20 +6185,27 @@ mod tests {
             ("stylize.outerGlow", "blur", 1000.0),
             ("stylize.feather", "radius", 1000.0),
             ("blur.gaussian", "radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
+            (vectorcraft_effects::RASTERIZE, "addAround", vectorcraft_doc::rastersettings::MAX_ADD_AROUND),
         ];
         for (id, key, limit) in cases {
             let mut params = if id == "stylize.dropShadow" { json!({"blur": 0, "x": 0, "y": 0}) } else { json!({}) };
             params[key] = json!(limit / scale);
             let mut effect = Effect { id: id.into(), params, visible: true };
-            assert!(row_lengths_in_range(&appearance(effect.clone(), true), scale), "{id} {key} at the limit");
+            assert!(effect_lengths_in_range(&on_object(&effect), scale), "{id} {key} at the limit, on the object");
+            assert!(effect_lengths_in_range(&appearance(effect.clone(), true), scale), "{id} {key} at the limit");
+            // A length rounded in the file.
+            effect.params[key] = json!((limit + limit.signum() * 1e-4) / scale);
+            assert!(effect_lengths_in_range(&on_object(&effect), scale), "{id} {key} rounded past the limit");
             effect.params[key] = json!((limit + limit.signum()) / scale);
-            assert!(!row_lengths_in_range(&appearance(effect, true), scale), "{id} {key} past the limit");
+            assert!(!effect_lengths_in_range(&on_object(&effect), scale), "{id} {key} past the limit, on the object");
+            assert!(!effect_lengths_in_range(&appearance(effect, true), scale), "{id} {key} past the limit");
         }
 
         let mut feather = Effect { id: "stylize.feather".into(), params: json!({"radius": 501}), visible: false };
-        assert!(row_lengths_in_range(&appearance(feather.clone(), true), scale), "an effect that is off");
+        assert!(effect_lengths_in_range(&on_object(&feather), scale), "an effect on the object that is off");
+        assert!(effect_lengths_in_range(&appearance(feather.clone(), true), scale), "an effect that is off");
         feather.visible = true;
-        assert!(row_lengths_in_range(&appearance(feather, false), scale), "an effect on a hidden fill");
+        assert!(effect_lengths_in_range(&appearance(feather, false), scale), "an effect on a hidden fill");
     }
 
     /// [`super::draws_look_outline`] for a look that shows what `object` paints, with all of it
@@ -7996,14 +8014,28 @@ mod tests {
             let mut line = Node::clone(&square(2, blue.clone()));
             line.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { brush: brush.map(Into::into), visible, ..StrokeLayer::new(blue, 1.0) }));
             let own = Appearance { effects: vec![rasterize.clone()], ..(*line.appearance).clone() };
-            assert_eq!(rasterize_fits(&line, &own), fits, "on the object: {brush:?}, shown: {visible}");
+            assert_eq!(rasterize_fits(&line, &own, 1.0), fits, "on the object: {brush:?}, shown: {visible}");
             let group = Node::group(NodeId(1), vec![Arc::new(line)]);
             let around = Appearance { effects: vec![rasterize.clone()], ..Default::default() };
-            assert_eq!(rasterize_fits(&group, &around), fits, "on a member: {brush:?}, shown: {visible}");
+            assert_eq!(rasterize_fits(&group, &around, 1.0), fits, "on a member: {brush:?}, shown: {visible}");
             let mut hidden = Node::clone(&group.children().unwrap()[0]);
             hidden.visible = false;
             let group = Node::group(NodeId(1), vec![square(3, Paint::solid(vectorcraft_color::Color::BLACK)), Arc::new(hidden)]);
-            assert!(rasterize_fits(&group, &around), "on a hidden member: {brush:?}, shown: {visible}");
+            assert!(rasterize_fits(&group, &around, 1.0), "on a hidden member: {brush:?}, shown: {visible}");
+        }
+    }
+
+    /// The image of a 10 × 10 pt square at 72 ppi, at the size the document draws it.
+    #[test]
+    fn rasterize_fits_at_the_size_the_document_draws() {
+        // GUARDS: the pixels were counted at a Large Canvas file's own size, before it was scaled.
+        let object = square(2, Paint::solid(vectorcraft_color::Color::BLACK));
+        // The room around the art is scaled too.
+        for (around, times, fits) in [(0, 1.0, true), (0, 800.0, true), (0, 801.0, false), (1, 666.0, true), (1, 667.0, false)] {
+            let params = serde_json::json!({"resolution": 72, "useDocumentResolution": false, "addAround": around});
+            let rasterize = vectorcraft_effects::new_effect(vectorcraft_effects::RASTERIZE, &params).unwrap();
+            let appearance = Appearance { effects: vec![rasterize], ..(*object.appearance).clone() };
+            assert_eq!(rasterize_fits(&object, &appearance, times), fits, "{around} pt around, {times}");
         }
     }
 }

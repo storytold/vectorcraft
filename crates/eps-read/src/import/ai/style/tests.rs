@@ -1681,8 +1681,63 @@ fn a_distort_entry_this_cant_read_keeps_the_drawn_look_and_unknown_ones_are_igno
         assert_eq!(read_effect(name, keys), None, "{name}: {keys}");
     }
     assert_eq!(read_effect("Adobe Twirl", "37 /Real (angle) ,\n9 /Real (futureKey) ,\n"), Some(json!({"angle": 37.0})));
-    // The last of a repeated entry stands.
-    assert_eq!(read_effect("Adobe Twirl", "37 /Real (angle) ,\n12 /Real (angle) ,\n"), Some(json!({"angle": 12.0})));
+}
+
+#[test]
+fn an_effect_with_a_setting_written_twice_keeps_the_drawn_look() {
+    // GUARDS: the last of the two entries was read as the setting.
+    let glow = format!("1 /Int (blnd) ,\n0.5 /Real (opac) ,\n5 /Real (blur) ,\n{}", color_entry("sclr", "1 0 0"));
+    let (shadow, blue) = (shadow_keys("0 /Int (csrc) ,\n"), color_entry("sclr", "0 0 1"));
+    for (name, keys, again) in [
+        (FEATHER, "3 /Real (Radius) ,\n", "3 /Real (Radius) ,\n"),
+        (FEATHER, "3 /Real (Radius) ,\n", "-1 /Real (Radius) ,\n"),
+        (GAUSSIAN, "14 /Real (blur) ,\n", "10 /Real (blur) ,\n"),
+        (SHADOW, shadow.as_str(), "7 /Real (horz) ,\n"),
+        (GLOW, glow.as_str(), blue.as_str()),
+        (ROUND_CORNERS, "9 /Real (radius) ,\n", "12 /Real (radius) ,\n"),
+        (TWIST, "37 /Real (angle) ,\n", "12 /Real (angle) ,\n"),
+        // As a number and as an array.
+        (TWIST, "37 /Real (angle) ,\n", "/Array :\n12 /Real ,\n; (angle) ,\n"),
+    ] {
+        let once = effect_style(name, keys);
+        assert_eq!((once.plain, once.effects.len()), (true, 1), "{name}: {keys}");
+        for twice in [format!("{again}{keys}"), format!("{keys}{again}")] {
+            let style = effect_style(name, &twice);
+            assert_eq!((style.plain, style.effects.len()), (false, 0), "{name}: {twice}");
+        }
+    }
+    // A key that Twist doesn't read, once and twice as an array.
+    let other = "/Array :\n12 /Real ,\n; (other) ,\n";
+    for (keys, read) in [(other.to_string(), true), (other.repeat(2), false)] {
+        assert_eq!(effect_style(TWIST, &format!("37 /Real (angle) ,\n{keys}")).plain, read, "{keys}");
+    }
+    // The settings block's key, for a number too.
+    let data = descriptor(&relief_fields(8, 1, b"LDBt"));
+    let whole = format!("{}{} /Int (dataSize) ,\n", block(&data), data.len());
+    assert!(relief_style(&whole).plain);
+    for twice in [format!("1 /Int (data) ,\n{whole}"), format!("{whole}1 /Int (data) ,\n")] {
+        assert!(!relief_style(&twice).plain, "{twice}");
+    }
+}
+
+#[test]
+fn an_effect_setting_written_as_an_array_keeps_the_drawn_look() {
+    // GUARDS: the setting read as missing, so the Twist came in with no angle.
+    assert!(effect_style(TWIST, "").plain);
+    assert!(!effect_style(TWIST, "/Array :\n12 /Real ,\n; (angle) ,\n").plain);
+}
+
+#[test]
+fn a_fill_or_stroke_with_a_setting_written_twice_keeps_the_drawn_look() {
+    // GUARDS: the last of the two colors was read as the fill's, and of the two profiles as the stroke's.
+    let (red, blue) = (color_entry("FillStyle", "1 0 0"), color_entry("FillStyle", "0 0 1"));
+    assert!(chain_style(&[basic(FILL, &red)]).plain);
+    assert!(!chain_style(&[basic(FILL, &(red + &blue))]).plain);
+    let at = bs_array("BSVariableWidthTValuesArray", &["0", "1"]);
+    let widths = |v: &[&str]| bs_array("BSCenteredWidthsArray", v);
+    let once = at + &widths(&["1", "0.1"]);
+    assert!(width_style(&once).plain);
+    assert!(!width_style(&(once + &widths(&["1", "0.5"]))).plain);
 }
 
 #[test]
