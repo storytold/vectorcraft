@@ -1835,6 +1835,7 @@ impl Session {
             it.preview_warn_on_snap = false;
             it.clear_preview_commands();
         }
+        it.keep_preview_on_canvas();
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
