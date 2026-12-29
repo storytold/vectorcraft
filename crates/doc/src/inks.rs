@@ -269,6 +269,9 @@ const MAX_LAB_CELLS: u16 = 64;
 /// painted on box `b`, a unit of which is `scale` points long on the page
 /// ([`Freeform::page_grid`]). The colors at the box's edge run on past it, as on the canvas.
 ///
+/// Callers must pass `b` from [`vectorcraft_color::freeform::painted_box`], pass a finite `area`
+/// with positive sides, and limit `cols` and `rows`.
+///
 /// With `in_inks`, each color shows in the inks it separates into, as the canvas of a CMYK document
 /// draws art outside opacity masks. Points in different color models mix in inks; points that share a
 /// model mix in it first. Each pixel can have a color of its own, so the inks of RGB colors are read
@@ -829,6 +832,7 @@ mod tests {
             let at = (50 * 101 + 50) * 4;
             [0, 1, 2, 3].map(|i| pixels[at + i])
         };
+        let apart = |a: [u8; 4], b: [u8; 4]| a.into_iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
         let (gray, blue, lab) = (Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0), Color::lab(50.0, 60.0, 40.0));
         for (colors, own, inks) in [
             ([gray; 2], gray, gray.separated()),
@@ -838,7 +842,7 @@ mod tests {
         ] {
             for (in_inks, want) in [(false, own), (true, inks)] {
                 let (got, want) = (middle(colors, in_inks), want.to_rgba8(1.0));
-                assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3), "{colors:?}, in inks {in_inks}: {got:?}, not {want:?}");
+                assert!(apart(got, want) <= 3, "{colors:?}, in inks {in_inks}: {got:?}, not {want:?}");
             }
         }
         let [mut c, mut m, mut y, mut k] = gray.inks();
@@ -846,7 +850,7 @@ mod tests {
             *ink = (*ink + other) / 2.0;
         }
         let (got, want) = (middle([gray, blue], true), Color::cmyk(c, m, y, k).to_rgba8(1.0));
-        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 3), "two models: {got:?}, not {want:?}");
+        assert!(apart(got, want) <= 3, "two models: {got:?}, not {want:?}");
     }
 
     #[test]
@@ -884,6 +888,21 @@ mod tests {
             assert_eq!(sampled, [(0, 0), (1, 0), (0, 1), (1, 1)]);
             assert_eq!(pixels.len(), usize::from(size).pow(2) * 4);
         }
+    }
+
+    #[test]
+    fn smoothing_inks_weights_the_cells_by_opacity() {
+        let b = Rect::new(0.0, 0.0, 2.0, 1.0);
+        let opaque = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let clear = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let cells = [(clear.inks(), 0.0), (opaque.inks(), 1.0)];
+        let pixels = smoothed_inks(b, (2, 1), b, (3, 1), |column, _| cells[column]);
+        let (pixels, rest) = pixels.as_chunks::<4>();
+        assert!(rest.is_empty());
+        assert_eq!(pixels.len(), 3);
+        assert_eq!(pixels[0][3], 0);
+        assert_eq!(pixels[1], opaque.to_rgba8(0.5));
+        assert_eq!(pixels[2], opaque.to_rgba8(1.0));
     }
 
     /// An image that reaches past the box of a gradient of Lab points has the pixels of the box as they

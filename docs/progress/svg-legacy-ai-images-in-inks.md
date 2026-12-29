@@ -9,4 +9,6 @@ Fills with a freeform gradient between CMYK colors, Gray 100% and files from RGB
 
 EMF export draws freeform gradients with the same function as SVG export. Its Lab gradients are separated in cells over the gradient's box and no longer in cells over the part that the image shows.
 
+The pixels of a partly clear gradient hold the color of its inks and its opacity, so an SVG or EMF viewer mixes them with the art below in RGB, while the canvas mixes inks.
+
 Tests compare the SVG opened again with the canvas for RGB, Gray, Lab and mixed points, and check a symbol used in an opacity mask and outside it, and the pixels of a colorized image in Gray, RGB and Lab.

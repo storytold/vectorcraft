@@ -638,29 +638,47 @@ fn a_freeform_gradient_of_a_cmyk_document_looks_as_on_the_canvas() {
     }
 }
 
-/// The art of an opacity mask is drawn in screen colors, so a symbol with a freeform gradient has one
-/// definition for a mask and one for the page of a CMYK document. Gradients of CMYK colors, which
-/// show the same in both, share one.
+/// The SVG of a CMYK document with a symbol of `art` on the page and in an opacity mask.
+fn svg_of_cmyk_symbol_on_page_and_in_mask(art: Node) -> String {
+    let mark = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let mut d = doc_with(mark.clone());
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0));
+    let mut masked = Node::path(d.alloc_id(), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mark, true)));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    export_full(&d, &ExportOptions::default(), None).svg
+}
+
+/// The page and mask use separate definitions for a freeform Gray fill and share one for a CMYK fill.
 #[test]
 fn a_symbol_with_a_freeform_gradient_is_written_in_inks_and_in_screen_colors() {
     let gray = Color::gray(0.5);
     let ink = Color::cmyk(0.2, 0.6, 0.0, 0.1);
     for (color, shown) in [(gray, vec![gray.separated(), gray]), (ink, vec![ink])] {
-        let mark = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
-        let mut d = doc_with(mark.clone());
-        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(freeform_between([color; 2])) });
-        let page = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0));
-        let mut masked = Node::path(d.alloc_id(), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mark, true)));
-        d.insert(d.default_layer(), 1, masked).unwrap();
-        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        let svg = svg_of_cmyk_symbol_on_page_and_in_mask(freeform_between([color; 2]));
         let pixels: Vec<_> = svg.split("<symbol ").skip(1).map(|s| png_of(s).get_pixel(10, 10).0).collect();
         assert_eq!(pixels.len(), shown.len(), "{color:?}");
         for (got, want) in pixels.into_iter().zip(shown) {
             assert!(channel_diff(got, want.to_rgba8(1.0)) <= 1, "{color:?}: {got:?}, not {want:?}");
         }
     }
+}
+
+/// An outside stroke reaches past the box of its freeform gradient, where the cells at the box's edge
+/// mix in inks on the page and in screen colors in a mask, so CMYK colors get two definitions too.
+#[test]
+fn a_symbol_with_an_outside_stroke_between_cmyk_colors_is_written_for_the_page_and_the_mask() {
+    let mut art = freeform_between([Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)]);
+    art.appearance = Appearance::basic(Paint::None, art.appearance.fill_paint(), 20.0).into();
+    for item in &mut art.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.align = StrokeAlign::Outside;
+        }
+    }
+    let svg = svg_of_cmyk_symbol_on_page_and_in_mask(art);
+    assert_eq!(svg.matches("<symbol ").count(), 2, "{svg}");
 }
 
 /// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past

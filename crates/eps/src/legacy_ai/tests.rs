@@ -1438,6 +1438,14 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
+fn raster_samples(lines: &[&str]) -> Vec<u8> {
+    let hex: String =
+        lines.iter().filter_map(|l| l.strip_prefix('%')).filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    assert!(rest.is_empty());
+    pairs.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect()
+}
+
 /// The canvas of a CMYK document draws the Gray, RGB or Lab color of a colorized image in the inks it
 /// separates into, and the pixels have the color of those inks, tinted or, where the image is
 /// partly clear, thinned over the paper.
@@ -1453,9 +1461,7 @@ fn a_colorized_image_of_a_cmyk_document_has_the_color_of_its_inks() {
             let text = String::from_utf8(write(&doc).bytes).unwrap();
             let images = rasters(&text);
             assert_eq!(images.len(), 1, "{color:?}, opaque {opaque}");
-            let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
-            let samples: Vec<u8> =
-                hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+            let samples = raster_samples(&images[0]);
             let shown = |c: Color| c.separated().to_rgb().map(|v| v.clamp(0.0, 1.0) * 255.0);
             let half = 127.0 / 255.0;
             // A tint of the color, or half of its inks on the paper.
@@ -1466,6 +1472,38 @@ fn a_colorized_image_of_a_cmyk_document_has_the_color_of_its_inks() {
             assert!(close, "{color:?}, opaque {opaque}: {samples:?}, expected {expected:?}");
         }
     }
+}
+
+#[test]
+fn a_partly_clear_pixel_of_an_opaque_colorized_image_scales_the_tints_inks() {
+    let gray = 64_u8;
+    let alpha = 128_u8;
+    let img = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgba, vec![gray, gray, gray, alpha]).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let mut doc = Document::new_with_mode(200.0, 100.0, ColorMode::Cmyk);
+    let color = Color::rgb(0.0, 0.0, 1.0);
+    let mut n = colorized_image(&mut doc, (1, 1), vec![gray], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    doc.images.insert(im.key.clone(), ImageBlob::new("image/png", png));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let samples = raster_samples(&images[0]);
+    assert_eq!(samples.len(), 3);
+
+    let inks = color.tinted(f32::from(255 - gray) / 255.0).separated();
+    let opacity = f32::from(alpha) / 255.0;
+    let [r, g, b, _] = inks.tinted(opacity).to_rgba8(1.0);
+    let expected = [r, g, b];
+    let [r, g, b, _] = inks.to_rgba8(1.0);
+    let rgb_mix = [r, g, b].map(|v| (f32::from(v) * opacity + 255.0 * (1.0 - opacity)).round() as u8);
+    let error = |pixel: &[u8]| (0..3).map(|i| pixel[i].abs_diff(expected[i])).max().unwrap();
+    let tolerance = 2;
+    assert!(error(&rgb_mix) > tolerance, "RGB mix {rgb_mix:?} and scaled inks {expected:?} are too close");
+    assert!(error(&samples) <= tolerance, "{samples:?}, expected {expected:?}");
 }
 
 /// An opaque colorized image takes its tints from the numbers the image stores, not from the
