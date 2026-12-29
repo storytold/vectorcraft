@@ -62,6 +62,37 @@ fn type_under_a_transparent_rectangle_counts_as_affected() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// A gradient in Overlay shows through black that overprints it, so an export draws them as an image, and
+/// the report on the document counts that area. Flatten Transparency of the objects makes the black a
+/// vector shape, and so does an export where the black knocks out.
+#[test]
+fn an_overprint_over_a_blended_gradient_counts_as_rasterized_in_a_document_report() {
+    for overprint in [true, false] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 300, "height": 300, "colorMode": "cmyk"}));
+        let below = rect(&mut s, 20.0, 20.0, 100.0, 100.0, "#ffffff");
+        let stops = json!([{"offset": 0, "color": {"c": 100, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 0, "y": 100, "k": 0}}]);
+        run(&mut s, "paint.setFill", json!({"ids": [below], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [below], "blend": "Overlay"}));
+        let black = rect(&mut s, 20.0, 20.0, 100.0, 100.0, "#000000");
+        run(&mut s, "paint.setFill", json!({"ids": [black], "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [black], "fill": overprint}));
+        let eps = run(&mut s, "document.exportEps", json!({"previewFormat": "none", "thumbnails": false}));
+        let eps = vectorcraft_format::base64_decode(eps["dataBase64"].as_str().unwrap()).unwrap();
+        assert_eq!(eps.windows(10).any(|w| w == b"/ImageType"), overprint, "the image in the file, overprint {overprint}");
+        let drawn = u64::from(overprint);
+        let reports = [
+            (json!({}), drawn),
+            (json!({"overprints": "preserve"}), drawn),
+            (json!({"overprints": "discard"}), 0),
+            (json!({"ids": [below, black]}), 0),
+        ];
+        for (p, expected) in reports {
+            assert_eq!(preview(&mut s, p.clone())["counts"]["allRasterized"], expected, "{p}, overprint {overprint}");
+        }
+    }
+}
+
 /// A layer given by id stands for the art in its sublayers too: that art flattens in the sublayer
 /// that holds it, and locked art there stays. A report on the whole document counts the sublayer.
 #[test]

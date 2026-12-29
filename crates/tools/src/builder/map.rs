@@ -770,9 +770,30 @@ pub fn sorted_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     v.into_iter().map(|(_, id)| id).collect()
 }
 
-/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front.
-/// Layers are left out, a path of a compound path stands for the compound path, and an object
-/// inside another one of them is left out.
+/// [`whole_roots`] for the Shape Builder, which replaces the objects: a path of a compound path in
+/// which any path is hidden, locked, or on a locked artboard is left out, as `shapeBuilder.merge` and
+/// `shapeBuilder.regions` leave it out.
+pub(super) fn builder_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let editable = std::cell::LazyCell::new(|| doc.editable());
+    let paths = doc.index_paths(ids.iter().copied());
+    let mut whole: std::collections::HashMap<&[usize], bool> = std::collections::HashMap::new();
+    let taken: Vec<NodeId> = paths
+        .iter()
+        .filter(|(_, path)| {
+            let Some((_, up)) = path.split_last() else { return true };
+            *whole.entry(up).or_insert_with(|| match doc.node_at(up).map(|n| &n.kind) {
+                Some(NodeKind::Compound { children, .. }) => children.iter().all(|c| (*editable)(c.id)),
+                _ => true,
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    whole_roots(doc, &taken)
+}
+
+/// The objects `livePaint.fill` makes a Live Paint group from when it gets `ids`, back → front. Layers
+/// are left out, a path of a compound path stands for the compound path, and an object inside another
+/// one of them is left out.
 pub(super) fn whole_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let paths = doc.index_paths(ids.iter().copied());
     let mut placed: Vec<(&[usize], NodeId)> = paths
