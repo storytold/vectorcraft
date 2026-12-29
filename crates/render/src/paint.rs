@@ -446,7 +446,7 @@ impl<'a> SeekRows<'a> {
 
     /// Start to read `file`, opened as `dec`, for its rows from `first` on, and keep places with `keep`.
     fn open(file: &'a Arc<Vec<u8>>, dec: &craft_image_codecs::PngDecodeRows<&'a [u8]>, first: u32, keep: bool) -> Option<Self> {
-        let known = crate::images::store().restarts(file);
+        let known = crate::images::store().use_restarts(file);
         let rows = dec.seek_rows(first, &known).ok()?;
         Some(Self { file, rows: if keep { rows } else { rows.without_saving() }, keep })
     }

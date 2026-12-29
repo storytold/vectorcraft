@@ -343,6 +343,15 @@ impl ImageStore {
             .map_or_else(|| PngRestarts::new(FILE_RESTARTS), |(_, known)| known.clone())
     }
 
+    /// [`Self::restarts`] for a read of `file`, which is now the file read last.
+    pub(crate) fn use_restarts(&mut self, file: &Arc<Vec<u8>>) -> PngRestarts {
+        if let Some(at) = self.restarts.iter().position(|(of, _)| of.as_ptr() == Arc::as_ptr(file)) {
+            let known = self.restarts.remove(at);
+            self.restarts.push(known);
+        }
+        self.restarts(file)
+    }
+
     /// Keep the places `made` that a read of `file` knows, beside those that other reads have found, and
     /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`]. When the places of `file` would
     /// be over it alone, `made` isn't kept.

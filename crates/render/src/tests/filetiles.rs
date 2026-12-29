@@ -905,6 +905,14 @@ fn places_in_files_stay_within_a_part_of_the_budget() {
         assert_eq!(store.restarts(file).bytes(), bytes);
     }
     assert_eq!(store.restarts(&files[0]).bytes(), 0, "read longest ago");
+    // A read that uses the places of a file counts, also when it keeps no new ones.
+    let mut both = images::ImageStore::new(16 * bytes * 2);
+    for (file, places) in files.iter().zip(&places) {
+        both.keep_restarts(file, places.clone());
+    }
+    assert_eq!(both.use_restarts(&files[0]).bytes(), bytes);
+    both.set_budget(16 * bytes);
+    assert_eq!(files.each_ref().map(|file| both.restarts(file).bytes()), [bytes, 0]);
     store.set_budget(16 * bytes - 1);
     assert_eq!(store.restarts(&files[1]).bytes(), 0);
     // A file with one place, where the others have two.
