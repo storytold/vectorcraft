@@ -804,7 +804,7 @@ fn reveal_command(path: &str) -> std::process::Command {
     c
 }
 
-/// Opens the `file:` URL of a file the app wrote (View PDF after Saving, Show in Browser) in the
+/// Opens the `file:` URL of a file the app wrote (Show in Browser) in the
 /// default web browser.
 fn open_file_url(url: &str) -> Result<(), String> {
     webbrowser::open(url).map_err(|e| format!("can't open {url}: {e}"))
@@ -962,9 +962,9 @@ pub(crate) fn services(window: Parent) -> Services {
             fileio::write_file_with(p, fill).map_err(|e| e.to_string())
         })),
         reveal: Some(Box::new(reveal)),
-        // Links panel: Edit Original; Package: Show Package. Relink to Folder and Package pick folders.
+        // Edit Original, Show Package and View PDF after Saving use the file's system handler.
         open_file: Some(Box::new(open_file)),
-        // View PDF after Saving and Show in Browser open the file they wrote.
+        // Show in Browser opens the file it wrote in the browser.
         open_file_url: Some(Box::new(open_file_url)),
         // Edit Original of a raster image with Use System Defaults for Edit Original off (#5236).
         open_in_photocraft: Some(Box::new(open_in_photocraft)),
@@ -989,7 +989,7 @@ fn explorer_safe(path: &str) -> Result<(), String> {
     if cfg!(windows) && path.contains('"') { Err(format!("can't open {path}: the path contains a quotation mark")) } else { Ok(()) }
 }
 
-/// Edit Original, Show Package: open `path` (a file or a folder) in the system's default app for it.
+/// Edit Original, Show Package, View PDF after Saving: open `path` in the system's default app for it.
 fn open_file(path: &str) -> Result<(), String> {
     explorer_safe(path)?;
     #[cfg(windows)]
