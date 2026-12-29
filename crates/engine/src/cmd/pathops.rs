@@ -927,13 +927,14 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
     clipped.filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
-/// Is `n`, or a visible object in it, a compound shape too complex to combine, or a clip group whose
-/// clipping path clips by only some of its members ([`vectorcraft_render::effects::clips_partly`])?
+/// Is `n`, or a visible object in it that takes part in Pathfinder operations ([`shape_members`]), a
+/// compound shape too complex to combine, or a clip group whose clipping path clips by only some of
+/// its members ([`vectorcraft_render::effects::clips_partly`])?
 fn holds_uncombined(d: &Document, n: &Node) -> bool {
     n.visible
         && (n.clipping_path().is_some_and(|clip| vectorcraft_render::effects::clips_partly(clip))
             || super::fonts::leaves_members_apart(d, n)
-            || n.children().into_iter().flatten().any(|c| holds_uncombined(d, c)))
+            || shape_members(n).any(|c| holds_uncombined(d, c)))
 }
 
 /// The region that clipping path `first` shows the members of its clip group through, inside
