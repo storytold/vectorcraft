@@ -1463,6 +1463,27 @@ fn a_hidden_fills_raster_effect_gives_no_warning() {
     }
 }
 
+/// An image with an EXIF orientation is written with its pixels as stored, as the canvas draws it.
+#[test]
+fn an_image_with_an_orientation_is_written_as_stored() {
+    use image::ImageEncoder as _;
+    // A little-endian EXIF block with one entry: Orientation 6, a quarter turn.
+    let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+    let pixels: Vec<u8> = (0..4 * 2).flat_map(|i| [i * 30, 0, 255, 255]).collect();
+    let mut file = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut file);
+    enc.set_exif_metadata(exif).unwrap();
+    enc.write_image(&pixels, 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+    let mut d = image_and_fill_doc(Paint::None);
+    d.images.insert("raster-1".into(), ImageBlob::png(file));
+    let out = export(&d, &opts(&d)).unwrap();
+    let [image] = out.images.as_slice() else { panic!("{} images", out.images.len()) };
+    let written = craft_image_codecs::decode(&image.bytes).unwrap();
+    assert_eq!((written.width(), written.height(), written.to_rgba8()), (4, 2, pixels));
+    let e = entities(&out).into_iter().find(|e| kind(e) == "IMAGE").expect("an IMAGE");
+    assert_eq!([13, 23].map(|c| get(&e, c).unwrap().trim().parse::<f64>().unwrap()), [4.0, 2.0]);
+}
+
 /// DXF does not clip, so an image changed by Perspective Distort is written as one image at the
 /// placement nearest its corners, with a warning; an undistorted image gets no warning.
 #[test]

@@ -732,18 +732,26 @@ fn as_black_is_zero(bytes: &[u8]) -> Option<Patched<'_>> {
     let entries = ShownEntries::new(bytes)?;
     let mut patched = shown_first(bytes, shown_page(bytes)?)?;
     let header = patched.patches.len();
-    for entry in entries.iter().filter(|entry| entry.tag == 262 && entry.count == 1) {
-        // The value sits in the entry, in the file's byte order.
-        let one: &[u8] = match (entry.ty, entries.le) {
-            (3, true) => &[1, 0],
-            (3, false) => &[0, 1],
-            (4, true) => &[1, 0, 0, 0],
-            (4, false) => &[0, 0, 0, 1],
-            _ => continue,
-        };
+    for entry in entries.iter().filter(|entry| entry.tag == 262 && matches!(entry.ty, 3 | 4) && entry.count == 1) {
+        let Some(one) = entries.one(&entry) else { continue };
         patched.patches.push((entry.value_at, one.to_vec()));
     }
     (patched.patches.len() > header).then_some(patched)
+}
+
+/// TIFF or BigTIFF `bytes` with the Orientation (tag 274) of the image they are shown as set to 1
+/// and every other byte as it was. `None` when that image has none from 2 to 8, and for other bytes.
+pub(crate) fn tiff_without_orientation(bytes: &[u8]) -> Option<Vec<u8>> {
+    let entries = ShownEntries::new(bytes)?;
+    let mut out = None;
+    for entry in entries.iter().filter(|entry| entry.tag == 274 && entry.count == 1) {
+        let Some(one) = entries.one(&entry) else { continue };
+        let value = entry.value_at..entry.value_at + one.len();
+        if bytes.get(value.clone()).is_some_and(|v| (2..=8).contains(&uint(v, entries.le))) {
+            out.get_or_insert_with(|| bytes.to_vec()).get_mut(value)?.copy_from_slice(one);
+        }
+    }
+    out
 }
 
 /// The ExtraSamples values of the image `d` reads, one for each sample after its color, in order:
@@ -1310,6 +1318,21 @@ impl<'a> ShownEntries<'a> {
         let Some(entry) = self.iter().find(|e| e.tag == tag && matches!(e.ty, 1..=13 | 16..=18)) else { return 0 };
         let at = if entry.count <= self.word() as u64 { entry.value_at as u64 } else { entry.points_to };
         if matches!(entry.ty, 1 | 2 | 6 | 7) && at.checked_add(entry.count).is_some_and(|end| end <= bytes.len() as u64) { entry.count } else { 0 }
+    }
+
+    /// The bytes of the number 1 as the value of `entry`, which sits in the entry in the file's byte
+    /// order. `None` unless its values are BYTE, SHORT, LONG or, in a BigTIFF, LONG8.
+    fn one(&self, entry: &TiffEntry) -> Option<&'static [u8]> {
+        match (entry.ty, self.le) {
+            (1, _) => Some(&[1]),
+            (3, true) => Some(&[1, 0]),
+            (3, false) => Some(&[0, 1]),
+            (4, true) => Some(&[1, 0, 0, 0]),
+            (4, false) => Some(&[0, 0, 0, 1]),
+            (16, true) if self.word() == 8 => Some(&[1, 0, 0, 0, 0, 0, 0, 0]),
+            (16, false) if self.word() == 8 => Some(&[0, 0, 0, 0, 0, 0, 0, 1]),
+            _ => None,
+        }
     }
 
     /// How many bytes an entry's word has: 4 in a TIFF, 8 in a BigTIFF.
@@ -4920,6 +4943,44 @@ mod tests {
         assert!(!blob.is_cmyk());
         assert_eq!(blob.cmyk(), None);
         assert_eq!(blob.gray_source(), None);
+    }
+
+    /// Taking the orientation out of a TIFF changes the tag of the image it shows, and leaves the
+    /// reduced copy before that image as it is.
+    #[test]
+    fn a_tiff_without_its_orientation_keeps_its_other_pages() {
+        use tiff::encoder::colortype::RGB8;
+        let file = |orientation| {
+            pages(|enc| {
+                let copy = PageTags { subfile: 1, orientation: Some(3), ..PageTags::default() };
+                add_page::<RGB8>(enc, &copy, &[9, 9, 9]);
+                add_page::<RGB8>(enc, &PageTags { orientation: Some(orientation), ..PageTags::default() }, &[1, 2, 3, 4, 5, 6]);
+            })
+        };
+        assert_eq!(crate::decode::without_orientation(&file(6)), Some(file(1)));
+        assert_eq!(crate::decode::without_orientation(&file(1)), None);
+    }
+
+    #[test]
+    fn a_big_endian_bigtiff_only_changes_a_single_long8_orientation() {
+        let file = |ty: u16, count: u64, value: u64| {
+            let mut bytes = b"MM\0+\0\x08\0\0".to_vec();
+            bytes.extend_from_slice(&16u64.to_be_bytes());
+            bytes.extend_from_slice(&3u64.to_be_bytes());
+            // ImageWidth, ImageLength, and Orientation.
+            for (tag, ty, count, value) in [(256u16, 16, 1, 2), (257, 16, 1, 1), (274, ty, count, value)] {
+                bytes.extend_from_slice(&tag.to_be_bytes());
+                bytes.extend_from_slice(&ty.to_be_bytes());
+                bytes.extend_from_slice(&count.to_be_bytes());
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            bytes.extend_from_slice(&0u64.to_be_bytes());
+            bytes
+        };
+        assert_eq!(tiff_without_orientation(&file(16, 1, 6)), Some(file(16, 1, 1)));
+        assert_eq!(tiff_without_orientation(&file(16, 1, 9)), None);
+        assert_eq!(tiff_without_orientation(&file(16, 2, 6)), None);
+        assert_eq!(tiff_without_orientation(&file(2, 1, 6)), None);
     }
 
     /// A clipping path around one pixel is around the same pixel after each orientation turns the

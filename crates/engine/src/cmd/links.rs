@@ -6594,6 +6594,7 @@ const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tif
 /// canvas shows, through the profile the image embeds with `cmyk_profile`
 /// ([`vectorcraft_render::cmyk_rgba`]), with the image's resolution, EXIF and XMP but not that
 /// profile. Where its inks can't be read whole, the pixels are the decoder's own, as on the canvas.
+/// The pixels are as stored, and the file has no orientation that turns them.
 fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Vec<u8>, String> {
     use craft_image_codecs::{ChannelLayout, Format, Image, SampleType};
 
@@ -6606,12 +6607,10 @@ fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, 
         "bmp" => craft_image_codecs::Format::Bmp,
         _ => return Err(format!("can't write .{ext} images")),
     };
-    let mut opts = craft_image_codecs::DecodeOptions::default();
-    opts.limits.max_alloc = vectorcraft_doc::raster_allowance(&blob.bytes);
-    opts.limits.max_pixels = opts.limits.max_pixels.max(opts.limits.max_alloc / 4);
-    opts.limits.max_width = u32::MAX;
-    opts.limits.max_height = u32::MAX;
-    let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| e.to_string());
+    let max_alloc = vectorcraft_doc::raster_allowance(&blob.bytes);
+    let max_pixels = craft_image_codecs::Limits::default().max_pixels.max(max_alloc / 4);
+    let limits = craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels, max_alloc };
+    let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &limits).map_err(|e| e.to_string());
     let shown = if format == Format::Tiff { None } else { vectorcraft_render::cmyk_rgba(blob, cmyk_profile).map_err(|e| e.to_string())? };
     let img = match shown {
         Some((width, height, rgba)) => {
@@ -6700,10 +6699,15 @@ fn stored_extension(blob: &vectorcraft_doc::ImageBlob) -> &'static str {
 }
 
 /// The bytes of embedded image `blob` in the format of extension `ext`: its own buffer when it is
-/// stored in that format, else converted ([`convert_image`]).
+/// stored in that format, else converted ([`convert_image`]). An image with an EXIF or TIFF
+/// orientation, which the canvas does not turn by, gets a copy of its buffer without it
+/// ([`vectorcraft_doc::decode::without_orientation`]).
 fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, cmyk_profile: bool) -> std::result::Result<Arc<Vec<u8>>, String> {
     let same = fileio::format(ext).is_some_and(|f| f.mime == blob.mime);
-    if same { Ok(blob.bytes.clone()) } else { convert_image(blob, ext, colorized, cmyk_profile).map(fileio::share_file) }
+    if same {
+        return Ok(vectorcraft_doc::decode::without_orientation(&blob.bytes).map_or_else(|| blob.bytes.clone(), fileio::share_file));
+    }
+    convert_image(blob, ext, colorized, cmyk_profile).map(fileio::share_file)
 }
 
 /// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
@@ -6841,11 +6845,21 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     // read leave no file behind.
     let mut written: Vec<String> = vec![];
     let mut reads = Vec::with_capacity(embedded.len());
+    // Share written bytes among objects with the same buffer, MIME type, and profile setting.
+    type FileKey<'a> = (*const Vec<u8>, &'a str, bool);
+    let mut files: BTreeMap<FileKey<'_>, Arc<Vec<u8>>> = BTreeMap::new();
     let wrote = embedded.iter().try_for_each(|(id, name, blob, inks, profile)| {
         vectorcraft_doc::cancel::check()?;
         let ext = stored_extension(blob);
-        // Its own format, or PNG: both keep the numbers and the profile.
-        let bytes = unembed_bytes(blob, ext, true, *profile).map_err(|e| bad(C, e))?;
+        let key = (Arc::as_ptr(&blob.bytes), blob.mime.as_str(), *profile);
+        let bytes = if let Some(made) = files.get(&key) {
+            Arc::clone(made)
+        } else {
+            // Its own format, or PNG: both keep the numbers and the profile.
+            let made = unembed_bytes(blob, ext, true, *profile).map_err(|e| bad(C, e))?;
+            files.insert(key, Arc::clone(&made));
+            made
+        };
         let name = format!("{}.{ext}", unembed_stem(name));
         let img = linked_image(&bytes, Some(Path::new(&dir).join(&name).to_string_lossy().as_ref()), Some(inks))?;
         let path = write_numbered(&dir, &name, &bytes)?;
@@ -7350,6 +7364,85 @@ mod tests {
         assert_eq!(converted.layout(), ChannelLayout::Rgb);
         assert!(converted.to_rgba8()[0].abs_diff(200) > 4, "{:?}", &converted.to_rgba8()[..4]);
         assert_eq!(kept.to_rgba8()[..4], [200, 40, 90, 255]);
+    }
+
+    /// Unembed writes an image with an EXIF orientation as the canvas draws it, by its stored pixels
+    /// and without the orientation, in its own format as in another one.
+    #[test]
+    fn unembed_writes_an_oriented_image_as_stored() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+        use image::ImageEncoder as _;
+        let rgb: Vec<u8> = (0..16 * 8).flat_map(|i| if i % 16 < 8 { [0; 3] } else { [255; 3] }).collect();
+        // A little-endian EXIF block with one entry: Orientation 6, a quarter turn.
+        let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+        let mut tagged_png = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut tagged_png);
+        enc.set_exif_metadata(exif.clone()).unwrap();
+        enc.write_image(&rgb, 16, 8, image::ExtendedColorType::Rgb8).unwrap();
+        let jpeg = encode(&Image::from_u8(16, 8, ChannelLayout::Rgb, rgb).unwrap(), Format::Jpeg, &EncodeOptions::default()).unwrap();
+        let segment = [b"Exif\0\0".as_slice(), &exif].concat();
+        let tagged_jpeg = [&jpeg[..2], &[0xff, 0xe1, 0, segment.len() as u8 + 2], &segment, &jpeg[2..]].concat();
+        for (mime, file, exts) in [("image/png", tagged_png, ["png", "tif"]), ("image/jpeg", tagged_jpeg, ["jpg", "png"])] {
+            let blob = ImageBlob::new(mime, file);
+            assert!(vectorcraft_doc::cmyk::exif_orientation(&blob.bytes).is_some(), "{mime}");
+            for ext in exts {
+                let bytes = unembed_bytes(&blob, ext, false, false).unwrap();
+                assert_eq!(vectorcraft_doc::cmyk::exif_orientation(&bytes), None, "{mime} as {ext}");
+                let written = craft_image_codecs::decode(&bytes).unwrap();
+                let px = written.to_rgba8();
+                assert_eq!(written.dimensions(), (16, 8), "{mime} as {ext}");
+                assert!(px[0] < 60 && px[15 * 4] > 200, "{mime} as {ext}: dark on the left");
+            }
+        }
+    }
+
+    #[test]
+    fn unembed_to_folder_writes_each_format_for_shared_bytes() {
+        use craft_image_codecs::{ChannelLayout, Format, Image, detect, encode};
+
+        let folder = Folder::new("unembed-shared-bytes");
+        let mut s = session();
+        let image = Image::from_u8(8, 8, ChannelLayout::Rgb, [200, 40, 90].repeat(64)).unwrap();
+        let jpeg = encode(&image, Format::Jpeg, &Default::default()).unwrap();
+        let exif = [b"II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
+        let segment = [b"Exif\0\0".as_slice(), &exif].concat();
+        let tagged_jpeg = [&jpeg[..2], &[0xff, 0xe1, 0, segment.len() as u8 + 2], &segment, &jpeg[2..]].concat();
+        let jpeg = ImageBlob::new("image/jpeg", tagged_jpeg);
+        let ids = s
+            .edit("Add embedded images", |d, _| {
+                let layer = d.default_layer();
+                Ok([("first", "image/jpeg"), ("second", "image/jpg"), ("third", "image/jpeg")].map(|(key, mime)| {
+                    let mut blob = jpeg.clone();
+                    blob.mime = mime.into();
+                    d.images.insert(key.into(), blob);
+                    let image = ImageObject {
+                        key: key.into(),
+                        width: 8,
+                        height: 8,
+                        xf: Affine::IDENTITY,
+                        link: None,
+                        placement: PlacementOptions::default(),
+                        pixels: None,
+                    };
+                    let id = d.alloc_id();
+                    d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+                    id.0
+                }))
+            })
+            .unwrap();
+
+        let result = s.execute("links.unembed", &json!({"ids": ids, "folder": folder.0.to_str().unwrap()})).unwrap();
+        let files = result["unembedded"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        let mut paths = BTreeSet::new();
+        for ((file, id), format) in files.iter().zip(ids).zip([Format::Jpeg, Format::Png, Format::Jpeg]) {
+            assert_eq!(file["id"], id);
+            let path = file["path"].as_str().unwrap();
+            assert!(paths.insert(path), "duplicate path: {path}");
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(detect(&bytes), Some(format), "{path}");
+            assert_eq!(vectorcraft_doc::cmyk::exif_orientation(&bytes), None, "{path}");
+        }
     }
 
     #[test]
