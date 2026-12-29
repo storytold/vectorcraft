@@ -286,7 +286,7 @@ pub(crate) fn import_finding(
 /// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given, and
 /// gives how many elements of other files its result shows. A second result stands only when each linked file read
 /// before could be read again, it shows no fewer of those elements and has no more placeholders than the first,
-/// and there was the memory for the images and filters that the first has.
+/// and there was the memory for the images and filters that the first has, none of them nested too deep.
 fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<(Imported, usize), E>) -> Result<Imported, E> {
     let (known, is_gone) = (Mutex::new(HashSet::new()), AtomicBool::new(false));
     let read = |path: &str| {
@@ -304,12 +304,12 @@ fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) ->
     };
     let noting: ReadFile = &read;
     let opts = ImportOptions { folder: opts.folder, file: opts.file, read: opts.read.map(|_| noting) };
-    let short_of_memory = [files::NO_MEMORY.to_string(), filter_budget::Past::Memory.warning()];
+    let losses = [files::NO_MEMORY.to_string(), files::too_deep(), filter_budget::Past::Memory.warning()];
     let has_lost = |(first, shown): &(Imported, usize), (second, still_shown): &(Imported, usize)| {
         is_gone.load(Ordering::Relaxed)
             || still_shown < shown
             || second.placeholders.len() > first.placeholders.len()
-            || short_of_memory.iter().any(|note| second.warnings.contains(note) && !first.warnings.contains(note))
+            || losses.iter().any(|note| second.warnings.contains(note) && !first.warnings.contains(note))
     };
     chunks::with_room_of_files(|| import(&opts), has_lost).map(|(imported, _)| imported)
 }

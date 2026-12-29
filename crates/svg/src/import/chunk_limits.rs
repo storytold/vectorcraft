@@ -240,29 +240,34 @@ fn a_linked_file_gone_before_the_second_run_stays_in_the_result() {
     }
 }
 
-/// The first result stands when linked art that it shows doesn't fit in the second, as its file is larger by then.
+/// The first result stands when linked art that it shows doesn't fit in the second, or an image nests too deep in it,
+/// as the file is another by then.
 #[test]
 fn linked_art_that_does_not_fit_the_second_time_stays_in_the_result() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let main = svg(r##"<use href="a.svg#art"/><use href="b.svg#art"/>"##);
-    let art = |count: usize| svg(&format!(r#"<g id="art">{}</g>"#, r#"<rect width="1" height="1"/>"#.repeat(count)));
-    let reads = AtomicUsize::new(0);
-    let read = |path: &str| {
-        let count = reads.fetch_add(1, Ordering::Relaxed);
-        if count == 0 {
-            crate::chunks::note_short(1, 1);
-        }
-        let is_large = count >= 2 && path.ends_with("b.svg");
-        Some((art(if is_large { 500 } else { 1 }).into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
-    };
-    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
-    let import = || crate::import::import(&main, &opts, 5);
-    let (doc, warnings) = with_free(Some(u64::MAX), None, || with_chunks_of(main.len() as u64, u64::MAX, import)).unwrap();
-    let mut shapes = 0;
-    doc.walk(|n| shapes += usize::from(matches!(n.kind, NodeKind::Path { .. })));
-    assert_eq!((shapes, warnings), (2, vec![]));
-    assert_eq!(reads.into_inner(), 4);
+    let rect = r#"<rect width="1" height="1"/>"#;
+    let art = |body: &str| svg(&format!(r#"<g id="art">{body}</g>"#));
+    let deep = format!("{}{rect}{}", "<g>".repeat(MAX_ELEMENT_DEPTH), "</g>".repeat(MAX_ELEMENT_DEPTH));
+    for (second, by_then) in [(r##"<use href="b.svg#art"/>"##, rect.repeat(500)), (r#"<image href="b.svg" width="1" height="1"/>"#, deep)] {
+        let main = svg(&format!(r##"<use href="a.svg#art"/>{second}"##));
+        let reads = AtomicUsize::new(0);
+        let read = |path: &str| {
+            let count = reads.fetch_add(1, Ordering::Relaxed);
+            if count == 0 {
+                crate::chunks::note_short(1, 1);
+            }
+            let is_changed = count >= 2 && path.ends_with("b.svg");
+            Some((art(if is_changed { &by_then } else { rect }).into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+        };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let import = || crate::import::import(&main, &opts, 5);
+        let (doc, warnings) = with_free(Some(u64::MAX), None, || with_chunks_of(main.len() as u64, u64::MAX, import)).unwrap();
+        let mut shapes = 0;
+        doc.walk(|n| shapes += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!((shapes, warnings), (2, vec![]), "{second}");
+        assert_eq!(reads.into_inner(), 4, "{second}");
+    }
 }
 
 /// Hidden art left out as the values it inherits are past one chunk's limit comes in once a linked file makes room.

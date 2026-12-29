@@ -93,6 +93,11 @@ pub(in crate::import) const EXTRA_CHANNELS: &str = "extra channels of TIFF image
 /// The warning for images that there isn't the memory for.
 pub(in crate::import) const NO_MEMORY: &str = "images were left out: they are too large for the available memory";
 
+/// The warning for SVG images that nest too deep in the SVGs around them.
+pub(in crate::import) fn too_deep() -> String {
+    format!("SVG images were left out: with the SVGs around them, their elements nest more than {MAX_ELEMENT_DEPTH} deep")
+}
+
 /// The warning for files linked from filters that the filters can't hold.
 pub(in crate::import) const LINKED_FROM_FILTER: &str = "images linked from filters were left out: a filter shows only the images it holds";
 
@@ -1325,7 +1330,7 @@ impl Files {
     pub(in crate::import) fn left_out(&self) -> Vec<String> {
         let mut notes = vec![];
         if self.too_deep.load(Ordering::Relaxed) {
-            notes.push(format!("SVG images were left out: with the SVGs around them, their elements nest more than {MAX_ELEMENT_DEPTH} deep"));
+            notes.push(too_deep());
         }
         if self.endless.load(Ordering::Relaxed) {
             notes.push("SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle".into());

@@ -135,13 +135,13 @@ impl Before {
     }
 }
 
-/// What `import` makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
+/// What `attempt`, which imports a text, makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
 /// nothing of all that art, it looks for a subset that imports ([`most_that_fit`]), trying small art first.
 /// At the default object limit it first picks a subset by the safety limits alone, then checks candidates
 /// by importing them if needed. `max_nodes` is the object limit of one chunk ([`chunks`]). Each subset is read in
 /// the chunks of the SVG and of the files it shows something of.
 /// `None` when there is no art to copy, none of it fits, or the SVG can't be read.
-pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, import: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
+pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, attempt: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
     if opts.read.is_none() || !may_link_out(svg) {
         return None;
     }
@@ -166,7 +166,7 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     art.before.shown = linked.len();
     // An import that fails has counted the files of its images too.
     let files = chunks::counted();
-    if let Some(imported) = art.joined(&flat, own).and_then(|joined| import(art.before.clone(), &joined)) {
+    if let Some(imported) = art.joined(&flat, own).and_then(|joined| attempt(art.before.clone(), &joined)) {
         return Some(imported);
     }
     // No subset has more room than all of the art.
@@ -191,7 +191,7 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
         if kept.is_empty() {
             return None;
         }
-        if let Some(imported) = copied(&kept).filter(is_within).and_then(|(before, joined)| import(before, &joined)) {
+        if let Some(imported) = copied(&kept).filter(is_within).and_then(|(before, joined)| attempt(before, &joined)) {
             return Some(imported);
         }
         kept
@@ -201,11 +201,11 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     // An SVG that doesn't import without the art, in the room that all of it makes, doesn't import with some of it.
     let (before, bare) = copied(&[])?;
     widest.restore();
-    import(before, &bare)?;
+    attempt(before, &bare)?;
     let mut fitting = None;
     most_that_fit(linked, chunks::count(MAX_IMPORTS), |kept| {
         if kept != failed.as_slice()
-            && let Some(imported) = copied(kept).filter(is_within).and_then(|(before, joined)| import(before, &joined))
+            && let Some(imported) = copied(kept).filter(is_within).and_then(|(before, joined)| attempt(before, &joined))
         {
             fitting = Some(imported);
             return true;
@@ -1637,8 +1637,8 @@ mod tests {
                     }
                     (icon_alone_works && has == [false, true]).then_some(())
                 };
-                let import = || chunks::reading(svg, || imported(svg, &opts, super::super::MAX_NODES, attempt));
-                let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(100, u64::MAX, import));
+                let search = || chunks::reading(svg, || imported(svg, &opts, super::super::MAX_NODES, attempt));
+                let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(100, u64::MAX, search));
                 assert_eq!(found, icon_alone_works.then_some(()));
                 tried.into_inner()
             };
