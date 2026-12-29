@@ -21,6 +21,7 @@ use super::super::flatten::{
     see_through_images,
 };
 use super::super::links::{LinkBase, LinkPaths};
+use super::super::rasterfx::MovedImages;
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -858,6 +859,8 @@ fn encode_carrying_at(
         || write_pages(cmd, &art, opts, p, &regions, hidden),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))),
         |art| {
+            let moved = moved_images(art, &set);
+            let art = moved.as_ref().map_or(art, |m| &m.doc);
             let (flat, ..) = flatten_for(cmd, art, &set, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
             let prepared = {
@@ -877,7 +880,7 @@ fn encode_carrying_at(
                     },
                 }
             };
-            prepared.or(flat)
+            prepared.or(flat).or_else(|| moved.map(|m| m.doc))
         },
     );
     let (r, flattened, flat_notes, fallback) = written?;
@@ -934,9 +937,9 @@ fn encode_carrying_at(
 }
 
 /// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
-/// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
-/// and the pages written, with the links of the objects as they are before flattening. → the written
-/// file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
+/// transparency flattened when the file needs that ([`moved_images`], [`flatten_for`]), then its raster
+/// effects drawn and the pages written, with the links of the objects as they are before flattening. →
+/// the written file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
 /// and whether the flattening drew a complex stroke without trimming it. `hidden` names the hidden
 /// objects the pages hold.
 fn write_pages(
@@ -951,18 +954,34 @@ fn write_pages(
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
-    let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, &opts.settings, p, regions));
+    let ((moved, flat), fallback) = with_lobe_fallback(|| {
+        let moved = moved_images(doc, &opts.settings);
+        let flat = flatten_for(cmd, moved.as_ref().map_or(doc, |m| &m.doc), &opts.settings, p, regions);
+        (moved, flat)
+    });
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
-    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), regions);
+    let unflattened = moved.as_ref().map_or(doc, |m| &m.doc);
+    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(unflattened), regions);
     // PDF 1.3 links use unflattened artwork cropped to the page regions.
-    if flat.is_some() {
+    if flat.is_some() || moved.is_some() {
         opts.links_from = Some(super::export::trim_raster_export_source(doc, regions).into_owned());
     }
     let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, &opts).map_err(|e| pdf_error(cmd, e))?;
     // The PDF writer finds only the finished pixels of raster effects.
     lost.note_over(&artwork, Some(regions), hidden, false, &mut r.warnings);
+    drop(artwork);
+    if let Some(moved) = moved {
+        r.warnings.extend(moved.pdf_warnings(doc, regions, hidden, &opts).map_err(|e| pdf_error(cmd, e))?);
+    }
     Ok((r, flattened, flat_notes, fallback))
+}
+
+/// `doc` with the Rasterize images that Transform effects move in their places, for a file with the
+/// settings `set` whose transparency is flattened ([`flatten_for`]). `None` for other files, whose
+/// images are made as the pages are written, and when there is no such image.
+fn moved_images(doc: &Document, set: &PdfSettings) -> Option<MovedImages> {
+    if set.pdf13() { MovedImages::of(doc) } else { None }
 }
 
 /// The flattener preset of PDF 1.3 files whose `flattenerPreset` is empty.

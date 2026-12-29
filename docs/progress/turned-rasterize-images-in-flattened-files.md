@@ -1,0 +1,9 @@
+# Turned Rasterize images in EPS and flattened PDF files
+
+EPS, PDF 1.3, PDF/X-1a and PDF/X-3 files show the image of a Rasterize effect where the Transform effects listed after it put it, as the canvas does: turned, scaled, moved or copied. This also applies to pattern tiles and to groups with effects of their own outside symbols. The image has the resolution of its Rasterize effect.
+
+The image is made before transparency is flattened. The files report a missing image in it, a blend mode that it loses, and an image that the size limit gives a lower resolution.
+
+Object > Flatten Transparency and the Flattener Preview still make the image of the transformed path. So do these files for symbol instances that change colors, parts or stroke widths, for instances with geometry effects or in containers whose effects or paints use their paths, and for all instances of symbols whose containers need the paths of members that Rasterize would turn into images. When a shared definition must stay live, a plain instance directly in the layers or in an ordinary group, layer or clipping group can still use the turned image. Other uses of that definition, such as inside blends, repeats, envelopes or opacity masks, keep the live art.
+
+Tests: `crates/engine-tests-files/src/cmd/fileio/tests_eps.rs`.

@@ -21,6 +21,7 @@ use super::super::flatten::{
     flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::links::LinkBase;
+use super::super::rasterfx::MovedImages;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
 use super::load::{EDITING_DAMAGED, err, importing_drawing, restore};
 use super::reader::{Eps, Read, Reading, Source};
@@ -478,6 +479,22 @@ fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) 
     Ok(out)
 }
 
+/// `doc` with the Rasterize images that Transform effects move in their places, `None` when it holds
+/// none, and the warnings about making those that show in `shown`. The flattener and the writer apply
+/// geometry effects to the path that Rasterize makes its image of.
+fn moved_images(doc: &Document, shown: &[Rect]) -> Result<(Option<MovedImages>, Vec<String>)> {
+    let hidden = super::export::HiddenArtwork::Omitted;
+    let make = || MovedImages::of(doc);
+    let check = |art: &Document| MovedImages::of(art).map(|m| m.doc);
+    let (mut moved, notes) = super::export::with_band_warning_over(doc, doc, shown, hidden, make, |_| None, check);
+    vectorcraft_doc::cancel::check()?;
+    let mut notes: Vec<String> = notes.into_iter().map(str::to_owned).collect();
+    if let Some(moved) = &mut moved {
+        notes.extend(moved.take_reductions(doc, shown, hidden));
+    }
+    Ok((moved, notes))
+}
+
 /// Prepare the printable art and write the requested EPS files.
 fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -508,13 +525,22 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let art = filled.without_template_sublayers();
     let doc = &*art;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
+    let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
+    // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
+    let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
+        regions.iter().map(|r| r.inflate(1.0, 1.0)).collect()
+    } else {
+        regions.clone()
+    };
+    let (moved, moved_notes) = moved_images(doc, &shown)?;
+    let placed = moved.as_ref().map_or(doc, |m| &m.doc);
     // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
     // over other art they are flattened with it.
-    set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
+    set.flatten.over_white = Some(OverWhite::of(placed, set.eps.level == Level::Three)?);
     set.flatten.ink_images = true;
     set.flatten.process_images = set.eps.level != Level::Three;
-    let expanded = expand_tiles_noting(doc, &set.flatten)?;
-    let source = expanded.as_ref().map_or(doc, |expanded| &expanded.doc);
+    let expanded = expand_tiles_noting(placed, &set.flatten)?;
+    let source = expanded.as_ref().map_or(placed, |expanded| &expanded.doc);
     // Template layers are not written, so transparency in them does not count.
     let written = source.without_template_layers();
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
@@ -523,13 +549,6 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         || placed_art_shows_transparency(&written, &set.flatten)
         || symbol_art_shows_transparency(&written, &set.flatten)
         || brush_art_shows_transparency(&written, &set.flatten);
-    let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
-    // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
-    let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
-        regions.iter().map(|r| r.inflate(1.0, 1.0)).collect()
-    } else {
-        regions.clone()
-    };
     // The flattener prepares the raster effects of all the art; the warnings cover the art over the
     // pages.
     let (flat, prepared) = super::export::with_band_warning_over(
@@ -537,7 +556,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         source,
         &shown,
         super::export::HiddenArtwork::Omitted,
-        || flatten_source_noting_in(doc, expanded.as_ref(), &set.flatten, &regions),
+        || flatten_source_noting_in(placed, expanded.as_ref(), &set.flatten, &regions),
         |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
@@ -564,6 +583,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.warnings.extend(live_instance_warning(false, flat_notes.live_strokes));
     enc.warnings.extend(flat_notes.lost_inks_warning(Some(&regions)).map(str::to_owned));
     enc.warnings.extend(flat_notes.nested);
+    moved.iter().for_each(|m| m.note_losses(doc, &regions, super::export::HiddenArtwork::Omitted, &mut enc.warnings));
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
@@ -620,12 +640,13 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
             enc.warnings.push(warning);
         }
     }
-    enc.add_warnings(prepared);
+    enc.add_warnings(moved_notes.iter().map(String::as_str).chain(prepared));
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
-    // the art over them.
+    // the art over them. The images that Transform effects move hold their dots already.
     if !carries_editing {
         let hidden = super::export::HiddenArtwork::Omitted;
-        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, hidden, uncut_before).map(str::to_owned));
+        let halftones = moved.as_ref().map_or(source, |_| doc);
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(halftones, &regions, hidden, uncut_before).map(str::to_owned));
     }
     let warnings = if carries_editing {
         previews

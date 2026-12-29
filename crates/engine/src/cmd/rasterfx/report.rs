@@ -131,7 +131,7 @@ impl SvgPreviews {
 /// The symbol or pattern that an image was made for.
 #[derive(Clone)]
 pub(super) struct Definition {
-    /// Whether staging made the image ([`FlattenReport::staging`]).
+    /// Whether to look for the definition in the source art, where it can draw into a later image.
     pub staged: bool,
     /// Whether it is a pattern, and its name.
     pub key: (bool, String),
@@ -236,6 +236,18 @@ impl FlattenReport {
     /// `None` for an object in the layers.
     pub fn keep_reductions(&mut self, shows: impl Fn(NodeId, Option<&Definition>) -> bool) {
         self.reductions.retain(|reduction| shows(reduction.instance.unwrap_or(reduction.id), reduction.definition.as_ref()));
+    }
+
+    /// Look for staged symbol copies in the artwork prepared for output.
+    pub(super) fn use_staged_symbol_copies(&mut self, copies: &HashMap<String, String>) {
+        for definition in self.reductions.iter_mut().filter_map(|reduction| reduction.definition.as_mut()) {
+            if !definition.key.0
+                && let Some(copy) = copies.get(&definition.key.1)
+            {
+                definition.key.1.clone_from(copy);
+                definition.staged = false;
+            }
+        }
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the

@@ -47,6 +47,7 @@ use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc};
 mod lost;
 mod masks;
 mod members;
+mod moved;
 mod placed_rasters;
 mod report;
 mod shadow_cache;
@@ -54,6 +55,7 @@ mod shadow_cache;
 mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
 pub(crate) use members::members_lose_blend;
+pub(super) use moved::MovedImages;
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
 pub(super) use vectorcraft_flatten::inks::InkPixels;
@@ -2556,6 +2558,17 @@ fn document_needs(doc: &Document, which: Which) -> bool {
     any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted))
 }
 
+/// [`staged_document`], for `doc` whose geometry effects are not baked yet: the Rasterize images that
+/// Transform effects after them move are made before those effects are baked.
+fn staged_before_effects(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
+    report.staging = true;
+    let staged = effects::evaluating_before_raster(|| staged_document(doc, report));
+    report.staging = false;
+    report.placed_rasters.clear();
+    report.clear_prepared_masks();
+    staged
+}
+
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if vectorcraft_doc::cancel::is_cancelled() {
         return None;
@@ -2568,12 +2581,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
-    // Rasterize images that Transform effects after them move, before those effects are baked.
-    report.staging = true;
-    let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
-    report.staging = false;
-    report.placed_rasters.clear();
-    report.clear_prepared_masks();
+    let pre = staged_before_effects(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document(doc);
@@ -2671,20 +2679,28 @@ fn keep_written_reductions(
     written: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(), vectorcraft_pdf::PdfError> {
-    use super::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, ids_with_masks, pdf::pdf_art, shown_art};
+    use super::fileio::{HiddenArtwork, pdf::pdf_art, shown_art};
 
     let hidden = if vectorcraft_pdf::writes_hidden_layers(written, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
     // The pages write the objects within 1 pt of their area.
     let pages: Vec<Rect> = vectorcraft_pdf::page_art_areas(written, opts)?.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    keep_shown_reductions(report, doc, written, |d| shown_art(&pdf_art(d, &opts.settings), &pages, hidden));
+    Ok(())
+}
+
+/// [`keep_written_reductions`] for a file that shows what `shown` keeps of `doc` and of `written`.
+fn keep_shown_reductions(report: &mut FlattenReport, doc: &Document, written: &Document, shown: impl Fn(&Document) -> Document) {
+    use super::fileio::{drawn_definitions, drawn_ids, ids_with_masks};
+
     let (before, after) = (OnceCell::new(), OnceCell::new());
     let art_before = || {
         before.get_or_init(|| {
             // Flattening mounts the files that brushes place, too.
             let scoped = vectorcraft_brush::with_placed_brushes(doc);
-            shown_art(&pdf_art(&scoped.with_placed_art(), &opts.settings), &pages, hidden)
+            shown(&scoped.with_placed_art())
         })
     };
-    let art_after = || after.get_or_init(|| shown_art(&pdf_art(written, &opts.settings), &pages, hidden));
+    let art_after = || after.get_or_init(|| shown(written));
     let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
     let (in_layers, on_pages) = (OnceCell::new(), OnceCell::new());
     let shown_ids = || &drawn_ids(art_before()) | &drawn_ids(art_after());
@@ -2693,7 +2709,28 @@ fn keep_written_reductions(
         Some(made) => used_after.get_or_init(|| drawn_definitions(art_after())).contains(&made.key),
         None => !in_layers.get_or_init(|| ids_with_masks(doc)).contains(&id) || on_pages.get_or_init(shown_ids).contains(&id),
     });
-    Ok(())
+}
+
+/// Keep in `report` the resolution reductions ([`keep_written_reductions`]) and the lost blend modes of
+/// the images that the pages of a PDF of `doc` with `opts` show. `written` is `doc` with those images.
+fn keep_written_losses(
+    report: &mut FlattenReport,
+    doc: &Document,
+    written: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(), vectorcraft_pdf::PdfError> {
+    use super::fileio::HiddenArtwork;
+
+    if !report.blends_lost.is_empty() {
+        // An image in a symbol or pattern that nothing uses is not in the file, nor is one off its
+        // pages. The pages write the objects within 1 pt of their area.
+        let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+        let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+        if !super::fileio::writes_blend_loss(written, &shown, hidden, &report.blends_lost) {
+            report.blends_lost.clear();
+        }
+    }
+    keep_written_reductions(report, doc, written, opts)
 }
 
 /// [`export_pdf_with_report`], with the images that failed to decode in the raster effects.
@@ -2711,17 +2748,7 @@ pub(super) fn export_pdf_noting(
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);
     let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
-    if !report.blends_lost.is_empty() {
-        use super::fileio::HiddenArtwork;
-        // An image in a symbol or pattern that nothing uses is not in the file, nor is one off its
-        // pages. The pages write the objects within 1 pt of their area.
-        let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
-        let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
-        if !super::fileio::writes_blend_loss(written, &shown, hidden, &report.blends_lost) {
-            report.blends_lost.clear();
-        }
-    }
-    keep_written_reductions(&mut report, doc, written, opts)?;
+    keep_written_losses(&mut report, doc, written, opts)?;
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
