@@ -1211,6 +1211,23 @@ fn art_in_difference_knocks_out_or_overprints_the_spot_ink_below_it() {
     assert_eq!([20, 50, 80].map(|x| has_ink(&d, "Ink", x)), [false, true, true]);
 }
 
+/// A composite job writes DeviceCMYK colors with an output intent only for paint that overprints. An
+/// overprinting fill in Multiply does not, so the job is the same as without its overprint.
+#[test]
+fn a_composite_job_whose_only_overprint_blends_keeps_the_document_profile() {
+    let printed = |blend: BlendMode, overprint: bool| {
+        let mut n = blending_square(901, 10.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), BlendMode::Normal);
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.blend, fill.overprint) = (blend, overprint);
+        job(&over_cyan(vec![n]), json!({"advanced": {"overprints": "preserve"}})).bytes
+    };
+    let has_intent = |pdf: &[u8]| String::from_utf8_lossy(pdf).contains("/OutputIntent");
+    assert!(has_intent(&printed(BlendMode::Normal, true)), "a Normal fill overprints");
+    let multiplied = printed(BlendMode::Multiply, true);
+    assert!(!has_intent(&multiplied), "a Multiply fill does not");
+    assert!(multiplied == printed(BlendMode::Multiply, false), "the overprint changes nothing");
+}
+
 /// The copies of symbols and patterns that isolating objects draw blend as Normal on a spot plate
 /// too, so an overprinting pattern in Difference leaves the spot ink below it in its group.
 #[test]

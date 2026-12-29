@@ -1130,6 +1130,24 @@ fn overprinting_process_colors_warn_once_in_pdf_a() {
     }
 }
 
+/// The one color of a pattern with more tiles than a fill places blends as the art of the tiles does, so
+/// it knocks out no inks.
+#[test]
+fn the_one_color_of_blending_tiles_gives_no_knockout_warning_in_pdf_a() {
+    for (blend, overprint, warnings) in [(BlendMode::Normal, false, 1), (BlendMode::Multiply, false, 0), (BlendMode::Multiply, true, 0)] {
+        let mut art = square(0.0, 10.0, Paint::solid(CYAN));
+        art.blend = blend;
+        art.appearance.fill_mut().unwrap().overprint = overprint;
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art)]) });
+        add_overprinting(&mut d, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::scale(1e-7) });
+        let r = export_with_report(&d, &pdf_a()).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("written as one color")), "{blend:?}: {:?}", r.warnings);
+        assert_eq!(count(&r, PDFA_KNOCKS_OUT), warnings, "{blend:?}, the art overprints: {overprint}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn an_overprinting_gradient_opens_with_its_cmyk_colors() {
     let bytes = export_with_report(&over_magenta(paint(ramp(CYAN, YELLOW))), &options()).unwrap().bytes;

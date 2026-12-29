@@ -5,7 +5,7 @@
 use craft::pdf::syntax::object::{Array, Dict, Name, ObjectIdentifier};
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Knockout, LayerColor, Node, NodeKind, TextObject};
 
 use crate::*;
@@ -440,6 +440,24 @@ fn overprint_preserve_writes_an_overprinting_graphics_state() {
     assert_eq!(overprints(&overprinting(RED), json!({"createLayers": true})), (1, 3), "with PDF layers too");
     // Nothing overprints: no graphics state.
     assert_eq!(overprints(&layered(), json!({})), (0, 0));
+}
+
+/// The canvas draws a fill, or an object with one fill, in its blend mode only. Difference is Normal on
+/// spot inks, so such paint still overprints them.
+#[test]
+fn paint_with_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
+    let marked = |blend: &dyn Fn(&mut Node)| {
+        let mut d = overprinting(RED);
+        let id = d.layers[0].children().unwrap()[0].id;
+        blend(d.node_mut(id).unwrap());
+        overprints(&d, json!({})).1
+    };
+    for (mode, forms) in
+        [(BlendMode::Normal, 3), (BlendMode::Multiply, 2), (BlendMode::Screen, 2), (BlendMode::Difference, 3), (BlendMode::Luminosity, 3)]
+    {
+        assert_eq!(marked(&|n| n.appearance.fill_mut().unwrap().blend = mode), forms, "the fill in {mode:?}");
+        assert_eq!(marked(&|n| n.blend = mode), forms, "the object in {mode:?}");
+    }
 }
 
 #[test]

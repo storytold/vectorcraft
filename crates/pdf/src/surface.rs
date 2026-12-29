@@ -40,6 +40,9 @@ pub(crate) struct Compositing {
     /// Whether each painting operation is painted with a blend mode other than Normal. A transparency
     /// group pushed inside takes the mode as a whole, and what is painted in it does not blend.
     pub blends: bool,
+    /// Whether the mode that sets [`Self::blends`] acts as Normal on spot inks
+    /// ([`vectorcraft_color::BlendMode::on_spot_ink`]). It says nothing when `blends` is false.
+    pub normal_on_spot_inks: bool,
     /// Whether what is painted is in an element of a PDF knockout group. The element knocks out all
     /// that is painted for it, what a soft mask hides of it included.
     pub knocks_out: bool,
@@ -174,6 +177,11 @@ impl<'a> Surface<'a> {
         self.inner.push_blend_mode(mode);
         self.plain_push();
         self.compositing.blends = mode != BlendMode::Normal;
+        // Modes that are not separable or do not leave white over white white (ISO 32000-1, 11.7.4.2).
+        self.compositing.normal_on_spot_inks = matches!(
+            mode,
+            BlendMode::Difference | BlendMode::Exclusion | BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity
+        );
     }
 
     /// Restore the enclosing coordinate space, undoing every writer push for the last group.
