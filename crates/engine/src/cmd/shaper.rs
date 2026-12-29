@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Shaper Group",
             [],
             None,
-            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
+            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
             has_doc,
             release_source
         ),
@@ -454,6 +454,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
     // Groups whose source art is all gone are removed through `emptied`, which is made when the
     // first one is found.
     let mut emptied: Option<Beside> = None;
+    let mut before_mask_removal = None;
     let mut rebuilt_any = false;
     for &id in &ids {
         let Some(current) = d.node(id).cloned() else { continue };
@@ -470,6 +471,11 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
             continue;
         }
         if src.is_empty() {
+            if before_mask_removal.is_none()
+                && d.parent_of(id).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|mask| mask.id == id)
+            {
+                before_mask_removal = Some(d.clone());
+            }
             emptied.get_or_insert_with(|| Beside::replacing(d, &ids)).put(d, id, vec![])?;
             rebuilt_any = true;
             continue;
@@ -561,6 +567,9 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
         rebuilt_any = true;
     }
     emptied.map_or(Ok(()), |e| e.finish(d))?;
+    if let Some(before_mask_removal) = before_mask_removal {
+        super::refresh_clips(&before_mask_removal, d)?;
+    }
     Ok(rebuilt_any)
 }
 
@@ -789,6 +798,10 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
         group.extras_mut().shaper = Some(Box::new(spec));
+        // Made of a clipping path alone, the group clips in its place.
+        if let [root] = roots.as_slice() {
+            super::object::mark_replacement(d, &[*root], &mut group);
+        }
         d.keep_template_sources(&roots, |d| {
             d.remove_many(&roots)?;
             d.insert(parent, index.saturating_sub(earlier), group)
@@ -919,6 +932,10 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         let mut original: Vec<Node> = sources(group).into_iter().map(Arc::unwrap_or_clone).collect();
         group.give_text_wrap(&mut original);
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+        // One shape takes the group's place in a clip.
+        if let [only] = &mut original[..] {
+            super::object::mark_replacement(d, &[id], only);
+        }
         d.remove(id)?;
         let mut ids = vec![];
         for (i, n) in original.into_iter().enumerate() {
@@ -985,6 +1002,7 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         }
         for &(_, source) in shapes {
             if !sel.contains(source) {
+                sel.direction_handles = false;
                 sel.objects.push(source);
             }
         }

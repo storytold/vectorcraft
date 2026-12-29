@@ -173,7 +173,7 @@ fn paper_cutouts_opens_from_the_window_menu_and_applies_a_layered_style() {
     let mut app = app();
     let entry = crate::menus::menu_entries(&app)
         .into_iter()
-        .find(|e| e.path == ["Window", "Graphic Style Libraries"] && e.label == "Paper Cutouts")
+        .find(|e| e.path == ["Window", "Artwork Libraries", "Graphic Style Libraries"] && e.label == "Paper Cutouts")
         .expect("a Window menu item");
     let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
     app.run(entry.command.as_deref().unwrap(), entry.params.clone()).unwrap();
@@ -213,13 +213,17 @@ fn the_window_menu_and_the_panel_open_every_library() {
     let entries = crate::menus::menu_entries(&app);
     let opened: Vec<Value> = entries
         .iter()
-        .filter(|e| e.path == ["Window", "Graphic Style Libraries"] && e.command.as_deref() == Some("window.graphicStyleLibrary"))
+        .filter(|e| {
+            e.path == ["Window", "Artwork Libraries", "Graphic Style Libraries"] && e.command.as_deref() == Some("window.graphicStyleLibrary")
+        })
         .map(|e| e.params["library"].clone())
         .collect();
     assert_eq!(opened, STYLE_LIBRARIES.iter().map(|b| json!(b.id)).collect::<Vec<_>>());
-    let has = |cmd: &str| entries.iter().any(|e| e.path == ["Window", "Graphic Style Libraries"] && e.command.as_deref() == Some(cmd) && e.enabled);
+    let has = |cmd: &str| {
+        entries.iter().any(|e| e.path == ["Window", "Artwork Libraries", "Graphic Style Libraries"] && e.command.as_deref() == Some(cmd) && e.enabled)
+    };
     assert!(has("window.graphicStyleLibrary.other") && has("ui.saveGraphicStyleLibrary"));
-    assert!(!entries.iter().any(|e| e.path == ["Window", "Graphic Style Libraries", "User Defined"]), "empty slots are hidden");
+    assert!(!entries.iter().any(|e| e.path == ["Window", "Artwork Libraries", "Graphic Style Libraries", "User Defined"]), "empty slots are hidden");
     // The Graphic Styles panel's library menus list the same libraries, and each Window row opens its panel.
     let ids: Vec<String> = GraphicStyleLibraries::list(&app).into_iter().map(|l| l.id).collect();
     assert_eq!(ids, STYLE_LIBRARIES.iter().map(|b| b.id).collect::<Vec<_>>());
@@ -239,7 +243,7 @@ fn save_dialog_writes_user_libraries_that_the_window_menu_lists() {
     let user_items = |app: &VectorcraftApp| -> Vec<(String, String)> {
         crate::menus::menu_entries(app)
             .into_iter()
-            .filter(|e| e.path == ["Window", "Graphic Style Libraries", "User Defined"])
+            .filter(|e| e.path == ["Window", "Artwork Libraries", "Graphic Style Libraries", "User Defined"])
             .map(|e| (e.label, e.command.unwrap_or_default()))
             .collect()
     };

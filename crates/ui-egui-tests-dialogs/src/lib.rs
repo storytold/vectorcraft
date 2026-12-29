@@ -54,7 +54,10 @@ mod panel_docking {
 
 /// The panels these tests show and act on, with the private steps they take in them.
 mod panels {
-    pub(crate) use vectorcraft_ui_egui::{panels::*, testing::steps::panels::current_paints};
+    pub(crate) use vectorcraft_ui_egui::{
+        panels::*,
+        testing::steps::panels::{current_paints, released_live_run},
+    };
 
     pub(crate) mod actions {
         pub(crate) use vectorcraft_ui_egui::panels::actions::*;

@@ -15,21 +15,23 @@ use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, 
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
 use super::exporter::address;
+use super::nodes::character_overprints;
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
+use super::parts::{marker_runs, run_paints};
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
 };
 
 /// Which objects the file holds.
 #[derive(Clone, Copy)]
-struct Written<'w> {
+pub(super) struct Written<'w> {
     non_printing: bool,
     layer_index: Option<&'w HashMap<usize, usize>>,
 }
 
 impl Written<'_> {
     /// Whether the object is written, including hidden layers with their optional content off.
-    fn writes(self, n: &Node) -> bool {
+    pub(super) fn writes(self, n: &Node) -> bool {
         if let NodeKind::Layer { template, printable, .. } = n.kind {
             if template || !(printable || self.non_printing) {
                 return false;
@@ -41,6 +43,59 @@ impl Written<'_> {
 }
 
 impl Exporter<'_> {
+    pub(super) fn written(&self) -> Written<'_> {
+        Written { non_printing: self.non_printing, layer_index: self.layers.then_some(&self.layer_index) }
+    }
+
+    /// The box of what type object `n` (`t`) of the document paints: the glyphs, underlines and type path
+    /// that have a paint, and not the rest of its frame. `measured`, the box of the whole object, when it
+    /// has effects, is in perspective, or holds color glyphs or inline graphics.
+    pub(super) fn type_box(&self, n: &Node, t: &TextObject, measured: Option<Rect>) -> Option<Rect> {
+        if let Some(known) = self.type_boxes.borrow().get(&address(n)) {
+            return *known;
+        }
+        let painted = self.painted_type_box(n, t, measured);
+        self.type_boxes.borrow_mut().insert(address(n), painted);
+        painted
+    }
+
+    /// [`Self::type_box`], measured. Type that is not an object of the document, such as a part of a
+    /// clipping path, uses this: its address can be given to another object later.
+    pub(super) fn painted_type_box(&self, n: &Node, t: &TextObject, measured: Option<Rect>) -> Option<Rect> {
+        let has_effects = |a: &vectorcraft_doc::Appearance| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty());
+        let path = n.type_path_shape();
+        if has_effects(&n.appearance) || path.as_ref().is_some_and(|p| has_effects(&p.appearance)) || n.extras().perspective.is_some() {
+            return measured;
+        }
+        let art = TextArt::new(self.doc, t);
+        if !art.layout.inlines.is_empty() || art.layout.glyphs.iter().any(|g| g.colour.is_some()) {
+            return measured;
+        }
+        // The object's own fills and strokes paint all the characters.
+        let own = n.appearance.items.iter().any(|i| self.item_shows(i));
+        let characters = art.painted_box(|run| {
+            own || art.text.runs.get(run).is_none_or(|r| {
+                let stroke = || r.style.has_stroke().then(|| r.style.stroke_layer());
+                self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
+            })
+        });
+        let characters_reach = art.text.char_paint_reach_of(|paint, opacity| self.paint_shows(paint, opacity));
+        let reach = self.shown_outset(&n.appearance).max(characters_reach);
+        let path = path.filter(|p| p.appearance.items.iter().any(|i| self.item_shows(i)));
+        let path = path.and_then(|p| self.shown_box(&p, self.painted_box(&p)));
+        craft_geom::union_opt(characters.map(|b| b.inflate(reach, reach)), path)
+    }
+
+    /// How far the fills and strokes of `a` that show ([`Self::item_shows`]) can paint past any geometry:
+    /// [`vectorcraft_doc::Appearance::outset`] without those that are clear.
+    pub(super) fn shown_outset(&self, a: &vectorcraft_doc::Appearance) -> f64 {
+        let reach = |i: &AppearanceItem| match i {
+            AppearanceItem::Fill(f) => f.paint.contour_outset(),
+            AppearanceItem::Stroke(st) => st.reach(),
+        };
+        a.items.iter().filter(|i| self.item_shows(i)).map(reach).fold(0.0, f64::max)
+    }
+
     /// Whether an object on the page that shows `page`, or art it draws, shows transparency, which
     /// CMYK pages put in a group of its own. Art outside [`Self::shown`] does not count. The page may
     /// draw `room` more symbol objects.
@@ -111,6 +166,12 @@ impl Exporter<'_> {
         let mut search = Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes));
         search.pattern_depth = self.pattern_depth;
         search.node(n, Some(TILE_PAGE), At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
+    }
+
+    /// Whether the instance `n` of the symbol `name`, placed by `xf`, fits in the symbol objects the page
+    /// may still draw. One that does not is left out.
+    pub(super) fn has_room_for(&self, n: &Node, name: &str, xf: Affine) -> bool {
+        Search::new(self, Sought::Mixing, self.symbol_limit.saturating_sub(self.symbol_nodes)).instance_fits(n, name, xf, true)
     }
 
     /// Whether blending in `art`, the art of an opacity mask, reaches what the mask draws below it. The
@@ -237,6 +298,18 @@ impl<'a> TextArt<'a> {
 
     fn outlines(&self) -> impl Iterator<Item = (usize, &BezPath)> {
         self.layout.glyphs.iter().chain(&self.layout.ruby).map(|g| (g.run, &g.outline)).chain(self.bars.iter().map(|(run, bar)| (*run, bar)))
+    }
+
+    /// The box in document space of the outlines of the runs that `painted` picks, and of the images of
+    /// all runs, which draw whatever the paint is. Type far from the origin of its own space, where the
+    /// file places it, grows by what rounds off there.
+    fn painted_box(&self, painted: impl Fn(usize) -> bool) -> Option<Rect> {
+        let xf = self.text.xf;
+        let placed = |own: Rect, shown: Rect| super::nodes::placed_out(own, xf, shown);
+        let outlines = self.outlines().filter(|(run, outline)| !outline.elements().is_empty() && painted(*run));
+        let images = self.layout.glyphs.iter().filter_map(|g| g.placed_image());
+        let images = images.map(|(image, place)| placed(place.transform_rect_bbox(image.rect()), (xf * place).transform_rect_bbox(image.rect())));
+        outlines.map(|(_, outline)| placed(outline.bounding_box(), (xf * outline).bounding_box())).chain(images).reduce(|a, b| a.union(b))
     }
 
     /// Object appearance strokes are measured in document space.
@@ -377,10 +450,9 @@ struct Search<'s, 'a> {
 
 impl<'s, 'a> Search<'s, 'a> {
     fn new(ex: &'s Exporter<'a>, sought: Sought, room: u64) -> Self {
-        let written = Written { non_printing: ex.non_printing, layer_index: ex.layers.then_some(&ex.layer_index) };
         Self {
             ex,
-            written,
+            written: ex.written(),
             sought,
             mounted_origin: ex.mounted_origin,
             cropped: false,
@@ -547,7 +619,7 @@ impl<'s, 'a> Search<'s, 'a> {
         // A symbol instance's fill stains its art and is not drawn.
         let rows = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
         rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(i))
-            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| self.run_overprints(r)))
+            || ((ex.overprint || ex.darken_overprints) && matches!(&n.kind, NodeKind::Text(t) if self.type_overprints(t)))
             || (ex.overprint
                 && n.colorize_overprints()
                 && n.extras().colorize.as_deref().is_some_and(|p| !self.discards_white(p))
@@ -573,13 +645,29 @@ impl<'s, 'a> Search<'s, 'a> {
         ex.overprint && !row.paint().is_none() && !self.discards_white(row.paint())
     }
 
-    /// Whether the fill or stroke of the characters `r` overprints where they are drawn
+    /// Whether the characters, decorations or a list marker of `t` overprint. A run that paints no
+    /// characters or decorations can overprint through its paragraph's list marker.
+    fn type_overprints(&mut self, t: &TextObject) -> bool {
+        let mut may_overprint_marker = false;
+        for r in t.runs.iter().filter(|r| self.style_overprints(&r.style)) {
+            if run_paints(r) {
+                return true;
+            }
+            may_overprint_marker = true;
+        }
+        if !may_overprint_marker || std::iter::once(&t.para).chain(&t.paras).all(|p| p.list.is_none()) {
+            return false;
+        }
+        let (text, layout) = super::text_layout(self.ex.doc, t);
+        marker_runs(&layout).any(|run| text.runs.get(run).is_some_and(|r| self.style_overprints(&r.style)))
+    }
+
+    /// Whether the fill or stroke of characters in style `c` overprints where they are drawn
     /// ([`Exporter::char_overprinting`]).
-    fn run_overprints(&mut self, r: &vectorcraft_doc::TextRun) -> bool {
-        // Preparing a plate applies Discard White Overprint to characters.
-        let plate = self.ex.brush_plate.is_some();
-        let mut inks = |p: &Paint| !p.is_none() && (plate || !self.discards_white(p));
-        (r.style.overprint_fill && inks(&r.style.fill)) || (r.style.overprint_stroke && r.style.has_stroke() && inks(&r.style.stroke))
+    fn style_overprints(&mut self, c: &vectorcraft_doc::CharStyle) -> bool {
+        let ex = self.ex;
+        let mut inks = |on, p: &Paint| ex.paint_shows(p, 1.0) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
+        inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke))
     }
 
     /// Whether paint `p` loses its overprint to Discard White Overprint.
@@ -1113,10 +1201,7 @@ impl<'s, 'a> Search<'s, 'a> {
         }
         let mut text_source = None;
         let bp = if let Some(text) = text {
-            let mut bp = text.layout.to_bezpath();
-            for (_, bar) in &text.bars {
-                bp.extend(bar.iter());
-            }
+            let bp = vectorcraft_effects::whole_type_outline(&text.layout, &text.bars, &n.appearance.items).into_stroke();
             text_source = vectorcraft_doc::placed_document::mounted_source_xf(n, text.text.xf, self.mounted_origin).map(|xf| xf * &bp);
             text.text.xf * bp
         } else if let Some(bp) = vectorcraft_brush::node_bezpath(n) {
@@ -1716,7 +1801,7 @@ mod tests {
         let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         stops[0].opacity = 0.5;
         let fill = Paint::Gradient(Box::new(GradientPaint {
-            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 100.0, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         }));
         // The letter is narrower than its size of 20, so its fill ends before x = 120.

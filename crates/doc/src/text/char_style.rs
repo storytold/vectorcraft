@@ -75,6 +75,7 @@ pub struct CharStyle {
     pub h_scale: f64,
     #[serde(default = "hundred")]
     pub v_scale: f64,
+    /// Counterclockwise degrees. Horizontal type centers the cluster in its turned cell.
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
@@ -290,6 +291,7 @@ impl<'de> Deserialize<'de> for NewTypeDefaults {
             char_align: Option<CharAlign>,
         }
         let saved = Saved::deserialize(deserializer)?;
+        // test-lint: allow lost-setting the value is no part of the look of the type
         let language = saved.language.and_then(|l| crate::setup::char_language(&l).ok().flatten());
         Ok(Self { language, char_align: saved.char_align })
     }
@@ -823,7 +825,7 @@ impl CharStyle {
         for paint in [&mut self.fill, &mut self.stroke] {
             match paint {
                 Paint::Gradient(g) => g.transform(a),
-                Paint::Pattern { xf, .. } => *xf = a * *xf,
+                Paint::Pattern { xf, .. } => *xf = crate::pattern::moved_placement(a, *xf),
                 Paint::None | Paint::Solid { .. } => {}
             }
         }

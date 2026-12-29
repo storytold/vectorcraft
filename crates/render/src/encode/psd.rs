@@ -533,8 +533,8 @@ const SLICES: u16 = 1050;
 /// The image resource that holds the XMP packet, as UTF-8 (ISO 16684-3).
 const XMP: u16 = 1060;
 
-/// The most slices one file holds (as many as `document.open` reads).
-pub(crate) const MAX_SLICES: usize = 10_000;
+/// The most slices one file holds in the web app (as many as `document.open` reads there).
+const MAX_SLICES: usize = 10_000;
 
 /// The longest text of a slice, in UTF-16 units (as long as `document.open` reads).
 pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
@@ -548,8 +548,9 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// each way. Every slice is written as one the user made (origin 2): an object slice keeps its
 /// rectangle and options. Auto slices aren't written; a reader lays them out again. An HTML Text
 /// slice is written as No Image with its type's text as HTML. Text alignment is written as the
-/// default. An error when a slice's bounds aren't finite, or there are more than [`MAX_SLICES`]
-/// slices, a text longer than [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]).
+/// default. An error when a slice's bounds aren't finite, or there is a text longer than
+/// [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]), and in the web app for more than
+/// [`MAX_SLICES`] slices.
 fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
@@ -590,7 +591,7 @@ fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Resul
     if found.is_empty() {
         return Ok(None);
     }
-    if found.len() > MAX_SLICES {
+    if cfg!(target_family = "wasm") && found.len() > MAX_SLICES {
         let count = found.len();
         return Err(format!("the document has {count} slices, more than the {MAX_SLICES} a PSD file holds"));
     }
@@ -724,8 +725,9 @@ struct Parts<'a> {
 pub struct LayerReport {
     /// The objects whose pixels no longer blend with the layers below them.
     pub lost: Vec<LostBlend>,
-    /// The art that the records draw, bottom first, each part visible as its record draws it (a
-    /// hidden layer's record holds its pixels) and holding the hidden objects its pixels leave out.
+    /// The art that the records draw, bottom first, each part visible and at full opacity as its record
+    /// draws it (the record of a hidden or see-through layer holds its pixels) and holding the hidden
+    /// objects its pixels leave out.
     /// The merged image draws the visible art of the document besides.
     pub art: Vec<Arc<Node>>,
 }
@@ -979,7 +981,7 @@ impl Parts<'_> {
     fn draw(&mut self, n: &Node) -> Record {
         let name = n.display_name();
         let mut part = n.clone();
-        self.art.push(Arc::new(Node { visible: true, ..n.clone() }));
+        self.art.push(Arc::new(Node { visible: true, opacity: 1.0, ..n.clone() }));
         (part.visible, part.opacity, part.blend) = (true, 1.0, BlendMode::Normal);
         let layer = if part.is_layer() {
             part
@@ -1270,7 +1272,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
             let by = by.in_group(n);
             members.any(|c| inside(c, by)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
-                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
+                || items().any(|i| effects::draws(i) && has_shape(by.doc, n, i))
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => {

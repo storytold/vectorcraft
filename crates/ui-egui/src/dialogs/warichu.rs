@@ -268,7 +268,7 @@ fn remember_preview(app: &mut VectorcraftApp, on: bool) {
             crate::prefs_dialog::snapshot(app);
             app.prefs_changed = true;
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 

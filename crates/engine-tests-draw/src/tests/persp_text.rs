@@ -948,7 +948,7 @@ fn outlining_warped_clipping_type_in_perspective_clips_without_its_inline_graphi
             assert!(!matches!(c.kind, NodeKind::Text(_)), "{case}: outlined");
             assert!(!matches!(c.kind, NodeKind::SymbolInstance { .. }), "{case}: no instance of the graphic");
         });
-        let got = clip_outline(&out.children().unwrap()[0]).unwrap().0.bounding_box();
+        let got = clip_outline(out.clipping_path().unwrap()).unwrap().0.bounding_box();
         let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
         assert!(off.iter().all(|d| d.abs() < 0.01), "{case}: {got:?}, clipped to {want:?}");
         let drawn = path_points(&out);
@@ -1398,7 +1398,7 @@ fn outlining_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
     let want = clip_outline(&node(&s, clip)).unwrap().0.bounding_box();
     s.execute("select.set", &json!({"ids": [mask]})).unwrap();
     s.execute("type.createOutlines", &json!({})).unwrap();
-    let out = node(&s, NodeId(mask)).children().unwrap()[0].clone();
+    let out = node(&s, NodeId(mask)).clipping_path().unwrap().clone();
     assert!(out.is_clipping_path() && matches!(out.kind, NodeKind::Group { .. }), "the outlines clip");
     let got = clip_outline(&out).unwrap().0.bounding_box();
     let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
@@ -1547,6 +1547,27 @@ fn edit_text_whose_flat_view_would_overflow_is_refused() {
     assert!(s.execute("perspective.editText", &json!({"id": id.0})).is_err());
     assert_eq!((node(&s, id), undo_len(&s)), before, "the document is unchanged");
     assert_eq!(s.doc().unwrap().isolation, None, "not in isolation mode");
+}
+
+/// Edit Text refuses type named by `id` that is hidden or locked, or on a locked artboard.
+#[test]
+fn edit_text_refuses_named_type_that_cannot_be_edited() {
+    for state in ["locked", "hidden", "on a locked artboard"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.none", &json!({})).unwrap();
+        let (command, params) = match state {
+            "locked" => ("object.setProps", json!({"ids": [id.0], "locked": true})),
+            "hidden" => ("object.setProps", json!({"ids": [id.0], "visible": false})),
+            _ => ("artboard.setProps", json!({"index": 0, "locked": true})),
+        };
+        s.execute(command, &params).unwrap();
+        let before = (node(&s, id), undo_len(&s));
+        let e = s.execute("perspective.editText", &json!({"id": id.0})).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("object {} is hidden or locked, or on a locked artboard", id.0)), "{state}: {e}");
+        assert_eq!((node(&s, id), undo_len(&s)), before, "{state}: the document is unchanged");
+        assert_eq!(s.doc().unwrap().isolation, None, "{state}: not in isolation mode");
+    }
 }
 
 /// Edit Text, which shows the type in isolation mode, is off while an opacity mask is edited.

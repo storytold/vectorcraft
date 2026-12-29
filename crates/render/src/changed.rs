@@ -120,9 +120,9 @@ impl crate::Renderer {
             self.measuring = true;
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
-            let separates = crate::proof::separates(opts);
-            let old_symbols = before.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
-            let new_symbols = after.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+            let overprints = crate::proof::overprints(opts);
+            let old_symbols = before.symbol_boxes().with_darkened_files(overprints).with_brush_check(vectorcraft_brush::is_brush);
+            let new_symbols = after.symbol_boxes().with_darkened_files(overprints).with_brush_check(vectorcraft_brush::is_brush);
             if self.children_blend(&old_symbols, &before.layers) != self.children_blend(&new_symbols, &after.layers) {
                 return Changed::Everything;
             }
@@ -473,10 +473,10 @@ impl SymbolReach {
 /// on their own: no effects of its own and no Pathfinder effect.
 fn clipping_member(n: &Node) -> Option<&Arc<Node>> {
     match &n.kind {
-        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true }
+        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. }
             if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
         {
-            children.first()
+            n.clipping_path()
         }
         _ => None,
     }
@@ -530,16 +530,24 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     // Every subpath is drawn by whether the path ends closed: if so, a stroke aligned to one side is
     // drawn twice as wide and cut to that side, and if not, every subpath is stroked centered.
     let closed = crate::effects::stroke::is_closed(&path);
-    let painted = n.appearance.stroked_bounds_by(bounds, |st| {
+    let shaped = |st: &StrokeLayer| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
         // A stroke thinner than a pixel, whose curves are drawn as lines, has the miters of the curves
         // too ([`crate::stroke::outline`]).
         StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
-    });
-    // A stroke that does not need the path's shape is measured at its own weight, up to half an
-    // output pixel less than it draws.
-    Some(painted.inflate(px, px))
+    };
+    let painted = n.appearance.stroked_bounds_by(bounds, || path.clone(), shaped);
+    // Allow one pixel for stroke widening and the maximum sharp corner reach beyond the contour
+    // distance already included in `painted`.
+    let margin = px
+        + n.appearance
+            .painted_strokes()
+            .filter_map(|s| s.paint.contour())
+            .filter(|contour| contour.is_sharp())
+            .map(|contour| contour.outset() - contour.distance)
+            .fold(0.0, f64::max);
+    Some(painted.inflate(margin, margin))
 }
 
 /// `bounds`, the cull bounds of `n`, grown by what its paths and compound paths with curves

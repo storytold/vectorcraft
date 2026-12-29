@@ -1144,6 +1144,34 @@ fn the_presets_manager_selects_accented_names_in_any_case() {
     assert_eq!(field(&app, "selected"), json!("étage"));
 }
 
+/// The selected preset's settings stand beside the list, and under it in a narrow window, where a pick still shows the
+/// settings of the picked preset. In a window 420 wide the buttons under the list wrap, and the settings still fit
+/// beside it.
+#[test]
+fn the_presets_managers_settings_go_under_the_list_in_a_narrow_window() {
+    for (width, beside) in [(1200.0, true), (420.0, true), (360.0, false)] {
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.exact_window(egui::vec2(width, 1200.0));
+        panel.app().run("ui.perspectivePresetsDialog", json!({})).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let list = panel.rect_role("Presets:", Role::LIST);
+        let runs = panel.painted_runs("Type:");
+        let &[(setting, clip, cut)] = runs.as_slice() else { panic!("a window {width} wide shows the setting once: {runs:?}") };
+        assert!(!cut && clip.expand(1.0).contains_rect(setting), "a window {width} wide: {setting:?} in {clip:?}");
+        assert!(setting.right() <= width, "a window {width} wide: {setting:?}");
+        assert_eq!(setting.left() >= list.right(), beside, "a window {width} wide: {list:?} {setting:?}");
+        assert_eq!(setting.top() >= list.bottom(), !beside, "a window {width} wide: {list:?} {setting:?}");
+
+        assert!(panel.painted("Third Vanishing Point:").is_empty());
+        panel.click("[3P-Normal View]");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.painted("Third Vanishing Point:").len(), 1, "a window {width} wide");
+    }
+}
+
 #[test]
 fn perspective_preset_menus_list_the_views_of_each_type() {
     let app = app();

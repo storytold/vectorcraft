@@ -9,6 +9,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::centerline_preview::CenterlinePreview;
 use super::form;
@@ -69,6 +70,9 @@ struct Open {
     opening: Map<String, Value>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
     fixed: Map<String, Value>,
+    /// The file access of the caller that sent the fixed parameters, which can name a file: the command keeps to it
+    /// whoever answers the dialog. `None` without fixed parameters.
+    fixed_scope: Option<ScopeHandle>,
     /// Area Type Options: the Row Gutter as it opened on rows without a gutter of their own, while it is still that.
     linked: Option<f64>,
     previews: bool,
@@ -198,13 +202,18 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let ok_token = token.clone();
     let cancel_token = token.clone();
     let options = HeldOptions { cancel: Some(Box::new(move |app: &mut VectorcraftApp| cancel(app, &cancel_token))), ..Default::default() };
-    let id = open_held_with(app, dialog, move |app, answer| confirm(app, &ok_token, &answer.fields).map(|_| ()), options).ok_or("no window")?;
+    let fixed_scope = (!fixed.is_empty()).then(ScopeHandle::capture_roots);
+    let ok_scope = fixed_scope.clone();
+    let id =
+        open_held_with(app, dialog, move |app, answer| within(ok_scope.clone(), || confirm(app, &ok_token, &answer.fields).map(|_| ())), options)
+            .ok_or("no window")?;
     app.command_dialog.open = Some(Open {
         id,
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
         fixed,
+        fixed_scope,
         linked,
         previews,
         preview: LivePreview::default(),
@@ -270,10 +279,18 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(mut open) = app.command_dialog.open.take() else {
         return;
     };
-    step(app, &mut open);
+    within(open.fixed_scope.clone(), || step(app, &mut open));
     // Nothing the step runs opens a dialog; a holder set meanwhile is the newer one.
     if app.command_dialog.open.is_none() {
         app.command_dialog.open = Some(open);
+    }
+}
+
+/// Runs `f` with the file access of `scope` as well as the caller's own; with none, as the caller.
+fn within<T>(scope: Option<ScopeHandle>, f: impl FnOnce() -> T) -> T {
+    match scope {
+        Some(scope) => scope.within_current().run(f),
+        None => f(),
     }
 }
 
@@ -533,8 +550,13 @@ fn repeat_targets_changed(app: &VectorcraftApp, open: &Open) -> bool {
 }
 
 /// The rows of `command`'s dialog: one per value it opens with that the command takes, in `order(command)` first and
-/// the rest by name, Area Type Options' Text Flow last.
+/// the rest by name, Area Type Options' Text Flow last. The rows of `pairs(command)` share a line.
 fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
+    form::paired(command_rows(command, opening, setting), pairs(command))
+}
+
+/// The rows of [`command_params`], one to a line.
+fn command_rows(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
     let order = order(command);
     let rank = |k: &str| order.iter().position(|o| *o == k).unwrap_or(order.len());
     let flow = |k: &str| command == "text.areaOptions" && k == "flow";
@@ -548,7 +570,7 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
 /// object, a place in the document or the order ([`STEP_REFERENCES`]) and a word of the command's own have none, and
 /// stay as recorded.
 pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Setting) -> Vec<Param> {
-    let mut rows = command_params(command, params, setting);
+    let mut rows = command_rows(command, params, setting);
     rows.retain(|row| match params.get(&row.key) {
         Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
@@ -578,7 +600,7 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
             None => row,
         }
     };
-    rows.into_iter().map(in_units).collect()
+    form::paired(rows.into_iter().map(in_units).collect(), pairs(command))
 }
 
 /// Whether `key` of `command` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is
@@ -1067,6 +1089,27 @@ fn order(command: &str) -> &'static [&'static str] {
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
         "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
+        crate::addons::typetools::COMMAND => &["attribute", "from", "to"],
+        crate::addons::typetools::numbers::COMMAND => &["start", "step"],
+        "object.mesh.create" => &["rows", "cols", "appearance", "highlight"],
+        "edit.colors.overprintBlack" => &["remove", "percentage", "fill", "stroke", "includeCmyBlacks", "includeSpotBlacks"],
+        _ => &[],
+    }
+}
+
+/// The parameters of the commands this dialog edits that share a line ([`form::paired`]), each after the other in
+/// [`order`].
+fn pairs(command: &str) -> &'static [(&'static str, &'static str)] {
+    match command {
+        crate::addons::cutting::WEED => &[("count", "spacing"), ("gap", "weight")],
+        crate::addons::cutting::BANNER => &[("top", "right"), ("bottom", "left"), ("spacing", "grommetInset"), ("diameter", "weight")],
+        crate::addons::cutting::NEST => &[("width", "height"), ("margin", "spacing")],
+        crate::addons::cutting::BRIDGES => &[("width", "count")],
+        // The steps recorded from Text Tweaker and Make Numbers Sequence, as in the dialogs of their own.
+        crate::addons::typetools::COMMAND => &[("from", "to")],
+        crate::addons::typetools::numbers::COMMAND => &[("start", "step")],
+        "object.mesh.create" => &[("rows", "cols")],
+        "addon.color.printFixes" | "edit.colors.overprintBlack" => &[("fill", "stroke")],
         _ => &[],
     }
 }
@@ -1158,6 +1201,26 @@ mod tests {
     use crate::i18n::LangExt as _;
 
     include!("../tests/support/dialogs/command/tests.rs");
+
+    /// Playback's rows of a recorded step pair the fields its own dialog pairs, and a field whose partner was not
+    /// recorded pairs with no other.
+    #[test]
+    fn recorded_steps_pair_the_fields_their_dialogs_pair() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        for (command, params, paired) in [
+            ("addon.type.textTweaker", json!({"from": 12.0, "to": 36.0}), &["from"][..]),
+            ("addon.type.textTweaker", json!({"from": 12.0, "seed": 4}), &[]),
+            ("addon.type.numbers", json!({"end": 10, "start": 1, "step": 2}), &["start"]),
+            ("addon.cutting.nest", json!({"width": 100.0, "height": 50.0, "margin": 9.0, "spacing": 4.0}), &["width", "margin"]),
+            ("object.mesh.create", json!({"rows": 4, "highlight": 100}), &[]),
+        ] {
+            let Value::Object(params) = params else { panic!("an object") };
+            let rows = step_rows(command, &params, Setting::of(&app));
+            assert_eq!(rows.len(), params.len(), "{command}: a row for each of {params:?}");
+            let joined: Vec<&str> = rows.iter().filter(|row| **row == (*row).clone().beside_next()).map(|row| row.key.as_str()).collect();
+            assert_eq!(joined, paired, "{command}: {params:?}");
+        }
+    }
 
     #[test]
     fn area_type_options_choices_match_the_params_doc() {

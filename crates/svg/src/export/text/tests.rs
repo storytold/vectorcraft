@@ -159,6 +159,42 @@ fn live_svg_preserves_custom_mojikumi_gaps_with_the_none_preset() {
     }
 }
 
+/// Letters the source layout sets apart are placed one by one where the canvas draws them, with
+/// Insert Aki and with Tsume. Once the source spacing is out of use, they are placed as a ligature.
+#[test]
+fn separate_letters_with_aki_or_tsume_are_placed_where_they_are_drawn() {
+    let clusters = |t: &TextObject, lay: &vectorcraft_text::TextLayout| {
+        let mut bytes: Vec<usize> = reader_advances(t, lay, true).into_keys().collect();
+        bytes.sort_unstable();
+        bytes
+    };
+    for (aki_left, tsume) in [(125.0, 0.0), (0.0, 50.0)] {
+        let mut t = point("fi");
+        t.runs[0].style.font_family = "Source Serif 4".into();
+        let mut edited = t.clone();
+        edited.keep_source_spacing(None, true);
+        for t in [&mut t, &mut edited] {
+            (t.runs[0].style.aki_left, t.runs[0].style.tsume) = (aki_left, tsume);
+        }
+        t.keep_source_spacing(None, true);
+
+        let lay = vectorcraft_text::layout(FontDb::global(), &t);
+        assert_eq!(lay.glyphs.iter().map(|g| g.byte).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(clusters(&t, &lay), [0, 1], "aki {aki_left}, tsume {tsume}");
+        let (svg, _) = export_layouts_again(vec![t]);
+        let end = svg.find(">i</tspan>").unwrap();
+        let tag = &svg[..end];
+        let tag = &tag[tag.rfind("<tspan").unwrap()..];
+        let x = tag.split_once("x=\"").unwrap().1.split('"').next().unwrap().parse::<f64>().unwrap();
+        let drawn = lay.glyphs[1].xf.translation().x;
+        assert!((x - drawn).abs() < 0.001, "aki {aki_left}, tsume {tsume}: {x} != {drawn}: {svg}");
+
+        let joined = vectorcraft_text::layout(FontDb::global(), &edited);
+        assert_eq!(joined.glyphs.len(), 1);
+        assert_eq!(clusters(&edited, &joined), [0], "aki {aki_left}, tsume {tsume}");
+    }
+}
+
 /// A middle dot is a character the Mojikumi sets space: type holding only middle dots is laid out
 /// again with each set that spaces them.
 #[test]
@@ -489,6 +525,112 @@ fn review13_background_only_clip_identity() {
         assert!(svg.contains("xlink:href=\"https://example.com/clip\""), "{svg}");
         assert!(svg.contains("data-role=\"clip\""), "{svg}");
     }
+}
+
+/// Each frame of a clipping story has its identity on one element, even when it paints only its background.
+#[test]
+fn the_frames_of_a_clipping_story_keep_one_identity_each() {
+    for characters in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let looks = [
+            ("filled", characters, false, false),
+            ("stroked", false, characters, false),
+            ("both", characters, characters, false),
+            ("frame-only", false, false, false),
+            ("shadowed-frame", false, false, true),
+        ];
+        let frames = looks.map(|(name, fill, stroke, shadow)| {
+            let mut t = point("Hi");
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            for r in &mut t.runs {
+                let paint = |on: bool| if on { Paint::solid(vectorcraft_color::Color::BLACK) } else { Paint::None };
+                (r.style.fill, r.style.stroke, r.style.stroke_width) = (paint(fill), paint(stroke), 1.0);
+            }
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            n.name = Some(name.into());
+            n.edit_attrs(|a| a.data.push(("role".into(), name.into())));
+            if shadow {
+                n.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "stylize.dropShadow".into(),
+                    params: serde_json::json!({"x": 10, "y": 10, "blur": 2}),
+                    visible: true,
+                });
+            }
+            Arc::new(n)
+        });
+        let mut story = Node::group(d.alloc_id(), frames.to_vec());
+        story.name = Some("story".into());
+        story.extras_mut().clip_pieces = true;
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(story)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"story\"").count(), 1, "{svg}");
+        for (name, ..) in looks {
+            assert_eq!(svg.matches(&format!("id=\"{name}\"")).count(), 1, "{name}: {svg}");
+            assert_eq!(svg.matches(&format!("data-role=\"{name}\"")).count(), 1, "{name}: {svg}");
+        }
+    }
+}
+
+#[test]
+fn a_baked_clipping_story_writes_a_painted_frames_identity_once() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut text = point("Hi");
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)) };
+    for run in &mut text.runs {
+        run.style.stroke = Paint::solid(vectorcraft_color::Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let mut painted = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())));
+    painted.name = Some("Painted frame".into());
+    painted.edit_attrs(|a| a.data.push(("role".into(), "painted-frame".into())));
+
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(80.0, 0.0, 160.0, 80.0)) };
+    let mut moved = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    moved.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 10}),
+        visible: true,
+    });
+    let mut story = Node::group(d.alloc_id(), vec![Arc::new(painted), Arc::new(moved)]);
+    story.extras_mut().clip_pieces = true;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(story)]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let svg = crate::export(&d, &crate::ExportOptions::default());
+    assert_eq!(svg.matches("id=\"Painted_frame\"").count(), 1, "{svg}");
+    assert!(!svg.contains("id=\"Painted_frame-2\""), "{svg}");
+    assert_eq!(svg.matches("data-name=\"Painted frame\"").count(), 1, "{svg}");
+    assert_eq!(svg.matches("data-role=\"painted-frame\"").count(), 1, "{svg}");
+}
+
+#[test]
+fn svg_source_marks_the_fill_copy_of_a_path_clipping_with_type() {
+    use craft_svg::tree::usvg::roxmltree;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(point("Hi"))));
+    let mut appearance = Appearance::default_art();
+    appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    appearance.stroke_mut().unwrap().blend = BlendMode::Multiply;
+    let path_id = doc.alloc_id();
+    let path = Node::path(path_id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+    let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(text), Arc::new(path)]);
+    pieces.extras_mut().clip_pieces = true;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(pieces)]);
+    group.set_clips(true);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+    let source = crate::source::project(&doc).source;
+    let path_key = crate::source::PATH_KEY;
+    assert_eq!(source.matches(path_key).count(), 1, "{source}");
+    let xml = roxmltree::Document::parse(&source).unwrap();
+    let marked = xml.descendants().find(|node| node.attribute(path_key) == Some("true")).unwrap();
+    let owner = marked.ancestors().skip(1).find_map(|node| node.attribute("data-vc-source-node"));
+    assert_eq!(owner, Some(path_id.0.to_string().as_str()), "{source}");
 }
 
 /// Separating a frame to bake its effects keeps the text object's SVG identity on one element.

@@ -350,6 +350,47 @@ fn anti_alias_off_draws_distorted_images_without_smoothing() {
     assert_eq!(kept, pieces);
 }
 
+#[test]
+fn pixelated_image_is_not_smoothed_by_envelope_anti_alias() {
+    // Baseline: a normal image is smoothed when envelope Anti-Alias is on.
+    let mut baseline = session();
+    let im = two_color_image(&mut baseline);
+    sel(&mut baseline, &[im]);
+    arch(&mut baseline, 2.0, json!({"antiAlias": true}));
+    let smooth = mixed_pixels(&baseline);
+    assert!(smooth > 400, "expected interpolated colors: {smooth}");
+
+    // Set Pixelated on the source image, keeping envelope Anti-Alias on.
+    let mut s = session();
+    let im = two_color_image(&mut s);
+    s.edit("Set image pixelated", |d, _| {
+        d.node_mut(im).unwrap().extras_mut().pixelated = true;
+        Ok(())
+    })
+    .unwrap();
+
+    sel(&mut s, &[im]);
+    let e = arch(&mut s, 2.0, json!({"antiAlias": true}));
+
+    // Every generated image piece must inherit the Pixelated setting.
+    let (mut images, mut pixelated_images) = (0, 0);
+    for n in evaluated(&s, e) {
+        n.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Image(_)) {
+                images += 1;
+                pixelated_images += c.extras().pixelated as usize;
+            }
+        });
+    }
+
+    assert!(images >= 32, "expected image pieces: {images}");
+    assert_eq!(pixelated_images, images, "all image pieces must remain Pixelated");
+
+    // The rendered image must retain sharp pixel boundaries.
+    let hard = mixed_pixels(&s);
+    assert!(hard * 50 < smooth, "Pixelated source should not be smoothed: {hard} mixed pixels vs {smooth}");
+}
+
 fn clip_groups_in(nodes: &[Node]) -> usize {
     let mut n = 0;
     for c in nodes {
@@ -649,6 +690,45 @@ fn a_paths_stroke_still_bends_in_a_squeezed_envelope() {
         (past - SQUEEZED_WEIGHT / 2.0).abs() < 0.5,
         "the stroke reaches {past} pt past the squeezed rectangle, both sides together ({plain} → {stroked})"
     );
+}
+
+/// With Keep Stroke Weight on, a path's stroke paints along the squeezed path at its own weight.
+/// Envelope Info reports it while it is on, and turning it off bends the stroke again.
+#[test]
+fn a_paths_stroke_keeps_its_weight_in_a_squeezed_envelope_when_asked() {
+    let plain = squeezed_ink(rect, Stroked::No);
+    let (mut s, e, middle) = squeezed(rect, Stroked::Own);
+    sel(&mut s, &[e]);
+    let info = |s: &mut Session| s.execute("object.envelope.info", &json!({})).unwrap().get("keepStrokeWeight").cloned();
+    assert_eq!(info(&mut s), None);
+    for (keep, past) in [(true, SQUEEZED_WEIGHT), (false, SQUEEZED_WEIGHT / 2.0)] {
+        s.execute("object.envelope.options", &json!({"keepStrokeWeight": keep})).unwrap();
+        let (first, last) = ink_across(&s, middle);
+        let got = last - first - plain;
+        assert!((got - past).abs() < 0.5, "keep {keep}: the stroke reaches {got} pt past the squeezed rectangle, both sides together");
+        assert_eq!(info(&mut s), keep.then_some(json!(true)));
+    }
+}
+
+/// Keep Stroke Weight goes off with Distort Appearance, and can't be set without it: a refused call
+/// changes nothing.
+#[test]
+fn keep_stroke_weight_needs_distort_appearance() {
+    let (mut s, e, _) = squeezed(rect, Stroked::Own);
+    sel(&mut s, &[e]);
+    let set = |s: &mut Session, p: Value| s.execute("object.envelope.options", &p);
+    let options = |s: &Session| {
+        let NodeKind::Envelope { options, .. } = &node(s, e).kind else { panic!("an envelope") };
+        (options.distort_appearance, options.keep_stroke_weight)
+    };
+    set(&mut s, json!({"keepStrokeWeight": true})).unwrap();
+    assert_eq!(options(&s), (true, true));
+    assert!(set(&mut s, json!({"distortAppearance": false, "keepStrokeWeight": true})).is_err());
+    assert_eq!(options(&s), (true, true));
+    set(&mut s, json!({"distortAppearance": false})).unwrap();
+    assert_eq!(options(&s), (false, false));
+    assert!(set(&mut s, json!({"keepStrokeWeight": true})).is_err());
+    assert_eq!(options(&s), (false, false));
 }
 
 /// The type's stroke paints past the envelope's grid, where the glyphs reach its edge: the

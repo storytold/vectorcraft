@@ -78,7 +78,7 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
     let mut d = symbol_doc(0.0, &[transform]);
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
-    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0 };
+    let settings = ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() };
     let paint = GradientPaint { contour: Some(settings), ..GradientPaint::new(gradient) };
     *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
     let svg = export(&d, &ExportOptions::default());
@@ -96,7 +96,7 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
 fn a_contour_gradient_in_a_tile_keeps_its_distance_in_a_scaled_symbol() {
     let mut d = symbol_doc(0.0, &[]);
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
-    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() });
     let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
     *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(paint, Paint::None, 0.0);
     let xf = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
@@ -119,7 +119,7 @@ fn scaling_a_symbol_keeps_the_contour_gradient_distance_in_its_mask() {
     let outer = shapes::rectangle(Rect::new(-20.0, -20.0, 20.0, 20.0));
     let mut art = Node::path(d.alloc_id(), outer, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)]);
-    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0, ..Default::default() });
     let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
     let outline = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
     let shape = Node::path(d.alloc_id(), outline, Appearance::basic(paint, Paint::None, 0.0));
@@ -802,11 +802,14 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         }
         d
     };
-    let svg = export(&doc(2, &[20.0, 40.0], ""), &ExportOptions::default());
+    let limit_warning = |warnings: &[String]| warnings.iter().any(|warning| warning.contains("symbol instances") && warning.contains("object limit"));
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(2, &[20.0, 40.0], ""), &ExportOptions::default());
     assert_eq!(svg.matches("<clipPath").count(), 18, "{svg}");
-    let svg = export(&doc(1_000, &[20.0, 40.0], ""), &ExportOptions::default());
+    assert!(!limit_warning(&warnings), "{warnings:?}");
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&doc(1_000, &[20.0, 40.0], ""), &ExportOptions::default());
     assert_eq!(svg.matches("<clipPath").count(), 9);
     assert_eq!(svg.matches("<use ").count(), 0);
+    assert!(limit_warning(&warnings), "{warnings:?}");
     let svg = export(&doc(1_000, &[], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 18);

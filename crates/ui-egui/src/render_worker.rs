@@ -51,6 +51,7 @@ pub struct Job {
 pub struct Done {
     pub key: CacheKey,
     pub contour_fallback: bool,
+    pub contour_reduced: bool,
     /// The document rendered, and the options it was rendered with.
     pub doc: Arc<Document>,
     pub opts: RenderOptions,
@@ -128,6 +129,7 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
         opts: job.opts,
         img: frame.img,
         contour_fallback: frame.contour_fallback,
+        contour_reduced: frame.contour_reduced,
         ms,
         moved: frame.moved,
         reused: frame.reused,
@@ -318,6 +320,11 @@ impl Worker {
     /// a frame finishes, another frame fails, or the canvas returns to a different frame already shown.
     pub(crate) fn gave_up(&self, key: &CacheKey) -> bool {
         self.failure.as_ref().is_some_and(|f| f.tries >= MOST_TRIES && f.key == *key)
+    }
+
+    /// Whether any frame is given up ([`Self::gave_up`]).
+    pub(crate) fn gave_any_up(&self) -> bool {
+        self.failure.as_ref().is_some_and(|f| f.tries >= MOST_TRIES)
     }
 
     /// Drop the count of failed renders of a frame other than `key`, which the canvas shows.

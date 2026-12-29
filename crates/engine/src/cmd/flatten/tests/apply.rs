@@ -666,14 +666,14 @@ fn outlined_walk_by_walk(d: &mut Document, kept: &[NodeId], o: &FlattenOptions) 
                 }
             });
             for t in texts {
-                let Some(out) = outline_text_in_place(d, t.id, &mut LiveClipWork::default(), &|_| {}).unwrap() else { continue };
+                let Some(out) = outline_text_in_place(d, t.id, &mut LiveClipWork::default(), &|_| false, &|_| {}).unwrap() else { continue };
                 if d.node(root).is_none() {
                     id = out.id;
                 }
             }
         }
         if o.strokes_to_outlines {
-            id = crate::cmd::pathops::outline_strokes_under(d, &brushes, id).unwrap().0;
+            id = crate::cmd::pathops::outline_strokes_under(d, &brushes, id, &mut |_, _| false).unwrap().0;
         }
         if !o.preserve_overprints {
             drop_overprints(d.node_mut(id).unwrap());

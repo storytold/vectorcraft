@@ -7,6 +7,26 @@ use crate::*;
 include!("support/script_dom_resources.rs");
 
 #[test]
+fn a_discarded_batch_keeps_the_original_swatch_object() {
+    let (mut s, _) = doc();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699"})).unwrap();
+    let reply = run(
+        &mut s,
+        r#"
+        var d = app.activeDocument;
+        var ink = d.swatches.getByName('Ink');
+        vc.run('command.batch', {discard: true, commands: [
+            {command: 'swatch.edit', params: {name: 'Ink', newName: 'Temporary'}},
+            {command: 'swatch.delete', params: {name: 'Temporary'}}
+        ]});
+        vc.log([ink.name, ink.color.red]);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(reply["log"], json!([["Ink", 51]]));
+}
+
+#[test]
 fn reading_gradient_stops_is_charged_for_the_stops() {
     let (mut s, _) = doc();
     let stops: Vec<Value> = (0..=200).map(|i| json!({"offset": f64::from(i) / 200.0, "color": "#336699"})).collect();

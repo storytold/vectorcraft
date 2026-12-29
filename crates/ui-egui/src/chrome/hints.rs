@@ -2,7 +2,7 @@ use super::status_bar::ANIMATED_ZOOM_HINT;
 use super::{Cow, Ui, VectorcraftApp, menus};
 use craft::behavior::IconId;
 use craft::theme::ControlSize;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Elide, Icon, Text};
 use craft::ui::primitives::IconSpec;
@@ -14,6 +14,9 @@ pub const HINT_SLOT: craft::ui::runtime::env::SlotKey = "hints";
 
 /// The hint of the Selection tool while a selected Repeater shows its handles.
 const REPEATER_HANDLES_HINT: &str = "selection.repeater";
+
+/// The hint of the Reflect tool while Draw the Reflect Axis with One Drag is on.
+const REFLECT_AXIS_HINT: &str = "reflect.axis";
 
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
@@ -77,10 +80,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to move or bend them together  |  ", false),
             ("Shift+Click", true),
             (" to add or remove  |  ", false),
+            ("Alt+Click", true),
+            (" to add a point  |  ", false),
+            ("Cmd+Click", true),
+            (" to delete one  |  ", false),
             ("Shift+Drag", true),
-            (" to constrain  |  ", false),
-            ("Alt+Drag", true),
-            (" to copy the shape alone", false),
+            (" to constrain", false),
         ],
         vectorcraft_tools::select_by_path::ID => &[
             ("Drag", true),
@@ -449,6 +454,16 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Alt+Click", true),
             (" for exact values", false),
         ],
+        REFLECT_AXIS_HINT => &[
+            ("Drag", true),
+            (" along the line to reflect across  |  ", false),
+            ("Alt", true),
+            (" as you release to reflect a copy  |  ", false),
+            ("Click", true),
+            (" to set the reference point  |  ", false),
+            ("Alt+Click", true),
+            (" for exact values", false),
+        ],
         "shapeBuilder" => &[
             ("Drag", true),
             (" across areas of selected paths to merge them  |  ", false),
@@ -520,6 +535,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" a selected group's handles to rotate, space or move its objects  |  ", false),
             ("Double-click the tool", true),
             (" for options", false),
+        ],
+        "fitTextToPath" => &[
+            ("Click", true),
+            (" on a path or at a distance from it to run the selected text along it there  |  ", false),
+            ("Esc", true),
+            (" to go back to the last tool", false),
         ],
         "symbolSprayer" => &[
             ("Click or drag", true),
@@ -698,6 +719,16 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Esc", true),
             (" to start over", false),
         ],
+        vectorcraft_tools::addons::parallel_offset::ID => &[
+            ("Click", true),
+            (" a curve, move to a side, click again to create the offset  |  ", false),
+            ("Up/Down", true),
+            (" to change the distance (", false),
+            ("Shift", true),
+            (" for 10 steps)  |  ", false),
+            ("Esc", true),
+            (" to let go of the curve", false),
+        ],
         "hand" => &[("Drag", true), (" to pan the view", false)],
         "zoom" => &[
             ("Click", true),
@@ -811,7 +842,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 /// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
-    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT]) {
+    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT, REFLECT_AXIS_HINT]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
@@ -876,6 +907,10 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
             match text.rsplit_once('+') {
                 Some((_, key)) if !key.is_empty() => {
                     let mut pretty = crate::keymap::chord_text(text);
+                    // A click or a drag is no key, so its chord comes back as written.
+                    if pretty == text && !crate::keymap::platform().is_mac() {
+                        pretty = pretty.replace("Cmd+", "Ctrl+");
+                    }
                     if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
                         pretty.truncate(prefix_len);
                         pretty.push_str(tl!(key));
@@ -900,6 +935,7 @@ fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, 
             let hint = match tool {
                 "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
                 "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
+                "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
                 _ => tool,
             };
             hint_segments(app, hint)
@@ -914,7 +950,7 @@ pub(crate) fn hint_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<
 /// Shows the hint bar: the help icon and one line of the active tool's hint, bold segments in the strong face.
 pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let segments = bar_segments(app, ui.ctx());
-    Bar::new(tl!("Help Bar"), BarKind::Status).show(ui, |ui, _| {
+    let bar = Bar::new(tl!("Help Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("dc-help"))).size(ControlSize::Md).show(ui);
         let spans = segments
             .iter()
@@ -925,4 +961,7 @@ pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             .collect();
         Text::styled(spans).elide(Elide::End).show(ui);
     });
+    if super::bar_hide_menu(ui, &bar.output.response, tl!("Help Bar"), tl!("Hide Help Bar"), &[]) {
+        super::hide_bar(app, "window.helpBar", tl!("Help Bar hidden. You can show it again from the Window menu."));
+    }
 }

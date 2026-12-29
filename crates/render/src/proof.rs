@@ -57,13 +57,12 @@ use crate::images::{self, ImageKey};
 use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d, type_path_has_three_d};
 
 /// Whether overprinting shows: Overprint Preview, or Separations Preview (which implies it).
+/// Both prepare each placed file as they prepare the document ([`prepare`]).
 pub(crate) fn overprints(opts: &RenderOptions) -> bool {
     opts.overprint_preview || separates(opts)
 }
 
-/// Whether Separations Preview shows. It prepares each placed file as it prepares the document
-/// ([`prepare`]), so what a file overprints blends with the art below it
-/// ([`SymbolBoxes::with_darkened_files`](vectorcraft_doc::SymbolBoxes::with_darkened_files)).
+/// Whether Separations Preview shows.
 pub(crate) fn separates(opts: &RenderOptions) -> bool {
     opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
 }
@@ -921,7 +920,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
     // A proof that preserves the numbers shows darkened pixels (a shadow's) as they are drawn,
     // not the image's own inks.
     let darkened = lut.proof.separations.is_none() && key.ink.is_darkened();
-    let raw = if darkened { None } else { crate::ink::sized_key_inks(key, blob, (pm.width(), pm.height())).ok()? };
+    let raw = if darkened { None } else { crate::ink::sized_key_inks(key, blob, (pm.width(), pm.height()), &want).ok()? };
     let mut out = pm.clone();
     match raw {
         Some(inks) => {

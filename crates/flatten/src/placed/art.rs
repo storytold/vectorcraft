@@ -65,10 +65,10 @@ pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: boo
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
     let Some(m) = p.art_xf(read.frame) else { return Ok(false) };
-    // The art as read is one group, clipped to the frame by its first member unless the art's
+    // The art as read is one group, clipped to the frame by its clipping path unless the art's
     // bounds are shown.
     let clips = read.art.clips();
-    let nodes: Vec<Node> = read.art.children().into_iter().flatten().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
+    let nodes: Vec<Node> = read.art.children_over_clipping_path().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
     // Threaded frames stay apart: a thread would flow again.
     let EditableArt { mut art, renamed } = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
     d.keep_placed_reads_of(read, &renamed);

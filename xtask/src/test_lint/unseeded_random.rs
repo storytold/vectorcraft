@@ -12,16 +12,17 @@
 //! `RngSeed::Fixed`. It does not report a generator with a seed that the test writes, such as
 //! `StdRng::seed_from_u64(7)` or `TestRunner::deterministic()`, or the order of a `HashMap`.
 //!
+//! The rule reads the names in the test code itself. It does not follow an import of the code that ships
+//! into its tests: a test that calls `os_seed()` after `use getrandom::u64 as os_seed;` at the top of the
+//! file is not found.
+//!
 //! [`check`] reads the files that set the seed, on every run: `.cargo/config.toml` has to give a fixed
-//! number, and a workflow that a pull request or a push starts must not name the variable at all, in a
-//! comment either, unless the line has a reason. So the check does not have to read shell code.
+//! number, and no workflow may name the variable, in a comment either, unless the line above is a comment
+//! with a reason. So the check does not have to read shell code or what starts a workflow.
 
 use std::path::Path;
 
-use super::{
-    ALLOW, File, Hit, MAX_FILE, Rule, calls_at, cfg_requires_test, cfgs_at, in_regions, in_use, is_ident, matching, read_small, skip_ws, words,
-    workflow_code,
-};
+use super::{ALLOW, File, Hit, MAX_FILE, Rule, cfg_requires_test, cfgs_at, in_regions, is_ident, matching, read_small, skip_ws, words};
 use crate::test_seed::{VAR, fixed};
 
 /// Generators, and constructors of them, that take their seed from the system.
@@ -48,13 +49,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     });
     // With an import that only the tests have, `#[cfg(test)] use rand::rng;`.
     let in_tests = |at| in_regions(&file.regions, at) || cfgs_at(&file.cfgs, at).iter().any(|(pred, _, _)| cfg_requires_test(pred.as_bytes()));
-    let (mut found, ships): (Vec<_>, Vec<_>) = system.chain(members).partition(|&(at, _)| loaded_by_tests || in_tests(at));
-    for (at, name) in ships {
-        // The tests do not have an import under `#[cfg(not(test))]`.
-        if !cfgs_at(&file.cfgs, at).iter().any(|(pred, _, _)| !words(pred.as_bytes(), b"test", 0, pred.len()).is_empty()) {
-            found.extend(calls_of_import(m, at, &in_tests).into_iter().map(|call| (call, name.clone())));
-        }
-    }
+    let mut found: Vec<_> = system.chain(members).filter(|&(at, _)| loaded_by_tests || in_tests(at)).collect();
     found.sort();
     // One hit for `getrandom::fill` and `OsRng` on the same line.
     found.dedup_by_key(|(at, _)| file.lines.of(*at));
@@ -62,42 +57,6 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         .into_iter()
         .map(|(at, name)| file.hit(at, Rule::UnseededRandom, file.test_at(at), format!("uses `{name}`, so {VAR} does not set its random input")))
         .collect()
-}
-
-/// The calls in tests of the function whose name is at `at`, when that is in a `use` at the top level
-/// of the file: `os_seed()` for `use getrandom::u64 as os_seed;`. The code that ships may have the
-/// import, and its tests get it with `use super::*`.
-fn calls_of_import(m: &[u8], at: usize, in_tests: &dyn Fn(usize) -> bool) -> Vec<usize> {
-    // Where the `use` around a name starts. An attribute can come before it.
-    let import = |at: usize| words(m, b"use", 0, at).last().copied().filter(|&start| in_use(&m[start..], at - start));
-    let Some(start) = import(at) else { return vec![] };
-    let count = |brace: u8| m[..start].iter().filter(|&&c| c == brace).count();
-    if count(b'{') != count(b'}') {
-        return vec![];
-    }
-    let ident = |at: usize| &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
-    let mut local = ident(at);
-    let next = skip_ws(m, at + local.len());
-    if ident(next) == b"as" {
-        local = ident(skip_ws(m, next + "as".len()));
-    }
-    let follows = |at: usize, before: &str| m[..at].trim_ascii_end().ends_with(before.as_bytes());
-    // An import of the tests takes the name from elsewhere, unless it is `use super::os_seed`.
-    let imports_other = |at: usize| {
-        import(at).is_some_and(|start| {
-            let from_super = m[skip_ws(m, start + "use".len())..].starts_with(b"super::");
-            !from_super || follows(at, "as") || follows(at, "::") && !follows(at, "super::")
-        })
-    };
-    // The tests have a function, a closure or an import of their own with the name. A call with
-    // `super::` does not take that one.
-    let own = |at: usize| in_tests(at) && (follows(at, "fn") || follows(at, "let") || imports_other(at));
-    let shadowed = words(m, local, 0, m.len()).into_iter().any(own);
-    let calls = calls_at(m, 0, m.len()).into_iter().filter(|(at, name, method)| {
-        let reaches = follows(*at, "super::") || !shadowed && !follows(*at, "::");
-        name.as_bytes() == local && !method && reaches && in_tests(*at)
-    });
-    calls.map(|(at, _, _)| at).collect()
 }
 
 /// Those of `names` that the path going on at `from` names, with their places: `::rng`, or each one
@@ -118,7 +77,7 @@ fn members_at(m: &[u8], from: usize, names: &[&'static str]) -> Vec<(usize, &'st
     names.iter().filter(|name| name.as_bytes() == &m[at..at + len]).map(|&name| (at, name)).collect()
 }
 
-/// Fails when a test run of a pull request or of a push would not get the fixed seed. `files` are the
+/// Fails when a test run in a workflow could get another seed than the one of `cargo xtask`. `files` are the
 /// files of the repository.
 pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
     let mut texts = vec![];
@@ -141,13 +100,13 @@ fn problems(texts: &[(&str, String)]) -> Vec<String> {
             "{CONFIG}: `[env]` has no line `{VAR} = \"<number>\"`, so the property tests of a pull request get new random inputs on every run"
         ));
     }
-    for (path, text) in texts.iter().filter(|(path, text)| is_workflow(path) && runs_on_changes(text)) {
+    for (path, text) in texts.iter().filter(|(path, _)| is_workflow(path)) {
         let mut above = "";
         for (i, line) in text.lines().enumerate() {
             let named = !words(line.as_bytes(), VAR.as_bytes(), 0, line.len()).is_empty();
-            if named && !has_reason(line) && !(above.trim_start().starts_with('#') && has_reason(above)) {
+            if named && !is_reason(above) {
                 problems.push(format!(
-                    "{path}:{}: names {VAR}, in a workflow that a pull request or a push starts. Leave it out: {CONFIG} has the fixed seed, and `cargo xtask` gives a scheduled run a new one. If the line has to name it, write `# {ALLOW}{} <reason>` on the line above",
+                    "{path}:{}: names {VAR}. Leave it out: {CONFIG} has the fixed seed, and `cargo xtask` gives a scheduled run a new one. If the line has to name it, write `# {ALLOW}{} <reason>` on the line above",
                     i + 1,
                     Rule::UnseededRandom.id()
                 ));
@@ -158,23 +117,11 @@ fn problems(texts: &[(&str, String)]) -> Vec<String> {
     problems
 }
 
-/// Whether a line of a workflow has the comment that exempts from this rule, with a reason.
-fn has_reason(line: &str) -> bool {
-    let Some((_, rest)) = line.split_once(&format!("# {ALLOW}")) else { return false };
+/// Whether a line of a workflow is the comment that exempts the next line from this rule, with a reason.
+fn is_reason(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix(&format!("# {ALLOW}")) else { return false };
     let mut words = rest.split_whitespace();
     words.next() == Some(Rule::UnseededRandom.id()) && words.next().is_some()
-}
-
-/// Whether a pull request, a push or another workflow starts the workflow.
-fn runs_on_changes(workflow: &str) -> bool {
-    // `"on":` is the same key as `on:`.
-    workflow.lines().map(|line| workflow_code(line).trim().replace(['"', '\''], "")).any(|line| {
-        let events = ["pull_request", "pull_request_target", "push", "workflow_call", "merge_group"];
-        match line.strip_prefix("on:") {
-            Some(list) => list.split(|c: char| !c.is_ascii_lowercase() && c != '_').any(|event| events.contains(&event)),
-            None => line.trim_start_matches("- ").split(':').next().is_some_and(|key| events.contains(&key.trim())),
-        }
-    })
 }
 
 #[cfg(test)]
@@ -252,37 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn a_test_that_calls_a_function_imported_for_the_code_that_ships_is_reported() {
-        let found = |import: &str, body: &str| {
-            let src = format!("{import}\nfn key() -> u64 {{\n    os_seed()\n}}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    {body}\n}}\n");
-            hits_in("crates/x/src/key.rs", &src).into_iter().map(|h| (h.line, h.note)).collect::<Vec<_>>()
-        };
-        let test = "#[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }";
-        for (import, name) in [
-            ("use getrandom::u64 as os_seed;", "getrandom::u64"),
-            ("pub(crate) use getrandom::{fill, u64 as os_seed};", "getrandom::u64"),
-            ("use rand::thread_rng as os_seed;", "thread_rng"),
-        ] {
-            let note = format!("uses `{name}`, so PROPTEST_RNG_SEED does not set its random input");
-            assert_eq!(found(import, test), [(10, note)], "{import}");
-        }
-        let body = "#[test]\n    fn t() {\n        assert_eq!(f(super::random::<u8>()), 1);\n    }";
-        assert_eq!(found("use rand::random;", body).len(), 1, "the name of the import, with a path and a type");
-        let import = "use getrandom::u64 as os_seed;";
-        assert_eq!(found(&format!("#[cfg(unix)] {import}"), test).len(), 1, "an import with an attribute");
-        assert_eq!(found(import, &format!("use super::{{key, os_seed}};\n    {test}")).len(), 1, "the tests import it by name");
-        let own = "fn u() {\n        let os_seed = || 7;\n        assert_eq!(f(super::os_seed()), os_seed());\n    }";
-        assert_eq!(found(import, own).len(), 1, "a closure with the name does not hide the call with a path");
-        for (import, body) in [
-            (import, "use other::os_seed;\n    #[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }"),
-            (import, "use super::fake::os_seed;\n    #[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }"),
-            ("use getrandom::u64 as os_seed;", "#[test]\n    fn t() {\n        assert_eq!(key.os_seed() + other::os_seed(), 1);\n    }"),
-            ("use getrandom::u64 as os_seed;", "fn os_seed() -> u64 { 7 }\n    #[test]\n    fn t() {\n        assert_eq!(f(os_seed()), 1);\n    }"),
-            ("#[cfg(not(test))]\nuse getrandom::u64 as os_seed;", test),
-            ("fn other() {\n    use getrandom::u64 as os_seed;\n}", test),
-            ("use seeds::u64 as os_seed;", test),
-        ] {
-            assert_eq!(found(import, body), [], "{import} {body}");
+    fn the_name_of_an_import_of_the_code_that_ships_is_not_followed_into_the_tests() {
+        for own in ["", "let mut os_seed = || 7;", "fn os_seed() -> u64 { 7 }"] {
+            let src = format!(
+                "use getrandom::u64 as os_seed;\n#[cfg(test)]\nmod tests {{\nuse super::*;\n#[test]\nfn t() {{\n{own}\nassert_eq!(f(os_seed()), 1);\n}}\n}}\n"
+            );
+            assert_eq!(hits_in("crates/x/src/key.rs", &src), [], "{own}");
         }
     }
 
@@ -320,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_of_a_pull_request_must_not_name_the_seed() {
+    fn a_workflow_must_not_name_the_seed() {
         let lines = |on: &str, line: &str| {
             let workflow = format!("{on}\njobs:\n  test:\n    {line}\n");
             problems(&[(CONFIG, "[env]\nPROPTEST_RNG_SEED = \"15\"\n".to_owned()), (".github/workflows/t.yml", workflow)])
@@ -345,19 +267,20 @@ mod tests {
             "# test-lint: allow wall-clock the test needs it\n    PROPTEST_RNG_SEED: \"7\"",
             "# test-lint: allow unseeded-random the test needs it\n    A: 1\n    PROPTEST_RNG_SEED: \"7\"",
             "A: 1 # test-lint: allow unseeded-random the test needs it\n    PROPTEST_RNG_SEED: \"7\"",
+            // A marker on the line itself can be text that the shell prints.
+            "- run: echo \"# test-lint: allow unseeded-random why\"; PROPTEST_RNG_SEED=$RANDOM cargo test",
+            "- run: echo \"$PROPTEST_RNG_SEED\" # test-lint: allow unseeded-random the log shows the seed",
         ] {
-            for on in ["on:\n  pull_request:\n    paths: [a]", "on:\n  push:", "\"on\": [push, pull_request]", "on: pull_request"] {
+            for on in ["on: pull_request", "on:\n  [push, pull_request]", "on:\n  schedule:\n    - cron: \"1 2 * * *\""] {
                 let found = lines(on, line);
                 assert!(matches!(&found[..], [one] if one.starts_with(".github/workflows/t.yml:")), "{on} {line}: {found:?}");
             }
-            assert_eq!(lines("on:\n  schedule:\n    - cron: \"1 2 * * *\"", line), [""; 0], "{line}");
         }
         for line in [
             "- run: cargo test",
             "- run: OTHER_PROPTEST_RNG_SEED=random cargo test",
             "- run: PROPTEST_RNG_SEEDS=random cargo test",
             "# test-lint: allow unseeded-random the log shows the seed\n    - run: echo \"$PROPTEST_RNG_SEED\"",
-            "- run: echo \"$PROPTEST_RNG_SEED\" # test-lint: allow unseeded-random the log shows the seed",
         ] {
             assert_eq!(lines("on: pull_request", line), [""; 0], "{line}");
         }

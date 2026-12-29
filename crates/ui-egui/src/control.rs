@@ -37,8 +37,7 @@
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
-//!   without saving; `app.quit` returns `{"pending": "generateImageQuit"}` while a picture of the
-//!   Generate Image panel is being made or not private yet, and only the person quits then)
+//!   without saving)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
@@ -62,6 +61,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -156,7 +156,20 @@ fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> 
     let mut open = craft::automation::dialogs::inspect(host);
     crate::dialogs::javascript_files::show_selected(app, &mut open);
     crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    show_export_folder(&mut open);
     open
+}
+
+/// Empties the folder of an open Export for Screens in the list of open `dialogs` a reply shows when the request may not
+/// read it: the window opens on a folder the document or the last export kept.
+fn show_export_folder(dialogs: &mut Value) {
+    for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == crate::dialogs::export_for_screens::KIND) {
+        if let Some(Value::String(folder)) = dialog.pointer_mut("/fields/folder")
+            && !readable(folder.trim())
+        {
+            folder.clear();
+        }
+    }
 }
 
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
@@ -209,6 +222,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
         open.push(options);
     }
+    // Until the first frame of a document is drawn, the canvas holds the last one of another.
+    let active = app.session.active().map(|st| st.uid as usize);
+    let own_frame = app.canvas.key.as_ref().is_some_and(|key| Some(key.doc) == active);
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -225,7 +241,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
-        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
+        "contourGradientFallback": own_frame && app.canvas.contour_fallback,
+        "contourGradientReduced": own_frame && app.canvas.contour_reduced,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
@@ -1033,8 +1050,8 @@ fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::
 
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
-/// paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, the
+/// folders of the export presets and of the last Export for Screens, and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1055,6 +1072,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
         vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
+        vectorcraft_engine::cmd::prefscmds::leave_out_hidden_export_folders(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1472,83 +1490,18 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
-/// The control a `ui.find` request asks for. A control of the Generate Image panel is answered as no control.
-fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
-    #[cfg(target_arch = "wasm32")]
-    let _ = app;
+/// The control a `ui.find` request asks for.
+fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(Ok(found)) if crate::artcraft_generate::hides(app, ctx, p, &found) => err(craft::automation::access::NO_CONTROL),
         Some(r) => wrap(r),
         None => err(format!("unknown method `{method}`")),
     }
 }
 
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
-    #[cfg(not(target_arch = "wasm32"))]
-    if (method == "ui.find" || INPUT_METHODS.contains(&method))
-        && let Some(answer) = without_library(app, ctx, method, p)
-    {
-        return answer;
+    if let Err(e) = crate::menus::check_request_path(method, p) {
+        return err(e);
     }
-    dispatch_known(app, ctx, method, p)
-}
-
-/// What a request for a control of the ArtCraft Library panel asks for instead: a name, or the number of an id, that no
-/// control has.
-#[cfg(not(target_arch = "wasm32"))]
-const NO_SUCH_CONTROL: &str = "no-such-control-7d1f0c52";
-#[cfg(not(target_arch = "wasm32"))]
-const NO_SUCH_ID: u64 = 7_310_552_904_416_623_981;
-
-/// The answer to a request whose control matches one of the ArtCraft Library panel, as if the panel's were not there. A
-/// control outside the panel is reached. For no control, the request runs with [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in
-/// place of the one it names, so that it gets the error of that. `None` when no control of the panel matches.
-#[cfg(not(target_arch = "wasm32"))]
-fn without_library(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
-    use crate::artcraft_account::Reach;
-    let nested = method != "ui.find" && p.get("control").is_some_and(Value::is_object);
-    let target = if nested { &p["control"] } else { p };
-    let mut request = p.clone();
-    match crate::artcraft_account::library_reach(app, ctx, target, method == "ui.click")? {
-        Reach::Refused(error) => return Some(err(error)),
-        Reach::Outside(outside) if nested => request["control"] = outside,
-        Reach::Outside(outside) => request = outside,
-        Reach::Missing => {
-            let asked = name_no_control(if nested { &mut request["control"] } else { &mut request });
-            return Some(naming_again(dispatch_known(app, ctx, method, &request), &asked));
-        }
-    }
-    Some(dispatch_known(app, ctx, method, &request))
-}
-
-/// Puts [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in place of the control that `target` names, and gives what it named.
-#[cfg(not(target_arch = "wasm32"))]
-fn name_no_control(target: &mut Value) -> String {
-    let mut named = None;
-    for field in ["name", "label", "id"] {
-        let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
-        let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
-        let numbered = field == "id" && text.parse::<u64>().is_ok();
-        *asked = if numbered { json!(NO_SUCH_ID.to_string()) } else { json!(NO_SUCH_CONTROL) };
-        named.get_or_insert(text);
-    }
-    named.unwrap_or_default()
-}
-
-/// `reply` with `asked` in its error where [`NO_SUCH_CONTROL`], quoted or not, or [`NO_SUCH_ID`] stands.
-#[cfg(not(target_arch = "wasm32"))]
-fn naming_again(mut reply: Reply, asked: &str) -> Reply {
-    if let Reply::Done(done) = &mut reply
-        && let Some(Value::String(error)) = done.get_mut("error")
-    {
-        let named = error.replace(&format!("{NO_SUCH_CONTROL:?}"), &format!("{asked:?}")).replace(NO_SUCH_CONTROL, asked);
-        *error = named.replace(&NO_SUCH_ID.to_string(), asked);
-    }
-    reply
-}
-
-fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -1608,7 +1561,7 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => find_control(app, ctx, method, p),
+        "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
@@ -1836,10 +1789,12 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
             opts.trace_views = trace_views == Some(true);
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+            let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
             let edges = app.session.prefs.warn_type_over_artboard_edge;
-            let (img, warnings) =
-                checking_type_edges(edges, || with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts)));
+            let (img, warnings) = checking_type_edges(edges, || {
+                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+            });
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
@@ -1895,9 +1850,8 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
             }
             wrap(if wait { crate::background::in_foreground(app, |app| save_or_export(app, method, &p)) } else { save_or_export(app, method, &p) })
         }
-        // As the menu's Quit: `{"pending": "generateImageQuit"}` while a picture being made is asked
-        // about, `{"pending": "saveChanges"}` while a modified document is; otherwise null, and the
-        // host closes the window (#830).
+        // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
+        // about; otherwise null, and the host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         other => err(format!("unknown method `{other}`")),
     }

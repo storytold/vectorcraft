@@ -140,7 +140,7 @@ pub(super) fn arc_size(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Ca
             Ok(serde_json::Value::Bool(true)) => {}
             Ok(_) => break,
             Err(e) => {
-                app.ui.status = e;
+                app.status(e);
                 break;
             }
         }

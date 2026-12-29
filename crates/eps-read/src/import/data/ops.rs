@@ -209,7 +209,7 @@ impl Interp<'_> {
                 let Obj::File { stream: f, .. } = self.pop()? else { return ps_err("typecheck", "") };
                 self.materialize(&f)?;
                 let n = match &*f.borrow() {
-                    Stream::Current => self.lex.rest().len(),
+                    Stream::Current => self.lex.left(),
                     Stream::Buf { data, pos, .. } => data.len().saturating_sub(*pos),
                     Stream::Pending { .. } => 0,
                 };
@@ -310,9 +310,9 @@ impl Interp<'_> {
         self.materialize(f)?;
         let (o, immediate, scanned) = match &mut *f.borrow_mut() {
             Stream::Current => {
-                let left = self.lex.rest().len();
+                let left = self.lex.left();
                 let o = self.lex.next();
-                let scanned = if o.is_ok() { left.saturating_sub(self.lex.rest().len()) } else { left };
+                let scanned = if o.is_ok() { left.saturating_sub(self.lex.left()) } else { left };
                 (o, self.lex.immediate, scanned)
             }
             Stream::Buf { data, pos, .. } => {
@@ -338,12 +338,9 @@ impl Interp<'_> {
         self.materialize(f)?;
         Ok(match &mut *f.borrow_mut() {
             Stream::Current => {
-                let rest = self.lex.data();
-                let k = n.min(rest.len());
+                let k = n.min(self.lex.data_left());
                 self.spend_bytes(k)?;
-                let v = rest.get(..k).unwrap_or_default().to_vec();
-                self.lex.advance(k);
-                v
+                self.lex.take(k)
             }
             Stream::Buf { data, pos, .. } => {
                 let start = (*pos).min(data.len());
@@ -358,12 +355,16 @@ impl Interp<'_> {
 
     /// Run `scan` over the bytes left in file `f`, in one slice, and consume as many of them as
     /// it says it used, which count against the operation budget. A file still pending after
-    /// `materialize` has no bytes left.
-    fn scan<T>(&mut self, f: &Rc<RefCell<Stream>>, scan: impl FnOnce(&[u8]) -> (T, usize)) -> Res<T> {
+    /// `materialize` has no bytes left. `scan` can run again on more bytes ([`Lexer::read_data`]): one
+    /// that used all it got is taken to go on.
+    fn scan<T>(&mut self, f: &Rc<RefCell<Stream>>, mut scan: impl FnMut(&[u8]) -> (T, usize)) -> Res<T> {
         self.materialize(f)?;
         let (found, used) = match &mut *f.borrow_mut() {
             Stream::Current => {
-                let (found, used) = scan(self.lex.data());
+                let (found, used) = self.lex.read_data(|data| {
+                    let (found, used) = scan(data);
+                    ((found, used), Some(used))
+                });
                 self.lex.advance(used);
                 (found, used)
             }
@@ -433,9 +434,11 @@ impl Interp<'_> {
         let blank = |b: &u8| b.is_ascii_whitespace() || *b == 0;
         let blanks = match &mut *f.borrow_mut() {
             Stream::Current => {
-                let rest = self.lex.data();
-                let n = rest.iter().take_while(|b| blank(b)).count();
-                if rest.get(n) == Some(&b'>') {
+                let (n, ends) = self.lex.read_data(|rest| {
+                    let n = rest.iter().take_while(|b| blank(b)).count();
+                    ((n, rest.get(n) == Some(&b'>')), Some(n))
+                });
+                if ends {
                     self.lex.advance(n + 1);
                 }
                 n
@@ -605,7 +608,7 @@ impl Interp<'_> {
                 Stream::Buf { data, pos, .. } => data.len().saturating_sub(*pos),
                 _ => 0,
             },
-            Stream::Pending { from: None, .. } => self.lex.data().len(),
+            Stream::Pending { from: None, .. } => self.lex.data_left(),
             _ => return Ok(()),
         };
         // It reads the program's file, so a function doesn't do it for a value either.
@@ -640,7 +643,12 @@ impl Interp<'_> {
                             (out, rgb)
                         }
                         None => {
-                            let run = decode(spec, self.lex.data(), &mut cost);
+                            let run = self.lex.read_data(|raw| {
+                                cost = Cost::default();
+                                let run = decode(spec, raw, &mut cost);
+                                let end = data_end(cost.cut, run.as_ref().map(|(_, used, _)| *used));
+                                (run, end)
+                            });
                             let (out, used, rgb) = self.charge_run(cost, run)?;
                             self.lex.advance(used);
                             (out, rgb)
@@ -707,7 +715,7 @@ impl Interp<'_> {
             Stream::Pending { chain, from } => (chain.clone(), from.clone()),
             // The data unfiltered: its `n` bytes are read past, as reading them would.
             Stream::Current => {
-                let k = n.min(self.lex.data().len());
+                let k = n.min(self.lex.data_left());
                 self.lex.advance(k);
                 return;
             }
@@ -721,10 +729,10 @@ impl Interp<'_> {
         *f.borrow_mut() = Stream::Pending { chain: head, from: from.clone() };
         // How much of the file the filters are over is left.
         let left = |me: &mut Self| match &from {
-            None => Some(me.lex.data().len()),
+            None => Some(me.lex.data_left()),
             Some(r) => match &*r.borrow() {
                 Stream::Buf { data, pos, .. } => Some(data.len().saturating_sub(*pos)),
-                Stream::Current => Some(me.lex.data().len()),
+                Stream::Current => Some(me.lex.data_left()),
                 Stream::Pending { .. } => None,
             },
         };
@@ -745,12 +753,17 @@ impl Interp<'_> {
             // again and again (a reusable stream reset in a loop) runs out of the budget after a
             // few passes instead of being decoded in full on every pass.
             let most = usize::try_from(self.ops_left().saturating_mul(MEASURED_PER_OP as u64)).unwrap_or(usize::MAX);
-            let (used, decoded) = match &from {
+            let (used, decoded, _) = match &from {
                 Some(r) => match &*r.borrow() {
                     Stream::Buf { data, pos, .. } => encoded_len(first, data.get(*pos..).unwrap_or_default(), most),
-                    _ => (None, 0),
+                    _ => (None, 0, false),
                 },
-                None => encoded_len(first, self.lex.data(), most),
+                None => self.lex.read_data(|raw| {
+                    let measured = encoded_len(first, raw, most);
+                    let (used, _, cut) = measured;
+                    let end = if cut { None } else { Some(used.unwrap_or(0)) };
+                    (measured, end)
+                }),
             };
             #[cfg(test)]
             MEASURED.set(MEASURED.get().saturating_add(decoded as u64));
@@ -803,31 +816,14 @@ impl Interp<'_> {
                 _ => Some(vec![]),
             }
         };
-        let (mut rows, mut seen) = (Vec::with_capacity(kept), 0usize);
-        // Past the image's data and as much again the data is not an image's: it stops there.
-        let most = row.saturating_mul(s.h).saturating_add(max_data());
-        let mut sink = |mut chunk: &[u8]| -> Res {
-            while !chunk.is_empty() {
-                let (r, off) = (seen / row.max(1), seen % row.max(1));
-                let take = (row - off).min(chunk.len());
-                if r < s.h && picked(r / step, step, s.h) == r {
-                    rows.extend_from_slice(chunk.get(..take).unwrap_or_default());
-                }
-                seen += take;
-                chunk = chunk.get(take..).unwrap_or_default();
-            }
-            if seen > most {
-                return Err(PsError::Limit("decoded data is too large"));
-            }
-            Ok(())
-        };
+        let mut rows = PickedRows { kept: Vec::with_capacity(kept), seen: 0, row, step, h: s.h };
         let used = match &compressed {
-            Some(data) => decode_into(last, data, &mut sink),
+            Some(data) => decode_into(last, data, &mut |chunk| rows.add(chunk)),
             None => match &from {
                 Some(r) => {
                     let b = r.borrow();
                     let Stream::Buf { data, pos, .. } = &*b else { return io("filter") };
-                    let used = decode_into(last, data.get(*pos..).unwrap_or_default(), &mut sink);
+                    let used = decode_into(last, data.get(*pos..).unwrap_or_default(), &mut |chunk| rows.add(chunk));
                     drop(b);
                     if let (Some(Ok(n)), Stream::Buf { pos, .. }) = (&used, &mut *r.borrow_mut()) {
                         *pos = pos.saturating_add(*n);
@@ -835,7 +831,12 @@ impl Interp<'_> {
                     used
                 }
                 None => {
-                    let used = decode_into(last, self.lex.data(), &mut sink);
+                    let used = self.lex.read_data(|raw| {
+                        rows.start_again();
+                        let used = decode_into(last, raw, &mut |chunk| rows.add(chunk));
+                        let end = used.as_ref().map_or(Some(0), |used| data_end(false, used.as_ref().copied()));
+                        (used, end)
+                    });
                     if let Some(Ok(n)) = &used {
                         self.lex.advance(*n);
                     }
@@ -843,14 +844,13 @@ impl Interp<'_> {
                 }
             },
         };
-        drop(sink);
         let Some(used) = used else { return Ok(None) };
         // What was decoded is charged whether or not the data decoded to its end.
-        self.spend_bytes(seen)?;
+        self.spend_bytes(rows.seen)?;
         used?;
         *f.borrow_mut() = Stream::Buf { data: vec![], pos: 0, rgb: None };
-        self.pad(&mut rows, kept);
-        Ok(Some(rows))
+        self.pad(&mut rows.kept, kept);
+        Ok(Some(rows.kept))
     }
 
     /// Leave out image `s` (too large to read), skipping its data: `None`, the image it gives.
@@ -983,7 +983,11 @@ impl Interp<'_> {
                 (part, scanned)
             }
             _ => {
-                let (part, scanned) = split(self.lex.data());
+                let (part, scanned) = self.lex.read_data(|rest| {
+                    let (part, scanned) = split(rest);
+                    let end = part.is_some().then_some(scanned);
+                    ((part, scanned), end)
+                });
                 if part.is_some() {
                     self.lex.advance(scanned);
                 }
@@ -1814,6 +1818,56 @@ fn alpha_of(rgba: &[u8]) -> Vec<u8> {
 fn gray_png(w: u32, h: u32, gray: Vec<u8>) -> Option<Vec<u8>> {
     let raw = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, gray).ok()?;
     crate::import::png(&raw)
+}
+
+/// Where the data that a filter read ends ([`Lexer::read_data`]), `run` being the bytes it used. `cut`:
+/// the data ended with its source ([`Cost::cut`]). An error in data that didn't is damage in it, which
+/// stays whatever follows.
+fn data_end(cut: bool, run: Result<usize, &PsError>) -> Option<usize> {
+    match run {
+        Err(PsError::Limit(_)) => Some(0),
+        _ if cut => None,
+        Ok(used) => Some(used),
+        Err(_) => Some(0),
+    }
+}
+
+/// The rows of an image that a reduced copy of it keeps, from its data as it is decoded.
+struct PickedRows {
+    kept: Vec<u8>,
+    /// The bytes decoded.
+    seen: usize,
+    /// The bytes of a row.
+    row: usize,
+    step: usize,
+    /// The image's rows.
+    h: usize,
+}
+
+impl PickedRows {
+    /// Drops the rows, to take the data from its start.
+    fn start_again(&mut self) {
+        self.kept.clear();
+        self.seen = 0;
+    }
+
+    /// Takes the next decoded bytes.
+    fn add(&mut self, mut chunk: &[u8]) -> Res {
+        while !chunk.is_empty() {
+            let (r, off) = (self.seen / self.row.max(1), self.seen % self.row.max(1));
+            let take = (self.row - off).min(chunk.len());
+            if r < self.h && picked(r / self.step, self.step, self.h) == r {
+                self.kept.extend_from_slice(chunk.get(..take).unwrap_or_default());
+            }
+            self.seen += take;
+            chunk = chunk.get(take..).unwrap_or_default();
+        }
+        // Past the image's data and as much again the data is not an image's: it stops there.
+        if self.seen > self.row.saturating_mul(self.h).saturating_add(max_data()) {
+            return Err(PsError::Limit("decoded data is too large"));
+        }
+        Ok(())
+    }
 }
 
 /// The sample (or row) of `len` a reduced image reads as its `i`th at `step`: the middle one of

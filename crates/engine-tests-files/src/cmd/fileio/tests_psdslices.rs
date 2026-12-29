@@ -6,6 +6,7 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_doc::source::{SourceError, with_free};
 use vectorcraft_doc::{SliceKind, SliceOptions};
 
 use crate::Session;
@@ -289,21 +290,39 @@ fn a_version_6_record_whose_id_is_16_is_a_slice_not_a_descriptor() {
 }
 
 #[test]
-fn version_6_descriptors_share_one_budget_of_values() {
+fn the_values_of_descriptors_are_limited_for_each_slice() {
+    let trailing = |values: i32| {
+        let list = D::List((0..values).map(D::Long).collect());
+        [16u32.to_be_bytes().to_vec(), descriptor(&[("many", list)])].concat()
+    };
     // Each record's descriptor holds 2,501 values, well under the 200,000 one descriptor may hold;
     // 100 of them hold 250,100 together.
-    let list = D::List((0..2_500).map(D::Long).collect());
-    let trailing = [16u32.to_be_bytes().to_vec(), descriptor(&[("many", list)])].concat();
     let records: Vec<S> = (0..100).map(|_| user("a", [0, 0, 5, 5])).collect();
-    // Alone, one such descriptor is read past.
-    let (s, r) = open(&with_resource(&psd(false), 1050, &v6(&records[..1], &trailing)), json!({}));
+    let (s, r) = open(&with_resource(&psd(false), 1050, &v6(&records, &trailing(2_500))), json!({}));
     assert!(warnings(&r).is_empty(), "{r}");
-    assert_eq!(slices(&s).len(), 1);
-    // Together they are refused, and the file opens without slices.
-    let (s, r) = open(&with_resource(&psd(false), 1050, &v6(&records, &trailing)), json!({}));
+    assert_eq!(slices(&s).len(), 100);
+    // The list and its items are 200,001 values: the file opens without slices.
+    let (s, r) = open(&with_resource(&psd(false), 1050, &v6(&records[..1], &trailing(200_000))), json!({}));
     let w = warnings(&r);
     assert!(w.iter().any(|w| w.starts_with("the slices can't be read (") && w.contains("too many values")), "{w:?}");
     assert!(slices(&s).is_empty());
+}
+
+#[test]
+fn a_file_has_more_slices_than_one_chunk_when_there_is_memory_for_them() {
+    let records: Vec<S> = (0..10_001).map(|_| user("a", [0, 0, 5, 5])).collect();
+    let listed = (0..10_001).map(|_| D::Obj(vec![("bounds", bounds(0, 0, 5, 5))])).collect();
+    for data in [v6(&records, &[]), v7(7, listed)] {
+        let file = with_resource(&psd(false), 1050, &data);
+        let (s, r) = with_free(Some(1 << 40), None, || open(&file, json!({})));
+        assert!(warnings(&r).is_empty(), "{r}");
+        assert_eq!(slices(&s).len(), 10_001);
+        let (s, r) = with_free(Some(0), None, || open(&file, json!({})));
+        let w = warnings(&r);
+        let memory = SourceError::Memory.to_string();
+        assert!(w.iter().any(|w| w.starts_with("the slices can't be read (") && w.contains(&memory)), "{w:?}");
+        assert!(slices(&s).is_empty());
+    }
 }
 
 #[test]
@@ -372,10 +391,8 @@ fn slices_that_cant_be_read_warn_and_the_file_still_opens() {
         ([9u32.to_be_bytes().to_vec(), good[4..].to_vec()].concat(), "version 9"),
         (bad_descriptor, "version other than 16"),
         // The count follows the version, the bounds and the group's name.
-        ([&good[..34], &u32::MAX.to_be_bytes()[..], &good[38..]].concat(), "more than the 10000 read"),
+        ([&good[..34], &u32::MAX.to_be_bytes()[..], &good[38..]].concat(), "cut short"),
         (v7(8, vec![D::Long(3)]), "other than a slice"),
-        // A descriptor's list of more slices than are read, refused before any is looked at.
-        (v7(7, (0..10_001).map(|_| D::Long(0)).collect()), "more than the 10000 read"),
         // Objects, and lists, nested one level deeper than are read.
         (deep(17, |d| D::Obj(vec![("in", d)])), "nests too deep"),
         (deep(17, |d| D::List(vec![d])), "nests too deep"),

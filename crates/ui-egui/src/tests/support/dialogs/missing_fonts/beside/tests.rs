@@ -31,8 +31,12 @@ fn with_jobs(app: &mut VectorcraftApp, jobs: Arc<dyn Jobs>) {
 }
 
 /// An app with a document open whose type is set in `families` (13-byte names), and a Fonts folder
-/// next to it with the fonts of `there`. With `on`, the preference is on.
+/// next to it with the fonts of `there`. With `on`, the preference is on. The clock of the thread's
+/// font searches stands still, so a busy machine doesn't cut them short.
 fn opened(tag: &str, families: &[&str], there: &[&str], on: bool) -> (Folder, VectorcraftApp, PathBuf) {
+    use vectorcraft_engine::cmd::documentfonts::{SearchClock, set_search_clock};
+
+    set_search_clock(SearchClock::Fixed(std::time::Duration::ZERO));
     let root = Folder::adopt(real_path(vectorcraft_testkit::temp_dir(&format!("beside-{tag}"))).unwrap());
     std::fs::create_dir_all(root.join("Fonts")).unwrap();
     for family in there {

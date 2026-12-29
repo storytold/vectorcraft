@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
-use super::edit::{roots_in_paint_order, selected_roots};
+use super::edit::{editable_roots, not_editable, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
 
 /// The id of the Objects on Path tool.
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attach",
             ["Object", "Objects on Path"],
             None,
-            "{path?: id of the path to attach to (without it: choose the Objects on Path tool, whose click on a path attaches the selection to it), ids?: the objects to attach (default: the selection; the path is left out of it), pivot?: 0-8 (the reference point of each object that attaches to the path, row by row from the top left; default: the Objects on Path tool's Pivot, 4, the center, until its options change it), rotate?: degrees counter-clockwise from upright on the path (default: the tool's Rotate, 0 until its options change it)} put the objects and the path in an Objects on Path group: the path at the bottom, the objects spread evenly along it from its first anchor (the last one at the end of an open path) in their order on the canvas, column by column from left to right and top to bottom in each column, each turned to follow the path; editing the path moves them → {id}",
+            "{path?: id of the path to attach to (without it: choose the Objects on Path tool, whose click on a path attaches the selection to it), ids?: the objects to attach (default: the selection; the path is left out of it), pivot?: 0-8 (the reference point of each object that attaches to the path, row by row from the top left; default: the Objects on Path tool's Pivot, 4, the center, until its options change it), rotate?: degrees counter-clockwise from upright on the path (default: the tool's Rotate, 0 until its options change it)} put the objects and the path in an Objects on Path group: the path at the bottom, the objects spread evenly along it from its first anchor (the last one at the end of an open path) in their order on the canvas, column by column from left to right and top to bottom in each column, each turned to follow the path; editing the path moves them; a path, or an object in `ids`, that is hidden, locked or on a locked artboard is refused → {id}",
             has_selection,
             attach
         ),
@@ -243,7 +243,7 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let tool_rotate = saved.get("rotate").and_then(Value::as_f64).filter(|r| r.is_finite()).map_or(0.0, |r| r.clamp(-360.0, 360.0));
     let (pivot, rotate) = pivot_rotate(p, C, tool_pivot, tool_rotate)?;
     let roots = match p.get("ids") {
-        Some(_) => roots_in_paint_order(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
+        Some(_) => editable_roots(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?, C)?,
         None => selected_roots(s)?,
     };
     let ids: Vec<NodeId> = roots.into_iter().filter(|id| *id != path).collect();
@@ -251,6 +251,9 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &s.doc()?.doc;
         if let Some(why) = path_refused(d, path) {
             return Err(bad(C, why));
+        }
+        if !d.is_editable(path) {
+            return Err(not_editable(C, path));
         }
         if ids.is_empty() {
             return Err(bad(C, "select the objects to attach to the path"));
@@ -453,7 +456,8 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// After an edit: put the objects of every Objects on Path group that changed back on its path
 /// ([`place`]), inner groups first. Only the parts of the tree that the edit changed are searched.
-/// Returns the groups that placing changed.
+/// Returns the groups that placing changed. Text that follows a path goes back along it after
+/// that ([`super::fitted_text::refresh`]).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
     let mut groups = vec![];
     changed_groups(&before.layers, &doc.layers, &mut groups);
@@ -464,6 +468,7 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
             placed.push(*id);
         }
     }
+    super::fitted_text::refresh(before, doc);
     placed
 }
 

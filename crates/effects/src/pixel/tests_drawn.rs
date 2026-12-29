@@ -391,6 +391,8 @@ fn a_soft_edge_throws_no_false_color_into_the_object() {
 /// Zoomed in on a narrow object, a blur is far wider than the raster.
 #[test]
 fn a_blur_wider_than_the_raster_softens_it_alike_without_padding() {
+    assert_eq!(drawn::padding([2175, 2175, 2176], 8), None);
+    assert_eq!(drawn::padding([2, 3, 3], 8), Some(8));
     for len in [1, 2, 8, 41] {
         let rows: Vec<f32> = (0..3 * len).map(|i| ((i * i * 37 + i * 11) % 256) as f32).collect();
         for boxes in [[0, 0, 1], [1, 2, 2], [5, 5, 6], [40, 41, 41], [2175, 2175, 2176]] {
@@ -571,6 +573,30 @@ fn drawn_filters_survive_odd_spaces() {
     }
 }
 
+/// In pixels wider than its glow, Neon Glow reads a clear pixel beside the art, which takes the color
+/// of the faint one beside it, which takes that of the next: three pixels, and it says so.
+#[test]
+fn neon_glow_counts_the_pixels_that_clear_and_faint_ones_take_their_color_from() {
+    let (w, h, px) = (12, 6, 12.0);
+    let f = fx("artistic.neonGlow", json!({"glowSize": 0, "glowBrightness": 50}));
+    // The blue of the glow in the first white pixel, with black up to column `black` at the left.
+    let glow = |black: usize| {
+        let mut d = image(w, h, |x, _| match x {
+            _ if x < black => grey(0),
+            4 => [8; 4],
+            5 => [0; 4],
+            _ => grey(255),
+        });
+        f.apply(&mut d, w, h, &PixelSpace { to_doc: Affine::scale(px), px, ..space(w, h) });
+        at(&d, w, 6, 3)[2]
+    };
+    let (three_away, four_away) = (glow(4), glow(3));
+    assert!(three_away > four_away + 100, "{three_away} beside black art and {four_away} without");
+    assert!(four_away.abs_diff(glow(0)) <= 1, "the art four pixels away does not count");
+    let reads = crate::RasterFx::Pixel(f.clone()).reads_on(Rect::new(0.0, 0.0, 144.0, 72.0), crate::PixelGrid { px, line: 1.0 });
+    assert!(reads >= 3.0 * px, "{reads} pt around a pixel {px} pt wide");
+}
+
 /// A part of a picture with the margin [`PixelFx::reach`] asks for draws as it does in the whole.
 #[test]
 fn drawn_filters_read_no_farther_than_their_reach() {
@@ -630,8 +656,48 @@ fn drawn_filters_read_no_farther_than_their_reach() {
     }
 }
 
+/// Art that lies as many pixels away as a filter's steps cross counts, and the distance that the
+/// filter says it reads holds it. Art past that distance doesn't count.
+#[test]
+fn drawn_filters_count_art_within_the_distance_they_read_and_none_past_it() {
+    let (w, h, middle) = (81, 9, 40);
+    let light = |_: usize| grey(220);
+    let dark = |_: usize| grey(60);
+    // Light but for a column five pixels to the left.
+    let line = |x: usize| grey(if x + 5 == middle { 40 } else { 220 });
+    type Art<'a> = &'a dyn Fn(usize) -> [u8; 4];
+    let cases: [(&str, Value, f64, usize, Art, u8); 4] = [
+        // A fold beside the pixel, along the edge past it.
+        ("artistic.plasticWrap", json!({"highlightStrength": 20, "detail": 15, "smoothness": 1}), 4.0, 2, &dark, 255),
+        // The neighbor that sharpens the pixel, in the band along the edge past it.
+        ("artistic.coloredPencil", json!({"strokePressure": 15}), 8.0, 2, &dark, 255),
+        // The stroke that comes from two pixels away.
+        ("artistic.roughPastels", json!({"relief": 0}), 12.0, 2, &light, 40),
+        // The brush and the window of the plain tone, both rounded up to whole pixels.
+        ("artistic.underpainting", json!({"brushSize": 11.2, "relief": 0}), 4.28, 6, &line, 40),
+    ];
+    for (id, params, px, steps, art, other) in cases {
+        let f = fx(id, params);
+        let (center, size) = (Point::new(40.5 * px, 4.5 * px), craft_geom::Vec2::new(81.0 * px, 9.0 * px));
+        let place = PixelSpace { px, to_doc: Affine::scale(px), center, size, ..space(w, h) };
+        // The pixel in the middle, with other art from `away` pixels to the left of it on.
+        let drawn = |away: usize| {
+            let mut out = image(w, h, |x, _| if x + away <= middle { grey(other) } else { art(x) });
+            f.apply(&mut out, w, h, &place);
+            at(&out, w, middle, h / 2)
+        };
+        let reads = crate::RasterFx::Pixel(f.clone()).reads_on(Rect::new(0.0, 0.0, 81.0 * px, 9.0 * px), crate::PixelGrid { px, line: 1.0 });
+        let far = (reads / px).floor() as usize;
+        assert!((steps..middle).contains(&far), "{id} says it reads {far} pixels, and it reads {steps}");
+        let (none, inside) = (drawn(w), drawn(steps));
+        assert!(!alike(none, inside, 1), "{id}: art {steps} pixels away leaves {none:?} as it is");
+        assert_eq!(drawn(far + 1), none, "{id}: art {} pixels away", far + 1);
+        assert!(f.steps().iter().sum::<f64>() <= f.reach(1.0).unwrap() + 1e-9, "{id}");
+    }
+}
+
 /// So does a part whose pixels are wider than all that Plastic Wrap measures in points: its reach
-/// alone is less than one of them, and it looks across two.
+/// alone is less than one of them, and it looks across a pixel for each of its steps.
 #[test]
 fn plastic_wrap_looks_across_coarse_pixels() {
     let px = 30.0;
@@ -649,7 +715,10 @@ fn plastic_wrap_looks_across_coarse_pixels() {
         f.apply(&mut out, w, h, &PixelSpace { px, to_doc, center, size, ..space(100, 80) });
         out
     };
-    let far = (f.reach(1.0).unwrap() / px + f.pixels_around()).ceil() as usize;
+    let bounds = Rect::new(0.0, 0.0, 100.0 * px, 80.0 * px);
+    let reads = crate::RasterFx::Pixel(f.clone()).reads_on(bounds, crate::PixelGrid { px, line: 1.0 });
+    let far = (reads / px).floor() as usize;
+    assert_eq!(far, 4, "{reads} pt around a pixel {px} pt wide");
     let (whole, part) = (draw(0, 0, 100, 80), draw(40 - far, 30 - far, 20 + 2 * far, 20 + 2 * far));
     for y in 0..20 {
         for x in 0..20 {

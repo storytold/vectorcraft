@@ -252,6 +252,168 @@ fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
     }
 }
 
+/// The document in the file that each command writes in the format `row` for a part of the document: the
+/// selection, the layer `layer` or the asset `asset`. It is the file itself or its editing copy.
+fn documents_of_a_part(s: &mut Session, row: &Value, layer: u64, asset: u64) -> Vec<(&'static str, vectorcraft_doc::Document)> {
+    let mut whole = row.clone();
+    whole["selectedOnly"] = json!(true);
+    let screens = |choice: Value| {
+        let mut p = choice;
+        p["formats"] = json!([row]);
+        p
+    };
+    let runs = [
+        ("Export Selection", "document.exportSelection", row.clone()),
+        ("Selected Only", "document.export", whole),
+        ("Export for Screens", "document.exportForScreens", screens(json!({"selection": "one"}))),
+        ("Export for Screens by object", "document.exportForScreens", screens(json!({"selection": "each"}))),
+        ("Export for Screens by layer", "document.exportForScreens", screens(json!({"layers": [layer]}))),
+        ("Asset Export", "assets.export", screens(json!({"assets": [asset]}))),
+    ];
+    runs.into_iter()
+        .map(|(name, command, p)| {
+            let r = run(s, command, p);
+            let bytes = b64(r.get("files").map_or(&r, |files| &files[0]));
+            let native = match row["format"].as_str() {
+                Some("pdf") => vectorcraft_pdf::editing(&bytes).unwrap().data,
+                Some("svg") => {
+                    let copy = vectorcraft_svg::editing(std::str::from_utf8(&bytes).unwrap()).unwrap();
+                    vectorcraft_format::base64_decode(&copy.data).unwrap()
+                }
+                _ => bytes,
+            };
+            (name, vectorcraft_format::load(&native).unwrap())
+        })
+        .collect()
+}
+
+/// A resource or record of each kind that no exported object uses is in none of the files, and Copy
+/// leaves it out too.
+#[test]
+fn every_export_of_a_part_leaves_out_what_only_the_rest_uses() {
+    const UNUSED: &[&str] = &[
+        "Unused symbol",
+        "Unused swatch",
+        "Unused pattern",
+        "Unused brush",
+        "Unused style",
+        "Unused graph design",
+        "Unused variable",
+        "Unused data set",
+        "Unused selection",
+    ];
+    let left = |d: &vectorcraft_doc::Document| -> Vec<&'static str> {
+        let saved = serde_json::to_string(d).unwrap();
+        UNUSED.iter().copied().filter(|name| saved.contains(name)).collect()
+    };
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let art = dot(&mut s, (20.0, 20.0));
+    let part = id(&run(&mut s, "symbol.new", json!({"name": "Dot", "ids": [art]})));
+    run(&mut s, "layer.new", json!({"name": "Other layer"}));
+    let other = vectorcraft_doc::NodeId(dot(&mut s, (60.0, 20.0)));
+    let asset = run(&mut s, "assets.add", json!({"ids": [part]}))["assets"][0].as_u64().unwrap();
+
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = d.symbols[0].art.clone();
+    let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Unused symbol".into(), art: art.clone(), dynamic: false });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Unused pattern", vec![art.clone()]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Unused graph design".into(), art });
+    d.swatches.push(vectorcraft_color::Swatch { name: "Unused swatch".into(), paint, global: true, spot: false });
+    let mut brushes = vectorcraft_brush::library(d);
+    brushes.push(vectorcraft_brush::Brush { name: "Unused brush".into(), ..brushes[0].clone() });
+    vectorcraft_brush::store(d, &brushes);
+    let linked = vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::BLACK, swatch: Some("Unused swatch".into()), tint: 1.0 };
+    let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Unused pattern"), linked, 1.0);
+    look.stroke_mut().unwrap().brush = Some("Unused brush".into());
+    d.graphic_styles.push(vectorcraft_doc::GraphicStyle { id: 77, ..vectorcraft_doc::GraphicStyle::new("Unused style", look.clone()) });
+    // The other object uses the swatch, the pattern, the brush and the style, and an instance beside it
+    // uses the symbol.
+    let object = d.node_mut(other).unwrap();
+    object.appearance = look.into();
+    object.extras_mut().graphic_style = Some(77);
+    let symbol = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Unused symbol".into(), xf: craft_geom::Affine::IDENTITY };
+    let instance = vectorcraft_doc::Node::new(d.alloc_id(), symbol);
+    let other_layer = d.layer_containing(other);
+    d.insert(other_layer, 0, instance).unwrap();
+    d.saved_selections.push(vectorcraft_doc::SavedSelection { name: "Unused selection".into(), objects: vec![other] });
+    let variable = "Unused variable".to_string();
+    d.variables.variables.push(vectorcraft_doc::Variable { name: variable.clone(), kind: vectorcraft_doc::VariableKind::Visibility });
+    d.variables.bindings.insert(other, [variable.clone()].into());
+    let values = [(variable, vectorcraft_doc::DataValue::Visible(true))].into();
+    d.variables.datasets.push(vectorcraft_doc::DataSet { name: "Unused data set".into(), values });
+    assert_eq!(left(d), UNUSED, "the open document has all of them");
+
+    run(&mut s, "select.set", json!({"ids": [part]}));
+    let editing = |format: &str| json!({"format": format, "preserveEditing": true});
+    for row in [json!({"format": "vectorcraft"}), editing("pdf"), editing("svg")] {
+        for (command, written) in documents_of_a_part(&mut s, &row, layer, asset) {
+            assert_eq!(left(&written), [""; 0], "{command}, {row}");
+            assert_eq!(written.symbols.iter().map(|symbol| symbol.name.as_str()).collect::<Vec<_>>(), ["Dot"], "{command}, {row}");
+        }
+    }
+    run(&mut s, "edit.copy", json!({}));
+    let copied = s.clipboard.to_document();
+    assert_eq!(left(&copied), [""; 0], "Copy");
+    assert_eq!(copied.symbols.len(), 1, "Copy takes the symbol of the selected instance");
+}
+
+/// A native file or the editing copy of a PDF keeps the symbols the exported objects use.
+#[test]
+fn a_file_of_some_objects_holds_only_the_symbols_they_use() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let art = dot(&mut s, (20.0, 20.0));
+    let placed = id(&run(&mut s, "symbol.new", json!({"name": "Dot", "ids": [art]})));
+    // Card shows Dot inside it.
+    let card = id(&run(&mut s, "symbol.new", json!({"name": "Card", "ids": [placed]})));
+    let other_layer = id(&run(&mut s, "layer.new", json!({"name": "Other layer"})));
+    let art = dot(&mut s, (20.0, 20.0));
+    let other = id(&run(&mut s, "symbol.new", json!({"name": "Other", "ids": [art]})));
+    assert_eq!(s.doc().unwrap().doc.layer_containing(vectorcraft_doc::NodeId(other)).map(|id| id.0), Some(other_layer));
+    let asset = run(&mut s, "assets.add", json!({"ids": [card]}))["assets"][0].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [card]}));
+    let before = s.doc().unwrap().doc.clone();
+    for row in [json!({"format": "vectorcraft"}), json!({"format": "pdf", "preserveEditing": true})] {
+        for (command, written) in documents_of_a_part(&mut s, &row, layer, asset) {
+            let mut symbols: Vec<&str> = written.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, ["Card", "Dot"], "{command}, {row}");
+        }
+    }
+    // Each object's file has the symbols of that object.
+    run(&mut s, "select.set", json!({"ids": [card, other]}));
+    let r = run(&mut s, "document.exportForScreens", json!({"selection": "each", "formats": [{"format": "vectorcraft"}]}));
+    let mut each: Vec<Vec<String>> = vec![];
+    for file in r["files"].as_array().unwrap() {
+        let mut symbols: Vec<String> = vectorcraft_format::load(&b64(file)).unwrap().symbols.into_iter().map(|symbol| symbol.name).collect();
+        symbols.sort_unstable();
+        each.push(symbols);
+    }
+    each.sort_unstable();
+    assert_eq!(each, [vec!["Card", "Dot"], vec!["Other"]]);
+    assert_eq!(s.doc().unwrap().doc.symbols, before.symbols, "the open document keeps its symbols");
+}
+
+#[test]
+fn export_selection_keeps_slices_that_meet_the_crop() {
+    let mut s = session();
+    let art = dot(&mut s, (20.0, 20.0));
+    let overlap = id(&run(&mut s, "object.slice.create", json!({"x": 25, "y": 25, "width": 10, "height": 10})));
+    let outside = id(&run(&mut s, "object.slice.create", json!({"x": 40, "y": 40, "width": 10, "height": 10})));
+    run(&mut s, "select.set", json!({"ids": [art]}));
+
+    let slices = |file: &Value| {
+        let written = vectorcraft_format::load(&b64(file)).unwrap();
+        written.slices.iter().map(|slice| slice.id.0).collect::<Vec<_>>()
+    };
+    let cropped = run(&mut s, "document.exportSelection", json!({"format": "vectorcraft"}));
+    assert_eq!(slices(&cropped), [overlap]);
+    let selected = run(&mut s, "document.export", json!({"format": "vectorcraft", "selectedOnly": true}));
+    assert_eq!(slices(&selected), [overlap, outside]);
+}
+
 /// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also
 /// when the clip group itself is selected; HP-GL cuts it.
 #[test]
@@ -320,7 +482,7 @@ fn a_text_export_writes_selected_type_that_its_clip_hides() {
 fn a_selected_clipping_path_and_a_blend_object_export_on_their_own() {
     let mut s = session();
     let (square, group) = clipped(&mut s);
-    let circle = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[0].id.0;
+    let circle = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().clipping_path().unwrap().id.0;
     assert_ne!(circle, square);
     // The clipping path alone: the clip group's other art stays out.
     run(&mut s, "select.set", json!({"ids": [circle]}));
@@ -533,13 +695,13 @@ fn a_text_export_of_the_selection_leaves_out_a_type_clipping_path() {
     let inner = id(&run(&mut s, "text.create", json!({"x": 100, "y": 110, "text": "Inner"})));
     let clip = id(&run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Clip"})));
     run(&mut s, "object.clippingMask.make", json!({"ids": [clip, inner]}));
-    let mut first = None;
+    let mut clipping = None;
     s.doc().unwrap().doc.layers[0].walk(&mut |n| {
         if matches!(n.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. }) {
-            first = n.children().and_then(|c| c.first()).map(|c| c.id.0);
+            clipping = n.clipping_path().map(|c| c.id.0);
         }
     });
-    assert_eq!(first, Some(clip), "the type is the clipping path");
+    assert_eq!(clipping, Some(clip), "the type is the clipping path");
     run(&mut s, "select.set", json!({"ids": [inner]}));
     let txt = b64(&run(&mut s, "document.export", json!({"format": "txt", "selectionOnly": true})));
     assert_eq!(String::from_utf8(txt).unwrap(), "Inner\n");

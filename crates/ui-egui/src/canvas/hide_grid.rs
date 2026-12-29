@@ -55,7 +55,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, w
                 ui.ctx().memory_mut(|m| m.request_focus(canvas));
                 announce(ui.ctx(), tl!("Perspective grid hidden."), Politeness::Polite);
             }
-            Err(e) => app.ui.status = e,
+            Err(e) => app.status(e),
         }
     } else if response.has_focus() {
         let c = Env::of(ui).tokens.tokens().color.line.focus;

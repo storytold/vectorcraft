@@ -11,10 +11,11 @@ use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 use craft_geom::{Point, Vec2};
 
+use super::brushstrokes::MARGIN;
 use super::patches::{Canvas, FAINT};
 use super::pixelate::{Place, value_noise};
 use super::texture::{Light, Texture, premultiply};
-use super::{Channels, PixelSpace, box_plane, gauss_boxes, transpose};
+use super::{Channels, Gauss, PixelSpace, box_plane, near_plane, transpose};
 
 const SALT_PENCIL: u64 = 304;
 const SALT_THREAD: u64 = 200;
@@ -28,6 +29,9 @@ const PICKS: isize = 5;
 
 /// How far (points, as a softness) Colored Pencil compares a color with those around it.
 const SURROUNDINGS: f64 = 7.0;
+
+/// How softly (points) Colored Pencil takes the tones whose edges it draws along.
+const BESIDE_SOFT: f64 = 0.5;
 
 /// How far (points) the ends of the pencil strokes along an edge run out, each way.
 const STROKE_END: f64 = 1.8;
@@ -196,23 +200,20 @@ impl Art {
         (0..self.w * self.h).map(|k| f(k % self.w, k / self.w, k)).collect()
     }
 
-    /// `plane` softened by a Gaussian of `sigma` document units (three box passes per axis).
+    /// `plane` softened by a Gaussian of `sigma` document units ([`softened`]).
     fn soft(&self, plane: &[f32], sigma: f64) -> Plane {
-        self.boxed(plane, gauss_boxes(self.pixels(sigma)))
+        softened(plane, self.w, self.h, self.pixels(sigma))
     }
 
     /// [`Self::soft`] over the pixels that `px` covers: nothing passes from one part of the object to
     /// another across a gap, however narrow. The other pixels keep their values.
     fn soft_apart(&self, px: &[[u8; 4]], plane: &[f32], sigma: f64) -> Plane {
-        let boxes = gauss_boxes(self.pixels(sigma));
         let mut out = plane.to_vec();
-        if boxes == [0; 3] {
-            return out;
-        }
+        let Some(gauss) = Gauss::of(self.pixels(sigma)) else { return out };
         let mut covers: Plane = px.iter().map(|p| if p[3] > 0 { 1.0 } else { 0.0 }).collect();
         let mut tmp = vec![0.0; out.len()];
         for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            let mut soften = soft_rows(boxes, len);
+            let mut soften = soft_rows(gauss, len);
             for (row, covers) in out.chunks_exact_mut(len).zip(covers.chunks_exact(len)) {
                 let mut rest = row;
                 for same in covers.chunk_by(|a, b| a == b) {
@@ -233,28 +234,10 @@ impl Art {
 
     /// The mean of `plane` over a square that reaches `half` document units each way.
     fn mean(&self, plane: &[f32], half: f64) -> Plane {
-        self.boxed(plane, [0, 0, self.pixels(half).round() as usize])
-    }
-
-    /// `plane` after box passes of the radii `boxes` along both axes.
-    fn boxed(&self, plane: &[f32], boxes: [usize; 3]) -> Plane {
-        let mut out = plane.to_vec();
-        if boxes == [0; 3] {
-            return out;
+        match self.pixels(half).round() as usize {
+            0 => plane.to_vec(),
+            half => passed(plane, self.w, self.h, Gauss::Boxes([0, 0, half])),
         }
-        let mut tmp = vec![0.0; out.len()];
-        let past: usize = boxes.iter().sum();
-        for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            let rows = out.chunks_exact_mut(len);
-            if past <= len {
-                rows.for_each(soft_padded(boxes, len, past));
-            } else {
-                rows.for_each(soft_summed(boxes, len));
-            }
-            transpose(&out, &mut tmp, len, other);
-            std::mem::swap(&mut out, &mut tmp);
-        }
-        out
     }
 
     /// The smallest, over all pixels, of the value in `plane` plus `slope` times the distance (in
@@ -339,17 +322,48 @@ fn uncovered<'a>(px: &'a [[u8; 4]], place: &'a Place, space: &PixelSpace) -> imp
     (0..px.len()).filter(move |k| px[*k][3] == 0).map(move |k| (k, continued(k)))
 }
 
-/// Soften rows or runs up to `len` pixels long, reusing scratch space.
-fn soft_rows(boxes: [usize; 3], len: usize) -> impl FnMut(&mut [f32]) {
+/// `plane`, `w` × `h` values, softened by a Gaussian of `sigma` pixels ([`Gauss`]). Past the edges
+/// the nearest values go on.
+pub(super) fn softened(plane: &[f32], w: usize, h: usize, sigma: f64) -> Plane {
+    Gauss::of(sigma).map_or_else(|| plane.to_vec(), |gauss| passed(plane, w, h, gauss))
+}
+
+/// `plane`, `w` × `h` values, after the passes of `gauss` along both axes. Past the edges the nearest
+/// values go on.
+fn passed(plane: &[f32], w: usize, h: usize, gauss: Gauss) -> Plane {
+    let mut out = plane.to_vec();
+    let mut tmp = vec![0.0; out.len()];
+    for (len, other) in [(w, h), (h, w)] {
+        out.chunks_exact_mut(len).for_each(soft_rows(gauss, len));
+        transpose(&out, &mut tmp, len, other);
+        std::mem::swap(&mut out, &mut tmp);
+    }
+    out
+}
+
+/// How many pixels past each end of a row of `len` box passes of the radii `boxes` read, or `None`
+/// when that is more than the row holds: padding it would take longer than softening it.
+pub(super) fn padding(boxes: [usize; 3], len: usize) -> Option<usize> {
     let past: usize = boxes.iter().sum();
-    let mut padded = (past <= len).then(|| soft_padded(boxes, len, past));
-    let mut summed = soft_summed(boxes, len.min(past.saturating_sub(1)));
-    move |row| {
-        if let Some(padded) = padded.as_mut().filter(|_| past <= row.len()) {
-            padded(row);
-        } else {
-            summed(row);
+    (past <= len).then_some(past)
+}
+
+/// Soften rows or runs up to `len` pixels long by the passes of `gauss`, reusing scratch space.
+fn soft_rows(gauss: Gauss, len: usize) -> impl FnMut(&mut [f32]) {
+    let boxes = if let Gauss::Boxes(boxes) = gauss { boxes } else { [0; 3] };
+    let mut padded = padding(boxes, len).map(|past| soft_padded(boxes, len, past));
+    let mut summed = soft_summed(boxes, len);
+    let mut before = Vec::with_capacity(len);
+    move |row| match gauss {
+        Gauss::Near(side) => {
+            before.clear();
+            before.extend_from_slice(row);
+            near_plane(&before, row, row.len(), side, true);
         }
+        Gauss::Boxes(_) => match padded.as_mut().filter(|_| padding(boxes, row.len()).is_some()) {
+            Some(padded) => padded(row),
+            None => summed(row),
+        },
     }
 }
 
@@ -444,7 +458,7 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     let firm = ((pressure - 8.0) / 4.0).clamp(0.0, 1.0) as f32;
     // An object has an edge where it ends within its bounds. One that fills them, such as an image,
     // goes on past them and gets no frame.
-    let mut beside = art.soft(&tone, 0.5);
+    let mut beside = art.soft(&tone, BESIDE_SOFT);
     for (k, _) in uncovered(px, &art.place, space).filter(|(_, continued)| continued.is_none()) {
         beside[k] = 255.0;
     }
@@ -470,7 +484,7 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
             let lost = (tone[k] - own[k]).abs();
             if lost < 20.0 { lost.min(8.0) } else { 0.0 }
         });
-        let busy = art.soft(&busy, 4.5 + 0.35 * width);
+        let busy = art.soft(&busy, pencil_softness(width));
         for k in 0..len {
             let (x, y) = (k % w, k / w);
             let edge = (ends.iter().map(|by| edge[art.shifted(x, y, *by)]).sum::<f32>() / 5.0).min(1.0);
@@ -567,7 +581,24 @@ fn grown_reach(far: f64) -> f64 {
 /// How far (document units) around a pixel Colored Pencil looks at pencil width `width` (1..24).
 fn pencil_far(width: f64) -> f64 {
     // The lines over busy areas, and the ends of those along edges, whose lightest tone is softened.
-    PICK + (STROKE_END + pencil_band(width)).max(3.0 * (4.5 + 0.35 * width)) + 2.0
+    PICK + (STROKE_END + pencil_band(width)).max(3.0 * pencil_softness(width)) + 2.0
+}
+
+/// The softness (document units) of Colored Pencil's busy areas at pencil width `width` (1..24).
+fn pencil_softness(width: f64) -> f64 {
+    4.5 + 0.35 * width
+}
+
+/// How far (document units) Colored Pencil's steps look at pencil width `width`: the neighbors the
+/// lines are sharpened against, the band along an edge, and the softened tones that show the edge. No
+/// other chain of its steps has as many or narrower ones: the colors along a line and the ends of the
+/// strokes come from the nearest pixel, and the busy areas and a color's surroundings are wider. The
+/// second time is for the color that a pixel there takes where the object doesn't cover it, and the
+/// last step for the color that a faint one takes ([`Art::grown`]).
+pub(super) fn colored_pencil_steps(width: f64) -> [f64; 7] {
+    let width = width.clamp(1.0, 24.0);
+    let (band, soft) = (pencil_band(width), 3.0 * BESIDE_SOFT);
+    [1.0, band, soft, 1.0, band, soft, pencil_far(width)]
 }
 
 /// How widely (document units) Colored Pencil reads around a pixel at pencil width `width`.
@@ -589,6 +620,13 @@ fn glow_far(size: f64) -> f64 {
 /// How far (document units) Neon Glow reads around a pixel at `size`.
 pub(super) fn neon_glow_reach(size: f64) -> f64 {
     grown_reach(glow_far(size))
+}
+
+/// How far (document units) Neon Glow's steps look at `size`: the softened tones, the color that a
+/// pixel there takes where the object doesn't cover it, and the one a faint pixel takes
+/// ([`Art::grown`]).
+pub(super) fn neon_glow_steps(size: f64) -> [f64; 3] {
+    [glow_far(size); 3]
 }
 
 /// Neon Glow: the object in grays with `colour` glowing in its light areas around darker ones. The
@@ -704,6 +742,13 @@ pub(super) fn plastic_wrap_reach(smoothness: f64) -> f64 {
     grown_reach(film_far(smoothness))
 }
 
+/// How far (document units) Plastic Wrap's steps look at `smoothness`: the folds, the neighbors
+/// between which a tone changes, the softened tones, and the color that a faint pixel takes
+/// ([`Art::grown`]). It reads no color where the object doesn't cover a pixel.
+pub(super) fn plastic_wrap_steps(smoothness: f64) -> [f64; 4] {
+    [3.0 * film_folds(smoothness).0, 1.0, 3.0 * FILM_SOFT, film_far(smoothness)]
+}
+
 /// Poster Edges: the object's tones in 2^(`posterization` + 1) even steps (`posterization` 0..6)
 /// that keep its hues, with black lines on the darker side of its edges and along its outline. A
 /// tone is a color's largest channel, so pure hues and white meet without a line. `thickness`
@@ -749,6 +794,12 @@ pub(super) fn poster_edges_reach(thickness: f64) -> f64 {
     (3.0 * poster_line(thickness) + 2.0).max(grown_reach(POSTER_FAR))
 }
 
+/// How far (document units) Poster Edges' steps look: the softened tones, the color that a pixel there
+/// takes where the object doesn't cover it, and the one a faint pixel takes ([`Art::grown`]).
+pub(super) fn poster_edges_steps() -> [f64; 3] {
+    [POSTER_FAR; 3]
+}
+
 /// How far apart (points) the pastel lines lie that Rough Pastels compares.
 const RIDGE: f64 = 2.2;
 
@@ -777,7 +828,9 @@ fn drag_far(length: f64) -> f64 {
     (1.0 + LAG) * drag_length(length) + ASIDE + RIDGE + 2.0
 }
 
-/// How far (document units) Rough Pastels reads around a pixel at Stroke Length `length`.
+/// How far (document units) Rough Pastels reads around a pixel at Stroke Length `length`. That holds in
+/// pixels of any size: its strokes run over the nearest pixels, so wider ones than they reach leave
+/// only the neighbor that a faint pixel takes its color from.
 pub(super) fn rough_pastels_reach(length: f64) -> f64 {
     // A faint pixel takes its color from as far again.
     2.0 * drag_far(length)
@@ -902,6 +955,14 @@ pub(super) fn underpainting_reach(size: f64) -> f64 {
     0.5 * FORGET + brush_half(size).max(3.0 * HUE_SOFT) + 3.0
 }
 
+/// How far (document units) Underpainting's steps look that [`underpainting_reach`] holds only in
+/// pixels up to a point wide: the pixels that tell where an outline runs, and the rounding to whole
+/// pixels, a quarter of one for the window of the plain tone and half of one for the brush. In pixels
+/// wider than the window or the brush, neither reads past its own pixel.
+pub(super) fn underpainting_steps() -> [f64; 2] {
+    [MARGIN; 2]
+}
+
 /// Underpainting: the object laid in with a brush as wide as `brush_size` (0..40) says, which
 /// leaves out narrow marks and softens its edges. It works on tones (a color's largest channel) and
 /// lays the hues in apart from them, so a narrow mark as light as its ground only runs into it. The
@@ -961,7 +1022,7 @@ mod tests {
         let mut px = [[255; 4]; 9];
         let art = Art::new(&px, 9, 1, &space(9, 1)).unwrap();
         let run = Art::new(&px[..8], 8, 1, &space(8, 1)).unwrap();
-        for sigma in [1.7, 4.0] {
+        for sigma in [0.5, 1.7, 4.0] {
             px[8][3] = 255;
             assert_eq!(art.soft_apart(&px, &plane, sigma), art.soft(&plane, sigma));
             px[8][3] = 0;

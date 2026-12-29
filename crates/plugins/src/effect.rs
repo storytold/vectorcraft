@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
+use vectorcraft_doc::open_fills::is_open_row;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document};
 
 use crate::deferred::{Allowance, Reason, Stage};
@@ -116,7 +117,7 @@ impl Paints<'_> {
         let (fills, strokes) = paint_lists(ap);
         let at = self.item.and_then(|i| Some((ap.items.get(i)?, ap.items.get(..i)?)));
         let item = match at {
-            Some((AppearanceItem::Fill(_), below)) => json!({"fill": below.iter().filter(|i| i.is_fill()).count()}),
+            Some((AppearanceItem::Fill(_), below)) => json!({"fill": below.iter().filter(|i| i.is_fill() && !is_open_row(i)).count()}),
             Some((AppearanceItem::Stroke(_), below)) => json!({"stroke": below.iter().filter(|i| !i.is_fill()).count()}),
             None => json!("object"),
         };
@@ -536,9 +537,16 @@ fn evaluate(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillR
         Some(v) => v.allowance(),
         None => Allowance::Unlimited,
     };
+    let per_call_ms = WALL_TIME_MS;
+    #[cfg(any(test, feature = "test-steady"))]
+    let per_call_ms = per_call_ms.max(crate::steady::EFFECT_WALL_TIME_MS);
     let (wall_time_ms, until) = match allowance {
-        Allowance::Unlimited => (WALL_TIME_MS, None),
-        Allowance::Until { ms, until } => (ms.min(WALL_TIME_MS), Some(until)),
+        Allowance::Unlimited => (per_call_ms, None),
+        Allowance::Until { ms, until } => {
+            #[cfg(any(test, feature = "test-steady"))]
+            let ms = view.as_ref().map_or(ms, |v| v.steady_ms(ms));
+            (ms.min(per_call_ms), Some(until))
+        }
         Allowance::Spent => {
             defer(Reason::Budget, h);
             return None;
@@ -559,7 +567,7 @@ fn evaluate(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillR
     // A run the budget cut short, or whose result came after the budget ran out, says nothing
     // about the plug-in either: the stage waits for a later run.
     let late = until.is_some_and(|u| view.as_ref().is_some_and(|v| v.passed(u)));
-    if (timed_out && wall_time_ms < WALL_TIME_MS) || late {
+    if (timed_out && wall_time_ms < per_call_ms) || late {
         defer(Reason::Budget, h);
         return None;
     }
@@ -663,6 +671,7 @@ mod tests {
     use vectorcraft_doc::{FillLayer, StrokeLayer};
 
     use super::*;
+    use crate::steady::{EFFECT_WALL_TIME_MS, OPENING_BUDGET_MS, with_time_passed};
 
     thread_local! {
         /// How many plug-in runs this thread started ([`run`]).
@@ -890,8 +899,7 @@ mod tests {
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.deferfailed";
         // Runs to its instruction budget: 100,000 instructions, not the default 50 million and 4,000
-        // per byte of input. The view's budget is measured in real time, and a run that the view's
-        // budget cuts short is deferred for time, not as failed.
+        // per byte of input.
         let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 1_000_000_000, r#"{"objects":[]}"#);
         let limits = Limits { fuel_base: 100_000, fuel_per_byte: 0, ..Limits::default() };
         registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
@@ -927,25 +935,43 @@ mod tests {
         let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::safe_mode::set_active(None);
         const ID: &str = "test.effect.cutshort";
-        const FAST: &str = "test.effect.cutshort.fast";
-        let src = crate::wat::spinning(&crate::wat::manifest(ID, "effect", "{}"), 10_000_000, r#"{"objects":[]}"#);
-        let limits = Limits { fuel_base: 1_000_000_000, ..Limits::default() };
-        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), limits).unwrap()).unwrap();
-        let fast = crate::wat::returning(&crate::wat::manifest(FAST, "effect", "{}"), r#"{"objects":[]}"#);
-        registry::install(crate::Plugin::load(&wat::parse_str(&fast).unwrap(), Limits::default()).unwrap()).unwrap();
-        // The first run starts the budget at 0 ms and ends at 1,999: the next has 1 ms left, and
-        // ten million steps take longer.
+        let src = crate::wat::returning(&crate::wat::manifest(ID, "effect", "{}"), r#"{"objects":[]}"#);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        // The first run starts the budget at 0 ms and ends at 1,999: the next have 1 ms left on this
+        // clock, for which a test build gives them longer on the real one.
         let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let clock: crate::deferred::Clock =
             Arc::new(move || Some(if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { 0 } else { 1_999 }));
         let view = crate::deferred::Deferrals::with_clock(clock);
-        assert!(view.view(|| drawn(FAST, &line(2), 0)));
-        assert!(!view.view(|| drawn(ID, &line(2), 1)));
-        assert_eq!(view.list().iter().map(|d| (d.stage.effect, d.reason)).collect::<Vec<_>>(), [(1, Reason::Budget)]);
+        assert!(view.view(|| drawn(ID, &line(2), 0)));
+        let after = |ms: u64, n: usize, effect: usize| with_time_passed(ms, || view.view(|| drawn(ID, &line(n), effect)));
+        assert!(after(OPENING_BUDGET_MS / 2, 3, 1), "a run on a loaded machine still finishes");
+        assert!(!after(OPENING_BUDGET_MS - 1_000, 4, 2), "a run gets what is left of the budget, not all of it");
+        assert_eq!(view.list().iter().map(|d| (d.stage.effect, d.reason)).collect::<Vec<_>>(), [(2, Reason::Budget)]);
         assert_eq!(last_error(ID), None);
-        assert!(drawn(ID, &line(2), 1), "not cached: outside the view it runs to the end");
+        assert!(drawn(ID, &line(4), 2), "not cached: outside the view it runs to the end");
         registry::remove(ID);
-        registry::remove(FAST);
+    }
+
+    /// In a test build a live effect that takes a minute, far longer than the app gives it, still
+    /// gives its result, so a loaded machine doesn't end the runs of other tests. It still ends with
+    /// its per-call limit once the longer time has passed.
+    #[test]
+    fn a_test_build_gives_an_effect_time_on_a_loaded_machine() {
+        let _lock = crate::safe_mode::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::safe_mode::set_active(None);
+        const ID: &str = "test.effect.slow";
+        let src = crate::wat::returning(&crate::wat::manifest(ID, "effect", "{}"), r#"{"objects":[]}"#);
+        registry::install(crate::Plugin::load(&wat::parse_str(&src).unwrap(), Limits::default()).unwrap()).unwrap();
+        let view = crate::deferred::Deferrals::with_clock(stepping(1));
+        view.first_view_done();
+        let after = |ms: u64, n: usize, effect: usize| with_time_passed(ms, || view.view(|| drawn(ID, &line(n), effect)));
+        assert!(after(EFFECT_WALL_TIME_MS / 2, 2, 0));
+        assert_eq!(last_error(ID), None);
+        assert!(!after(EFFECT_WALL_TIME_MS, 3, 1));
+        assert_eq!(view.list().iter().map(|d| (d.stage.effect, d.reason)).collect::<Vec<_>>(), [(1, Reason::Timeout)]);
+        assert!(last_error(ID).is_some_and(|e| e.contains(crate::TIME_BUDGET)));
+        registry::remove(ID);
     }
 
     /// A first run that is cancelled leaves the next run to be the first: the launch marker names

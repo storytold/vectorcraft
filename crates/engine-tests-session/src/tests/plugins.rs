@@ -23,7 +23,9 @@ fn plug_in_host_capabilities_are_available_before_opening_a_document() {
     let caps = run(&mut s, "plugin.capabilities", json!({}));
     assert_eq!(caps["apiLevels"], json!({"min": 1, "max": vectorcraft_plugins::permissions::API_LEVEL}));
     assert_eq!(caps["wasmAbiVersion"], vectorcraft_plugins::ABI_VERSION);
-    assert!(caps["kinds"].as_array().unwrap().contains(&json!("filter")));
+    for kind in ["filter", "tool"] {
+        assert!(caps["kinds"].as_array().unwrap().contains(&json!(kind)), "{kind}");
+    }
     assert!(caps["events"]["names"].as_array().unwrap().contains(&json!("selection.changed")));
     let imports = caps["wasmHostImports"]["functions"].as_array().unwrap();
     assert!(imports.iter().any(|entry| entry["name"] == "vc_progress" && entry["permission"] == "progress"));
@@ -4537,6 +4539,7 @@ fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
     FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
     for (command, params) in [
         ("document.find", json!({"intersects": [0, 0, 400, 400], "select": true})),
+        ("art.find", json!({"mode": "replace"})),
         ("prefs.set", json!({"key": "marqueeSelection", "value": "enclosed"})),
     ] {
         assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
@@ -4546,6 +4549,7 @@ fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
     }
     assert!(s.execute("prefs.get", &json!({})).is_ok());
     assert!(s.execute("document.find", &json!({"intersects": [0, 0, 400, 400]})).is_ok());
+    assert_eq!(run(&mut s, "art.find", json!({"mode": "preview"}))["count"], json!(2));
     s.end_plugin_calls();
     run(&mut s, "document.find", json!({"intersects": [0, 0, 400, 400], "select": true}));
     assert_eq!(s.doc().unwrap().selection.objects.len(), 2);

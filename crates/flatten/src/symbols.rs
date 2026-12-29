@@ -60,12 +60,14 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.knockout_shape = inst.knockout_shape;
         group.extras_mut().mask = mask.clone();
         group.stand_in_for(inst);
+        d.mark_clipping_replacement(&[inst.id], &mut group);
         return Some(group);
     }
     if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
     art.stand_in_for(inst);
+    d.mark_clipping_replacement(&[inst.id], &mut art);
     Some(art)
 }
 
@@ -172,9 +174,10 @@ pub fn expands_as_drawn(inst: &Node) -> bool {
 /// ([`crate::analysis::instance_group_as_drawn`]). The estimate of what it makes
 /// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
 /// a Repeat and the outlines of type. The copies of raised members in drawn art keep their marks inside
-/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). → whether it was
-/// replaced; `None` when it does not fit.
-pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
+/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). With `incomplete`, an
+/// instance stays when a geometry effect in the art drawn for it could not be applied in full, which
+/// `incomplete` is set for. → whether it was replaced; `None` when it does not fit.
+pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incomplete: Option<&mut bool>) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
     let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
@@ -184,7 +187,15 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Re
     }
     let faces = crate::analysis::shows_faces(d, &inst);
     let _marks = crate::intertwine::marks_around(d, id);
-    let Some((mut art, wrap_dropped)) = crate::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let draw = || crate::instance_group_as_drawn(d, &inst, faces);
+    let drawn = if let Some(incomplete) = incomplete {
+        let (drawn, failed) = vectorcraft_render::effects::noting_incomplete_effects(draw);
+        *incomplete = failed;
+        drawn.filter(|_| !failed)
+    } else {
+        draw()
+    };
+    let Some((mut art, wrap_dropped)) = drawn else { return Ok(Some(false)) };
     vectorcraft_render::effects::settle_object_pieces(d, &mut art, crate::in_clipping_path(d, id));
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
@@ -221,18 +232,25 @@ impl InstanceClip {
 
     /// The place of child `index` of `n`, which is at this place.
     pub fn child(self, n: &Node, index: usize) -> Self {
+        self.member(n, n.clipping_path_index() == Some(index))
+    }
+
+    /// The place of a member of `n`, which is at this place: of its clipping path (`is_clip`), or of
+    /// another one. For a loop over the members, which looks for the clipping path once.
+    pub fn member(self, n: &Node, is_clip: bool) -> Self {
         if matches!(n.kind, NodeKind::Envelope { .. }) {
             Self { in_envelope: true, ..self }
         } else if n.clips() {
-            self.clipped_child(index)
+            self.clipped_child(is_clip)
         } else {
             self
         }
     }
 
-    /// The place of child `index` of a clip group at this place.
-    pub fn clipped_child(self, index: usize) -> Self {
-        Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+    /// The place of a member of a clip group at this place: of its clipping path (`is_clip`), or of
+    /// the art it clips.
+    pub fn clipped_child(self, is_clip: bool) -> Self {
+        Self { adds_nothing: is_clip || (self.in_envelope && self.adds_nothing), ..self }
     }
 }
 

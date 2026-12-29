@@ -236,9 +236,8 @@ pub fn document_targets(d: &Document) -> Targets {
 pub fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
     let editable = d.editable();
     let targets: HashSet<NodeId> = roots.iter().copied().filter(|id| d.is_visible(*id) && editable(*id)).collect();
-    let clipped_by = |id: NodeId| {
-        d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
-    };
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
+    let mut clipped_by = |id: NodeId| d.parent_of(id).filter(|p| clips.get(d, *p) == Some(id)).and_then(|p| d.node(p));
     let mut out = Targets { roots: vec![], clip_layers: vec![] };
     for id in roots.into_iter().filter(|id| targets.contains(id)) {
         let Some(holder) = clipped_by(id) else {
@@ -249,6 +248,8 @@ pub fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
             out.clip_layers.push(holder.id);
         }
     }
+    // A layer comes before those inside it, whose clipping paths can lie below its own.
+    out.clip_layers.sort_by_cached_key(|id| d.index_path(*id));
     out
 }
 

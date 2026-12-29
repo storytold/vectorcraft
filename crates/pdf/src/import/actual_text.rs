@@ -13,6 +13,7 @@ use super::{
     Affine, AppearanceItem, BezPath, BlendMode, ClipPath, HashMap, HashSet, Look, MaskSpec, Node, Paint, Placement, Rect, StrokeProps, TextLine,
     Upright,
 };
+use crate::import_fonts::{FileProgram, NewGlyphs};
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use crate::unpainted::has_open_subpath;
 use std::collections::VecDeque;
@@ -1509,7 +1510,7 @@ impl Builder<'_> {
         let mut inked_space = false;
         let mut unfit = false;
         let mut fonts = HashMap::new();
-        let mut glyphs = HashMap::new();
+        let mut new = NewGlyphs::default();
         for g in waiting {
             if g.paint().is_none() {
                 continue;
@@ -1519,7 +1520,7 @@ impl Builder<'_> {
                 continue;
             };
             let (keep, font) = *fonts.entry(g.font).or_insert_with(|| match self.file_fonts.get(&g.font) {
-                Some(font) => (font.is_some(), *font),
+                Some(program) => (program.is_some(), program.map(|p| p.font)),
                 None => (self.keeps_file_font(g.font, &o.glyph, &g.look), self.file_glyphs.font_index(&g.look.family, &g.look.style)),
             });
             if !keep {
@@ -1544,14 +1545,8 @@ impl Builder<'_> {
                 unfit = inked;
                 continue;
             };
-            let advance = o.file_advance();
-            if let Some(font) = font.filter(|&font| !self.file_glyphs.wants(font, ch)) {
-                unfit = self.file_glyphs.conflicts(font, ch, &outline, advance);
-                continue;
-            }
-            // Programs of the same family and style share one kept font.
-            let first = glyphs.entry((g.look.family.as_str(), g.look.style.as_str(), ch)).or_insert_with(|| (outline.clone(), advance));
-            unfit = *first != (outline, advance);
+            let glyph = FileGlyph { ch, outline, advance: o.file_advance() };
+            unfit = !self.file_glyphs.fits_with(font, (&g.look.family, &g.look.style), glyph, &mut new);
         }
         (kept, unfit || (seen_kept && seen_other), inked_space)
     }
@@ -1950,43 +1945,13 @@ impl Builder<'_> {
         let SpanOutline { glyph, m, stroke, ctm, overprint, text, .. } = o;
         let drawn = g.paint().cloned().map(|paint| (paint, stroke));
         let outline = glyph.outline();
-        // A font the file carries for a family that isn't available draws the replacement's
-        // characters with the glyphs gathered for them: the line keeps this glyph only where the
-        // replacement names its own characters and the font holds this glyph for them.
-        if let Some(font) = self.file_font(g.font, &glyph, &g.look) {
+        let painted = drawn.is_some();
+        if let Some(program) = self.file_font(g.font, &glyph, &g.look) {
+            let conflict = painted && self.span_file_glyph_conflicts(g, program, &outline, advance);
             if let Some(line) = &mut self.text {
-                line.file_font = true;
-            }
-            if drawn.is_some() {
-                let mut conflict = false;
-                let mut chars = g.own.chars();
-                let first = chars.next();
-                let multi_char = chars.next().is_some();
-                if let (Some(ch), false) = (first, multi_char) {
-                    if self.file_glyphs.wants(font, ch) {
-                        self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                    } else {
-                        conflict = self.file_glyphs.conflicts(font, ch, &outline, advance);
-                    }
-                }
-                if outline.elements().is_empty() {
-                    self.actual.note_blank();
-                } else {
-                    let index = self.actual.draws(&g.own).and_then(|index| self.actual.within_part(index));
-                    // The kept font stores only standalone glyphs.
-                    conflict |= index.is_none() || multi_char;
-                    // Where the file put the replacement's characters this glyph draws, so its
-                    // spacing (a `TJ` adjustment within the span) is kept.
-                    if let (Some(index), Some(line)) = (index, &mut self.text) {
-                        line.place_actual(index);
-                    }
-                }
-                if let Some(line) = &mut self.text {
-                    line.file_conflict |= conflict;
-                }
+                line.note_file_glyph(program, &outline, conflict);
             }
         }
-        let painted = drawn.is_some();
         self.text_glyphs.extend(glyph_run(&glyph, m, drawn, g.opacity, ctm, overprint, text));
         let mut ink = outline;
         if let Some(line) = &mut self.text
@@ -1996,6 +1961,25 @@ impl Builder<'_> {
             line.add_ink(&ink);
             line.has_painted_ink |= painted;
         }
+    }
+
+    /// Gather a painted glyph and match it against the replacement on its line.
+    fn span_file_glyph_conflicts(&mut self, g: &SpanGlyph, program: FileProgram, outline: &BezPath, advance: f64) -> bool {
+        let multi_char = g.own.chars().nth(1).is_some();
+        let single = !multi_char && !g.own.is_empty();
+        let conflict = single && !self.file_glyphs.gather_or_match(program, &g.own, outline, advance);
+        if outline.elements().is_empty() {
+            self.actual.note_blank();
+            return conflict;
+        }
+        let index = self.actual.draws(&g.own).and_then(|index| self.actual.within_part(index));
+        // Where the file put the replacement's characters this glyph draws, so its
+        // spacing (a `TJ` adjustment within the span) is kept.
+        if let (Some(index), Some(line)) = (index, &mut self.text) {
+            line.place_actual(index);
+        }
+        // A kept font draws the replacement here with standalone glyphs.
+        conflict || index.is_none() || multi_char
     }
 }
 

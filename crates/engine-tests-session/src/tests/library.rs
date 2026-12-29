@@ -1973,6 +1973,25 @@ fn a_library_graphic_is_edited_and_saved_back() {
     assert_eq!((s.documents().len(), objects(&s)), (2, 2));
 }
 
+/// The document of a graphic that moves to another library saves to the graphic there.
+#[test]
+fn a_moved_library_graphic_is_saved_back_where_it_is_now() {
+    let (mut s, g, ..) = brand();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "library.editGraphic", json!({"library": from, "item": g}));
+    run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "graphic", "item": g}], "to": to}));
+    let before = graphic(&s, "Other");
+    assert!(!s.doc().unwrap().is_dirty(), "the library still holds the art");
+    run(&mut s, "shape.ellipse", json!({"x": 100, "y": 0, "width": 40, "height": 30}));
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), r["item"].as_str()), (Some(to.as_str()), Some(before.id.as_str())));
+    assert_eq!(stored(&graphic(&s, "Other")).layers[0].children().unwrap().len(), 2);
+    // Asked for in its library now, the document that is open comes to the front.
+    s.set_active(0);
+    assert_eq!(run(&mut s, "library.editGraphic", json!({"library": to, "item": before.id}))["index"], 1);
+}
+
 /// A graphic opens in the color mode of the document its art came from, and keeps the mode its
 /// document has when it is saved.
 #[test]
@@ -2161,6 +2180,31 @@ fn saving_an_edited_graphic_names_the_settings_and_data_left_out() {
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
 }
 
+#[test]
+fn saving_an_edited_graphic_names_units_artboards_and_unused_swatches() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "document.setUnits", json!({"units": "pixels"}));
+    run(&mut s, "swatch.new", json!({"name": "Unused ink", "color": "#123456"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut extra = doc.artboards[0].clone();
+    extra.id += 1;
+    extra.name = "Extra".into();
+    doc.artboards.push(extra);
+    let unused = doc.swatches.iter().find(|swatch| swatch.name == "Unused ink").unwrap().clone();
+    doc.swatches.retain(|swatch| swatch.name != "Unused ink");
+    doc.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Extra inks".into(), swatches: vec![unused] });
+    let saved = run(&mut s, "document.save", json!({}));
+    assert_eq!(
+        saved["warnings"],
+        json!([
+            "the graphic does not keep the document's ruler units",
+            "the graphic does not keep extra artboards",
+            "the graphic does not keep unused swatches"
+        ])
+    );
+}
+
 /// A layer with a look of its own goes back into the library as a group that keeps it, a plain one
 /// as its objects, and a template layer is left out. A layer's lock is not kept. The reply names
 /// what the graphic doesn't keep.
@@ -2309,6 +2353,79 @@ fn a_graphic_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() 
         assert_eq!(line_ends(&s, &r["ids"][0]) == plain, !reached, "type at {x}");
         assert_eq!(has_wrap(&s, &r["ids"][2]), reached, "type at {x}");
         assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), reached, "{r}");
+    }
+}
+
+#[test]
+fn a_graphic_places_a_mockups_photo_and_artwork_when_its_settings_cannot_be_used() {
+    let mut s = session();
+    let png = vectorcraft_trace::Raster::from_fn(100, 100, |_, _| [128, 128, 128, 255]).encode_png();
+    run(&mut s, "file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+    let photo = s.doc().unwrap().selection.objects[0];
+    run(&mut s, "object.setBounds", json!({"x": 0, "y": 0, "width": 100, "height": 100, "reference": 0}));
+    let art = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40}))["id"].clone();
+    run(&mut s, "object.mockup.make", json!({"ids": [photo.0, art]}));
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    file["document"]["layers"][0]["kind"]["children"][0]["mockup"] = json!({});
+    let data = vectorcraft_format::base64_encode(&serde_json::to_vec(&file).unwrap());
+    let lib = import(&mut s, "Brand", json!({"graphics": [{"id": "g", "name": "Mockup", "width": 100, "height": 100, "data": data}]}));
+
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": "g"}));
+    assert_eq!(r["warning"], lost_mockup_note());
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let group = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(group.extras().mockup.is_none());
+    let [photo, artwork] = group.children().unwrap().as_slice() else { panic!("expected the photo and artwork") };
+    assert!(matches!(photo.kind, NodeKind::Image(_)));
+    assert!(matches!(artwork.kind, NodeKind::Envelope { .. }));
+}
+
+/// The warning for one Mockup whose settings can't be used.
+fn lost_mockup_note() -> String {
+    vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes().concat()
+}
+
+/// A pattern, a text style and a text item warn when art of the pattern in their data lost settings
+/// that could not be used, as a graphic does.
+#[test]
+fn an_item_whose_pattern_art_lost_settings_warns_when_it_is_used() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    make_pattern(&mut s, &sq, "Dots");
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted"}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Dots"}));
+    for kind in ["charStyle", "text"] {
+        run(&mut s, "library.add", json!({"library": lib, "kind": kind, "name": "Dotted"}));
+    }
+    let whole = run(&mut s, "library.export", json!({"library": lib}))["data"].as_str().unwrap().to_string();
+    let mut damaged: Value = serde_json::from_str(&whole).unwrap();
+    for list in ["patterns", "charStyles", "texts"] {
+        let data = &mut damaged[list][0]["data"];
+        let doc = vectorcraft_format::load(&vectorcraft_format::base64_decode(data.as_str().unwrap()).unwrap()).unwrap();
+        assert!(doc.pattern("Dots").is_some(), "{list}");
+        let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&doc, false)).unwrap();
+        for pattern in file["document"]["patterns"].as_array_mut().unwrap().iter_mut().filter(|p| p["name"] == "Dots") {
+            pattern["art"][0]["mockup"] = json!({});
+        }
+        *data = json!(vectorcraft_format::base64_encode(&serde_json::to_vec(&file).unwrap()));
+    }
+
+    let note = lost_mockup_note();
+    for (library, warns) in [(whole, false), (damaged.to_string(), true)] {
+        let lib = run(&mut s, "library.import", json!({"data": library}))["id"].as_str().unwrap().to_string();
+        for (kind, item) in [("fillPattern", "Dots"), ("charStyle", "Dotted"), ("text", "Dotted")] {
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Type"}))["id"].clone();
+            run(&mut s, "select.set", json!({"ids": [t]}));
+            let r = run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}));
+            assert!(s.doc().unwrap().doc.pattern("Dots").is_some(), "{kind}");
+            assert_eq!(r.to_string().contains(&note), warns, "{kind}: {r}");
+        }
     }
 }
 
@@ -2820,8 +2937,9 @@ fn a_moved_text_style_keeps_its_pattern() {
     assert_eq!(s.libraries.get(&to).unwrap().char_styles[1].data, moved);
 }
 
-/// A graphic open for editing that moves to another library leaves its document as one that was never
-/// saved: Save there changes neither library. A copied one stays open for editing where it was.
+/// A graphic open for editing that moves to a library that has it already leaves its document as one
+/// that was never saved: Save there changes neither library. A copied one stays open for editing where
+/// it was.
 #[test]
 fn a_moved_graphic_leaves_the_document_it_is_edited_in() {
     let (mut s, g, ..) = brand();
@@ -2978,6 +3096,8 @@ fn a_failed_copy_or_move_changes_nothing() {
         (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
         (json!({"library": 42, "items": a, "to": to}), "`library` must be a string"),
         (json!({"library": from, "items": a, "to": 42}), "`to` must be a string"),
+        // The current library, `To`, has the item.
+        (json!({"library": 5, "items": [{"kind": "charStyle", "item": "B"}], "to": from}), "`library` must be a string"),
         (json!({"library": from, "to": to}), "missing `items`"),
         (json!({"library": from, "items": [], "to": to}), "missing `items`"),
         (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),
@@ -3139,6 +3259,39 @@ fn deleting_a_library_leaves_the_link_of_another_listed_one() {
     assert!(std::fs::symlink_metadata(&file).is_err(), "the deleted library's file is gone");
 }
 
+/// Another program can make one library's file a link to another's after both were read. Neither
+/// command writes then: each library would write over the other's items.
+#[cfg(unix)]
+#[test]
+fn items_do_not_go_to_a_library_that_shares_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-one-file");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let file = |id: &str| dir.join(format!("{id}.vclibrary"));
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(file(&from), file(&to)).unwrap();
+    let before = std::fs::read(file(&from)).unwrap();
+    let item = |name: &str| json!([{"kind": "charStyle", "item": name}]);
+    for (from, name, to) in [(&from, "A", &to), (&to, "C", &from)] {
+        for command in ["library.copyItems", "library.moveItems"] {
+            let e = s.execute(command, &json!({"library": from, "items": item(name), "to": to})).unwrap_err().to_string();
+            assert!(e.contains("are kept in one file"), "{command} {from}: {e}");
+        }
+    }
+    assert_eq!(names_in(&mut s, &from, "charStyles"), ["A", "B"]);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C"]);
+    assert_eq!(std::fs::read(file(&from)).unwrap(), before);
+    // A link to a file of its own is another library.
+    let own = vectorcraft_testkit::TempDir::new("library-own-file");
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(own.join("Shared.vclibrary"), file(&to)).unwrap();
+    std::fs::write(own.join("Shared.vclibrary"), &before).unwrap();
+    run(&mut s, "library.moveItems", json!({"library": from, "items": item("A"), "to": to}));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"]);
+}
+
 /// `library.moveItem` and `library.removeItem` take several items: they go into a group, or next
 /// to an item one after another, or out of the library, all or none.
 #[test]
@@ -3167,6 +3320,10 @@ fn several_items_are_placed_or_deleted_at_once() {
         ("library.moveItem", json!({"items": []})),
         ("library.moveItem", json!({"items": [c("A"), p], "group": false})),
         ("library.moveItem", json!({"items": [c("A")], "before": 1})),
+        // Left out, `group` takes `A` out of its group, and `before` leaves it where it is.
+        ("library.moveItem", json!({"items": [c("A")], "group": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "before": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "after": ["D"]})),
         ("library.moveItem", json!({"items": [c("A")], "kind": "charStyle", "item": "A"})),
         ("library.removeItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.removeItem", json!({"items": []})),
@@ -3857,12 +4014,13 @@ fn a_library_is_exported_to_a_file_and_imported_from_it() {
     assert_eq!(groups(&mut v), [("Logos".into(), refs(&[("graphic", &g)]))]);
 }
 
-/// A library file over 512 MB is refused from its size before it is opened: the file here cannot
-/// be opened at all, so only the size check gives this error.
+/// A library file over 512 MB that the free memory has no room for is refused from its size before it is
+/// opened: the file here cannot be opened at all, so only the size check gives this error.
 #[cfg(unix)]
 #[test]
-fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
+fn a_library_file_without_the_memory_for_it_is_refused_before_it_is_read() {
     use std::os::unix::fs::PermissionsExt;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
     let dir = std::env::temp_dir().join(format!("vc-library-too-big-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3872,10 +4030,11 @@ fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A process that may read any file (root) opens it: nothing to check.
     let opened = std::fs::File::open(&path).is_ok();
-    let r = (!opened).then(|| session().execute("library.import", &json!({"path": path.to_string_lossy()})));
+    let import = || session().execute("library.import", &json!({"path": path.to_string_lossy()}));
+    let r = (!opened).then(|| with_free(Some(SPARE_MEMORY), None, import));
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_dir_all(&dir);
     let Some(r) = r else { return }; // root opened the file: the size check is not what refuses it
     let e = r.err().unwrap_or_else(|| panic!("the file was imported")).to_string();
-    assert!(e.contains("the file is larger than 512 MB"), "{e}");
+    assert!(e.contains(&SourceError::Memory.to_string()), "{e}");
 }

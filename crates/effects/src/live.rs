@@ -72,6 +72,7 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
                 }
                 None => None,
             };
+            let charges = live::PlacementCharges::now();
             if !live::reserve_placement_work(|| source_count().saturating_add(1)) {
                 return None;
             }
@@ -80,14 +81,15 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
                 fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count() as u64) as usize)
             };
             let unclipped = if clip_slices { None } else { doc.symbol_slice_map(symbol, *xf) };
-            let mut art = match unclipped {
-                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve)?,
-                Some(map) => {
-                    if !reserve(map.most_placed_unclipped(&art, doc)) {
-                        return None;
-                    }
-                    doc.place_symbol_art_unclipped(symbol, &art, *xf)?
-                }
+            let placed = match unclipped {
+                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve),
+                Some(map) if reserve(map.most_placed_unclipped(&art, doc)) => doc.place_symbol_art_unclipped(symbol, &art, *xf),
+                Some(_) => None,
+            };
+            // Art past the most that the guides may make, or that `fits` turns down now, is not placed either.
+            let Some(mut art) = placed else {
+                charges.take_back_unrefused();
+                return None;
             };
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
@@ -527,6 +529,45 @@ pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
     with_drawing_hooks(doc, |h| live::expand_live_hooks(n, h))
 }
 
+/// [`expand_live_for_drawing`] without a document, asking `take` before the geometry effects of an
+/// object are worked out to bend with it, in `n` and in the live objects `n` holds. `take` also gets
+/// whether the object is a clipping path or part of one, whose effects all shape its region, those of
+/// fills and strokes that don't paint included. For a clip group, it is asked about its clipping path
+/// when what that paints is taken out. The effects of an object that `take` refuses are not worked
+/// out: they stay on it.
+pub(crate) fn expand_live_taking(n: &Node, take: &dyn Fn(&Node, bool) -> bool) -> Vec<Node> {
+    with_drawing_hooks(None, |h| {
+        // The hooks give nothing for other objects, whose effects stay on their bent art.
+        let bakes = |n: &Node| {
+            matches!(
+                n.kind,
+                NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)
+            ) || crate::has_solid(n)
+                || crate::has_revolve(n)
+                || crate::bake::bakes_container(n)
+        };
+        let clips = |n: &Node| match n.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,
+            NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
+            _ => false,
+        };
+        let taken = |n: &Node| !bakes(n) || take(n, false);
+        let appearance = |n: &Node| h.appearance.filter(|_| taken(n)).and_then(|hook| hook(n));
+        let type_appearance = |n: &Node| h.type_appearance.filter(|_| taken(n)).and_then(|hook| hook(n));
+        let clip_appearance = |n: &Node| h.clip_appearance.filter(|_| !clips(n) || take(n, true)).and_then(|hook| hook(n));
+        let separate_clip_paint =
+            |n: &Node| h.separate_clip_paint.filter(|_| n.clipping_path().is_none_or(|c| take(c, true))).and_then(|hook| hook(n));
+        let hooks = Hooks {
+            appearance: Some(&appearance),
+            type_appearance: Some(&type_appearance),
+            clip_appearance: Some(&clip_appearance),
+            separate_clip_paint: Some(&separate_clip_paint),
+            ..h
+        };
+        live::expand_live_hooks(n, hooks)
+    })
+}
+
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
 pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
@@ -810,6 +851,28 @@ mod tests {
                 editing: false,
             },
         )
+    }
+
+    /// Symbol art that is turned down once its objects are reserved gives them back.
+    #[test]
+    fn symbol_art_turned_down_after_its_reservation_takes_no_placement_work() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = square(1, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        doc.set_symbol_nine_slice("S", Some(Default::default()));
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::scale(4.0) });
+        for turned_down in [false, true] {
+            // The first two questions come before the reservation, the third one after it.
+            let asked = Cell::new(0);
+            let fits = |_: u64| {
+                asked.set(asked.get() + 1);
+                !turned_down || asked.get() < 3
+            };
+            let mut left = 1_000;
+            let made = live::with_placement_work(&mut left, || (outline_object_within(Some(&doc), &instance, Some(&fits)).is_some(), 0));
+            assert_eq!((made, asked.get()), (Some((!turned_down, 0)), 3));
+            assert_eq!(left == 1_000, turned_down, "{left} left");
+        }
     }
 
     /// Area type "H" with a red fill, a black stroke and a yellow frame.

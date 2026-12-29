@@ -119,6 +119,25 @@ fn the_dialog_comes_back_for_the_fonts_that_are_not_beside_the_document() {
 }
 
 #[test]
+fn a_search_that_ran_out_of_time_can_be_asked_for_again() {
+    use std::time::Duration;
+    use vectorcraft_engine::cmd::documentfonts::{SearchClock, set_search_clock};
+
+    let family = "Besidelate AA";
+    let (_root, mut app, _) = opened("late", &[family], &[family], false);
+    set_search_clock(SearchClock::Fixed(Duration::MAX));
+    ask(&app, json!(true)).unwrap();
+    confirm(&mut app);
+    assert_eq!(missing(&mut app), json!(1));
+    assert_eq!(fields(&app).expect("the dialog comes back")["canUseForDocument"], json!(true));
+
+    set_search_clock(SearchClock::Fixed(Duration::ZERO));
+    ask(&app, json!(true)).unwrap();
+    confirm(&mut app);
+    assert_eq!(missing(&mut app), json!(0));
+}
+
+#[test]
 fn a_new_missing_font_offers_to_search_the_same_folder_again() {
     let (before, after) = ("Besideagain A", "Besideagain B");
     let (_root, mut app, _) = opened("again", &[before], &[after], true);

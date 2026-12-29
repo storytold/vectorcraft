@@ -9,8 +9,9 @@ use craft::behavior::IconId;
 use craft::egui::Ui;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::overlay::Trigger;
-use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, announce};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, announce};
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::Menu;
 use craft::ui::pickers::Select;
@@ -62,27 +63,28 @@ pub(crate) fn export_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, pr
     let saved = at > 0 && presets.get(at - 1).is_some_and(|p| p["builtIn"] == false);
     let mut entries = vec![Entry::new(0, tl!("Custom"))];
     entries.extend(presets.iter().enumerate().map(|(i, p)| Entry::new(i + 1, p["name"].as_str().unwrap_or_default().to_string())));
+    let label = tl!("Export Preset:");
     let mut pick = None;
-    Row::new().show(ui, |ui, _| {
-        let label = tl!("Export Preset:");
-        Text::new(label).shade(Shade::Muted).show(ui);
-        if let Some(&chosen) = Select::new(label, Bind::given(at), &entries).id_salt("efs-export-preset").show(ui).events.committed() {
-            match chosen.checked_sub(1).and_then(|i| presets.get(i)) {
-                Some(preset) => pick = Some(PresetPick::Apply(preset.clone())),
-                None => _ = fields.insert("exportPreset".into(), json!("")),
+    Field::new(label).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            if let Some(&chosen) = Select::new(label, Bind::given(at), &entries).id_salt("efs-export-preset").show(ui).events.committed() {
+                match chosen.checked_sub(1).and_then(|i| presets.get(i)) {
+                    Some(preset) => pick = Some(PresetPick::Apply(preset.clone())),
+                    None => _ = fields.insert("exportPreset".into(), json!("")),
+                }
             }
-        }
-        let save = Label::from(tl!("Save Preset…"));
-        if IconButton::new(IconId::new("save")).label(save.clone()).tooltip(save).id_salt("efs-export-preset-save").show(ui).clicked() {
-            fields.insert("__savePreset".into(), json!(if saved { current.clone() } else { String::new() }));
-            *focus_name = true;
-        }
-        let delete = Label::from(tl!("Delete Preset"));
-        let deleted =
-            IconButton::new(IconId::new("trash-2")).label(delete.clone()).tooltip(delete).enabled(saved).id_salt("efs-export-preset-delete").show(ui);
-        if saved && deleted.clicked() {
-            pick = Some(PresetPick::Delete(current.clone()));
-        }
+            let save = Label::from(tl!("Save Preset…"));
+            if IconButton::new(IconId::new("save")).label(save.clone()).tooltip(save).id_salt("efs-export-preset-save").show(ui).clicked() {
+                fields.insert("__savePreset".into(), json!(if saved { current.clone() } else { String::new() }));
+                *focus_name = true;
+            }
+            let delete = Label::from(tl!("Delete Preset"));
+            let trash = IconButton::new(IconId::new("trash-2")).label(delete.clone()).tooltip(delete);
+            let deleted = trash.enabled(saved).id_salt("efs-export-preset-delete").show(ui);
+            if saved && deleted.clicked() {
+                pick = Some(PresetPick::Delete(current.clone()));
+            }
+        });
     });
     pick
 }
@@ -115,10 +117,9 @@ pub(crate) fn set_folders(fields: &mut Map<String, Value>, mode: &str) -> bool {
 pub(crate) fn folders_row(ui: &mut Ui, fields: &mut Map<String, Value>, off: Option<&'static str>) {
     let current = folders(fields);
     let entries: Vec<Entry<&'static str>> = FOLDERS.iter().map(|(id, label)| Entry::new(*id, tl!(label))).collect();
+    let label = tl!("Folders:");
     let mut picked = None;
-    Row::new().show(ui, |ui, _| {
-        let label = tl!("Folders:");
-        Text::new(label).shade(Shade::Muted).show(ui);
+    Field::new(label).enabled(off.is_none()).show(ui, |ui, _| {
         picked = off_for(Select::new(label, Bind::given(current), &entries).id_salt("efs-folders"), off).show(ui).events.committed().copied();
     });
     if let Some(mode) = picked.filter(|m| *m != current) {
@@ -162,21 +163,22 @@ pub(crate) fn naming_row(ui: &mut Ui, fields: &mut Map<String, Value>, example: 
             fields.insert("name".into(), json!(pattern));
         }
         let label = tl!("Start at:");
-        Text::new(label).shade(Shade::Muted).show(ui);
         let start = counter_start(fields);
-        let field = NumberField::new(label, Bind::given(Some(start as f64)))
-            .range(0.0..=MAX_COUNTER_START as f64)
-            .step(1.0)
-            .fixed_decimals(0)
-            .commit_decimals(0)
-            .id_salt("efs-counter-start");
-        let typed = off_for(field, off).show(ui).edit.events.landed().copied().flatten();
-        if let Some(v) = typed.filter(|v| v.is_finite()) {
-            let v = v.round().clamp(0.0, MAX_COUNTER_START as f64) as u64;
-            if v != start {
-                fields.insert("counterStart".into(), json!(v));
+        Field::new(label).sizing(Sizing::Content).enabled(off.is_none()).show(ui, |ui, _| {
+            let field = NumberField::new(label, Bind::given(Some(start as f64)))
+                .range(0.0..=MAX_COUNTER_START as f64)
+                .step(1.0)
+                .fixed_decimals(0)
+                .commit_decimals(0)
+                .id_salt("efs-counter-start");
+            let typed = off_for(field, off).show(ui).edit.events.landed().copied().flatten();
+            if let Some(v) = typed.filter(|v| v.is_finite()) {
+                let v = v.round().clamp(0.0, MAX_COUNTER_START as f64) as u64;
+                if v != start {
+                    fields.insert("counterStart".into(), json!(v));
+                }
             }
-        }
+        });
     });
     if !example.is_empty() {
         let line = crate::i18n::fmt(tl!("Example: {name}"), &[("name", example)]);
@@ -195,10 +197,9 @@ pub(crate) fn platform_row(ui: &mut Ui, fields: &mut Map<String, Value>, off: Op
     let at = SCREEN_PRESETS.iter().position(|(id, _)| *id == current).map_or(0, |i| i + 1);
     let mut entries = vec![Entry::new(0, tl!("Custom"))];
     entries.extend(SCREEN_PRESETS.iter().enumerate().map(|(i, (_, label))| Entry::new(i + 1, tl!(label))));
+    let label = tl!("Preset:");
     let mut picked = None;
-    Row::new().show(ui, |ui, _| {
-        let label = tl!("Preset:");
-        Text::new(label).shade(Shade::Muted).show(ui);
+    Field::new(label).enabled(off.is_none()).show(ui, |ui, _| {
         picked = off_for(Select::new(label, Bind::given(at), &entries).id_salt("efs-preset"), off).show(ui).events.committed().copied();
     });
     match picked.filter(|i| *i != at).map(|i| i.checked_sub(1).and_then(|i| SCREEN_PRESETS.get(i))) {

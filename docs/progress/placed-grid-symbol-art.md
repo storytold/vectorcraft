@@ -1,0 +1,1 @@
+Symbol effects and nine-slice guides keep their proportions in an unflipped linked Grid Repeat when the file is scaled inside live artwork. The grid keeps the original layout squares of its symbol instances.

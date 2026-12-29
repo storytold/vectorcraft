@@ -430,11 +430,13 @@ fn png_scale(b: Rect) -> Option<f64> {
     Some((COPY_PNG_SIDE / b.width().max(b.height())).min(1.0)).filter(|s| *s >= MIN_COPY_PNG_SCALE)
 }
 
-/// A PNG of `doc`, whose one artboard is `b`, at `scale` pixels per point.
-fn png_of(doc: &Document, b: Rect, scale: f64) -> Result<Png> {
+/// A PNG of `doc`, whose one artboard is `b` and whose links are looked for from `base`, at `scale`
+/// pixels per point.
+fn png_of(doc: &Document, base: links::LinkBase<'_>, b: Rect, scale: f64) -> Result<Png> {
     const C: &str = "clipboard.exportPng";
     let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
-    let (png, warnings) = fileio::encode_with_warnings(doc, "png", &json!({ "scale": scale, "background": "transparent" }))?;
+    let options = json!({ "scale": scale, "background": "transparent" });
+    let (png, warnings) = fileio::encode_with_warnings_and_base(doc, "png", &options, base)?;
     Ok((png, w, h, warnings))
 }
 
@@ -494,11 +496,11 @@ impl Clipboard {
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
-    /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
+    /// [`fileio::encode_with_warnings_and_base`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
         self.as_copied(|| {
             let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
-            let (png, w, h, warnings) = png_of(&doc, b, scale)?;
+            let (png, w, h, warnings) = png_of(&doc, self.copy_scope.links.base(), b, scale)?;
             notes.extend(warnings);
             Ok(Some((png, w, h, notes)))
         })
@@ -508,7 +510,7 @@ impl Clipboard {
     /// converted through the active color spaces: those of the payload when it is a fallback in one.
     #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
-        self.with_copy_scope(|| png_of(&fileio::with_single_artboard(self.shown_document(), b, "Clipboard"), b, scale))
+        self.with_copy_scope(|| png_of(&fileio::with_single_artboard(self.shown_document(), b, "Clipboard"), self.copy_scope.links.base(), b, scale))
     }
 
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
@@ -517,7 +519,7 @@ impl Clipboard {
         self.as_copied(|| {
             let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
             let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
-            match png_of(&doc, b, scale) {
+            match png_of(&doc, self.copy_scope.links.base(), b, scale) {
                 Ok((png, _, _, warnings)) => {
                     notes.extend(warnings);
                     (Some(png), notes)
@@ -541,7 +543,8 @@ impl Clipboard {
     fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
         self.as_copied(|| {
             let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
-            let (bytes, warnings) = fileio::encode_with_warnings(&doc, format, p)?;
+            let base = self.copy_scope.links.base();
+            let (bytes, warnings) = fileio::encode_with_warnings_and_base(&doc, format, p, base)?;
             notes.extend(warnings);
             Ok(Some((bytes, notes)))
         })
@@ -552,7 +555,8 @@ impl Clipboard {
     pub fn emf(&self) -> Result<Option<vectorcraft_metafile::Output>> {
         self.as_copied(|| {
             let Some((doc, _, mut warnings)) = self.cropped() else { return Ok(None) };
-            let made = fileio::encode_all(&doc, "emf", &json!({}))?;
+            let base = self.copy_scope.links.base();
+            let made = fileio::encode_all_with_base(&doc, "emf", &json!({}), base)?;
             warnings.extend(made.notes());
             let changes_look = made.metafile_changes_look;
             Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
@@ -1217,15 +1221,16 @@ fn drop_center_marks(nodes: &mut Vec<Arc<Node>>) {
             path.anchor_count() != 1 || shows_a_point(path.subpaths.iter().any(|s| s.closed), &node.appearance)
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } if node.appearance.items.is_empty() && node.appearance.effects.is_empty() => {
-            let clips = node.clips();
+            let clip_at = node.clipping_path_index();
             let Some(children) = Arc::make_mut(node).children_mut().filter(|c| !c.is_empty()) else { return true };
-            // The first object of a clip group is its clipping path, whatever it is.
-            let clipping = clips.then(|| children.remove(0));
+            // The clipping path of a clip group stays, whatever it is, below or on top of the art left.
+            let clipping = clip_at.map(|at| children.remove(at));
             let clipped = !children.is_empty();
             drop_center_marks(children);
             let emptied = clipped && children.is_empty();
             let clip_shows = clipping.as_ref().is_some_and(|c| !matches!(c.kind, NodeKind::Path { .. }) || c.appearance.paints_members());
-            children.splice(0..0, clipping);
+            let at = if clip_at == Some(0) { 0 } else { children.len() };
+            children.splice(at..at, clipping);
             !emptied || clip_shows
         }
         _ => true,
@@ -1346,7 +1351,8 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
 
 fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importPdf";
-    let bytes = data_param(p, C)?;
+    // Each read below shares the file rather than copying it.
+    let bytes = Arc::new(data_param(p, C)?);
     let page = match p.get("page") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64().filter(|n| (1..=100_000).contains(n)).ok_or_else(|| bad(C, "page must be a whole number from 1"))? as usize,
@@ -1360,7 +1366,7 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
-        match vectorcraft_doc::cancel::quiet(|| fileio::load_with("Clipboard.ai", &bytes, &opts)) {
+        match vectorcraft_doc::cancel::quiet(|| fileio::load_shared_with("Clipboard.ai", &bytes, &opts)) {
             Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded, fonts),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
@@ -1370,11 +1376,11 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Cancelled => e,
         _ => bad(C, e.to_string()),
     };
-    let (mut doc, warnings) = match fileio::page_document(&bytes, page - 1, &opts) {
+    let (mut doc, warnings) = match fileio::shared_page_document(&bytes, page - 1, &opts) {
         // For a .ai saved without PDF compatibility, the clipboard takes every object of its
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
-            let loaded = fileio::load_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
+            let loaded = fileio::load_shared_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
             return import_loaded(s, p, C, loaded, fonts);
         }
         read => read.map_err(import_error)?,

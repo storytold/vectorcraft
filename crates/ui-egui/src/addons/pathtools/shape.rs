@@ -4,25 +4,30 @@
 //! Tool's next shape (`tool.setOption`). Convert turns selected plain shapes into parametric ones.
 //! Canceling a field edit or a Shape choice restores its opening value: on a selected shape the
 //! edit is one undo step that the cancel takes back, and the tool's next shape keeps its option.
-//! For the tool's next shape, a highlighted Shape entry applies only once it is chosen.
+//! For the tool's next shape, a highlighted Shape entry applies only once it is chosen. Open Slice
+//! draws a slice as an open path, without the straight edges to the shape's center.
 
 use craft::behavior::{EditEvent, EditEvents, GestureId};
 use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, clicked};
 use craft::ui::display::{Divider, Text};
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_tools::addons::parametric_shape::{self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read};
+use vectorcraft_tools::addons::parametric_shape::{
+    self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read, read_drawn,
+};
 
-use super::{row, run};
+use super::{place, row, run};
 use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_event};
+use crate::field_grid::halves;
 use crate::panels::empty_state;
 use crate::{VectorcraftApp, fields};
 
@@ -74,6 +79,24 @@ pub(super) fn target(app: &VectorcraftApp) -> (Option<NodeId>, ParametricShape) 
     }
     let fallback = ParametricShape::new(ShapeKind::Polygon, Point::ZERO, 100.0, 100.0);
     (None, apply(fallback, &app.session.tool_options_of(tool::ID)).unwrap_or(fallback))
+}
+
+/// Whether the slice of what the panel edits ([`target`]) is drawn open: shape `id`, else the tool's next shape.
+fn slice_open(app: &VectorcraftApp, id: Option<NodeId>) -> bool {
+    match id {
+        Some(id) => app.session.active().and_then(|st| st.doc.node(id)).and_then(read_drawn).is_some_and(|s| s.slice_open),
+        None => app.session.tool_options_of(tool::ID).get("sliceOpen").and_then(Value::as_bool).unwrap_or_default(),
+    }
+}
+
+/// The Open Slice checkbox, showing `open`: a click's edit, as the params it sends.
+fn open_slice_box(ui: &mut Ui, open: bool) -> EditEvents<Option<Value>> {
+    Checkbox::new(Bind::given(open))
+        .label(tl!("Open Slice"))
+        .tooltip(tl!("Draw a slice as an open path, without the straight edges to the center"))
+        .show(ui)
+        .events
+        .map(|on| Some(json!({ "sliceOpen": on })))
 }
 
 /// Whether anchors are direct-selected, so that the selection's box is the box around them.
@@ -133,6 +156,39 @@ fn set(app: &mut VectorcraftApp, id: NodeId, gesture: Option<GestureId>, p: &Val
     run(app, "addon.pathtools.shape.set", p);
 }
 
+/// The fields of the values that depend on the kind of `s`, and its rotation; `edits` gets what they edited this pass.
+fn own_values(ui: &mut Ui, s: &ParametricShape, lengths: LengthUnits, edits: &mut Vec<EditEvents<Option<Value>>>) {
+    if s.kind.counted() {
+        let count = |ui: &mut Ui| {
+            let field = NumberField::new(tl!("Count"), Bind::given(Some(f64::from(s.count)))).range(f64::from(MIN_COUNT)..=f64::from(MAX_COUNT));
+            Some(number(field.fixed_decimals(0).sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ "count": v })))
+        };
+        edits.extend(place(ui, "Count", "parametric-shape-count", count));
+    }
+    let rotation = |ui: &mut Ui| {
+        let field = NumberField::new(tl!("Rotation"), Bind::given(Some(s.rotation))).unit_kind(UnitKind::Degrees);
+        Some(number(field.fixed_decimals(1).sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ "rotation": v })))
+    };
+    edits.extend(place(ui, "Rotation", "parametric-shape-rotation", rotation));
+    // The kind's own values, as percentages of their fraction.
+    for ((key, v), (range, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
+        let Some(r) = range else { continue };
+        let own = |ui: &mut Ui| {
+            let field = NumberField::new(tl!(label), Bind::given(Some(v * 100.0))).range(r.min * 100.0..=r.max * 100.0);
+            let field = field.unit_kind(UnitKind::Percent).fixed_decimals(0).sizing(Sizing::FillWidth);
+            Some(number(field.show(ui).edit.events, |x| json!({ key: x / 100.0 })))
+        };
+        edits.extend(place(ui, label, key, own));
+    }
+    if s.kind.rounds() {
+        let radius = |ui: &mut Ui| {
+            let field = fields::size_field(ui, tl!("Corner Radius"), Some(s.radius), lengths).range(0.0..=MAX_SIZE);
+            Some(number(field.sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ "radius": v })))
+        };
+        edits.extend(place(ui, "Corner Radius", "parametric-shape-radius", radius));
+    }
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         empty_state(ui, "dc-parametric-shape", tl!("No document"), tl!("Open a document to draw parametric shapes."));
@@ -163,49 +219,27 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(select.show(ui).events.map(|k| Some(json!({ "kind": k.id() }))))
     };
     let shape = row(ui, "Shape", "parametric-shape-kind", kind).unwrap_or_default();
-    if s.kind.counted() {
-        let count = |ui: &mut Ui| {
-            let field = NumberField::new(tl!("Count"), Bind::given(Some(f64::from(s.count)))).range(f64::from(MIN_COUNT)..=f64::from(MAX_COUNT));
-            Some(number(field.fixed_decimals(0).show(ui).edit.events, |v| json!({ "count": v })))
-        };
-        edits.extend(row(ui, "Count", "parametric-shape-count", count));
-    }
-    for (label, key, v) in [("W", "width", s.width), ("H", "height", s.height)] {
-        let size = |ui: &mut Ui| {
-            let field = fields::size_field(ui, tl!(label), Some(v), lengths).range(MIN_SIZE..=MAX_SIZE);
-            Some(number(field.show(ui).edit.events, |v| json!({ key: v })))
-        };
-        edits.extend(row(ui, label, key, size));
-    }
-    let rotation = |ui: &mut Ui| {
-        let field = NumberField::new(tl!("Rotation"), Bind::given(Some(s.rotation))).unit_kind(UnitKind::Degrees);
-        Some(number(field.fixed_decimals(1).show(ui).edit.events, |v| json!({ "rotation": v })))
-    };
-    edits.extend(row(ui, "Rotation", "parametric-shape-rotation", rotation));
-    if s.kind.slices() {
-        for (label, key, value) in [("Slice Start", "sliceStart", s.slice_start), ("Slice End", "sliceEnd", s.slice_end)] {
-            let angle = |ui: &mut Ui| {
-                let field = NumberField::new(tl!(label), Bind::given(Some(value))).range(0.0..=360.0).unit_kind(UnitKind::Degrees);
-                Some(number(field.fixed_decimals(1).show(ui).edit.events, |angle| json!({ key: angle })))
+    halves(ui, "parametric-shape-size", |ui| {
+        for (label, key, v) in [("W", "width", s.width), ("H", "height", s.height)] {
+            let size = |ui: &mut Ui| {
+                let field = fields::size_field(ui, tl!(label), Some(v), lengths).range(MIN_SIZE..=MAX_SIZE);
+                Some(number(field.sizing(Sizing::FillWidth).show(ui).edit.events, |v| json!({ key: v })))
             };
-            edits.extend(row(ui, label, key, angle));
+            edits.extend(place(ui, label, key, size));
         }
-    }
-    // The kind's own values, as percentages of their fraction.
-    for ((key, v), (range, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
-        let Some(r) = range else { continue };
-        let own = |ui: &mut Ui| {
-            let field = NumberField::new(tl!(label), Bind::given(Some(v * 100.0))).range(r.min * 100.0..=r.max * 100.0);
-            Some(number(field.unit_kind(UnitKind::Percent).fixed_decimals(0).show(ui).edit.events, |x| json!({ key: x / 100.0 })))
-        };
-        edits.extend(row(ui, label, key, own));
-    }
-    if s.kind.rounds() {
-        let radius = |ui: &mut Ui| {
-            let field = fields::size_field(ui, tl!("Corner Radius"), Some(s.radius), lengths).range(0.0..=MAX_SIZE);
-            Some(number(field.show(ui).edit.events, |v| json!({ "radius": v })))
-        };
-        edits.extend(row(ui, "Corner Radius", "parametric-shape-radius", radius));
+    });
+    halves(ui, "parametric-shape-values", |ui| own_values(ui, &s, lengths, &mut edits));
+    if s.kind.slices() {
+        halves(ui, "parametric-shape-slice", |ui| {
+            for (label, key, value) in [("Slice Start", "sliceStart", s.slice_start), ("Slice End", "sliceEnd", s.slice_end)] {
+                let angle = |ui: &mut Ui| {
+                    let field = NumberField::new(tl!(label), Bind::given(Some(value))).range(0.0..=360.0).unit_kind(UnitKind::Degrees);
+                    Some(number(field.fixed_decimals(1).sizing(Sizing::FillWidth).show(ui).edit.events, |angle| json!({ key: angle })))
+                };
+                edits.extend(place(ui, label, key, angle));
+            }
+        });
+        edits.push(open_slice_box(ui, slice_open(app, id)));
     }
     Divider::horizontal().show(ui);
     let convert = clicked(&Button::new(tl!("Convert to Parametric Shape")).sizing(Sizing::FillWidth).enabled(plain).show(ui));

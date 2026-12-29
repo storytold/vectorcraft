@@ -47,11 +47,12 @@ mod blend_spec;
 mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod copies;
+pub use copies::copy_room_limited;
+pub(crate) use copies::take_copy;
 pub use copies::{
-    CopiesMade, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
+    CopiesMade, CopyRoom, EffectCopies, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, gradient_lines, own_anchors, paint_lines,
     path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies, without_copy_room,
 };
-pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
 mod mesh;
 mod outline;
@@ -59,7 +60,7 @@ mod warp;
 
 pub use blend_spec::{
     BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
-    BlendSplit,
+    BlendSplit, SpineNumbering,
 };
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};
@@ -69,23 +70,26 @@ pub use envelope::{
     envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
+pub use expand::max_generated;
+#[cfg(feature = "generated-limit")]
+pub use expand::with_max_generated;
 pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
     counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
     expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
-    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, forget_generation_refusals, generation_left,
-    generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live, undoing_failed_work,
-    warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work, without_second_charge,
-    work_left,
+    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, fits_copied_path, forget_generation_refusals,
+    generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost,
+    mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation, subtree_has_live,
+    undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work, with_placement_work,
+    with_placement_work_limiting_copies, without_second_charge, work_left,
 };
 pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
 pub(crate) use expand::{
-    TileWork, blend_as_group, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset, max_outset_enveloped,
-    max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+    TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
+    max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub(crate) use expand::{blend_step_room, max_outset_reshaped};
-pub use expand::{charge_generated_only, fits_generation, fits_placement_work};
+pub use expand::{charge_generated_only, fits_generation, fits_placement_work, placement_unspent, set_placement_left};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -98,7 +102,7 @@ pub use outline::{
 };
 pub use warp::{
     MAX_PIECES as MAX_WARP_PIECES, WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within,
-    map_smooth_within, pieces, uses_net, warp_point, warp_version,
+    map_smooth_within, nonlinear_anchors, pieces, uses_net, warp_point, warp_version,
 };
 
 #[cfg(test)]

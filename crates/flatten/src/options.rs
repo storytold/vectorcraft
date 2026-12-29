@@ -119,6 +119,18 @@ pub struct FlattenOptions {
     /// RGB), so rasterized areas are in process inks alone. Not a preset option.
     #[serde(skip)]
     pub process_images: bool,
+    /// The file holds an opaque image as it is, with an image of the see-through art over a part of
+    /// it, where both have the same colors (PDF export). Not a preset option.
+    #[serde(skip)]
+    pub keeps_images: bool,
+    /// The file's RGB images are in the inks that a rasterized area of a CMYK document has. Only used
+    /// with [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub separates_images: bool,
+    /// The file writes images with more than the second number of pixels per inch at the first. Only
+    /// used with [`Self::keeps_images`]. Not a preset option.
+    #[serde(skip)]
+    pub downsamples_images: Option<(f64, f64)>,
     /// The file's colors are RGB, which don't mix with a spot ink on its plates (a PDF whose colors
     /// are converted to RGB), so areas that mix a spot ink with process inks are in process inks
     /// alone. Not a preset option.
@@ -166,6 +178,11 @@ pub struct FlattenOptions {
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The flat art replaces the objects in the document, so the flattening fails when a geometry
+    /// effect of one of them could not be applied in full. Off for exports and the Flattener Preview,
+    /// which show the art as the canvas draws it. Not a preset option.
+    #[serde(skip)]
+    pub whole_effects: bool,
     /// The document is a plate of PostScript separations: every color is the gray of one ink's
     /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
     /// have none, and flat colors stay grays. Not a preset option.
@@ -221,6 +238,9 @@ impl FlattenOptions {
             over_white: None,
             ink_images: false,
             process_images: false,
+            keeps_images: false,
+            separates_images: false,
+            downsamples_images: None,
             process_mixes: false,
             discards_overprints: false,
             converts_spots: false,
@@ -231,6 +251,7 @@ impl FlattenOptions {
             clip_layer_groups: vec![],
             target_clip_layers: vec![],
             in_layers: false,
+            whole_effects: false,
             plate: false,
         }
     }
@@ -588,12 +609,12 @@ impl<'a> Painters<'a> {
         let mut drawn_elsewhere = false;
         match &n.kind {
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-                // The members after a clipping path paint only inside its bounds, unless the
+                // The members a clipping path clips paint only inside its bounds, unless the
                 // group's or layer's own effects draw them elsewhere. The clipping path itself is
                 // added with the clip around the group.
                 let own_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-                let clips = n.clips() && !own_effects;
-                let inner = match n.children().and_then(|c| c.first()).filter(|_| clips) {
+                let clip_at = n.clipping_path_index().filter(|_| !own_effects);
+                let inner = match clip_at.and_then(|at| n.children()?.get(at)) {
                     Some(path) => {
                         let bounds = effects::clip_outline(path).map(|(p, _)| craft_geom::kurbo::Shape::bounding_box(&p).inflate(1.0, 1.0));
                         // A clipping path without an outline shows nothing.
@@ -606,7 +627,7 @@ impl<'a> Painters<'a> {
                     None => clip,
                 };
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
-                    self.add(c, transparent, if clips && i == 0 { clip } else { inner });
+                    self.add(c, transparent, if clip_at == Some(i) { clip } else { inner });
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {}

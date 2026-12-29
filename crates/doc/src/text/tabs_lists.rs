@@ -238,7 +238,7 @@ fn read_start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::
         }
         _ => return Err(serde::de::Error::custom("a list start must be a whole number")),
     };
-    Ok(u32::try_from(start).ok())
+    u32::try_from(start).map(Some).map_err(serde::de::Error::custom)
 }
 
 /// Is `level` the first list level, which the file does not save?
