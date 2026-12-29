@@ -315,7 +315,7 @@ pub(super) fn picture<'a>(
             }
         });
         let mut job = if same_job { previous.as_mut().and_then(|cached| cached.job.take()) } else { None };
-        let doc = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.as_ref());
+        let doc = open.preview.as_ref().and_then(|(_, preview)| preview.as_ref().as_ref().ok()).map_or(st.doc.as_ref(), |(_, art)| art.doc.as_ref());
         let _reads = doc.use_prepared_placed_reads();
         let result = compose(app, doc, layout, sheet, (rect, grid), (&mut job, art_texture), art).map_err(|()| clock());
         if result.is_err()

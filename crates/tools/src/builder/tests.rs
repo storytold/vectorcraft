@@ -880,6 +880,48 @@ fn map_of(d: &Document, s: &Selection) -> BuilderMap {
     BuilderMap::new(d, &sorted_roots(d, &s.objects), true, true).0
 }
 
+/// A map of closed paths holds the sweep it was made from, whichever constructor makes it, and
+/// merges its regions the same after it lets go of the sweep. An open path leaves the map without one.
+#[test]
+fn shape_builder_map_holds_the_sweep_its_merges_take() {
+    let square = |x: f64, key| po::Shape::new(shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), FillRule::NonZero, key);
+    let squares = [square(0.0, 0), square(50.0, 1)];
+    for mut map in [BuilderMap::of_shapes(squares.to_vec(), true, 0.0), BuilderMap::checked(squares.to_vec(), true, 0.0)] {
+        assert!(map.holds_sweep());
+        let touched = map.merge_touched(&[Point::new(25.0, 50.0), Point::new(75.0, 50.0)], None, None);
+        let inputs: Vec<MergeInput> = squares.iter().map(|s| MergeInput { outline: Some(s.path.clone()), fill_closes: true }).collect();
+        let merged = merge_geometry(&map, &touched, 0.0, &inputs);
+        assert_eq!(merged.union.bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        map.release_sweep();
+        assert!(!map.holds_sweep());
+        assert_eq!(merge_geometry(&map, &touched, 0.0, &inputs), merged);
+    }
+    let line = PathData::single(SubPath::polyline(&[Point::new(-10.0, 50.0), Point::new(160.0, 50.0)], false));
+    let cut = [square(0.0, 0), po::Shape::new(line, FillRule::NonZero, 1)];
+    let map = BuilderMap::of_shapes(cut.to_vec(), true, 0.0);
+    assert_eq!(map.regions.len(), 2);
+    assert!(!map.holds_sweep());
+}
+
+/// An option that puts the tool's map away takes its sweep too, unless a merge still has the map.
+#[test]
+fn shape_builder_option_releases_the_sweep_of_the_old_map() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    for shared in [false, true] {
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert!(t.cache.built.map.holds_sweep());
+        let merge = shared.then(|| Arc::clone(&t.cache.built.map));
+        t.set_option("highlightFill", &json!(true));
+        assert_eq!(t.cache.built.map.holds_sweep(), shared);
+        drop(merge);
+    }
+}
+
 /// Each closed path a merge changes keeps its lines outside the merged region where its curves
 /// cross themselves, and gets no lines of the other paths: three rings of six looped curves, each
 /// turned from the last, where three clicks one after another each merge a region (#12847).

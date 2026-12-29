@@ -1117,6 +1117,25 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     assert!(fill(&app, target).is_registration(), "Registration stays linked");
 }
 
+#[test]
+fn a_registration_tint_drop_keeps_its_link_in_another_document() {
+    let (mut app, ctx) = app_with_canvas();
+    let name = "Shared Swatch";
+    app.run("swatch.new", json!({"name": name, "swatch": "[Registration]", "tint": 40})).unwrap();
+    let payload = swatch_drop(&app, vec![name]);
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("swatch.new", json!({"name": name, "color": "#0000ff"})).unwrap();
+    let target = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+
+    drop_at(&mut app, payload, Point::new(250.0, 70.0), DropOperation::Move).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    let fill = doc.node(target).unwrap().appearance.fill_paint();
+    assert_eq!(fill, doc.tint_paint("[Registration]", 0.4).unwrap());
+}
+
 /// Makes pattern "Checks" of one square of `color` in the active document.
 fn make_checks(app: &mut VectorcraftApp, color: &str) {
     let tile = app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();

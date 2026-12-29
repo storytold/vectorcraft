@@ -11,12 +11,13 @@ use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, S
 use kurbo::{ParamCurveArclen, PathEl};
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::inks::shown_rgb8;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
 use crate::aci::nearest_aci;
-use crate::{CAP_HEIGHT, ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat};
+use crate::{ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat, cap_height};
 use craft_dxf::drawing::{Block, Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
@@ -1142,13 +1143,13 @@ impl<'a> Scene<'a> {
     fn paint_rgb(&mut self, p: &Paint) -> Option<[u8; 3]> {
         match p {
             Paint::None => None,
-            Paint::Solid { color, .. } => Some(rgb_of(color)),
+            Paint::Solid { color, .. } => Some(shown_rgb8(self.doc, color)),
             Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g) => None,
             Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
                 let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
-                Some(first.map_or([128; 3], |c| rgb_of(&c)))
+                Some(first.map_or([128; 3], |c| shown_rgb8(self.doc, &c)))
             }
         }
     }
@@ -1158,7 +1159,7 @@ impl<'a> Scene<'a> {
         self.warn("gradients are written as one colour, the average of their stops");
         let stops = &g.gradient.stops;
         let n = stops.len().max(1) as f64;
-        let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
+        let sum = stops.iter().map(|s| shown_rgb8(self.doc, &s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
         sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8)
     }
 
@@ -1699,7 +1700,8 @@ impl<'a> Scene<'a> {
     }
 
     /// Type: glyph outlines ([`Self::outlines_type`]), else one text entity per run of each line,
-    /// whose height (group 40) is [`CAP_HEIGHT`] times the em size its run is drawn at
+    /// whose height (group 40) is the cap height of its run's font ([`cap_height`]: the font the
+    /// document carries for it, where one draws it) at the em size its run is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if self.outlines_type(t) {
@@ -1714,9 +1716,15 @@ impl<'a> Scene<'a> {
         if !n.appearance.items.is_empty() {
             self.warn(TYPE_ITEMS);
         }
-        let resolved = vectorcraft_text::FontDb::global().font_heights_resolved(t);
+        // Laid out as it is drawn. The styles are read from the runs as layout sets them: each run
+        // that a font the document carries draws is bound to that font, whose face is kept until
+        // the heights are written, and takes its em size in it.
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, t);
+        let carried = vectorcraft_text::in_file_fonts(db, t);
+        let t = carried.as_ref().map_or(t, |(bound, _)| bound);
+        let resolved = db.font_heights_resolved(t);
         let t = &*resolved;
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let plain = t.plain_text();
         let xf = self.to_dxf * t.xf;
         let [a, b, c, d, _, _] = xf.as_coeffs();
@@ -1752,7 +1760,7 @@ impl<'a> Scene<'a> {
                 let style = self.style(rgb, 1.0, None, None);
                 let text_style = self.text_style(&cs.font_family);
                 // The height is that of the size the layout draws: Shrink Text to Fit scales the size by `layout.fit_scale`.
-                let height = cs.size * layout.fit_scale * cs.v_scale / 100.0 * CAP_HEIGHT * across;
+                let height = cs.size * layout.fit_scale * cs.v_scale / 100.0 * cap_height(cs) * across;
                 let width = if cs.v_scale > 0.0 { cs.h_scale / cs.v_scale } else { 1.0 };
                 let origin = run.iter().map(|g| g.origin).min_by(|p, q| p.x.total_cmp(&q.x)).unwrap_or(first.origin);
                 let p = self.pt(t.xf * origin);
@@ -1917,12 +1925,6 @@ impl<'a> Scene<'a> {
         let prefix = if converted { "cmyk-" } else { "" };
         Ok((DxfImage { name: format!("{prefix}{key}.{}", self.o.raster.extension()), bytes }, size))
     }
-}
-
-/// Colour `c` in 8-bit RGB.
-fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
-    let [r, g, b, _] = c.to_rgba8(1.0);
-    [r, g, b]
 }
 
 #[cfg(test)]
