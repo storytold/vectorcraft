@@ -2188,9 +2188,13 @@ fn in_place_of(out: &mut Document, n: &Node, report: &FlattenReport, mut group: 
 /// inside a group or page where that is `enclosing`: the effects of `m` draw around the composite of its
 /// members, and the images of those effects are no elements of that knockout group. A layer keeps its
 /// ruler guides and its clipping path. One whose clipping path paints is left as it is, since that paint
-/// is an element of the same knockout group.
+/// is an element of the same knockout group, and so is one with sublayers, which the writers look for
+/// only in layers and in the clip groups directly in them.
 fn nest_knockout_members(d: &mut Document, m: &mut Node, enclosing: bool) {
-    if !m.knocks_out(enclosing) || matches!(m.kind, NodeKind::Group { clip: true, .. }) {
+    fn holds_layer(n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| c.is_layer() || (matches!(c.kind, NodeKind::Group { clip: true, .. }) && holds_layer(c)))
+    }
+    if !m.knocks_out(enclosing) || matches!(m.kind, NodeKind::Group { clip: true, .. }) || (m.is_layer() && holds_layer(m)) {
         return;
     }
     let paints_clip = m.clipping_path().is_some_and(|clip| {
