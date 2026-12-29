@@ -786,6 +786,8 @@ fn eps_flattens_unexpanded_pattern_fills_that_it_writes_as_tiles() {
 #[test]
 fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
     use crate::cmd::flatten::{FlattenOptions, OverWhite, unexpanded_tiles_show_transparency};
+    use std::sync::Arc;
+
     use craft_geom::{Affine, Rect};
     use vectorcraft_doc::{Node, NodeKind};
 
@@ -799,11 +801,41 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         let NodeKind::Path { clipping, .. } = &mut n.kind else { panic!("a path") };
         *clipping = true;
     }
+    fn guide(n: &mut Node) {
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+        *guide = true;
+    }
+    fn empty(n: &mut Node) {
+        let NodeKind::Path { path, live, .. } = &mut n.kind else { panic!("a path") };
+        (*path, *live) = (Default::default(), None);
+    }
+    /// A group of a see-through path and a hidden one that has [`copied`]'s copies.
+    fn hidden_copies(n: &mut Node) {
+        let mut hidden = n.clone();
+        copied(&mut hidden);
+        hidden.visible = false;
+        n.opacity = 0.5;
+        *n = Node::group(vectorcraft_doc::NodeId(9001), vec![Arc::new(n.clone()), Arc::new(hidden)]);
+    }
+    /// A compound path of `n`, which has the fill.
+    fn compound(n: &mut Node) {
+        let member = Node { id: vectorcraft_doc::NodeId(9002), appearance: Default::default(), ..n.clone() };
+        n.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() };
+    }
+    /// A compound path without paint, whose member has the fill of `n`.
+    fn compound_member(n: &mut Node) {
+        let member = Node { id: vectorcraft_doc::NodeId(9002), ..n.clone() };
+        n.appearance = Default::default();
+        n.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() };
+    }
     type Edit = fn(&mut Node);
+    /// What the case is, where the pattern is placed, its tile, its shape, the page, and whether the fill
+    /// counts for a file without transparency and for EPS.
+    type Case = (&'static str, Affine, Edit, Edit, Rect, [bool; 2]);
     let see_through: Edit = |n| n.opacity = 0.5;
     // The whole square, and part of one tile.
     let (whole, part) = (Rect::new(0.0, 0.0, 200.0, 200.0), Rect::new(72.0, 72.0, 73.0, 73.0));
-    let cases: [(&str, Affine, Edit, Edit, Rect, [bool; 2]); _] = [
+    let cases: [Case; _] = [
         ("see-through tiles", Affine::IDENTITY, see_through, |_| {}, whole, [true, true]),
         ("opaque tiles", Affine::IDENTITY, |_| {}, |_| {}, whole, [false, false]),
         ("more tiles than a fill places", Affine::scale(1e-3), see_through, |_| {}, whole, [true, false]),
@@ -811,7 +843,12 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         ("such tiles with one on the page", Affine::IDENTITY, copied, |_| {}, part, [true, true]),
         ("a placement that cannot be inverted", Affine::scale(0.0), see_through, |_| {}, whole, [false, false]),
         ("a hidden shape", Affine::IDENTITY, see_through, |n| n.visible = false, whole, [false, false]),
+        ("too many copies of hidden art only", Affine::IDENTITY, hidden_copies, |_| {}, whole, [true, true]),
         ("a clipping path", Affine::IDENTITY, see_through, clip, whole, [false, false]),
+        ("a guide", Affine::IDENTITY, see_through, guide, whole, [false, false]),
+        ("a path without points", Affine::IDENTITY, see_through, empty, whole, [false, false]),
+        ("a compound path", Affine::IDENTITY, see_through, compound, whole, [true, true]),
+        ("a member of a compound path", Affine::IDENTITY, see_through, compound_member, whole, [false, false]),
     ];
     for (case, xf, tile, shape, page, counts) in cases {
         let (mut s, square) = green_pattern_over_blue(xf, tile);

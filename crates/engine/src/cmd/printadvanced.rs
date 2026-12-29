@@ -220,7 +220,7 @@ fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[R
     if drew_contours && pages.is_none_or(|pages| !pages.is_empty()) {
         let areas = super::print::shown_areas(pages.unwrap_or_default(), false);
         let flattener = (o.line_art_ppi.min(o.gradient_ppi), false);
-        let flatten = |art: &Document| flatten_document_noting_undecoded(art, o, None, None).ok().and_then(|(flat, _)| flat);
+        let flatten = |art: &Document| flatten_document_noting_undecoded(art, o, pages, None).ok().and_then(|(flat, _)| flat);
         for warning in flattened_contour_warnings_over(doc, &areas, flattener, HiddenArtwork::Omitted, flatten) {
             if !output.losses.iter().any(|loss| loss == warning) {
                 output.losses.push(warning.to_owned());

@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Rect};
+use craft_geom::{Affine, BezPath, PathData, Rect};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, MAX_TILE_WORK, PatternDef, art_size, place_art};
@@ -476,6 +476,7 @@ pub(crate) fn keeps_transparent_tiles(
 /// Which pattern fills a writer draws as their tiles. It draws the others in one paint, with a warning.
 #[derive(Clone, Copy)]
 pub(crate) enum TilesWritten<'a> {
+    /// Every fill, as a pattern of the file, also one of more tiles than a fill places.
     All,
     /// Those of no more tiles than a fill places, when the tiles over the whole shape, or those over one of
     /// these pages, hold no more than a page can ([`TileWork`](vectorcraft_render::effects::TileWork)).
@@ -485,7 +486,8 @@ pub(crate) enum TilesWritten<'a> {
 /// Whether pattern fill `item` of path `l` lays tiles over the shape it paints that `written` says are
 /// written. The copies that the effects of the tiles make count.
 fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritten<'_>) -> bool {
-    use vectorcraft_render::effects::{TileWork, copied_size};
+    use vectorcraft_brush::BrushLookup;
+    use vectorcraft_render::effects::{TileWork, TileWriter, TypeStrokes, copied_size};
 
     let reshaped = reshaped(d, l);
     let l = reshaped.as_ref().unwrap_or(l);
@@ -498,15 +500,40 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     let TilesWritten::WithinLimits(pages) = written else {
         return too_many || !def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).is_empty();
     };
-    let room = TileWork::default().left();
-    let size = |of: fn(&Node) -> usize| def.art.iter().map(|a| of(a)).fold(0, usize::saturating_add);
-    let per_tile = size(art_size).max(size(copied_size));
-    let fit = |area: Rect| {
-        let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
-        count > 0 && per_tile.saturating_mul(count) <= room
+    if too_many {
+        return false;
+    }
+    let mut work = TileWork::default();
+    let room = work.left();
+    let copied = def.art.iter().filter_map(|a| without_hidden(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
+    let writer = TileWriter {
+        type_outlines: true,
+        type_strokes: TypeStrokes::InType,
+        trimmed_outlines: true,
+        clipped_strokes: true,
+        diamond_quadrants: true,
+        ..TileWriter::default()
+    }
+    .drawn_under(xf);
+    let brushes = BrushLookup::default();
+    let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
+        let (brush, path) = (brushes.stroke(d, st)?, path?);
+        Some(vectorcraft_brush::stroke_pieces_within(d, &brush, path, st, left))
     };
-    let on_pages = || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area));
-    !too_many && (fit(bounds) || on_pages())
+    let mut fit = |area: Rect| {
+        let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
+        count > 0 && copied.saturating_mul(count) <= room && work.reserve(d, def, count, writer, &mut brush_art)
+    };
+    fit(bounds) || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area))
+}
+
+/// Tile art `n` without the hidden objects in it; `None` when it is hidden.
+fn without_hidden(n: &Node) -> Option<Node> {
+    let mut n = n.visible.then(|| n.clone())?;
+    if let Some(children) = n.children_mut() {
+        *children = children.iter().filter_map(|c| without_hidden(c)).map(Arc::new).collect();
+    }
+    Some(n)
 }
 
 /// Whether `n` is shown and isn't a template layer.
