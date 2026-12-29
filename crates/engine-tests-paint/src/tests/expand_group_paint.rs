@@ -804,17 +804,68 @@ fn expand_leaves_live_objects_in_a_group_that_3d_faces_read() {
 }
 
 /// The strokes in the art of a symbol instance count for the Stroke option unless Expand keeps them for the
-/// faces of a 3D effect around the instance.
+/// faces of a 3D effect around the instance. An instance shows its art also when the root of the art is hidden.
 #[test]
 fn expand_info_leaves_out_the_strokes_of_symbol_art_that_3d_faces_keep() {
-    for (id, visible, stroke) in [("threeD.extrude", true, false), ("threeD.rotate", true, true), ("threeD.extrude", false, true)] {
+    let cases = [
+        ("threeD.extrude", true, true, false),
+        ("threeD.rotate", true, true, true),
+        ("threeD.extrude", true, false, true),
+        ("threeD.extrude", false, true, false),
+    ];
+    for (id, root, member, stroke) in cases {
         let mut s = in_3d_group(Node::clone(&dot(100, 60.0, 60.0)), id);
-        let mut stroked = stroked_square(901, true);
-        stroked.visible = visible;
-        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        doc.symbols.last_mut().unwrap().art = Arc::new(Node::group(NodeId(900), vec![Arc::new(stroked), square(902, 0.0, 0.0)]));
+        put_stroked_art(&mut s, root, member);
         let info = run(&mut s, "object.expand.info", json!({}));
-        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{id}, visible {visible}: {info}");
+        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{id}, root {root}, member {member}: {info}");
+    }
+}
+
+/// Makes the art of `Dot` a group of a square and of a square with a fill and a stroke. `root` and `member` tell
+/// whether the group and the second square are visible.
+fn put_stroked_art(s: &mut Session, root: bool, member: bool) {
+    let mut stroked = stroked_square(901, true);
+    stroked.visible = member;
+    let mut art = Node::group(NodeId(900), vec![Arc::new(stroked), square(902, 0.0, 0.0)]);
+    art.visible = root;
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols.last_mut().unwrap().art = Arc::new(art);
+}
+
+/// Expand keeps the stroke in the art of an instance in a group with Extrude & Bevel, and not that of an instance of
+/// the same symbol in another group. The Stroke option counts the second one, whichever comes first.
+#[test]
+fn expand_info_looks_at_a_symbol_for_each_place_of_its_instances() {
+    let around = |group: u64, instance: u64, id: &str| {
+        let mut n = Node::group(NodeId(group), vec![dot(instance, 60.0, 60.0)]);
+        n.appearance.effects.push(effect(id, json!({})));
+        n
+    };
+    for (selected, stroke) in [(vec![101], false), (vec![111], true), (vec![101, 111], true), (vec![111, 101], true), (vec![101, 121], false)] {
+        let groups = vec![around(100, 101, "threeD.extrude"), around(110, 111, "threeD.rotate"), around(120, 121, "threeD.extrude")];
+        let mut s = holding(groups, &selected);
+        put_stroked_art(&mut s, true, true);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{selected:?}: {info}");
+    }
+}
+
+/// An instance stays when the stroke of a group around it can't become art, which is so in a group with a 3D effect
+/// and when the group is not selected. The options do not count the instance, and Expand fails for it alone.
+#[test]
+fn expand_info_leaves_out_instances_that_group_paint_keeps() {
+    let group = || painted_group(100, vec![square(102, 20.0, 20.0), dot(101, 60.0, 60.0)]);
+    let cases = [
+        ("a group in a 3D group", in_3d_group(group(), "threeD.rotate"), false),
+        ("an instance in a group", holding(vec![group()], &[101]), false),
+        ("with another instance", holding(vec![group(), Node::clone(&dot(103, 100.0, 120.0))], &[101, 103]), true),
+        ("a group", holding(vec![group()], &[100]), true),
+    ];
+    for (what, mut s, any) in cases {
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["symbolArt"].is_null()), (&json!(any), &!any), "{what}: {info}");
+        assert_eq!(crate::cmd::expand::has_expandable(&s), any, "{what}");
+        assert_eq!(s.execute("object.expand", &json!({})).is_ok(), any, "{what}: Expand");
     }
 }
 

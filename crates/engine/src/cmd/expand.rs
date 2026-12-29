@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; the objects, type, fills and strokes that Expand leaves as they are to keep the faces of a 3D effect around the selection do not count; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; the objects, type, fills and strokes that Expand leaves as they are to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents, blends, Repeats and Intertwine groups that it leaves because a fill or stroke of a group around them stays; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -265,7 +265,8 @@ impl Expandable {
     }
 
     /// [`Self::of`], or with `without_stroke` only the fills that Fill expands with Stroke off. `keep_faces` leaves
-    /// out what stays as it is to keep the faces of the 3D effects around it ([`Unexpanded`]).
+    /// out what stays as it is to keep the faces of the 3D effects around it ([`Unexpanded`]), and the instances and
+    /// live objects that stay because the paint of a group around them does ([`own_paint::left_as_they_are`]).
     fn reached(d: &Document, roots: &[NodeId], without_stroke: bool, keep_faces: bool) -> Self {
         let mut faces = keep_faces.then(KeptFaces::default);
         let baked = || Self::of(d, roots).effects;
@@ -276,27 +277,34 @@ impl Expandable {
             e.add(d, &drawn, n, only_shapes(d, n));
             e.effects |= super::effectcmd::clipping_expandable_at(&drawn, n.id);
         }
+        let mut kept = std::mem::take(&mut e.unexpanded.live);
+        if keep_faces {
+            kept.extend(own_paint::left_as_they_are(d, roots));
+        }
+        if !kept.is_empty() {
+            e.leave(d, roots, &kept);
+        }
         let own = [e.fill, e.stroke, e.gradient];
         // The Fill and Stroke options also reach the art of the symbol instances that Object
         // expands: a dynamic instance's art with its own changes, and each other symbol's art
-        // once per compound membership state.
+        // once per compound membership state and 3D effects around the instance, which tell what stays.
         let mut instances = super::brushsym::expandable_instances(d, roots);
-        instances.retain(|id| !e.unexpanded.live.contains(id));
+        instances.retain(|id| !kept.contains(id));
         e.symbols = !instances.is_empty();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for inst in instances.iter().filter_map(|id| d.node(*id)) {
             let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { continue };
             let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { continue };
             let inside = only_shapes(d, inst);
-            let mut a = Self { without_stroke, ..Self::default() };
+            let around = faces.as_mut().map(|faces| faces.effects_around(d, inst.id));
             let dynamic = !inst.extras().symbol_overrides.is_empty();
-            let art = if dynamic { Cow::Owned(vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst)) } else { Cow::Borrowed(&*sym.art) };
-            // What stays depends on the 3D effects around the instance.
-            let unexpanded = faces.as_mut().and_then(|faces| Unexpanded::in_art(d, &art, inst.id, faces));
-            if dynamic || unexpanded.is_some() || seen.insert((symbol, inside)) {
-                a.unexpanded = unexpanded.unwrap_or_default();
-                a.add(d, &drawn, &art, inside);
+            if !dynamic && !seen.insert((symbol, inside, around)) {
+                continue;
             }
+            let art = if dynamic { Cow::Owned(vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst)) } else { Cow::Borrowed(&*sym.art) };
+            let unexpanded = faces.as_mut().map(|faces| Unexpanded::in_art(d, &art, inst.id, faces)).unwrap_or_default();
+            let mut a = Self { without_stroke, unexpanded, ..Self::default() };
+            a.add(d, &drawn, &art, inside);
             e.fill |= a.fill;
             e.gradient |= a.gradient;
             e.stroke |= a.stroke;

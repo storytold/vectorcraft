@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::max_generated;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_flatten::own_paint::{
-    PaintScope, before_leaving, changes_shapes, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled,
+    PaintScope, before_leaving, changes_shapes, collect_reaching_paint, is_replaced_live, kept_beside_art, kept_under, painted_roots, put_painted,
+    repeats_sampled,
 };
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 
@@ -66,6 +67,30 @@ pub(super) fn paint_to_art<'d>(d: &'d Document, roots: &[NodeId]) -> Vec<&'d App
         }
     }
     out
+}
+
+/// The symbol instances, placed documents and other live objects under `roots` of `d` that Object leaves as they
+/// are ([`Kept`]). Those in an object with a visible effect are left out: Expand Appearance makes art of that
+/// object with what it holds.
+pub(super) fn left_as_they_are(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
+    fn leave_out(n: &Node, baked: bool, kept: &mut HashSet<NodeId>) {
+        let baked = baked || n.appearance.effects.iter().any(|e| e.visible);
+        if baked {
+            kept.remove(&n.id);
+        }
+        for c in n.children().into_iter().flatten() {
+            leave_out(c, baked, kept);
+        }
+    }
+    let instances: HashSet<NodeId> = expandable_instances(d, roots).into_iter().collect();
+    let replaced = |n: &Node| instances.contains(&n.id) || is_placed(n) || repeats_sampled(n);
+    let mut kept = kept_beside_art(d, roots, &replaced);
+    if !kept.is_empty() {
+        for n in roots.iter().filter_map(|id| d.node(*id)) {
+            leave_out(n, false, &mut kept);
+        }
+    }
+    kept
 }
 
 /// What a step of Expand replaces.

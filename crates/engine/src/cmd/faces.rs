@@ -43,6 +43,12 @@ impl KeptFaces {
         self.around.hold(d, id, false, || true)
     }
 
+    /// Is there a 3D effect around object `id` of `d` that builds faces, and is there one that builds solids?
+    /// The same art in the place of two objects with the same answers keeps the same paths and type.
+    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> [bool; 2] {
+        [false, true].map(|solids| self.around.hold(d, id, solids, || true))
+    }
+
     /// Does path `l` have more than one fill or stroke that paints, and a 3D effect around object `at` that builds
     /// its solids from them together? The art of one of them, apart from the others, would get a solid of its own.
     /// `at` is `l`, or the object of `d` whose art holds `l`. The fills and strokes of a path in a compound shape
@@ -126,22 +132,19 @@ impl Unexpanded {
         stays
     }
 
-    /// Those in `art`, which takes the place of object `at` of `d`. `None` when no 3D effect is around `at`.
-    pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, faces: &mut KeptFaces) -> Option<Self> {
-        faces.any_around(d, at).then(|| {
-            let mut stays = Self::default();
+    /// Those in `art`, which takes the place of object `at` of `d`. An instance shows the art of its symbol with a
+    /// visible root, whether the root is hidden in the symbol or not.
+    pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, faces: &mut KeptFaces) -> Self {
+        let mut stays = Self::default();
+        if faces.any_around(d, at) {
             stays.add(d, art, Some(at), faces);
-            stays
-        })
+        }
+        stays
     }
 
     fn add(&mut self, d: &Document, n: &Node, at: Option<NodeId>, faces: &mut KeptFaces) {
         // Expand Appearance makes art of an object with a 3D effect and of what it holds.
         if n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id)) {
-            return;
-        }
-        // Hidden members of the art give no faces. Those of the document are checked where they are.
-        if at.is_some() && !n.visible {
             return;
         }
         let place = at.unwrap_or(n.id);
@@ -156,7 +159,8 @@ impl Unexpanded {
                 if n.is_compound_shape() {
                     self.add_path(d, n, place, faces);
                 }
-                for c in n.children().into_iter().flatten() {
+                // Hidden members of the art give no faces. Those of the document are checked where they are.
+                for c in n.children().into_iter().flatten().filter(|c| at.is_none() || c.visible) {
                     self.add(d, c, at, faces);
                 }
             }
