@@ -4556,6 +4556,12 @@ impl Document {
         if let Some(baked) = self.baked_placed_art(key) {
             return Some(baked.clone());
         }
+        // Art that was set has its names already, so it is shared unless its text takes the file's fonts.
+        if let Some(art) = read.replaced_art()
+            && !keeps_placed_composite_fonts(&read.doc)
+        {
+            return Some(art.clone());
+        }
         let scoped = self.placed_reads.brush_dependencies.is_some();
         Some(Arc::new(read.named_art(&self.placed_prefix(key), brush_names(Some(self), key, scoped))))
     }
@@ -6825,6 +6831,35 @@ pub(crate) mod tests {
         assert_eq!(p.mounted_art(&d).unwrap().0, art(35.0));
         let read = d.mounted_placement(&p).unwrap();
         assert_eq!((&**read.shown_art(), &*read.art), (&art(30.0), &art(10.0)));
+    }
+
+    /// Art given in place of a file's is handed out without a copy. Where text in placed files keeps
+    /// the composite fonts of its file, a copy gets them.
+    #[test]
+    fn replaced_placed_art_is_shared_unless_its_text_takes_the_files_fonts() {
+        let (key, frame) = ("shared-replaced-art", Rect::new(0.0, 0.0, 40.0, 40.0));
+        let text = crate::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        let art = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))]);
+        let p = placed(key);
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&p, blob.bytes.clone(), (Document::new(40.0, 40.0), art.clone(), frame));
+        let mut host = Document::new(200.0, 200.0);
+        host.images.insert(p.key.clone(), blob);
+        let node = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p)));
+        host.insert(Some(host.layers[0].id), 0, node).unwrap();
+        let mut d = host.with_placed_art().into_owned();
+
+        let replaced = Arc::new(art);
+        d.set_placed_art(key, replaced.clone());
+        assert!(Arc::ptr_eq(&d.placed_art_of(key).unwrap(), &replaced));
+
+        let _fonts = PlacedCompositeFonts::enter(true);
+        let shown = d.placed_art_of(key).unwrap();
+        let has_fonts = |n: &Node| match &n.children().unwrap()[0].kind {
+            NodeKind::Text(text) => text.placed_composite_fonts.is_some(),
+            _ => panic!("a text object"),
+        };
+        assert_eq!((has_fonts(&shown), has_fonts(&replaced)), (true, false));
     }
 
     /// Baked art is what a placed document expands to in place of the art of its file, under the same

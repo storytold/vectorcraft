@@ -2326,7 +2326,7 @@ impl Exporter<'_> {
         let mut failed = Vec::new();
         for (scale, raster) in rasters {
             failed.push((scale, raster.bounds, (raster.width, raster.height)));
-            if self.write_contour_image(s, paint, (g, &shown), style, (raster, outline), page).is_some() {
+            if self.write_contour_image(s, paint, &shown, style, (raster, outline), page).is_some() {
                 return;
             }
         }
@@ -2336,7 +2336,7 @@ impl Exporter<'_> {
             if whole_bounds.is_some_and(|whole| whole != *bounds)
                 && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, *scale, fill, (None, outline.is_none()))
                 && whole.bounds != *bounds
-                && self.write_contour_image(s, paint, (g, &shown), style, (whole, outline), page).is_some()
+                && self.write_contour_image(s, paint, &shown, style, (whole, outline), page).is_some()
             {
                 return;
             }
@@ -2346,7 +2346,7 @@ impl Exporter<'_> {
         for (scale, _, size) in clipped {
             if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
                 && (image.width, image.height) != size
-                && self.write_contour_image(s, paint, (g, &shown), style, (image, None), page).is_some()
+                && self.write_contour_image(s, paint, &shown, style, (image, None), page).is_some()
             {
                 return;
             }
@@ -2404,18 +2404,19 @@ impl Exporter<'_> {
         });
     }
 
-    /// Draw `raster`, an image of contour gradient `g` (`paint`). A PDF 1.3 file clips it to `outline`, or
-    /// to its cells that are at least half covered where there is none, with a warning. `None` when the
-    /// image or its clip can't be written.
+    /// Draw `raster`, an image of contour gradient `paint` in the colors of `shown`. A PDF 1.3 file clips
+    /// it to `outline`, or to its cells that are at least half covered where there is none, with a
+    /// warning. `None` when the image or its clip can't be written.
     fn write_contour_image(
         &mut self,
         s: &mut Surface,
         paint: &Paint,
-        (g, shown): (&vectorcraft_color::GradientPaint, &vectorcraft_color::GradientPaint),
+        shown: &vectorcraft_color::GradientPaint,
         style: (f32, BlendMode, PaintOverprint),
         (mut raster, outline): (ContourRaster, Option<ContourClip<'_>>),
         page: Rect,
     ) -> Option<()> {
+        let Paint::Gradient(g) = paint else { return None };
         if !raster.has_visible_samples {
             return Some(());
         }
