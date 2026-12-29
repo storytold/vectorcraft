@@ -443,6 +443,28 @@ fn a_fill_keeps_its_contours_where_opposite_letters_overlap() {
     assert_eq!(painted(art.children().unwrap()), [&characters[..], &[(2, vec![true, false])]].concat());
 }
 
+/// Type whose fills need contours of their own copies an outline for each run of fills or strokes while
+/// the copies fit. Past the limit they share the outline that strokes follow, and none is left out.
+#[test]
+fn many_fills_and_strokes_of_type_share_an_outline_past_the_copy_limit() {
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, true, plain).unwrap();
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0));
+    n.appearance.items = (0..20).flat_map(|_| [fill.clone(), stroke.clone()]).collect();
+    let outlined = |room: usize| {
+        let (art, made) = vectorcraft_doc::live::with_copy_room(room, || outline_text_to_paint(&n).unwrap());
+        assert!(!made.cut, "nothing is left out with room for {room}");
+        painted(art.children().unwrap())
+    };
+    let characters = [(3, vec![true]), (1, vec![true])];
+    let copied: Painted = (0..20).flat_map(|_| [(4, vec![true]), (2, vec![false])]).collect();
+    assert_eq!(outlined(1_000_000), [&characters[..], &copied].concat());
+    let rows = (0..20).flat_map(|_| [true, false]).collect();
+    assert_eq!(outlined(100), [&characters[..], &[(2, rows)]].concat());
+}
+
 /// Letters of one font run one way and overlap without a hole: a fill and a stroke stay one path.
 #[test]
 fn overlapping_letters_of_one_font_stay_one_path() {

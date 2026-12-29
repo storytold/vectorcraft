@@ -175,7 +175,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             acts.extend(rule.map(|r| ("path.setFillRule", json!({ "rule": if r == FillRule::EvenOdd { "evenOdd" } else { "nonZero" } }))));
         });
         let url = info.url.clone().filter(|u| !u.is_empty());
-        let maps = ImageMap::ALL.map(|m| Entry::new(m, m.label()));
+        let maps = ImageMap::ALL.map(|m| Entry::new(m, tl!(m.label())));
         // With no recent URLs the options have nothing to list and the chevron does nothing.
         let recent: Vec<Entry<String>> = menu_urls(app).iter().map(|u| Entry::new(u.clone(), u.clone())).collect();
         FieldGroup::new(tl!("Options")).show(ui, |ui, _| {

@@ -7199,3 +7199,47 @@ fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
         assert_eq!(art_colors(&stroke_pieces(&doc, &brush, &path, &stroke(1.0))).len(), want.len(), "{what}: the tiles that are drawn");
     }
 }
+
+/// The tiles that a pattern brush can draw along a path hold the art that the stroke draws from them: no
+/// start and end tiles on a closed path, also when its stroke has dashes, and no type.
+#[test]
+fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
+    let gray = |gray: u8| Color::rgb8(gray, gray, gray);
+    let tile = |shade: u8| {
+        let look = Appearance::basic(Paint::solid(gray(shade)), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
+    };
+    let label = type_art(Paint::solid(gray(200)), Paint::None);
+    let tiles = PatternBrush {
+        side: Node::group(NodeId(0), vec![Arc::new(tile(10)), Arc::new(label)]),
+        start: Some(tile(110)),
+        end: Some(tile(160)),
+        colorization: Colorization::None,
+        ..Default::default()
+    };
+    let mut doc = Document::new(1.0, 1.0);
+    store(&mut doc, &[Brush { name: "Tiles".into(), kind: BrushKind::Pattern(tiles) }]);
+    let closed = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    let shades = |art: &[Node]| {
+        let shade = |color: Color| match color {
+            Color::Rgb { r, .. } => (r * 255.0).round() as u8,
+            other => panic!("not one of the grays: {other:?}"),
+        };
+        let mut shades: Vec<u8> = art_colors(art).into_iter().map(shade).collect();
+        shades.sort_unstable();
+        shades
+    };
+    for (what, path, dashed, want) in [
+        ("open", line(0.0, 0.0, 100.0, 0.0), false, vec![10, 110, 160]),
+        ("closed", closed.clone(), false, vec![10]),
+        ("closed with dashes", closed, true, vec![10]),
+    ] {
+        let mut stroke = stroke(1.0);
+        stroke.brush = Some("Tiles".into());
+        stroke.dash = dashed.then(|| vectorcraft_doc::Dash { pattern: vec![30.0, 10.0], offset: 0.0, align_corners: false });
+        let lookup = BrushLookup::default();
+        assert_eq!(shades(&lookup.tiles_along(&doc, &path, &stroke).unwrap()), want, "{what}: the tiles");
+        let drawn = lookup.pieces_along(&doc, &path, &stroke, &mut 10_000).unwrap();
+        assert_eq!(shades(&drawn), want, "{what}: the art that is drawn");
+    }
+}
