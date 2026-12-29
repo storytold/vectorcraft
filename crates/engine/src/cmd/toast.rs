@@ -62,12 +62,20 @@ pub struct Toast {
     pub level: Level,
     /// How long it shows, in seconds.
     pub seconds: f64,
+    /// Whether the text is VectorCraft's own, in English, which the app shows in the interface
+    /// language. The text of `app.toast` shows as it was given.
+    pub translated: bool,
 }
 
 impl Toast {
-    /// A message of `level` shown for [`DEFAULT_SECONDS`].
+    /// A message of `level` shown for [`DEFAULT_SECONDS`] as it is given.
     pub fn new(message: impl Into<String>, level: Level) -> Toast {
-        Toast { message: message.into(), level, seconds: DEFAULT_SECONDS }
+        Toast { message: message.into(), level, seconds: DEFAULT_SECONDS, translated: false }
+    }
+
+    /// A message of VectorCraft's own, in English: [`Self::new`], shown in the interface language.
+    pub fn own(message: impl Into<String>, level: Level) -> Toast {
+        Toast { translated: true, ..Toast::new(message, level) }
     }
 }
 
@@ -140,7 +148,7 @@ fn parse(p: &Value) -> Result<Toast> {
             .filter(|s| (MIN_SECONDS..=MAX_SECONDS).contains(s))
             .ok_or_else(|| bad(ID, format!("`seconds` must be a number from {MIN_SECONDS} to {MAX_SECONDS}")))?,
     };
-    Ok(Toast { message: message.clone(), level, seconds })
+    Ok(Toast { seconds, ..Toast::new(message.clone(), level) })
 }
 
 #[cfg(test)]

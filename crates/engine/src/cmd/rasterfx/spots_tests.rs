@@ -5,6 +5,7 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, OpacityMask,
@@ -307,6 +308,34 @@ fn a_stain_around_a_stained_instance_decides_its_overprint() {
     }
 }
 
+/// The plate of a swatch named like a process ink takes overprints only from art in that swatch. Another
+/// object that overprints leaves it as it is.
+#[test]
+fn a_process_plate_overprints_only_with_art_in_its_own_swatch() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Cyan".to_owned(), "Ink".to_owned()]);
+    let cyan = || Paint::Solid { color: Color::cmyk(1.0, 0.0, 0.0, 0.0), swatch: Some("Cyan".into()), tint: 1.0 };
+    let plates = |d: &Document, members: Vec<Node>| {
+        let art = Node::group(NodeId(103), members.into_iter().map(Arc::new).collect());
+        let found = Spots::for_plates(d, &art, Some(&separate)).unwrap();
+        assert!(found.overprints() && found.process_plates.contains("Cyan"));
+        found.overprinting_plates
+    };
+    let overprinting = |paint| {
+        let mut n = square(paint);
+        *n.appearance.items[0].overprint_mut() = true;
+        n
+    };
+    assert!(plates(&d, vec![square(cyan()), overprinting(ink())]).is_empty());
+    assert_eq!(plates(&d, vec![overprinting(cyan()), square(ink())]), BTreeSet::from(["Cyan".to_owned()]));
+
+    // An instance gives its fill to the overprinting art of its symbol.
+    d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(overprinting(ink())), dynamic: false }];
+    let mut instance = Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    instance.appearance.items.push(AppearanceItem::Fill(FillLayer::new(cyan())));
+    assert_eq!(plates(&d, vec![instance]), BTreeSet::from(["Cyan".to_owned()]));
+}
+
 #[test]
 fn override_patterns_discover_and_recolor_their_inks() {
     let mut d = document();
@@ -514,6 +543,16 @@ fn placed_files_that_define_the_same_ink_blend_on_one_plate() {
         assert!(covers.len() == want.len() && covers.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 2), "{color}: {covers:?}, not {want:?}");
         let (process, process_art) = found.process(&d, &art);
         assert_eq!(coverage_at(&process, process_art), 0, "{color}: no process ink");
+
+        // A tint that overprints the first file's ink replaces it when it is the same ink.
+        let tint = |name: &String, tint| square(Paint::Solid { color: Color::BLACK, swatch: Some(name.clone()), tint });
+        let (solid, mut over) = (tint(&names[0], 1.0), tint(&names[1], 0.3));
+        *over.appearance.items[0].overprint_mut() = true;
+        let art = Node::group(NodeId(107), vec![Arc::new(solid), Arc::new(over)]);
+        let found = FlattenedSpots::of(&d, &art, &BTreeSet::new()).overprinting(Some(DiscardWhite::of(&d)));
+        let FlattenedSpots::Kept(found) = found else { panic!("{color}: art in spot inks alone") };
+        let (_, plate) = found.plate(&d, &art, found.inks().next().unwrap());
+        assert_eq!(plate.children().unwrap()[1].appearance.items[0].overprint(), !one_ink, "{color}: the tint over the first ink");
     }
 }
 

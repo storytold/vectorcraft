@@ -2,7 +2,8 @@
 //! brushes it uses (also through symbol, pattern and brush art and through tint swatches) and the
 //! graph designs its graphs name, with what their art uses, join the document. A name the document
 //! already uses for something different gets a free variant (`Star 2`, `pdf-image-1 2`…) and the
-//! art's references follow; a colour linked to a swatch the document defines differently keeps its
+//! art's references follow, as does a design whose name a graph of the document gives for a design
+//! that the document lacks; a colour linked to a swatch the document defines differently keeps its
 //! colour, unlinked, and a graph lets go of a design that its file lacks and the document has. Text
 //! styles are left as they are: the art carries its own formatting.
 
@@ -104,7 +105,8 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
-/// The brushes of the strokes of `appearance`, and the symbols and material textures of its effects.
+/// The brushes of the strokes of `appearance`, an object's own or its type path's, and the symbols
+/// and material textures of its effects. [`refs`] visits its paints.
 fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
     appearance_graphic_refs(appearance, f);
     appearance.map_material_texture_keys(|key| f(Ref::Image(key, false)));

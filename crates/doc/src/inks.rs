@@ -8,7 +8,7 @@ use std::sync::Arc;
 use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 
 use crate::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeKind};
 
@@ -233,6 +233,20 @@ pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<
         return None;
     }
     SpotInks::among(g, doc.color_mode == ColorMode::Cmyk && !in_mask, |name| spot_color(doc, name))?.mixed(g)
+}
+
+/// Gradient `g` as the ink planes of a CMYK document draw it, for output that mixes display colors
+/// ([`Gradient::with_ink_curves`]), two spot inks side by side printed over each other
+/// ([`shown_gradient`]). `None` in an RGB document, for a freeform gradient, which draws from its
+/// points, and without stops. The art of an opacity mask isn't drawn in inks ([`shown_gradient_in`]).
+pub fn ink_ramp(doc: &Document, g: &Gradient) -> Option<Gradient> {
+    if doc.color_mode != ColorMode::Cmyk || g.kind == GradientKind::Freeform || g.stops.is_empty() {
+        return None;
+    }
+    let cms = vectorcraft_color::cms::active();
+    let intent = cms.settings().intent;
+    let mixed = shown_gradient(doc, g);
+    Some(mixed.as_ref().unwrap_or(g).with_ink_curves(|c| cms.to_cmyk(c, intent)))
 }
 
 /// `g` with its gradient as [`shown_gradient`] gives it.

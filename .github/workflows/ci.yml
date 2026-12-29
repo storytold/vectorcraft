@@ -548,14 +548,16 @@ jobs:
         with:
           persist-credentials: false
 
-      # `.rs` files that no workspace module reaches on purpose: fixture trees and the example panel
-      # plug-in, a Cargo project of its own that builds for wasm32 only.
+      # `.rs` files that no workspace module reaches on purpose: fixture trees, the example panel
+      # plug-in, a Cargo project of its own that builds for wasm32 only, and the fuzz targets,
+      # Cargo projects of their own that `cargo fuzz` builds.
       - name: Unreached Rust files
         uses: storytold/craft-common-actions/actions/unreached-rs@main
         with:
           mode: diff
           allow: |
             **/fixtures/**
+            crates/*/fuzz/fuzz_targets/**
             crates/plugins/example-panel/**
 
       - name: Setup
@@ -751,6 +753,8 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the

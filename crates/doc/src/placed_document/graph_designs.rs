@@ -323,8 +323,11 @@ mod tests {
         let d = older(d, vec![placed_node(10, "older-own")]);
         assert_eq!(held(&d), ["Coin", "Coin 2", "Lost 2"]);
         assert_eq!(designs(&d.layers[0]), ["Lost 2", "Coin 2"]);
-        assert_eq!((d.symbols.len(), d.patterns.len()), (1, 1));
+        assert_eq!((d.symbols.len(), d.patterns.len()), (2, 2));
         assert_eq!([designs(&d.symbols[0].art), designs(&d.patterns[0].art[0])], [["Lost", "Coin"], ["Lost", "Coin"]]);
+        // The file's own chart comes in under a name of its own, with the names its designs got.
+        assert_eq!([&d.symbols[1].name, &d.patterns[1].name], ["placed:older-own~2/Chart"; 2]);
+        assert_eq!([designs(&d.symbols[1].art), designs(&d.patterns[1].art[0])], [["Lost 2", "Coin 2"], ["Lost 2", "Coin 2"]]);
     }
 
     /// The objects of the designs that a placed file brings get new ids where the document or its own
@@ -441,10 +444,10 @@ mod tests {
             assert_eq!(designs(&d.layers[0]), ["Coin 2", "Gone 2"], "{own}");
             let symbols = d.symbols.iter().map(|s| (&s.name, &s.art));
             let named = symbols.chain(d.patterns.iter().map(|p| (&p.name, &p.art[0]))).map(|(name, art)| (name.clone(), designs(art)));
-            let want = ["Chart", "Added", "Tile", "Added"].map(|name| {
-                let names = if name == own { ["Coin", "Gone"] } else { ["Coin 2", "Gone 2"] };
-                (format!("placed:older-own/{name}"), names.map(str::to_owned).to_vec())
-            });
+            // The document's own is there first, and the file's come in beside it under a number.
+            let mut want = ["Chart", "Added", "Tile", "Added"].map(|name| (format!("placed:older-own~2/{name}"), ["Coin 2", "Gone 2"])).to_vec();
+            want.insert(if in_symbol { 0 } else { 2 }, (format!("placed:older-own/{own}"), ["Coin", "Gone"]));
+            let want: Vec<_> = want.into_iter().map(|(name, designs)| (name, designs.map(str::to_owned).to_vec())).collect();
             assert_eq!(named.collect::<Vec<_>>(), want, "{own}");
         }
     }
