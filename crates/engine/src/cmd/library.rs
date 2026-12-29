@@ -304,7 +304,11 @@ impl Libraries {
         self.dir = dir;
         self.libs.clear();
         if let Some(dir) = self.dir.clone() {
-            for path in library_paths(&dir) {
+            let (paths, listed) = library_paths(&dir);
+            if let Err(e) = listed {
+                log::warn!("Libraries may be missing: {dir}: {e}");
+            }
+            for path in paths {
                 if let Some(lib) = read_library(&path) {
                     self.libs.push((stem_of(&path), lib));
                 }
@@ -348,6 +352,12 @@ impl Libraries {
     /// which makes it again. One that is there but can't be read is an error, since a save would write
     /// over what another program put in it.
     fn changed_in_file(&mut self, at: &EditedItem) -> Result<Vec<EditedItem>> {
+        self.take_from_file(at, false)
+    }
+
+    /// [`Self::changed_in_file`], which with `whole` also reads the library again when anything else in its
+    /// file is not as it is here.
+    fn take_from_file(&mut self, at: &EditedItem, whole: bool) -> Result<Vec<EditedItem>> {
         let Some(path) = self.path(&at.library) else { return Ok(vec![]) };
         let Some(file) = self.read_again(&at.library) else {
             return match std::path::Path::new(&path).try_exists() {
@@ -358,17 +368,24 @@ impl Libraries {
                 )),
             };
         };
-        if file.stored(&at.item) == self.stored(at) {
+        let same = file.stored(&at.item) == self.stored(at);
+        if same && (!whole || self.get(&at.library) == Some(&file)) {
             return Ok(vec![]);
         }
+        Ok(self.replace(&at.library, file, (!same).then_some(at)))
+    }
+
+    /// Library `id` is `file` from now on, as its file was read → `changed` and the other items opened for
+    /// editing with other contents there or gone from it, once for each document opened for them.
+    fn replace(&mut self, id: &str, file: Library, changed: Option<&EditedItem>) -> Vec<EditedItem> {
         // Another graphic with a new name only keeps its document: read again here, it has that name.
-        let differs = |e: &EditedItem| e == at || file.stored(&e.item).map(|(_, data)| data) != self.stored(e).map(|(_, data)| data);
-        let changed = self.edits.values().flatten().filter(|e| e.library == at.library && differs(e)).cloned().collect();
-        if let Some((_, lib)) = self.libs.iter_mut().find(|(id, _)| *id == at.library) {
+        let differs = |e: &EditedItem| Some(e) == changed || file.stored(&e.item).map(|(_, data)| data) != self.stored(e).map(|(_, data)| data);
+        let differ = self.edits.values().flatten().filter(|e| e.library == id && differs(e)).cloned().collect();
+        if let Some((_, lib)) = self.libs.iter_mut().find(|(i, _)| i == id) {
             *lib = file;
         }
         self.changed();
-        Ok(changed)
+        differ
     }
 
     /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
@@ -548,14 +565,18 @@ impl Libraries {
     /// still there, to be deleted again. The link that a file of another library here has become stays
     /// → the warnings of [`Libraries::discard_linked`].
     fn delete(&mut self, id: &str) -> Result<Vec<String>> {
-        self.refresh_links(id);
+        // Another window may have added graphics that only the file has.
+        let mut linked = self.read_again(id).map(|file| file.linked_files(None)).unwrap_or_default();
         if let Some(path) = self.path(id) {
             for link in links_to(&path).into_iter().filter(|link| self.get(&stem_of(link)).is_none()) {
                 remove_file(&link)?;
             }
             remove_file(&path)?;
         }
-        let linked = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
+        let here = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
+        linked.extend(here);
+        linked.sort();
+        linked.dedup();
         self.libs.retain(|(i, _)| i != id);
         let warnings = self.discard_linked(linked);
         self.changed();
@@ -1187,39 +1208,46 @@ fn read_library(path: &str) -> Option<Library> {
 }
 
 /// The library files in folder `dir`. Of a file and the symbolic links to it only one is listed, the
-/// file itself when it is there: two libraries kept in one file would undo each other's changes.
+/// file itself when it is there: two libraries kept in one file would undo each other's changes. With an
+/// error some may be missing, as in [`library_entries`].
 #[cfg(not(target_arch = "wasm32"))]
-fn library_paths(dir: &str) -> Vec<String> {
-    let mut v = library_entries(std::path::Path::new(dir));
+fn library_paths(dir: &str) -> (Vec<String>, std::io::Result<()>) {
+    let (mut v, listed) = library_entries(std::path::Path::new(dir));
     let mut files = HashSet::new();
     v.retain(|(_, path)| std::fs::canonicalize(path).map_or(true, |file| files.insert(file)));
-    v.into_iter().map(|(_, path)| path).collect()
+    (v.into_iter().map(|(_, path)| path).collect(), listed)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn library_paths(_: &str) -> Vec<String> {
-    vec![]
+fn library_paths(_: &str) -> (Vec<String>, std::io::Result<()>) {
+    (vec![], Ok(()))
 }
 
 /// The entries of folder `dir` with a library's extension, as (whether it is a symbolic link, path):
-/// the files, then the links, each in name order.
+/// the files, then the links, each in name order. The error is that of a folder that could not be listed, in
+/// whole or in part; one that is not there has no entries.
 #[cfg(not(target_arch = "wasm32"))]
-fn library_entries(dir: &std::path::Path) -> Vec<(bool, String)> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+fn library_entries(dir: &std::path::Path) -> (Vec<(bool, String)>, std::io::Result<()>) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (vec![], Ok(())),
+        Err(e) => return (vec![], Err(e)),
+    };
+    let mut listed = Ok(());
     let mut v: Vec<(bool, String)> = rd
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(|e| e.map_err(|e| listed = Err(e)).ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x.to_string_lossy().eq_ignore_ascii_case(LIBRARY_EXT)))
         .map(|p| (p.is_symlink(), p.to_string_lossy().into_owned()))
         .collect();
     v.sort();
-    v
+    (v, listed)
 }
 
 /// The other symbolic links in the folder of library file `path` that lead to the file it leads to.
 #[cfg(not(target_arch = "wasm32"))]
 fn links_to(path: &str) -> Vec<String> {
     let (Some(dir), Ok(file)) = (std::path::Path::new(path).parent(), std::fs::canonicalize(path)) else { return vec![] };
-    let mut v = library_entries(dir);
+    let (mut v, _) = library_entries(dir);
     v.retain(|(link, other)| *link && other != path && std::fs::canonicalize(other).is_ok_and(|f| f == file));
     v.into_iter().map(|(_, other)| other).collect()
 }
@@ -1614,7 +1642,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?.to_string();
     let n = name.clone();
-    s.libraries.change(&id, |l| {
+    change(s, &id, |l| {
         l.name = n;
         Ok(())
     })?;
@@ -1674,7 +1702,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // only once the item is in it (a `group` or item to place it by that it lacks makes none).
     let (id, mut r) = if p.get("library").is_some_and(|v| !v.is_null()) || s.libraries.current().is_some() {
         let id = library_id(s, p, C)?;
-        let r = s.libraries.change(&id, put)?;
+        let r = change(s, &id, put)?;
         (id, r)
     } else {
         s.libraries.insert_with(DEFAULT_NAME, put)?
@@ -1843,7 +1871,7 @@ pub(super) fn add_swatches(s: &mut Session, to: &SwatchTarget, swatches: &[Swatc
     };
     let (id, items) = match (id, to) {
         (Some(id), _) => {
-            let items = s.libraries.change(&id, put)?;
+            let items = change(s, &id, put)?;
             (id, items)
         }
         (None, SwatchTarget::New(name)) => s.libraries.insert_with(name, put)?,
@@ -2041,7 +2069,7 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
             let why = "the item was changed or deleted in the library's file: save the document to a file of its own to keep it";
             return Err(bad(C, format!("{why}{others}")));
         }
-        s.libraries.change(&at.library, |lib| {
+        change(s, &at.library, |lib| {
             match new {
                 Item::Graphic(new) => {
                     let g = lib.graphics.iter_mut().find(|g| g.id == at.item.item).ok_or_else(gone)?;
@@ -2122,6 +2150,12 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
         notes.push(format!("the art of the layer “{}”, which does not print, prints in the graphic", layer.display_name()));
     }
     children.iter().for_each(|c| layer_notes(c, notes));
+}
+
+/// Change library `id` with `f` ([`Libraries::change`]), after [`linked::keep_links`].
+fn change<T>(s: &mut Session, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
+    linked::keep_links(s, id)?;
+    s.libraries.change(id, f)
 }
 
 /// Whether a document without a file of its own is open to edit `item`, whether or not the library
@@ -2660,7 +2694,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.removeItem";
     let id = library_id(s, p, C)?;
     let wanted = item_or_items(p, C)?;
-    let (removed, linked) = s.libraries.change(&id, |lib| {
+    let (removed, linked) = change(s, &id, |lib| {
         let refs = lib.item_refs(&wanted, C)?;
         let linked = lib.linked_files(Some(&refs));
         lib.remove_items(&refs);
@@ -2702,8 +2736,9 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
         return Err(bad(cmd, "missing `items`"));
     }
     if leave {
-        s.libraries.refresh_links(&from);
+        linked::keep_links(s, &from)?;
     }
+    linked::keep_links(s, &to)?;
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let mut items = lib.picked(&refs);
@@ -2808,7 +2843,7 @@ fn rename_item(s: &mut Session, p: &Value) -> Result<Value> {
     if taken {
         return Err(bad(C, format!("the library has another item of that kind named `{name}`")));
     }
-    s.libraries.change(&id, |lib| {
+    change(s, &id, |lib| {
         lib.rename_item(&r, &name);
         Ok(())
     })?;
@@ -3134,7 +3169,7 @@ fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let base = name_param(p, "Group");
     let wanted = items_param(p, C)?;
-    let name = s.libraries.change(&id, |lib| {
+    let name = change(s, &id, |lib| {
         if lib.groups.len() >= MAX_GROUPS {
             return Err(bad(C, format!("the library holds {MAX_GROUPS} groups already")));
         }
@@ -3157,7 +3192,7 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "missing `name`"));
     }
     let name = name_param(p, "");
-    s.libraries.change(&id, |lib| {
+    change(s, &id, |lib| {
         let i = group_at(lib, group, C)?;
         if lib.group_position(&name).is_some_and(|j| j != i) {
             return Err(bad(C, format!("the library has a group `{name}` already")));
@@ -3174,7 +3209,7 @@ fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.deleteGroup";
     let id = library_id(s, p, C)?;
     let group = group_param(p, C)?;
-    let ungrouped = s.libraries.change(&id, |lib| {
+    let ungrouped = change(s, &id, |lib| {
         let i = group_at(lib, group, C)?;
         Ok(if i < lib.groups.len() { lib.groups.remove(i).items.len() } else { 0 })
     })?;
@@ -3186,7 +3221,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let wanted = item_or_items(p, C)?;
     let place = Placement::of(p, C)?;
-    let (refs, to) = s.libraries.change(&id, |lib| {
+    let (refs, to) = change(s, &id, |lib| {
         let refs = lib.item_refs(&wanted, C)?;
         let to = place.apply_all(lib, &refs, C)?;
         Ok((refs, to))
@@ -3262,7 +3297,7 @@ fn move_group(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let group = group_param(p, C)?;
     let to = index_opt(p, "to", C)?.ok_or_else(|| bad(C, "missing `to` (an index)"))?;
-    let (name, at) = s.libraries.change(&id, |lib| {
+    let (name, at) = change(s, &id, |lib| {
         let i = group_at(lib, group, C)?;
         let g = lib.groups.remove(i);
         let at = to.min(lib.groups.len());

@@ -210,7 +210,7 @@ fn two_sessions_place_one_linked_file() {
     let mut third = session(&dir);
     run(&mut other, "library.use", place.clone());
     let file = files(&dir).remove(0).to_string_lossy().to_string();
-    let original = third.linked_graphic(&file).unwrap();
+    let original = third.linked_graphic(&file).unwrap().unwrap();
     assert_eq!((original.library.as_str(), original.item.as_str()), ("Brand", g.as_str()), "Edit Original finds the graphic");
     run(&mut s, "library.use", place.clone());
     assert_eq!(files(&dir).len(), 1);
@@ -277,11 +277,89 @@ fn an_older_copy_of_the_library_leaves_the_links_alone() {
     widen(&mut fresh, "Client", "Mark");
     run(&mut stale, "library.createGroup", json!({"library": "Client", "name": "New"}));
     assert!(std::fs::read_to_string(dir.join("Client.vclibrary")).unwrap().contains("linkedFiles"));
+
+    // A window that never saw the link can't tell: its change is refused once, and starts from the file then.
+    run(&mut s, "library.create", json!({"name": "Late"}));
+    let g = add(&mut s, "Logo", 40.0);
+    let mut stale = session(&dir);
+    run(&mut stale, "library.editGraphic", json!({"library": "Late", "item": g}));
+    run(&mut s, "library.use", json!({"library": "Late", "kind": "graphic", "item": g, "place": "linked"}));
+    run(&mut s, "library.renameItem", json!({"library": "Late", "kind": "graphic", "item": g, "name": "Mark"}));
+    widen(&mut s, "Late", &g);
+    let saved = library_file(&dir, "Late");
+    let change = json!({"library": "Late", "name": "New"});
+    let e = stale.execute("library.createGroup", &change).unwrap_err().to_string();
+    assert!(e.contains("try again") && e.contains("save their documents"), "{e}");
+    assert_eq!(library_file(&dir, "Late"), saved);
+    run(&mut stale, "library.createGroup", change);
+    assert_eq!(library_file(&dir, "Late")["graphics"], saved["graphics"]);
+}
+
+/// What the file of library `id` has.
+fn library_file(dir: &TempDir, id: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.vclibrary"))).unwrap()).unwrap()
+}
+
+/// The first linked placement of a graphic saves its library: what another window changed in it stays.
+#[test]
+fn a_first_linked_placement_keeps_what_another_session_changed() {
+    let dir = TempDir::new("library-linked-first");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let edited = add(&mut s, "Edited", 20.0);
+    let placed = add(&mut s, "Placed", 30.0);
+    let mut other = session(&dir);
+    widen(&mut s, "Brand", &edited);
+    add(&mut s, "Added", 40.0);
+    let before = library_file(&dir, "Brand");
+
+    run(&mut other, "library.use", json!({"kind": "graphic", "item": placed, "place": "linked"}));
+    let mut after = library_file(&dir, "Brand");
+    let graphics = after["graphics"].as_array_mut().unwrap();
+    assert_eq!(graphics.iter_mut().filter_map(|g| g.as_object_mut().unwrap().remove("linkedFiles")).count(), 1);
+    assert_eq!(after, before);
+
+    // An item open for editing there that changed here is not written over either.
+    run(&mut other, "library.editGraphic", json!({"library": "Brand", "item": edited}));
+    widen(&mut s, "Brand", &edited);
+    let e = other.execute("library.use", &json!({"kind": "graphic", "item": "Added", "place": "linked"})).unwrap_err().to_string();
+    assert!(e.contains("place the graphic again"), "{e}");
+}
+
+/// Deleting a library deletes the linked files of the graphics that only its file has.
+#[test]
+fn a_deleted_library_takes_the_files_another_session_linked() {
+    let dir = TempDir::new("library-linked-delete-stale");
+    let (mut s, _) = placed(&dir);
+    let mut stale = session(&dir);
+    let added = add(&mut s, "Added", 40.0);
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": added, "place": "linked"}));
+    assert_eq!(files(&dir).len(), 2);
+    assert_eq!(run(&mut stale, "library.delete", json!({"library": "Brand"})), Value::Null);
+    assert!(files(&dir).is_empty());
+}
+
+/// A placement that fails leaves no linked file that it made, and keeps one that was there.
+#[test]
+fn a_failed_linked_placement_leaves_no_new_file() {
+    let dir = TempDir::new("library-linked-failed");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    let before = library_file(&dir, "Brand");
+    let outside = json!({"kind": "graphic", "item": g, "place": "linked", "center": [1e9, 1e9]});
+    assert!(s.execute("library.use", &outside).is_err());
+    assert_eq!((objects(&s), files(&dir).len()), (0, 0));
+    assert_eq!(library_file(&dir, "Brand"), before);
+
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    assert!(s.execute("library.use", &outside).is_err());
+    assert_eq!((status(&mut s).as_str(), files(&dir).len()), ("ok", 1));
 }
 
 /// What Edit Original does with the linked file `file` → the warning, with the graphic's document in front.
 fn edit_original(s: &mut Session, file: &str) -> Option<String> {
-    let original = s.linked_graphic(file).unwrap();
+    let original = s.linked_graphic(file).unwrap().unwrap();
     run(s, "library.editGraphic", json!({"library": original.library, "item": original.item}));
     original.warning
 }
@@ -346,6 +424,32 @@ fn edit_original_follows_a_move_in_another_session() {
     assert_eq!(run(&mut other, "document.save", json!({}))["library"], "Client");
     assert_ne!(std::fs::read(&file).unwrap(), art);
     assert!(std::fs::read_to_string(dir.join("Client.vclibrary")).unwrap().contains("linkedFiles"));
+}
+
+/// Edit Original finds the graphic in a library made since this window read the libraries. A linked file that no
+/// library names is an error, and any other file is not a linked graphic.
+#[test]
+fn edit_original_finds_a_library_made_in_another_session() {
+    let dir = TempDir::new("library-linked-original-new");
+    let (mut s, g) = placed(&dir);
+    let file = files(&dir).remove(0).to_string_lossy().to_string();
+    let mut other = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Client"}));
+    run(&mut s, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    let art = std::fs::read(&file).unwrap();
+
+    assert_eq!(edit_original(&mut other, &file), None);
+    run(&mut other, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    assert_eq!(run(&mut other, "document.save", json!({}))["library"], "Client");
+    assert_ne!(std::fs::read(&file).unwrap(), art);
+
+    let unnamed = dir.join("Linked Graphics").join("Unnamed.vectorcraft");
+    std::fs::write(&unnamed, &art).unwrap();
+    let e = other.linked_graphic(&unnamed.to_string_lossy()).err().unwrap().to_string();
+    assert!(e.contains("no library has the graphic"), "{e}");
+    let elsewhere = dir.join("Unnamed.vectorcraft");
+    std::fs::write(&elsewhere, &art).unwrap();
+    assert!(other.linked_graphic(&elsewhere.to_string_lossy()).unwrap().is_none());
 }
 
 /// Placing a graphic linked whose library another window deleted is an error that writes nothing.

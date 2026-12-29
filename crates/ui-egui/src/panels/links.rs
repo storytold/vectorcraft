@@ -760,7 +760,7 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
     if !reveal && info["document"] == true {
         // The file of a linked library graphic is written from the library: the graphic opens, and saving
         // it writes both.
-        if let Some(graphic) = app.session.linked_graphic(&path) {
+        if let Some(graphic) = app.session.linked_graphic(&path).map_err(|e| e.to_string())? {
             let opened = app.run("library.editGraphic", json!({ "library": graphic.library, "item": graphic.item }));
             let opened = opened.map_err(|e| graphic.warning.as_ref().map_or(e.clone(), |warning| format!("{e}; {warning}")))?;
             // As the Libraries panel's Edit asks about missing links and fonts.

@@ -13843,16 +13843,19 @@ art from before; the next save tries again, also when nothing changed since or a
 renamed (the Links panel goes on showing the file's name, which starts with the graphic's first name) and when the graphic
 is moved to another library, also when that library has the same art already: the graphic there then has both files. A
 copy, an export or an import of the graphic has no linked file. Deleting the graphic or its library deletes the file, and
-the link is then missing; the file stays while another library file in the folder names it or any of them can't be read.
+the link is then missing; the file stays while another library file in the folder names it, or the folder or any of them can't be read.
 `library.removeItem` and `library.delete`, which reply null, reply `{warnings: [text]}` when the file stays because a
 library file can't be read or the file can't be deleted: the links go on showing the art.
 `links.editOriginal` opens the library's graphic, as `library.editGraphic` does. When it isn't open already, its library is
 first read again from its file, so the graphic has the art that another window saved, in the library that window moved it to;
-a document open for another item that was changed or deleted there counts as not saved and has no item any more. A linked file changed in another way is
+a document open for another item that was changed or deleted there counts as not saved and has no item any more. A library
+file made since the libraries were read is found and added too; a linked file that no library names is an error. A linked file changed in another way is
 written from the library again by the next save of the graphic; placing the graphic linked writes only the file it places.
 When another window of the app saved the graphic since the library was read, its art from there is placed; when that
 window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
-counts as not saved and has no item any more, and the next try places the graphic. Without a library folder (the web
+counts as not saved and has no item any more, and the next try places the graphic. The first linked placement of a graphic
+saves its library with everything another window changed in it. A placement that fails leaves no new file. Any change of a library that would drop
+the link of a graphic another window added or changed is an error instead: the library is read again, and the next try works. Without a library folder (the web
 app, sessions without a window), when the library's file is gone (another window deleted the library), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
