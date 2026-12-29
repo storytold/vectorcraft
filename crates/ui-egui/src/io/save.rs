@@ -3192,7 +3192,7 @@ pub(super) fn ask_before_losing_with(
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
-    let (message, detail) = losing_question(path, &fileio::losses_summary(&losses));
+    let (message, detail) = losing_question(path, &losses);
     ask(app, &message, &detail, answered);
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
@@ -3207,22 +3207,32 @@ pub(crate) fn ask_before_losing_then(
     path: &str,
     then: dialogs::confirm::Then,
 ) -> Option<Value> {
-    let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
-    let (message, detail) = losing_question(path, &what);
+    let (message, detail) = losing_question(path, fileio::source_overwrite_losses(source?, path)?);
     dialogs::confirm::ask_then(app, &message, &detail, then);
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
 /// The question asked before writing `path` over the file a document was read from, whose reading
-/// left out `what`.
-fn losing_question(path: &str, what: &str) -> (String, String) {
+/// gave these `losses`.
+fn losing_question(path: &str, losses: &[String]) -> (String, String) {
     let name = fileio::file_name(path);
     let message = crate::i18n::fmt(tl!("Replace “{name}”, the file this document was opened from?"), &[("name", &name)]);
     let detail = crate::i18n::fmt(
         tl!("Opening it left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Save under another name to keep it."),
-        &[("what", what)],
+        &[("what", &losses_shown(losses))],
     );
     (message, detail)
+}
+
+/// Up to three of `losses` in the interface language, quoted, and how many more. The errors that
+/// commands answer with take the English [`fileio::losses_summary`].
+fn losses_shown(losses: &[String]) -> String {
+    let lang = crate::i18n::current();
+    let list = losses.iter().take(3).map(|note| format!("“{}”", crate::i18n::message(lang, note))).collect::<Vec<_>>().join("; ");
+    match losses.len().saturating_sub(3) {
+        0 => list,
+        more => crate::i18n::fmt(tl!("{list} and {n} more"), &[("list", &list), ("n", &more.to_string())]),
+    }
 }
 
 /// What replacing `file`, which a document was read from with these `losses`
@@ -3232,7 +3242,7 @@ fn losing_note(file: &str, losses: &[String]) -> String {
         tl!(
             "Opening “{name}” left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Export to another folder to keep it."
         ),
-        &[("name", &fileio::file_name(file)), ("what", &fileio::losses_summary(losses))],
+        &[("name", &fileio::file_name(file)), ("what", &losses_shown(losses))],
     )
 }
 
@@ -4014,8 +4024,29 @@ mod tests {
     use serde_json::json;
     use vectorcraft_engine::Session;
 
-    use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
+    use super::{NO_FILE_TO_SAVE, SaveMode, losing_note, losing_question, plan, write_plan};
     use crate::{Services, VectorcraftApp};
+
+    /// The questions asked before replacing the file a document was read from show the import's
+    /// warnings in the interface language: three of them, and how many more there are.
+    #[test]
+    fn the_questions_about_replacing_a_file_translate_what_opening_it_left_out() {
+        const LOSS: &str = "shadings of an unknown type were left out";
+        let de = crate::i18n::shared().from_code("de").expect("German is a catalog");
+        let shown = format!("“{}”", crate::i18n::message(de, LOSS));
+        assert!(!shown.contains(LOSS), "the German catalog has the warning's row");
+        let questions = |losses: usize| {
+            let losses = vec![LOSS.to_string(); losses];
+            crate::i18n::in_language(de, || [losing_question("/art/a.pdf", &losses).1, losing_note("/art/a.pdf", &losses)])
+        };
+        for (losses, more) in [(1, None), (3, None), (4, Some("1 weitere"))] {
+            for question in questions(losses) {
+                assert_eq!(question.matches(&shown).count(), losses.min(3), "{question}");
+                assert_eq!(question.contains(" weitere"), more.is_some(), "{question}");
+                assert!(more.is_none_or(|more| question.contains(more)), "{question}");
+            }
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

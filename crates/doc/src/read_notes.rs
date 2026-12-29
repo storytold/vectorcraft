@@ -1,12 +1,15 @@
 //! The warnings about a file's contents that reading it changed, as whole sentences. Each one is
-//! written from a template, and the interface's translations have a row for that template.
+//! written from a template. The interface shows a warning translated when its catalog has a row for
+//! the template, else in English.
 
 use crate::{BeyondCanvas, depth, lost::Lost};
 
 /// A warning with a count: its English forms for one and for any other number. Both hold `{n}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CountedNote {
+    /// The form for a count of 1.
     pub one: &'static str,
+    /// The form for a count of 2 or more. A count of 0 gives no warning.
     pub other: &'static str,
 }
 
