@@ -1269,7 +1269,8 @@ pub(super) fn idle_hit(file: &File, t: &TestFn, at: usize, rule: Rule) -> Hit {
     anywhere_in(file, t, file.hit(at, rule, &t.name, format!("{STARTS_ANOTHER}, so name `{}` in `in_own_process`", t.name)))
 }
 
-/// Whether the path ends with the test's name and modules. A guard can add outer modules itself.
+/// Whether `path` is that of the test `t`: its name alone, to which a guard can add the modules itself, or the name
+/// after all its modules. Where the modules of the file are not known, the path has to end as that of the test does.
 fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     // How many names of `path`, from its end, are those of the test, when they do not differ.
     let shared = |t: &TestFn| {
@@ -1283,7 +1284,7 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     if file.tests.iter().any(|other| other.fn_at != t.fn_at && other.name == t.name && shared(other).is_some_and(|count| count > named)) {
         return false;
     }
-    // The rest of the path is compared only where the place of the file gives its module.
+    // The modules are compared in full only where the place of the file gives its module.
     let below = file.path.split_once("/src/").filter(|(root, _)| !root.split('/').any(|part| matches!(part, "tests" | "benches" | "examples")));
     let below = below.map(|(_, below)| below);
     if file.alternate_module
@@ -1301,8 +1302,8 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     {
         return true;
     }
-    let mut own = super::counted_rows::file_modules(file.path, &[]).into_iter().rev();
-    path.rsplit("::").skip(named).all(|part| own.next().is_some_and(|own| own == part))
+    let own = super::counted_rows::file_modules(file.path, &modules(&file.m, t.fn_at));
+    path.rsplit_once("::").is_none_or(|(of_test, _)| of_test.split("::").eq(own))
 }
 
 /// The paths of the tests that the `in_own_process` calls of `run` before `to` name with a literal.
@@ -1448,11 +1449,12 @@ mod tests {
         for file in ["crates/x/src/art/current.rs", "crates/x/src/art/current/mod.rs"] {
             assert_eq!(check(file, &format!("art::other::{test}")), 1);
             assert_eq!(check(file, &format!("art::current::{test}")), 0);
-            assert_eq!(check(file, &format!("current::{test}")), 0);
-            assert_eq!(check(file, test), 0);
+            assert_eq!(check(file, test), 0, "the guard can add the modules");
         }
-        // The path is longer than that of the test. The test of a crate root has no module.
-        for (file, path) in [("crates/x/src/lib.rs", "other"), ("crates/x/src/art/current.rs", "other::art::current")] {
+        // The path has a module less or more than that of the test. The test of a crate root has no module.
+        for (file, path) in
+            [("crates/x/src/art/current.rs", "current"), ("crates/x/src/art/current.rs", "other::art::current"), ("crates/x/src/lib.rs", "other")]
+        {
             assert_eq!(check(file, &format!("{path}::{test}")), 1, "{file}: {path}");
         }
         assert_eq!(check("crates/x/src/lib.rs", test), 0);
@@ -1752,7 +1754,8 @@ mod tests {
         let one = pair(HARD, HARD).split_once("#[test]\nfn two").unwrap().0.to_owned();
         let guard = |path: &str| one.replace("    let dir", &format!("    if !in_own_process(\"{path}\") {{ return; }}\n    let dir"));
         let nested = |outer: &str, inner: &str| {
-            folders(&format!("mod tests {{\n{}mod {inner} {{\n{}}}\n}}\n", guard(outer), guard(&format!("tests::{inner}::one")))).len()
+            let src = format!("mod tests {{\n{}mod {inner} {{\n{}}}\n}}\n", guard(outer), guard(&format!("tests::{inner}::one")));
+            found("crates/x/src/lib.rs", &src, "shared-folder").len()
         };
         assert_eq!([nested("tests::one", "inner"), nested("tests::one", "tests")], [0, 0], "each guard names its own test");
         assert_eq!([nested("tests::inner::one", "inner"), nested("tests::tests::one", "tests")], [1, 1], "the outer guard names the inner test");
