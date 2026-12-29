@@ -8080,14 +8080,15 @@ fn edges_apart(a: &Node, b: &Node) -> f64 {
     across.hypot(down)
 }
 
-/// An upper bound on [`edges_apart`] when both keys turn by the same angle.
+/// An upper bound on [`edges_apart`] of the keys as they are and when both turn by the same angle.
 fn edges_apart_turned(a: &Node, b: &Node) -> f64 {
     let Some(turned) = TurnedKeys::new(a, b) else { return center_of(a).distance(center_of(b)) };
-    match turned.residual {
+    let edges = match turned.residual {
         // Each axis can add at most the residual to the edge distance.
         Some(residual) => turned.centers + residual * std::f64::consts::SQRT_2,
         None => (turned.centers + turned.reach) * std::f64::consts::SQRT_2,
-    }
+    };
+    turned.unturned.map_or(edges, |unturned| edges.max(unturned))
 }
 
 /// What limits how far apart the edges of two keys can get when both turn by the same angle.
@@ -8098,6 +8099,9 @@ struct TurnedKeys {
     residual: Option<f64>,
     /// The most a turned edge adds to the distance between the centers, along either axis.
     reach: f64,
+    /// [`edges_apart`] of the keys as they are, when they have bounds to compare only once they turn:
+    /// the distance between their centers, where a key without bounds counts from the origin.
+    unturned: Option<f64>,
 }
 
 impl TurnedKeys {
@@ -8112,8 +8116,11 @@ impl TurnedKeys {
         let (ra, rb) = (reach(ba), reach(bb));
         // The turned bounds of a key hold its center, but those of an estimated overlap can lie
         // anywhere within its reach.
-        let reach = if whole_a.is_some() || whole_b.is_some() { ra + rb } else { ra.max(rb) };
-        Some(Self { centers: ca.distance(cb), residual, reach })
+        let estimated = whole_a.is_some() || whole_b.is_some();
+        let reach = if estimated { ra + rb } else { ra.max(rb) };
+        // Members whose boxes share nothing as they are can share a box when they turn.
+        let unturned = (estimated && compared_bounds(a, b).is_none()).then(|| center_of(a).distance(center_of(b)));
+        Some(Self { centers: ca.distance(cb), residual, reach, unturned })
     }
 }
 
@@ -9761,9 +9768,7 @@ pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<u
 /// itself or in one in its keys: where the distance between the edges of two keys counts, and turning
 /// changes it or it counts only at a smaller scale.
 fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> bool {
-    // Members whose boxes share nothing as they are can share a box when they turn.
-    let turning_changes =
-        |a: &Node, b: &Node| TurnedKeys::new(a, b).is_some_and(|turned| turned.residual != Some(0.0) || compared_bounds(a, b).is_none());
+    let turning_changes = |a: &Node, b: &Node| TurnedKeys::new(a, b).is_some_and(|turned| turned.residual != Some(0.0) || turned.unturned.is_some());
     let changes = |keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>| {
         matches!(spec.spacing, BlendSpacing::Distance(_))
             && keys.iter().zip(keys.iter().skip(1)).enumerate().any(|(i, (a, b))| {
@@ -17196,6 +17201,12 @@ mod tests {
         let keys = [key(apart, 0.0), key(apart, 100.0)];
         assert!(keys.iter().all(|key| key.geometric_bounds().is_none()));
         assert_eq!(steps(keys), (0, 9, 9));
+
+        // As they are, a key of such bars has no bounds, so its distance to a key that has them counts from the origin.
+        let bars = || key([Rect::new(-10.0, -1.0, 10.0, 1.0), Rect::new(-10.0, 9.0, 10.0, 11.0)], 1000.0);
+        let square = || Node::path(NodeId(6), shapes::rectangle(Rect::new(999.0, -1.0, 1001.0, 1.0)), Appearance::default());
+        assert_eq!(steps([bars(), square()]), (99, 0, 99));
+        assert_eq!(steps([square(), bars()]), (99, 0, 99), "reversed");
 
         // Members that clip together are left as they are.
         let mut union = key(cross(500.0), 0.0);
