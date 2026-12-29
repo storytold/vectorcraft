@@ -33,8 +33,8 @@ pub struct EffectCx {
     pub swatches: Vec<(String, Color, bool)>,
     /// The profiles the rows show the document's colors through.
     pub profiles: OwnerProfiles,
-    /// What the Apply to Fills and Strokes box opens at, for an effect that has one ([`on_art_row`]):
-    /// the effect's `onArt` where the dialog applies or edits it. None leaves the box out.
+    /// The `onArt` that the Apply to Fills and Strokes box ([`on_art_row`]) stands for unchanged: a new effect's
+    /// default, or an applied effect's own. The dialog's first values can set the box otherwise. None leaves it out.
     pub on_art: Option<bool>,
 }
 

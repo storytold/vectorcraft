@@ -5302,8 +5302,9 @@ other objects and in an effect saved without the option, it is off. When `params
 `defaultOnArt` used, and a step that `ui.action.insertMenuItem` inserts holds `defaultOnArt: true`. An action or journal
 step saved without either plays with `onArt` off, as does a call from a filter plug-in. In the Appearance panel, the
 option is the Apply to Fills and Strokes checkbox of the effect's row. The effect's dialog has the same checkbox (field
-`onArt`) when every object the dialog applies to or edits accepts the option and the edited effects agree in it. For a new effect it
-opens on, and Last Effect opens it as it was last applied. `effect.move` leaves it out
+`onArt`) when every object the dialog applies to or edits accepts the option and the edited effects agree in it. For a
+new effect it opens on. Last Effect opens it off when it was turned off in the dialog that last applied the effect, and
+on otherwise. The dialog of an action's step opens it as the step plays. `effect.move` leaves it out
 of an effect that it moves or copies to a fill or stroke. An aligned edit matches two effects that differ only in
 `onArt`. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its

@@ -9,6 +9,7 @@ use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamTab};
 use serde_json::{Map, Value};
+use vectorcraft_doc::appearance::ON_ART;
 
 use super::command::{self, Setting};
 use super::effect_params::{EffectCx, effect_params, heading, loads_texture};
@@ -22,6 +23,15 @@ pub(crate) const KEY: &str = "actionStep";
 /// The command that applies an effect, whose dialog has the effect's own rows.
 const APPLY_EFFECT: &str = "effect.apply";
 
+/// The `onArt` that a step with `params` gives its effect `id` when it plays now, for the Apply to Fills and Strokes
+/// box: the step's own, else its `defaultOnArt`, and off for a step saved with neither. None where the objects it
+/// plays on don't all take the option.
+fn step_on_art(app: &VectorcraftApp, id: &str, params: &Value) -> Option<bool> {
+    app.session.effect_on_art(id, params, None)?;
+    let given = params.get("params").and_then(|values| values.get(ON_ART));
+    Some(given.or_else(|| params.get("defaultOnArt")) == Some(&Value::Bool(true)))
+}
+
 /// What a step's dialog edits.
 #[derive(Clone)]
 enum Rows {
@@ -32,10 +42,12 @@ enum Rows {
 }
 
 impl Rows {
-    fn of(app: &VectorcraftApp, step: &ActionStep) -> Option<Self> {
+    fn of(app: &VectorcraftApp, step: &ActionStep, plays: Option<&Value>) -> Option<Self> {
         if step.command == APPLY_EFFECT {
             let id = effect_of(step)?;
-            return Some(Self::Effect(Box::new(EffectCx::new(app, id, false))));
+            let mut cx = EffectCx::new(app, id, false);
+            cx.on_art = plays.and_then(|params| step_on_art(app, id, params));
+            return Some(Self::Effect(Box::new(cx)));
         }
         let params = command::step_params(step.params.as_object()?).into_owned();
         Some(Self::Command { id: step.command.clone(), params, setting: Setting::of(app) })
@@ -79,7 +91,11 @@ impl Rows {
             }
             Self::Effect(cx) => {
                 let recorded = step.params.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
-                form::fields_of(&effect_params(cx, &DialogFields::new()), &effect::step_values(app, &cx.id, recorded))
+                let mut values = effect::step_values(app, &cx.id, recorded);
+                if let Some(on) = cx.on_art {
+                    values.insert(ON_ART.into(), on.into());
+                }
+                form::fields_of(&effect_params(cx, &DialogFields::new()), &values)
             }
         }
     }
@@ -168,14 +184,16 @@ pub(crate) fn steps_with_dialog(app: &VectorcraftApp, list: &ActionList) -> Hash
 
 /// Opens the dialog of `step` on its recorded values. OK calls `ok` with the step as the dialog leaves it, whose `Err`
 /// keeps the dialog open with the reason. Cancel calls `cancel`. An error when there is no window.
+/// `plays` holds the resolved playback params for the `onArt` box. `None` omits the box.
 pub(crate) fn open(
     app: &mut VectorcraftApp,
     step: ActionStep,
+    plays: Option<&Value>,
     ok: impl Fn(&mut VectorcraftApp, ActionStep) -> Result<(), String> + 'static,
     cancel: impl FnOnce(&mut VectorcraftApp) + 'static,
 ) -> Result<DialogId, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let rows = Rows::of(app, &step).ok_or("the step has no dialog")?;
+    let rows = Rows::of(app, &step, plays).ok_or("the step has no dialog")?;
     let fields = rows.opening(app, &step);
     let opened = rows.values(&fields);
     let (shown, title) = (rows.clone(), rows.title());

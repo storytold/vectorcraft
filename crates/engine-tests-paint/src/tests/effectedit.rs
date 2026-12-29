@@ -153,6 +153,13 @@ fn effect_on_art_is_the_option_every_target_takes() {
     assert_eq!(applied(&s, json!([path.0])), Some(true));
     assert_eq!(applied(&s, json!([other.0])), Some(false));
     assert_eq!(applied(&s, json!([path.0, other.0])), None);
+
+    // A row that doesn't exist and another effect at the index give none. An edit by index leaves out a path
+    // with no effect there.
+    assert_eq!(new(&s, effect, json!({"ids": [path.0], "item": 9})), None);
+    assert_eq!(s.effect_on_art("path.outlineStroke", &json!({"ids": [path.0], "item": null}), Some(0)), None);
+    let bare = run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}))["id"].clone();
+    assert_eq!(s.effect_on_art(effect, &json!({"ids": [path.0, bare], "item": null}), Some(0)), Some(true));
 }
 
 /// A compound clipping path without its mark, as read from a file, can't have `onArt` on: it is the first member

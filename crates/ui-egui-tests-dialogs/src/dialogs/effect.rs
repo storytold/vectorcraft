@@ -217,6 +217,12 @@ mod tests {
             edit(&mut app, ids.clone());
             assert_eq!(on_art_box(&app), None, "{ids}");
         }
+        // OK of the dialog without the box keeps each path's own option.
+        set(&mut app, "extraW", json!(5));
+        ok(&mut app);
+        for (path, option) in [(a, Some(true)), (b, None)] {
+            assert_eq!((params(&app, path)["extraW"].as_f64(), on_art(&app, path)), (Some(5.0), option));
+        }
     }
 
     /// Chooses `effect` as the Effect menu does, with nothing but the effect's ID, and answers Edit to the question.
