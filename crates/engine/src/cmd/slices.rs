@@ -17,6 +17,7 @@ use super::{
     CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, f64_req, has_doc, has_selection, ids_param, index, number_or, object_param,
     switch_or, targets,
 };
+use crate::DocState;
 
 /// The most slices one Divide Slices makes.
 const MAX_PIECES: usize = 1000;
@@ -189,15 +190,17 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-impl Session {
-    /// The selected slices, including selected objects that are object slices.
+impl DocState {
+    /// The selected slice IDs in this document, including selected objects with slices.
     pub fn selected_slice_ids(&self) -> Vec<NodeId> {
-        self.active().map_or_else(Vec::new, |st| selected_slices(&st.doc, &st.selection))
+        selected_slices(&self.doc, &self.selection)
     }
-    /// The layer the Layers panel targets when it is an object slice: its slice is then the only
-    /// selected one ([`Session::selected_slice_ids`]).
-    pub fn targeted_layer_slice(&self) -> Option<NodeId> {
-        self.active().and_then(|st| targeted_layer_slice(&st.doc, &st.selection))
+}
+
+impl Session {
+    /// The selected slice IDs in the active document.
+    pub fn selected_slice_ids(&self) -> Vec<NodeId> {
+        self.active().map_or_else(Vec::new, DocState::selected_slice_ids)
     }
 
     /// View → Hide Slices.
@@ -212,14 +215,15 @@ impl Session {
 
 // ---------- targets and params ----------
 
-/// The slices a command acts on: `slices` (ids that must all be slices), else the selected ones.
+/// The slices a command acts on: `slices` (ids that must all stand for slices,
+/// [`Document::slice_named`]), else the selected ones.
 fn slice_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     match ids_param(p, "slices", cmd)? {
-        Some(ids) => match ids.iter().find(|id| !st.doc.is_slice(**id)) {
-            Some(id) => Err(bad(cmd, format!("{id} is not a slice"))),
-            None => Ok(dedup(ids)),
-        },
+        Some(ids) => {
+            let named = ids.into_iter().map(|id| st.doc.slice_named(id).ok_or_else(|| bad(cmd, format!("{id} is not a slice"))));
+            Ok(dedup(named.collect::<Result<_>>()?))
+        }
         None => Ok(selected_slices(&st.doc, &st.selection)),
     }
 }
@@ -246,14 +250,15 @@ fn targeted_layer_slice(d: &Document, sel: &vectorcraft_doc::Selection) -> Optio
     target_layer(d, sel).filter(|id| d.is_slice(*id))
 }
 
-/// The selected slices: those the Slice Selection tool selected and the selected objects that are
-/// object slices. A targeted layer that is an object slice stands for the art its target selects.
+/// The selected slices: those the Slice Selection tool selected and the object slices that the selected
+/// objects stand for ([`Node::sliced`]). A targeted layer that is an object slice stands for the art its
+/// target selects.
 pub(crate) fn selected_slices(d: &Document, sel: &vectorcraft_doc::Selection) -> Vec<NodeId> {
     if let Some(layer) = targeted_layer_slice(d, sel) {
         return vec![layer];
     }
-    let objects = sel.objects.iter().filter(|id| d.node(**id).is_some_and(|n| n.extras().slice.is_some()));
-    dedup(sel.slices.iter().chain(objects).copied().collect())
+    let objects = sel.objects.iter().filter_map(|id| Some(d.node(*id)?.sliced()?.id));
+    dedup(sel.slices.iter().copied().chain(objects).collect())
 }
 
 fn dedup(mut ids: Vec<NodeId>) -> Vec<NodeId> {
@@ -338,7 +343,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let d = &s.doc()?.doc;
-    let made: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().slice.is_none())).collect();
+    let made: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.sliced().is_none())).collect();
     if made.is_empty() {
         return Ok(json!({ "ids": [] }));
     }
@@ -369,9 +374,11 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     d.insert(Some(parent), usize::MAX, Node::path(rid, shapes::rectangle(r), Appearance::basic(Paint::None, Paint::None, 1.0)))?;
                     out.push(rid);
                 }
+                // The group of an object and its crop marks is selected whole.
                 None => {
+                    let group = d.slice_group(*id);
                     remove_slice(d, *id);
-                    out.push(*id);
+                    out.push(group.unwrap_or(*id));
                 }
             }
         }
@@ -799,7 +806,8 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
         match d.node(*id) {
             // Lock Guides keeps the layer's guides where they are; one in a group moves with its group.
             Some(n) if n.is_layer() => moved.extend(layer_art(d, *id).into_iter().filter(|id| !locked_guide(id))),
-            _ => moved.push(*id),
+            // The crop marks around an object move with it.
+            _ => moved.push(d.slice_group(*id).unwrap_or(*id)),
         }
     }
     let moved = super::edit::outermost_once(d, moved);

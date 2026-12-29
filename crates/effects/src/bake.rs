@@ -2798,6 +2798,80 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
     around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
 }
 
+/// Adds to `out` the objects in `n`, itself included, that Expand Appearance can't make art of without
+/// changing the faces that a 3D effect around `n` builds from it ([`in_faces`]). The effects of a group,
+/// a symbol instance or a live object read its own strokes and fills in the faces, and those of each
+/// path it draws in the art ([`reads_other_paint`]). An object whose expansion makes art of such a
+/// member is listed with it. Hidden objects and those with a 3D effect of their own are left out, and
+/// so are clipping paths. Returns whether `n` is or holds a listed object.
+pub fn list_face_readers(doc: &Document, n: &Node, out: &mut HashSet<NodeId>) -> bool {
+    if !n.visible || crate::has_solid(n) || crate::has_revolve(n) {
+        return false;
+    }
+    let mut listed = reads_other_paint(doc, n);
+    if !listed {
+        let clip = n.clipping_path_index();
+        for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
+            listed |= list_face_readers(doc, c, out);
+        }
+        let joins = vectorcraft_doc::live::is_live(n)
+            || n.is_compound_shape()
+            || !n.appearance.items.is_empty()
+            || n.appearance.effects.iter().any(|e| e.visible);
+        if !listed || !joins {
+            return listed;
+        }
+    }
+    out.insert(n.id);
+    true
+}
+
+/// Has `n`, a group, layer, symbol instance or live object, an effect that reads other strokes or fills
+/// in the faces of a 3D effect around it than in its art? Outline Stroke does unless neither `n` nor what
+/// it draws has a stroke, when both outline the same default one. A live-effect plug-in gets those strokes
+/// and fills, so it can when there are any. A compound shape draws one path in its own fills and strokes.
+fn reads_other_paint(doc: &Document, n: &Node) -> bool {
+    if n.is_compound_shape() || !(crate::solids::is_container(n) || crate::solids::resolves(n)) {
+        return false;
+    }
+    let effects = &n.appearance.effects;
+    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some();
+    let stroke = |ap: &Appearance| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
+    (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, false, &stroke, &mut HashSet::new()))
+        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|ap| !ap.items.is_empty(), &mut HashSet::new()))
+}
+
+/// Has `n`, an object it shows or the art of a symbol placed in it fills and strokes that `picked` takes?
+/// Type in its characters' own paint and placed documents count as having them. `in_blend` is as for
+/// [`shows_hidden_members`], and `seen` holds the symbols already looked into, each with the instance
+/// when that one changes the symbol's art.
+fn draws_with(doc: &Document, n: &Node, in_blend: bool, picked: &dyn Fn(&Appearance) -> bool, seen: &mut HashSet<(String, Option<NodeId>)>) -> bool {
+    if picked(&n.appearance) {
+        return true;
+    }
+    match &n.kind {
+        NodeKind::Text(t) => {
+            t.runs.iter().any(|run| picked(&Appearance::basic(run.style.fill.clone(), run.style.stroke.clone(), run.style.stroke_width)))
+        }
+        NodeKind::PlacedDocument(_) => true,
+        // The members of a compound path draw in its fills and strokes.
+        NodeKind::Compound { .. } => false,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            // An instance with changes to its symbol's art draws other art than the plain ones.
+            let changed = !n.extras().symbol_overrides.is_empty();
+            seen.insert((symbol.clone(), changed.then_some(n.id)))
+                && doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| {
+                    let art = if changed { Cow::Owned(symbol_overrides::instance_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) };
+                    draws_with(doc, &art, false, picked, seen)
+                })
+        }
+        _ => {
+            let hidden = shows_hidden_members(n, in_blend);
+            n.children().into_iter().flatten().any(|c| (hidden || c.visible) && draws_with(doc, c, hidden, picked, seen))
+        }
+    }
+}
+
 /// Give `art`, the group a document holds in place of `from` (no group or layer), the effects of
 /// `from` ([`Node::take_effects_as_group`]), settled ([`settle_object_pieces`]). The visible
 /// Pathfinder effects of `from` are among them only where its 3D effect builds faces for them to

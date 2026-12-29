@@ -259,6 +259,80 @@ fn expand_keeps_an_own_stroke_that_shapes_the_faces_of_a_3d_effect() {
     }
 }
 
+/// Expand Appearance leaves a group or a live object as it is when a 3D effect on the group around it
+/// builds its faces from the object's own stroke. Expanding the group with the 3D effect keeps the
+/// drawing, and without the 3D effect the object expands.
+#[test]
+fn expand_appearance_keeps_the_faces_of_a_3d_effect_around_the_object() {
+    let turn = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let outline = [effect("path.outlineStroke", json!({}))];
+    let mut objects: Vec<(&str, Node)> = live_objects_of_squares().into_iter().map(|(what, n, _)| (what, n)).collect();
+    objects.push(("group", Node::group(NodeId(100), vec![square(101, 20.0, 60.0), square(102, 120.0, 60.0)])));
+    objects.push(("symbol instance", Node::clone(&dot(100, 60.0, 60.0))));
+    for (what, n) in objects {
+        let art = |solid: bool, stroke: bool| {
+            let mut n = n.clone();
+            n.appearance = Appearance { effects: outline.to_vec(), ..if stroke { red_stroke() } else { Appearance::default() } }.into();
+            let mut around = Node::group(NodeId(200), vec![Arc::new(n), square(201, 20.0, 150.0)]);
+            if solid {
+                around.appearance.effects.push(effect("threeD.rotate", turn.clone()));
+            }
+            vec![around]
+        };
+        let mut s = holding(art(true, true), &[100]);
+        let before = render(&s);
+        assert!(differing(&render(&holding(art(true, false), &[])), &before, 32) > 100, "{what}: the faces follow the stroke");
+        let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+        let error = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("3D effect around"), "{what}: {error}");
+        assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "{what}: nothing changed");
+
+        // The other object expands, with a warning about this one.
+        let mut other = Node::clone(&square(300, 150.0, 150.0));
+        other.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let mut s = holding(art(true, true).into_iter().chain([other]).collect(), &[100, 300]);
+        let before = render(&s);
+        let reply = run(&mut s, "effect.expandAppearance", json!({}));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("3D effect around")), "{what}: {reply}");
+        assert_eq!(differing(&before, &render(&s), 32), 0, "{what}: pixels that changed");
+
+        let effects_left = |s: &Session| {
+            let mut left = 0;
+            s.doc().unwrap().doc.walk(|c| left += c.appearance.effects.len());
+            left
+        };
+        for (solid, selected) in [(true, 200), (false, 100)] {
+            let mut s = holding(art(solid, true), &[selected]);
+            let before = render(&s);
+            run(&mut s, "effect.expandAppearance", json!({}));
+            let changed = differing(&before, &render(&s), 32);
+            assert!(changed < 40, "{what}, 3D effect: {solid}: {changed} pixels changed");
+            assert_eq!(effects_left(&s), 0, "{what}, 3D effect: {solid}: the effects expand");
+        }
+    }
+}
+
+/// Outline Stroke outlines the same default stroke in the faces and in the art when no shown object has
+/// a stroke, so a group in a group with a 3D effect expands. A hidden object with a stroke does not count.
+#[test]
+fn expand_appearance_makes_art_of_a_group_whose_faces_stay_the_same() {
+    for hidden in [false, true] {
+        let mut stroked = Node::clone(&square(102, 120.0, 60.0));
+        stroked.appearance = red_stroke().into();
+        stroked.visible = !hidden;
+        let mut group = Node::group(NodeId(100), vec![square(101, 20.0, 60.0), Arc::new(stroked)]);
+        group.appearance.effects.push(effect("path.outlineStroke", json!({})));
+        let mut around = Node::group(NodeId(200), vec![Arc::new(group)]);
+        around.appearance.effects.push(effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0})));
+        let mut s = holding(vec![around], &[100]);
+        let before = render(&s);
+        let expanded = s.execute("effect.expandAppearance", &json!({}));
+        assert_eq!(expanded.is_ok(), hidden, "hidden: {hidden}: {expanded:?}");
+        let changed = differing(&before, &render(&s), 32);
+        assert!(changed < 40, "hidden: {hidden}: {changed} pixels changed");
+    }
+}
+
 /// The step between an Intertwine group and a square is one square, also after Expand. Steps between a
 /// group and a square have an object for each member of the group.
 #[test]

@@ -1857,7 +1857,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     left.take(&pieces)?;
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    keep_own_look(d, n, &mut g, enclosing);
+    keep_own_look(d, n, &mut g, enclosing, false);
     fix_ids(d, &mut g);
     Ok(g)
 }

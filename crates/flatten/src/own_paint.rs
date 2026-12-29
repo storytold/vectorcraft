@@ -7,7 +7,8 @@
 //! replaces gets that paint as art among its members, as the canvas draws it
 //! ([`effects::evaluate_container`]). Where it can't be art, the object that the paint reaches stays
 //! as it is. So does a live object whose own fills or strokes shape the faces of a 3D effect
-//! ([`reader`]); Expand Appearance, a later step, makes art of it with its effects.
+//! ([`reader`]); Expand Appearance, a later step, makes art of it with its effects when that 3D effect
+//! expands too.
 
 use std::collections::HashSet;
 use std::sync::Arc;

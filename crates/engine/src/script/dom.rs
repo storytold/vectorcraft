@@ -2852,9 +2852,9 @@ fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
     if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
-/// Whether the object or layer `n` is an object slice.
+/// Whether the object or layer `n` is an object slice, or a group of one and its crop marks.
 fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
+    n.sliced().is_some()
 }
 
 /// The command and its params that make the object or layer `id` an object slice (`on`) or release

@@ -12838,6 +12838,10 @@ it draws the object without the solid; exports and `assets.add3D` read the file 
 read, an export writes its preview without the solid. An image, alone or in a group, is refused with "trace it first
 with Object › Image Trace › Make", a placed document whose file can't be read with its file's name, and the command changes nothing. On a group, an opacity mask on a member, or on a group inside
 it, masks that member's solids ([three-d.md](three-d.md#groups)).
+Outline Stroke and plug-in effects on a group, symbol instance or live object read its own strokes and fills when a 3D
+effect on an object around it builds the faces. Expand Appearance leaves such an object as it is, with a warning, or an
+error when nothing else expands, because its expanded art would make other faces. Expand the object with the 3D effect
+instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
 `cap` (true solid, false hollow), `bevel` (`none`, `classic`, `rounded`, `cove`, `step`, `ogee`), `bevelWidth`
@@ -23334,6 +23338,12 @@ or of a layer that holds one, covers the symbol's art.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
+`effect.expandAppearance` turns a sliced object with Crop Marks into a group of the object and its marks. The slice
+stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
+that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
+second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group. This
+holds while the group has just the object and its marks, and the marks keep the name `Trim Marks` (VectorCraft's own
+rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
 `object.slice.fromGuides` (the grid the ruler guides cut the artboards into), `object.slice.fromSelection`,
 `object.slice.duplicate {dx?, dy?}`, `object.slice.combine`, `object.slice.divide {rows? | rowHeight?, columns? |
