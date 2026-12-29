@@ -1980,7 +1980,11 @@ fn a_switch_that_is_not_true_or_false_is_refused_not_read_as_its_default() {
     let before = state(&s);
     let mut wrong = vec![];
     for (command, params, key) in cases {
-        for value in [json!("true"), json!(1)] {
+        for value in [json!("true"), json!(1), Value::Null] {
+            // A null option of a save counts as left out.
+            if value.is_null() && command == "file.saveCopy" {
+                continue;
+            }
             let mut params = params.clone();
             params[key] = value;
             match s.execute(command, &params) {
@@ -2023,18 +2027,31 @@ fn a_saved_batch_plays_a_query_with_a_switch_that_is_not_true_or_false() {
     assert!(s.doc().unwrap().doc.variables.locked);
 }
 
-/// The document remembers the default of a saved step's `separateArtboards` that is not true or false, so the
-/// next save without options works.
+/// The document remembers the default of a saved step's save switch that is not true or false, so the next save
+/// without options works.
 #[test]
-fn a_save_after_a_saved_step_with_a_wrong_separate_artboards_works() {
-    let (mut s, _) = square();
-    let dir = std::env::temp_dir().join(format!("vc-separate-artboards-{}", std::process::id()));
+fn a_save_after_a_saved_step_with_a_wrong_switch_works() {
+    let dir = std::env::temp_dir().join(format!("vc-saved-save-switch-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("square.vectorcraft");
-    s.replay("file.saveAs", &json!({"path": path, "separateArtboards": "false"})).unwrap();
-    assert_eq!(s.doc().unwrap().save_options.get("separateArtboards"), Some(&json!(false)));
-    s.execute("document.save", &json!({})).unwrap();
+    for (file, key) in [("square.vectorcraft", "separateArtboards"), ("square.eps", "selectedOnly")] {
+        let (mut s, _) = square();
+        let mut params = json!({"path": dir.join(file)});
+        params[key] = json!("false");
+        s.replay("file.saveAs", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert_eq!(s.doc().unwrap().save_options.get(key), Some(&json!(false)), "{file}");
+        s.execute("document.save", &json!({})).unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The check for text that Replace Font skips refuses the switch as the command does.
+#[test]
+fn skipped_font_ids_refuses_a_selection_only_that_is_not_true_or_false() {
+    let (s, _) = square();
+    let request = |selection_only: Value| json!({"from": {"family": "Source Serif 4"}, "selectionOnly": selection_only});
+    let error = s.skipped_font_ids(&request(json!("true")), None).unwrap_err().to_string();
+    assert!(error.contains("`selectionOnly` must be true or false"), "{error}");
+    assert_eq!(s.skipped_font_ids(&request(json!(false)), None).unwrap(), []);
 }
 
 /// A null option of a save counts as left out. A legacy `.ai` save does not read `separateArtboards`, so it
@@ -2045,6 +2062,7 @@ fn a_save_accepts_a_null_switch_and_a_switch_it_does_not_read() {
     for params in [
         json!({"format": "vectorcraft", "separateArtboards": null}),
         json!({"format": "eps", "options": {"selectedOnly": null}}),
+        json!({"format": "eps", "editableEps": true, "options": {"selectedOnly": null}}),
         json!({"format": "ai", "aiVersion": "7", "separateArtboards": "true"}),
     ] {
         let saved = s.execute("file.saveCopy", &params).unwrap_or_else(|e| panic!("{params}: {e}"));

@@ -51,7 +51,8 @@ pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_ke
 use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, str_param, switch_or, text_param,
+    CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, str_param, switch_or, text_or_null,
+    text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -4917,7 +4918,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_str().and_then(Scope::from_id).ok_or_else(|| bad(C, format!("scope {v} is not each|selected|all|missingInFolder")))?,
     };
     let st = s.doc()?;
-    let folder_param = str_param(p, "folder");
+    let (path_param, folder_param) = (text_or_null(p, "path", C)?, text_or_null(p, "folder", C)?);
     match scope {
         Scope::Each if p.get("path").is_some() || folder_param.is_some() || p.get("ids").is_some() => return Err(each_mismatch(C)),
         Scope::Selected | Scope::All | Scope::MissingInFolder if p.get("paths").is_some() => return Err(each_mismatch(C)),
@@ -4928,7 +4929,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let each = if scope == Scope::Each { Some(each_paths(p, C)?) } else { None };
     // With copy: the saved document's folder, which the file is copied into.
-    let copy_to = match (recorded_switch_or(p, "copy", false, C)?, str_param(p, "path").is_some() || each.is_some()) {
+    let copy_to = match (recorded_switch_or(p, "copy", false, C)?, path_param.is_some() || each.is_some()) {
         (false, _) => None,
         (true, false) => return Err(bad(C, "copy needs path: the file to copy into the document's folder")),
         (true, true) => {
@@ -4977,7 +4978,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // (ids, the file) per file to read.
     let mut files: Vec<(Vec<NodeId>, String)> = vec![];
     let mut not_found = vec![];
-    match (each, str_param(p, "path"), folder_param) {
+    match (each, path_param, folder_param) {
         (Some(each), _, _) => files = each,
         (None, Some(path), _) if scope == Scope::MissingInFolder => {
             let path = absolute_path(path);
