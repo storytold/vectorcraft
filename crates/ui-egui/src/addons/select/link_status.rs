@@ -351,12 +351,10 @@ pub(crate) fn shown<'a>(rows: &'a [Value], query: &str, show: &str, folder: &Fol
 /// keep their state.
 pub(crate) fn choose_shown(chosen: &mut Vec<u64>, shown: &[u64], on: bool) {
     if on {
-        for id in shown {
-            if !chosen.contains(id) {
-                chosen.push(*id);
-            }
-        }
+        let mut listed: HashSet<u64> = chosen.iter().copied().collect();
+        chosen.extend(shown.iter().copied().filter(|id| listed.insert(*id)));
     } else {
+        let shown: HashSet<u64> = shown.iter().copied().collect();
         chosen.retain(|id| !shown.contains(id));
     }
 }

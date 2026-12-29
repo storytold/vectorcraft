@@ -303,9 +303,10 @@ fn crossed_faces(faces: &[Arc<Node>], chunks: &[Vec<Point>]) -> Vec<(NodeId, Pai
     }
     let map = BuilderMap { regions, ..Default::default() };
     let mut crossed: Vec<(NodeId, Paint)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for chunk in chunks {
         for f in map.hits_along(chunk, None).regions.iter().filter_map(|i| hit.get(*i)) {
-            if !crossed.iter().any(|(id, _)| *id == f.id) {
+            if seen.insert(f.id) {
                 crossed.push((f.id, f.appearance.fill_paint()));
             }
         }
