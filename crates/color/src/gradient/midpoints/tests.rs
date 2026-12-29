@@ -272,6 +272,8 @@ fn a_midpoint_stop_of_an_rgb_ink_is_mixed_from_its_rgb_color() {
     let tint = GradientStop { tint: 0.4, color: rgb.tinted(0.4), tints: Some(TintSource { shown: rgb.tinted(0.4), ink: rgb }), ..from.clone() };
     assert_eq!(from.source_between(&tint, 0.7), Some(TintSource { shown: rgb.tinted(0.7), ink: rgb }));
     assert_eq!(from.source_between(&from, 1.0), Some(TintSource { shown: ink, ink: rgb }));
+    let recolored = GradientStop { color: Color::BLACK, tints: Some(TintSource { shown: Color::BLACK, ink: rgb }), ..from.clone() };
+    assert_eq!(from.source_between(&recolored, 1.0), None, "two full stops of different colors");
     let none = [
         ("another ink", GradientStop { swatch: Some("Dune Ink".into()), ..GradientStop::new(1.0, Color::BLACK) }),
         (

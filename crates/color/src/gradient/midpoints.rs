@@ -124,10 +124,14 @@ impl GradientStop {
         if linked.any(|s| s.tint_source() != Some(ink)) {
             return None;
         }
-        // At 100% the ink shows in its own color, which a stop at 100% has.
-        let full = [self, next].into_iter().find(|s| s.swatch.is_some() && s.tint >= 1.0).map(|s| s.color);
-        let shown = if tint < 1.0 { ink.tinted(tint) } else { full? };
-        Some(TintSource { shown, ink })
+        if tint < 1.0 {
+            return Some(TintSource { shown: ink.tinted(tint), ink });
+        }
+        // At 100% the ink shows in its own color, which a stop at 100% has. A file can give two such
+        // stops of one ink different colors.
+        let mut full = [self, next].into_iter().filter(|s| s.swatch.is_some() && s.tint >= 1.0).map(|s| s.color);
+        let shown = full.next()?;
+        full.all(|color| color == shown).then_some(TintSource { shown, ink })
     }
 
     /// The stop at `offset` where this stop and `next` mix at `v` (0..1), with a centered

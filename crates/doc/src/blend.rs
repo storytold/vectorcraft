@@ -2716,7 +2716,11 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
                     j = i + 1;
                     (o.swatch.clone(), o.tint, o.plates, o.tints.filter(|_| o.tint_source().is_some()))
                 }
-                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), curve, mixes_tints, p),
+                None => {
+                    // Stops closer than `STEP` before `p` aren't passed yet: up to the first one that isn't before it.
+                    let end = (j..own.len()).find(|&i| own.get(i).is_some_and(|o| o.offset >= p)).map_or(own.len(), |i| i + 1);
+                    link_in(own.get(j.saturating_sub(1)..end).unwrap_or_default(), curve, mixes_tints, p)
+                }
             };
             stops.push(linked_stop(at + (to - from) * st.offset, st.color, st.opacity, link));
         }
@@ -15074,6 +15078,11 @@ mod tests {
             let want = if s.tint < 1.0 { rgb.tinted(s.tint) } else { ink };
             assert_eq!((s.color, s.tint_source()), (want, Some(rgb)), "{:?}", turned.stops);
         }
+        // A cut just past two stops that are almost at one place starts with the tint after them.
+        let close = Gradient { stops: vec![stop(0.0, 1.0), stop(0.5, 1.0), stop(0.50002, 0.2), stop(1.0, 0.8)], ..Gradient::default() };
+        let cut = gradient_from(&close, 0.50003);
+        let first = &cut.stops[0];
+        assert!((first.tint - 0.2).abs() < 1e-3 && first.color == rgb.tinted(first.tint), "{first:?}");
     }
 
     #[test]
