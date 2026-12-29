@@ -1643,7 +1643,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=193aafd484d8d748f4a276
 dependencies = [
  "acadrust",
  "craft-dxf",
- "craft-memory",
+ "craft-memory 0.1.0 (git+https://github.com/storytold/craft-libs?rev=193aafd484d8d748f4a276303e7752456043fbd8)",
  "log",
 ]
 
@@ -2124,6 +2124,15 @@ dependencies = [
 name = "craft-memory"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=193aafd484d8d748f4a276303e7752456043fbd8#193aafd484d8d748f4a276303e7752456043fbd8"
+dependencies = [
+ "sysinfo",
+ "winsafe",
+]
+
+[[package]]
+name = "craft-memory"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=92f3dc5c393621f16432eea5116dbdb8844350b2#92f3dc5c393621f16432eea5116dbdb8844350b2"
 dependencies = [
  "sysinfo",
  "winsafe",
@@ -9874,6 +9883,7 @@ dependencies = [
  "craft-pathops",
  "image",
  "kurbo 0.13.1",
+ "tempfile",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -10002,6 +10012,7 @@ dependencies = [
  "craft-geom",
  "craft-gif",
  "craft-image-codecs",
+ "craft-memory 0.1.0 (git+https://github.com/storytold/craft-libs?rev=92f3dc5c393621f16432eea5116dbdb8844350b2)",
  "craft-pathops",
  "craft-psd",
  "craft-stream-codecs",

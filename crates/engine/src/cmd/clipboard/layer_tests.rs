@@ -524,7 +524,7 @@ fn a_paste_keeps_a_painted_clipping_path_whose_art_is_drawn_too_deep() {
         assert!(!d.too_deep(None), "the file is within the caps");
 
         let mut t = session();
-        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
         let group = isolated_group(&mut t);
         if target_painted {
             doc_mut(&mut t).node_mut(group).unwrap().appearance.set_fill(yellow());
@@ -560,7 +560,7 @@ fn a_paste_that_draws_other_art_too_deep_is_refused() {
     }
     for (name, use_parent) in [("innermost group (children 32 deep)", false), ("parent group (children 31 deep)", true)] {
         let mut t = session();
-        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
         let innermost = deepest_isolated_group(&mut t);
         let group = if use_parent {
             let parent = t.doc().unwrap().doc.parent_of(innermost).unwrap();
@@ -611,7 +611,7 @@ fn art_drawn_too_deep_in_the_deepest_group_is_left_out_with_a_warning() {
         assert!(!d.too_deep(None), "the file is within the caps");
 
         let mut t = session();
-        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
         let innermost = deepest_isolated_group(&mut t);
         let pasted = t.execute("edit.pasteInPlace", &json!({}));
         if alone {
