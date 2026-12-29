@@ -971,7 +971,8 @@ fn edited_frames<'a>(before: &'a Document, doc: &Document, thread: &[NodeId]) ->
 pub(crate) fn in_story_fonts(doc: &Document, texts: &[&TextObject], was: &TextObject, next: TextObject) -> TextObject {
     let mut fonts = thread_file_fonts(doc, texts);
     choose_thread_measuring_fonts(texts, &[], &mut fonts, ThreadSource::Edit, MAX_FILE_FONTS);
-    fonts.retain(|f| f.measure.is_some());
+    // A subset of an installed face measures nothing and stays with the text as its fallback.
+    fonts.retain(|f| f.measure.is_some() || f.available);
     if fonts.is_empty() {
         return next;
     }

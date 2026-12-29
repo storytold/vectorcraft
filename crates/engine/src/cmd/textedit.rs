@@ -1726,18 +1726,13 @@ impl RunPaints {
     fn keep_for_label(&self, d: &mut Document, id: NodeId, change: CharChange, [fill_held, stroke_held]: [bool; 2]) -> bool {
         let fill = self.fill.as_ref().filter(|_| !fill_held);
         let stroke = self.stroke.as_ref().filter(|_| !stroke_held);
-        if change.is_empty() && fill.is_none() && stroke.is_none() {
+        if (change.is_empty() && fill.is_none() && stroke.is_none()) || super::graph::graph_labels_among(d, &[id]).is_empty() {
             return false;
         }
         // A kind that keeps no stroke weight takes the label's with a new stroke, as the label shows it:
         // the graph draws its labels again without the label's own scale.
         let strokes = [stroke.map(|f| &f.paint), change.stroke.as_ref()].into_iter().flatten().any(|p| !p.is_none());
-        let weight = match d.node(id).map(|n| &n.kind) {
-            Some(NodeKind::Text(t)) if strokes && change.stroke_opts.weight.is_none() => {
-                t.runs.iter().find(|r| !r.text.is_empty()).map(|r| r.style.stroke_width * crate::inspect::char_stroke_scale(t))
-            }
-            _ => None,
-        };
+        let weight = if strokes && change.stroke_opts.weight.is_none() { shown_stroke_weight(d, id) } else { None };
         super::graph::capture_label_styles_given(d, &[id], &|st| {
             if let Some(weight) = weight.filter(|_| st.stroke_width == 0.0) {
                 st.stroke_width = weight;
@@ -1751,6 +1746,13 @@ impl RunPaints {
             }
         })
     }
+}
+
+/// The stroke weight of the first character of type object `id` as the page shows it.
+pub(super) fn shown_stroke_weight(d: &Document, id: NodeId) -> Option<f64> {
+    let NodeKind::Text(t) = &d.node(id)?.kind else { return None };
+    let first = t.runs.iter().find(|r| !r.text.is_empty())?;
+    Some(first.style.stroke_width * crate::inspect::char_stroke_scale(t))
 }
 
 /// Whether two styles are set in one family, which either can give by any of its names.

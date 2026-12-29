@@ -1889,6 +1889,8 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || !stroke_weight.is_empty()
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
+            // A kind that keeps no stroke weight takes the label's with a new stroke, as the label shows it.
+            let weight = labels.first().and_then(|id| super::textedit::shown_stroke_weight(d, *id)).filter(|w| *w > 0.0);
             let change = |st: &mut vectorcraft_doc::CharStyle| {
                 if takes_font {
                     change_font(st, font.as_deref(), style.as_deref());
@@ -1906,8 +1908,8 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     st.fill = f.clone();
                 }
                 if let Some(f) = &stroke {
-                    if !f.is_none() {
-                        super::gradient::run_stroke_weight(st);
+                    if !f.is_none() && st.stroke_width == 0.0 {
+                        st.stroke_width = weight.unwrap_or(1.0);
                     }
                     st.stroke = f.clone();
                 }
