@@ -6175,8 +6175,8 @@ proptest! {
     }
 
     /// A `.ai` whose legacy type is set in a CJK composite font (a predefined CMap the reader
-    /// carries, one it reads through another, one it decodes byte by byte, a Unicode CMap, or a
-    /// name that only looks like one), with any bytes in its strings.
+    /// carries, one it reads through another, one it can't read, a Unicode CMap, or a name that
+    /// only looks like one), with any bytes in its strings.
     #[test]
     fn ai_legacy_type_in_cjk_fonts_never_panics(
         cmap in prop::sample::select(vec![

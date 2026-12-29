@@ -1290,6 +1290,8 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
+        // Codes without a character are missing where the string shows.
+        shown.extend(codes.codes.iter().enumerate().filter(|(_, (_, n))| painted && !across && *n == 0).map(|(i, _)| i..i + 1));
         // What the copy of its paint that each run of a type object has takes.
         let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
         // How many text objects this adds to the art.
@@ -1304,7 +1306,7 @@ impl Interp<'_> {
                     let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
                     painted |= visible;
                     if !visible || c.trim().is_empty() {
-                        return Ok(false);
+                        return Ok(visible && n == 0);
                     }
                     let (mut t, ..) = interp.set_text_in(&c, pen, vertical)?;
                     if draw == Draw::Path {
@@ -1834,18 +1836,13 @@ struct NamedCid {
 }
 
 impl NamedCid {
-    /// Combine uncertainty for the codes in the text objects or outlines made of these, which
-    /// [`Interp::show_codes`] gives as `shown`, and for those that stand for no character. Spaces
-    /// count only when an object keeps them, because whitespace alone adds none.
+    /// Combine uncertainty for the codes [`Interp::show_codes`] gives as `shown`: those in the text
+    /// objects or outlines made of these, and those that stand for no character where they would
+    /// show. Spaces count only when an object keeps them, because whitespace alone adds none.
     fn drawn_unsure(&self, shown: &[Range<usize>]) -> Unsure {
         let mut unsure = Unsure::default();
         for codes in shown {
             unsure.include(Unsure::together(self.unsure.get(codes.clone()).unwrap_or_default()));
-        }
-        for (&(_, n), &code_unsure) in self.codes.codes.iter().zip(&self.unsure) {
-            if n == 0 {
-                unsure.include(code_unsure);
-            }
         }
         unsure
     }
@@ -2923,7 +2920,8 @@ impl Widths<'_> {
 }
 
 /// What [`Interp::show_codes`] makes of codes: it draws them as `draw` says and adds to `shown` the
-/// codes of each text object or outline once it is made, so they are known also when it fails later.
+/// codes of each text object or outline once it is made, so they are known also when it fails later,
+/// and each code without a character that would show.
 struct Made<'a> {
     draw: Draw,
     shown: &'a mut Vec<Range<usize>>,

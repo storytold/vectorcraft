@@ -2317,6 +2317,23 @@ fn type_shows_when_its_kshow_procedure_sets_a_color_that_paints_nothing() {
     }
 }
 
+/// When a `kshow` procedure moves the point off the baseline, each character has the color set before it: a CID
+/// without a character counts as left out only when that color paints.
+#[test]
+fn a_cid_without_a_character_is_left_out_only_where_its_color_paints() {
+    use super::text::{MISSING_CID_FONT, UNSHOWN_GLYPHS};
+    let none = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
+    let set = "/X /Identity-H [/Ryumin-Light] composefont 20 scalefont setfont 10 20 moveto";
+    // CID 34 is A in Adobe-Japan1.
+    for (hex, color, texts, warning) in
+        [("0022ffff", "", vec!["A"], MISSING_CID_FONT), ("0022ffff", none, vec!["A"], UNSHOWN_GLYPHS), ("ffff0022", none, vec![], MISSING_CID_FONT)]
+    {
+        let r = super::tests::read(&format!("0 0 5 5 rectfill {set} {{pop pop 0 5 rmoveto {color}}} <{hex}> kshow"));
+        assert_eq!(plain_texts(&r), texts, "{hex} {color}: {:?}", r.warnings);
+        assert_eq!(super::tests::program_warnings(&r.warnings), [warning], "{hex} {color}");
+    }
+}
+
 /// Spaces and control codes in a CMap that can't be read give no warning.
 #[test]
 fn spaces_in_a_cmap_that_cannot_be_read_are_not_left_out() {

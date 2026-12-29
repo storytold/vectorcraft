@@ -123,7 +123,7 @@ fn a_glyph_counts_its_components_and_points() {
     assert_eq!(ops(empties(1000, &[99, 1, 1])), 1003);
     // A glyph inside itself ends at the font reader's depth limit, 33 lists.
     assert_eq!(ops(composite(&[3])), 33);
-    // Glyph 0 isn't drawn.
+    // Glyph 0 is empty here.
     assert_eq!(glyph_ops(&with_glyph_3(square()), 0, u64::MAX), 0);
     assert_eq!(glyph_ops(b"not a font", 1, u64::MAX), 0);
 }
