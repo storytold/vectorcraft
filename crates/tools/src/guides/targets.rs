@@ -294,23 +294,23 @@ impl<'a> Visited<'a> {
         std::iter::successors(Some(self), |v| v.holder)
     }
 
-    /// The clipping masks round the node that count, in the view `view`: the ones of the containers that
-    /// hold it, as hit testing applies them. None when nothing clips it. A container's masks are prepared
-    /// once for all it holds.
-    pub(super) fn masks(&self, view: HitOptions) -> Option<Rc<AncestorClips>> {
+    /// The clipping masks round the node, one of `doc`, that count in the view `view`: the ones of the
+    /// containers that hold it, as hit testing applies them. None when nothing clips it. A container's
+    /// masks are prepared once for all it holds.
+    pub(super) fn masks(&self, doc: &Document, view: HitOptions) -> Option<Rc<AncestorClips>> {
         let holder = self.holder?;
         // Layers round the isolated node that are shown in outline do not lift the masks from it, as they
         // do from the art beside it, so it shares none with that.
         let isolated = view.scope == Some(self.node.id);
         let is_mask = || holder.node.clips_by(self.node);
         if !isolated && (!holder.masks_children || !holder.node.clips() || is_mask()) {
-            return holder.masks(view);
+            return holder.masks(doc, view);
         }
         let prepare = || {
             let mut lineage: Vec<&Node> = self.outward().map(|v| v.node).collect();
             lineage.reverse();
             let counts = |n: &Node| self.outward().any(|v| v.masks_children && v.node.id == n.id);
-            let masks = AncestorClips::of_lineage_where(&lineage, view, counts);
+            let masks = AncestorClips::of_lineage_where(doc, &lineage, view, counts);
             (!masks.is_empty()).then(|| Rc::new(masks))
         };
         let kept = if isolated { &self.over_isolated } else { &holder.over_children };
@@ -1030,7 +1030,7 @@ impl Targets {
             {
                 return;
             }
-            let clipped = visited.masks(art.masks);
+            let clipped = visited.masks(art.doc, art.masks);
             let masks = clipped.as_deref().unwrap_or(&unmasked);
             if !masks.may_show(ink) {
                 return;
@@ -1450,7 +1450,7 @@ impl Targets {
                 return;
             }
             // Art that lies outside its clipping masks takes nothing from the budgets.
-            let clipped = visited.masks(art.masks);
+            let clipped = visited.masks(art.doc, art.masks);
             let masks = clipped.as_deref().unwrap_or(&unmasked);
             if !masks.may_show(reach) {
                 return;

@@ -1073,6 +1073,148 @@ fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
     (s, mask, frames)
 }
 
+/// The selection tools pick a frame of a story that clips on the frame's edge, where no letter shows the
+/// clipped art, and find the art below after it. Other tools find only the art below.
+#[test]
+fn a_frame_of_a_story_that_clips_is_picked_on_its_edge() {
+    use vectorcraft_doc::hit::{HitOptions, leaves_at};
+
+    let (mut s, _, [first, _]) = story_clip(|_| ());
+    let below = s.execute("shape.rectangle", &json!({"x": 380, "y": 300, "width": 200, "height": 40})).unwrap();
+    let below = NodeId(below["id"].as_u64().unwrap());
+    s.execute("object.arrange.sendToBack", &json!({"ids": [below.0]})).unwrap();
+    let edge = craft_geom::Point::new(470.0, 320.0);
+    let picked = [true, false].map(|clip_outlines| {
+        let opt = HitOptions { clip_outlines, tol: 1.0, ..Default::default() };
+        leaves_at(&s.doc().unwrap().doc, edge, opt).iter().map(|h| h.leaf).collect::<Vec<_>>()
+    });
+    assert_eq!(picked, [vec![first, below], vec![below]]);
+}
+
+/// The stroke of a path that clips together with type is hit past the path, where it paints.
+#[test]
+fn the_stroke_of_a_path_beside_type_that_clips_is_hit_outside_the_path() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+
+    let (mut s, mask, _) = story_clip(painted);
+    let path = s.execute("shape.rectangle", &json!({"x": 600, "y": 340, "width": 80, "height": 40})).unwrap();
+    let path = NodeId(path["id"].as_u64().unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#ff0000", "ids": [path.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 8, "ids": [path.0]})).unwrap();
+    s.edit("Clip by the path too", |d, _| {
+        let path = d.remove(path)?;
+        let story = d.node(mask).unwrap().clipping_path().unwrap().id;
+        d.node_mut(story).unwrap().children_mut().unwrap().push(path);
+        Ok(())
+    })
+    .unwrap();
+    let at = |y: f64| hit_test(&s.doc().unwrap().doc, craft_geom::Point::new(640.0, y), HitOptions::default()).map(|h| h.leaf);
+    assert_eq!([at(338.0), at(330.0)], [Some(path), None], "on the stroke, and past it");
+}
+
+/// A story that clips, with a path in front of the first frame and a point on both strokes
+/// outside the clipping region.
+fn overlapping_clip_strokes() -> (Session, NodeId, [NodeId; 2], craft_geom::Point) {
+    use craft_geom::{Point, Shape as _};
+
+    let (mut s, mask, [first, _]) = story_clip(|t| {
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 8.0);
+        }
+    });
+    let d = &s.doc().unwrap().doc;
+    let story = d.node(mask).unwrap().clipping_path().unwrap().id;
+    let (letters, _) = vectorcraft_render::effects::clip_outline(d.node(first).unwrap()).unwrap();
+    let bounds = letters.bounding_box();
+    let p = (0..100)
+        .map(|i| Point::new(bounds.x0 + bounds.width() * f64::from(i) / 100.0, bounds.y0 - 1.0))
+        .find(|p| craft_geom::hit::stroke_contains(&letters, 0.0, 2.0, *p))
+        .unwrap();
+    let shape = craft_geom::shapes::rectangle(Rect::new(p.x - 10.0, p.y + 2.0, p.x + 10.0, p.y + 12.0));
+    let path = s
+        .edit("Add a stroke beside the letters", |d, _| {
+            let path = d.alloc_id();
+            let piece = Node::path(path, shape, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0));
+            d.node_mut(story).unwrap().children_mut().unwrap().push(Arc::new(piece));
+            Ok(path)
+        })
+        .unwrap();
+    (s, story, [first, path], p)
+}
+
+/// Overlapping strokes of a path and type are picked in the order the pieces paint.
+#[test]
+fn clicks_pick_overlapping_clipping_strokes_in_member_order() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test_passing};
+
+    let (mut s, story, [text, path], p) = overlapping_clip_strokes();
+    let hit = |s: &Session, skip| {
+        let opt = HitOptions { tol: 0.5, ..Default::default() };
+        hit_test_passing(&s.doc().unwrap().doc, p, opt, &|id| Some(id) == skip).map(|h| h.leaf)
+    };
+    assert_eq!(hit(&s, None), Some(path));
+    assert_eq!(hit(&s, Some(path)), Some(text));
+    s.edit("Reverse the clip pieces", |d, _| {
+        d.node_mut(story).unwrap().children_mut().unwrap().reverse();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(hit(&s, None), Some(text));
+    assert_eq!(hit(&s, Some(text)), Some(path));
+}
+
+#[test]
+fn a_clipping_stroke_takes_clicks_over_the_painted_type_frame() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test_passing};
+
+    let (mut s, mask, _) = story_clip(|t| {
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    });
+    let story = s.doc().unwrap().doc.node(mask).unwrap().clipping_path().unwrap().id;
+    let path = s
+        .edit("Add a clipping path", |d, _| {
+            let id = d.alloc_id();
+            let shape = craft_geom::shapes::rectangle(Rect::new(510.0, 314.0, 535.0, 340.0));
+            let piece = Node::path(id, shape, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0));
+            d.node_mut(story).unwrap().children_mut().unwrap().push(Arc::new(piece));
+            Ok(id)
+        })
+        .unwrap();
+    let opt = HitOptions { tol: 0.5, ..Default::default() };
+    let d = &s.doc().unwrap().doc;
+    let at = |skip| hit_test_passing(d, Point::new(525.0, 312.0), opt, &|id| Some(id) == skip).map(|h| h.leaf);
+    assert_eq!([at(None), at(Some(path))], [Some(path), Some(story)]);
+}
+
+#[test]
+fn type_path_only_keeps_the_stroke_of_a_path_beside_clipping_type() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test_passing};
+
+    let (s, _, [text, path], p) = overlapping_clip_strokes();
+    let d = &s.doc().unwrap().doc;
+    let at = |type_path_only, skip| {
+        let opt = HitOptions { type_path_only, tol: 0.5, ..Default::default() };
+        hit_test_passing(d, p, opt, &|id| Some(id) == skip).map(|h| h.leaf)
+    };
+    assert_eq!([at(true, None), at(true, Some(path)), at(false, Some(path))], [Some(path), None, Some(text)]);
+}
+
+/// The locked list reaches a locked piece outside the clipping region under an unlocked stroke.
+#[test]
+fn locked_objects_at_lists_the_locked_piece_on_its_clipping_stroke() {
+    use vectorcraft_doc::hit::{HitOptions, locked_objects_at};
+
+    let (mut s, _, [text, _], p) = overlapping_clip_strokes();
+    s.edit("Lock the clipping text", |d, _| {
+        d.node_mut(text).unwrap().locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let opt = HitOptions { tol: 0.5, ..Default::default() };
+    assert_eq!(locked_objects_at(&s.doc().unwrap().doc, p, opt), [text]);
+}
+
 #[test]
 fn releasing_a_clip_group_keeps_clip_pieces_on_its_clipped_story() {
     let _fonts = adding_fonts();

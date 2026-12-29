@@ -521,15 +521,21 @@ fn placed_start_points_use_the_region_given_for_type() {
     }
 }
 
-/// The kept region of a type mask follows the document bounds of its inline graphic.
+/// The kept region of a type mask follows the document bounds of its inline graphic, given for the query
+/// and registered for clicks.
 #[test]
 fn a_type_mask_region_follows_its_inline_graphic_bounds() {
+    /// The bounds of the inline graphic that type starts with, or the frame of other type.
     fn inline_region(mask: &Node) -> Option<(BezPath, FillRule)> {
-        let NodeKind::Text(t) = &mask.kind else { return None };
-        let bounds = t.runs.first()?.inline.as_ref()?.bounds?;
+        let inline = match &mask.kind {
+            NodeKind::Text(t) => t.runs.first().and_then(|r| r.inline.as_ref()),
+            _ => None,
+        };
+        let bounds = inline.map_or_else(|| mask.geometric_bounds(), |i| i.bounds)?;
         Some((shapes::rectangle(bounds).to_bezpath(), FillRule::NonZero))
     }
 
+    set_type_region(inline_region);
     let mut d = Document::new(300.0, 200.0);
     let (symbol, art) = half_clipped(&mut d);
     group_symbol(&mut d, "Square", vec![Arc::new(symbol)]);
@@ -542,10 +548,13 @@ fn a_type_mask_region_follows_its_inline_graphic_bounds() {
     d.insert(Some(d.layers[0].id), 0, clip).unwrap();
 
     let p = d.inline_art_bounds("Square").unwrap().center();
-    let shows = |d: &Document| AncestorClips::by_type_outlines(d, id, HitOptions::default(), inline_region).contains(p);
-    assert!(shows(&d));
+    let shows = |d: &Document| {
+        let opt = HitOptions::default();
+        [AncestorClips::by_type_outlines(d, id, opt, inline_region).contains(p), ancestor_clips_contain(d, id, p, opt)]
+    };
+    assert_eq!(shows(&d), [true, true]);
     d.symbols.clear();
-    assert!(!shows(&d));
+    assert_eq!(shows(&d), [false, false]);
 }
 
 /// A clipping path that is a blend, itself or in a group, takes its region from the registered
@@ -7933,6 +7942,42 @@ fn clipped_marquee_boundary_reuses_only_its_own_constraints() {
 
 thread_local! {
     pub(super) static MARQUEE_BOUNDARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MARQUEE_REGION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A marquee examines nearby edges of a long mask, including implicit closures and hole edges.
+#[test]
+fn a_marquee_searches_nearby_edges_of_a_long_mask() {
+    let mut row = BezPath::new();
+    for i in 0..512 {
+        let x = f64::from(i) * 20.0;
+        for (left, top, right, bottom) in [(0.0, 0.0, 10.0, 10.0), (3.0, 3.0, 7.0, 7.0)] {
+            row.move_to((x + left, top));
+            row.line_to((x + right, top));
+            row.line_to((x + right, bottom));
+            row.line_to((x + left, bottom));
+        }
+    }
+    let mut d = Document::new(10240.0, 20.0);
+    let mut mask = Node::path(d.alloc_id(), PathData::from_bezpath(&row), Appearance::default());
+    if let NodeKind::Path { rule, .. } = &mut mask.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    mask.locked = true;
+    let x = 256.0 * 20.0;
+    let mut square =
+        |left, right| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x + left, 4.0, x + right, 6.0)), Appearance::default_art()));
+    let hidden = square(4.0, 6.0);
+    let touching = square(3.0, 4.0);
+    let id = touching.id;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(mask), hidden, touching]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    MARQUEE_REGION_WORK.set(0);
+    assert_eq!(marquee(&d, Rect::new(x + 1.0, 1.0, x + 25.0, 9.0), None, true), [id]);
+    let work = MARQUEE_REGION_WORK.get();
+    assert!(work > 0 && work < 3000, "{work} box and winding checks");
 }
 
 /// Offscreen and empty paths skip mask work; candidates in one query share a boundary build.
@@ -8208,7 +8253,8 @@ fn a_clipping_frame_that_only_crop_marks_draw_is_not_hit() {
         assert!(clip.clip_paint().background.is_some(), "the frame is drawn");
         let d = Document::new(400.0, 400.0);
         // One point outside the frame, within the tolerance.
-        let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true);
+        let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true, &|_| true, &mut |_, _| true)
+            .map(|(kind, _)| kind);
         assert_eq!(got, hit);
     }
 }

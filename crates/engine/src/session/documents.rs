@@ -73,6 +73,8 @@ impl Session {
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
         vectorcraft_doc::hit::set_clip_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::reshaped_clip_outline(clip)));
+        // Clicks and marquees reach the art in a mask of type where the letters cover it.
+        vectorcraft_doc::hit::set_type_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::clip_outline(clip)));
         // Clicks and marquees find paths, compound paths, groups, layers and live objects where their
         // geometry effects draw them.
         vectorcraft_doc::hit::set_drawn_art(|symbols, n| whole_geometry_work(|| vectorcraft_render::effects::preview::drawn_art(symbols, n)));

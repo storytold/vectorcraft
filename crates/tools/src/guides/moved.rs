@@ -69,7 +69,7 @@ impl MovedArt {
             each_selected(&doc.layers, None, selected, &shown, &mut |visited| {
                 held.extend(visited.node.is_guide().then_some(visited.node.id));
                 if !visited.node.is_container() {
-                    art.push(visited.node, &symbols, visited.masks(view).as_deref().unwrap_or(&unmasked));
+                    art.push(visited.node, &symbols, visited.masks(&doc, view).as_deref().unwrap_or(&unmasked));
                 }
             });
             if tangent {
@@ -142,7 +142,7 @@ pub(crate) fn selected_anchors(cx: &ToolContext, most: usize) -> (Vec<(NodeId, P
         if left == 0 {
             return;
         }
-        let masks = visited.masks(view);
+        let masks = visited.masks(&doc, view);
         let shows = |p: &Point| p.is_finite() && masks.as_deref().is_none_or(|m| m.contains_inclusive(*p));
         let id = crate::xform::paint_owner(&doc, visited.node.id);
         // Anchors that a mask hides count too: each is tested against it.
