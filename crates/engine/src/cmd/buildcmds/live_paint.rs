@@ -786,7 +786,8 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
         select_only(s, &targets)?;
         return Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": 0 }));
     }
-    let (faces, gaps, limited, closed) = s.edit("Gap Options", |d, sel| {
+    let set_options = |d: &mut Document, sel: &mut Selection| -> Result<_> {
+        let before = d.clone();
         let (mut faces, mut gaps, mut limited, mut closed) = (0, vec![], false, 0);
         let mut changed = Beside::replacing(d, &targets);
         for g in &targets {
@@ -821,10 +822,15 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             changed.put(d, *g, vec![n])?;
         }
         changed.finish(d)?;
+        // Closing a gap can add faces and edges to a group, which are more outline for the type below.
+        fit_freed_wraps(&before, d, targets.iter().copied())?;
         sel.set(targets.iter().copied());
         Ok((faces, gaps, limited, closed))
-    })?;
-    Ok(json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": closed }))
+    };
+    let ((faces, gaps, limited, closed), wrap_dropped) = with_dropped(|| s.edit("Gap Options", set_options))?;
+    let mut reply = json!({ "ids": ids_json(&targets), "faces": faces, "gaps": gaps_json(&gaps), "gapsLimited": limited, "closed": closed });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Which parts a Live Paint Bucket click paints besides the one under the pointer.

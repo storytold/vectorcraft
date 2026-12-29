@@ -1672,6 +1672,37 @@ mod tests {
         }
     }
 
+    /// Close Gaps With Paths makes a face of an open path in a Live Paint group. When the face and the edges
+    /// are too much work for the type below, the group loses its text wrap and the reply warns about it.
+    #[test]
+    fn closing_live_paint_gaps_drops_a_text_wrap_past_the_work_limit() {
+        // The outline of the one edge fits, and with the face it does not.
+        let (mut s, _) = short_area_type_page(3 * vectorcraft_doc::text::MAX_WRAP_WORK / (4 * CORNERS));
+        let open = s
+            .edit("Add Path", |d, _| {
+                let mut path = round_path(d);
+                if let NodeKind::Path { path, .. } = &mut path.kind {
+                    path.subpaths[0].closed = false;
+                }
+                Ok(d.insert(d.default_layer(), usize::MAX, path)?.0)
+            })
+            .unwrap();
+        let group = apply(&mut s, &[open], "livePaint.make", &json!({})).unwrap();
+        wrap_each(&mut s, &[(group, Some(WRAP))]);
+        assert_eq!(wrap_of(&s, group), Some(WRAP));
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let reply = run(&mut s, "livePaint.gapOptions", json!({"id": group, "closeGaps": true}));
+        assert_eq!(json!([reply["closed"], reply["faces"]]), json!([1, 1]));
+        assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), "{reply}");
+        assert_eq!(wrap_of(&s, group), None);
+        assert!(too_large_to_wrap(&s, group));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(wrap_of(&s, group), Some(WRAP));
+    }
+
     /// Releasing Live Paint drops a source wrap that exceeds the work limit for area type inside a wrapped group.
     #[test]
     fn releasing_live_paint_drops_a_costly_wrap_inside_a_wrapped_group() {
@@ -1692,8 +1723,9 @@ mod tests {
                 let members = d.children_mut(layer)?.split_off(1);
                 let mut group = Node::group(d.alloc_id(), members);
                 group.extras_mut().wrap = Some(WRAP);
+                let id = d.insert(layer, usize::MAX, group)?.0;
                 d.node_mut(NodeId(source)).unwrap().extras_mut().wrap = Some(OTHER);
-                Ok(d.insert(layer, usize::MAX, group)?.0)
+                Ok(id)
             })
             .unwrap();
         run(&mut s, "select.set", json!({"ids": [live]}));
