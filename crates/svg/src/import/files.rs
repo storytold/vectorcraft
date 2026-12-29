@@ -948,9 +948,14 @@ impl Files {
     /// bytes of it already counted toward [`MAX_NESTED_SVG_TEXT`]. Its text counts toward
     /// [`MAX_NESTED_SVG_TEXT`], and reading its links toward [`MAX_NESTED_SVG_READS`]; once they
     /// are passed, its links aren't read ([`Outcome::capped`], noted when it links to files). Its
-    /// links aren't read either when it nests too deep to be shown, or when it isn't XML.
+    /// links aren't read either when it nests too deep to be shown, or when it isn't XML. Text past the limit
+    /// of one chunk is let go again where there isn't the memory for it.
     fn svg_file(&mut self, svg: Arc<SvgFile>, file: &str, inside: usize, counted: u64, reading: &mut Reading<'_, '_>) -> Outcome {
-        reading.svg_text = reading.svg_text.saturating_add((svg.text.len() as u64).saturating_sub(counted));
+        let more = (svg.text.len() as u64).saturating_sub(counted);
+        reading.svg_text = reading.svg_text.saturating_add(more);
+        if chunks::fits(reading.svg_text, MAX_NESTED_SVG_TEXT, more) == Err(Past::Memory) {
+            return Outcome::not_read("is too large for the available memory");
+        }
         let links = svg.text.contains("image");
         reading.svg_reads += usize::from(links);
         if reading.spent() {
@@ -2486,6 +2491,14 @@ mod tests {
             } else {
                 assert_eq!(notes, ["images were left out: they are too large for the available memory"]);
             }
+        }
+        // The text of the linked SVG file itself, which counts once it is unpacked.
+        let served = [("a.svg", crate::compress(&doc("")))];
+        for free in [0, u64::MAX] {
+            let read = || read_links(&["a.svg"], &served, 0, MAX_NESTED_SVG_TEXT);
+            let (_, files) = with_free(Some(free), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
+            assert_eq!(matches!(files.sources.get("a.svg"), Some(Source::Svg(_))), free > 0);
+            assert_eq!(files.placeholders.len(), usize::from(free == 0));
         }
     }
 

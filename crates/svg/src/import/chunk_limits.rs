@@ -81,6 +81,14 @@ fn an_svg_may_have_more_ruler_guides_in_more_chunks() {
 }
 
 #[test]
+fn inherited_values_past_one_chunk_need_free_memory() {
+    let room = |chunks: u64, free: u64| with_at_least(chunks, || reading("<svg/>", || with_free(Some(free), None, super::prepass::inherited_room)));
+    let one = room(1, 0);
+    assert_eq!(one, 1 << 20);
+    assert_eq!([room(2, 0), room(2, SPARE_MEMORY + one as u64 + 5), room(2, u64::MAX)], [one, one + 5, 2 * one]);
+}
+
+#[test]
 fn filters_are_read_with_the_limits_of_each_chunk() {
     let big = "x".repeat(1 << 20);
     let refs = "&a;".repeat(20);

@@ -177,7 +177,8 @@ impl Room {
                     .find(|&size| free >= (size as u64).saturating_add(SPARE_MEMORY))
                     .ok_or(Past::Memory)?
             };
-            buffer.reserve_exact(larger - buffer.len());
+            // The free memory can be gone by now, and within one chunk's limit it isn't asked for.
+            buffer.try_reserve_exact(larger - buffer.len()).map_err(|_| Past::Memory)?;
         }
         buffer.extend_from_slice(bytes);
         Ok(())
