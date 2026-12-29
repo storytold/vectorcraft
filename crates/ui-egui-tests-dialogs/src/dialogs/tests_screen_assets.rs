@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::{Prefs, Session};
 
 use super::export_for_screens;
-use super::tests_export::{cancel, frame, kind, set, try_confirm};
+use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::tests_screens::{Log, Window, field, files_under, zip_names};
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
@@ -158,6 +158,21 @@ fn the_assets_tab_exports_meshes_beside_pictures() {
     assert_eq!((&saved["folders"], &saved["openLocation"]), (&json!("rows"), &json!(false)), "{saved}");
 }
 
+#[test]
+fn meshes_and_pictures_use_the_documents_folder() {
+    let (mut app, ..) = solid_and_flat(false, "obj");
+    let folder = std::path::absolute("/work/clients").unwrap().join("assets");
+    app.session.active_mut().unwrap().path = Some(folder.join("logo.vectorcraft").to_string_lossy().into_owned());
+    open_assets_tab(&mut app);
+    set(&mut app, "folder", json!("/last"));
+    set(&mut app, "documentFolder", json!(true));
+    let fields = fields(&app);
+    let export_for_screens::Exports { meshes, pictures } = export_for_screens::params(&app, fields.as_object().unwrap()).unwrap();
+    let expected = json!(folder.to_string_lossy());
+    assert_eq!(meshes.unwrap()["folder"], expected);
+    assert_eq!(pictures.unwrap()["folder"], expected);
+}
+
 /// With 3D assets alone checked, the format rows and the pictures' names and sub-folders are off, the presets menu stays
 /// on, and the export writes the mesh files without remembering picture settings. Checking a picture turns them on again.
 #[test]
@@ -210,6 +225,22 @@ fn only_3d_assets_turn_the_picture_settings_off() {
     panel.app().run("file.exportForScreens", json!({})).unwrap();
     let opened = ["folder", "openLocation", "subfolders"].map(|key| field(&panel.app(), key));
     assert_eq!(opened, [field_folder, json!(false), json!(true)]);
+}
+
+/// With More Options on, Folders, Preset and Start at are off while 3D assets alone are checked.
+#[test]
+fn only_3d_assets_turn_the_extended_picture_settings_off() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [solid, flat]) = solid_and_flat(false, "usda");
+    app.run("prefs.set", json!({"key": "exportForScreensExtended", "value": true})).unwrap();
+    let mut panel = assets_tab_panel(app);
+    for (assets, on) in [(json!([solid, flat]), true), (json!([solid]), false), (json!([flat]), true)] {
+        set(&mut panel.app(), "assets", assets.clone());
+        panel.frame();
+        for (name, role) in [("Folders:", Role::COMBO_BOX), ("Preset:", Role::COMBO_BOX), ("Start at:", Role::SPIN_BUTTON)] {
+            assert_eq!(panel.enabled_role(name, role), on, "{name} with {assets} checked");
+        }
+    }
 }
 
 /// The web downloads the mesh file and the picture, each as itself.

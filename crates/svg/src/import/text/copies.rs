@@ -528,10 +528,11 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
             Some(SHEETS)
         } else if names.is_none() {
             Some(REBOUND)
-        } else if chunks::fits(copied as u64, MAX_COPIED as u64, bytes as u64).is_err() {
-            Some(LIMIT)
         } else {
-            None
+            chunks::fits(copied as u64, MAX_COPIED as u64, bytes as u64).err().map(|past| match past {
+                Past::Limit => LIMIT,
+                Past::Memory => NO_ROOM_FOR_INSTANCES,
+            })
         };
         if let Some(warning) = refused {
             self.refuse(cx, c, warning);
@@ -670,7 +671,8 @@ mod tests {
 
     use super::*;
 
-    fn copy_with_spent(chunks: usize, copied: usize, read: usize) -> (bool, bool) {
+    /// Whether a group is copied once `copied` bytes and `read` elements are spent, and the warning when it isn't.
+    fn copy_with_spent(chunks: usize, copied: usize, read: usize) -> (bool, Option<&'static str>) {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="g"><text y="9">x</text></g></defs><use href="#g" font-size="30"/></svg>"##;
         let xml = roxmltree::Document::parse(svg).unwrap();
         let group = xml.descendants().find(|n| n.has_tag_name("g")).unwrap();
@@ -693,7 +695,7 @@ mod tests {
             holders: HashSet::from([group.id()]),
             left_out: LeftOut::of(&xml, &ids),
             ids,
-            style_ids: HashMap::new(),
+            style_ids: first_ids(&xml),
             styled: HashMap::from([(text.id(), text), (use_node.id(), use_node)]),
             slot_of: &slot_of,
             reader: Reader { slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
@@ -713,7 +715,7 @@ mod tests {
         };
         let copy = chunks::with_at_least(chunks as u64, || chunks::reading(svg, || uses.copy(&cx, use_node, group)));
         assert_eq!(copy.is_some(), slots.has_copies);
-        (slots.has_copies, warnings.iter().any(|w| w == LIMIT))
+        (slots.has_copies, [LIMIT, NO_ROOM_FOR_INSTANCES].into_iter().find(|why| warnings.iter().any(|w| w == why)))
     }
 
     #[test]
@@ -721,13 +723,13 @@ mod tests {
         with_free(Some(u64::MAX), None, || {
             for chunks in [1, 2] {
                 let limit = chunks * MAX_COPIED;
-                assert_eq!(copy_with_spent(chunks, limit - 128, 0), (true, false));
-                assert_eq!(copy_with_spent(chunks, limit, 0), (false, true));
+                assert_eq!(copy_with_spent(chunks, limit - 128, 0), (true, None));
+                assert_eq!(copy_with_spent(chunks, limit, 0), (false, Some(LIMIT)));
             }
         });
         with_free(Some(0), None, || {
-            assert_eq!(copy_with_spent(2, MAX_COPIED - 128, 0), (true, false));
-            assert_eq!(copy_with_spent(2, MAX_COPIED, 0), (false, true));
+            assert_eq!(copy_with_spent(2, MAX_COPIED - 128, 0), (true, None));
+            assert_eq!(copy_with_spent(2, MAX_COPIED, 0), (false, Some(NO_ROOM_FOR_INSTANCES)));
         });
     }
 
@@ -736,8 +738,8 @@ mod tests {
         with_free(Some(u64::MAX), None, || {
             for chunks in [1, 2] {
                 let limit = chunks * MAX_READ;
-                assert_eq!(copy_with_spent(chunks, 0, limit - 16), (true, false));
-                assert_eq!(copy_with_spent(chunks, 0, limit - 1), (false, true));
+                assert_eq!(copy_with_spent(chunks, 0, limit - 16), (true, None));
+                assert_eq!(copy_with_spent(chunks, 0, limit - 1), (false, Some(LIMIT)));
             }
         });
     }

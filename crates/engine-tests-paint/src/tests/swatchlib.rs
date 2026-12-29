@@ -419,11 +419,11 @@ struct Trap(String);
 
 impl cmd::swatchlib::LibraryFile for Trap {
     const EXTS: &'static [&'static str] = &["trap"];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
         if bytes == b"trap" {
             panic!("a parser bug");
         }
-        Ok(Self(stem.to_string()))
+        Ok((Self(stem.to_string()), vec![]))
     }
     fn name(&self) -> &str {
         &self.0

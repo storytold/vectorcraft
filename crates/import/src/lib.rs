@@ -10,11 +10,15 @@
 //! - `pcxread`, `pxrread`, `tgaread`, `jp2read`, `jxlread`, `heifread`, `avifread`: one image format
 //!   each; `boxparts`: the parts of a JPEG XL, JPEG 2000, HEIF or AVIF file that its decoder needs.
 //! - `in_order`: BMP, Targa, PCX and Pixar files on disk, read a part at a time.
+//! - `by_rows`: images past the memory one image may take, a band of rows at a time; `bmpread`: those of
+//!   BMP files.
+//! - `large_tiff`: TIFF images past the memory one image may take, a group of strips or tiles at a time.
 //! - `ranges`: the shared source of a file, as the Affinity and `.pcraft` readers take it.
 //! - `ppi`: the resolution an image file declares; `pngtext`: a PNG's text.
 //! - `affinity`: Affinity documents; `freehand`: FreeHand drawings.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with 32-bit
 //!   coordinates.
+//! - `blend_depth`: the blends an import nests deeper than a document keeps.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -22,13 +26,17 @@ pub mod affinity;
 #[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
 mod avifbox;
 pub mod avifread;
+mod blend_depth;
+mod bmpread;
 mod boxparts;
+mod by_rows;
 pub mod cdr;
 pub mod freehand;
 pub mod heifread;
 pub mod in_order;
 pub mod jp2read;
 pub mod jxlread;
+mod large_tiff;
 pub mod load;
 pub mod pcraftread;
 pub mod pcxread;
@@ -53,6 +61,8 @@ mod tests;
 mod tests_avifread;
 #[cfg(test)]
 mod tests_boxparts;
+#[cfg(test)]
+mod tests_by_rows;
 #[cfg(test)]
 mod tests_cdr;
 #[cfg(test)]

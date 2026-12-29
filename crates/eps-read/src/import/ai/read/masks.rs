@@ -5,7 +5,7 @@
 
 use super::containers::TypePaint;
 use super::document::holds_wrap_object;
-use super::types::{Frame, GState, Kind, MAX_NODES};
+use super::types::{Frame, GState, Kind};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
 use crate::import::ai::brush::{held, held_extras};
 use std::collections::HashSet;
@@ -115,11 +115,8 @@ impl Reader<'_> {
     /// Count copies that hold `weight` ([`copy_weight`]) toward the objects read. An error past the limit of objects, where
     /// the count stays just past it: a definition's reader hands its count on, and the next object's 1 can't overflow it.
     pub(super) fn count_copies(&mut self, weight: usize) -> Result<(), String> {
-        self.nodes = self.nodes.saturating_add(weight).min(MAX_NODES + 1);
-        if self.nodes > MAX_NODES {
-            return Err(format!("it has more than {MAX_NODES} objects"));
-        }
-        Ok(())
+        self.nodes = self.nodes.saturating_add(weight).min(self.node_room.most.saturating_add(1));
+        self.node_room.check(self.nodes)
     }
 
     /// A multi-layer mask's operator `w`: `Mb` (or `Mv`) starts the mask, `Md` (or `ME`) defines
@@ -236,7 +233,7 @@ impl Reader<'_> {
             m.strokes = paint.over;
             m.mask = Some(mask);
         }
-        self.after_object = false;
+        self.set_after_object(false);
         Ok(())
     }
 
@@ -281,7 +278,7 @@ impl Reader<'_> {
     fn mask_type_paint(&mut self, mask: &mut Node) -> Result<TypePaint, String> {
         let mut paint = self.type_paint_of(mask)?;
         if matches!(mask.kind, NodeKind::Text(_)) {
-            let gs = GState { hidden: !mask.visible, locked: mask.locked, ..self.gs.clone() };
+            let gs = GState { hidden: !mask.visible, locked: mask.locked, lock_origin: self.lock_origins.origin(mask.id), ..self.gs.clone() };
             let hidden = self.hidden_ids.contains(&mask.id);
             let own = self.own_states.get(&mask.id).copied();
             self.take_type_paint(Some(mask), None, &mut paint, &gs, hidden)?;
@@ -424,8 +421,17 @@ impl Reader<'_> {
         let painted: std::collections::HashSet<usize> = painted.into_iter().map(|i| i - start).collect();
         let (clips, kids): (Vec<_>, Vec<_>) = f.children.split_off(start).into_iter().enumerate().partition(|(i, _)| painted.contains(i));
         let clips: Vec<Node> = clips.into_iter().map(|(_, k)| k).collect();
-        // Text of an older format version with no art ([`Self::legacy_text`]) isn't masked: it goes.
-        let kids: Vec<Node> = kids.into_iter().map(|(_, k)| k).filter(|k| !self.legacy_left_out.contains(&k.id)).collect();
+        // Objects left out do not become part of the clipping group.
+        let mut mask_owner_left_out = false;
+        let kids: Vec<Node> = kids
+            .into_iter()
+            .map(|(_, k)| k)
+            .filter(|k| {
+                let unread_mask = self.discard_unread_mask_owner(k);
+                mask_owner_left_out |= unread_mask;
+                !unread_mask && !self.legacy_left_out.contains(&k.id)
+            })
+            .collect();
         if !kids.is_empty() {
             self.count_copies(weight.saturating_add(1))?;
             // The copy is made once its weight is known to fit.
@@ -463,12 +469,13 @@ impl Reader<'_> {
             self.warn(PER_LAYER);
         }
         if let Some(f) = self.frames.last_mut() {
+            f.mask_owner_left_out |= mask_owner_left_out;
             for c in clips {
                 f.clips.push(f.children.len());
                 f.children.push(c);
             }
         }
-        self.after_object = false;
+        self.set_after_object(false);
         Ok(())
     }
 
@@ -494,6 +501,7 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::MAX_NODES;
     use super::*;
     use craft_geom::PathData;
     use vectorcraft_color::{Color, Gradient, GradientPaint};
@@ -527,6 +535,23 @@ mod tests {
         let shared = mask();
         assert_eq!(copy_weight(&group(vec![masked(1, &shared), masked(2, &shared)]), 1), 9);
         assert_eq!(copy_weight(&group(vec![masked(1, &mask()), masked(2, &mask())]), 1), 9);
+    }
+
+    /// The names copied with text in opacity-mask art contribute to its copy weight.
+    #[test]
+    fn names_in_the_text_of_an_opacity_mask_count_toward_its_copy_weight() {
+        let mask = |postscript: &str, name: &str| {
+            let style = vectorcraft_doc::CharStyle { font_postscript: Some(postscript.into()), ..Default::default() };
+            let text = TextObject::point(kurbo::Point::ZERO, "A", style);
+            let mut n = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+            n.name = Some(name.into());
+            let mut masked = Node::path(NodeId(1), PathData::default(), Default::default());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+            masked
+        };
+        let plain = copy_weight(&mask("Font", "Text"), 1);
+        assert!(copy_weight(&mask(&"FamilyFace".repeat(20), "Text"), 1) > plain);
+        assert!(copy_weight(&mask("Font", &"Text in a mask ".repeat(20)), 1) > plain);
     }
 
     /// A gradient mesh counts with its points, in the art and in its opacity masks' art.

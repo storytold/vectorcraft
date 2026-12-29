@@ -60,7 +60,7 @@ impl FontFace {
     pub fn unencoded_glyphs(&self) -> std::sync::Arc<[u32]> {
         self.unencoded
             .get_or_init(|| {
-                let Some(font) = self.skrifa() else { return std::sync::Arc::from([]) };
+                let Some(font) = self.metadata() else { return std::sync::Arc::from([]) };
                 let mapped: std::collections::HashSet<u32> = CharacterMap::new(&font).mappings().map(|(_, g)| g.to_u32()).collect();
                 let count = font.maxp().map_or(0, |m| u32::from(m.num_glyphs()));
                 (1..count).filter(|g| !mapped.contains(g)).collect()
@@ -81,7 +81,7 @@ impl FontFace {
     /// The character a glyph's name says it belongs to: the one whose glyph carries the name up
     /// to its first `.` (`A` for `A.salt`, `s` for `s.ss1`; the lowest character when several map
     /// that glyph). `None` when the glyph has no name, or no character maps a glyph of that name.
-    fn name_owner(&self, gid: u32) -> Option<char> {
+    pub fn name_owner(&self, gid: u32) -> Option<char> {
         let base = self.glyph_name(gid)?;
         let base = base.split('.').next().unwrap_or_default();
         let names = self.named_chars.get_or_init(|| {
@@ -101,7 +101,7 @@ impl FontFace {
 
     /// How many glyphs the face has (its `maxp` table; 0 when it can't be read).
     pub fn glyph_count(&self) -> u32 {
-        self.skrifa().and_then(|f| f.maxp().ok()).map_or(0, |m| u32::from(m.num_glyphs()))
+        self.metadata().and_then(|f| f.maxp().ok()).map_or(0, |m| u32::from(m.num_glyphs()))
     }
 
     /// Does this face draw `choice` for character `c`? It does when the choice is for `c`, names

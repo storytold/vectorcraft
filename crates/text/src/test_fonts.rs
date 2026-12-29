@@ -1665,6 +1665,123 @@ pub fn joining_alternates_font() -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`typed_ligatures_font`].
+pub const TYPED_LIGATURES_FAMILY: &str = "Typed Ligature Sans";
+
+/// Builds Source Sans 3 Regular with a limited `cmap` and substitutions for ligature spelling and
+/// layout tests. Lowercase letters, `/`, `5` and space keep their glyphs. Alef maps to M, bet to N,
+/// U+FB00 to F, and `0` to L.
+///
+/// In `GSUB`, `calt` joins `/m5` into W, W and `x` into V, `jk` into J through a chained
+/// contextual rule, and `p u` into P. `dlig` joins `qx` into Q, `vv` into V, and B and B into C.
+/// Both `liga` and `hlig` join alef and bet into R. `hlig` also joins `zz` into T. `liga` joins
+/// `ff` into F, F and `i` into G, `ll` into L, and L and `i` into I. `smcp` gives B for `b`,
+/// `hist` gives B for `e` and D for `d`. `salt` gives E at slot 2 for W and Y for `r`.
+/// A contextual rule set joins `rt` into U after a cyclic call. `calt` splits `c` into H
+/// and K, and `calt` joins K and `x` into Z and `rs` into X. `sups` gives 1 and, at slot 2, 2 for
+/// `g`, and `dlig` joins 2 and 2 into 3. Nothing gives S or U+FFFD.
+pub fn typed_ligatures_font(family: &str) -> Option<Vec<u8>> {
+    use write_fonts::tables::cmap::Cmap;
+    use write_fonts::tables::gsub::{
+        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, MultipleSubstFormat1, Sequence, SingleSubst,
+        SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList,
+    };
+    use write_fonts::tables::layout::{
+        ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script,
+        ScriptList, ScriptRecord, SequenceContext, SequenceContextFormat1, SequenceLookupRecord, SequenceRule, SequenceRuleSet,
+    };
+    use write_fonts::types::{GlyphId, GlyphId16};
+
+    let font = skrifa::FontRef::new(SOURCE_SANS).ok()?;
+    let charmap = font.charmap();
+    let gid = |c: char| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
+    let full = format!("{family} Regular");
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let name = name_table(&[(1, family), (2, "Regular"), (4, &full), (5, "Version 1.000"), (6, &postscript)])?;
+    let own = ('a'..='z').chain(['/', '5', ' ']).map(|c| (c, c));
+    let mappings = own
+        .chain([('0', 'L'), ('\u{5D0}', 'M'), ('\u{5D1}', 'N'), ('\u{FB00}', 'F')])
+        .map(|(c, source)| Some((c, GlyphId::new(charmap.map(source)?.to_u32()))));
+    let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
+    let mut builder = FontBuilder::new();
+    builder.add_table(&cmap).ok()?;
+    builder.add_raw(Tag::new(b"name"), name);
+    let ligature = |first: char, rest: &[char], to: char| {
+        let rest = rest.iter().map(|c| gid(*c)).collect::<Option<Vec<_>>>()?;
+        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
+        let table = LigatureSubstFormat1::new(CoverageFormat1::new(vec![gid(first)?]).into(), vec![set]);
+        Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table])))
+    };
+    let small = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('b')?]).into(), vec![gid('B')?]));
+    let historical = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(vec![gid('d')?, gid('e')?]).into(), vec![gid('D')?, gid('B')?]));
+    let swashes = AlternateSubstFormat1::new(
+        CoverageFormat1::new(vec![gid('W')?, gid('r')?]).into(),
+        vec![AlternateSet::new(vec![GlyphId16::new(u16::MAX), gid('E')?]), AlternateSet::new(vec![gid('Y')?])],
+    );
+    let context = ChainedSequenceContext::from(ChainedSequenceContextFormat3::new(
+        vec![],
+        vec![CoverageFormat1::new(vec![gid('j')?]).into(), CoverageFormat1::new(vec![gid('k')?]).into()],
+        vec![],
+        vec![SequenceLookupRecord::new(0, 10)],
+    ));
+    let rules =
+        SequenceRuleSet::new(vec![SequenceRule::new(vec![gid('t')?], vec![SequenceLookupRecord::new(0, 17), SequenceLookupRecord::new(0, 18)])]);
+    let rule_set =
+        SequenceContext::from(SequenceContextFormat1::new(CoverageFormat1::new(vec![gid('a')?, gid('r')?]).into(), vec![None, Some(rules)]));
+    let split = MultipleSubstFormat1::new(CoverageFormat1::new(vec![gid('c')?]).into(), vec![Sequence::new(vec![gid('H')?, gid('K')?])]);
+    let superiors = AlternateSubstFormat1::new(CoverageFormat1::new(vec![gid('g')?]).into(), vec![AlternateSet::new(vec![gid('1')?, gid('2')?])]);
+    // Lookups 10 and 18 are called by 9 and 17, respectively.
+    let lookups = SubstitutionLookupList::new(vec![
+        ligature('/', &['m', '5'], 'W')?,
+        ligature('W', &['x'], 'V')?,
+        ligature('q', &['x'], 'Q')?,
+        ligature('z', &['z'], 'T')?,
+        ligature('M', &['N'], 'R')?,
+        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![small])),
+        ligature('v', &['v'], 'V')?,
+        ligature('B', &['B'], 'C')?,
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![swashes])),
+        SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![context.into()])),
+        ligature('j', &['k'], 'J')?,
+        ligature('f', &['f'], 'F')?,
+        ligature('F', &['i'], 'G')?,
+        ligature('l', &['l'], 'L')?,
+        ligature('L', &['i'], 'I')?,
+        SubstitutionLookup::Single(Lookup::new(Default::default(), vec![historical])),
+        ligature('p', &[' ', 'u'], 'P')?,
+        SubstitutionLookup::Contextual(Lookup::new(Default::default(), vec![rule_set.into()])),
+        ligature('r', &['t'], 'U')?,
+        SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![split])),
+        ligature('K', &['x'], 'Z')?,
+        ligature('r', &['s'], 'X')?,
+        SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![superiors])),
+        ligature('2', &['2'], '3')?,
+    ]);
+    // Features sorted by tag, as OpenType requires.
+    let features: [(&[u8; 4], Vec<u16>); _] = [
+        (b"calt", vec![0, 1, 9, 16, 17, 19, 20, 21]),
+        (b"dlig", vec![2, 6, 7, 23]),
+        (b"hist", vec![15]),
+        (b"hlig", vec![3, 4]),
+        (b"liga", vec![4, 11, 12, 13, 14]),
+        (b"salt", vec![8]),
+        (b"smcp", vec![5]),
+        (b"sups", vec![22]),
+    ];
+    let records: Vec<FeatureRecord> =
+        features.into_iter().map(|(tag, lookups)| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups))).collect();
+    let indices = (0..records.len() as u16).collect();
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(indices)), vec![]))]);
+    builder.add_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The family of [`aliased_joining_font`].
 pub const ALIASED_JOINING_FAMILY: &str = "Alias Jointest Sans";
 
@@ -2866,6 +2983,30 @@ pub fn soft_hyphen_outline_font() -> Option<Vec<u8>> {
 /// advance (the pair's first value record) and moves the second 100 units left (its second).
 /// `None` when it can't be built.
 pub fn pair_kerning_font() -> Option<Vec<u8>> {
+    pair_font(PAIR_KERNING_FAMILY, "PairtestSans-Regular", b"kern", 0)
+}
+
+/// The family of [`raised_pair_font`].
+pub const RAISED_PAIR_FAMILY: &str = "Raisedtest Sans";
+
+/// [`pair_kerning_font`] as family [`RAISED_PAIR_FAMILY`], whose pairs also move the second glyph 50
+/// units up. `None` when it can't be built.
+pub fn raised_pair_font() -> Option<Vec<u8>> {
+    pair_font(RAISED_PAIR_FAMILY, "RaisedtestSans-Regular", b"kern", 50)
+}
+
+/// The family of [`proportional_pair_font`].
+pub const PROPORTIONAL_PAIR_FAMILY: &str = "Palttest Sans";
+
+/// [`pair_kerning_font`] as family [`PROPORTIONAL_PAIR_FAMILY`], with its pairs under `palt`: they
+/// change widths that are not pair kerning. `None` when it can't be built.
+pub fn proportional_pair_font() -> Option<Vec<u8>> {
+    pair_font(PROPORTIONAL_PAIR_FAMILY, "PalttestSans-Regular", b"palt", 0)
+}
+
+/// The font of [`pair_kerning_font`] as `family`, its pairs under the feature `tag` and moving the
+/// second glyph `rise` units up.
+fn pair_font(family: &str, postscript: &str, tag: &[u8; 4], rise: i16) -> Option<Vec<u8>> {
     use write_fonts::tables::gpos::{Gpos, PairPos, PairSet, PairValueRecord, PositionLookup, PositionLookupList, ValueRecord};
     use write_fonts::tables::layout::{CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script, ScriptList, ScriptRecord};
     use write_fonts::types::GlyphId16;
@@ -2874,16 +3015,16 @@ pub fn pair_kerning_font() -> Option<Vec<u8>> {
     let font = skrifa::FontRef::new(BASE).ok()?;
     let charmap = font.charmap();
     let gid = |c| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
-    let pair = |second| PairValueRecord::new(second, ValueRecord::new().with_x_advance(-60), ValueRecord::new().with_x_placement(-100));
+    let moved = || ValueRecord::new().with_x_placement(-100).with_y_placement(rise);
+    let pair = |second| PairValueRecord::new(second, ValueRecord::new().with_x_advance(-60), moved());
     let mut pairs = [(gid('A')?, gid('V')?), (gid('S')?, gid('S')?)];
     pairs.sort_by_key(|p| p.0);
     let coverage = CoverageFormat1::new(pairs.iter().map(|p| p.0).collect());
     let pos = PairPos::format_1(coverage.into(), pairs.iter().map(|p| PairSet::new(vec![pair(p.1)])).collect());
     let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(vec![0])), vec![]))]);
-    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0]))]);
+    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(tag), Feature::new(None, vec![0]))]);
     let lookups = PositionLookupList::new(vec![PositionLookup::Pair(Lookup::new(Default::default(), vec![pos]))]);
-    let family = PAIR_KERNING_FAMILY;
-    let name = name_table(&[(1, family), (2, "Regular"), (4, "Pairtest Sans Regular"), (6, "PairtestSans-Regular")])?;
+    let name = name_table(&[(1, family), (2, "Regular"), (4, &format!("{family} Regular")), (6, postscript)])?;
     let mut builder = FontBuilder::new();
     builder.add_table(&Gpos::new(scripts, features, lookups)).ok()?;
     builder.add_raw(Tag::new(b"name"), name);

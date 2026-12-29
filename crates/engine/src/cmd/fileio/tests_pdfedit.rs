@@ -46,6 +46,28 @@ fn oversized_editing_data_is_omitted_with_a_warning() {
     }
 }
 
+/// Save is an error where Export leaves the editing data out: the file at the path stays as it was, and the
+/// document has its unsaved changes.
+#[test]
+fn a_save_whose_editing_data_cannot_be_written_is_an_error() {
+    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let why = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for format in ["eps", "pdf", "svg", "svgz"] {
+        let path = tmp(&scratch, &format!("drawing.{format}"));
+        std::fs::write(&path, b"before").unwrap();
+        let params = json!({"path": path, "preserveEditing": true});
+        let error = vectorcraft_format::with_save_node_budget(0, || s.execute("document.save", &params)).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if *msg == why), "{format}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{format}");
+        assert!(s.doc().unwrap().is_dirty(), "{format}");
+    }
+    s.execute("document.save", &json!({"path": tmp(&scratch, "drawing.eps")})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+}
+
 /// `pdf` with `from` replaced by `to` (the same length).
 fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());
@@ -446,7 +468,8 @@ fn an_ai_file_opens_from_its_vectorcraft_document_when_the_editing_copy_differs(
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap();
-    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [id]})).unwrap();
+    // The copy has no setting for a blur in linear light.
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"linear": true}, "ids": [id]})).unwrap();
     let r = s.execute("document.export", &json!({"format": "ai"})).unwrap();
     assert!(r["warnings"].to_string().contains("live effects"), "{r}");
     let bytes = b64(&r);
@@ -568,7 +591,12 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     let mut arts = vec![];
     before.walk(|n| arts.extend(n.extras().mask.as_ref().map(|m| matches!(m.art.kind, vectorcraft_doc::NodeKind::Path { .. }))));
     assert_eq!(arts, [true]);
-    let want = see_through_outline(&before);
+    // The editing copy keeps each clipping path first, as files do (opening it puts it on top).
+    let want = {
+        let mut first = before.clone();
+        first.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        see_through_outline(&first)
+    };
     for opts in [json!({"format": "ai"}), json!({"format": "ai", "compress": false}), json!({"format": "ai", "pdfCompatible": true})] {
         let bytes = b64(&s.execute("document.export", &opts).unwrap());
         assert_eq!(see_through_outline(&editing_copy(&bytes)), want, "{opts}");

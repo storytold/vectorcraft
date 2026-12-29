@@ -41,7 +41,7 @@ fn params() -> Vec<Param> {
     rows.extend(SWITCHES[3..5].iter().map(switch));
     let (key, label) = SWITCHES[5];
     rows.push(Param::new(key, tl!(label), ParamKind::bool(false)));
-    rows
+    form::paired(rows, &[("center", "radii"), ("standardAnchors", "dragThird")])
 }
 
 /// Open the tool's options with their current values.

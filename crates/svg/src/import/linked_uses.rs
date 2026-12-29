@@ -39,7 +39,7 @@ use super::layers::INKSCAPE;
 use super::prepass::{styles_room_after, without_sheets};
 use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, SVG_NS, Source, Texts, foreign_object, roxmltree};
 use crate::{ImportOptions, SvgError, chunks, fnv1a, xml_escape};
-use loops::{Graph, MAX_LINKS, MAX_STEPS, Way};
+use loops::{Graph, MAX_STEPS, Way, most_links};
 
 /// The most files on the shortest way of links from the imported SVG to an element, that element's own
 /// included. Every `<use>` of an element shows the same copy, whichever way leads to it.
@@ -818,7 +818,8 @@ impl<'o> Art<'o> {
         let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
             Ok(source) => source,
             Err(e) => {
-                self.stopped |= !matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_));
+                // One there isn't the memory for leaves the limits to the smaller ones after it.
+                self.stopped |= !matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_) | SvgError::NoMemory);
                 return None;
             }
         };
@@ -1094,7 +1095,7 @@ impl<'o> Art<'o> {
             Some(file) if file == place.0 => self.original(place, own).map(|n| n.id().get_usize()),
             _ => numbers.get(&place).copied(),
         };
-        let mut graph = Graph::new(count + written.len(), chunks::count(MAX_LINKS));
+        let mut graph = Graph::new(count + written.len(), most_links());
         let starts: Vec<usize> = if includes_own {
             own.add_to(&mut graph);
             for OwnLink { from, to, .. } in &own.links {
@@ -1405,6 +1406,24 @@ mod tests {
                 assert_eq!([fits(svg.len() / 2, text, styles), fits(usize::MAX, text, styles)], [true, false], "{text} {styles}");
             }
         }
+    }
+
+    /// A linked file whose entities there isn't the memory for is left out, and the files after it are read.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_linked_svg_without_the_memory_for_it_leaves_the_others_to_be_read() {
+        use vectorcraft_doc::source::with_free;
+
+        let (big, refs) = ("x".repeat(1 << 20), "&a;".repeat(20));
+        let large = format!(r#"<!DOCTYPE svg [<!ENTITY a "{big}">]><svg xmlns="{SVG_NS}" id="{refs}"/>"#);
+        let small = format!(r#"<svg xmlns="{SVG_NS}"><rect/></svg>"#);
+        let read = |path: &str| Some((if path.contains("large") { &large } else { &small }.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { read: Some(&read), ..ImportOptions::default() };
+        let mut art = Art::new("", &opts);
+        let mut reads = |name: &str| art.read(&format!("/art/{name}"), name.to_string(), false).is_some();
+        let both = || [reads("large.svg"), reads("small.svg")];
+        assert_eq!(with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", both))), [false, true]);
+        assert!(!art.stopped);
     }
 
     #[test]

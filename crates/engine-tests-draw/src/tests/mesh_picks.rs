@@ -1055,6 +1055,39 @@ fn only_a_shift_gesture_that_adds_joins_the_mesh_points_clicked_before() {
     }
 }
 
+/// A Shift-click on a corner or an edge of an area type's frame adds the type to the other selected objects, and the
+/// mesh point clicked before then moves with them. On type that is selected already it adds nothing, and the whole
+/// mesh moves.
+#[test]
+fn a_shift_click_on_a_type_frame_joins_the_mesh_points_when_it_adds_the_type() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    for (at, selected, moves) in [
+        (Point::new(300.0, 10.0), false, 1),
+        (Point::new(350.0, 10.0), false, 1),
+        (Point::new(300.0, 10.0), true, 4),
+        (Point::new(350.0, 10.0), true, 4),
+    ] {
+        let what = format!("at {at:?}, the type selected: {selected}");
+        let (mut s, m, _) = mesh_and_square(Point::new(300.0, 300.0), Point::new(320.0, 320.0));
+        let other = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        let area = json!({"width": 100, "height": 40});
+        let text = s.execute("text.create", &json!({"x": 300, "y": 10, "text": "Frame", "area": area})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [m.0, other]})).unwrap();
+        if selected {
+            s.execute("select.add", &json!({"ids": [text]})).unwrap();
+        }
+        press(&mut s, m, 0, Mods::default());
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, at.x, at.y).with_mods(shift), ViewInfo::default()).unwrap();
+        }
+        assert!(s.doc().unwrap().selection.contains(NodeId(text)), "{what}: the type is selected");
+        assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(m, 0)], "{what}");
+        let mesh = points(&s, m);
+        drag(&mut s, Point::new(235.0, 45.0), Point::new(258.0, 76.0));
+        assert_eq!(moved(&mesh, &points(&s, m)).0.len(), moves, "{what}");
+    }
+}
+
 /// Drag the square of [`mesh_and_square`] by its fill with Direct Selection, which must move it whole, and the mesh
 /// points that move by the same offset. → where those points were.
 fn drag_square(s: &mut Session, m: NodeId, square: NodeId) -> Vec<(f64, f64)> {

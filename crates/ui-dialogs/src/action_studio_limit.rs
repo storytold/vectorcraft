@@ -1,6 +1,6 @@
 //! Action Studio panel menu › History Limit…: how many entries the list keeps
 //! (`actionStudio.setLimit`). The oldest removable entries go first when the limit is
-//! reached; locked entries stay. 0 keeps none.
+//! reached. Locked entries and entries that pause their command type stay, even at 0.
 
 use craft::behavior::NumberCodec;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};

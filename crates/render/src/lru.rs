@@ -30,6 +30,9 @@ pub(crate) const TEXT_BUDGET: usize = 128 << 20;
 pub(crate) const CHAR_STROKE_BUDGET: usize = 128 << 20;
 /// Expanded plain strokes on the immutable paths kept by live effects, per renderer.
 pub(crate) const EFFECT_STROKE_BUDGET: usize = 32 << 20;
+/// What live effects make of the paths they are on (`Renderer::draw_shape_fx`). Past it, a frame
+/// makes the geometry of an object again each time it draws the object.
+pub(crate) const FX_GEOM_BUDGET: usize = 256 << 20;
 /// Clip regions per clipping path (`Renderer::clip_of`), and separately what clipping paths
 /// paint (`Renderer::clip_paint_of`).
 pub(crate) const CLIP_BUDGET: usize = 32 << 20;
@@ -43,6 +46,8 @@ pub(crate) const FX_ART_BUDGET: usize = 64 << 20;
 pub(crate) const MEASURED_BUDGET: usize = FX_ART_BUDGET;
 /// Symbol art placed for instances and inline graphics (`Renderer::placed_art`).
 pub(crate) const PLACED_ART_BUDGET: usize = 64 << 20;
+/// Prepared documents for composite Overprint Preview, per renderer.
+pub(crate) const PLACED_COMPOSITE_PROOF_BUDGET: usize = 64 << 20;
 /// Brush art per brushed stroke (`Renderer::draw_brush`).
 pub(crate) const BRUSH_BUDGET: usize = 64 << 20;
 /// Bounds and outlines of brush art, with the paths it is made along (`Renderer::brush_area`).
@@ -155,9 +160,18 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        if let Some(s) = self.map.remove(k) {
-            self.bytes -= s.bytes;
-        }
+        self.take(k);
+    }
+
+    /// Take the entry for `k` out of the cache.
+    pub(crate) fn take<Q>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let s = self.map.remove(k)?;
+        self.bytes -= s.bytes;
+        Some(s.value)
     }
 
     /// Keep `value` (about `bytes` bytes) as `k`, used in frame `stamp`, replacing any entry for
@@ -248,7 +262,7 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         self.crowded = None;
     }
 
-    #[cfg(test)]
+    /// The number of entries in the cache.
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }

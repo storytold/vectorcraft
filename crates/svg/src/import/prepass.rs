@@ -697,7 +697,7 @@ impl<'a> Showing<'a> {
             important,
             unread_important: unread.contains(&true),
             inherited,
-            inherited_room: crate::chunks::count(MAX_INHERITED),
+            inherited_room: inherited_room(),
             has_sheet,
             can_move_rules: None,
             drawing: None,
@@ -821,6 +821,12 @@ const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow
 /// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements, for each
 /// chunk of the drawing being imported (the file is untrusted).
 const MAX_INHERITED: usize = 1 << 20;
+
+/// The most bytes of those values in the drawing being imported: past [`MAX_INHERITED`], as many as the free
+/// memory has room for.
+pub(super) fn inherited_room() -> usize {
+    usize::try_from(crate::chunks::writable(MAX_INHERITED as u64)).unwrap_or(usize::MAX)
+}
 
 /// The declaration that shows an undisplayed element.
 const SHOWN: &str = "display:inline";

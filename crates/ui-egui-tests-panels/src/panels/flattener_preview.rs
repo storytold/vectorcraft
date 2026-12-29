@@ -34,7 +34,7 @@ mod tests {
         panel.room(vec2(440.0, 600.0)).frame();
         panel.frame();
         for (caption, role, picker) in
-            [("Refresh", Role::BUTTON, "Highlight"), ("Overprints:", Role::LABEL, "Overprints"), ("Preset:", Role::LABEL, "Preset:")]
+            [("Refresh", Role::BUTTON, "Highlight"), ("Overprints", Role::LABEL, "Overprints"), ("Preset", Role::LABEL, "Preset:")]
         {
             let row = panel.rect_role(caption, role);
             let field = panel.rect_role(picker, Role::COMBO_BOX);

@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 
-use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
+use super::{Char, Fib, Piece, Result, main_text, past, text, too_long, u16_at, u32_at};
 
 /// The FibRgFcLcb97 pairs of the shape anchors and of the text boxes of the main text, and of the
 /// headers and footers.
@@ -59,7 +59,9 @@ pub(super) struct Start {
     /// Where its text starts.
     pub(super) at: usize,
     /// Where its anchor is, or [`NO_ANCHOR`].
-    anchor: usize,
+    pub(super) anchor: usize,
+    /// The drawing shape that owns this text box.
+    pub(super) shape: u32,
     /// Its anchor has been read, in text that is placed, or it has none.
     pub(super) shown: bool,
     /// Its anchor is in a cell that a merged cell covers.
@@ -107,7 +109,7 @@ pub(super) fn anchor_places(text: &[Char]) -> Vec<(u32, Option<usize>)> {
 /// the owner's anchors, by character position: their places in `text`, or None for one in a header
 /// or footer that is not placed, whose text box is not placed either. None, and `text` as it was,
 /// when the text boxes are damaged. The characters of the text boxes are added to `stored`, which may
-/// be [`text::MAX_TEXT`].
+/// be [`text::MAX_TEXT`] for each chunk of the file.
 pub(super) fn append(
     text: &mut Vec<Char>,
     (owner, places): (Owner, &[(u32, Option<usize>)]),
@@ -122,7 +124,7 @@ pub(super) fn append(
         return Ok(Some(vec![]));
     }
     *stored = boxes.iter().fold(*stored, |n, b| n.saturating_add((b.cps.end - b.cps.start) as usize));
-    if *stored > text::MAX_TEXT {
+    if past(*stored, text::MAX_TEXT) {
         return Err(too_long(cmd));
     }
     let anchors = anchors(owner, places, &boxes, table, fib, cmd);
@@ -135,13 +137,13 @@ pub(super) fn append(
             None => Some(Anchor::Unread),
         };
         let at = if let Some(Anchor::At(at)) = anchor { at } else { NO_ANCHOR };
-        ordered.push((at, anchor, b.cps));
+        ordered.push((at, anchor, b.cps, b.shape));
     }
     ordered.sort_by_key(|(at, ..)| *at);
     // One text box is decoded at a time, so the text is the only copy of them all.
     let before = text.len();
     let mut out = Vec::with_capacity(ordered.len());
-    for (at, anchor, cps) in ordered {
+    for (at, anchor, cps, shape) in ordered {
         let Ok(chars) = main_text(wd, &clipped(pieces, &cps), cps.end - cps.start, cmd) else {
             text.truncate(before);
             return Ok(None);
@@ -151,7 +153,7 @@ pub(super) fn append(
             continue;
         }
         let unread_anchor = anchor == Some(Anchor::Unread);
-        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, covered: false, unread_anchor });
+        out.push(Start { at: text.len(), anchor: at, shape, shown: at == NO_ANCHOR, covered: false, unread_anchor });
         text.extend(chars);
     }
     Ok(Some(out))

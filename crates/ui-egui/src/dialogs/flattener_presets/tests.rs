@@ -48,7 +48,7 @@ fn set(app: &mut VectorcraftApp, field: &str, value: Value) -> Result<(), String
 #[test]
 fn edits_save_saved_presets_and_leave_built_in_ones() {
     let mut app = app();
-    open(&mut app, None);
+    open(&mut app, None).unwrap();
     let shown = fields(&mut app);
     assert_eq!((shown["selected"].clone(), shown["lineArtPpi"].as_f64()), (json!("High Resolution"), Some(1200.0)));
     // Built-in presets refuse edits and keep their values.
@@ -78,6 +78,64 @@ fn edits_save_saved_presets_and_leave_built_in_ones() {
     assert!(host(&app).with(|h| h.get_by_id::<PresetManager>(id).is_none()), "Close");
 }
 
+/// Fields set one after another before a frame: a preset renamed among them and picked again by the name still in the
+/// list takes the fields that follow, also after a second rename.
+#[test]
+fn a_renamed_preset_picked_again_before_a_frame_takes_the_next_fields() {
+    let mut app = app();
+    for name in ["A", "B"] {
+        app.run("flattener.presets.save", json!({"name": name, "balance": 50})).unwrap();
+    }
+    open(&mut app, Some("A")).unwrap();
+    app.status("Ready");
+    let ctx = ctx(&app);
+    host(&app).with(|h| {
+        for (field, value) in [
+            ("name", json!("R")),
+            ("selected", json!("B")),
+            ("selected", json!("A")),
+            ("balance", json!(20)),
+            ("name", json!("S")),
+            ("selected", json!("B")),
+            ("balance", json!(30)),
+            ("selected", json!("A")),
+            ("lineArtPpi", json!(600)),
+        ] {
+            h.set_json_field(&ctx, dialog_id(KEY), field, value).unwrap_or_else(|e| panic!("{field}: {e}"));
+        }
+    });
+    frame(&mut app);
+    let saved: Vec<_> = app.session.prefs.flattener_presets.iter().map(|p| (p.name.as_str(), p.options.balance)).collect();
+    assert_eq!(saved, [("S", 20.0), ("B", 30.0)], "{}", app.ui.status);
+    assert_eq!(app.session.prefs.flattener_presets[0].options.line_art_ppi, 600.0);
+    assert_eq!(fields(&mut app)["selected"], "S");
+}
+
+/// A preset renamed and deleted before a frame takes no more fields, also when another preset then gets its name.
+#[test]
+fn a_deleted_preset_picked_again_before_a_frame_changes_no_other() {
+    let mut app = app();
+    for name in ["A", "B"] {
+        app.run("flattener.presets.save", json!({"name": name, "balance": 50})).unwrap();
+    }
+    open(&mut app, Some("A")).unwrap();
+    let ctx = ctx(&app);
+    host(&app).with(|h| {
+        let mut set = |field: &str, value: Value| h.set_json_field(&ctx, dialog_id(KEY), field, value).unwrap();
+        set("name", json!("R"));
+        h.get_mut_by_id::<PresetManager>(dialog_id(KEY)).unwrap().queue(ManagerEvent::Action(ManagerAction::Delete));
+        let mut set = |field: &str, value: Value| h.set_json_field(&ctx, dialog_id(KEY), field, value).unwrap();
+        set("selected", json!("B"));
+        set("name", json!("R"));
+        set("selected", json!("A"));
+        set("balance", json!(20));
+    });
+    frame(&mut app);
+    let saved: Vec<_> = app.session.prefs.flattener_presets.iter().map(|p| (p.name.as_str(), p.options.balance)).collect();
+    assert_eq!(saved, [("R", 50.0)]);
+    assert_eq!(app.ui.status, crate::dialogs::preset_manager::no_preset(""));
+}
+
 #[test]
 fn import_and_export_go_through_files() {
     let dir = std::env::temp_dir().join(format!("vc-flattener-ui-{}", std::process::id()));
@@ -89,7 +147,7 @@ fn import_and_export_go_through_files() {
     app.run("flattener.presets.save", json!({"name": "Mine", "balance": 20})).unwrap();
     // The scripted file service gives the app its window too.
     let picker = crate::tests::picks::scripted(&mut app);
-    open(&mut app, Some("Mine"));
+    open(&mut app, Some("Mine")).unwrap();
     press(&mut app, ManagerAction::Export);
     // The save panel suggests the preset's name.
     let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();

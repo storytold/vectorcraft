@@ -1115,6 +1115,7 @@ impl FontDb {
         let (i, spec) = super::scan::enumerate_faces(&blob.bytes).into_iter().next()?;
         let mut face = super::build::make_face(super::face::FontBytes::Owned(blob.bytes.clone()), i, spec, None)?;
         face.programs = craft::font_instructions::FontPrograms::default().into();
+        face.partial = true;
         let face = Arc::new(face);
         faces.by_id.insert(face.id, Arc::downgrade(&face));
         faces.by_blob.insert(allocation, Arc::downgrade(&face));
@@ -1382,6 +1383,24 @@ mod shared_outline_tests {
     use skrifa::instance::Size;
     use skrifa::outline::DrawSettings;
     use skrifa::{GlyphId, MetadataProvider};
+
+    /// A variable font kept from a file, whose license allows only the whole font, may not be embedded
+    /// at other axis settings either: it still has only the glyphs its file shows.
+    #[test]
+    fn an_instance_of_a_kept_font_keeps_its_embedding_permission() {
+        use crate::embed::Embedding;
+        let bytes = crate::test_fonts::variable_font().and_then(|font| crate::test_fonts::with_fs_type(font, 0x0100)).unwrap();
+        let db = FontDb::with_font_dirs(vec![]);
+        assert!(db.add_font(bytes.clone()) > 0);
+        let loaded = db.face(crate::test_fonts::VARIABLE_FAMILY, "Bold").unwrap();
+        let kept = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+        let axes = std::collections::BTreeMap::from([("wght".to_string(), 550.0)]);
+        for (face, allowed) in [(kept, Embedding::Forbidden), (loaded, Embedding::Whole)] {
+            let instance = db.instance(&face, &axes);
+            assert_ne!(instance.id(), face.id());
+            assert_eq!([face.embedding(), instance.embedding()], [allowed; 2]);
+        }
+    }
 
     #[test]
     fn shared_outlines_match_original_pen_for_variable_instances() {

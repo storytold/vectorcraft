@@ -10,7 +10,7 @@ use craft::behavior::{EditEvent, IconId, Selection};
 use craft::theme::TypeRole;
 use craft::theme::variant::Variant;
 use craft::ui::buttons::{FILLED, IconButton, SplitButton};
-use craft::ui::contract::{ActivateOn, CollectionEvent, FieldLayout, ReorderRule, SpaceAction};
+use craft::ui::contract::{FieldLayout, ReorderRule};
 use craft::ui::display::{Elide, EmptyFace, Shade};
 use craft::ui::layout_components::Grid;
 use craft::ui::list::{List, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, ToggleState, TrailingFace, TrailingPart};
@@ -41,9 +41,6 @@ const GLYPH_ROWS: std::ops::RangeInclusive<u16> = 3..=6;
 
 /// The faces of a collection that show before their list scrolls.
 const FACE_ROWS: usize = 6;
-
-/// The columns of a line with a control at its end.
-pub(super) const LINE: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
 
 /// The store of the pictures of the glyphs.
 const STORE: &str = "create-font-import";
@@ -919,7 +916,7 @@ impl window::Contents<'_> {
     /// Scrolls to a control that takes the focus from the keyboard. A click is on a control in sight already, and the
     /// glyph under the pointer has to stay there until the release.
     fn reveal_import(&mut self, ui: &mut egui::Ui) {
-        if ui.input(|input| !input.pointer.any_down() && !input.pointer.any_released()) {
+        if !pointer_in_use(ui) {
             reveal_focused(ui, &mut self.s.reveal);
         }
     }

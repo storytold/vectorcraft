@@ -145,12 +145,27 @@ fn a_request_that_sets_the_same_path_limits_the_ok_to_its_root() {
 /// The bytes count as those of the file that was opened, also when the path leads to another file only while
 /// that file is opened. Read by the path alone, the file they came from isn't known. A request's OK is refused
 /// for a file opened outside the read root and for an unknown one, and a person's OK places the bytes.
+///
+/// Linux, Android and Apple systems name the open file itself. Other Unix systems, such as FreeBSD, look its path
+/// up again, so there a file whose path leads elsewhere by then is an unknown one.
 #[test]
 fn a_confined_ok_goes_by_the_file_that_was_opened() {
     let folders = Folders::new("a.psd", &psd_import::tests::layered());
-    for (opens, refusal) in [(Some("in/b"), None), (Some("outside"), Some("outside the read root")), (None, Some("did not give the real path"))] {
+    let (outside, unknown) = (Some("outside the read root"), Some("did not give the real path"));
+    let names_open_files = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple"));
+    let moved_on = |refusal| if names_open_files { refusal } else { unknown };
+    // The folder the file is opened in, whether the path still leads there when the open file is named, and why a
+    // request's OK is refused.
+    let cases = [
+        (Some("in/b"), true, None),
+        (Some("in/b"), false, moved_on(None)),
+        (Some("outside"), true, outside),
+        (Some("outside"), false, moved_on(outside)),
+        (None, false, unknown),
+    ];
+    for (opens, still_leads, refusal) in cases {
         for by_request in [true, false] {
-            let case = format!("opens in {opens:?}, by a request: {by_request}");
+            let case = format!("opens in {opens:?}, the path still leads there: {still_leads}, by a request: {by_request}");
             folders.lead_to("in/a");
             let mut app = app();
             let (link, before) = (folders.link(), folders.dir.join("in/a"));
@@ -158,9 +173,14 @@ fn a_confined_ok_goes_by_the_file_that_was_opened() {
                 let during = folders.dir.join(folder);
                 Box::new(move |path: &str| {
                     lead(&link, &during);
-                    let file = std::fs::File::open(path).map_err(|e| e.to_string());
+                    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                    if still_leads {
+                        let opened = crate::OpenedFile::new(file, path);
+                        lead(&link, &before);
+                        return Ok(opened);
+                    }
                     lead(&link, &before);
-                    Ok(crate::OpenedFile::new(file?, path))
+                    Ok(crate::OpenedFile::new(file, path))
                 })
             });
             crate::place::run_for_user(&mut app, &json!({"path": folders.linked("a.psd"), "link": false})).unwrap();

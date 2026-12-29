@@ -181,21 +181,25 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
             continue;
         }
         // The document's canvas after the run, which the script may have changed.
-        let canvas = app.session.documents().iter().find(|st| st.uid == key.0).map_or(before.canvas, |st| st.doc.canvas);
+        let (canvas, is_large) = app
+            .session
+            .documents()
+            .iter()
+            .find(|st| st.uid == key.0)
+            .map_or((before.canvas, false), |st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
         if let Some(v) = crate::doc_windows::view_by_id_mut(app, *key) {
             if now.zoom != before.zoom {
-                let (min, max) = canvas.zoom_range();
+                let (min, max) = canvas.zoom_range_for(is_large);
                 v.zoom = (now.zoom * now.zoom_baseline).clamp(min, max);
             }
             v.center = now.center;
         }
     }
     // The screen mode is the app's: a script that sets it on any view sets it on every view.
-    if let (Some((_, before)), Some(mode)) = (shared.first(), app.session.window_views.first().map(|(_, now)| now.screen_mode))
-        && mode != before.screen_mode
+    if let (Some((_, before)), Some((_, now))) = (shared.first(), app.session.window_views.first())
+        && now.screen_mode != before.screen_mode
     {
-        crate::panel_docking::note_who_shows_panels(app, true);
-        app.ui.screen_mode = mode.min(3);
+        app.ui.screen_mode = now.screen_mode.min(3);
     }
 }
 

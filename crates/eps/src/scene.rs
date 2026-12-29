@@ -661,8 +661,8 @@ pub(crate) struct Scene<'a> {
     process_rgb_mixes: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
-    /// The art being drawn is the brush art of a stroke that overprints, on a page that the output
-    /// device separates: every paint in it overprints ([`Self::brush_art`]).
+    /// The art being drawn inherits overprint from its brush stroke on a composite or In-RIP page
+    /// ([`Self::brush_art`]).
     brush_overprints: bool,
     /// How document space is placed on the page, in points ([`Self::placed_by`]). [`Self::placed`]
     /// places the tiles and type in it.
@@ -1858,7 +1858,7 @@ impl<'a> Scene<'a> {
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
         // On a page that the output device separates, brush colors separate as the art's do, once,
-        // from the paint the stroke was given, and all of an overprinting stroke's art overprints.
+        // from the paint the stroke was given.
         let convert = doc.brush_plate.as_ref().filter(|_| self.in_rip);
         let given = convert.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let source = given.as_ref().unwrap_or(st);
@@ -1868,7 +1868,8 @@ impl<'a> Scene<'a> {
         }
         self.note_item(st.opacity, st.blend);
         self.nest += 1;
-        let overprints = std::mem::replace(&mut self.brush_overprints, self.in_rip && st.overprint);
+        let overprints = self.brush_overprints;
+        self.brush_overprints |= !self.plate && st.overprint;
         for mut piece in art {
             if let Some(convert) = convert {
                 convert.convert(&mut piece);
@@ -2557,7 +2558,7 @@ impl<'a> Scene<'a> {
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let page = self.region;
         let (own, _) = g.runs_on_page(geom, area, page, g.has_ink_colors())?;
-        if g.links_two_inks()
+        if g.mixes_inks()
             && self.ink_stops(&own.gradient).is_none()
             && let Some(mut shown) =
                 vectorcraft_doc::inks::shown_gradient(self.doc, g).and_then(|mix| g.runs_as(&mix, geom, area, page, mix.has_ink_colors()))

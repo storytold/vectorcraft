@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Touch Type",
             [],
             None,
-            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for the first character of a line and a right-to-left character); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a wider or narrower character moves the ones after it by the change in its width. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
+            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for the first character of a line and a right-to-left character); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a change in the character's advance from scaling or rotation moves the ones after it by that amount. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
             has_doc,
             touch_type
         ),
@@ -1389,6 +1389,14 @@ fn letter_before_mark<'a>(earlier: impl Iterator<Item = (char, &'a CharStyle, &'
     String::new()
 }
 
+/// The marks that follow a mark changed from style `old` to `new` in one run with it once it has its
+/// old font back. `later` gives the characters after the mark with their old and new styles.
+fn marks_after<'a>(later: impl Iterator<Item = (char, &'a CharStyle, &'a CharStyle)>, old: &CharStyle, new: &CharStyle) -> String {
+    let mut restored = new.clone();
+    restore_font(&mut restored, old);
+    later.take_while(|(c, before, after)| is_combining_mark(*c) && std::ptr::eq(*before, old) && **after == restored).map(|(c, ..)| c).collect()
+}
+
 /// Restores the old font where it covers glyphs the new font lacks, including carried faces.
 /// Keeps letters and their marks together where possible and returns the protected byte ranges.
 pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject) -> Vec<(usize, usize)> {
@@ -1468,11 +1476,13 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
         let keep_together = new_joins
             && cluster.iter().all(|(_, _, old, _)| can_join(first_old, *old))
             && covers(first_old, old_first, &drawn(cluster), old_whole) == Some(true);
-        // The old font can draw the letter with its marks and lack the marks alone.
+        // The old font can draw the letter with its marks, those after the change included, and lack
+        // the marks alone.
         let rejoins = !letter.is_empty() && old_whole && {
             let small = first_new.0.small_caps.is_some() && old_first.is_lowercase();
-            let letter = vectorcraft_text::cased_text(&letter, first_new.0.digits, capitals || small);
-            covers(first_old, old_first, &(letter + &drawn(cluster)), true) == Some(true)
+            let later = marks_after(rest.iter().map(|(_, c, old, new)| (*c, old.0, new.0)), first_old.0, first_new.0);
+            let cased = |text: &str| vectorcraft_text::cased_text(text, first_new.0.digits, capitals || small);
+            covers(first_old, old_first, &(cased(&letter) + &drawn(cluster) + &cased(&later)), true) == Some(true)
         };
         // Composite layout splits each run into graphemes independently.
         let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
@@ -2340,18 +2350,26 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         at.to_vec2().dot(along)
     };
     // Scaling or rotation in the same call may intentionally turn the glyph's font placement
-    // about its pen. Keep that change while compensating placement lost to manual kerning.
+    // about its pen, and the pen about the middle of the character. Keep that change while
+    // compensating placement lost to manual kerning.
     let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| super::given(p, key).is_some()) {
         let mut trial = t.clone();
         touch(&mut trial, None, None, 0.0);
         let l = vectorcraft_text::layout(db, &trial);
-        let intrinsic = |h: &vectorcraft_text::PositionedGlyph| h.xf * Point::ZERO - h.xf * h.pivot;
-        same(&l).map_or(Vec2::ZERO, |h| intrinsic(&h) - intrinsic(g))
+        let intrinsic = |h: &vectorcraft_text::PositionedGlyph, turned: bool| {
+            let pen = h.xf * h.unturned * h.pivot;
+            // A turned character is centered in its cell: measure from the start of its width.
+            let start = if turned { (h.origin - pen).dot(d) + h.width_start } else { 0.0 };
+            h.xf * Point::ZERO - (pen + d * start)
+        };
+        same(&l).map_or(Vec2::ZERO, |h| {
+            let turned = [&h, g].iter().any(|g| g.unturned != Affine::IDENTITY);
+            intrinsic(&h, turned) - intrinsic(g, turned)
+        })
     } else {
         Vec2::ZERO
     };
-    // How much further the character's new scales advance it along the line: the character laid
-    // out alone, in point type of the same orientation, before and after the change.
+    // Measure the advance change from scale and rotation in point type of the same orientation.
     let grown = {
         let mut alone = TextObject { kind: TextKind::Point, runs: edit::slice_runs(&t.runs, a, b), paras: Vec::new(), ..t.clone() };
         let advance = |o: &TextObject| {
@@ -2361,9 +2379,9 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
         edit::style_range(&mut alone.runs, 0, b - a, |st| change.apply(st));
         (advance(&alone) - old) * lay.fit_scale
     };
-    // The character lands `moved` further on, and the character after it on its line keeps its
-    // distance from it, wider or narrower only by the character's new scales.
-    let goal = pen(g) + moved + intrinsic_delta.dot(along);
+    // Move the character by `moved` and the next one by the change in advance. A right-to-left
+    // character's pen is at its far end, which the change moves too.
+    let goal = pen(g) + moved + intrinsic_delta.dot(along) + if g.rtl { grown } else { 0.0 };
     let next_goal = lay.glyphs.iter().find(|h| h.byte == b && h.len > 0 && h.line == g.line).map(|h| pen(h) + grown);
     let prev_goal = prev.map(pen);
     let mut k = if moved != 0.0 { (em_prev.map(|ep| moved / ep * 1000.0), Some(-moved / em * 1000.0)) } else { (None, None) };
@@ -2497,9 +2515,9 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         if !d.is_editable(pid) {
             return Err(bad(C, "the path is hidden or locked"));
         }
-        // The clipping path stays in its clip group, as `node.move` keeps it there.
-        if d.position(pid).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
-            return Err(bad(C, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
+        // Type made of the clipping path goes on clipping, so it can't go elsewhere.
+        if d.parent_of(pid).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|clip| clip.id == pid) {
+            return Err(bad(C, "the clipping path stays in its clip group; release the clipping mask first"));
         }
     }
     if !on_path && !path.is_closed() && path.bounds().is_none_or(|b| b.width() < 1.0 || b.height() < 1.0) {
@@ -2544,7 +2562,10 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         whole_width: 1.0,
         list_count: 0,
         file_fonts: None,
+        placed_composite_fonts: None,
         source_lines: None,
+        cap_height_lines: !on_path,
+        source_spacing: None,
         list_level_counts: Vec::new(),
         type_path_paint: None,
         fitted: None,
@@ -2580,6 +2601,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
             Some(parent) => type_out_of_path(d, sel, pid, parent, n)?,
             None => {
                 let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
+                super::object::mark_replacement(d, &[pid], &mut n);
                 d.remove(pid)?;
                 d.insert(par, idx, n)?;
             }
@@ -2943,7 +2965,10 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             whole_width: t.whole_width,
             list_count: 0,
             file_fonts: None,
+            placed_composite_fonts: None,
             source_lines: None,
+            cap_height_lines: false,
+            source_spacing: None,
             list_level_counts: Vec::new(),
             type_path_paint: None,
             fitted: None,
@@ -2952,6 +2977,10 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             cached_ink: None,
             cached_fit: None,
         };
+        // The headline is spaced as the whole text is.
+        if let Some(spacing) = t.source_spacing_in_use() {
+            h.keep_source_spacing(spacing.optical.clone(), spacing.separate);
+        }
         for r in &mut h.runs {
             r.style.tracking = tr;
         }

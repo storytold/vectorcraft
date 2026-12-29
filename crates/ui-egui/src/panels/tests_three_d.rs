@@ -832,6 +832,75 @@ fn art_can_be_added_as_a_graphic_before_any_3d_effect() {
     assert!(painted_text(&mut app, show).contains("Add as Single Graphic"));
 }
 
+fn graphics_drag_panel(mut app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
+    use crate::panel_drag::PanelDrag;
+    use craft::ui::contract::{ListDrag, ShowCollection as _};
+    use craft::ui::list::{List, ListRow};
+
+    app.three_d.page = "materials".into();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        let st = app.session.active().unwrap();
+        let payload = PanelDrag::Art { document: st.uid, reverts: st.reverts, ids: st.selection.objects.clone() };
+        ui.allocate_ui(egui::vec2(ui.available_width(), 80.0), |ui| {
+            let keys = craft::behavior::keyed(&[0_usize], |key: &usize| *key);
+            List::<usize>::new("Artwork")
+                .drag_payload(move |_: &ListDrag<usize>| Some(payload.clone()))
+                .show_items(ui, &keys, &mut |_, _| ListRow::new("Dragged artwork"));
+        });
+        show(app, ui);
+    });
+    panel.room(egui::vec2(400.0, 1200.0));
+    panel.frame();
+    panel
+}
+
+#[test]
+fn an_empty_graphics_library_accepts_art_on_its_hint() {
+    use craft::ui::contract::Role;
+
+    let mut panel = graphics_drag_panel(app());
+    assert!(symbols(&panel.app()).is_empty());
+    let [hint] = panel.painted("Add art with Add as Single Graphic, or drop art here.")[..] else {
+        panic!("expected the empty graphics hint: {:?}", panel.texts());
+    };
+    let from = panel.rect_role("Dragged artwork", Role::LIST_ITEM).center();
+    panel.drag_hold_between(from, hint.center());
+    panel.release();
+    assert_eq!(symbols(&panel.app()).len(), 1);
+}
+
+#[test]
+fn the_graphics_accept_current_art_beside_a_thumbnail_and_refuse_a_stale_revision() {
+    use crate::panel_drag::PanelDrag;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+
+    let (app, _) = materials_app();
+    let mut panel = graphics_drag_panel(app);
+    let first = panel.rect("Graphic");
+    let from = panel.rect_role("Dragged artwork", Role::LIST_ITEM).center();
+    let to = egui::pos2(first.right() + first.width() / 2.0, first.center().y);
+    panel.drag_hold_between(from, to);
+    assert!(drag::mark(panel.ctx()).is_some(), "the space beside the thumbnail accepts the drag");
+    panel.release();
+
+    let names = symbols(&panel.app());
+    assert_eq!(names.len(), 2, "the drop added a graphic: {names:?}");
+    let added = names.iter().find(|name| name.as_str() != "Graphic").unwrap();
+    let [first, second] = ["Graphic", added.as_str()].map(|name| panel.rect(name));
+    assert!((first.top() - second.top()).abs() < 1.0 && first.right() <= second.left(), "{first:?} {second:?}");
+
+    let to = egui::pos2(second.right() + second.width() / 2.0, second.center().y);
+    panel.drag_hold_between(from, to);
+    assert!(drag::mark(panel.ctx()).is_some(), "the drop area accepts the current revision");
+    panel.app().session.active_mut().unwrap().reverts += 1;
+    panel.frame();
+    assert!(drag::active::<PanelDrag>(panel.ctx()).is_some(), "the held payload survived the revision change");
+    assert!(drag::mark(panel.ctx()).is_none(), "the drop area refuses an older revision");
+    panel.release();
+    assert_eq!(symbols(&panel.app()), names);
+}
+
 #[test]
 fn a_right_click_deletes_a_graphic_without_mapping_it() {
     let (mut app, _) = materials_app();

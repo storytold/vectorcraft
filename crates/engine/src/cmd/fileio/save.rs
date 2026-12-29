@@ -1064,16 +1064,15 @@ fn keep_on(n: &mut Arc<Node>, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_g
     // An object whose bounds can't be measured (type in a missing font) stays: dropping it loses art.
     let stays = |c: &Node| c.is_layer() || c.visual_bounds_with(symbols).is_none_or(touches) || drawn.any(c.id, touches);
     let n = Arc::make_mut(n);
-    let clips = n.clips();
+    let clip = n.clipping_path().map(|c| c.id);
     if let Some(children) = n.children_mut() {
-        let mut clip = clips;
-        children.retain(|c| std::mem::take(&mut clip) || stays(c));
+        children.retain(|c| Some(c.id) == clip || stays(c));
         for c in children.iter_mut().filter(|c| c.is_layer()) {
             keep_on(c, symbols, r, drawn);
         }
         // A clipping path off the page that clips nothing on it would only widen the file's bounds.
-        if clips && children.first().is_some_and(|c| !stays(c)) && children.iter().skip(1).all(|c| is_bare(c)) {
-            children.remove(0);
+        if children.iter().all(|c| if Some(c.id) == clip { !stays(c) } else { is_bare(c) }) {
+            children.retain(|c| Some(c.id) != clip);
         }
     }
 }
@@ -1583,6 +1582,10 @@ impl SaveJob {
             })
         })
         .map_err(|e| named_for_save(cmd, e))?;
+        // The document would count as saved, but couldn't be opened again as it is.
+        if let Some(why) = enc.notes().iter().find_map(|note| note.strip_prefix(super::encode::EDITING_LEFT_OUT)) {
+            return Err(bad(cmd, why));
+        }
         // Export gives the other formats this warning itself.
         if matches!(f.id, "ai" | "ait" | "eps") {
             crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);

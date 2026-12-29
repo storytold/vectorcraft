@@ -175,11 +175,11 @@ fn counts(o: &Obj) -> Option<[u64; 3]> {
     Some([count("pathcount")?, count("anchorcount")?, count("colorcount")?])
 }
 
-/// Does `n` only hold its members, with no name, state or look of its own?
-fn plain_group(n: &Node) -> bool {
+/// Does `n` only hold its members, with no name, state or look of its own but `knockout`?
+pub(super) fn plain_group(n: &Node, knockout: Knockout) -> bool {
     matches!(n.kind, NodeKind::Group { clip: false, .. })
         && (n.visible, n.locked, n.opacity, n.blend, n.isolate) == (true, false, 1.0, BlendMode::Normal, false)
-        && (n.knockout, n.knockout_shape) == (Knockout::Neutral, false)
+        && (n.knockout, n.knockout_shape) == (knockout, false)
         && n.name.is_none()
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
@@ -265,6 +265,7 @@ impl Reader<'_> {
         let unread = self.unread.any_in(source) || self.unread.any_in(drawn);
         // The name and state after the `XP` are the tracing's, live or not.
         self.after_object = true;
+        self.after_unread_object = false;
         let settings = trace.params.and_then(|p| serde_json::to_value(p).ok());
         let (Some(mut image), Some(settings), false, true) = (image, settings, unread, matches!(drawn.kind, NodeKind::Group { clip: false, .. }))
         else {
@@ -282,7 +283,7 @@ impl Reader<'_> {
         if let Some(children) = group.children_mut() {
             // The drawn group holds the traced paths in a group of their own.
             if let [only] = children.as_slice()
-                && plain_group(only)
+                && plain_group(only, Knockout::Neutral)
                 && let Some(paths) = only.children().cloned()
             {
                 *children = paths;

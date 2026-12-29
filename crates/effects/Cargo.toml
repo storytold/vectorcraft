@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 craft-geom = { workspace = true }
+# Effect › Artistic › Cutout: the object traced into flat pieces.
+craft-cutout = { workspace = true }
 vectorcraft-three-d = { workspace = true }
 vectorcraft-doc = { workspace = true }
 craft-pathops = { workspace = true }

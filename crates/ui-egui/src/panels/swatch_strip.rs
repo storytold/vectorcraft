@@ -7,7 +7,8 @@
 //! A click on a chip, or Space or Enter on the focused chip, sets the fill (`paint.setFill`); a right-click, an
 //! Alt-click, Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action
 //! sets the stroke (`paint.setStroke`).
-//! Neither changes which of the Fill and Stroke proxies is active.
+//! Neither changes which of the Fill and Stroke proxies is active. While a color field of a panel is active
+//! ([`crate::color_fields`]), each of these gives the chip to that field instead, and the art keeps its paint.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,6 +33,7 @@ use vectorcraft_doc::Document;
 use super::color::indicator_color;
 use super::srgba;
 use crate::VectorcraftApp;
+use crate::color_fields::{self, AreaOf};
 use crate::panel_docking::PANEL_MIN_WIDTH;
 
 /// The panel's id, as `window.panel` takes it.
@@ -72,8 +74,12 @@ fn chips(app: &VectorcraftApp) -> Vec<Chip> {
     std::iter::once(none).chain(swatches).collect()
 }
 
-/// Sets the fill (`stroke`: the stroke) to the chip's paint, leaving the active proxy as it is.
+/// Sets the fill (`stroke`: the stroke) to the chip's paint, leaving the active proxy as it is. While a panel's color
+/// field is active, that field takes the paint instead.
 fn apply(app: &mut VectorcraftApp, chip: &Chip, stroke: bool) {
+    if color_fields::take_swatch(app, &chip.params) {
+        return;
+    }
     let mut params = chip.params.clone();
     params["focus"] = json!(false);
     app.run(if stroke { "paint.setStroke" } else { "paint.setFill" }, params).ok();
@@ -166,6 +172,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let StripDisplay { chips, keys } = display.as_ref();
+    color_fields::note_area(app, ui, AreaOf::SwatchStrip, ui.available_rect_before_wrap().intersect(ui.clip_rect()));
     let mut picked = None;
     // A secondary-button release in this frame: the chips' context requests then come from the pointer, which the
     // press tracking below handles, rather than from Shift+F10, the Menu key or a screen reader.

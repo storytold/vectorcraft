@@ -1020,6 +1020,38 @@ fn a_saved_library_reopens_and_its_brushes_join_another_document_in_one_step() {
 }
 
 #[test]
+fn a_brush_of_a_user_library_that_lost_settings_warns_when_it_is_added() {
+    let dir = folder("lost");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Lost.vectorcraft");
+    let mut s = kit();
+    let saved = run(&mut s, "brush.saveLibrary", json!({"names": ["Dotted Band"]}));
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let doc = vectorcraft_format::load(&bytes).unwrap();
+    let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&doc, false)).unwrap();
+    let brush = &mut file["document"]["unknown"][vectorcraft_brush::DOC_KEY][0];
+    assert_eq!(brush["type"], "art");
+    brush["art"]["mockup"] = json!({});
+    // A missing Hue Shift key makes the reader look at the art twice.
+    brush["colorization"] = json!({"method": "hueShift"});
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    s.brush_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "brush.libraries", json!({}));
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let notes = vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes();
+    let add = json!({"library": "user/Lost.vectorcraft", "name": "Dotted Band"});
+    let r = run(&mut s, "brush.addFromLibrary", add.clone());
+    assert_eq!((strs(&r["added"]), r["warning"].as_str()), (vec!["Dotted Band"], Some(notes[0].as_str())));
+    let r = run(&mut s, "brush.addFromLibrary", add);
+    assert_eq!((strs(&r["existing"]), r["warning"].as_str()), (vec!["Dotted Band"], None));
+    let r = run(&mut s, "brush.loadLibrary", json!({"path": path.to_string_lossy()}));
+    assert_eq!(r["library"], "user/Lost.vectorcraft");
+    assert_eq!(r["warnings"], json!(notes));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn library_brushes_bring_their_patterns_and_symbols_rename_clashes_and_apply() {
     let mut s = session();
     // The document has a pattern "Pinstripes" and a brush "Wave" of its own.

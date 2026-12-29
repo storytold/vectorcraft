@@ -485,7 +485,7 @@ pub(crate) fn revert_question_open(app: &VectorcraftApp) -> bool {
 }
 
 /// The message open now, if one is: its message and detail.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_message(app: &VectorcraftApp) -> Option<(String, String)> {
     // The host opens queued messages in `enqueue` order, so the one open is the oldest told.
     app.dialogs()?.with(|host| host.is_open::<Message>()).then(|| app.told.0.first().cloned()).flatten()

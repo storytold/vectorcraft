@@ -856,6 +856,21 @@ fn a_blended_mesh_in_overprinting_brush_art_keeps_its_cmyk_colors() {
     }
 }
 
+/// Overprinting brush art of one Multiply object with a gradient fill over a yellow one: the gradient
+/// covers the yellow in the object's isolated group, so it sets every process plate.
+#[test]
+fn a_gradient_over_another_fill_of_a_blended_object_in_overprinting_brush_art_covers_it() {
+    let mut art = square(0.0, 10.0, Paint::solid(YELLOW));
+    art.appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint(ramp(CYAN, TINT)))));
+    art.blend = BlendMode::Multiply;
+    let pdf = text(&export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap());
+    assert!(pdf.contains("/Multiply") && pdf.contains("/OP true/op true/OPM 1"), "{pdf}");
+    let grouped = |object: &str| ["/Subtype/Form", "/Itrue", "0010k", "scn"].iter().all(|part| object.contains(part));
+    assert!(pdf.replace(' ', "").split("endobj").any(grouped), "both fills are in one isolated group: {pdf}");
+    assert!(pdf.contains("/ShadingType 2") && pdf.contains("/ColorSpace/DeviceCMYK"), "{pdf}");
+    assert!(!pdf.contains(CYAN_ALONE), "{pdf}");
+}
+
 #[test]
 fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
