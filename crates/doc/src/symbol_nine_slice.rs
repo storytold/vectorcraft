@@ -634,12 +634,22 @@ impl NineSliceMap {
     /// is, or lies in, the clipping path of a container of that art, so that it is placed as it is
     /// with that art.
     pub(crate) fn place_part(&self, part: &Node, clips: bool, boxes: &SymbolBoxes) -> Node {
-        self.place_at(part, MaskScope::default(), boxes, Nesting { clips, ..Nesting::default() }, None)
+        self.place_nested(part, Nesting { clips, ..Nesting::default() }, boxes)
     }
 
     /// [`Self::most_placed_with`] for what [`Self::place_part`] makes.
     pub(crate) fn most_part(&self, part: &Node, clips: bool, boxes: &SymbolBoxes) -> u64 {
-        self.most_at(part, MaskScope::default(), boxes, Nesting { clips, ..Nesting::default() })
+        self.most_nested(part, Nesting { clips, ..Nesting::default() }, boxes)
+    }
+
+    /// [`Self::place_with`] for `part`, one object of symbol art that lies in that art as `at` says.
+    pub(crate) fn place_nested(&self, part: &Node, at: Nesting, boxes: &SymbolBoxes) -> Node {
+        self.place_at(part, MaskScope::default(), boxes, at, None)
+    }
+
+    /// [`Self::most_placed_with`] for what [`Self::place_nested`] makes.
+    pub(crate) fn most_nested(&self, part: &Node, at: Nesting, boxes: &SymbolBoxes) -> u64 {
+        self.most_at(part, MaskScope::default(), boxes, at)
     }
 
     /// The affine map that [`Self::place`] and [`Self::place_unclipped`] move object `n` by as one
@@ -863,6 +873,7 @@ impl NineSliceMap {
     /// The clip groups and clip paths take the angle of the cell map that places them. The group
     /// and each copy keep `n`'s box angle, turned by the map that places them.
     /// For geometric measurement, art with no box makes no cells when scaling does not rebuild it.
+    /// Cells are skipped when geometric work runs out, except when measuring drawn envelopes.
     ///
     /// The drop shadows, outer glows and blurs ([`PAINTED_EFFECTS`]) at the end of `n`'s own
     /// effects, after its last other visible effect, go on that group with its opacity, blending
@@ -890,9 +901,14 @@ impl NineSliceMap {
         let settled = self.geometric && !boxes.rebuilds_when_scaled(shown);
         let at_rest = settled.then(|| shown.geometric(Some(boxes))).flatten().map(|b| self.natural.transform_rect_bbox(b));
         let rows = (!settled || at_rest.is_some()).then_some(rows[0]..=rows[1]);
+        // Boxes that measure drawn envelopes take the work of a cell from another allowance.
+        let uses_geometric_work = self.geometric && !boxes.measures_drawn_envelopes();
         let mut cells = Vec::with_capacity(9);
-        for j in rows.into_iter().flatten() {
+        'rows: for j in rows.into_iter().flatten() {
             for i in cols[0]..=cols[1] {
+                if uses_geometric_work && boxes.geometric_work_limit_hit() {
+                    break 'rows;
+                }
                 // Level lines without strokes have a box without a height, which counts in a geometric box.
                 let part = |axis: &AxisMap, i, lo, hi| axis.part(i, lo, hi).or_else(|| (self.geometric && lo == hi).then_some((lo, hi)));
                 let (Some((x0, x1)), Some((y0, y1))) = (part(&self.x, i, v.x0, v.x1), part(&self.y, j, v.y0, v.y1)) else { continue };
@@ -902,7 +918,7 @@ impl NineSliceMap {
                 }
                 let area = Rect::new(x0, y0, x1, y1);
                 let area = if self.geometric { self.shape_area(shown, outer, boxes, local, at_rest, area) } else { Some(area) };
-                let Some(area) = area else { continue };
+                let Some(area) = area.filter(|_| !(uses_geometric_work && boxes.geometric_work_limit_hit())) else { continue };
                 let mut copy = transformed_in(outer, n, local * self.natural, self.keep_box_angle);
                 copy.set_clipping_path(false);
                 let mut area = shapes::rectangle(area);
@@ -936,16 +952,16 @@ impl NineSliceMap {
 }
 
 /// Where an object lies in the art [`NineSliceMap::place_at`] goes down through.
-#[derive(Clone, Copy, Default)]
-struct Nesting {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Nesting {
     /// How many containers and opacity masks are around it.
-    depth: u32,
+    pub(crate) depth: u32,
     /// Whether it is the clipping path of a clip group or clipping layer, or lies in one.
-    clips: bool,
+    pub(crate) clips: bool,
     /// Whether a group or layer around it paints its members along their shapes, or it lies in a
     /// clipping path: its clip groups without art then count in its box
     /// ([`crate::symbols::without_undrawn_members`]).
-    painted: bool,
+    pub(crate) painted: bool,
 }
 
 impl Nesting {
