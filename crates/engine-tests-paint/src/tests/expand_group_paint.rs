@@ -584,9 +584,11 @@ fn expand_keeps_unevenly_scaled_type_with_a_character_stroke() {
 }
 
 /// Under Extrude & Bevel, Expand keeps type whose own paint lies below and above its characters, as each side
-/// would become a path. Type with its paint on one side becomes one path.
+/// would become a path. Type with its paint on one side becomes one path, also where its fill and its stroke
+/// get a path each in a plain group.
 #[test]
 fn expand_keeps_type_with_paint_on_both_sides_of_its_characters_for_the_solids() {
+    let _adding = vectorcraft_engine_test_support::adding_fonts();
     let mut text = type_of_two_runs(100, Color::BLACK);
     let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
     for run in &mut t.runs {
@@ -599,17 +601,54 @@ fn expand_keeps_type_with_paint_on_both_sides_of_its_characters_for_the_solids()
     stays_for_the_faces(&mut s, "object.expand", params.clone(), "paint on both sides");
 
     text.appearance.set_contents_at(0);
-    let mut s = in_3d_group(text, "threeD.extrude");
-    let reply = run(&mut s, "object.expand", params);
+    // The contours of these two letters run opposite ways, so a fill and a stroke follow different paths.
+    let style = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::None, ..Default::default() };
+    let crossed = vectorcraft_text::test_fonts::crossed_type(craft_geom::Point::new(60.0, 100.0), true, style).unwrap();
+    let mut crossed = Node::new(NodeId(100), NodeKind::Text(Box::new(crossed)));
+    crossed.appearance = text.appearance.clone();
+    let plain = Node::group(NodeId(200), vec![Arc::new(crossed.clone())]);
+    for (what, mut s, expected) in [
+        ("one side", in_3d_group(text, "threeD.extrude"), 1),
+        ("crossed letters", in_3d_group(crossed, "threeD.extrude"), 1),
+        ("crossed letters in a plain group", holding(vec![plain], &[100]), 2),
+    ] {
+        let reply = run(&mut s, "object.expand", params.clone());
+        assert!(reply["warning"].is_null(), "{what}: {reply}");
+        let mut painted_paths = 0;
+        node(&s, NodeId(200)).walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Text(_)), "{what}: the type becomes outlines");
+            if n.id != NodeId(201) && n.path_data().is_some() && n.appearance.items.iter().any(vectorcraft_render::effects::paints) {
+                painted_paths += 1;
+            }
+        });
+        assert_eq!(painted_paths, expected, "{what}");
+    }
+}
+
+/// Object › Expand with Stroke on keeps the stroke of a compound shape with a fill in a group with Extrude &
+/// Bevel, and outlines it under Rotate. A path in the shape gives no solid of its own, so its stroke is
+/// outlined when the path is selected.
+#[test]
+fn expand_keeps_the_stroke_of_a_compound_shape_for_the_solids_and_not_that_of_its_member() {
+    let params = || json!({"object": false, "fill": false, "stroke": true});
+    let look = || Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::solid(Color::rgb8(255, 0, 0)), 6.0);
+    let mut member = Node::clone(&square(101, 60.0, 60.0));
+    member.appearance = look().into();
+    let mut shape = Node::group(NodeId(100), vec![Arc::new(member.clone()), square(102, 75.0, 75.0)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = look().into();
+    stays_for_the_faces(&mut in_3d_group(shape.clone(), "threeD.extrude"), "object.expand", params(), "a compound shape");
+
+    let mut s = in_3d_group(shape.clone(), "threeD.rotate");
+    run(&mut s, "object.expand", params());
+    assert!(!s.doc().unwrap().doc.any_node(Node::is_compound_shape), "Rotate: the shape becomes art");
+
+    let mut s = in_3d_group(shape, "threeD.extrude");
+    s.select(|_, sel| sel.set([NodeId(101)])).unwrap();
+    let reply = run(&mut s, "object.expand", params());
     assert!(reply["warning"].is_null(), "{reply}");
-    let mut painted_paths = 0;
-    node(&s, NodeId(200)).walk(&mut |n| {
-        assert!(!matches!(n.kind, NodeKind::Text(_)), "the type becomes outlines");
-        if n.id != NodeId(201) && n.path_data().is_some() && n.appearance.items.iter().any(vectorcraft_render::effects::paints) {
-            painted_paths += 1;
-        }
-    });
-    assert_eq!(painted_paths, 1, "paint on one side stays on one path");
+    assert!(s.doc().unwrap().doc.any_node(Node::is_compound_shape), "the shape stays");
+    assert!(s.doc().unwrap().doc.node(NodeId(101)).is_none_or(|made| *made != member), "the member's stroke is outlined");
 }
 
 /// Rotate draws a brushed stroke as a plain one. Object › Expand with Stroke on keeps that stroke, whose

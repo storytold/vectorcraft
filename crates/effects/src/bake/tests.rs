@@ -2111,16 +2111,16 @@ fn face_readers_include_hidden_members_of_a_group_inside_a_blend() {
 /// envelope that becomes art it becomes one object, as the faces have it.
 #[test]
 fn type_with_a_fill_and_a_stroke_is_a_face_reader_of_solids_outside_an_envelope() {
-    let mut text = type_node(800);
-    text.appearance = Appearance::default_art().into();
-    let d = doc_with(text.clone());
-    assert_eq!(face_readers_of(&d, &text, true), [800]);
-
     let mut blank = type_node(800);
     let NodeKind::Text(t) = &mut blank.kind else { panic!("type") };
     t.runs[0].style.fill = Paint::None;
     blank.appearance = Appearance::default_art().into();
-    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let d = doc_with(blank.clone());
+    assert_eq!(face_readers_of(&d, &blank, true), [800]);
+    assert!(face_readers_of(&d, &blank, false).is_empty(), "Rotate draws the fill and the stroke");
+
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path, corners: None, axes: None };
     let mut envelope = Node::new(
         NodeId(801),
         NodeKind::Envelope {

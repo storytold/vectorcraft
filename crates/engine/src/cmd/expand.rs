@@ -1317,8 +1317,9 @@ impl FillEffects {
 
     /// Does path `l` have more than one fill or stroke that paints, and a 3D effect around it that builds its
     /// solids from them together? The art of one of them, apart from the others, would get a solid of its own.
+    /// The fills and strokes of a path in a compound shape ([`only_shapes`]) give no solid.
     fn splits_solid(&mut self, d: &Document, l: &Node) -> bool {
-        let splits = vectorcraft_render::effects::paints_twice(d, l) && self.around.hold(d, l.id, true, || true);
+        let splits = !only_shapes(d, l) && self.around.hold(d, l.id, true, || vectorcraft_render::effects::paints_twice(d, l));
         self.faces_left |= splits;
         splits
     }

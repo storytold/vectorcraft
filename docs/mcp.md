@@ -12856,9 +12856,11 @@ because its expanded art would make other faces or an image, from which a 3D eff
 that would become a separate object for each of two or more fills and strokes, when the 3D effect is not Rotate or Rotate
 (Classic): the other 3D effects leave out the lower fills of a path (Revolve draws one fill or stroke of it) and draw the
 walls of its fill under its strokes, and separate objects each get a solid of their own. `object.expand` leaves the same
-objects, with everything in them, for the same reasons. In a group with such a 3D effect it also leaves type without effects
-whose outlines would have more than one fill or stroke, and the gradient fills, pattern fills and strokes of a path that
-paints with more than one fill or stroke. Expand the object with the 3D effect instead (VectorCraft's own rule).
+objects, with everything in them, for the same reasons. In a group with any 3D effect it also leaves the brushed strokes of a
+path, and type without effects whose outlines would have other fills or strokes than the faces draw. When the 3D effect is not
+Rotate or Rotate (Classic), it also leaves type with fills or strokes of its own both below and above its characters, and the
+gradient fills, pattern fills and strokes of a path that paints with more than one fill or stroke. Expand the
+object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
 `cap` (true solid, false hollow), `bevel` (`none`, `classic`, `rounded`, `cove`, `step`, `ogee`), `bevelWidth`
