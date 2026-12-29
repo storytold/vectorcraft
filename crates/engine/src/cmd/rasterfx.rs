@@ -2270,6 +2270,7 @@ fn inks_for(out: &mut Document, which: Which) {
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // The symbols and patterns of the placed files are among those of the mounted copy.
     let mounted = doc.with_placed_art();
+    report.source_ids.note(&mounted);
     let holds = doc.layers.iter().any(|n| holds_stage(n))
         || mounted.symbols.iter().any(|s| holds_stage(&s.art))
         || mounted.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)))
@@ -2311,9 +2312,10 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
     // SVG Tiny has no masks.
     let drawn = drawn_files(out, !matches!(report.which, Which::Pixel { filters: false, .. }));
     keys.retain(|key| drawn.contains(key));
+    report.source_ids.reserve_in(out);
     for key in keys {
         let Some(art) = out.placed_file_art(&key) else { continue };
-        if let Some(art) = report.prepare_placed_file(&key, out, &art, prepare) {
+        if let Some(art) = report.in_placed_file(&key, |report| prepare(&mut *out, &art, report)) {
             made.push((key, art));
         }
     }
@@ -2395,6 +2397,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         }
     }
 
+    report.source_ids.reserve_in(out);
     let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
     let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
     let symbols: Vec<Option<Arc<Node>>> =
@@ -3248,6 +3251,7 @@ mod tests {
         // The warnings of a PDF of one artboard: the file shows on the first.
         let warnings = |artboard: usize| {
             let mut report = super::FlattenReport::new(super::Which::All, &d);
+            report.source_ids.note(&mounted);
             assert!(super::placed_file_images(&mut mounted.clone(), &mut report, |_| true, prepare).is_empty());
             let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
             super::keep_written_reductions(&mut report, &d, &mounted, &opts).unwrap();

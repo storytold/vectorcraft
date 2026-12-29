@@ -2,7 +2,7 @@
 //! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, MaskId, Node, NodeId, NodeKind, OpacityMask};
@@ -10,6 +10,7 @@ use vectorcraft_render::DecodeFailures;
 
 use super::placed_rasters::PlacedRasters;
 use super::{BlendLosses, ShadowCache, Stored, Which};
+use crate::cmd::fonts::SharedArt;
 
 pub(super) struct FlattenReport {
     pub which: Which,
@@ -24,8 +25,8 @@ pub(super) struct FlattenReport {
     pub mask_definitions: BTreeSet<String>,
     /// The key of the placed file whose art is made into images, which has object ids of its own.
     file: Option<String>,
-    /// The object IDs present in the file art before this pass prepares it.
-    file_source_ids: BTreeSet<NodeId>,
+    /// Which ids are of the flattening's own pieces.
+    pub source_ids: SourceIds,
     /// Whether the images being made are those of staging, which later effects can draw.
     pub staging: bool,
     /// The symbol or pattern whose art is being looked at.
@@ -47,8 +48,6 @@ pub(super) struct FlattenReport {
     /// Staging leaves the effects, fills and strokes of groups and layers live: in the art of a symbol,
     /// for each instance to apply, and in an object at 0% opacity, which draws none of them.
     pub groups_live: bool,
-    /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
-    first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
     /// What baking may still make of the masks and tiles that the flattening bakes.
     pub art_left: vectorcraft_render::effects::ArtAllowance,
@@ -129,10 +128,93 @@ impl SvgPreviews {
 
 /// The images that the raster effects of one object lost.
 pub(super) struct ObjectLoss {
-    /// The key of the placed file that holds the object. `None` for an object of the document.
-    pub file: Option<String>,
+    /// The placed file, symbol or pattern that holds the object. `None` for an object in the layers.
+    pub art: Option<SharedArt>,
     pub id: NodeId,
+    /// Whether `id` is of a piece that the flattening made, and of no object.
+    pub piece: bool,
     pub images: DecodeFailures,
+}
+
+/// The ids of the objects in placed files, and in the symbols and patterns of those files, that the
+/// document has not given out. The pieces that the flattening makes (split appearance items, groups
+/// under shadows) have ids that the document gives out later, which can be the same numbers.
+#[derive(Default)]
+pub(super) struct SourceIds {
+    /// The first id that the document had not given out.
+    first_new: u64,
+    /// The ids from `first_new` on that the objects of each file, symbol and pattern have.
+    later: HashMap<SharedArt, Arc<HashSet<NodeId>>>,
+    /// The highest of them.
+    last: Option<NodeId>,
+    /// Those of the art being looked at.
+    current: Option<Arc<HashSet<NodeId>>>,
+}
+
+impl SourceIds {
+    fn new(first_new: u64) -> Self {
+        Self { first_new, ..Default::default() }
+    }
+
+    /// Note the ids in the art of the files mounted in `doc`, and in that of its symbols and patterns,
+    /// before the flattening changes any of it. Art without raster effects counts too, as expanding a
+    /// live object in it can bring some out.
+    pub fn note(&mut self, doc: &Document) {
+        let first_new = self.first_new;
+        let add = |art: &Node, ids: &mut HashSet<NodeId>| {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                if n.id.0 >= first_new {
+                    ids.insert(n.id);
+                }
+            });
+        };
+        let mut later: HashMap<SharedArt, HashSet<NodeId>> = HashMap::new();
+        let mut keep = |art: SharedArt, ids: HashSet<NodeId>| {
+            if !ids.is_empty() {
+                later.entry(art).or_default().extend(ids);
+            }
+        };
+        for symbol in &doc.symbols {
+            let mut ids = HashSet::new();
+            add(&symbol.art, &mut ids);
+            keep(SharedArt::Symbol(symbol.name.clone()), ids);
+        }
+        for pattern in &doc.patterns {
+            let mut ids = HashSet::new();
+            pattern.art.iter().for_each(|art| add(art, &mut ids));
+            keep(SharedArt::Pattern(pattern.name.clone()), ids);
+        }
+        let mut in_files = vec![];
+        let keys = doc.placed_files_where(|art| {
+            let mut ids = HashSet::new();
+            add(art, &mut ids);
+            in_files.push(ids);
+            true
+        });
+        for (key, ids) in keys.into_iter().zip(in_files) {
+            keep(SharedArt::File(key), ids);
+        }
+        self.last = later.values().flat_map(|ids| ids.iter()).max().copied();
+        self.later = later.into_iter().map(|(art, ids)| (art, Arc::new(ids))).collect();
+    }
+
+    /// Keep the pieces made in `doc` from here on off the noted ids.
+    pub fn reserve_in(&self, doc: &mut Document) {
+        if let Some(last) = self.last {
+            doc.reserve_ids(last.0.saturating_add(1));
+        }
+    }
+
+    /// Look at the ids of `art`. → Those looked at until now.
+    fn enter(&mut self, art: Option<&SharedArt>) -> Option<Arc<HashSet<NodeId>>> {
+        let ids = art.and_then(|art| self.later.get(art)).cloned();
+        std::mem::replace(&mut self.current, ids)
+    }
+
+    /// Whether `id`, in the art being looked at, is of a piece that the flattening made.
+    fn is_piece(&self, id: NodeId) -> bool {
+        id.0 >= self.first_new && !self.current.as_ref().is_some_and(|ids| ids.contains(&id))
+    }
 }
 
 /// The symbol or pattern that an image was made for.
@@ -187,7 +269,7 @@ impl FlattenReport {
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
             file: None,
-            file_source_ids: BTreeSet::new(),
+            source_ids: SourceIds::new(doc.peek_next_id()),
             staging: false,
             definition: None,
             instance: None,
@@ -198,7 +280,6 @@ impl FlattenReport {
             placed_rasters: Default::default(),
             placements_left: vectorcraft_doc::live::max_generated(),
             groups_live: false,
-            first_new_id: doc.peek_next_id(),
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
@@ -208,19 +289,21 @@ impl FlattenReport {
         }
     }
 
-    pub fn prepare_placed_file(&mut self, key: &str, doc: &mut Document, art: &Node, prepare: super::Prepare) -> Option<Node> {
+    /// Run `make` on the art of the placed file `key`, as [`Self::in_shared_art`] does.
+    pub fn in_placed_file<T>(&mut self, key: &str, make: impl FnOnce(&mut Self) -> T) -> T {
         self.file = Some(key.to_owned());
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-            self.file_source_ids.insert(n.id);
-        });
-        // Generated pieces need IDs distinct from the source objects of this file.
-        if let Some(id) = self.file_source_ids.last() {
-            doc.reserve_ids(id.0.saturating_add(1));
-        }
-        let made = self.in_shared_art(key, None, |report| prepare(doc, art, report));
+        let made = self.in_shared_art(key, None, make);
         self.file = None;
-        self.file_source_ids.clear();
         made
+    }
+
+    /// The placed file, symbol or pattern whose art is being looked at. `None` in the layers.
+    fn shared_art(&self) -> Option<SharedArt> {
+        if let Some(key) = &self.file {
+            return Some(SharedArt::File(key.clone()));
+        }
+        let (pattern, name) = &self.definition.as_ref()?.key;
+        Some(if *pattern { SharedArt::Pattern(name.clone()) } else { SharedArt::Symbol(name.clone()) })
     }
 
     /// Run `make` on the art of the symbol `name`, or the pattern `name` with `pattern`, as
@@ -237,6 +320,8 @@ impl FlattenReport {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
         let around = std::mem::replace(&mut self.definition, definition);
+        let art = self.shared_art();
+        let ids_around = self.source_ids.enter(art.as_ref());
         let made = if self.mask_definitions.contains(name) {
             let reductions = self.reductions.len();
             let made = self.in_mask(make);
@@ -245,6 +330,7 @@ impl FlattenReport {
         } else {
             make(self)
         };
+        self.source_ids.current = ids_around;
         self.definition = around;
         made
     }
@@ -416,7 +502,8 @@ impl FlattenReport {
     pub fn record_lost(&mut self, original: &Node, before: u64) {
         let images = DecodeFailures::since(before);
         if images.any() {
-            self.lost.push(ObjectLoss { file: self.file.clone(), id: original.id, images });
+            let (id, art) = (original.id, self.shared_art());
+            self.lost.push(ObjectLoss { art, id, piece: self.source_ids.is_piece(id), images });
         }
     }
 
@@ -430,7 +517,7 @@ impl FlattenReport {
     /// reduction on a piece with the id of `original` but no name takes its name. So do the symbol
     /// instances that the reductions note, when `original` is not in the art of one.
     pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
-        let generated = |id: NodeId| id.0 >= self.first_new_id && !self.file_source_ids.contains(&id);
+        let generated = |id: NodeId| self.source_ids.is_piece(id);
         if generated(original.id) {
             return;
         }
@@ -444,8 +531,8 @@ impl FlattenReport {
                 reduction.name.clone_from(&original.name);
             }
         }
-        for loss in self.lost.iter_mut().skip(lost).filter(|loss| generated(loss.id)) {
-            loss.id = original.id;
+        for loss in self.lost.iter_mut().skip(lost).filter(|loss| loss.piece) {
+            (loss.id, loss.piece) = (original.id, false);
         }
     }
 
@@ -653,6 +740,29 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&format!("object {}", original.id.0)), "{:?}", warnings);
+    }
+
+    /// The symbols of a placed file can hold objects with ids that the document has not given out. A
+    /// piece made of one gets an id that is on no object, and is reported under the object.
+    #[test]
+    fn a_piece_in_a_symbol_with_high_ids_is_reported_under_its_object() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let object = Node::group(NodeId(1000), vec![]);
+        let art = Arc::new(object.clone());
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+        let mut report = FlattenReport::new(Which::All, &doc);
+        report.source_ids.note(&doc);
+        report.source_ids.reserve_in(&mut doc);
+        let piece = Node::group(doc.alloc_id(), vec![]);
+        assert_eq!(piece.id, NodeId(1001));
+        report.in_definition(false, "Badge", |report| {
+            report.record(&doc, &piece, &image(36.0));
+            report.attribute_since((0, 0), &object);
+        });
+
+        let warnings = report.warnings();
+        assert!(matches!(&warnings[..], [w] if w.contains("object 1000:")), "{warnings:?}");
     }
 
     /// A piece can keep the id of the object it is made of without its name.
