@@ -294,9 +294,19 @@ impl Painted {
     /// a stroke, when these styles give them no other.
     fn keep_band_fill(&self, of: Drawing, slot: &mut SeriesPaint, inks: &mut FileInks) {
         self.keep_recorded_band_fill(of, slot, inks);
-        let stroke = slot.stroke.as_ref().filter(|paint| !paint.is_none());
-        let unfilled = of.parts.band && slot.fill.is_none() && slot.band_fill.is_none();
-        if unfilled && stroke.is_some_and(|stroke| !self.bands_take(stroke, inks)) {
+        if of.parts.band && Self::stroke_over_bands(slot).is_some_and(|stroke| !self.bands_take(stroke, inks)) {
+            Self::keep_default_band_fill(of, slot);
+        }
+    }
+
+    /// The paint of the stroke that colors the bands of `slot`: one with paint, in a slot that keeps no fill for them.
+    fn stroke_over_bands(slot: &SeriesPaint) -> Option<&Paint> {
+        slot.stroke.as_ref().filter(|paint| !paint.is_none() && slot.fill.is_none() && slot.band_fill.is_none())
+    }
+
+    /// Keep the default color as the fill of `slot` when a stroke would color its bands ([`Self::stroke_over_bands`]).
+    fn keep_default_band_fill(of: Drawing, slot: &mut SeriesPaint) {
+        if Self::stroke_over_bands(slot).is_some() {
             let mode = if of.cmyk.is_some() { ColorMode::Cmyk } else { ColorMode::Rgb };
             slot.fill = Some(Paint::solid(default_series_color(of.series, mode)));
         }
@@ -367,9 +377,9 @@ impl Painted {
                     marks.keep_stroke(slot, kind, None, inks);
                     slot.band_overprint = (slot.stroke_overprint != outline).then_some(outline);
                 }
-                if slot.fill.is_none() && slot.band_fill.is_none() {
-                    self.keep_band_fill(of, slot, inks);
-                } else if marks.fills
+                // Bands shown in the default color of a CMYK document's file leave the slot without a fill.
+                Self::keep_default_band_fill(of, slot);
+                if marks.fills
                     && (marks.fill_overprint == slot.fill_overprint || slot.fill.as_ref().is_some_and(Paint::is_none))
                     && slot.fill.as_ref().is_some_and(|band| !is_default(band))
                     && marks.fill_with(inks).is_some_and(|(mark, _)| is_default(&mark))

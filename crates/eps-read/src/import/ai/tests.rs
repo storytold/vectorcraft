@@ -31742,6 +31742,7 @@ fn filled_lines_take_the_paint_of_the_part_the_art_leaves_out() {
     let band = |color: &str, overprint: u8| format!("{color} k\n0 0 0 1 K\n0.25 w\n{overprint} R\n{}B\n", rect_path(110.0, 120.0, 150.0, 128.0));
     let marker = |color: &str| format!("{color} k\n{}f\n", rect_path(128.0, 122.0, 133.0, 127.0));
     let stroked_marker = format!("0 0 0 1 k\n1 0 0 0 K\n2 w\n{}B\n", rect_path(128.0, 122.0, 133.0, 127.0));
+    let red_bands_stroked_marks = whole("%_0 1 1 0 k\n", "0") + &marks("%_0 0 0 1 k\n%_1 0 0 0 K\n%_0 R\n%_3 w\n", "1");
     let stroke = |paint: &Paint, width: Option<f64>| SeriesPaint { stroke: Some(paint.clone()), stroke_width: width, ..SeriesPaint::default() };
     let filled = |paint: &Paint| SeriesPaint { fill: Some(paint.clone()), ..SeriesPaint::default() };
     let yellow_marks = marks("%_0 0 1 0 k\n", "0");
@@ -31765,7 +31766,21 @@ fn filled_lines_take_the_paint_of_the_part_the_art_leaves_out() {
             CMYK_MODEL,
             marks("%_0 1 1 0 K\n%_0 R\n%_3 w\n", "1"),
             band(&format!("{c} {m} {y} {k}"), 1),
-            SeriesPaint { fill: Some(default), band_overprint: Some(true), ..stroke(&red, Some(3.0)) },
+            SeriesPaint { fill: Some(default.clone()), band_overprint: Some(true), ..stroke(&red, Some(3.0)) },
+        ),
+        (
+            "default bands beside a recorded fill of the bands in a CMYK file",
+            CMYK_MODEL,
+            red_bands_stroked_marks.clone(),
+            band(&format!("{c} {m} {y} {k}"), 1),
+            SeriesPaint { fill: Some(default), band_overprint: Some(true), ..stroke(&cyan, Some(3.0)) },
+        ),
+        (
+            "default bands beside a recorded fill of the bands",
+            "",
+            red_bands_stroked_marks,
+            band("0 0 0 1", 1),
+            SeriesPaint { fill: Some(solid(0.0, 0.0, 0.0, 1.0)), band_overprint: Some(true), ..stroke(&cyan, Some(3.0)) },
         ),
         (
             "red bands beside a recorded stroke of default marks",

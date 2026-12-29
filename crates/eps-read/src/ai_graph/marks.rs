@@ -27,11 +27,11 @@ pub(crate) struct SeriesMarks<'a> {
     others: Vec<&'a Node>,
     band_fills: Vec<Paint>,
     fills: Vec<Paint>,
-    /// The strokes of the paths without a fill in a series drawn as lines, bands aside.
+    /// The strokes of the paths without a fill in a series drawn as lines, bands and hollow marks aside.
     lines: Vec<Option<Line>>,
     /// The strokes of the other paths, bands aside.
     marks: Vec<Option<Line>>,
-    /// A path without a fill in a series drawn as lines is a [`square`] mark, not a line.
+    /// A closed path without a fill in a series drawn as lines is a [`square`] mark, not a line.
     hollow: bool,
 }
 
@@ -75,22 +75,31 @@ impl<'a> SeriesMarks<'a> {
     /// [`band_outline`] says is a band when it is filled, or closed and no [`square`]. `None` when the graph wouldn't
     /// draw the path so again: a band with another outline or line style ([`drawn_line_style`]), an open path
     /// without a fill in a series that isn't drawn as lines, and with a graph design any mark but a [`flat`] column.
+    /// With filled lines a closed path without a fill is a line only when it is [`flat`], as one through points that are
+    /// all in one place is.
     pub(crate) fn add(&mut self, p: &'a Node, fill: Option<Paint>, outline: Option<Line>) -> Option<()> {
         let SeriesForm { line, bands, design } = self.form;
-        if bands && band_outline(outline.as_ref(), self.cmyk.is_some()) && (fill.is_some() || (closed(p) && !square(p))) {
+        let closed = closed(p);
+        let square = ((bands && fill.is_some()) || (line && closed && fill.is_none())) && square(p);
+        if bands && band_outline(outline.as_ref(), self.cmyk.is_some()) && (fill.is_some() || (closed && !square)) {
             drawn_line_style(p).then_some(())?;
             self.bands.push(p);
             self.band_fills.push(fill.unwrap_or(Paint::None));
             return Some(());
         }
         let mark = fill.is_some() || !line;
-        (line || fill.is_some() || closed(p)).then_some(())?;
-        if mark && if design { line || !flat(p) } else { bands && !square(p) } {
-            return None;
-        }
-        let strokes = if mark { &mut self.marks } else { &mut self.lines };
+        (line || fill.is_some() || closed).then_some(())?;
+        let redrawn = match (mark, design) {
+            (true, true) => !line && flat(p),
+            (true, false) => !bands || square,
+            (false, _) => !bands || !closed || square || flat(p),
+        };
+        redrawn.then_some(())?;
+        // An open line through four corners and back to the first is a `square` too.
+        let hollow = !mark && closed && square;
+        let strokes = if mark || hollow { &mut self.marks } else { &mut self.lines };
         strokes.push(outline);
-        self.hollow |= !mark && square(p);
+        self.hollow |= hollow;
         self.others.push(p);
         self.fills.extend(fill);
         Some(())
@@ -103,7 +112,7 @@ impl<'a> SeriesMarks<'a> {
 
     /// Whether the series has marks.
     pub(crate) fn has_marks(&self) -> bool {
-        self.hollow || !self.marks.is_empty()
+        !self.marks.is_empty()
     }
 
     /// Whether the series has paths without a fill beside its bands and marks.
@@ -204,7 +213,7 @@ pub(crate) fn keep_band_fill(slot: &mut SeriesPaint, (band, unit_box): (Paint, b
 mod tests {
     use super::*;
     use craft_geom::{PathData, shapes};
-    use kurbo::Point;
+    use kurbo::{BezPath, Point};
     use vectorcraft_color::Color;
     use vectorcraft_doc::{Appearance, ColorMode, FILLED_LINE_OUTLINE_WIDTH, FillLayer, NodeId, StrokeLayer, default_series_color};
 
@@ -310,6 +319,43 @@ mod tests {
             assert_eq!(painted(LINES, &[line(color.clone()), hollow(color.clone())]), kept(color.clone()), "beside a line: {color:?}");
             assert_eq!(painted(FILLED, &[band(None), hollow(color.clone())]), kept(color.clone()), "beside an unfilled band: {color:?}");
         }
+    }
+
+    /// An open line through the corners of a square and back to the first is a line, not a hollow mark.
+    #[test]
+    fn a_line_that_traces_a_square_is_a_line() {
+        let mut corners = BezPath::new();
+        corners.move_to((0.0, 0.0));
+        for p in [(90.0, 0.0), (90.0, 90.0), (0.0, 90.0), (0.0, 0.0)] {
+            corners.line_to(p);
+        }
+        let stroke = |color: Paint| {
+            let line = path(PathData::from_bezpath(&corners), None, Some((color, 1.0)));
+            painted(LINES, &[line, mark(Some(default()), None)]).map(|paint| paint.stroke)
+        };
+        assert_eq!(stroke(default()), Some(SeriesStroke::Default), "the default stroke");
+        assert_eq!(stroke(red()), Some(SeriesStroke::LinesAlone((red(), 1.0, None))), "a red stroke");
+    }
+
+    /// Marks without a fill or a stroke are kept so beside a line, which keeps its stroke.
+    #[test]
+    fn a_line_beside_marks_without_paint_keeps_its_stroke() {
+        let line = |width: f64| path(shapes::line(Point::ZERO, Point::new(50.0, 20.0)), None, Some((red(), width)));
+        let kept = DrawnPaint { fill: Some(Paint::None), band_fill: None, stroke: SeriesStroke::LinesAlone((red(), 1.0, None)) };
+        assert_eq!(painted(LINES, &[line(1.0), mark(None, None)]), Some(kept), "1 pt");
+        assert_eq!(painted(LINES, &[line(2.0), mark(None, None)]), None, "2 pt");
+    }
+
+    /// The graph outlines each band in the same thin black, so a band with another outline isn't drawn again, with a fill
+    /// or without one. A line through points that are all in one place is no band.
+    #[test]
+    fn bands_with_another_outline_are_not_drawn_again() {
+        let shape = |width: f64, height: f64| shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, height));
+        for fill in [None, Some(red())] {
+            assert_eq!(painted(FILLED, &[path(shape(90.0, 3.0), fill.clone(), Some((red(), 2.0)))]), None, "{fill:?}");
+        }
+        let in_place = path(shape(0.0, 0.0), None, Some((default(), 1.0)));
+        assert_eq!(painted(FILLED, &[in_place]).map(|paint| paint.stroke), Some(SeriesStroke::Default), "in one place");
     }
 
     /// The outline of the bands can overprint without the strokes of the marks, and gives the series its overprint when

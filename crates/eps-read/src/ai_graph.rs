@@ -1321,8 +1321,8 @@ fn outlines_band(paint: &Paint, width: f64, cmyk: bool) -> bool {
 }
 
 /// Whether path `p` is a square with sides along the page's axes, as a data point's default
-/// marker and a legend swatch are: four straight sides, closed, as wide as it is tall. In a series
-/// with filled lines, every other filled path is a band.
+/// marker and a legend swatch are: four straight sides, the last ending where the first starts, as wide as
+/// it is tall. An open path can be one too. In a series with filled lines, every other filled path is a band.
 pub(crate) fn square(p: &Node) -> bool {
     let NodeKind::Path { path, .. } = &p.kind else { return false };
     if path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() != 1 {
@@ -1938,8 +1938,10 @@ pub mod sample {
             .map(|(what, kind)| (what, repainted(spec(kind), &|_| stroked(&Paint::None)), hollow.clone()))
             .collect();
         let line = Appearance::basic(Paint::None, blue.clone(), 1.0);
-        let thin = SeriesPaint { fill: Some(red.clone()), stroke: Some(blue.clone()), ..SeriesPaint::default() };
-        cases.push(("a blue line beside red marks", repainted(spec(GraphKind::Line), &|l| if l { line.clone() } else { bare(&red) }), thin));
+        for (what, fill) in [("a blue line beside red marks", red.clone()), ("a blue line beside marks without paint", Paint::None)] {
+            let drawn = repainted(spec(GraphKind::Line), &|l| if l { line.clone() } else { bare(&fill) });
+            cases.push((what, drawn, SeriesPaint { fill: Some(fill), stroke: Some(blue.clone()), ..SeriesPaint::default() }));
+        }
         let overprinted = repainted(one(), &|line| {
             let mut ap = if line { band(&red) } else { stroked(&red) };
             if let Some(stroke) = ap.stroke_mut() {
