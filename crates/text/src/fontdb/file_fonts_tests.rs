@@ -15,6 +15,21 @@ fn family_blob(family: &str, width: f64) -> ImageBlob {
     ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap())
 }
 
+/// Inserted text keeps its retained face until the requested font changes.
+#[test]
+fn insertion_in_another_font_releases_the_retained_face() {
+    let db = FontDb::global();
+    let family = "Retained Insertion Fixture";
+    let blob = family_blob(family, 600.0);
+    let retained = db.keep_file_font(&blob).expect("the file font");
+    let style = CharStyle { font_family: family.into(), file_font_id: Some(retained.id()), ..Default::default() };
+    let same = crate::edit::with_insert_font(style.clone(), family.into(), "Regular".into());
+    assert_eq!(db.style_face(&same).unwrap().id(), retained.id());
+    let inserted = crate::edit::with_insert_font(style, crate::FALLBACK_FAMILY.into(), "Regular".into());
+    assert_eq!(inserted.file_font_id, None);
+    assert_eq!(db.style_face(&inserted).unwrap().family, crate::FALLBACK_FAMILY);
+}
+
 fn text(key: &str) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "x", CharStyle { font_family: FAMILY.into(), size: 20.0, ..Default::default() });
     t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: FAMILY.into(), style: "Regular".into(), key: key.into() }], "x")));

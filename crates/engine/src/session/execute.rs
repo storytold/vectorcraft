@@ -9,6 +9,7 @@ use super::{
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
 use crate::cmd::actionstudio::StrokeSelectionSnapshot;
+use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
@@ -207,7 +208,7 @@ impl Session {
         // installed before a plug-in command, its own commands included, and before a command that
         // may edit, as they would have been before the window showed; a step of a batch waits for
         // the plug-ins an earlier step started loading.
-        if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
+        if self.plugins_loading() && crate::waits_for_plugin_loads(id) && !only_finds(id, params) {
             self.finish_plugin_loads();
         }
         // Type laid out while the installed fonts were still being read is laid out in them, by the
@@ -375,13 +376,14 @@ impl Session {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
         // A clipboard import or a copy of Repeater geometry is a query that replaces what the end of a run sets too.
         let replaces_clipboard = crate::command_sets::query_replaces_clipboard(id);
-        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || replaces_clipboard) {
+        let waits = waits_for_tool_edit(id) && !only_finds(id, params);
+        if self.depth == 0 && self.script_running() && (waits || replaces_clipboard) {
             return Err(EngineError::Busy);
         }
         // A command-calling plug-in run blocks external document, selection and preference changes.
         // Its completion command can still apply the output.
-        let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
-        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects)) || replaces_clipboard;
+        let find_selects = find_selects(id, params);
+        let changes = (waits && !JOURNALED_READS.contains(&id)) || replaces_clipboard;
         if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
             return Err(EngineError::PluginBusy);
         }
@@ -392,15 +394,15 @@ impl Session {
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
         // applied before a command that may edit, select, save or give a document a new revision,
         // as the click came first. Queries that only read do not wait for it.
-        if self.depth == 0 && waits_for_tool_edit(id) {
+        if self.depth == 0 && waits {
             self.finish_tool_edit_later()?;
         }
         let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
-        // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
-        // journaled (`Session::journal_query`), so it is one too, and so is a font export that
-        // writes a file at `path`.
+        // own before the drag's ([`Session::outside_interaction`]). A find that selects
+        // ([`find_selects`]) is journaled (`Session::journal_query`), so it is one too, and so is a
+        // font export that writes a file at `path`.
         let writes_file = journaled_file_query(id, params);
         let outside = (spec.journal || find_selects || writes_file) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept

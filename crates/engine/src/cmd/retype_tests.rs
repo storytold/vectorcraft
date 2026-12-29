@@ -1558,6 +1558,26 @@ fn retype_does_not_mix_rows_inside_an_image_frame() {
     assert!(!truncated);
 }
 
+/// A framed page of more letters than are read keeps its rows from the top that fit.
+#[test]
+fn retype_reads_the_first_rows_of_a_crowded_page_in_a_frame() {
+    use kurbo::{Rect, Shape};
+
+    const IN_ROW: usize = 70;
+    let mut frame = Rect::new(0.0, 0.0, 1006.0, 1006.0).to_path(0.1);
+    frame.extend(Rect::new(3.0, 3.0, 1003.0, 1003.0).path_elements(0.1));
+    let boxes: Vec<Rect> = (0..60 * IN_ROW)
+        .map(|i| Rect::from_origin_size((10.0 + 12.0 * (i % IN_ROW) as f64, 10.0 + 15.0 * (i / IN_ROW) as f64), (8.0, 10.0)))
+        .collect();
+    let parts = std::iter::once(frame).chain(boxes.iter().map(|b| b.to_path(0.1))).collect();
+    let mut truncated = false;
+    let letters = super::image::letters_of(parts, |_| true, &mut truncated).unwrap();
+
+    let fits = super::image::MAX_PARTS / IN_ROW * IN_ROW;
+    assert_eq!(letters.iter().map(Shape::bounding_box).collect::<Vec<_>>(), boxes[..fits]);
+    assert!(truncated);
+}
+
 #[test]
 fn specks_inside_a_counter_do_not_hide_the_letter() {
     use kurbo::{Rect, Shape};

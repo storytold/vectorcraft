@@ -138,7 +138,7 @@ impl LinkedInks {
     /// mode (`cmyk`); `None` when it shows as it is.
     fn shown(&self, paint: &Paint, cmyk: bool) -> Option<Paint> {
         let Paint::Gradient(g) = paint else { return None };
-        if self.0.is_empty() || !g.gradient.links_two_inks() {
+        if self.0.is_empty() || !g.gradient.mixes_inks() {
             return None;
         }
         // Linked by the names in the document, where two names of the library can be one ink.
@@ -222,7 +222,7 @@ impl LibraryKind for SwatchLibraries {
     fn needs_thumb_context(item: &Self::Item) -> bool {
         match &item.paint {
             Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => g.gradient.links_two_inks(),
+            Paint::Gradient(g) => g.gradient.mixes_inks(),
             _ => false,
         }
     }
