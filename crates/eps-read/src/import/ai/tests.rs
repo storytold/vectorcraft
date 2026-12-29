@@ -12563,8 +12563,8 @@ fn clipping_paths_in_nested_groups_clip_the_clipping_group_around_them() {
 }
 
 /// Several clipping paths in one clipping group in a compound path are one part of it: the area that they all cover. Each
-/// fill stays where the paths before it cover it, with a warning when that is more than the area. One clipping group there is
-/// one part beside the others.
+/// fill stays where the paths before it cover it. A clipping compound path warns when a fill extends beyond the shared area.
+/// One clipping group there is one part beside the others.
 #[test]
 fn several_clipping_paths_of_a_group_in_a_compound_path_clip_as_the_area_they_share() {
     let wide = |ink: &str, x: f64| format!("{ink} Xa\n{}", clip_rect([x, 45.0, x + 30.0, 55.0], true).replace("W\nn\n", "W\nf\n"));
@@ -12587,11 +12587,22 @@ fn several_clipping_paths_of_a_group_in_a_compound_path_clip_as_the_area_they_sh
     let count = cases.len();
     for (i, (parts, clips, colors)) in cases.into_iter().enumerate() {
         let r = legacy_read(&format!("q\n*u\n{parts}*U\n{square}Q\n"));
-        assert_eq!(r.warnings.len(), usize::from(i + 1 < count), "{parts}: {:?}", r.warnings);
+        let warnings: Vec<_> = (i + 1 < count).then_some(read::GROUP_FILLS_CUT).into_iter().collect();
+        assert_eq!(r.warnings, warnings, "{parts}");
         let a = art(&r.doc);
         let (clip, clipped) = clip_and_art(&a[0]);
         assert_eq!(clips_at(clip, [10.0, 28.0, 33.0, 65.0]), clips, "{parts}");
         assert_eq!(clipped.iter().map(|n| text_or_fill(n)).collect::<Vec<_>>(), colors, "{parts}");
+    }
+    let r = legacy_read(&format!("*u\nq\n{green}{red}Q\n*U\n"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let a = art(&r.doc);
+    assert!(!a.is_empty());
+    for node in a {
+        node.walk(&mut |n| {
+            assert!(!n.is_clipping_path());
+            assert!(!matches!(n.kind, NodeKind::Group { clip: true, .. }));
+        });
     }
 }
 

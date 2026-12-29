@@ -561,29 +561,35 @@ impl<'a> Reader<'a> {
 
     /// Give each clipping group of [`Reader::clip_stacks`] in `n`, a member of a compound path that ends, itself or in plain
     /// groups, one clipping path in place of the several that clip one after another ([`Self::joined_stack`]). One where that
-    /// can't be stays as it is, with a warning.
-    fn join_clip_stacks(&mut self, n: &mut Node) {
+    /// can't be stays as it is, with a warning. Returns whether any fill reaches outside its stack's shared area.
+    fn join_clip_stacks(&mut self, n: &mut Node) -> bool {
         if self.clip_stacks.is_empty() {
-            return;
+            return false;
         }
         if self.clip_stacks.remove(&n.id) {
             match self.joined_stack(n) {
-                Some(children) => n.kind = NodeKind::Group { children, clip: true },
+                Some((children, reaches_out)) => {
+                    n.kind = NodeKind::Group { children, clip: true };
+                    return reaches_out;
+                }
                 None => self.warn(GROUP_CLIPS_NOT_JOINED),
             }
         } else if let NodeKind::Group { children, clip: false } = &mut n.kind {
+            let mut reaches_out = false;
             for c in children {
-                self.join_clip_stacks(Arc::make_mut(c));
+                reaches_out |= self.join_clip_stacks(Arc::make_mut(c));
             }
+            return reaches_out;
         }
+        false
     }
 
     /// The objects of `group`, a clipping group of several clipping paths alone that nest as [`Self::clip_first`] nests them:
     /// a clipping path of the area they all cover, which paints nothing, and the fill of each, cut to the paths before it. A
-    /// warning when a fill reaches out of that area, which clips it too. `None` for paint other than the clipping paths' fills,
+    /// flag indicates whether a fill reaches outside the shared area. `None` for paint other than the clipping paths' fills,
     /// for a fill past the first that isn't a solid color, for other effects and shapes than [`clip_outline`] takes, and past
     /// the limits of work and objects.
-    fn joined_stack(&mut self, group: &Node) -> Option<Vec<Arc<Node>>> {
+    fn joined_stack(&mut self, group: &Node) -> Option<(Vec<Arc<Node>>, bool)> {
         let (mut levels, mut inside) = (vec![], group.children());
         while let Some(children) = inside {
             let (path, rest) = children.split_first()?;
@@ -608,46 +614,68 @@ impl<'a> Reader<'a> {
             }
         }
         self.node_room.check(read).ok()?;
-        let (mut pairs_left, mut out, mut first) = (MAX_CLIP_PAIRS, vec![], None);
+        let mut pairs_left = MAX_CLIP_PAIRS;
         let mut boolean = |reader: &mut Self, op, a: &(PathData, FillRule), b: &(PathData, FillRule)| {
             let points = a.0.anchor_count().saturating_add(b.0.anchor_count());
             reader.spend_type_cut(points.saturating_mul(points)).then(|| clip_areas(op, a, b, &mut pairs_left)).flatten()
         };
         let mut area: Option<(PathData, FillRule)> = None;
-        for (path, fills) in levels {
+        let mut outlines = Vec::with_capacity(levels.len());
+        for (path, fills) in &levels {
             let outline = clip_outline(path)?;
-            let mut path = Node::clone(path);
-            let own = self.fill_apart(&mut path).ok()?;
-            for mut fill in fills.iter().map(|f| Node::clone(f)).chain(own) {
-                if let Some(around) = &area {
-                    let path = boolean(self, craft_pathops::BoolOp::Intersect, around, &clip_outline(&fill)?)?;
-                    if path.subpaths.is_empty() {
-                        continue;
-                    }
-                    fill.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+            let own = path.appearance.items.iter().any(is_fill).then(|| outline.clone());
+            let fills = fills.iter().map(|f| clip_outline(f)).chain(own.map(Some));
+            let clipped = fills.map(|fill| {
+                let fill = fill?;
+                match &area {
+                    Some(around) => Some((boolean(self, craft_pathops::BoolOp::Intersect, around, &fill)?, FillRule::NonZero)),
+                    None => Some(fill),
                 }
-                self.clip_fills.insert(fill.id);
-                out.push(Arc::new(fill));
-            }
+            });
+            outlines.push(clipped.collect::<Option<Vec<_>>>()?);
             area = Some(match &area {
                 Some(around) => (boolean(self, craft_pathops::BoolOp::Intersect, around, &outline)?, FillRule::NonZero),
                 None => outline,
             });
-            first.get_or_insert(path);
         }
-        let (area, mut clip) = (area?, first?);
-        // The compound path clips the fills with what is around it.
+        let area = area?;
         let is_cut = |path: PathData| {
             let mut bounds = path.subpaths.into_iter().filter_map(|subpath| PathData::new(vec![subpath]).bounds());
             bounds.any(|b| b.width() > 0.01 && b.height() > 0.01)
         };
-        let mut reaches_out = |fill: &Node| {
-            let rest = clip_outline(fill).and_then(|fill| boolean(self, craft_pathops::BoolOp::Difference, &fill, &area));
-            rest.is_none_or(is_cut)
-        };
-        if out.iter().any(|fill| reaches_out(fill)) {
-            self.warn(GROUP_FILLS_CUT);
+        let reaches_out = outlines
+            .iter()
+            .flatten()
+            .filter(|(path, _)| !path.subpaths.is_empty())
+            .any(|fill| boolean(self, craft_pathops::BoolOp::Difference, fill, &area).is_none_or(is_cut));
+        let children = self.joined_stack_children(levels, outlines, area)?;
+        Some((children, reaches_out))
+    }
+
+    /// Detach the fills and apply the computed outlines. The object budget covers every detached fill.
+    fn joined_stack_children(
+        &mut self,
+        levels: Vec<(&Arc<Node>, &[Arc<Node>])>,
+        outlines: Vec<Vec<(PathData, FillRule)>>,
+        area: (PathData, FillRule),
+    ) -> Option<Vec<Arc<Node>>> {
+        let (mut out, mut first) = (vec![], None);
+        for (i, ((path, fills), outlines)) in levels.into_iter().zip(outlines).enumerate() {
+            let mut path = Node::clone(path);
+            let own = self.fill_apart(&mut path).ok()?;
+            for (mut fill, (path, rule)) in fills.iter().map(|f| Node::clone(f)).chain(own).zip(outlines) {
+                if i > 0 {
+                    if path.subpaths.is_empty() {
+                        continue;
+                    }
+                    fill.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+                }
+                self.clip_fills.insert(fill.id);
+                out.push(Arc::new(fill));
+            }
+            first.get_or_insert(path);
         }
+        let mut clip = first?;
         let (path, rule) = area;
         clip.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
         out.insert(0, Arc::new(clip));
@@ -664,10 +692,14 @@ impl<'a> Reader<'a> {
         }
         let is_look = kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k));
         if !is_look {
+            let mut reaches_out = false;
             for k in kids.iter_mut() {
-                self.join_clip_stacks(k);
+                reaches_out |= self.join_clip_stacks(k);
             }
             (*kids, *clips) = self.with_grouped_clips(std::mem::take(kids), std::mem::take(clips));
+            if reaches_out && !clips.is_empty() {
+                self.warn(GROUP_FILLS_CUT);
+            }
         }
         is_look
     }
@@ -912,15 +944,52 @@ impl<'a> Reader<'a> {
             if plane.is_some() && others > 0 {
                 c.extras_mut().perspective = plane.clone();
             }
-            let passed = if beside_paths && types == 0 && others > 0 { &reshaping } else { &effects };
-            if passed.len() < effects.len() && effects.iter().any(|e| e.visible && !is_geometry(e)) {
-                self.warn(PATH_EFFECTS_LEFT_OUT);
-            }
+            let passed = self.effects_for_mixed_child(c, beside_paths, (types, others), &effects, &reshaping);
             self.pass_effects(passed, std::slice::from_mut(c));
             self.pass_effects_of_mixed(c, beside_paths || paths > 1);
         }
         if let Some(to) = n.children_mut() {
             *to = children.into_iter().map(Arc::new).collect();
+        }
+    }
+
+    /// Pass effects that leave geometry alone directly to the paths of a plain group when it shares all the effects.
+    fn effects_for_mixed_child<'b>(
+        &mut self,
+        child: &mut Node,
+        beside_paths: bool,
+        (types, others): (usize, usize),
+        effects: &'b [Effect],
+        reshaping: &'b [Effect],
+    ) -> &'b [Effect] {
+        if types > 0 || others == 0 || effects.len() == reshaping.len() {
+            return effects;
+        }
+        if beside_paths {
+            if effects.iter().any(|e| e.visible && !is_geometry(e)) {
+                self.warn(PATH_EFFECTS_LEFT_OUT);
+            }
+            return reshaping;
+        }
+        if matches!(child.kind, NodeKind::Group { clip: false, .. }) && only_paths(child) {
+            let local: Vec<_> = effects.iter().filter(|e| !is_geometry(e)).cloned().collect();
+            // The count for the group's immediate children includes one copy for this group.
+            if self.count_effect_copies(&local, others - 1) {
+                self.pass_effects_to_paths(child, &local);
+            }
+            return reshaping;
+        }
+        effects
+    }
+
+    /// Add effects to each path or compound path, through any plain groups.
+    fn pass_effects_to_paths(&mut self, n: &mut Node, effects: &[Effect]) {
+        if let NodeKind::Group { children, clip: false } = &mut n.kind {
+            for child in children {
+                self.pass_effects_to_paths(Arc::make_mut(child), effects);
+            }
+        } else {
+            self.pass_effects(effects, std::slice::from_mut(n));
         }
     }
 
@@ -5608,6 +5677,15 @@ fn members_drawn(n: &Node) -> (usize, usize) {
     }
 }
 
+/// Whether a node is a path, a compound path, or a plain group of these at any depth.
+fn only_paths(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Group { children, clip: false } => children.iter().all(|c| only_paths(c)),
+        _ => false,
+    }
+}
+
 /// Move `kids`, the members of a compound path that type doesn't clip with, to `paths`, and the type among them to `under`,
 /// or to `over` once `after_paths`: from the first path on that `gives_paint` holds for, the one whose paint the paths have.
 /// A plain group of type alone stays one. In place of one with other objects are its members, with its transparency and
@@ -7184,6 +7262,33 @@ mod tests {
         assert!(children[0].appearance.effects.is_empty());
         assert_eq!(children[1].appearance.effects.len(), 1);
         assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
+        // The shadow reaches both paths through plain groups, which keep the transform until they are ungrouped.
+        let mut compound = shifted.clone();
+        compound.appearance.effects.clear();
+        let paths = group_of(910, vec![path.clone(), group_of(911, vec![compound], false)], false);
+        let mut mixed = group(vec![paths, mask_type(908)]);
+        let mut shadow = shifted.appearance.effects[0].clone();
+        shadow.id = "stylize.dropShadow".into();
+        mixed.appearance.effects.push(shadow.clone());
+        let mut full = Reader::new(&[]);
+        full.nodes = MAX_NODES - 4;
+        let mut limited = mixed.clone();
+        full.pass_effects_of_mixed(&mut limited, false);
+        assert_eq!(full.nodes, MAX_NODES);
+        assert_eq!(full.warnings, [PATH_EFFECTS_LEFT_OUT]);
+        assert!(limited.children().unwrap()[0].children().unwrap()[0].appearance.effects.is_empty());
+        let mut reader = Reader::new(&[]);
+        reader.pass_effects_of_mixed(&mut mixed, false);
+        assert_eq!(reader.nodes, 5);
+        let paths = &mixed.children().unwrap()[0];
+        assert_eq!(paths.appearance.effects, shifted.appearance.effects);
+        let mut parts = vec![];
+        reader.ungroup_into(Node::clone(paths), &mut parts);
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            assert_eq!(part.appearance.effects.as_slice(), &[shadow.clone(), shifted.appearance.effects[0].clone()]);
+        }
+        assert!(reader.warnings.is_empty());
         // Past the limit of objects the effects are left out, with a warning.
         let mut reader = Reader::new(&[]);
         reader.nodes = usize::MAX;
@@ -7233,19 +7338,31 @@ mod tests {
             }
             n
         };
-        for stroked in [false, true] {
+        for (stroked, guide) in [(false, false), (true, false), (false, true)] {
             let mut reader = Reader::new(&[]);
-            let mut group = group_of(903, vec![clip(901, 0.0, stroked), group_of(904, vec![clip(902, 20.0, false)], true)], true);
+            let first = clip(901, 0.0, stroked);
+            let mut second = clip(902, 20.0, false);
+            if let NodeKind::Path { guide: is_guide, .. } = &mut second.kind {
+                *is_guide = guide;
+            }
+            reader.masked_looks.insert(first.id, first.clone());
+            let read = reader.nodes;
+            let mut group = group_of(903, vec![first.clone(), group_of(904, vec![second], true)], true);
             reader.clip_stacks.insert(group.id);
             let before = group.clone();
-            reader.join_clip_stacks(&mut group);
-            if stroked {
+            let reaches_out = reader.join_clip_stacks(&mut group);
+            if stroked || guide {
                 assert_eq!(group, before);
+                assert!(!reaches_out);
+                assert_eq!(reader.nodes, read);
+                assert!(reader.clip_fills.is_empty());
+                assert_eq!(reader.masked_looks.get(&first.id), Some(&first));
                 assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
                 continue;
             }
             // The first fill reaches out of the area.
-            assert_eq!(reader.warnings, [GROUP_FILLS_CUT]);
+            assert!(reaches_out);
+            assert!(reader.warnings.is_empty());
             let places: Vec<_> = group.children().unwrap().iter().map(|n| n.path_data().unwrap().bounds().unwrap()).collect();
             let sides: Vec<_> = places.iter().map(|b| (b.x0.round(), b.x1.round())).collect();
             assert_eq!(sides, [(20.0, 40.0), (0.0, 40.0), (20.0, 40.0)]);
@@ -7260,7 +7377,7 @@ mod tests {
         let mut group = Node::new(NodeId(903), NodeKind::Group { children, clip });
         reader.clip_stacks.insert(group.id);
         let before = group.clone();
-        reader.join_clip_stacks(&mut group);
+        assert!(!reader.join_clip_stacks(&mut group));
         assert_eq!(group, before);
         assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
     }
@@ -7272,15 +7389,21 @@ mod tests {
         let mut second = first.clone();
         second.id = NodeId(904);
         let stack = group_of(905, vec![first.clone(), group_of(906, vec![second], true)], true);
-        let mut reader = Reader::new(&[]);
-        let read = MAX_NODES - fill_weight(&first, &|_| 0);
-        reader.nodes = read;
-        reader.clip_stacks.insert(stack.id);
-        let mut group = stack.clone();
-        reader.join_clip_stacks(&mut group);
-        assert_eq!(group, stack);
-        assert_eq!(reader.nodes, read);
-        assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
+        let weight = fill_weight(&first, &|_| 0);
+        for (read, work) in [(MAX_NODES - weight, usize::MAX), (MAX_NODES - 2 * weight, 0)] {
+            let mut reader = Reader::new(&[]);
+            reader.nodes = read;
+            reader.type_cut_work = work;
+            reader.masked_looks.insert(first.id, first.clone());
+            reader.clip_stacks.insert(stack.id);
+            let mut group = stack.clone();
+            assert!(!reader.join_clip_stacks(&mut group));
+            assert_eq!(group, stack);
+            assert_eq!(reader.nodes, read);
+            assert!(reader.clip_fills.is_empty());
+            assert_eq!(reader.masked_looks.get(&first.id), Some(&first));
+            assert_eq!(reader.warnings, [GROUP_CLIPS_NOT_JOINED]);
+        }
     }
 
     #[test]
