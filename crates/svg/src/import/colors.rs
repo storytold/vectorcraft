@@ -1138,8 +1138,13 @@ impl Unread {
     /// The warning that names the colors; `None` when there are none.
     pub(super) fn warning(&self) -> Option<String> {
         let named = self.0.get(..NAMED).unwrap_or(&self.0).join(", ");
-        let more = if self.is_full() { " and others" } else { "" };
-        (!named.is_empty()).then(|| format!("colors that can't be read were left out: {named}{more}"))
+        if named.is_empty() {
+            None
+        } else if self.is_full() {
+            Some(format!("colors that can't be read were left out: {named} and others"))
+        } else {
+            Some(format!("colors that can't be read were left out: {named}"))
+        }
     }
 }
 
