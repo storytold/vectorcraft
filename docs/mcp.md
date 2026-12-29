@@ -20315,6 +20315,11 @@ Choices with no command there, such as `snapToSlices` and `snapMovedNearest`, ch
 reads the set in use, and returns `{angles}`; any other value or parameter is refused and changes nothing.
 In the desktop app, while Construction Guides is off, `invoke_menu` refuses a set with "turn on Construction Guides
 first" and leaves the preference unchanged. Empty params still read the set, and `run_command` can still read or set it.
+`view.smartGuides.rotationTickStep {angle?}` and `view.smartGuides.rotationShiftStep {angle?}` set `rotationTickStep` and
+`rotationShiftStep` to a number of degrees from 1 to 180, or with `{}` read the step in use, and return `{angle}`; any
+other value or parameter is refused and changes nothing. In the desktop app, `invoke_menu` of either one with empty
+params opens the dialog that asks for the step, and while `rotationAngleTicks` is off it refuses
+`view.smartGuides.rotationTickStep` with "turn on Angle Ticks While Rotating first"; `run_command` still reads or sets it.
 `view.smartGuides.preferences` opens Preferences at Smart Guides. Use `prefs.set` to set a preference to a given value.
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
@@ -20399,14 +20404,24 @@ first" and leaves the preference unchanged. Empty params still read the set, and
   pointer: measured lines labelled in the General unit. Off, Alt-hovering shows none.
 - `rotationAngleTicks` (Angle Ticks While Rotating, off by default): with Smart Guides on, a rotation drag (the
   bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, including on selected ruler
-  guides, and Free Transform) shows ticks every 5° around its pivot, measured from where the drag began, just
-  outside the circle through the pointer (at least 24 px out). A turn whose pointer comes within `snappingTolerance`
-  of that circle's point at a tick's angle takes the tick's angle, so a drag can land on 30° or any other multiple
-  of 5°, as a pie widget drag measures on its outline. With the Rotate tool, a pointer that Smart Guides, Snap to
-  Grid or Snap to Pixel already pulled keeps that place and shows no ticks. Shift still turns in 45° steps. Off, a
-  rotation drag shows no ticks and does not snap to them. A value other than `true` or `false` (a boolean or that
-  string) is refused. With the Selection tool, Cmd/Ctrl pressed during the drag turns the snapping off as it does
-  for a scale.
+  guides, and Free Transform) shows ticks every `rotationTickStep` degrees around its pivot, measured from where the
+  drag began, just outside the circle through the pointer (at least 24 px out). A turn whose pointer comes within
+  `snappingTolerance` of that circle's point at a tick's angle takes the tick's angle, so a drag can land on 30° or any
+  other multiple of 5° with the default step, as a pie widget drag measures on its outline. With the Rotate tool, a
+  pointer that Smart Guides, Snap to Grid or Snap to Pixel already pulled keeps that place and shows no ticks. Shift
+  still turns in the steps of `rotationShiftStep`. Off, a rotation drag shows no ticks and does not snap to them. A
+  value other than `true` or `false` (a boolean or that string) is refused. With the Selection tool, Cmd/Ctrl pressed
+  during the drag turns the snapping off as it does for a scale.
+- `rotationTickStep` (Angle Tick Step, 1–180°, 5 by default). This angle spaces the ticks of `rotationAngleTicks`
+  in both directions from where the drag began, up to half a turn. The gap opposite the start can be uneven.
+  For example, a 50° step places ticks at 0°, ±50°, ±100°, and ±150°. A turn between the last two ticks takes the
+  nearer one if it is within snapping tolerance. The ticks of a pie widget and of type on a path stay 5° apart.
+- `rotationShiftStep` (Shift Step While Rotating, 1–180°, 45 by default). With Shift held, the drags described under
+  `rotationAngleTicks` count steps in both directions from where the drag began, up to half a turn.
+  The Parametric Shape tool's rotation handle counts its Shift steps from upright. This preference applies with Smart
+  Guides on or off.
+  Both preferences refuse numbers outside their range. A number outside the range in a hand-edited preferences
+  file uses the default.
 - `rotationLevelGuides` (Level Guides While Rotating, off by default): with Smart Guides on, a rotation drag of art (the
   bounding box's rotate zone with the Selection tool or a shape tool, the Rotate tool, and Free Transform) snaps its
   turn to one that lines two of the turned anchors up horizontally or vertically, so a flat side, or two anchors on
@@ -20420,7 +20435,7 @@ first" and leaves the preference unchanged. Empty params still read the set, and
   `snappingTolerance` of where the level turn would put it, measured around the circle through the pointer (at least 24
   px out). At a level turn, a line in the Smart Guides color runs through each row that lies level (at most 8), 24 px
   past its end anchors, the first labeled "level" while `anchorPathLabels` is on. The level is checked before the angle
-  ticks of `rotationAngleTicks`. Shift still turns in 45° steps. With the Rotate tool, a pointer that Smart Guides, Snap
+  ticks of `rotationAngleTicks`. Shift still turns in the steps of `rotationShiftStep`. With the Rotate tool, a pointer that Smart Guides, Snap
   to Grid or Snap to Pixel already pulled keeps that place. With the Selection tool, Cmd/Ctrl pressed during the drag
   turns the snapping off.
   During a bounding-box rotation with the Selection tool or a rotation drag with the Rotate tool, holding the backquote
@@ -32225,7 +32240,7 @@ Tools:
   shape's proportions), its direction the rotation (Shift: 45° steps). While dragging, ↑/↓ change the kind's count or
   first value and ←/→ its second value or corner radius. A click selects a parametric shape and shows its handles:
   centre (move), the box's lower right corner (size; Shift keeps the proportions), a handle above the top (rotation;
-  Shift: 45° steps), a dot on the top edge (corner radius) and one of the kind's own (a star's or ring's inner radius, a
+  Shift: steps of `rotationShiftStep`), a dot on the top edge (corner radius) and one of the kind's own (a star's or ring's inner radius, a
   gear's tooth height, an arrow's head, a cross's bar, a heart's notch, a bubble's tail tip); each drag runs
   `addon.pathtools.shape.set`. A double-click on the canvas places a shape with the last settings. A new shape's
   center and the point dragged out from it snap as drawn points do. Options
