@@ -3158,12 +3158,19 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "that plug-in isn't disabled (see plugin.safeMode)"));
     }
     let mut changed = false;
-    for item in items {
+    for item in &items {
         changed |= safe_mode::set_enabled(item, enabled);
     }
     // Without a plug-in folder (a session confined to automation roots), or when the list there
     // can't take the change, the change stays in this process and goes with the next change that saves.
-    let saved = !changed || turn.as_ref().is_some_and(|turn| s.store_disabled_plugins_in(turn));
+    // A list that already had the choice is saved again too, since an earlier save may have failed.
+    // The saved list holds the changes of other windows: a plug-in turned off that it doesn't have
+    // (it is full, or another window turned the plug-in on) isn't saved.
+    let listed = || {
+        let disabled = safe_mode::disabled();
+        items.iter().all(|item| disabled.iter().any(|i| i.same(item)))
+    };
+    let saved = turn.as_ref().is_some_and(|turn| s.store_disabled_plugins_in(turn)) && (enabled || listed());
     Ok(json!({"changed": changed, "saved": saved, "disabled": safe_mode::disabled().iter().map(shown_item).collect::<Vec<_>>()}))
 }
 
@@ -3391,7 +3398,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Plug-in",
             [],
             None,
-            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again (the error then says why the key store can't be used and what to do); when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
+            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again (the error then says why the key store can't be used and what to do); when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed, or fails for the same reasons; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
             always,
             remove
         ),

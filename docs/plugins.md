@@ -1127,8 +1127,8 @@ the plug-in lists no permissions, and when its module is stored but isn't instal
 can't be used. Start or unlock the key store and run `plugin.remove` again. To keep the plug-in from loading at the next
 launch without a key store, run `plugin.setEnabled` with `"enabled": false`; it returns `"saved": true` when the choice
 is stored.
-`plugin.remove` of an id that isn't installed deletes the module stored for it that didn't load, such as one an
-earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
+While the key store can be reached, `plugin.remove` of an id that isn't installed deletes the module stored for it that
+didn't load, such as one an earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
 MAC does not protect against another program running as the same user, which can read the key from the key store or
 change VectorCraft itself.
 

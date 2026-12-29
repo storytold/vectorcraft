@@ -2148,8 +2148,9 @@ impl Session {
     /// doesn't grant it again. The generation is never read from the file; when it can't be raised,
     /// nothing is recorded. When the key store can't be reached ([`Trust::Unknown`], or
     /// a key can't be made or kept), the file is left as it is and nothing is recorded, and an entry
-    /// for `id` stays; a removal then reports a failure, also when the file doesn't name `id`. A
-    /// grants file that is too large, can't be read or doesn't hold a list is left as it is, with a
+    /// for `id` stays; a removal then reports a failure, also when the file doesn't name `id`. When
+    /// the key store fails only once the file is written, the new file stays and grants nothing
+    /// ([`put_grants`]). A grants file that is too large, can't be read or doesn't hold a list is left as it is, with a
     /// log record, and nothing is recorded; so is one whose new content would be larger than
     /// `MAX_GRANTS_FILE`. A removal still holds for a file that is too large or doesn't hold a list
     /// once the generation is raised ([`retire_signed_copies`]). The file is read and
@@ -3092,12 +3093,13 @@ fn put_grants(dir: &Path, entries: Vec<serde_json::Value>, signed: bool) -> Resu
             }
         };
     }
-    let key = grant_keys::signing_key().inspect_err(|e| log::warn!("not updating the stored plug-in grants {}: {e}", path.display()))?;
+    let not_updating = |e: &grant_keys::KeyStoreError| log::warn!("not updating the stored plug-in grants {}: {e}", path.display());
+    let key = grant_keys::signing_key().inspect_err(not_updating)?;
     // A file too large to keep is found before the raise, at the generation it would be written at
     // (three past the kept one, [`raise_generation`]) and a MAC of its length, so the file in place
-    // keeps its grants when nothing can be written. When the kept generation can't be read, the raise
-    // fails too.
-    let expected = grant_keys::current_generation(&folder).ok().and_then(|kept| kept.checked_add(3)).unwrap_or(u64::MAX);
+    // keeps its grants when nothing can be written.
+    let kept = grant_keys::current_generation(&folder).inspect_err(not_updating)?;
+    let expected = kept.checked_add(3).unwrap_or(u64::MAX);
     let mut file =
         SignedGrants { version: GRANTS_VERSION, generation: Some(expected), grants: entries, mac: Some("0".repeat(2 * grant_keys::KEY_LEN)) };
     if grants_bytes(serde_json::to_value(&file).ok()).is_none() {

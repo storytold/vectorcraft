@@ -3498,6 +3498,9 @@ impl crate::store::grant_keys::GrantKeyStore for UnreachableKeys {
     }
 }
 
+/// The error of [`SharedKeys`] while `file_generations_fail` is set.
+const GENERATION_NOT_KEPT: &str = "the key store can't keep it";
+
 /// A memory key store the test keeps a handle on. While `file_generations_fail` is set, it fails to
 /// keep the generation that the grants file in the folder is at, and keeps every other one.
 struct SharedKeys {
@@ -3528,7 +3531,7 @@ impl crate::store::grant_keys::GrantKeyStore for SharedKeys {
         if self.file_generations_fail.load(std::sync::atomic::Ordering::SeqCst)
             && std::fs::read(folder.join("grants.json")).ok().and_then(|bytes| generation_of(&bytes)) == Some(generation)
         {
-            return Err(crate::store::grant_keys::KeyStoreError("the key store can't keep it".into()));
+            return Err(crate::store::grant_keys::KeyStoreError(GENERATION_NOT_KEPT.into()));
         }
         crate::store::grant_keys::GrantKeyStore::set_generation(self.keys.as_ref(), folder, generation)
     }
@@ -3814,6 +3817,31 @@ fn a_removal_without_a_key_store_says_why_it_fails() {
     drop(unreachable);
     assert_eq!(s.execute("plugin.remove", &json!({"id": id})).ok(), Some(json!({"removed": id})));
     assert!(!module.exists());
+}
+
+/// A removal also says why it fails when the key store can be read and can't keep the generation of
+/// the grants file that still holds another plug-in's grant.
+#[test]
+fn a_removal_whose_generation_is_not_kept_says_why_it_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-store-remove-not-kept");
+    let keys = SharedKeys::new(&std::sync::Arc::default());
+    let fails = keys.file_generations_fail.clone();
+    let _keys = ThreadKeys::using(keys);
+    let ids = ["test.engine.permissions.removenotkept", "test.engine.permissions.removenotkeptother"];
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    for id in ids {
+        let data = vectorcraft_format::base64_encode(&asking(id, r#"["doc.read"]"#, &json!({"objects": []})));
+        run(&mut s, "plugin.install", json!({"dataBase64": data, "grant": ["doc.read"]}));
+    }
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = s.execute("plugin.remove", &json!({"id": ids[0]})).unwrap_err().to_string();
+    fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(refused, format!("{}: {GENERATION_NOT_KEPT}. {}", crate::store::GRANT_NOT_REMOVED, crate::store::START_KEY_STORE));
+    assert!(vectorcraft_plugins::registry::get(ids[0]).is_some(), "the plug-in stays installed");
+    for id in ids {
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
 }
 
 /// A stored plug-in that didn't load, because the grants file of an older version doesn't count, and

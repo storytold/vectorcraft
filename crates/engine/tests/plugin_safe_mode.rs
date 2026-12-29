@@ -84,7 +84,7 @@ fn a_disabled_plug_in_stays_installed_and_loads_again_once_enabled_at_the_next_l
     assert_eq!(r["disabled"][0]["id"], "test.sm.x");
     assert!(installed("test.sm.x"), "disabling waits for the next launch");
     let again = s.execute("plugin.setEnabled", &json!({"id": "test.sm.x", "enabled": false})).unwrap();
-    assert_eq!(again["changed"], false, "already disabled: nothing changes");
+    assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(true)), "already disabled: nothing changes");
 
     let mut s = launch(&dir);
     assert!(!installed("test.sm.x") && installed("test.sm.y"), "only the disabled one is skipped");
@@ -347,6 +347,8 @@ fn a_disabled_list_this_version_cannot_read_is_kept() {
         std::fs::write(&file, &kept).unwrap();
         let r = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
         assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)), "{id}");
+        let again = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
+        assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(false)), "{id}: still not saved");
         assert!(std::fs::read(&file).unwrap() == kept, "{id}: the file is kept");
     }
     std::fs::write(&file, b"{\"format\": \"vectorcraft-disab").unwrap();
@@ -369,6 +371,25 @@ fn a_disable_that_finds_the_saved_list_full_is_not_saved() {
     std::fs::write(dir.join(vectorcraft_engine::store::DISABLED_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
     let r = s.execute("plugin.setEnabled", &json!({"id": "test.sm.late", "enabled": false})).unwrap();
     assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)));
+    let again = s.execute("plugin.setEnabled", &json!({"id": "test.sm.late", "enabled": false})).unwrap();
+    assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(false)), "the full list still has no room");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another window turned a plug-in on again that this one had turned off: turning it off here once
+/// more reports that it isn't saved, and the next time saves it.
+#[test]
+fn a_disable_another_window_took_back_is_not_reported_as_saved() {
+    let _f = fresh();
+    let dir = tmp_dir("taken-back");
+    let mut s = launch(&dir);
+    let off = json!({"id": "test.sm.back", "enabled": false});
+    assert_eq!(s.execute("plugin.setEnabled", &off).unwrap()["saved"], true);
+    let empty = json!({"format": "vectorcraft-disabled-plugins", "version": 1, "items": []});
+    std::fs::write(dir.join(vectorcraft_engine::store::DISABLED_FILE), serde_json::to_vec(&empty).unwrap()).unwrap();
+    assert_eq!(s.execute("plugin.setEnabled", &off).unwrap()["saved"], false);
+    let r = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(true)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
