@@ -783,11 +783,11 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
         // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
-        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        // The group becomes a symbol's art, placed on the second artboard only.
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let art = doc.remove(NodeId(group)).unwrap();
         doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
-        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0));
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
         s
@@ -820,18 +820,15 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
                 ("pdf", "document.exportPdf", json!({"artboard": board, "thumbnails": false, "preserveEditing": false})),
                 ("print", "file.print", json!({"format": "pdf", "settings": {"artboards": "range", "range": (board + 1).to_string()}})),
             ];
-            // EPS export makes no image past the band limits for the scaled instance.
-            for (format, command, p) in exports.into_iter().filter(|(format, ..)| art == "group" || *format != "eps") {
+            for (format, command, p) in exports {
                 let out = s.execute(command, &p).unwrap();
                 found.push((art, format, board, warnings_with(&out, BAND_FALLBACK)));
             }
         }
     }
-    let formats = |art| if art == "group" { vec!["svg", "emf", "eps", "pdf", "print"] } else { vec!["svg", "emf", "pdf", "print"] };
-    let expected: Vec<_> = ["symbol", "group"]
-        .into_iter()
-        .flat_map(|art| [0, 1].into_iter().flat_map(move |board| formats(art).into_iter().map(move |f| (art, f, board, board))))
-        .collect();
+    let formats = ["svg", "emf", "eps", "pdf", "print"];
+    let expected: Vec<_> =
+        ["symbol", "group"].into_iter().flat_map(|art| [0, 1].into_iter().flat_map(move |board| formats.map(|f| (art, f, board, board)))).collect();
     assert_eq!(found, expected, "(art, format, artboard, band warnings)");
 
     // A non-printing sublayer of a printable layer that has a Transform effect of its own: the PDF
@@ -853,6 +850,40 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
         found.push((include, warnings_with(&s.execute("document.exportPdf", &p).unwrap(), BAND_FALLBACK)));
     }
     assert_eq!(found, [(false, 0), (true, 1)], "(includeNonPrinting, band warnings) under a layer with a Transform effect");
+}
+
+/// WMF and PICT write an image that crosses the 9-slice guides of a symbol whole, in the cell of its
+/// center, and EMF draws it stretched in the middle cell too. There it is past the band limits, so only
+/// EMF gives the Rasterize band warning. So it is beside an object on another artboard that is past
+/// them in every file.
+#[test]
+fn metafiles_report_a_rasterize_band_fallback_of_the_sliced_art_they_write() {
+    let raster = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    let mut s = session(1100.0, 80.0, 2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    // The image crosses the left guide, at 25, with its center left of it. The dot gives the art its width.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 10, "width": 40, "height": 1})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 99, "y": 20, "width": 1, "height": 1})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Panel", "nineSlice": true})).unwrap();
+    s.execute("object.scale", &json!({"sx": 3000, "sy": 100, "origin": [0, 0]})).unwrap();
+    s.execute("object.move", &json!({"dx": boards[0].x0 + 30.0, "dy": boards[0].y0 + 20.0})).unwrap();
+    let (x, y) = (boards[1].x0 + 30.0, boards[1].y1 - 10.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 1000, "height": 1})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster})).unwrap();
+    let found = ["emf", "wmf", "pict"].map(|format| {
+        let out = s.execute("document.export", &json!({"format": format, "artboard": 0})).unwrap();
+        (format, warnings_with(&out, BAND_FALLBACK))
+    });
+    assert_eq!(found, [("emf", 1), ("wmf", 0), ("pict", 0)], "(format, band warnings)");
+    let out = s.execute("document.export", &json!({"format": "wmf", "artboard": 1})).unwrap();
+    assert_eq!(warnings_with(&out, BAND_FALLBACK), 1, "the object on the other artboard");
 }
 
 /// The Rasterize band warnings of SVG, EMF, EPS, PDF and PDF print exports of artboard `board`.
@@ -1020,11 +1051,11 @@ fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_only_for
         // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
-        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        // The group becomes a symbol's art, placed on the second artboard only.
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let art = doc.remove(NodeId(group)).unwrap();
         doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
-        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0));
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
         s
