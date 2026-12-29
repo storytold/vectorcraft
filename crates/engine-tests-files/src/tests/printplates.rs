@@ -353,6 +353,137 @@ fn skip_blank_keeps_an_artboard_with_crop_marks_around_unpainted_art() {
     }
 }
 
+/// Crop Marks inside a symbol or repeat, and those on the copies that a Transform effect makes, print
+/// with Skip Blank Artboards where their lines are: an artboard with the lines prints, and one between
+/// the lines around larger art is blank. The marks around art in a scaled instance keep their size.
+#[test]
+fn skip_blank_counts_crop_marks_inside_an_object_where_their_lines_are() {
+    let (within, beyond) = (Rect::new(350.0, 50.0, 450.0, 150.0), Rect::new(250.0, -50.0, 550.0, 250.0));
+    let beside = Rect::new(285.0, 50.0, 297.0, 150.0);
+    // The marks end 27 pt from the art, at x = 287. Marks scaled by 3 would end at x = 341.
+    let short = Rect::new(200.0, 50.0, 260.0, 150.0);
+    for kind in ["symbol", "scaled symbol", "nested symbol", "repeat", "copies", "copies of a group"] {
+        for (area, pages) in [(within, 2), (beyond, 1), (beside, 2), (short, 1)] {
+            // The second copy of the repeat is on the artboard in these two.
+            if kind == "repeat" && (area == beside || area == short) {
+                continue;
+            }
+            let mut s = session();
+            if area == beside {
+                // The empty artboard is checked before the one the marks reach.
+                run(&mut s, "artboard.new", json!({"x": 2000, "y": 0, "width": 200, "height": 200}));
+            }
+            run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+            square(&mut s, 20.0, 100.0, black());
+            let copied = kind.starts_with("copies");
+            // Each symbol starts at the size that places it on the area after scaling. The copies
+            // start above the artboards, and the second copy is on the area.
+            let shape = match kind {
+                "scaled symbol" => Rect::new(area.x0 * 2.0, area.y0 * 2.0, area.x1 * 2.0, area.y1 * 2.0),
+                "nested symbol" => Rect::new(area.x0 / 3.0, area.y0 / 3.0, area.x1 / 3.0, area.y1 / 3.0),
+                _ if copied => Rect::new(area.x0, area.y0 - 1000.0, area.x1, area.y1 - 1000.0),
+                _ => area,
+            };
+            let made = json!({"x": shape.x0, "y": shape.y0, "width": shape.width(), "height": shape.height()});
+            let path = run(&mut s, "shape.rectangle", made)["id"].clone();
+            let marked = if kind == "copies of a group" { run(&mut s, "object.group", json!({"ids": [path]}))["id"].clone() } else { path.clone() };
+            let (path, marked) = (NodeId(path.as_u64().unwrap()), NodeId(marked.as_u64().unwrap()));
+            s.edit("Leave only the marks", |d, _| {
+                d.node_mut(path).unwrap().appearance.items.clear();
+                let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+                let effects = &mut d.node_mut(marked).unwrap().appearance.effects;
+                effects.push(effect("cropMarks", json!({})));
+                if copied {
+                    effects.push(effect("distort.transform", json!({"moveV": 1000, "copies": 1})));
+                }
+                Ok(())
+            })
+            .unwrap();
+            if kind.ends_with("symbol") {
+                let mut instance = run(&mut s, "symbol.new", json!({"name": "Marked", "ids": [marked.0]}))["id"].as_u64().unwrap();
+                if kind == "nested symbol" {
+                    instance = run(&mut s, "symbol.new", json!({"name": "Nested", "ids": [instance]}))["id"].as_u64().unwrap();
+                }
+                let scale = match kind {
+                    "scaled symbol" => 0.5,
+                    "nested symbol" => 3.0,
+                    _ => 1.0,
+                };
+                s.edit("Scale the instance", |d, _| {
+                    let NodeKind::SymbolInstance { xf, .. } = &mut d.node_mut(NodeId(instance)).unwrap().kind else {
+                        panic!("the instance of the symbol")
+                    };
+                    *xf = Affine::scale(scale) * *xf;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            if kind == "repeat" {
+                run(&mut s, "object.repeat.grid", json!({"ids": [marked.0], "rows": 1, "cols": 2, "hSpacing": 100}));
+            }
+            let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+            assert_eq!(v["pages"].as_u64(), Some(pages), "{kind} at {area:?}");
+        }
+    }
+}
+
+#[test]
+fn skip_blank_keeps_pages_reached_only_by_rotated_symbol_crop_marks() {
+    let mut s = session();
+    square(&mut s, 20.0, 100.0, black());
+    // A 20 pt square rotated 45 degrees about its corner at (345, 100) spans
+    // x = 345 ± 20/√2 (about 330.86 to 359.14) and y = 100 to 100 + 40/√2
+    // (about 128.28). The marks are upright around that box: the horizontal
+    // ones at its bottom edge run 9 to 27 pt out from its sides, x = 303.86
+    // to 321.86 and 368.14 to 386.14 at y = 128.28.
+    // Both pages meet these lines and lie outside the square's box.
+    run(&mut s, "artboard.new", json!({"x": 365, "y": 119, "width": 15, "height": 16}));
+    run(&mut s, "artboard.new", json!({"x": 310, "y": 119, "width": 15, "height": 16}));
+    s.edit("Place a rotated symbol with Crop Marks", |d, _| {
+        let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let marks = vectorcraft_doc::Effect { id: "cropMarks".into(), params: json!({}), visible: true };
+        let look = vectorcraft_doc::Appearance { items: vec![], effects: vec![marks], ..Default::default() };
+        let art = std::sync::Arc::new(Node::path(d.alloc_id(), shape, look));
+        let symbol = String::from("Marked");
+        d.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art, dynamic: false });
+        let xf = Affine::translate((345.0, 100.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf });
+        let layer = std::sync::Arc::make_mut(&mut d.layers[0]);
+        layer.children_mut().unwrap().push(std::sync::Arc::new(instance));
+        Ok(())
+    })
+    .unwrap();
+    let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+    assert_eq!(v["pages"].as_u64(), Some(3));
+}
+
+#[test]
+fn skip_blank_counts_a_flood_between_marked_copies() {
+    for flood in [false, true] {
+        let mut s = session();
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        square(&mut s, 20.0, 100.0, black());
+        let path = square(&mut s, 240.0, 20.0, black());
+        let group = run(&mut s, "object.group", json!({"ids": [path]}))["id"].as_u64().unwrap();
+        s.edit("Set the effects of the group", |d, _| {
+            let effects = &mut d.node_mut(NodeId(group)).unwrap().appearance.effects;
+            let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            effects.push(effect("cropMarks", json!({})));
+            effects.push(effect("distort.transform", json!({"moveH": 320, "moveV": -200, "copies": 1})));
+            if flood {
+                let xml = r#"<filter id="f" filterUnits="userSpaceOnUse" x="220" y="20" width="400" height="280">
+                    <feFlood x="220" y="20" width="400" height="280"/>
+                </filter>"#;
+                effects.push(effect("svg.filter", json!({"xml": xml})));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let v = run(&mut s, "print.preview", json!({"format": "pdf", "settings": {"skipBlank": true}}));
+        assert_eq!(v["pages"].as_u64(), Some(if flood { 2 } else { 1 }), "flood: {flood}");
+    }
+}
+
 /// The art of a placed document takes each plate's ink where it is flattened, and loses its
 /// overprints with a preset that doesn't preserve them.
 #[test]
