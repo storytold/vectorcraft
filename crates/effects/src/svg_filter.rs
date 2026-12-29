@@ -1306,9 +1306,10 @@ fn region_attributes(region: Rect) -> Option<Attributes> {
     Some(std::iter::once(units).chain(sides.map(|(k, v)| (k, v.to_string()))).collect())
 }
 
-/// Filter `xml` (a rebuilt one, [`rebuilt`]) with `region`, in user units, as its region; `None`
-/// when `region` isn't finite.
-fn with_user_region(xml: &str, region: Rect) -> Option<String> {
+/// Filter `xml`, whose element is written without a namespace prefix (a rebuilt one, [`rebuilt`], is), with
+/// `region`, in user units, as its region. `None` when `region` isn't finite or `xml` isn't one filter element.
+/// It doesn't check that the filter can be drawn ([`check`]).
+pub fn with_user_region(xml: &str, region: Rect) -> Option<String> {
     let (wrapped, head) = wrap(xml);
     let doc = roxmltree::Document::parse(&wrapped).ok()?;
     let mut edits = vec![];

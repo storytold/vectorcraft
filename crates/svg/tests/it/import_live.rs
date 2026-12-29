@@ -676,13 +676,13 @@ fn boosted_silhouettes_and_dilated_shadows_stay_filters() {
         assert!(w.is_empty(), "{w:?}");
         assert!(matches!(effects(&d).as_slice(), [e] if e.id == id), "{first} {movement} {gain}");
         if id == "svg.filter" {
-            let (d, w) = open(&body.replace("url(#s)", "blur(2px) url(#s)"));
+            // An SVG image can't keep the filter.
+            let (d, w) = open(&as_image(&svg(&body)));
             assert!(matches!(w.as_slice(), [w] if w.contains("approximated")), "{w:?}");
-            let fx = effects(&d);
-            // The blur leaves soft edges: an Outer Glow would follow a solid silhouette of them.
+            let fx: Vec<Effect> = art(&d).iter().flat_map(|n| n.appearance.effects.clone()).collect();
             let expected = if movement.is_empty() && input == "solid" { "stylize.outerGlow" } else { "stylize.dropShadow" };
-            assert!(matches!(fx.as_slice(), [blur, paint] if blur.id == "blur.gaussian" && paint.id == expected), "{fx:?}");
-            assert_eq!(fx[1].params["opacity"], json!(100.0), "{fx:?}");
+            assert!(matches!(fx.as_slice(), [paint] if paint.id == expected), "{fx:?}");
+            assert_eq!(fx[0].params["opacity"], json!(100.0), "{fx:?}");
         }
     }
     // Without a blur the raw silhouette of translucent art still has fractional alpha, and a solid one has none.
@@ -1874,8 +1874,9 @@ fn exported_inner_glows_follow_the_shape_of_translucent_fill() {
     }
 }
 
-/// An Inner Glow filter as earlier versions wrote it, and as it is written after a blur. With a second
-/// clip, which fades the soft edges of the glow once more, it stays the SVG filter it is.
+/// An Inner Glow filter as earlier versions wrote it, and as it is written over opaque art. With a second
+/// clip, which fades the soft edges of the glow once more, it stays the SVG filter it is. So does one
+/// over translucent art, where the canvas's glow follows the outline.
 #[test]
 fn an_older_exports_inner_glow_filter_reopens_live() {
     let written = r##"<defs><filter id="f" color-interpolation-filters="sRGB"><feComponentTransfer in="SourceAlpha"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer><feGaussianBlur stdDeviation="3" result="glow"/><feFlood flood-color="#ffff00" flood-opacity="0.6"/><feComposite in2="glow" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="paint"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge></filter></defs><rect x="50" y="30" width="60" height="60" fill="#08f" fill-opacity="0.4" filter="url(#f)"/>"##;
@@ -1887,11 +1888,239 @@ fn an_older_exports_inner_glow_filter_reopens_live() {
         r#"<feMorphology in="SourceAlpha" operator="dilate" radius="0.25"/><feComponentTransfer>"#,
     );
     assert_ne!(grown, written);
-    for (body, id) in [(written, "stylize.innerGlow"), (&twice, "svg.filter"), (&grown, "svg.filter")] {
-        let (d, warnings) = open(body);
+    let opaque = |body: &str| body.replace(r#" fill-opacity="0.4""#, "");
+    assert_ne!(opaque(written), written);
+    for (body, id) in
+        [(opaque(written), "stylize.innerGlow"), (opaque(&twice), "svg.filter"), (opaque(&grown), "svg.filter"), (written.to_string(), "svg.filter")]
+    {
+        let (d, warnings) = open(&body);
         assert!(warnings.is_empty(), "{warnings:?}");
-        let read: Vec<_> = art(&d).iter().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
-        assert_eq!(read, [id], "{body}");
+        assert_eq!(effect_ids(&d), [id], "{body}");
+    }
+    // An SVG image can't keep the filter.
+    let (d, warnings) = open(&as_image(&svg(written)));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated")), "{warnings:?}");
+    assert_eq!(effect_ids(&d), ["stylize.innerGlow"]);
+}
+
+/// An Inner Glow from the edge that follows the alpha of the art, made solid first when `solid`, and a
+/// Feather that follows the raw alpha.
+fn inside_effects() -> [(&'static str, String); 3] {
+    let glow = |solid: &str, alpha: &str| {
+        format!(
+            r##"<filter id="f" color-interpolation-filters="sRGB">{solid}<feComponentTransfer in="{alpha}"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer><feGaussianBlur stdDeviation="4" result="glow"/><feFlood flood-color="#ffff00"/><feComposite in2="glow" operator="in"/><feComposite in2="{alpha}" operator="in" result="paint"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge></filter>"##
+        )
+    };
+    let solid = r#"<feComponentTransfer in="SourceAlpha" result="solid"><feFuncA type="linear" slope="255"/></feComponentTransfer>"#;
+    let feather = r#"<filter id="f" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="4" result="soft"/><feComposite in="SourceGraphic" in2="soft" operator="in"/><feComposite in2="SourceAlpha" operator="in"/></filter>"#;
+    [("raw glow", glow("", "SourceAlpha")), ("solid glow", glow(solid, "solid")), ("raw feather", feather.to_string())]
+}
+
+/// On the canvas an Inner Glow and a Feather follow the outline of art, whatever its opacity, so a filter that
+/// follows the raw alpha of a translucent fill stays a filter and draws as in the file.
+#[test]
+fn effects_inside_a_translucent_fill_draw_as_in_the_file() {
+    for ((what, filter), ids) in inside_effects().iter().zip([
+        ["stylize.innerGlow", "svg.filter"],
+        ["stylize.innerGlow", "stylize.innerGlow"],
+        ["stylize.feather", "svg.filter"],
+    ]) {
+        for (opacity, id) in [1.0, 0.5].into_iter().zip(ids) {
+            let source = svg(&format!(
+                r##"<defs>{filter}</defs><rect x="50" y="20" width="80" height="80" fill="#0000ff" fill-opacity="{opacity}" filter="url(#f)"/>"##
+            ));
+            let (d, warnings) = import_with_report(&source).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(effect_ids(&d), [id], "{what}, fill {opacity}");
+            let (canvas, reference) = (render_artboard(&d), resvg_render(&source, 200, 120));
+            // The middle, which a glow from the edge of the outline and its Feather leave as it is.
+            let (got, want) = (canvas.over_white(90, 60), reference.over_white(90, 60));
+            assert!(largest_difference(got, want) <= 16, "{what}, fill {opacity}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+/// Raw Inner Glow follows image alpha. Feather follows the painted edge. A gray mask can fade
+/// the art even when the image in the mask is opaque.
+#[test]
+fn effects_inside_other_art_open_live_where_the_canvas_draws_them() {
+    use image::ImageEncoder as _;
+
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[0, 136, 255, 128].repeat(60 * 60), 60, 60, image::ExtendedColorType::Rgba8).unwrap();
+    let png = format!(r#"<image x="50" y="30" width="60" height="60" href="data:image/png;base64,{}"/>"#, vectorcraft_svg::base64_encode(&png));
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(&[128; 60 * 60], 60, 60, image::ExtendedColorType::L8).unwrap();
+    let jpeg = format!(r#"<image x="50" y="30" width="60" height="60" href="data:image/jpeg;base64,{}"/>"#, vectorcraft_svg::base64_encode(&jpeg));
+    let rect = r#"<rect x="50" y="30" width="60" height="60"/>"#;
+    let faint = r#"<rect x="50" y="30" width="60" height="60" fill-opacity="0.5"/>"#;
+    let shadow = r#"<filter id="own"><feDropShadow dx="4" dy="4" stdDeviation="2"/></filter>"#;
+    let mask = |art: &str| {
+        format!(
+            r#"<mask id="m" mask-type="luminance" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><rect width="200" height="120" fill="white"/>{art}</mask><g mask="url(#m)">{rect}</g>"#
+        )
+    };
+    let circle = |paint: &str| format!(r#"<circle cx="80" cy="60" r="20" fill="{paint}"/>"#);
+    let pattern = |opacity: f32| {
+        format!(
+            r#"<pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill-opacity="{opacity}"/></pattern><rect x="50" y="30" width="60" height="60" fill="url(#p)"/>"#
+        )
+    };
+    for (what, body, live) in [
+        ("a raster image", png.clone(), [true, false, false]),
+        ("a raster image in a faint group", format!(r#"<g opacity="0.5">{png}</g>"#), [false, true, false]),
+        ("a raster image in a group", format!("{png}{rect}"), [true, true, false]),
+        ("a member with a shadow", format!(r#"{shadow}{faint}<g filter="url(#own)">{rect}</g>"#), [true, true, true]),
+        ("an opaque pattern", pattern(1.0), [true; 3]),
+        ("a faint pattern", pattern(0.5), [false, true, false]),
+        ("a black and white mask", mask(&circle("black")), [true; 3]),
+        ("a gray mask", mask(&circle("gray")), [false, true, false]),
+        (
+            "a blurred gray mask",
+            format!(
+                r#"<filter id="b"><feGaussianBlur stdDeviation="2"/></filter>{}"#,
+                mask(r#"<circle cx="80" cy="60" r="20" fill="gray" filter="url(#b)"/>"#)
+            ),
+            [false, true, false],
+        ),
+        ("a JPEG in a luminance mask", mask(&jpeg), [false, true, false]),
+        ("a faint member", format!(r#"{rect}<g opacity="0.5">{rect}</g>"#), [false, true, false]),
+        ("a clear member", format!(r#"{rect}<g opacity="0">{rect}</g>"#), [true; 3]),
+        ("a faint member in an SVG image", format!("{rect}{}", as_image(&svg(faint))), [false, true, false]),
+    ] {
+        for ((effect, filter), live) in inside_effects().into_iter().zip(live) {
+            let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><g filter="url(#f)">{body}</g>"#));
+            assert!(warnings.is_empty(), "{what}, {effect}: {warnings:?}");
+            let kept = effect_ids(&d).iter().any(|id| id == "svg.filter");
+            assert_eq!(kept, !live, "{what}, {effect}: {:?}", effect_ids(&d));
+        }
+    }
+    let [_, (_, solid), _] = inside_effects();
+    for (gain, id) in
+        [("NaN", "svg.filter"), ("1e100", "svg.filter"), ("2", "svg.filter"), ("255.000001", "svg.filter"), ("255", "stylize.innerGlow")]
+    {
+        let filter = solid.replacen("<filter ", &format!(r#"<filter data-vc-glow-gain="{gain}" "#), 1);
+        let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><g filter="url(#f)">{png}</g>"#));
+        assert!(warnings.is_empty(), "{gain}: {warnings:?}");
+        assert_eq!(effect_ids(&d), [id], "{gain}");
+    }
+}
+
+/// After a blur, Inner Glow follows the painted alpha and Feather follows the painted edge.
+#[test]
+fn an_inner_glow_after_a_blur_opens_live_only_with_the_raw_alpha() {
+    let [(_, raw), (_, solid), (_, feather)] = inside_effects();
+    for (filter, expected) in
+        [(raw, ["blur.gaussian", "stylize.innerGlow"]), (solid, ["svg.filter", "svg.filter"]), (feather, ["svg.filter", "svg.filter"])]
+    {
+        let (d, warnings) = open(&format!(
+            r#"<defs><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><feGaussianBlur stdDeviation="3"/></filter>{filter}</defs>
+            <rect x="50" y="30" width="60" height="60" fill-opacity="0.5" filter="url(#b) url(#f)"/>"#
+        ));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(effect_ids(&d), expected, "{filter}");
+    }
+}
+
+/// A list can mix CSS functions with `url()` filters (<https://www.w3.org/TR/filter-effects-1/#FilterProperty>).
+/// Where a `<filter>` has no live effect, it is kept and the functions around it are live effects, in order.
+#[test]
+fn css_functions_in_a_list_with_a_kept_filter_are_live() {
+    let hue = r#"color-interpolation-filters="sRGB"><feColorMatrix type="hueRotate" values="120"/></filter>"#;
+    let whole = r#"filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120""#;
+    let defs =
+        format!(r#"<defs><filter id="s" {whole} {hue}<filter id="box" {hue}<filter id="units" primitiveUnits="objectBoundingBox" {hue}</defs>"#);
+    // resvg cuts a function's shadow, so the reference draws it with a filter.
+    let cast = format!(
+        r#"<filter id="cast" {whole} color-interpolation-filters="sRGB"><feDropShadow dx="60" dy="0" stdDeviation="1" flood-color="red"/></filter>"#
+    );
+    let rect = |filter: &str| format!(r#"<rect x="30" y="30" width="40" height="60" fill="red" style="filter:{filter}"/>"#);
+    let nested = |first: &str, then: &str| format!(r#"<g style="filter:{then}">{}</g>"#, rect(first));
+    let shadow = "drop-shadow(60px 0 1px red)";
+    for (first, then, expected) in [
+        (shadow, "url(#s)", ["stylize.dropShadow", "svg.filter"]),
+        ("url(#s)", shadow, ["svg.filter", "stylize.dropShadow"]),
+        ("blur(2px)", "url(#s)", ["blur.gaussian", "svg.filter"]),
+        // The region is measured against the art, not the shadow, which it cuts off.
+        (shadow, "url(#box)", ["stylize.dropShadow", "svg.filter"]),
+    ] {
+        let (d, warnings) = open(&format!("{defs}{}", rect(&format!("{first} {then}"))));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let ids: Vec<String> = effects(&d).into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, expected, "{first} {then}");
+        // The matrix turns red to green, so the color of the shadow tells which of the two ran first.
+        let reference = svg(&format!("{defs}{cast}{}", nested(first, then).replace(shadow, "url(#cast)")));
+        let (canvas, reference) = (render_artboard(&d), resvg_render(&reference, 200, 120));
+        for x in [50, 110] {
+            let (got, want) = (canvas.over_white(x, 60), reference.over_white(x, 60));
+            assert!(largest_difference(got, want) <= 16, "{first} {then} at {x}: {got:?}, want {want:?}");
+        }
+    }
+    let other = r#"<filter id="other"><feDropShadow result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#;
+    let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(effect_ids(&d), ["stylize.dropShadow", "svg.filter"]);
+    for other in [
+        r#"<filter id="other" primitiveUnits="objectBoundingBox"><feDropShadow result="result" dx="-0.2" dy="0" stdDeviation="0.01"/></filter>"#,
+        r#"<filter id="other"><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#,
+    ] {
+        let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
+        assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{other}: {warnings:?}");
+        assert!(effect_ids(&d).is_empty(), "{other}");
+    }
+    // A later filter uses the original bounds in both kinds of list.
+    let moved = r#"<filter id="moved" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><feOffset dx="60"/></filter>"#;
+    for (list, expected) in [
+        ("url(#moved) url(#box)", ["svg.filter", "svg.filter"].as_slice()),
+        ("url(#moved) url(#box) blur(1px)", ["svg.filter", "svg.filter", "blur.gaussian"].as_slice()),
+    ] {
+        let (d, warnings) = open(&format!("{defs}{moved}{}", rect(list)));
+        assert!(warnings.is_empty(), "{list}: {warnings:?}");
+        assert_eq!(effects(&d).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), expected, "{list}");
+        assert_eq!(render_artboard(&d).over_white(110, 60), [255; 3], "{list} cuts off the moved art");
+    }
+    // An unsupported mixed list is left out with a warning.
+    let prefixed = format!(
+        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="prefixed" filterUnits="userSpaceOnUse" width="50%" {}"#,
+        hue.replace("</filter>", "</svg:filter>")
+    );
+    let masked =
+        format!(r#"<mask id="m" mask-type="alpha">{}</mask><rect width="200" height="120" mask="url(#m)"/>"#, rect(&format!("{shadow} url(#s)")));
+    for body in [
+        format!(r#"<g transform="scale(2 1)">{}</g>"#, rect("blur(2px) url(#s)")),
+        rect("blur(2px) url(#units)"),
+        rect("blur(2px) url(#prefixed)"),
+        rect("url(#prefixed) blur(2px)"),
+        masked,
+    ] {
+        let (d, warnings) = open(&format!("{defs}{prefixed}{body}"));
+        assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{body}: {warnings:?}");
+        assert_eq!(effect_ids(&d), Vec::<String>::new(), "{body}");
+        assert_eq!(filters_in_masks(&d), 0, "{body}");
+    }
+}
+
+/// The region of the first filter is written as resolved when a side is a percentage, has a unit or is left out.
+#[test]
+fn the_first_kept_filter_uses_the_viewport_for_percentages() {
+    for region in [r#"x="0" y="0" width="50%" height="100%""#, r#"x="0" y="0" width="100px" height="120px""#, r#"x="0" y="0" width="100""#] {
+        let filter = format!(
+            r#"<filter id="f" filterUnits="userSpaceOnUse" {region} color-interpolation-filters="sRGB"><feColorMatrix type="hueRotate" values="120"/></filter>"#
+        );
+        for tail in ["", " blur(2px)"] {
+            let (d, warnings) =
+                open(&format!(r#"<defs>{filter}</defs><rect x="60" y="30" width="100" height="60" fill="red" filter="url(#f){tail}"/>"#));
+            assert!(warnings.is_empty(), "{region}{tail}: {warnings:?}");
+            let fx = effects(&d);
+            let expected = if tail.is_empty() { ["svg.filter"].as_slice() } else { ["svg.filter", "blur.gaussian"].as_slice() };
+            assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), expected, "{region}{tail}");
+            let xml = fx[0].params["xml"].as_str().unwrap();
+            assert!(xml.contains(r#"width="100""#) && xml.contains(" height=\"") && !xml.contains('%'), "{xml}");
+            let canvas = render_artboard(&d);
+            assert!(canvas.over_white(90, 60)[0] < 200, "{region}{tail} keeps paint left of x = 100");
+            let outside = if tail.is_empty() { 100 } else { 115 };
+            assert_eq!(canvas.over_white(outside, 60), [255; 3], "{region}{tail} cuts the rectangle");
+        }
     }
 }
 
@@ -2049,9 +2278,9 @@ fn an_inner_glow_filter_in_box_units_reopens_live_on_each_object() {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(effect_ids(&d), ["stylize.innerGlow", "stylize.innerGlow"], "{body}");
     }
-    // A shadow of a style isn't of the only `<filter>` with a shadow.
+    // A shadow of a style isn't of the only `<filter>` with a shadow, not even one with the same numbers.
     let (d, warnings) = open(
-        r##"<filter id="s" data-vc-blend="multiply"><feDropShadow dx="5" dy="0" stdDeviation="2"/></filter><rect x="10" y="10" width="20" height="20" filter="url(#s)"/><rect x="60" y="10" width="20" height="20" style="filter:drop-shadow(8px 0 3px red)"/>"##,
+        r##"<filter id="s" data-vc-blend="multiply"><feDropShadow dx="5" dy="0" stdDeviation="2"/></filter><rect x="10" y="10" width="20" height="20" filter="url(#s)"/><rect x="60" y="10" width="20" height="20" style="filter:drop-shadow(8px 0 3px red)"/><rect x="110" y="10" width="20" height="20" style="filter:drop-shadow(5px 0 2px black)"/>"##,
     );
     assert!(warnings.is_empty(), "{warnings:?}");
     let mut shadows: Vec<(i64, BlendMode)> = art(&d)
@@ -2059,8 +2288,8 @@ fn an_inner_glow_filter_in_box_units_reopens_live_on_each_object() {
         .flat_map(|n| vectorcraft_effects::raster_effects(&n.appearance.effects))
         .filter_map(|f| if let RasterFx::DropShadow { dx, mode, .. } = f { Some((dx.round() as i64, mode)) } else { None })
         .collect();
-    shadows.sort_by_key(|(dx, _)| *dx);
-    assert_eq!(shadows, [(5, BlendMode::Multiply), (8, BlendMode::Normal)]);
+    shadows.sort_by_key(|(dx, mode)| (*dx, *mode == BlendMode::Multiply));
+    assert_eq!(shadows, [(5, BlendMode::Normal), (5, BlendMode::Multiply), (8, BlendMode::Normal)]);
 }
 
 /// A step of a filter with a region of its own cuts what it paints, which a live effect doesn't.
@@ -2861,6 +3090,27 @@ fn a_filter_image_with_a_tab_in_its_scheme_is_kept() {
             other => panic!("{scheme}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn a_kept_list_rewrites_a_region_only_within_the_xml_limit() {
+    let moved = r#"<filter id="moved" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><feOffset dx="60"/></filter>"#;
+    let start = r#"<filter id="large"><feColorMatrix type="hueRotate" values="120" result=""#;
+    let end = r#""/></filter>"#;
+    let padding = "a".repeat(vectorcraft_doc::SvgFilter::MAX_XML - 16 - start.len() - end.len());
+    let large = format!("{start}{padding}{end}");
+    assert_eq!(vectorcraft_effects::svg_filter::check(&large).unwrap(), "large");
+    let open_list = |list| open(&format!(r#"<defs>{moved}{large}</defs><rect x="30" y="30" width="40" height="60" filter="{list}"/>"#));
+    let (d, warnings) = open_list("url(#moved) url(#large)");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let fx = effects(&d);
+    assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter", "svg.filter"]);
+    assert_eq!(fx[0].params["xml"].as_str(), Some(moved));
+    assert!(fx[1].params["xml"].as_str() == Some(large.as_str()), "the large filter keeps its XML");
+
+    let (d, warnings) = open_list("blur(2px) url(#large)");
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{warnings:?}");
+    assert!(effect_ids(&d).is_empty());
 }
 
 /// SVG export writes a filter only in a form SVG import reads back. A filter at the size limit,

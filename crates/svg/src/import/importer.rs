@@ -111,7 +111,7 @@ fn has_retained_filter(n: &Node) -> bool {
 }
 
 /// The region of a filter or a mask, in its user space.
-fn region_rect(region: usvg::NonZeroRect) -> Rect {
+pub(super) fn region_rect(region: usvg::NonZeroRect) -> Rect {
     Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64)
 }
 
@@ -898,20 +898,20 @@ impl Importer {
     /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
     /// document. Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs
     /// that differ by direction in the document, become Effect › SVG Filters effects that keep their
-    /// XML. A filter that those can't keep, and a shadow or glow in an alpha mask, becomes the nearest
+    /// XML, as do the `<filter>` elements in a list with one of those. A filter that those can't keep, and a shadow or glow in an alpha mask, becomes the nearest
     /// live effect, or none, with a warning. Empty when the filters are left out.
     fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> fx::Steps {
         let filters = g.filters();
         if filters.is_empty() {
             return vec![];
         }
-        let translucent = fx::translucent(g);
-        if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata, translucent) {
+        let art = fx::Art::of(g);
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata, art) {
             return effects;
         }
         let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
         let take = |held| self.filter_budget.take(held);
-        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, translucent, alpha_mask, take) {
+        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, art, alpha_mask, take) {
             Ok(imported) => imported,
             Err(_) if self.filter_budget.is_comparing() => return vec![],
             Err(past) => {
@@ -978,7 +978,7 @@ impl Importer {
     /// Did the filters of group `g`, whose user space `ts` maps to the document, become live effects?
     fn filters_live(&self, g: &usvg::Group, ts: Affine) -> bool {
         let alpha_mask = self.in_mask == Some(usvg::MaskType::Alpha);
-        !g.filters().is_empty() && fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources, fx::translucent(g), alpha_mask)
+        !g.filters().is_empty() && fx::live(g.filters(), ts, &self.filter_metadata, &self.filter_sources, fx::Art::of(g), alpha_mask)
     }
 
     /// The art of group `g` (whose user space `ts` maps to the document) and the effects still to go on it,
@@ -1915,8 +1915,14 @@ mod tests {
             doc.walk(|n| effects += n.appearance.effects.len());
             (effects, fx::COPIED.get())
         });
+        let body = format!(r#"{filter}<rect width="50" height="50" filter="blur(1px) url(#f)"/>"#);
+        fx::COPIED.set(0);
+        let (doc, warnings) = crate::import::import(&svg_of(&body), &opts, crate::MAX_NODES).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, [(1, 1), (3, 3), (0, 0)]);
+        doc.walk(|n| assert!(n.appearance.effects.is_empty()));
+        assert_eq!(fx::COPIED.get(), 0);
+        assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{warnings:?}");
     }
 
     /// The XML of the filters in the objects' effects has a limit too when no filter links to a file. An

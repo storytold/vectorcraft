@@ -3557,9 +3557,23 @@ symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual s
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
 colour matrix multiplies partly transparent alpha by more than 1, one that moves a solid silhouette of partly transparent
-art, or one with a blur radius over 1000 pt or a shadow moved
-more than 10,000 pt along an axis, is kept as an `svg.filter` effect when possible. SVGs shown as images cannot keep
-`svg.filter` effects. The approximation warning appears when the importer falls back to the nearest live effect,
+art, one whose Inner Glow or Feather uses a different silhouette from the live effect, or one with a blur radius over
+1000 pt or a shadow moved more than 10,000 pt along an axis, is kept as an `svg.filter` effect when possible.
+A raw-alpha Feather stays a filter over a translucent image or after a blur. A raw-alpha Inner Glow can open live
+directly on a raster image. A group with opacity below 100% or a blend mode other than Normal prevents treating its
+contents as a direct raster image. A filter inside a mask makes the mask count as partly transparent for both effects.
+Over a translucent raster image or after an effect that paints a translucent silhouette, a solid Inner Glow silhouette
+with a gain of 255 needs a recorded gain of exactly 255 to open live. A gain greater than 1 and below 255 also opens
+live when the recorded gain matches the filter's slope.
+
+In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
+If box-unit primitives or document styles make the origin of a step ambiguous, the list uses the fallback.
+Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
+It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
+any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. If a region cannot be rewritten, a
+list of only `url()` filters keeps it as written, and a list with a CSS function uses the fallback. A list with a CSS
+function also uses the fallback in an alpha mask. SVGs shown as images cannot keep `svg.filter` effects.
+The approximation warning appears when the importer falls back to the nearest live effect,
 including when that fallback leaves no effect.
 It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
 that no live effect draws exactly. The warning also appears when a filter list needs more than four region cuts before
