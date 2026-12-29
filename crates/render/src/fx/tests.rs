@@ -1952,15 +1952,15 @@ fn deinterlace_keeps_the_edges_of_an_object_at_every_zoom() {
 }
 
 /// Without anti-aliasing, each line of translucent art keeps its opacity under De-Interlace. The second
-/// line copies the first, which the bounds of the art hold 70 percent of. A Rasterize after another
-/// effect, with pixels smaller than those of the view, leaves the edges as hard as they are.
+/// line copies the first, which the bounds of the art hold 70 percent of. The image of a Rasterize starts
+/// where the art does, so it covers a part of the first and the last line, and the lines between in full.
 #[test]
 fn deinterlace_keeps_translucent_art_even_without_anti_aliasing() {
     let deinterlace = ("video.deinterlace", json!({"eliminate": "even"}));
     let fine = ("rasterize", json!({"useDocumentResolution": false, "resolution": 144}));
     // NTSC Colors does not change black.
     let after_rasterize = vec![("video.ntscColors", json!({})), fine, deinterlace.clone()];
-    for (name, effects) in [("alone", vec![deinterlace]), ("after a Rasterize", after_rasterize)] {
+    for (name, effects, full) in [("alone", vec![deinterlace], 20..41), ("after a Rasterize", after_rasterize, 21..40)] {
         let mut d = Document::new(100.0, 100.0);
         assert_eq!(d.raster_effects_ppi, 72.0, "a line is a point tall");
         let area = Rect::new(20.0, 20.3, 50.0, 41.0);
@@ -1974,7 +1974,14 @@ fn deinterlace_keeps_translucent_art_even_without_anti_aliasing() {
         let middle = lum(image.pixel(35, 30));
         assert!((WHITE / 3..2 * WHITE / 3).contains(&middle), "{name}: the art is half opaque: {middle}");
         for y in 20..41 {
-            assert_eq!(lum(image.pixel(35, y)), middle, "{name}: line {y}");
+            let line = lum(image.pixel(35, y));
+            if full.contains(&y) {
+                // The finer image is resampled, which can round each of the three channels by one level.
+                let rounding = if name == "alone" { 0 } else { 3 };
+                assert!(line.abs_diff(middle) <= rounding, "{name}: line {y} is {line}, not {middle}");
+            } else {
+                assert!((middle + 1..WHITE).contains(&line), "{name}: line {y} is covered in part: {line}");
+            }
         }
     }
 }
