@@ -789,11 +789,13 @@ fn an_expanded_gradient_prints_on_its_own_plates() {
             ),
         ];
         for (name, gradient) in gradients {
+            // The canvas of a CMYK document mixes screen colors at a moved midpoint, not inks.
+            let levels = if mode == "cmyk" && name.contains("midpoint") { 8 } else { 4 };
             for to in ["objects", "mesh"] {
                 let mut s = two_inks(mode);
                 square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
                 let what = format!("{mode}, {name}, {to}");
-                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), 4);
+                let reply = check_expanded(&mut s, &what, ("object.expand", json!({"gradient": to})), levels);
                 assert!(reply["warning"].is_null(), "{what}: {reply}");
             }
         }
@@ -848,14 +850,14 @@ fn expand_says_what_it_does_to_the_inks_of_a_gradient() {
 #[test]
 fn an_expanded_overprinting_gradient_leaves_the_ink_below_it() {
     let stops = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "swatch": "Blue Ink"}]);
-    // Each ink has faded out in half of the last one.
-    let faded = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.4, "swatch": "Blue Ink"}, {"offset": 0.6, "color": {"gray": 0}}, {"offset": 1, "color": {"gray": 0}}]);
+    // Both inks have faded out at the end of the last one.
+    let faded = json!([{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.4, "swatch": "Blue Ink"}, {"offset": 0.8, "color": {"gray": 0}}, {"offset": 1, "color": {"gray": 0}}]);
     for stops in [stops, red_to(json!({"offset": 1, "swatch": "Blue Ink"})), faded] {
         let mut s = two_inks("cmyk");
         square(&mut s, 0.0, 200.0, json!({"color": {"c": 0, "m": 0, "y": 60, "k": 0}}));
         let id = square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));
         run(&mut s, "object.setOverprint", json!({"ids": [id], "fill": true}));
-        // The 40 steps are 4 pt wide, so no pixel lies on an edge between two.
-        check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({"steps": 40})), 8);
+        // The 80 steps are 2 pt wide, so no pixel lies on an edge between two.
+        check_expanded(&mut s, &format!("{stops}"), ("object.expand", json!({"steps": 80})), 8);
     }
 }
