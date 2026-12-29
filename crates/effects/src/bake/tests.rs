@@ -2177,6 +2177,7 @@ fn place_symbol_s() -> Restore {
         masks: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
+        clip_elements: Default::default(),
     };
     Restore(PLACING.with(|p| p.replace(Some(Rc::new(placing)))), 0, 0, 1, false, false, false, DRAWN_HEIGHTS.take())
 }
@@ -2258,6 +2259,7 @@ fn placing_no_symbols(layers: WrittenLayers) -> Placing {
         masks: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
+        clip_elements: Default::default(),
     }
 }
 
