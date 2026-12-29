@@ -92,9 +92,11 @@ class Fixture(unittest.TestCase):
         self.run_ok("git", "init", "-q")
         self.commit()
 
-    def commit(self):
+    def commit(self, *, allow_empty=False):
         self.run_ok("git", "add", "-A")
-        self.run_ok("git", "-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture")
+        options = ("--allow-empty",) if allow_empty else ()
+        self.run_ok("git", "-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "-c", "commit.gpgsign=false",
+                    "commit", "-q", "-m", "fixture", *options)
 
     def run_command(self, *command):
         return subprocess.run(command, cwd=self.repo, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
@@ -156,6 +158,11 @@ class StageBuild(Fixture):
         self.run_ok(*self.driver("libraries"))
         self.run_refused("--stage package needs a finished --stage link", *self.driver("package"))
 
+    def test_the_link_stage_refuses_libraries_from_another_commit(self):
+        self.run_ok(*self.driver("libraries"))
+        self.commit(allow_empty=True)
+        self.run_refused("ran for another commit", *self.driver("link"))
+
     def test_the_package_stage_refuses_programs_of_another_build(self):
         self.run_ok(*self.driver("libraries"))
         self.run_ok(*self.driver("link"))
@@ -167,12 +174,12 @@ class StageBuild(Fixture):
 
     def test_the_link_stage_refuses_to_compile_a_library_again(self):
         self.run_ok(*self.driver("libraries"))
+        self.run_ok(*self.driver("link"))
         library = self.repo / "core/src/lib.rs"
         library.write_text(library.read_text() + "// changed\n")
         later = library.stat().st_mtime + 10
         os.utime(library, (later, later))
         self.run_refused("would compile the crate fixture_core again", *self.driver("link"))
-        self.assertEqual(self.programs(), set())
         self.run_refused("--stage package needs a finished --stage link", *self.driver("package"))
 
     def test_a_failed_library_stage_is_not_finished(self):

@@ -80,6 +80,10 @@ try {
   Assert ($null -eq $env:RUSTC_WRAPPER -and $null -eq $env:VECTORCRAFT_STAGE) 'the stage left its variables set'
   Assert-Refused 'needs a finished -BuildStage link' { & $run 'package' }
   Assert-Refused 'ran for another commit' { & $run 'link' @('--release', '--locked', '-p', 'vectorcraft') }
+  git -c user.name=fixture -c user.email=fixture@invalid -c commit.gpgsign=false commit -q --allow-empty -m fixture
+  if ($LASTEXITCODE -ne 0) { throw 'cannot advance the git fixture' }
+  Assert-Refused 'ran for another commit' { & $run 'link' }
+  & $run 'libraries'
   & $run 'link'
   Assert ((& $app) -ceq 'fixture') 'the link stage did not build the program'
   & $run 'package'
@@ -94,9 +98,11 @@ try {
   Assert-Refused 'cannot read the checked-out commit' { Invoke-StageBuild 'libraries' 'fixture' $base $target '1.2.3' @($app) $arguments }
   # The library is changed after the libraries stage.
   & $run 'libraries'
+  & $run 'link'
   [IO.File]::AppendAllText($library, "`n// changed`n")
   (Get-Item -LiteralPath $library).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(10)
   Assert-Refused 'cargo build (stage link) failed' { & $run 'link' }
+  Assert-Refused 'needs a finished -BuildStage link' { & $run 'package' }
   git checkout -q -- core
   Write-Output 'build stages, their order and the refusal of a changed library passed'
 

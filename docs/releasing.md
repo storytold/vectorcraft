@@ -97,7 +97,8 @@ and the `nightly.sh` scripts take it.
 | `package` | packages the programs that `link` built |
 | `link-package` | `link`, then `package` |
 
-- `CARGO_TARGET_DIR` must be an absolute path when it is set.
+- For every stage except `all`, `CARGO_TARGET_DIR` must be an absolute path when it is set.
+  The `nightly.sh` scripts require an absolute `CARGO_TARGET_DIR` in every stage.
 - Every stage needs the same commit, version, build date, channel and target. Set
   `VECTORCRAFT_BUILD_DATE` when the jobs can run on different days. A stage fails when the stage
   before it has not finished in the target folder for the same values.

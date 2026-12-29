@@ -101,6 +101,7 @@ if (-not $SkipBuild) {
     if ($BuildStage -eq 'all') {
       Invoke-Native "cargo build ($Target)" { cargo build @CargoArguments }
     } else {
+      $CargoArguments += '--target-dir', $TargetDir
       $Programs = foreach ($name in 'vectorcraft.exe', 'vectorcraft-cli.exe', 'vectorcraft_thumbnail_handler.dll') { Join-Path $TargetDir "$Target\release\$name" }
       Invoke-StageBuild $BuildStage "windows-$Arch" $Root $TargetDir $Version $Programs $CargoArguments
     }
