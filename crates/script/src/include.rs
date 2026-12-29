@@ -308,6 +308,14 @@ pub struct Files {
     entry_key: Option<String>,
 }
 
+/// The language a run reads: ECMAScript 2015 and async functions with `es2015`
+/// ([`es2015_script`]), and otherwise ECMAScript 5.1 with the ExtendScript extensions, `const`
+/// statements ([`Options::var_constants`]) among them. Both read E4X. The other options are the
+/// default ones.
+pub fn run_options(es2015: bool) -> Options {
+    Options { es2015, es2017: es2015, e4x: true, var_constants: true, ..Options::default() }
+}
+
 /// A script at `path` runs with [`vectorcraft_js::Options::es2015`] and
 /// [`vectorcraft_js::Options::es2017`] when its file name ends in `.js` or `.mjs` (in any letter
 /// case); a `.jsx` script, any other file and a script given as text run as ECMAScript 5.1 with
@@ -559,7 +567,7 @@ impl Files {
 
     /// The options a file of this run is parsed with, preprocessor lines aside.
     pub fn options(&self) -> Options {
-        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, es2017: self.es2015, e4x: true, ..Options::default() }
+        Options { max_source_units: MAX_TOTAL_BYTES, ..run_options(self.es2015) }
     }
 
     /// The `JSINCLUDE` folders of this process: absolute folders separated by `;`.
