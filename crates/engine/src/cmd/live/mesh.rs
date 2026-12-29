@@ -2447,6 +2447,8 @@ mod tests {
             drop(web);
 
             let _desktop = SaveLimits::set(None);
+            let budget = mesh_budget(&s.doc().unwrap().doc);
+            assert_eq!((budget.objects, budget.anchors), (live::MAX_GENERATED, most), "{command}: what one command may make");
             run(&mut s, command, json!({}));
             let expanded = s.doc().unwrap().doc.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }));
             assert!(expanded, "{command}: the mesh is a group of pieces");
