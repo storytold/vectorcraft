@@ -95,8 +95,8 @@ pub mod wraps;
 pub use analysis::{
     Clips, LayersShow, LiveClipWork, SeparateClippingPiecesError, SeparatedPieces, carry, carry_with_wrap, clips_by, draws_faces, holds_graphics,
     in_clipping_path, instance_group, instance_group_as_drawn, needs_graphics_art, outline_text_in_place, outlined_text,
-    outlined_text_with_marked_graphics, painted_clipping_piece, see_through_images, separate_clipping_pieces, separate_clipping_type, shown_art,
-    shows_faces, with_three_d_art,
+    outlined_text_with_marked_graphics, painted_clipping_piece, painted_piece_holder, see_through_images, separate_clipping_pieces,
+    separate_clipping_type, shown_art, shows_faces, with_three_d_art,
 };
 pub use apply::{
     Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, expand_tiles_noting,
@@ -107,6 +107,7 @@ pub use apply::{
 };
 pub use files::{live_instance_warning, unread_warning};
 pub use options::{FlattenOptions, OverWhite, can_hold_group_effects};
+pub use placed::live_art::settle_resources;
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
 pub use replaced::FlattenedArt;
 pub use report::{

@@ -667,3 +667,4 @@ mod tests {
         assert!(!touches(&found[0], Some(&[6].into())));
     }
 }
+            "    if p.get(\"axis\").is_none() { return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",

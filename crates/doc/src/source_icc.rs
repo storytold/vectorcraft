@@ -103,8 +103,13 @@ pub struct InkSource {
 
 impl InkSource {
     /// Inks that went through `cms`, both through its CMYK space and through a profile of their file.
-    pub(crate) fn through(cms: Arc<Cms>) -> Self {
+    pub fn through(cms: Arc<Cms>) -> Self {
         Self { own_bpc: Some(cms.settings().bpc), settings: Some(cms) }
+    }
+
+    /// The settings whose CMYK space inks went through, if any did.
+    pub fn settings(&self) -> Option<&Cms> {
+        self.settings.as_deref()
     }
 
     /// Inks that went through the CMYK space of the settings `active`, or with `own` through a profile
