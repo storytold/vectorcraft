@@ -21,7 +21,7 @@ use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
-    CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
+    CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, has_doc,
     has_selected_member, has_selection, number_or, switch_or,
 };
 
@@ -225,7 +225,7 @@ pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<
 /// parameter schema runs with its params checked ([`super::run_checked`]).
 #[cfg(test)]
 pub(crate) fn run_raw(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
-    let c = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+    let c = super::find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     super::run_checked(s, c, p)
 }
 
