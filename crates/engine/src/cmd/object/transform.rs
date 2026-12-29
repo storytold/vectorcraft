@@ -1641,14 +1641,14 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
             let moves_art = moves && !bool_or(&options, "copy", false) && transforms_objects(&options);
             let on_canvas = moves_art && is_drawn(&options);
-            let st = s.doc()?;
-            let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
             // A move that took the neighbors of the shapes along takes those of the shapes selected now.
             let neighbors = if moves_art && bool_or(&options, crate::history::NEIGHBORS, false) {
-                vectorcraft_tools::shared::moved_along(&st.doc, &st.selection, st.isolation)
+                s.with_tool_cx(crate::ViewInfo::default(), |_, cx| vectorcraft_tools::shared::moved_along(cx))
             } else {
                 vec![]
             };
+            let st = s.doc()?;
+            let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
             if !neighbors.is_empty() || on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
                 let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn", crate::history::NEIGHBORS]);
                 let by = m.translation();

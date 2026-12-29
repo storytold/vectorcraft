@@ -608,6 +608,41 @@ fn an_empty_with_list_nudges_a_whole_shape_like_no_with() {
     assert_eq!((document(&s), undo_len(&s)), (moved, undo + 1));
 }
 
+/// The points of a neighbor that a clipping mask hides stay, in a drag and for Transform Again.
+#[test]
+fn a_neighbor_hidden_by_a_mask_stays() {
+    let (mut s, ids) = map();
+    // The mask shows the right half of the shape to the right, away from the edge it shares.
+    let mask = shape(&mut s, json!([{"x": 250, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 210}, {"x": 250, "y": 210}]));
+    run(&mut s, "select.set", json!({"ids": [ids[1], mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    ready(&mut s);
+    drag(&mut s, (150.0, 150.0), (160.0, 155.0));
+    near(anchor(&s, ids[0], 1).p, (210.0, 105.0));
+    near(anchor(&s, ids[2], 1).p, (210.0, 205.0));
+    assert_eq!(stayed(&s, &map().0, &ids[1..2]), [vec![0, 1, 2, 3]]);
+    run(&mut s, "object.transformAgain", json!({}));
+    near(anchor(&s, ids[0], 1).p, (220.0, 110.0));
+    near(anchor(&s, ids[2], 1).p, (220.0, 210.0));
+    assert_eq!(stayed(&s, &map().0, &ids[1..2]), [vec![0, 1, 2, 3]]);
+}
+
+/// A bend does not turn the handles of a shape whose point there a clipping mask hides.
+#[test]
+fn a_bend_leaves_a_neighbor_hidden_by_a_mask() {
+    let (mut s, ids) = quarters();
+    let before = anchor(&s, ids[2], 0);
+    let mask = shape(&mut s, json!([{"x": 90, "y": 400}, {"x": 210, "y": 400}, {"x": 210, "y": 510}, {"x": 90, "y": 510}]));
+    run(&mut s, "select.set", json!({"ids": [ids[2], mask]}));
+    run(&mut s, "object.clippingMask.make", json!({}));
+    ready(&mut s);
+    // The middle of the curve that the shapes above and to the right share.
+    drag(&mut s, (400.0, 277.5), (400.0, 330.0));
+    assert_ne!(anchor(&s, ids[0], 1).h_in, Point::new(240.0, 330.0));
+    near(anchor(&s, ids[0], 1).h_out, anchor(&s, ids[1], 0).h_out.into());
+    assert_eq!(anchor(&s, ids[2], 0), before);
+}
+
 #[test]
 fn listing_no_anchors_or_a_whole_moved_path_keeps_an_ordinary_repeat() {
     for whole in [false, true] {

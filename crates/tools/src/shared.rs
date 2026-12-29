@@ -268,7 +268,8 @@ pub(crate) fn handles_with(cx: &ToolContext, handles: &[(NodeId, HandleRef)], pi
 }
 
 /// The other anchors at the ends of segment `segment` of path `id` and of the segments `with` that bend with it.
-/// They follow when the bend turns the other handle of a smooth anchor there.
+/// They follow when the bend turns the other handle of a smooth anchor there. Anchors that a clipping mask hides are
+/// left out ([`Masks`]).
 pub(crate) fn beside_segments(cx: &ToolContext, (id, subpath, segment): (NodeId, usize, usize), with: &[SharedSegment]) -> SharedAnchors {
     if !applies(cx, id) {
         return SharedAnchors::new();
@@ -282,7 +283,16 @@ pub(crate) fn beside_segments(cx: &ToolContext, (id, subpath, segment): (NodeId,
         places.extend([c.p0, c.p3]);
         bent.extend([(id, (si, seg)), (id, (si, (seg + 1) % sp.anchors.len()))]);
     }
-    anchors_at(cx, places, |id, r| bent.contains(&(id, r)))
+    let mut found = anchors_at(cx, places, |id, r| bent.contains(&(id, r)));
+    let masks = Masks::new(cx);
+    found.retain(|id, set| {
+        let shows = masks.show(*id);
+        let path = drawn::path(cx.doc, *id);
+        let at = |(si, ai): &AnchorRef| Some(path.as_ref()?.subpaths.get(*si)?.anchors.get(*ai)?.p);
+        set.retain(|r| at(r).is_some_and(&shows));
+        !set.is_empty()
+    });
+    found
 }
 
 /// The other segments that lie on segment `segment` of path `id`, running either way: those with its
@@ -662,8 +672,10 @@ impl Edges {
 
 /// The anchors of other shapes that a move of the shapes selected whole takes along: those at the places of
 /// their anchors, the ends of the straight edges that lie on theirs, also for a part of the length, and the
-/// anchors at the places of those ends.
-fn neighbors(doc: &Document, selection: &Selection, isolation: Option<NodeId>) -> SharedAnchors {
+/// anchors at the places of those ends. Anchors and edges that a clipping mask hides are left out ([`Masks`]).
+fn neighbors(cx: &ToolContext) -> SharedAnchors {
+    let (doc, selection, isolation) = (cx.doc, cx.selection, cx.isolation);
+    let masks = Masks::new(cx);
     let mut found = SharedAnchors::new();
     if selection.objects.iter().all(|id| selection.partial(*id).is_some()) {
         return found;
@@ -686,10 +698,15 @@ fn neighbors(doc: &Document, selection: &Selection, isolation: Option<NodeId>) -
         if whole(id) {
             return;
         }
+        let shows = masks.show(id);
+        let shown = |(from, to): (Point, Point)| {
+            let edge = PathSeg::Line(craft_geom::Line::new(from, to));
+            masks.around(id).is_none_or(|clips| !clips.shown_ranges(&edge).is_empty())
+        };
         let mut set: BTreeSet<AnchorRef> =
-            path.anchors().filter(|(_, _, a)| places.within(a.p, COINCIDENCE).is_some()).map(|(si, ai, _)| (si, ai)).collect();
+            path.anchors().filter(|(_, _, a)| places.within(a.p, COINCIDENCE).is_some() && shows(a.p)).map(|(si, ai, _)| (si, ai)).collect();
         let mut beside = vec![];
-        for (refs, (from, to)) in straight_edges(path).filter(|(_, e)| edges.on(*e)) {
+        for (refs, (from, to)) in straight_edges(path).filter(|(_, e)| edges.on(*e) && shown(*e)) {
             beside.extend(refs.into_iter().zip([from, to]).filter(|(r, _)| set.insert(*r)).map(|(_, p)| (p, ())));
         }
         if !set.is_empty() && !is_source_in(doc, id) {
@@ -700,8 +717,9 @@ fn neighbors(doc: &Document, selection: &Selection, isolation: Option<NodeId>) -
     if !ends.is_empty() {
         let ends = PointIndex::new(ends);
         walk_sharing_in(doc, isolation, |id, path| {
+            let shows = masks.show(id);
             let set: BTreeSet<AnchorRef> =
-                path.anchors().filter(|(_, _, a)| ends.within(a.p, COINCIDENCE).is_some()).map(|(si, ai, _)| (si, ai)).collect();
+                path.anchors().filter(|(_, _, a)| ends.within(a.p, COINCIDENCE).is_some() && shows(a.p)).map(|(si, ai, _)| (si, ai)).collect();
             if !set.is_empty() && !whole(id) && !is_source_in(doc, id) {
                 found.entry(id).or_default().extend(set);
             }
@@ -721,11 +739,11 @@ fn straight_edges(path: &PathData) -> impl Iterator<Item = ([AnchorRef; 2], (Poi
 }
 
 /// The `with` of `path.moveAnchors` for Transform Again of a move that took neighbors along: the anchors that a move
-/// of the shapes selected whole in `selection` takes along now.
-pub fn moved_along(doc: &Document, selection: &Selection, isolation: Option<NodeId>) -> Vec<Value> {
-    let mut anchors = neighbors(doc, selection, isolation);
-    leave_out(&mut anchors, &selection.anchors);
-    let apart = anchors.keys().filter(|id| selection.partial(**id).is_none()).copied().collect();
+/// of the shapes selected whole takes along now.
+pub fn moved_along(cx: &ToolContext) -> Vec<Value> {
+    let mut anchors = neighbors(cx);
+    leave_out(&mut anchors, &cx.selection.anchors);
+    let apart = anchors.keys().filter(|id| cx.selection.partial(**id).is_none()).copied().collect();
     Joined { anchors, apart }.items()
 }
 
@@ -768,7 +786,7 @@ pub(crate) fn nudged_along(cx: &ToolContext) -> Vec<Value> {
             set.retain(|r| !held.contains(r));
         }
     }
-    let mut beside_whole = neighbors(cx.doc, cx.selection, cx.isolation);
+    let mut beside_whole = neighbors(cx);
     leave_out(&mut beside_whole, &moving);
     join(&mut moving, &beside_whole);
     let picked = picked_segments(cx);
@@ -945,7 +963,7 @@ pub(crate) struct TakenAlong {
 pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
     let mut selection = cx.selection.clone();
     let mut anchors = left_behind(cx, &selection.anchors);
-    let mut beside_whole = neighbors(cx.doc, cx.selection, cx.isolation);
+    let mut beside_whole = neighbors(cx);
     leave_out(&mut beside_whole, &selection.anchors);
     let apart = beside_whole.keys().filter(|id| !anchors.contains_key(id) && selection.partial(**id).is_none()).copied().collect();
     join(&mut anchors, &beside_whole);
