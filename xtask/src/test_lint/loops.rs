@@ -179,12 +179,17 @@ pub(super) fn shipped(file: &File, module_cfgs: &[String]) -> Option<Vec<u8>> {
     if tool || is_test_file(path) || module_cfgs.iter().any(|pred| test_only(pred)) {
         return None;
     }
+    Some(without_tests(file))
+}
+
+/// The masked code of `file`, with spaces for its tests and test-only items.
+pub(super) fn without_tests(file: &File) -> Vec<u8> {
     let mut m = file.m.clone();
     let gated = cfg_spans_of(&file.m, file.src, true).into_iter().filter(|cfg| test_only(&cfg.pred)).map(|cfg| cfg.span);
     for (from, to) in file.tests.iter().map(|t| (t.attr, t.close)).chain(gated) {
         blank(&mut m, from, to + 1);
     }
-    Some(m)
+    m
 }
 
 /// Whether the loop `of` goes on after the statement that ends at `end`: the next one is neither a
