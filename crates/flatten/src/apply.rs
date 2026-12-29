@@ -731,7 +731,9 @@ fn plan_keeping(
     // the placed documents that stay and bakes their art itself. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
-    let (baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
+    // Where only an export reports it, an effect left incomplete is counted: a writer gets the baked art.
+    let bake = || effects::counting_incomplete_bakes(|| effects::bake_isolated_document(&tmp, &faces));
+    let (baked, failed) = noting_incomplete(o, bake);
     // Stop here when canceled: a bake that stopped early is not an effect that failed.
     vectorcraft_doc::cancel::check()?;
     let mut incomplete = vec![false; roots.len()];

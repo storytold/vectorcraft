@@ -1559,6 +1559,8 @@ thread_local! {
     /// How many times an effect was left incomplete on this thread where whole effects are required,
     /// in trials and measurements too ([`noting_incomplete_effects_as_drawn`]).
     static INCOMPLETE_NOTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`incomplete_bakes`].
+    static INCOMPLETE_BAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A geometry effect that could not be applied in full ([`try_whole_effects`]).
@@ -1617,6 +1619,31 @@ pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) ->
     }
     drop(output);
     (with_effect_state(None, evaluate).0, incomplete)
+}
+
+/// Warning when an effect in the art baked for a file could not be applied in full
+/// ([`incomplete_bakes`]).
+pub const INCOMPLETE_EFFECTS: &str = "some live effects could not be applied in full, because their art is too complex or too large or their \
+     plug-in is missing, turned off or failed: where the output holds the art that effects make, it holds what could be applied of them";
+
+/// How many times this thread has baked art for a file so far with an effect in it left incomplete
+/// ([`counting_incomplete_bakes`]). An export compares the count before and after it bakes
+/// ([`INCOMPLETE_EFFECTS`]).
+pub fn incomplete_bakes() -> u64 {
+    INCOMPLETE_BAKES.get()
+}
+
+/// What `bake` makes, counted in [`incomplete_bakes`] when an effect in it was left incomplete. `bake`
+/// can run twice, as in [`noting_incomplete_effects_as_drawn`], and must start from the same input each
+/// time. In an evaluation that requires whole effects ([`try_whole_effects`]) it runs once, and the
+/// evaluation learns of the effect instead.
+pub fn counting_incomplete_bakes<T>(mut bake: impl FnMut() -> T) -> T {
+    if requires_whole_effects() {
+        return bake();
+    }
+    let (baked, incomplete) = noting_incomplete_effects_as_drawn(bake);
+    INCOMPLETE_BAKES.set(INCOMPLETE_BAKES.get().wrapping_add(u64::from(incomplete)));
+    baked
 }
 
 /// Is this thread evaluating an edit that requires whole geometry effects ([`try_whole_effects`])?

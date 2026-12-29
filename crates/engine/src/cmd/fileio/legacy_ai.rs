@@ -212,6 +212,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let left_out = super::super::rasterfx::LeftOut::so_far();
     let mut contours = contour_counts();
     let mut uncut = None;
     let drawn = super::save::DrawnBoxes::of(doc);
@@ -301,6 +302,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     for w in rasterize_band_warning(band_fallbacks).into_iter().chain(contour_warnings(contours)).chain(uncut) {
         note(&mut enc.warnings, w);
     }
+    // The writer bakes only the art of the artboard it writes.
+    super::super::rasterfx::note_left_out(left_out, &mut enc.warnings);
     Ok(enc)
 }
 
