@@ -24027,7 +24027,8 @@ than one artboard. The warning names what the plot leaves out: art off the artbo
 of the document. Guides, template layers, clipping paths, empty type and paths without a length are not counted. The art
 of a symbol instance, live object or placed file counts as one object, and so does the art under a clipping mask, which counts as off the
 artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, and in
-a very large document the search for art off every artboard stops early, so the warning can be missing.
+a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
+symbol instances with a stain or other changes of their own stops after 100,000 objects of their symbols' art.
 
 Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
 center with `origin: "center"`, rounded to whole units, as the HP-GL/2 and HP RTL Reference Guide defines them

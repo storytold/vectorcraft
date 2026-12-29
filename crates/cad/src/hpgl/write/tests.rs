@@ -578,6 +578,46 @@ fn a_plot_tells_why_art_is_left_out() {
             none,
         ),
         (
+            "a stained instance of a symbol without paint off the artboard",
+            |d| {
+                let art = Arc::new(bare(d, rect(300.0, 10.0, 360.0, 40.0)));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art });
+                let mut stained = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+                stained.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                vec![on(d), stained]
+            },
+            false,
+            false,
+            none,
+        ),
+        (
+            "a symbol whose root is hidden off the artboard",
+            |d| {
+                let mut art = off(d);
+                art.visible = false;
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+                vec![on(d), Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY })]
+            },
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "an instance off the artboard that paints a symbol without paint, beside one that does not",
+            |d| {
+                let art = Arc::new(bare(d, rect(300.0, 10.0, 360.0, 40.0)));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "s".into(), art });
+                let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+                let mut painted = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+                let stroke = Some(Paint::solid(Color::BLACK));
+                painted.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
+                vec![on(d), group(d, vec![plain, painted], false)]
+            },
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
             "a member off it",
             |d| {
                 let members = vec![on(d), off(d)];
@@ -724,6 +764,23 @@ fn a_plot_tells_why_art_is_left_out() {
     }
 }
 
+/// The search for art that is left out copies symbol art only within its limit. An instance past the limit
+/// counts as drawing nothing.
+#[test]
+fn the_search_for_left_out_art_copies_symbol_art_within_a_limit() {
+    let bare = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+    let d = symbol_doc(bare, |n| {
+        let stroke = Some(Paint::solid(Color::BLACK));
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
+    });
+    let instance = &d.layers[0].children().unwrap()[0];
+    let left = std::cell::Cell::new(1);
+    let draws = || left_out::draws(&d, &Default::default(), instance, 0, &left);
+    assert!(draws(), "the instance paints the path of its symbol");
+    assert_eq!(left.get(), 0);
+    assert!(!draws(), "nothing more is copied");
+}
+
 /// An envelope that distorts appearance bends the outline of each stroke. A plot of it draws the bent
 /// path once, open or closed, also where the envelope is in a symbol or in another envelope.
 #[test]
@@ -757,22 +814,37 @@ fn a_stroke_in_an_envelope_is_its_center_line() {
     }
 }
 
-/// The points of each pen-down line of the plot `t`, in the order they are drawn.
+/// The points of each pen-down line of the plot `t`, in the order they are drawn. A `PU` without
+/// coordinates ends a line too.
 fn polylines_of(t: &str) -> Vec<Vec<(i64, i64)>> {
     let mut lines: Vec<Vec<(i64, i64)>> = vec![];
+    let mut lifted = false;
     for i in t.split_terminator(';') {
         let (op, params) = i.split_at(2);
-        if !matches!(op, "PU" | "PD") || params.is_empty() {
+        if !matches!(op, "PU" | "PD") {
             continue;
         }
+        if params.is_empty() {
+            lifted = op == "PU";
+            continue;
+        }
+        let after_lift = std::mem::take(&mut lifted);
+        let goes_on = op == "PD" && !after_lift;
         let numbers: Vec<i64> = params.split(',').map(|v| v.parse().unwrap()).collect();
         let points = numbers.as_chunks::<2>().0.iter().map(|[x, y]| (*x, *y));
-        match lines.last_mut().filter(|_| op == "PD") {
+        match lines.last_mut().filter(|_| goes_on) {
             Some(line) => line.extend(points),
             None => lines.push(points.collect()),
         }
     }
     lines
+}
+
+/// The lines that tests read from a plot end where the pen is lifted, with or without a move.
+#[test]
+fn a_lifted_pen_ends_a_line() {
+    assert_eq!(polylines_of("IN;PU;SP1;PU0,0;PD1,1;PD2,2;PU;SP0;"), [vec![(0, 0), (1, 1), (2, 2)]]);
+    assert_eq!(polylines_of("PU0,0;PD1,1;PU;PD2,2;"), [vec![(0, 0), (1, 1)], vec![(2, 2)]]);
 }
 
 /// The moves of a long path are split over several `PD` instructions of at most 255 bytes, with the pen

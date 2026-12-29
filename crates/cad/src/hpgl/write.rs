@@ -627,6 +627,9 @@ struct Walk<'a> {
     off_boards: bool,
     /// Work spent comparing boxes and converting, flattening and testing outlines against `boards`.
     board_points: usize,
+    /// How many more objects of symbol art can be copied to see whether art that is left out would plot
+    /// ([`left_out::draws`]).
+    instance_copies_left: std::cell::Cell<usize>,
     /// While the outlines of type are drawn.
     in_type: bool,
     /// The point plotter units count from, to leave out lines shorter than one.
@@ -706,6 +709,7 @@ impl<'a> Walk<'a> {
             off_page: false,
             off_boards: false,
             board_points: 0,
+            instance_copies_left: std::cell::Cell::new(left_out::MAX_INSTANCE_COPIES),
             in_type: false,
             origin: None,
             tolerance,
@@ -861,9 +865,20 @@ impl<'a> Walk<'a> {
     /// Note that `n`, whose box `b` is off the plotted region, lies off the page or off every artboard.
     fn note_off(&mut self, n: &Node, b: Rect) {
         if self.notes_off() {
-            self.off_page = self.off_page || (!self.lies_on(n, b, self.page) && left_out::draws(self.doc, &self.brushes, n, self.nest));
-            self.off_boards = self.off_boards || (self.looks_past_page() && self.holds_art_off_boards(n, b));
+            let copies = self.instance_copies_left.get();
+            self.off_page = self.off_page || (!self.lies_on(n, b, self.page) && self.would_plot(n));
+            if !self.off_boards && self.looks_past_page() {
+                // Both looks at `n` have the same copies left, so that they agree on what it draws.
+                let left = self.instance_copies_left.replace(copies);
+                self.off_boards = self.holds_art_off_boards(n, b);
+                self.instance_copies_left.set(left.min(self.instance_copies_left.get()));
+            }
         }
+    }
+
+    /// Would some of `n` plot if it lay on the plotted region ([`left_out::draws`])?
+    fn would_plot(&self, n: &Node) -> bool {
+        left_out::draws(self.doc, &self.brushes, n, self.nest, &self.instance_copies_left)
     }
 
     /// Is the art here noted when it lies off the page? Art that a clipping mask clips counts as one
@@ -901,14 +916,12 @@ impl<'a> Walk<'a> {
             }
         }
         if !on_board {
-            return left_out::draws(self.doc, &self.brushes, n, self.nest);
+            return self.would_plot(n);
         }
         match &n.kind {
             NodeKind::Group { children, clip: false } => children.iter().any(|c| self.reach(c).is_some_and(|b| self.holds_art_off_boards(c, b))),
             // The box of an outline can reach an artboard where its line does not.
-            NodeKind::Path { .. } | NodeKind::Compound { .. } if n.appearance.effects.is_empty() => {
-                left_out::draws(self.doc, &self.brushes, n, self.nest) && !self.outline_on_a_board(n)
-            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if n.appearance.effects.is_empty() => self.would_plot(n) && !self.outline_on_a_board(n),
             _ => false,
         }
     }

@@ -1,5 +1,6 @@
 //! The art of a document that a plot leaves out, by the reason why.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use kurbo::PathSeg;
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{MAX_NEST, adds_plot_art, paints, plots_nothing};
+use super::{MAX_NEST, adds_plot_art, paints, plots_nothing, top_stroke};
 
 /// Why art of a document is not in its plot. Guides, template layers and images without line art of
 /// their own are left out of these notes. Symbols, live objects and placed files each count as one
@@ -90,14 +91,59 @@ fn path_has_length(path: &PathData) -> bool {
     path.subpaths.iter().any(|s| (0..s.segment_count()).any(|i| has_length(&PathSeg::Cubic(s.segment(i)))))
 }
 
-/// Would a plot draw some of `n` if it lay on the plotted region?
-pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32) -> bool {
-    // A symbol whose art draws ends the search, so an already visited definition can be skipped.
-    draws_with_seen(doc, brushes, n, nest, &mut HashSet::new())
+/// Would a plot draw some of `n` if it lay on the plotted region? `copies_left`: how many more objects of
+/// symbol art the search of the whole plot can copy ([`MAX_INSTANCE_COPIES`]).
+pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, copies_left: &Cell<usize>) -> bool {
+    draws_with_seen(doc, brushes, n, nest, &mut SeenSymbols { plain: HashSet::new(), copies_left })
 }
 
-fn draws_with_seen<'a>(doc: &'a Document, brushes: &BrushLookup, n: &'a Node, nest: u32, seen: &mut HashSet<&'a str>) -> bool {
-    if !n.visible || n.is_guide() || n.is_template() || plots_nothing(doc, brushes, n) {
+/// How many objects of symbol art one plot copies to see what instances with changes of their own draw.
+/// An instance whose art goes past that counts as drawing nothing. It is VectorCraft's own limit.
+pub(super) const MAX_INSTANCE_COPIES: usize = if cfg!(test) { 1_000 } else { 100_000 };
+
+/// The symbol art that [`draws`] has looked at for one object. Art that draws ends the search, so all of
+/// it draws nothing.
+struct SeenSymbols<'a> {
+    /// The symbols whose art was seen as an instance without changes of its own draws it.
+    plain: HashSet<String>,
+    copies_left: &'a Cell<usize>,
+}
+
+impl SeenSymbols<'_> {
+    /// Does the art of `symbol` draw something as instance `n`, `nest` symbols deep, shows it? Art looked
+    /// at for an instance like it is not looked at again. Instances with changes of their own can each
+    /// draw other art, so they are not skipped for one another.
+    fn instance_draws(&mut self, doc: &Document, brushes: &BrushLookup, n: &Node, symbol: &str, nest: u32) -> bool {
+        let extras = n.extras();
+        if extras.symbol_overrides.is_empty() && extras.repeater_color.is_none() && vectorcraft_brush::stain(n).is_none() {
+            return !self.plain.contains(symbol)
+                && self.plain.insert(symbol.to_string())
+                && doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
+        }
+        let left = self.copies_left.get();
+        if left == 0 {
+            return false;
+        }
+        let Some(s) = doc.symbol(symbol) else { return false };
+        let Some(left) = left.checked_sub(s.art.count_with_masks().max(1)) else { return false };
+        self.copies_left.set(left);
+        shown_draws(doc, brushes, &vectorcraft_brush::instance_art(&s.art, n), nest + 1, self)
+    }
+}
+
+/// Whether symbol instance `n` has a stroke of its own that paints, or a visible effect. Its fill and the
+/// effects of that fill do not count: a fill only stains the symbol's art.
+fn instance_has_own_look(doc: &Document, brushes: &BrushLookup, n: &Node) -> bool {
+    top_stroke(doc, brushes, n).is_some() || n.appearance.effects.iter().any(|e| e.visible)
+}
+
+fn draws_with_seen(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &mut SeenSymbols<'_>) -> bool {
+    n.visible && shown_draws(doc, brushes, n, nest, seen)
+}
+
+/// [`draws_with_seen`] of `n` as if it were visible, as the root of a symbol's art is in every instance.
+fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &mut SeenSymbols<'_>) -> bool {
+    if n.is_guide() || n.is_template() || plots_nothing(doc, brushes, n) {
         return false;
     }
     match &n.kind {
@@ -106,10 +152,7 @@ fn draws_with_seen<'a>(doc: &'a Document, brushes: &BrushLookup, n: &'a Node, ne
                 || n.children().into_iter().flatten().any(|c| draws_with_seen(doc, brushes, c, nest, seen))
         }
         NodeKind::SymbolInstance { symbol, .. } => {
-            has_own_look(doc, brushes, n)
-                || (nest < MAX_NEST
-                    && seen.insert(symbol.as_str())
-                    && doc.symbol(symbol).is_some_and(|s| draws_with_seen(doc, brushes, &s.art, nest + 1, seen)))
+            instance_has_own_look(doc, brushes, n) || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))
         }
         NodeKind::Image(_) => true,
         _ => holds_art(doc, n),
