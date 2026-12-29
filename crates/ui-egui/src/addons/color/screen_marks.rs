@@ -25,6 +25,9 @@ pub const POSITIONS: [(&str, &str); 8] = [
     ("bottom", "Bottom Center"),
     ("bottomRight", "Bottom Right"),
 ];
+/// The lines of the dialog's position check boxes, as places in [`POSITIONS`]: the top corners, the bottom corners,
+/// the top and bottom centers, then the left and right centers.
+const LINES: [[usize; 2]; 4] = [[0, 2], [5, 7], [1, 6], [3, 4]];
 /// The positions ticked when the dialog opens: the command's default.
 const TICKED: [&str; 4] = ["top", "bottom", "left", "right"];
 
@@ -92,17 +95,22 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let places = vec![("bottom".to_string(), tl!("Bottom").into()), ("top".to_string(), tl!("Top").into())];
         let aligns = vec![("left".to_string(), tl!("Left").into()), ("right".to_string(), tl!("Right").into())];
         let mut rows = vec![Param::section(tl!("Targets:"))];
-        rows.extend(POSITIONS.iter().map(|&(key, label)| Param::new(key, tl!(label), ParamKind::bool(TICKED.contains(&key)))));
+        // Two opposite positions on each line.
+        rows.extend(LINES.concat().into_iter().map(|at| {
+            let (key, label) = POSITIONS[at];
+            let row = Param::new(key, tl!(label), ParamKind::bool(TICKED.contains(&key)));
+            if LINES.iter().any(|[first, _]| *first == at) { row } else { row.beside_previous() }
+        }));
         rows.extend([
-            Param::number("size", tl!("Size:"), 36.0, 1.0, 2).length(lengths).bounds(Some(4.0), Some(1000.0)),
+            Param::number("size", tl!("Size:"), 36.0, 1.0, 2).length(lengths).bounds(Some(4.0), Some(1000.0)).beside_next(),
             Param::number("weight", tl!("Weight:"), 1.0, 0.1, 2).length(strokes).bounds(Some(0.1), Some(20.0)),
             Param::number("inset", tl!("Inset:"), 18.0, 1.0, 2).length(lengths).bounds(Some(-1000.0), Some(1000.0)),
             Param::new("ink", tl!("Ink:"), ParamKind::choice(ink_choices, Some(REGISTRATION.into()))),
             Param::section(tl!("Text:")),
             Param::new("inks", tl!("Spot Ink Names"), ParamKind::bool(false)),
-            Param::new("info", tl!("File Name and Date"), ParamKind::bool(false)),
+            Param::new("info", tl!("File Name and Date"), ParamKind::bool(false)).beside_previous(),
             Param::number("textSize", tl!("Type Size:"), 9.0, 1.0, 1).length(types).bounds(Some(4.0), Some(72.0)),
-            Param::new("textPlace", tl!("Place:"), ParamKind::choice(places, Some("bottom".into()))),
+            Param::new("textPlace", tl!("Place:"), ParamKind::choice(places, Some("bottom".into()))).beside_next(),
             Param::new("textAlign", tl!("Align:"), ParamKind::choice(aligns, Some("left".into()))),
             Param::new("allArtboards", tl!("All Artboards"), ParamKind::bool(false)),
         ]);

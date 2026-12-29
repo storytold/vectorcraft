@@ -306,6 +306,36 @@ fn a_hostile_suffix_or_prefix_stays_in_the_export_folder() {
     let _ = std::fs::remove_dir_all(top);
 }
 
+/// A JPEG XL row that would be one pixel wide is refused before the folder is made or the PNG row
+/// before it is written.
+#[test]
+fn a_jpeg_xl_row_too_small_to_write_leaves_no_files() {
+    let mut s = session(1);
+    let dir = std::env::temp_dir().join(format!("vc-screens-jxl-{}", std::process::id()));
+    let folder = dir.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let mut run = |width: u32| {
+        s.execute("document.exportForScreens", &json!({"folder": folder, "formats": [{"format": "png"}, {"format": "jxl", "width": width}]}))
+    };
+    let e = run(1).unwrap_err().to_string();
+    assert!(e.contains("too small for JPEG XL") && !dir.exists(), "{e}");
+    assert_eq!(run(10).unwrap()["files"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+    // A resolution past the limits is checked at the scale the writer keeps it to: art this narrow
+    // stays too small at the most pixels per point, and a large artboard isn't at the fewest.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 0.02, "height": 1})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let mut run = |ppi: f64, selection: Value| {
+        let formats = json!([{"format": "png"}, {"format": "jxl", "ppi": ppi}]);
+        s.execute("document.exportForScreens", &json!({"folder": folder, "formats": formats, "selection": selection}))
+    };
+    let e = run(10000.0, json!("one")).unwrap_err().to_string();
+    assert!(e.contains("too small for JPEG XL") && !dir.exists(), "{e}");
+    assert_eq!(run(0.1, Value::Null).unwrap()["files"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A prepared export uses the trimming preference captured before encoding.
 #[test]
 fn a_prepared_export_keeps_its_stroke_trimming_setting() {
@@ -378,6 +408,7 @@ fn rich_black_reaches_the_files() {
             .get_pixel(10, 10)
             .0
     };
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = px(&export(&mut s, p.clone()));
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();
@@ -1035,6 +1066,7 @@ fn listed(text: &str, start: &str, end: char) -> Vec<String> {
 /// can't have list exactly the formats a row writes.
 #[test]
 fn the_params_and_the_refusal_list_every_format_a_row_writes() {
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(1);
     let (mut written, mut refusals) = (vec![], vec![]);
     for f in FORMATS.iter().filter(|f| f.write) {
@@ -1049,8 +1081,14 @@ fn the_params_and_the_refusal_list_every_format_a_row_writes() {
     }
     written.sort();
     let params = crate::cmd::find_command("document.exportForScreens").unwrap().params;
-    assert_eq!(listed(params, "[{format: ", ','), written, "a row's format");
-    assert_eq!(listed(params, "settings?: {", ':'), written, "the keys of settings");
+    // The text is the same in builds that can't write DWG.
+    let named = |before: &str, end: char| {
+        let mut ids = listed(params, before, end);
+        ids.retain(|id| vectorcraft_cad::dwg::DECODES || id != "dwg");
+        ids
+    };
+    assert_eq!(named("[{format: ", ','), written, "a row's format");
+    assert_eq!(named("settings?: {", ':'), written, "the keys of settings");
     assert!(!refusals.is_empty());
     for msg in refusals {
         let list = msg.strip_prefix("Export for Screens writes ").unwrap_or_else(|| panic!("{msg}"));
@@ -1312,6 +1350,22 @@ fn a_resolution_is_used_in_a_row_and_noted_in_a_formats_settings() {
     assert_eq!(size(png), (167, 125), "the 40 × 30 pt artboard at 300 ppi");
     let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
     assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{x} × {y}");
+}
+
+/// Open Location set on its own keeps the last export's folder per format, and an asset export then writes into it. One
+/// that turns Create Sub-folders off itself writes no folder.
+#[test]
+fn an_asset_export_keeps_a_saved_folder_per_format() {
+    let mut s = session(1);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("assets.add", &json!({"multiple": false})).unwrap();
+    s.keep_screen_export(json!({"folders": "format", "subfolders": false, "formats": []}).as_object().cloned().unwrap());
+    s.execute("assets.settings.set", &json!({"openLocation": false})).unwrap();
+    let mut name = |params: Value| files(&s.execute("assets.export", &params).unwrap())[0].0.clone();
+    let sorted = name(json!({"formats": [{"format": "svg"}]}));
+    let flat = name(json!({"formats": [{"format": "svg"}], "subfolders": false}));
+    assert_eq!(sorted, format!("svg/{flat}"));
+    assert!(!flat.contains('/'), "{flat}");
 }
 
 /// The Asset Export panel's export notes the options of its request, not those of the settings

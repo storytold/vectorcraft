@@ -1,14 +1,15 @@
-use super::paint::{EXTENT_ARRAYS, is_mesh, polygon, shading_extent};
-use super::state::{GState, Space};
+use super::paint::{EXTENT_ARRAYS, Part, is_mesh, shading_area};
+use super::state::{GState, Space, sane};
 use super::{
-    Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc, Res, Shape,
-    Vec2, matrix_obj, ps_err,
+    Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_GSAVE, MAX_NEST, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
+    Res, Shape, Vec2, deep_clips, matrix_obj, ps_err,
 };
 
 impl Interp<'_> {
     // ---------- the operators ----------
 
     fn replace_path_with_stroke_outline(&mut self) -> Res {
+        let unsure = self.g.path_unsure;
         let bp = self.take_path();
         let outline = self.stroke_outline(&bp)?;
         if outline.elements().len() >= MAX_PATH {
@@ -17,6 +18,7 @@ impl Interp<'_> {
         self.g.cur = outline.elements().iter().rev().find_map(|e| e.end_point());
         self.g.start = self.g.cur;
         self.g.path = outline;
+        self.g.path_unsure = unsure;
         Ok(())
     }
 
@@ -90,8 +92,10 @@ impl Interp<'_> {
             Gsave => self.gsave()?,
             Grestore => {
                 let unpainted = self.out.unpainted(self.saved.len(), &self.g.clips);
+                // Nothing shows on the null device, an unpainted path included.
+                let null = self.g.null;
                 self.grestore_to_save()?;
-                if let Some(path) = unpainted {
+                if let Some(path) = unpainted.filter(|_| !null) {
                     self.out.push(path, &self.g.clips);
                 }
             }
@@ -466,6 +470,7 @@ impl Interp<'_> {
                 let b = self.clip_bounds()?;
                 self.take_path();
                 self.g.path = b.to_path(0.1);
+                self.g.path_unsure = self.clip_unsure();
                 self.g.cur = Some(b.origin());
                 self.g.start = self.g.cur;
             }
@@ -486,7 +491,7 @@ impl Interp<'_> {
             Clip | EoClip => {
                 self.spend_elements(self.g.path.elements().len())?;
                 let bp = self.g.path.clone();
-                self.clip_with(bp, if op == EoClip { FillRule::EvenOdd } else { FillRule::NonZero });
+                self.clip_with_outlines(bp, if op == EoClip { FillRule::EvenOdd } else { FillRule::NonZero }, self.g.path_unsure);
             }
             RectClip => {
                 let bp = self.rects()?;
@@ -494,10 +499,12 @@ impl Interp<'_> {
                 self.clip_with(bp, FillRule::NonZero);
             }
             Fill | EoFill => {
+                self.path_painted(false);
                 let bp = self.take_path();
                 self.fill_path(bp, if op == EoFill { FillRule::EvenOdd } else { FillRule::NonZero })?;
             }
             Stroke => {
+                self.path_painted(true);
                 let bp = self.take_path();
                 self.stroke_path(bp)?;
             }
@@ -540,22 +547,36 @@ impl Interp<'_> {
             let area = self.clip_bounds()?;
             // Not extended, it paints only between its ends.
             self.spend_numbers(&d, &EXTENT_ARRAYS)?;
-            let extent = shading_extent(&d, m, area);
-            let path = match &extent {
-                Some(pts) if pts.len() < 3 => return Ok(()),
-                Some(pts) => polygon(pts),
-                None => area.to_path(0.1),
+            let painted = shading_area(&d, m, area);
+            self.spend(painted.as_ref().map_or(0, |p| p.work()))?;
+            let mut clips = self.g.clips.clone();
+            let (path, rule) = match &painted {
+                Some(p) if p.part_of(area) == Part::Nothing => return Ok(()),
+                // What reaches past the clip's bounds is the area in a clip to it. Where no more
+                // clips fit, the clips around it cut it, unless it reaches too far to be kept.
+                Some(p) if !area.inflate(0.01, 0.01).contains_rect(p.path.bounding_box()) => {
+                    if clips.len() < MAX_NEST {
+                        clips.push(self.out.new_clip(p.path.clone(), p.rule));
+                        (area.to_path(0.1), FillRule::NonZero)
+                    } else if sane(p.path.bounding_box()) {
+                        (p.path.clone(), p.rule)
+                    } else {
+                        self.out.warn(&deep_clips());
+                        (area.to_path(0.1), FillRule::NonZero)
+                    }
+                }
+                Some(p) => (p.path.clone(), p.rule),
+                None => (area.to_path(0.1), FillRule::NonZero),
             };
             let paint = Paint::Gradient(Box::new(g));
             let bytes = super::paint_bytes(&paint);
             self.keep(bytes)?;
-            let clips = self.g.clips.clone();
-            if !self.out.fill(path, FillRule::NonZero, paint, self.g.overprint, &clips) {
+            if !self.out.fill(path, rule, paint, self.g.overprint, &clips) {
                 self.unalloc(bytes);
                 return Ok(());
             }
             // Only a fill of the whole clip can stand in for the clip's shape.
-            if extent.is_none()
+            if painted.is_none()
                 && let Some((_, n)) = self.out.drawn.last()
             {
                 let id = n.id;

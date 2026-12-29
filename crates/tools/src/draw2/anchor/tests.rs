@@ -22,6 +22,64 @@ fn anchor_point_tool_shows_its_caret_and_reshape_over_segments() {
     assert_eq!(t.cursor(&cx, Point::new(150.0, 140.0), none), Cursor::ReshapeSegment);
 }
 
+#[test]
+fn anchor_point_and_pen_with_alt_show_only_the_anchor_being_converted() {
+    let (mut d, id) = doc_with_rect();
+    let path = d.node_mut(id).unwrap().path_data_mut().unwrap();
+    let at = path.subpaths[0].anchors[0].p;
+    let other = path.anchor_mut(0, 1).unwrap();
+    other.h_out = other.p + craft_geom::Vec2::new(10.0, 20.0);
+    let end = at + craft_geom::Vec2::new(20.0, 30.0);
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let p = paint();
+    let tools: [(Box<dyn Tool>, bool); 2] = [(Box::new(AnchorTool::new("anchorPoint")), false), (Box::new(crate::pen::PenTool::default()), true)];
+    for (mut tool, alt) in tools {
+        let mut d = d.clone();
+        let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        let mods = Mods { alt, ..Mods::default() };
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, end.x, end.y).with_mods(mods));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.convertAnchor")));
+        // Apply the conversion preview before asking for overlays.
+        let anchor = Anchor::smooth(at, end);
+        *d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap() = anchor;
+        let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        let handles =
+            tool.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect::<Vec<_>>();
+        assert_eq!(handles, [anchor.h_in, anchor.h_out]);
+    }
+}
+
+/// The anchor being converted shows its handles where the selection does not show them: on a path
+/// that is not selected, or beside another anchor selected on its own, with the preference on or off.
+#[test]
+fn anchor_point_shows_the_converted_anchor_of_a_path_whose_handles_do_not_show() {
+    let (d, id) = doc_with_rect();
+    let at = d.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    let anchor = Anchor::smooth(at, at + craft_geom::Vec2::new(20.0, 30.0));
+    let mut opposite = Selection::default();
+    opposite.set([id]);
+    opposite.anchors.insert(id, [(0, 2)].into());
+    let p = paint();
+    for sel in [Selection::default(), opposite] {
+        for handles_multiple in [true, false] {
+            let mut d = d.clone();
+            let mut tool = AnchorTool::new("anchorPoint");
+            let c = ToolContext { handles_multiple, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, anchor.h_out.x, anchor.h_out.y));
+            assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.convertAnchor")));
+            // Apply the conversion preview before asking for overlays.
+            *d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap() = anchor;
+            let c = ToolContext { handles_multiple, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+            let handles: Vec<Point> =
+                tool.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect();
+            assert_eq!(handles, [anchor.h_in, anchor.h_out], "selected: {:?}, preference on: {handles_multiple}", sel.objects);
+        }
+    }
+}
+
 /// Selected three-anchor blend spine; the end anchors stay pinned to the
 /// centres of the two key objects.
 fn blend_spine_doc(smooth: bool) -> (vectorcraft_doc::Document, NodeId, Selection) {
@@ -164,6 +222,25 @@ fn anchor_point_keeps_blend_spine_handles_visible_and_editable_after_switch() {
         tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 160.0, 310.0)),
         vec![Action::Exec("object.blend.spine.convertAnchor".into(), json!({"id": id.0, "anchor": 1, "to": "corner"}),)],
     );
+}
+
+#[test]
+fn anchor_point_shows_only_the_blend_spine_point_being_converted() {
+    let handles = |tool: &AnchorTool, c: &ToolContext| -> Vec<Point> {
+        tool.overlays(c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect()
+    };
+    let (d, _, sel) = blend_spine_doc(false);
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+    let mut tool = AnchorTool::new("anchorPoint");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 190.0, 330.0));
+    assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "object.blend.spine.convertAnchor")));
+    // The same blend with the preview applied.
+    let (d, _, sel) = blend_spine_doc(true);
+    let c = ToolContext { handles_multiple: false, smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+    assert_eq!(handles(&tool, &c), [Point::new(130.0, 290.0), Point::new(190.0, 330.0)]);
+    assert!(handles(&AnchorTool::new("anchorPoint"), &c).is_empty());
 }
 
 #[test]
@@ -1057,30 +1134,186 @@ fn anchor_point_shift_pulls_out_round_the_anchor_the_preview_edits() {
     }
 }
 
-/// #3694: Space held mid-drag on a convert moves the anchor, handles and all.
-#[test]
-fn anchor_point_space_mid_drag_moves_the_anchor() {
+const SPACE: Mods = Mods { alt: false, cmd: false, ctrl: false, shift: false, space: true };
+
+/// A selected open path along y = 300 whose middle anchor, at (200, 300), is smooth with its outgoing
+/// handle at (240, 320).
+fn smooth_middle_doc() -> (vectorcraft_doc::Document, NodeId, Selection) {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::new(300.0, 300.0)], false);
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::new(300.0, 300.0)], false);
+    sp.anchors[1] = Anchor::smooth(Point::new(200.0, 300.0), Point::new(240.0, 320.0));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
-    let s = Selection::default();
+    let mut s = Selection::default();
+    s.set([id]);
+    (d, id, s)
+}
+
+/// The command of the only preview in `actions`, with where it puts the handle and `at`.
+fn placed(actions: &[Action]) -> (&str, Point, Option<Point>) {
+    let [Action::Preview(c, v)] = actions else { panic!("expected one preview: {actions:?}") };
+    let point = |x: &serde_json::Value, y: &serde_json::Value| Some(Point::new(x.as_f64()?, y.as_f64()?));
+    (c, point(&v["x"], &v["y"]).unwrap(), point(&v["at"][0], &v["at"][1]))
+}
+
+/// #3694: Space held mid-drag on a convert moves the anchor with the handles pulled out so far, and
+/// once it is let go the drag shapes them round the anchor's new place.
+#[test]
+fn anchor_point_space_mid_drag_moves_the_anchor() {
+    let (d, id, s) = smooth_middle_doc();
     let p = paint();
-    let cx = cx(&d, &s, &p);
-    let space = Mods { space: true, ..Mods::default() };
-    let moved = |x: f64, y: f64| Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": 0, "anchor": 1, "x": x, "y": y}));
+    let cx = ToolContext { measurement_labels: true, ..cx(&d, &s, &p) };
+    let shaped = |x: f64, y: f64, at: [f64; 2]| {
+        let params = json!({"id": id.0, "subpath": 0, "anchor": 1, "to": "smooth", "x": x, "y": y, "at": at});
+        vec![Action::Preview("path.convertAnchor".into(), params)]
+    };
+    let measured = |t: &AnchorTool| t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { .. }));
     let mut t = AnchorTool::new("anchorPoint");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 300.0));
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 230.0, 340.0));
-    assert!(matches!(&a[..], [Action::Begin(_), Action::Preview(c, _)] if c == "path.convertAnchor"), "{a:?}");
-    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 240.0, 350.0).with_mods(space));
-    assert_eq!(a, vec![moved(200.0, 300.0)]);
-    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 250.0, 360.0).with_mods(space));
-    assert_eq!(a, vec![moved(210.0, 310.0)]);
+    assert!(matches!(&a[..], [Action::Begin(_), Action::Preview(c, v)] if c == "path.convertAnchor" && v.get("at").is_none()), "{a:?}");
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 240.0, 350.0).with_mods(SPACE));
+    assert_eq!(a, shaped(240.0, 350.0, [210.0, 310.0]));
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 250.0, 365.0).with_mods(SPACE));
+    assert_eq!(a, shaped(250.0, 365.0, [220.0, 325.0]));
+    assert!(measured(&t), "the move is measured");
+    assert_eq!(t.cursor(&cx, Point::new(250.0, 365.0), SPACE), Cursor::Arrow);
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 370.0));
-    assert!(matches!(&a[..], [Action::Preview(c, _)] if c == "path.convertAnchor"), "{a:?}");
-    assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 370.0)), vec![Action::Commit]);
+    assert_eq!(a, shaped(260.0, 370.0, [220.0, 325.0]), "the anchor stays where Space left it");
+    assert!(!measured(&t), "the handles are not measured");
+    assert_eq!(t.cursor(&cx, Point::new(260.0, 370.0), Mods::default()), Cursor::AnchorPoint);
+    // Space again goes on from there.
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 265.0, 371.0).with_mods(SPACE));
+    assert_eq!(a, shaped(265.0, 371.0, [225.0, 326.0]));
+    assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 265.0, 371.0)), vec![Action::Commit]);
+    // The next drag starts without that move.
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 300.0));
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 230.0, 340.0));
+    assert!(matches!(&a[..], [Action::Begin(_), Action::Preview(_, v)] if v.get("at").is_none()), "{a:?}");
+}
+
+/// Space held before the drag has shaped anything moves the anchor with the handles it has, by the
+/// moves made with it held; the handles are shaped from there once it is let go.
+#[test]
+fn anchor_point_space_before_shaping_moves_the_anchor_as_it_is() {
+    let (d, _, s) = smooth_middle_doc();
+    let p = paint();
+    let plain = ToolContext { zoom: 1.0, smart_guides: false, snap_to_point: false, snap_to_pixel: false, snap_to_grid: false, ..cx(&d, &s, &p) };
+    for (from, shaping) in [(Point::new(200.0, 300.0), "path.convertAnchor"), (Point::new(240.0, 320.0), "path.setHandle")] {
+        let mut t = AnchorTool::new("anchorPoint");
+        t.pointer(&plain, &PointerEvent::new(PointerKind::Down, from.x, from.y));
+        // Inside the drag threshold.
+        assert!(t.pointer(&plain, &PointerEvent::new(PointerKind::Drag, from.x + 1.0, from.y).with_mods(SPACE)).is_empty());
+        let a = t.pointer(&plain, &PointerEvent::new(PointerKind::Drag, from.x + 11.0, from.y + 5.0).with_mods(SPACE));
+        assert!(matches!(a.first(), Some(Action::Begin(_))), "{a:?}");
+        let moved = ("path.moveAnchor", Point::new(210.0, 305.0), None);
+        assert_eq!(placed(&a[1..]), moved, "{shaping}");
+        // Space let go, then another key pressed, before the pointer moves on: nothing is shaped yet.
+        for mods in [Mods::default(), Mods { alt: true, ..Mods::default() }] {
+            let a = t.pointer(&plain, &PointerEvent::new(PointerKind::Drag, from.x + 11.0, from.y + 5.0).with_mods(mods));
+            assert_eq!(placed(&a), moved, "{shaping}");
+        }
+        let to = from + Vec2::new(30.0, 25.0);
+        let a = t.pointer(&plain, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        assert_eq!(placed(&a), (shaping, to, Some(Point::new(210.0, 305.0))));
+    }
+}
+
+/// With Shift, the handles stay at 45° steps round the place Space has moved the anchor to.
+#[test]
+fn anchor_point_shift_constrains_round_the_anchor_space_moved() {
+    let (d, _, s) = smooth_middle_doc();
+    let p = paint();
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Mods::default() };
+    for from in [Point::new(200.0, 300.0), Point::new(240.0, 320.0)] {
+        let mut t = AnchorTool::new("anchorPoint");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, from.x, from.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 250.0, 303.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 260.0, 343.0).with_mods(SPACE));
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 270.0, 345.0).with_mods(shift));
+        let (_, q, at) = placed(&a);
+        assert_eq!(at, Some(Point::new(210.0, 340.0)));
+        assert!((q.y - 340.0).abs() < 1e-9 && q.x > 210.0, "level with the moved anchor: {a:?}");
+        // Shift let go as Space goes down: the handle follows the pointer again, as with the Pen.
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 275.0, 350.0).with_mods(SPACE));
+        let (_, q, at) = placed(&a);
+        assert_eq!(at, Some(Point::new(215.0, 345.0)));
+        assert_eq!(q, Point::new(275.0, 350.0));
+    }
+}
+
+/// A handle that snapped to a guide keeps its distance from the pointer while Space moves it with its
+/// anchor, does not jump when Space is let go, and is shaped from there. Alt links it on the way.
+#[test]
+fn anchor_point_space_carries_a_snapped_handle() {
+    let (mut d, _, s) = smooth_middle_doc();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, 330.0));
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 296.0));
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = AnchorTool::new("anchorPoint");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 240.0, 320.0));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 285.0, 329.0));
+    assert_eq!(placed(&a[1..]), ("path.setHandle", Point::new(285.0, 330.0), None));
+    let to = PointerEvent::new(PointerKind::Drag, 295.0, 350.0);
+    let carried = ("path.setHandle", Point::new(295.0, 351.0), Some(Point::new(210.0, 321.0)));
+    assert_eq!(placed(&t.pointer(&c, &to.with_mods(SPACE))), carried);
+    let a = t.pointer(&c, &to.with_mods(Mods { alt: true, ..SPACE }));
+    assert_eq!(placed(&a), carried);
+    assert!(matches!(&a[..], [Action::Preview(_, v)] if v["link"] == json!(true)), "{a:?}");
+    assert_eq!(placed(&t.pointer(&c, &to)), carried, "Space let go without a move");
+    let a = t.pointer(&c, &to.with_mods(Mods { alt: true, ..Mods::default() }));
+    assert_eq!(placed(&a), carried, "Alt pressed without a move");
+    assert!(matches!(&a[..], [Action::Preview(_, v)] if v["link"] == json!(true)), "{a:?}");
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 320.0, 350.0));
+    assert_eq!(placed(&a), ("path.setHandle", Point::new(320.0, 351.0), Some(Point::new(210.0, 321.0))));
+
+    let ev = PointerEvent::new(PointerKind::Drag, 325.0, 355.0);
+    let a = t.pointer(&c, &ev.with_mods(Mods { shift: true, ..SPACE }));
+    let (_, q, at) = placed(&a);
+    assert_eq!(at, Some(Point::new(215.0, 326.0)));
+    assert_eq!(q.y, 326.0);
+    let a = t.pointer(&c, &ev.with_mods(SPACE));
+    assert_eq!(placed(&a), ("path.setHandle", ev.pos, at));
+}
+
+#[test]
+fn anchor_point_snaps_to_the_moved_anchor_with_deferred_previews() {
+    let (d, _, s) = smooth_middle_doc();
+    let p = paint();
+    let c = ToolContext { smart_guides: false, snap_to_point: true, interaction_doc: Some(&d), ..cx(&d, &s, &p) };
+    let mut t = AnchorTool::new("anchorPoint");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 240.0, 320.0));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 300.0, 370.0).with_mods(SPACE));
+    assert_eq!(placed(&a[1..]), ("path.moveAnchor", Point::new(260.0, 350.0), None));
+
+    for (x, y, expected) in [(201.0, 300.0, 201.0), (261.0, 350.0, 260.0), (301.0, 300.0, 300.0)] {
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, x, y));
+        assert_eq!(placed(&a), ("path.setHandle", Point::new(expected, y), Some(Point::new(260.0, 350.0))));
+    }
+}
+
+/// With handles hidden while several anchors are selected, the ones being shaped stay shown while
+/// Space moves their anchor.
+#[test]
+fn anchor_point_shows_the_shaped_handles_during_a_space_move() {
+    let (mut d, id, s) = smooth_middle_doc();
+    let p = paint();
+    let mut t = AnchorTool::new("anchorPoint");
+    {
+        let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 300.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 230.0, 340.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 240.0, 350.0).with_mods(SPACE));
+    }
+    // The document as the last preview left it.
+    let anchor = Anchor::smooth(Point::new(210.0, 310.0), Point::new(240.0, 350.0));
+    *d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 1).unwrap() = anchor;
+    let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
+    let handles: Vec<Point> = t.overlays(&c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect();
+    assert_eq!(handles, [anchor.h_in, anchor.h_out]);
 }
 
 #[test]
@@ -1095,14 +1328,27 @@ fn anchor_point_space_moves_the_original_spine_anchor_after_pinning() {
     let paint = paint();
     let initial = cx(&began, &sel, &paint);
     let preview = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &sel, &paint) };
-    let space = Mods { space: true, ..Mods::default() };
-    for down in [Point::new(160.0, 310.0), Point::new(190.0, 330.0)] {
+    for (down, command) in
+        [(Point::new(160.0, 310.0), "object.blend.spine.convertAnchor"), (Point::new(190.0, 330.0), "object.blend.spine.moveAnchor")]
+    {
         let mut tool = AnchorTool::new("anchorPoint");
         tool.pointer(&initial, &PointerEvent::new(PointerKind::Down, down.x, down.y));
         let drag = PointerEvent::new(PointerKind::Drag, down.x + 5.0, down.y + 15.0);
         assert!(matches!(&tool.pointer(&initial, &drag)[..], [Action::Begin(_), Action::Preview(..)]));
-        let actions = tool.pointer(&preview, &drag.with_mods(space));
-        assert_eq!(actions, [Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": 1, "x": 160.0, "y": 310.0}))],);
+        let to = down + Vec2::new(25.0, 20.0);
+        let actions = tool.pointer(&preview, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(SPACE));
+        let moved = Some(Point::new(180.0, 315.0));
+        assert_eq!(placed(&actions), (command, to, moved));
+        assert!(matches!(&actions[..], [Action::Preview(_, v)] if v["anchor"] == 1), "{actions:?}");
+        let to = to + Vec2::new(4.0, 6.0);
+        let actions = tool.pointer(&preview, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        assert_eq!(placed(&actions), (command, to, moved), "shaped from the moved point");
+        // Held from the start, Space moves the point with the handles it has.
+        let mut tool = AnchorTool::new("anchorPoint");
+        tool.pointer(&initial, &PointerEvent::new(PointerKind::Down, down.x, down.y));
+        let actions = tool.pointer(&initial, &drag.with_mods(SPACE));
+        assert_eq!(placed(&actions[1..]), ("object.blend.spine.moveAnchor", Point::new(165.0, 325.0), None));
+        assert!(matches!(actions.last(), Some(Action::Preview(_, v)) if v.get("handle").is_none()), "{actions:?}");
     }
 }
 
@@ -1138,8 +1384,8 @@ fn escape_cancels_an_anchor_point_drag() {
         assert!(matches!(&a[..], [Action::Begin(_), Action::Preview(..)]), "{what}: {a:?}");
         let step = if spaced { space } else { Mods::default() };
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x + 30.0, y + 40.0).with_mods(step));
-        let moved = matches!(&a[..], [Action::Preview(c, _)] if c == "path.moveAnchor");
-        assert_eq!(moved, spaced || what == "shift move", "{what}: {a:?}");
+        assert_eq!(matches!(&a[..], [Action::Preview(c, _)] if c == "path.moveAnchor"), what == "shift move", "{what}: {a:?}");
+        assert_eq!(matches!(&a[..], [Action::Preview(c, v)] if c == "path.convertAnchor" && v.get("at").is_some()), spaced, "{what}: {a:?}");
         assert!(t.key(&cx, ToolKey::Enter, Mods::default()).is_empty(), "{what}: Enter leaves the drag alone");
         assert!(t.busy(), "{what}");
         assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Cancel], "{what}: Escape cancels the drag");
@@ -1538,6 +1784,233 @@ fn scissors_nearest_marks(tool: &AnchorTool, context: &ToolContext) -> Vec<Point
             _ => None,
         })
         .collect()
+}
+
+/// [`doc_with_masked_square`] with the line from `from` to `to` as the art that the mask,
+/// (400, 400)–(500, 500), clips: the document, the clipping path and the line.
+fn masked_line(from: Point, to: Point) -> (vectorcraft_doc::Document, NodeId, NodeId) {
+    let (mut d, _, clip, art) = doc_with_masked_square();
+    let line = craft_geom::PathData::single(SubPath::polyline(&[from, to], false));
+    *d.node_mut(art).unwrap() = vectorcraft_doc::Node::path(art, line, vectorcraft_doc::Appearance::default_art());
+    (d, clip, art)
+}
+
+/// What a press of tool `id` at `p` does.
+fn press(id: &str, c: &ToolContext, p: Point) -> Vec<Action> {
+    AnchorTool::new(id).pointer(c, &PointerEvent::new(PointerKind::Down, p.x, p.y))
+}
+
+/// The Add, Delete and Anchor Point tools and Scissors take neither a corner nor an edge of the art
+/// that a clipping mask hides, also while the clip group is selected; the Anchor Point tool's cursor
+/// offers no edge there. The clipping path's own corner is taken.
+#[test]
+fn a_press_on_art_a_mask_hides_edits_nothing() {
+    let (d, g, clip, _) = doc_with_masked_square();
+    let p = paint();
+    let mut group = Selection::default();
+    group.add(g);
+    for s in [Selection::default(), group] {
+        let c = cx(&d, &s, &p);
+        let unsnapped = ToolContext { smart_guides: false, snap_to_point: false, ..c };
+        for at in [Point::new(350.0, 350.0), Point::new(350.0, 450.0)] {
+            for id in ["addAnchor", "deleteAnchor", "scissors"] {
+                assert_eq!(press(id, &c, at), vec![], "{id} at {at:?} with {:?} selected", s.objects);
+            }
+            assert_eq!(press("scissors", &unsnapped, at), vec![], "at {at:?}");
+            assert!(matches!(AnchorTool::press_target(&c, at), State::Idle), "at {at:?} with {:?} selected", s.objects);
+            assert_eq!(press_cursor(&c, at), Cursor::AnchorPoint, "at {at:?}");
+            assert_eq!(super::super::hit_segment(&c, at, c.pick_tol()), None, "at {at:?}");
+        }
+        assert_eq!(press("deleteAnchor", &c, Point::new(400.0, 400.0)), vec![remove_anchor((clip, 0, 0))]);
+    }
+}
+
+/// The art a mask hides is edited where it shows whole: in isolation mode, in Outline view and once
+/// it is itself selected.
+#[test]
+fn hidden_art_is_edited_where_it_shows_whole() {
+    let (d, g, _, art) = doc_with_masked_square();
+    let (none, p) = (Selection::default(), paint());
+    let mut picked = Selection::default();
+    picked.add(art);
+    let base = cx(&d, &none, &p);
+    let isolated = ToolContext { isolation: Some(g), ..base };
+    let outline = ToolContext { outline: true, ..base };
+    let selected = ToolContext { selection: &picked, ..base };
+    for (c, name) in [(isolated, "isolated"), (outline, "outline"), (selected, "selected")] {
+        let (corner, edge) = (Point::new(350.0, 350.0), Point::new(350.0, 450.0));
+        assert_eq!(press("deleteAnchor", &c, corner), vec![remove_anchor((art, 0, 0))], "{name}");
+        assert_eq!(hit_owner_segment(&c, edge, c.pick_tol()).map(|(id, ..)| id), Some(art), "{name}");
+        assert!(matches!(AnchorTool::press_target(&c, corner), State::Convert { id, .. } if id == art), "{name}");
+        assert!(matches!(AnchorTool::press_target(&c, edge), State::Reshape { id, .. } if id == art), "{name}");
+        assert_eq!(scissors_cut_at(&d, art, &press("scissors", &c, corner)), corner, "{name}");
+    }
+}
+
+/// A press just outside a mask, within reach of a segment that runs out of it, adds an anchor or cuts
+/// where the segment meets the mask's edge.
+#[test]
+fn a_press_beside_a_mask_takes_the_shown_part_of_a_segment() {
+    let (d, _, art) = masked_line(Point::new(420.0, 450.0), Point::new(560.0, 450.0));
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let (at, edge) = (Point::new(502.0, 450.0), Point::new(500.0, 450.0));
+    let (id, si, seg, t) = hit_owner_segment(&c, at, c.pick_tol()).unwrap();
+    assert_eq!((id, si, seg), (art, 0, 0));
+    let added = drawn::subpath(&d, art, 0).unwrap().segment(0).eval(t);
+    assert!(added.distance(edge) < 1e-3, "{added:?}");
+    let cut = scissors_cut_at(&d, art, &press("scissors", &c, at));
+    assert!(cut.distance(edge) < 1e-3, "{cut:?}");
+    // On the hidden part of the segment, with the shown part out of reach.
+    let beyond = Point::new(504.0, 450.0);
+    assert_eq!(press("addAnchor", &c, beyond), vec![]);
+    assert!(press("scissors", &c, beyond).is_empty());
+}
+
+/// A segment that shows is taken past a nearer one of the same path that the mask hides.
+#[test]
+fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
+    let (mut d, _, art) = masked_line(Point::ZERO, Point::ZERO);
+    // The first segment runs out of the mask at (500, 451); the last one lies outside it at x = 502.
+    let points = [(450.0, 451.0), (560.0, 451.0), (560.0, 430.0), (502.0, 430.0), (502.0, 470.0)].map(|(x, y)| Point::new(x, y));
+    *d.node_mut(art).unwrap().path_data_mut().unwrap() = craft_geom::PathData::single(SubPath::polyline(&points, false));
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let at = Point::new(502.0, 450.0);
+    assert_eq!(hit_owner_segment(&c, at, c.pick_tol()).map(|(id, si, seg, _)| (id, si, seg)), Some((art, 0, 0)));
+    let cut = scissors_cut_at(&d, art, &press("scissors", &c, at));
+    assert!(cut.distance(Point::new(500.0, 451.0)) < 1e-3, "{cut:?}");
+}
+
+/// An open end that a mask hides does not keep Scissors from the part of its path that shows, neither
+/// under the pointer nor where the press snapped to another path's end at the same place.
+#[test]
+fn a_hidden_open_end_does_not_refuse_a_scissors_cut() {
+    let (hidden_end, edge) = (Point::new(502.0, 450.0), Point::new(500.0, 450.0));
+    let (mut d, _, art) = masked_line(Point::new(420.0, 450.0), hidden_end);
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let cut = scissors_cut_at(&d, art, &press("scissors", &c, hidden_end));
+    assert!(cut.distance(edge) < 1e-3, "{cut:?}");
+
+    let (layer, other) = (d.layers[0].id, d.alloc_id());
+    let line = craft_geom::shapes::line(hidden_end, Point::new(502.0, 480.0));
+    d.insert(Some(layer), 2, vectorcraft_doc::Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let c = ToolContext { smart_guides: false, snap_to_point: true, ..cx(&d, &s, &p) };
+    let (at, cut, fallback) = AnchorTool::scissors_target(&c, Point::new(501.5, 450.0), hidden_end);
+    assert!(fallback, "the snap to the other path's end gives way");
+    assert_eq!(cut.map(|cut| cut.subpath()), Some((art, 0)));
+    assert!(at.distance(edge) < 1e-3, "{at:?}");
+}
+
+/// The nearest-point highlight stays on the part of a segment that shows, and looks again when
+/// Outline view shows the rest of it. The clipping path is locked, so its edge is no nearer cut.
+#[test]
+fn scissors_highlight_skips_what_a_mask_hides() {
+    let (mut d, clip, _) = masked_line(Point::new(420.0, 450.0), Point::new(560.0, 450.0));
+    d.node_mut(clip).unwrap().locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut tool = AnchorTool::new("scissors");
+    let mut mark = |c: &ToolContext| {
+        tool.pointer(c, &PointerEvent::new(PointerKind::Move, 540.0, 470.0));
+        let marks = scissors_nearest_marks(&tool, c);
+        let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+        mark
+    };
+    let shown = mark(&c);
+    assert!(shown.distance(Point::new(500.0, 450.0)) < 1e-3, "{shown:?}");
+    let whole = mark(&ToolContext { outline: true, ..c });
+    assert!(whole.distance(Point::new(540.0, 450.0)) < 1e-3, "{whole:?}");
+}
+
+/// The highlight goes to the mask's edge where the open end beside it takes every nearer click: 4.8 pt
+/// of the line show, and the end takes the clicks within 4.5 pt.
+#[test]
+fn scissors_highlight_reaches_the_mask_edge_beside_an_open_end() {
+    let (mut d, clip, _) = masked_line(Point::new(495.2, 450.0), Point::new(560.0, 450.0));
+    d.node_mut(clip).unwrap().locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 480.0, 470.0));
+    let marks = scissors_nearest_marks(&tool, &c);
+    let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+    assert!(mark.distance(Point::new(500.0, 450.0)) < 1e-3, "{mark:?}");
+}
+
+/// Where a mask hides a short stretch beside an open end, the end still takes the clicks on the start
+/// of the next part that shows. The highlight goes just past the end's reach, whichever way the line
+/// runs, and no farther along that part.
+#[test]
+fn scissors_highlight_past_a_hidden_stretch_starts_at_the_open_ends_reach() {
+    use craft_geom::{PathData, Rect, shapes};
+    let (end, other) = (Point::new(450.0, 450.0), Point::new(560.0, 450.0));
+    for (from, to) in [(end, other), (other, end)] {
+        let (mut d, clip, _) = masked_line(from, to);
+        // The mask hides the line from 2 pt to 3 pt past its end.
+        let mut mask: PathData = shapes::rectangle(Rect::new(400.0, 400.0, 452.0, 500.0));
+        mask.subpaths.extend(shapes::rectangle(Rect::new(453.0, 400.0, 500.0, 500.0)).subpaths);
+        let node = d.node_mut(clip).unwrap();
+        *node.path_data_mut().unwrap() = mask;
+        node.locked = true;
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 440.0, 470.0));
+        let marks = scissors_nearest_marks(&tool, &c);
+        let [mark] = marks[..] else { panic!("one mark: {marks:?}") };
+        let past = mark.distance(end) - c.point_tol();
+        assert!(past > 0.0 && past < c.tol(1.0), "{past} past the reach of the end, from {from:?}");
+    }
+}
+
+/// The highlight is searched again when stroke trimming changes what a mask made from a stroke shows,
+/// with the pointer, the view and the document as they were.
+#[test]
+fn scissors_highlight_follows_a_mask_that_trimming_changes() {
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let (d, a, b) = doc_with_stroke_lobe_clip();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let on_edge = a.midpoint(b);
+    let along = (b - a).normalize();
+    let raw = on_edge + craft_geom::Vec2::new(along.y, -along.x) * 5.0;
+    let mut tool = AnchorTool::new("scissors");
+    let mut marks_edge = |trim: bool| {
+        with_trim_inner_lobes(trim, || {
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+            scissors_nearest_marks(&tool, &c).iter().any(|mark| mark.distance(on_edge) < 1e-3)
+        })
+    };
+    assert!(marks_edge(false), "the edge shows");
+    assert!(!marks_edge(true), "trimming hides the edge");
+}
+
+/// A direction handle's end keeps its press over an anchor that the mask of a selected clip group
+/// hides, and leaves it to the clipping path's own corner.
+#[test]
+fn a_handle_end_beside_a_hidden_anchor_keeps_its_press() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, g, clip, _) = doc_with_masked_square();
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let p = paint();
+    for (corner, takes) in [(350.0, true), (400.0, false)] {
+        let mut path = SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(320.0, 300.0)], false);
+        path.anchors[0].h_out = Point::new(corner + 2.0, corner);
+        let _ = d.remove(id);
+        d.insert(Some(layer), 2, Node::path(id, craft_geom::PathData::single(path), Appearance::default_art())).unwrap();
+        let mut s = Selection::default();
+        s.set([id, g]);
+        let c = cx(&d, &s, &p);
+        let target = AnchorTool::press_target(&c, Point::new(corner + 1.0, corner));
+        if takes {
+            assert!(matches!(target, State::Handle { id: taken, ai: 0, out: true, .. } if taken == id));
+        } else {
+            assert!(matches!(target, State::Convert { id: taken, ai: 0, .. } if taken == clip));
+        }
+    }
 }
 
 /// With Highlight Nearest Scissors Cut Point on, hovering off a path highlights the nearest

@@ -299,11 +299,11 @@ fn spot_gradients_export_as_separation_shadings() {
     assert!(pdf.contains("/C0[0.8]/C1[0.4]") && pdf.contains("/C0[0.4]/C1[0]"), "the tints through the midpoint: {functions:?}");
     let bounds: Vec<_> = pdf.match_indices("/Bounds").filter_map(|(i, _)| pdf.get(i..i + 16)).collect();
     assert!(pdf.contains("/Bounds[0.3]"), "the midpoint stop sits at 30 %: {bounds:?}");
-    // Mixing the spot ink with an RGB color writes the gradient without the spot ink, with a warning.
+    // Mixing the spot ink with an RGB color writes that color in process inks, with a warning.
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]}));
     let (pdf, warnings) = pdf_of(&s);
-    assert!(!pdf.contains("/Separation") && !pdf.contains("/DeviceN"), "no spot ink for a gradient with an RGB stop");
-    assert!(warnings.iter().any(|w| w.contains("spot")), "{warnings:?}");
+    assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Ink]/DeviceCMYK"), "a DeviceN shading with Ink");
+    assert!(warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "{warnings:?}");
 }
 
 #[test]
@@ -570,10 +570,11 @@ fn perceptual_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_
     let (mut s, id) = setup();
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}], "method": "perceptual"}));
     assert!(gradient(&s, id).gradient.stops.iter().any(|st| matches!(st.color, Color::Rgb { .. })), "an RGB stop");
-    let (pdf, _) = pdf_of(&s);
-    assert!(pdf.contains("/Subtype/Image"), "an image in an RGB document");
-    // A CMYK document, or a conversion to a CMYK destination, writes the RGB stop in CMYK: a
-    // DeviceN shading, not an image.
+    let (pdf, warnings) = pdf_of(&s);
+    assert!(!pdf.contains("/Subtype/Image") && pdf.contains("/Ink]/DeviceCMYK"), "a DeviceN shading in an RGB document");
+    assert!(warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "{warnings:?}");
+    // A CMYK document, or a conversion to a CMYK destination, writes every RGB color in CMYK: no
+    // warning.
     let mut cmyk = doc(&s).clone();
     cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let plain = vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() };
@@ -590,8 +591,7 @@ fn perceptual_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_
         assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN shading with Ink");
         assert!(!r.warnings.iter().any(|w| w.contains("spot")), "{what}: {:?}", r.warnings);
     }
-    // A conversion to an RGB destination keeps the RGB stop in RGB, in a CMYK document too: an
-    // image, with the spot warning.
+    // A conversion to an RGB destination keeps the ink too, with the warning.
     let mut to_rgb = plain.clone();
     to_rgb.settings.output = vectorcraft_pdf::OutputSettings {
         conversion: vectorcraft_pdf::ColorConversion::Destination,
@@ -599,8 +599,9 @@ fn perceptual_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_
         ..Default::default()
     };
     let r = vectorcraft_pdf::export_with_report(&cmyk, &to_rgb).unwrap();
-    assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"), "RGB destination: an image");
-    assert!(r.warnings.iter().any(|w| w.contains("spot")), "RGB destination: {:?}", r.warnings);
+    let pdf = String::from_utf8_lossy(&r.bytes);
+    assert!(!pdf.contains("/Subtype/Image") && pdf.contains("/Ink]/DeviceCMYK"), "RGB destination: a DeviceN shading with Ink");
+    assert!(r.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "RGB destination: {:?}", r.warnings);
 }
 
 #[test]
@@ -608,9 +609,10 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
     let (mut s, _) = setup();
     run(&mut s, "paint.editGradient", json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]}));
     let (pdf, warnings) = pdf_of(&s);
-    assert!(!pdf.contains("/DeviceN") && warnings.iter().any(|w| w.contains("spot")), "an RGB document drops the ink: {warnings:?}");
-    // A CMYK document, or a conversion to a CMYK destination, writes the RGB stop in CMYK: a
-    // DeviceN shading that keeps the ink.
+    assert!(pdf.contains("/Ink]/DeviceCMYK"), "a DeviceN shading in an RGB document");
+    assert!(warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "{warnings:?}");
+    // A CMYK document, or a conversion to a CMYK destination, writes every RGB color in CMYK: no
+    // warning.
     let mut cmyk = doc(&s).clone();
     cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let plain = vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() };
@@ -626,7 +628,7 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
         assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN shading with Ink");
         assert!(!r.warnings.iter().any(|w| w.contains("spot")), "{what}: {:?}", r.warnings);
     }
-    // A conversion to an RGB destination keeps the RGB stop in RGB, in a CMYK document too.
+    // A conversion to an RGB destination keeps the ink too, with the warning.
     let mut to_rgb = plain.clone();
     to_rgb.settings.output = vectorcraft_pdf::OutputSettings {
         conversion: vectorcraft_pdf::ColorConversion::Destination,
@@ -634,33 +636,46 @@ fn classic_spot_gradients_with_rgb_stops_in_a_cmyk_document_export_as_device_n_s
         ..Default::default()
     };
     let r = vectorcraft_pdf::export_with_report(&cmyk, &to_rgb).unwrap();
-    assert!(!String::from_utf8_lossy(&r.bytes).contains("/DeviceN"), "RGB destination: no DeviceN shading");
-    assert!(r.warnings.iter().any(|w| w.contains("spot")), "RGB destination: {:?}", r.warnings);
+    assert!(String::from_utf8_lossy(&r.bytes).contains("/Ink]/DeviceCMYK"), "RGB destination: a DeviceN shading with Ink");
+    assert!(r.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), "RGB destination: {:?}", r.warnings);
 }
 
+/// A spot gradient that has no shading in its inks (a dithered fill, a conic one with too many
+/// stops, a diamond with a translucent stop, a Perceptual one with a long curve) is an image in
+/// them, without the warning that its spot colors are written in process colors.
 #[test]
-fn spot_gradients_drawn_as_images_warn() {
+fn spot_gradients_drawn_as_images_keep_the_ink() {
     let (mut s, _) = setup();
     let spot_warning = |w: &[String]| w.iter().any(|w| w.contains("spot colors in gradients exported as images"));
     let ink_to_green = json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00"}]});
-    // More stops than the export finds tints for: an image, as before.
+    // More stops than a Perceptual shading holds.
     let n = 4097;
     let stops: Vec<Value> = (0..n)
         .map(|i| {
-            let offset = i as f64 / (n - 1) as f64;
-            if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#ffffff"}) }
+            let offset = f64::from(i) / f64::from(n - 1);
+            json!({"offset": offset, "swatch": "Ink", "tint": 100.0 - 100.0 * offset})
         })
         .collect();
+    let conic_stops: Vec<Value> = (0..98)
+        .map(|i| {
+            let offset = f64::from(i) / 97.0;
+            if i % 2 == 0 { json!({"offset": offset, "swatch": "Ink"}) } else { json!({"offset": offset, "color": "#00ff00"}) }
+        })
+        .collect();
+    let translucent = json!([{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#00ff00", "opacity": 0.5}]);
     for (what, edit) in [
-        ("Perceptual Ink → RGB green", with(ink_to_green, json!({"method": "perceptual"}))),
+        ("Classic conic Ink and RGB green, 98 stops", json!({"kind": "conic", "stops": conic_stops, "method": "classic"})),
+        ("Perceptual diamond Ink → translucent RGB green", json!({"kind": "diamond", "stops": translucent, "method": "perceptual"})),
+        ("dithered Perceptual Ink → RGB green", with(ink_to_green, json!({"kind": "linear", "dither": true, "method": "perceptual"}))),
         ("dithered Classic Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "classic"}))),
         ("dithered Perceptual Ink → paper", with(ink_to_white(100.0), json!({"dither": true, "method": "perceptual"}))),
-        ("Perceptual Ink and paper, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
+        ("Perceptual tints of Ink, 4,097 stops", json!({"stops": stops, "dither": false, "method": "perceptual"})),
     ] {
         run(&mut s, "paint.editGradient", edit);
         let (pdf, warnings) = pdf_of(&s);
-        assert!(pdf.contains("/Subtype/Image"), "{what}: an image");
-        assert!(spot_warning(&warnings), "{what}: {warnings:?}");
+        assert!(pdf.contains("/Subtype/Image") && !pdf.contains("/ShadingType"), "{what}: an image");
+        assert!(pdf.contains("/Ink]/DeviceCMYK"), "{what}: a DeviceN space with Ink");
+        assert!(!spot_warning(&warnings), "{what}: {warnings:?}");
     }
     // A Perceptual gradient without spot inks is an image, without the warning.
     let blue_yellow = json!({"stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]});
@@ -695,6 +710,185 @@ fn hue_wheel_spot_gradients_export_as_images_and_warn() {
         let (pdf, warnings) = pdf_of(&s);
         assert!(pdf.contains("/Subtype/Image"), "{method}: a process gradient is an image");
         assert!(!spot_warning(&warnings), "{method}: {warnings:?}");
+    }
+}
+
+/// The RGB color that the tints of "Ink" are mixed from in [`sourced`].
+const INK_RGB: Color = Color::Rgb { r: 0.9, g: 0.1, b: 0.5 };
+
+/// [`setup`] in a CMYK document whose ink has its tints mixed from [`INK_RGB`], as an opened `.ai` file
+/// can give it.
+fn sourced() -> (Session, NodeId) {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": INK, "spot": true}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).set_tint_source("Ink", INK_RGB);
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    (s, id)
+}
+
+/// The color, tint and tint source of the first stop of `id`'s fill.
+fn first_stop(s: &Session, id: NodeId) -> (Color, f32, Option<Color>) {
+    let stop = gradient(s, id).gradient.stops.remove(0);
+    (stop.color, stop.tint, stop.tint_source())
+}
+
+/// Tints chosen after opening are mixed from the ink's RGB color, in a solid and in a gradient, and
+/// moving a stop leaves the colors between the stops as they are.
+#[test]
+fn new_tints_of_an_rgb_ink_are_mixed_from_its_rgb_color() {
+    let (mut s, id) = sourced();
+    run(&mut s, "paint.setFill", json!({"swatch": "Ink", "tint": 40}));
+    assert_eq!(doc(&s).node(id).unwrap().appearance.fill_paint().color(), Some(INK_RGB.tinted(0.4)));
+    run(&mut s, "paint.setFill", json!({"swatch": "Ink"}));
+    assert_eq!(doc(&s).node(id).unwrap().appearance.fill_paint().color(), Some(INK), "the full ink");
+
+    run(&mut s, "paint.editGradient", ink_to_white(50.0));
+    assert_eq!(first_stop(&s, id), (INK_RGB.tinted(0.5), 0.5, Some(INK_RGB)));
+    run(&mut s, "paint.editGradient", json!({"stop": {"index": 0, "swatch": "Ink", "tint": 100}}));
+    assert_eq!(first_stop(&s, id), (INK, 1.0, Some(INK_RGB)));
+    let middle = |s: &Session| vectorcraft_doc::inks::shown_gradient(doc(s), &gradient(s, id).gradient).expect("the tints mix").sample(0.5).0;
+    let before = middle(&s);
+    run(&mut s, "paint.editGradient", json!({"stop": {"index": 0, "opacity": 0.5}}));
+    assert_eq!((first_stop(&s, id), middle(&s)), ((INK, 1.0, Some(INK_RGB)), before), "another field of the stop");
+    // An edit of all the stops, as dragging one on the ramp makes.
+    let params = vectorcraft_tools::params::gradient_params(&gradient(&s, id));
+    run(&mut s, "paint.editGradient", json!({"stops": params["stops"].clone()}));
+    assert_eq!((first_stop(&s, id), middle(&s)), ((INK, 1.0, Some(INK_RGB)), before), "all the stops");
+}
+
+/// Only the document gives a stop the source of its tints: a stop's params can't.
+#[test]
+fn a_stop_takes_no_tint_source_from_params() {
+    let (mut s, id) = setup();
+    run(&mut s, "paint.editGradient", ink_to_white(50.0));
+    let err = s.execute("paint.editGradient", &json!({"stop": {"index": 0, "swatch": "Ink", "tintSource": INK_RGB}})).unwrap_err();
+    assert!(err.to_string().contains("unknown stop field `tintSource`"), "{err}");
+    let mut stops = ink_to_white(50.0);
+    stops["stops"][0]["tintSource"] = json!(INK_RGB);
+    run(&mut s, "paint.editGradient", stops);
+    assert_eq!(first_stop(&s, id), (INK.tinted(0.5), 0.5, None));
+}
+
+/// The source of an ink's tints stays with its swatch under a new name and in a copy of it, and an edit
+/// that changes nothing records no undo step.
+#[test]
+fn a_renamed_and_a_copied_swatch_keep_the_source_of_their_tints() {
+    let (mut s, id) = sourced();
+    run(&mut s, "paint.editGradient", ink_to_white(50.0));
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "color": INK, "spot": true}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed");
+    assert_eq!(first_stop(&s, id).0, INK_RGB.tinted(0.5));
+
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Harbor"}));
+    assert_eq!(first_stop(&s, id), (INK_RGB.tinted(0.5), 0.5, Some(INK_RGB)));
+    let copy = run(&mut s, "swatch.duplicate", json!({"name": "Harbor"}))["name"].as_str().unwrap().to_string();
+    for name in ["Harbor", copy.as_str()] {
+        assert_eq!(doc(&s).tint_paint(name, 0.3).unwrap().color(), Some(INK_RGB.tinted(0.3)), "{name}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(doc(&s).tint_paint("Ink", 0.3).unwrap().color(), Some(INK_RGB.tinted(0.3)), "undone");
+    run(&mut s, "paint.editGradient", ink_to_white(100.0));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Harbor"}));
+    assert_eq!(first_stop(&s, id), (INK, 1.0, Some(INK_RGB)), "a stop in the full ink");
+    // Back before the rename and the full ink.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(first_stop(&s, id), (INK_RGB.tinted(0.5), 0.5, Some(INK_RGB)), "the half tint is back");
+
+    // In another color, the swatch's tints are tints of that color.
+    let green = Color::cmyk(0.6, 0.0, 0.9, 0.0);
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "color": green}));
+    assert_eq!(first_stop(&s, id), (green.tinted(0.5), 0.5, None));
+}
+
+/// Stops of a merged swatch take the source of the kept swatch's tints, or lose their own.
+#[test]
+fn merged_swatches_give_their_stops_the_kept_swatchs_tint_source() {
+    for (names, color, source) in [(["Ink", "Other"], INK_RGB.tinted(0.5), Some(INK_RGB)), (["Other", "Ink"], Color::cmyk(0.5, 0.0, 0.0, 0.0), None)]
+    {
+        let (mut s, id) = sourced();
+        run(&mut s, "swatch.new", json!({"name": "Other", "color": {"c": 1, "m": 0, "y": 0, "k": 0}, "spot": true}));
+        let mut stops = ink_to_white(50.0);
+        stops["stops"][0]["swatch"] = json!(names[1]);
+        run(&mut s, "paint.editGradient", stops);
+        run(&mut s, "swatch.merge", json!({"names": names}));
+        assert_eq!(gradient(&s, id).gradient.stops[0].swatch.as_deref(), Some(names[0]));
+        assert_eq!(first_stop(&s, id), (color, 0.5, source), "{names:?}");
+    }
+}
+
+/// Make Gradient links its stops to the swatches with the source of their tints.
+#[test]
+fn a_gradient_made_of_swatches_has_the_source_of_their_tints() {
+    let (mut s, _) = sourced();
+    let name = run(&mut s, "swatch.makeGradient", json!({"names": ["Ink", "White"]}))["name"].as_str().unwrap().to_string();
+    let Paint::Gradient(g) = doc(&s).swatch(&name).unwrap().paint.clone() else { panic!("a gradient swatch") };
+    let stop = g.gradient.stops.iter().find(|stop| stop.swatch.as_deref() == Some("Ink")).expect("the linked stop");
+    assert_eq!((stop.color, stop.tint_source()), (INK, Some(INK_RGB)));
+}
+
+/// Art pasted into another CMYK document brings its ink's RGB color for tints chosen there.
+#[test]
+fn pasted_art_brings_the_source_of_its_inks_tints() {
+    let (mut s, _) = sourced();
+    run(&mut s, "paint.editGradient", ink_to_white(50.0));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let pasted = NodeId(run(&mut s, "edit.paste", json!({}))["ids"][0].as_u64().unwrap());
+    assert_eq!(first_stop(&s, pasted), (INK_RGB.tinted(0.5), 0.5, Some(INK_RGB)));
+    assert_eq!(doc(&s).tint_paint("Ink", 0.3).unwrap().color(), Some(INK_RGB.tinted(0.3)));
+}
+
+/// An ink of the same name and CMYK color whose tints are mixed otherwise is another ink: pasted art
+/// merged with it shows its tints, and pasted art that keeps its own ink brings that as a copy.
+#[test]
+fn pasted_art_tells_two_inks_apart_by_the_source_of_their_tints() {
+    for (conflict, ink, color, source) in [("merge", "Ink", INK.tinted(0.5), None), ("add", "Ink 2", INK_RGB.tinted(0.5), Some(INK_RGB))] {
+        let (mut s, _) = sourced();
+        run(&mut s, "paint.editGradient", ink_to_white(50.0));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": INK, "spot": true}));
+        // A second paste finds the ink that the first one brought.
+        for _ in 0..2 {
+            let pasted = NodeId(run(&mut s, "edit.paste", json!({"swatchConflict": conflict}))["ids"][0].as_u64().unwrap());
+            assert_eq!(gradient(&s, pasted).gradient.stops[0].swatch.as_deref(), Some(ink), "{conflict}");
+            assert_eq!(first_stop(&s, pasted), (color, 0.5, source), "{conflict}");
+        }
+        assert_eq!(doc(&s).tint_paint("Ink", 0.3).unwrap().color(), Some(INK.tinted(0.3)), "{conflict}: the document's own ink");
+    }
+}
+
+/// A tint raised to the full ink takes its CMYK color and keeps the source for the gradient's mix.
+#[test]
+fn a_tint_adjusted_to_the_full_ink_keeps_its_source() {
+    let (mut s, id) = sourced();
+    run(&mut s, "paint.editGradient", ink_to_white(50.0));
+    run(&mut s, "edit.colors.adjustBalance", json!({"tint": 60}));
+    assert_eq!(first_stop(&s, id), (INK, 1.0, Some(INK_RGB)));
+    run(&mut s, "edit.colors.adjustBalance", json!({"tint": -50}));
+    assert_eq!(first_stop(&s, id), (INK_RGB.tinted(0.5), 0.5, Some(INK_RGB)));
+}
+
+/// A new swatch does not take the source of the tints of a deleted one of its name and color.
+#[test]
+fn a_deleted_swatch_leaves_no_tint_source() {
+    let grouped = [
+        ("swatch.newGroup", json!({"name": "Pair", "swatches": ["Ink"], "colors": ["#336699"]})),
+        ("swatch.editGroup", json!({"group": "Pair", "colors": [null, "#336699"]})),
+    ];
+    for steps in [&[("swatch.delete", json!({"name": "Ink"}))][..], &grouped] {
+        let (mut s, _) = sourced();
+        for (command, params) in steps {
+            run(&mut s, command, params.clone());
+        }
+        assert!(doc(&s).swatch("Ink").is_none(), "{steps:?}");
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": INK, "spot": true}));
+        assert_eq!(doc(&s).tint_paint("Ink", 0.5).unwrap().color(), Some(INK.tinted(0.5)), "{steps:?}");
     }
 }
 

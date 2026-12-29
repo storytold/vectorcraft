@@ -150,7 +150,7 @@ impl Member {
     /// Whether both are named instances of one variable font that `axes` set to the same design.
     fn same_design(&self, other: &Member, axes: &BTreeMap<String, f64>) -> bool {
         let file = |m: &Member| match m {
-            Member::Loaded(f) => (f.path.clone(), if f.path.is_some() { 0 } else { f.data().as_ptr() as usize }, f.index),
+            Member::Loaded(f) => (f.path.clone(), if f.path.is_some() { 0 } else { f.bytes.metadata().as_ptr() as usize }, f.index),
             Member::Cataloged(f, _) => (f.path.clone(), 0, f.index),
         };
         !axes.is_empty()
@@ -163,7 +163,7 @@ impl Member {
     /// whose file has only the default face's.
     fn legacy_family(&self) -> Option<String> {
         let (family, legacy) = match self {
-            Member::Loaded(f) if f.variations.is_empty() => (&f.family, f.skrifa().and_then(|font| name(&font, &[StringId::FAMILY_NAME]))),
+            Member::Loaded(f) if f.variations.is_empty() => (&f.family, f.metadata().and_then(|font| name(&font, &[StringId::FAMILY_NAME]))),
             Member::Cataloged(f, _) if f.variations.is_empty() => (&f.family, f.legacy_family.clone()),
             _ => return None,
         };

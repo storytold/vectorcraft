@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 
-use vectorcraft_doc::Knockout;
-use vectorcraft_render::effects::builds_solid;
-
+use super::super::edit::{editable_roots, roots_in_paint_order};
 use super::mesh::whole;
 use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
     bad, check_numbers, has_selection, json, named_ids, selected_roots, switch_or, text_param,
 };
+pub(in super::super) use vectorcraft_flatten::envelope::{fix_ids, in_knockout_group, keep_own_look};
 
 pub(super) fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
@@ -40,10 +39,12 @@ pub(super) fn roots_param(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 }
 
 /// [`roots_param`] with a compound path in place of a named path of it, as a selected one stands for
-/// its compound path: for commands that move the objects into a new one.
-pub(super) fn whole_roots_param(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// its compound path: for a command `cmd` that moves the objects into a new one. A named object that
+/// is hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+pub(super) fn whole_roots_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let roots = roots_param(s, p)?;
-    Ok(crate::cmd::edit::roots_in_paint_order(&s.doc()?.doc, &roots))
+    let d = &s.doc()?.doc;
+    if named_ids(p)?.is_some() { editable_roots(d, &roots, cmd) } else { Ok(roots_in_paint_order(d, &roots)) }
 }
 
 /// Selected nodes of a kind (the selection itself or an ancestor). None while an object of a
@@ -119,9 +120,13 @@ pub(super) fn wrap(
     Ok(id)
 }
 
-/// Put `nodes` where `id` was (replacing it). Returns their ids.
-pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Result<Vec<NodeId>> {
+/// Put `nodes` where `id` was (replacing it). One node that replaces a clipping path clips in its
+/// place. Returns their ids.
+pub(super) fn replace_with(d: &mut Document, id: NodeId, mut nodes: Vec<Node>) -> Result<Vec<NodeId>> {
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+    if let [node] = nodes.as_mut_slice() {
+        crate::cmd::object::mark_replacement(d, &[id], node);
+    }
     d.remove(id)?;
     let mut out = vec![];
     for (k, n) in nodes.into_iter().enumerate() {
@@ -129,42 +134,6 @@ pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Re
         d.insert(par, idx + k, n)?;
     }
     Ok(out)
-}
-
-/// Give `g`, the group live object `n` expands into ([`live::expanded_group_with_children`]), the
-/// object effects, object attributes (text wrap and perspective plane included) and bounding box
-/// angle of `n`. Effects that `g` has already apply before those of `n`. A visible Pathfinder effect
-/// of `n`, which does nothing on a live object, is left off, as it would combine the art in the
-/// group. That of a blend, an envelope or a repeat with a 3D effect stays on for its faces, with the
-/// group marked, so the caller settles it ([`Node::take_effects_as_group`]). A live object draws no
-/// fills or strokes of its own, so the group gets none. With a visible 3D effect of `n` the group's
-/// Knockout Group is Off, so its solids draw as those of `n` ([`builds_solid`]).
-pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
-    if builds_solid(n) {
-        g.knockout = Knockout::Off;
-    }
-    g.extras = n.extras.clone();
-    g.bbox_angle = n.bbox_angle;
-    if !n.appearance.effects.is_empty() {
-        let first = std::mem::take(&mut g.appearance.effects);
-        g.take_effects_as_group(n);
-        g.appearance.effects.splice(0..0, first);
-    }
-}
-
-/// Fresh ids for any id-0 (generated) node in `n`'s subtree; keeps real ids. A Transform effect with
-/// Random on takes its shares by the id, so that of a generated node gets the values it draws with
-/// under id 0 first.
-pub(in super::super) fn fix_ids(d: &mut Document, n: &mut Node) {
-    if n.id == NodeId(0) {
-        vectorcraft_doc::random_transform::settle_own(n);
-        d.set_fresh_id(n);
-    }
-    n.remap_blend_child_ids(|n| {
-        for c in n.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(c));
-        }
-    });
 }
 
 // ---------- Blend ----------

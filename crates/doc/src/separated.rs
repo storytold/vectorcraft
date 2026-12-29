@@ -11,12 +11,12 @@ use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
 
 use crate::ImageBlob;
-use crate::cmyk::Inks;
+use crate::cmyk::{Inks, TooLarge};
 
 /// Most plates a separated image holds.
 pub const MAX_PLATES: usize = 64;
 /// Most directories a separated image's TIFF holds: its composite and its plates.
-pub(crate) const MAX_DIRECTORIES: usize = MAX_PLATES + 1;
+const MAX_DIRECTORIES: usize = MAX_PLATES + 1;
 /// Longest ink name kept (bytes).
 pub const MAX_NAME: usize = 255;
 /// Most ink amounts the plates of one image hold together (512 MB).
@@ -27,11 +27,7 @@ pub const MAX_PIXELS: u64 = 1 << 26;
 /// How a plate's ImageDescription starts.
 const MARK: &str = "VectorCraft plate ";
 /// One plate name in hex, four decimal equivalents and the marker fit in this ASCII tag.
-pub(crate) const MAX_PLATE_DESCRIPTION: usize = 1024;
-
-pub(crate) fn plate_description(bytes: &[u8]) -> bool {
-    bytes.len() <= MAX_PLATE_DESCRIPTION && bytes.starts_with(MARK.as_bytes())
-}
+const MAX_PLATE_DESCRIPTION: usize = 1024;
 
 /// How the composite's ImageDescription starts when plates were read from files of their own.
 const FILES_MARK: &str = "VectorCraft plate files";
@@ -254,6 +250,27 @@ impl Separated {
     }
 }
 
+/// How far a tint transform may show a process ink from what the inks it stands for give together
+/// ([`mixes_inks`]): two steps of an 8-bit sample.
+const MIX_TOLERANCE: f32 = 2.0 / 255.0;
+
+/// Does a file's tint transform show the ink amounts `amounts` as the inks printed together? It
+/// gives the process inks `shown` for them, and each ink alone at 100 % the process inks
+/// `equivalents` holds for it (all 0..1). Each process ink must lie between the inks mixed as
+/// [`Separated::composite`] mixes them and their sum, at most 1: files use either, and both show
+/// one ink alone the same. `false` when there isn't one equivalent per amount.
+pub fn mixes_inks(amounts: &[f32], equivalents: &[[f32; 4]], shown: [f32; 4]) -> bool {
+    let (mut clear, mut sum) = ([1.0f32; 4], [0.0f32; 4]);
+    for (t, equivalent) in amounts.iter().zip(equivalents) {
+        for ((c, s), e) in clear.iter_mut().zip(&mut sum).zip(equivalent) {
+            *c *= 1.0 - t * e;
+            *s += t * e;
+        }
+    }
+    amounts.len() == equivalents.len()
+        && shown.iter().zip(clear).zip(sum).all(|((v, c), s)| (1.0 - c - MIX_TOLERANCE..=s.min(1.0) + MIX_TOLERANCE).contains(v))
+}
+
 /// A plate's ImageDescription: the mark, its equivalent and its name in hexadecimal (TIFF text is
 /// ASCII).
 fn description(p: &InkPlate) -> String {
@@ -309,7 +326,7 @@ const MAX_CLIP: usize = 16 << 20;
 /// The maximum first-directory description, including the path, ink and linked plate metadata.
 pub(crate) const MAX_DESCRIPTION: usize = MAX_CLIP * 2 + MAX_PLATES * (MAX_FILE_NAME * 2 + 48) + 128 * 1024;
 
-fn composite_description(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<String> {
+fn composite_description(d: &mut crate::cmyk::ShownDecoder<'_>) -> Option<String> {
     use tiff::tags::{Tag, Type};
 
     let mut ifd = d.image_ifd();
@@ -490,35 +507,51 @@ impl ImageBlob {
     }
 
     /// The plates of a separated image; `None` for other images, and ones whose plates can't be
-    /// read. The plates of the last image read are kept for the next call (print separates one
-    /// image plate after plate).
+    /// read or are larger than the free memory. The plates of the last image read are kept for the
+    /// next call (print separates one image plate after plate).
     pub fn separated(&self) -> Option<Arc<Separated>> {
+        self.try_separated().ok().flatten()
+    }
+
+    /// [`Self::separated`], with an error when there isn't enough memory for the plates: for callers
+    /// that would otherwise show or write the image's composite in their place.
+    pub fn try_separated(&self) -> Result<Option<Arc<Separated>>, TooLarge> {
         self.read_separated(false)
     }
 
-    /// Decode the image plates, stopping between planes if the current job is canceled.
-    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, crate::cancel::Cancelled> {
-        crate::cancel::check()?;
+    /// [`Self::separated`], stopping between planes if the current job is canceled, with an error
+    /// when it was and when there isn't enough memory for the plates.
+    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, PlatesStopped> {
+        crate::cancel::check().map_err(|_| PlatesStopped::Cancelled)?;
         let plates = self.read_separated(true);
-        crate::cancel::check()?;
-        Ok(plates)
+        crate::cancel::check().map_err(|_| PlatesStopped::Cancelled)?;
+        plates.map_err(|TooLarge| PlatesStopped::TooLarge)
     }
 
-    fn read_separated(&self, cancellable: bool) -> Option<Arc<Separated>> {
+    fn read_separated(&self, cancellable: bool) -> Result<Option<Arc<Separated>>, TooLarge> {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
         }
         if !self.is_separated() {
-            return None;
+            return Ok(None);
         }
         let key = self.content_key();
         if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
-            return Some(cached);
+            return Ok(Some(cached));
         }
-        let plates = Arc::new(read_plates(&self.bytes, cancellable)?);
+        let Some(plates) = read_plates(&self.bytes, cancellable).transpose()?.map(Arc::new) else { return Ok(None) };
         LAST.with_borrow_mut(|last| *last = Some((key, plates.clone())));
-        Some(plates)
+        Ok(Some(plates))
     }
+}
+
+/// Why [`ImageBlob::separated_cancellable`] stopped before it had every plate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatesStopped {
+    /// The job that reads them was canceled.
+    Cancelled,
+    /// There isn't enough memory for them ([`TooLarge`]).
+    TooLarge,
 }
 
 /// Whether these bytes of an ImageDescription contain the marker of a stored spot PSD.
@@ -553,8 +586,9 @@ fn is_psd_separated_tiff(bytes: &[u8]) -> bool {
     header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
 }
 
-/// The plates of TIFF `bytes`, each the size of its first image.
-fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
+/// The plates of TIFF `bytes`, each the size of its first image. An error when there isn't enough
+/// memory for one.
+fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Result<Separated, TooLarge>> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let description = composite_description(&mut d).unwrap_or_default();
@@ -581,7 +615,11 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
         }
-        let data = crate::cmyk::gray_samples(&mut d, n)?.into_iter().map(|v| 255 - v).collect();
+        let mut data = match crate::cmyk::gray_samples(&mut d, n)? {
+            Ok(data) => data,
+            Err(e) => return Some(Err(e)),
+        };
+        data.iter_mut().for_each(|v| *v = 255 - *v);
         plates.push(InkPlate { name, cmyk, data });
         if cancellable {
             crate::cancel::progress_step("Reading image plates");
@@ -590,7 +628,7 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
     if cancellable {
         crate::cancel::check().ok()?;
     }
-    Some(Separated::new(w, h, plates)?.with_psd_equivalents(equivalents))
+    Some(Ok(Separated::new(w, h, plates)?.with_psd_equivalents(equivalents)))
 }
 
 #[cfg(test)]
@@ -621,9 +659,21 @@ mod tests {
             })
         };
         let result = crate::cancel::scope(&token, Some(sink), || blob.separated_cancellable());
-        assert!(matches!(result, Err(crate::cancel::Cancelled)));
+        assert_eq!(result, Err(PlatesStopped::Cancelled));
         assert_eq!(*seen.borrow(), [1]);
         assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    /// Plates without the memory for one of them are refused, and read once there is enough.
+    #[test]
+    fn plates_without_the_memory_for_one_are_refused() {
+        use crate::cmyk::with_image_room;
+        let mut own = two();
+        own.plates[0].data = vec![9, 90];
+        let blob = ImageBlob::separated_tiff(&own, None, &[]).unwrap();
+        assert_eq!(with_image_room(1, || blob.separated_cancellable()), Err(PlatesStopped::TooLarge));
+        assert_eq!(with_image_room(1, || blob.try_separated()), Err(TooLarge));
+        assert_eq!(with_image_room(2, || blob.separated_cancellable()).unwrap().as_deref(), Some(&own));
     }
 
     #[test]
@@ -659,6 +709,23 @@ mod tests {
         // Magenta: 0.6 × 128/255; yellow: 128/255.
         assert_eq!(&c.data[..4], &[255, 77, 128, 0]);
         assert_eq!(&c.data[4..], &[0, 0, 0, 0]);
+    }
+
+    /// Half of cyan and half of an ink of 60 % cyan and 100 % yellow: 65 % cyan mixed as the
+    /// composite mixes them, 80 % added up. A transform within that range shows both inks.
+    #[test]
+    fn a_tint_transform_shows_the_inks_mixed_or_added_up() {
+        let equivalents = [[1.0, 0.0, 0.0, 0.0], [0.6, 0.0, 1.0, 0.0]];
+        let shows = |cyan: f32, yellow: f32| mixes_inks(&[0.5, 0.5], &equivalents, [cyan, 0.0, yellow, 0.0]);
+        assert!(shows(0.65, 0.5), "mixed as the composite");
+        assert!(shows(0.8, 0.5), "added up");
+        assert!(!shows(0.5, 0.5), "the second ink left out of the cyan");
+        assert!(!shows(0.9, 0.5), "more than the inks hold");
+        assert!(!shows(0.65, 0.25), "a tint that isn't proportional");
+        assert!(!mixes_inks(&[0.5, 0.5], &equivalents, [0.65, 0.2, 0.5, 0.0]), "an ink neither holds");
+        assert!(!mixes_inks(&[0.5], &equivalents, [0.5, 0.0, 0.0, 0.0]), "an equivalent without an amount");
+        // Three quarters of each add up past 1: the sum stops there.
+        assert!(mixes_inks(&[0.75, 0.75], &equivalents, [1.0, 0.0, 0.75, 0.0]));
     }
 
     #[test]

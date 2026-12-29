@@ -12,7 +12,6 @@ use super::*;
 
 const LABEL: &str = tl_later!("Auto Space and Kern");
 const CHANGED: &str = tl_later!("The drawing or the font changed before the kerning was ready. Choose Auto Space and Kern again.");
-
 /// The settings that the spacing and the kerning do not depend on.
 const FREE: [&str; 3] = ["family", "sample", "characterSets"];
 
@@ -55,11 +54,12 @@ impl AutoKern {
     }
 }
 
-/// Opens the Kerning tab of Create Font and starts a run, as the command does without parameters.
+/// Opens the Kerning tab of Create Font and asks for a run for the active drawing, as the command does without
+/// parameters.
 pub(crate) fn open(app: &mut VectorcraftApp) {
     app.ui.font_studio.get_or_insert_with(Default::default).open = true;
     app.ui.font_studio_view.tab = window::Tab::Kerning;
-    app.ui.font_studio_view.auto_kern = true;
+    app.ui.font_studio_view.auto_kern.extend(app.session.active().map(|state| state.uid));
 }
 
 /// Shows the controls. → whether a setting changed.
@@ -103,13 +103,17 @@ pub(super) fn show(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option<&
 }
 
 /// Saves the settings shown, so undo takes back the spacing and the kerning alone, and starts the job. Settings that the
-/// run can put right, such as the pairs of a lost artboard, do not save yet; the result then saves them too.
+/// run can put right, such as the pairs of a lost artboard, do not save yet; the result then saves them too. Saved
+/// settings that cannot be read stay as they are: only Save Settings replaces them, and the run needs it first.
 pub(super) fn start(studio: &mut Studio, app: &mut VectorcraftApp) -> Result<(), String> {
     if studio.auto_kern.running.is_some() {
         return Ok(());
     }
     if app.session.tool_editing() {
         return Err("Finish the current tool edit before working with the font.".into());
+    }
+    if studio.unread.is_some() {
+        return Err("Save the settings before you space and kern the font.".into());
     }
     studio.auto_kern.made = None;
     let replace = studio.auto_kern.replace;
@@ -208,7 +212,7 @@ mod tests {
     use craft_geom::{BezPath, PathData, Rect};
     use vectorcraft_doc::{Appearance, Document, Node};
 
-    use super::super::tests::{canvas_point_beside_create_font, clean_glyph_panel, open_tab};
+    use super::super::tests::{canvas_point_beside_create_font, clean_glyph_panel, font_action, open_tab};
     use super::*;
     use crate::tests::panel_harness::Panel;
 
@@ -297,6 +301,37 @@ mod tests {
         panel.frame();
         assert_eq!(saved_pairs(&panel), "");
         assert_eq!(studio(&panel).family, "Proof", "the settings shown before the run stay saved");
+    }
+
+    /// A run does not replace saved settings that cannot be read. Save Settings does, and the run works after it.
+    #[test]
+    fn a_run_waits_for_a_save_when_the_saved_settings_cannot_be_read() {
+        let jobs = Arc::new(ManualJobs::new());
+        let mut panel = kerning_tab(&jobs);
+        let unreadable = serde_json::json!({"family": "Kept", "margin": "wide"});
+        if let Some(state) = panel.app().session.active_mut() {
+            Arc::make_mut(&mut state.doc).unknown.insert(KEY.into(), unreadable.clone());
+        }
+        panel.frame();
+        panel.frame();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            assert!(studio.unread.is_some());
+            studio.family = "Proof".into();
+        }
+        panel.frame();
+        let saved = |panel: &Panel| panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+
+        panel.click(LABEL);
+        panel.frame();
+        assert_eq!(saved(&panel), Some(unreadable));
+        assert!(studio(&panel).auto_kern.running.is_none());
+        assert_eq!(studio(&panel).error, "Save the settings before you space and kern the font.");
+
+        font_action(&mut panel, "Save Settings");
+        panel.frame();
+        panel.click(LABEL);
+        finish_jobs(&mut panel, &jobs);
+        assert!(saved_pairs(&panel).contains("AV -"));
     }
 
     #[test]
@@ -481,6 +516,83 @@ mod tests {
         panel.frame();
         panel.frame();
         assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
+    }
+
+    /// Closing the drawing stops its run, whether the window shows that drawing or another one.
+    #[test]
+    fn closing_the_drawing_stops_its_run() {
+        for shown in [true, false] {
+            let jobs = Arc::new(ManualJobs::new());
+            let mut panel = kerning_tab(&jobs);
+            panel.click(LABEL);
+            panel.frame();
+            let progress = studio(&panel).auto_kern.running.unwrap().progress;
+            let font = panel.app().session.active_index().unwrap();
+            panel.app().session.add_document(Document::new(300., 300.), None);
+            panel.frame();
+            if shown {
+                panel.app().session.set_active(font);
+                panel.frame();
+            }
+            assert!(!progress.cancelled(), "another active drawing leaves the run alone");
+
+            assert!(panel.app().session.close_document(font));
+            panel.frame();
+            assert!(progress.cancelled(), "the closed drawing was shown: {shown}");
+            finish_jobs(&mut panel, &jobs);
+            assert!(studio(&panel).auto_kern.running.is_none());
+            assert_eq!((saved_pairs(&panel), studio(&panel).error), (String::new(), String::new()));
+        }
+    }
+
+    /// Create Font after the command was chosen in the first of two drawings, with the second one active. The second has the
+    /// same letters and font settings, so a run could start on it. → the panel and the tab of the first drawing.
+    fn command_before_another_drawing(jobs: &Arc<ManualJobs>) -> (Panel, usize) {
+        let mut app = app_with_letters(jobs);
+        app.run("document.setFontSettings", serde_json::json!({"family": "Proof"})).unwrap();
+        let mut panel = clean_glyph_panel(app);
+        crate::menus::invoke(&mut panel.app(), vectorcraft_engine::font_auto_kern::COMMAND, serde_json::json!({}));
+        let first = panel.app().session.active_index().unwrap();
+        let copy = panel.app().session.active().unwrap().doc.as_ref().clone();
+        panel.app().session.add_document(copy, None);
+        panel.frame();
+        panel.frame();
+        assert!(studio(&panel).auto_kern.running.is_none(), "the run is not for the second drawing");
+        (panel, first)
+    }
+
+    #[test]
+    fn a_run_waits_for_the_drawing_the_command_was_chosen_in() {
+        let jobs = Arc::new(ManualJobs::new());
+        let (mut panel, first) = command_before_another_drawing(&jobs);
+        finish_jobs(&mut panel, &jobs);
+        assert_eq!(saved_pairs(&panel), "");
+
+        panel.app().session.set_active(first);
+        panel.frame();
+        assert!(studio(&panel).auto_kern.running.is_some());
+        finish_jobs(&mut panel, &jobs);
+        assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
+    }
+
+    #[test]
+    fn closing_the_window_or_the_drawing_drops_a_run_that_waits() {
+        let jobs = Arc::new(ManualJobs::new());
+        let (mut panel, first) = command_before_another_drawing(&jobs);
+        panel.app().ui.font_studio.as_mut().unwrap().open = false;
+        panel.frame();
+        panel.app().ui.font_studio.as_mut().unwrap().open = true;
+        panel.app().session.set_active(first);
+        panel.frame();
+        panel.frame();
+        assert!(studio(&panel).auto_kern.running.is_none());
+
+        let (mut panel, first) = command_before_another_drawing(&jobs);
+        assert!(!panel.app().ui.font_studio_view.auto_kern.is_empty());
+        assert!(panel.app().session.close_document(first));
+        panel.frame();
+        assert!(panel.app().ui.font_studio_view.auto_kern.is_empty());
+        assert!(studio(&panel).auto_kern.running.is_none());
     }
 
     #[test]

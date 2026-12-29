@@ -1,4 +1,5 @@
-use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, node_outline, outline_snap, shape_builder_shapes};
+use super::clipped::{clip_inputs, is_masked, lines_of};
+use super::lookup::{Face, GAP_SEARCHES, MAPS_BUILT, MERGES_COMPUTED, faces_of, fill_closes, node_outline, outline_snap, shape_builder_shapes};
 use super::*;
 
 /// Shape Builder hover hatch colour (neutral grey) and Live Paint highlight red.
@@ -35,6 +36,8 @@ pub struct BuilderMap {
     /// Pieces of the other inputs' outlines (cut wherever paths meet), keyed by input index, with
     /// their bounds: the edges erasing deletes. Only in a map made `with_edges`.
     pub edges: Vec<(po::Shape, Rect)>,
+    /// Input indices of clip groups whose edges are excluded, in paint order.
+    pub clip_inputs: Vec<usize>,
     /// The Gap Detection distance the map closes gaps up to (0: off).
     pub gap: f64,
     /// Whether the gap search over `shapes` with `gap` passes its work limit.
@@ -90,7 +93,7 @@ impl BuilderMap {
     /// The same arrangement with Gap Detection, using the shared Live Paint gap finder.
     pub fn with_gap<'a>(doc: &'a Document, roots: &[NodeId], with_edges: bool, open_filled_as_closed: bool, gap: f64) -> (Self, Vec<&'a Node>) {
         let (shapes, leaves) = shape_builder_shapes(doc, roots, open_filled_as_closed);
-        (Self::of_shapes(shapes, with_edges, gap), leaves)
+        (Self::of_shapes(shapes, with_edges, gap).without_clip_edges(clip_inputs(doc, &leaves)), leaves)
     }
 
     /// The map of `shapes` (the inputs, back → front, as [`shape_builder_shapes`] gives them), with
@@ -126,6 +129,7 @@ impl BuilderMap {
             regions: faces_of(arr.regions),
             lines: bounded(lines),
             edges: bounded(arr.edges),
+            clip_inputs: vec![],
             gap,
             gaps_limited: std::sync::OnceLock::from(report.is_limited()),
             gap_report: Some(report),
@@ -146,6 +150,15 @@ impl BuilderMap {
                 Self { shapes, gap, gaps_limited: std::sync::OnceLock::from(true), ..Default::default() }
             }
         }
+    }
+
+    /// Keep clip group outlines in the regions and exclude them from edge hits by sorted input index.
+    pub fn without_clip_edges(mut self, clip_inputs: Vec<usize>) -> Self {
+        if !clip_inputs.is_empty() {
+            self.edges.retain(|(edge, _)| clip_inputs.binary_search(&(edge.key as usize)).is_err());
+        }
+        self.clip_inputs = clip_inputs;
+        self
     }
 
     /// Whether either search that built this map exceeded its work budget. A manually
@@ -432,20 +445,31 @@ impl BuilderMap {
     }
 }
 
-/// What a merge needs of each input besides the map: its outline as drawn ([`node_outline`]) and
+/// What a merge needs of each input besides the map: its outline as drawn ([`merge_inputs`]) and
 /// whether its fill closes its open subpaths (Consider Open Filled Paths as Closed, and a fill row
-/// that draws).
+/// that draws there, [`fill_closes`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeInput {
     pub outline: Option<PathData>,
     pub fill_closes: bool,
 }
 
-/// The [`MergeInput`] of each of `leaves`.
-pub fn merge_inputs(leaves: &[&Node], open_filled_as_closed: bool) -> Vec<MergeInput> {
+/// The [`MergeInput`] of each of `leaves`, the objects of `doc` that `shapes` came from
+/// ([`shape_builder_shapes`]). A clip group, and an object that a clipping mask around it cuts, has
+/// the outline of its shape: what the masks show of it.
+pub fn merge_inputs(doc: &Document, leaves: &[&Node], shapes: &[po::Shape], open_filled_as_closed: bool) -> Vec<MergeInput> {
+    // Closing an open subpath keeps its anchors, and cutting it to a mask does not.
+    let same =
+        |a: &PathData, b: &PathData| a.subpaths.len() == b.subpaths.len() && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| a.anchors == b.anchors);
+    let lines = lines_of(doc, leaves);
     leaves
         .iter()
-        .map(|l| MergeInput { outline: node_outline(l).map(|o| o.0), fill_closes: open_filled_as_closed && l.appearance.has_drawn_fill() })
+        .zip(shapes)
+        .zip(&lines)
+        .map(|((l, s), line)| MergeInput {
+            outline: node_outline(l).map(|o| o.0).filter(|o| !is_masked(doc, line) || same(o, &s.path)).or_else(|| Some(s.path.clone())),
+            fill_closes: open_filled_as_closed && !is_clip_input(doc, l) && fill_closes(doc, l),
+        })
         .collect()
 }
 
@@ -492,6 +516,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
         .map(|(i, sh)| {
             let input = inputs.get(i)?;
             let in_union = picked.iter().any(|r| r.sources.contains(&i));
+            let cuts = if map.clip_inputs.binary_search(&i).is_ok() { &[][..] } else { cuts.as_slice() };
             let has_line_pieces = map.lines.iter().any(|(line, _)| line.key == i as u64);
             if (has_line_pieces && !sh.path.subpaths.iter().any(|sp| sp.closed)) || (!in_union && cuts.is_empty()) {
                 return None;
@@ -544,7 +569,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
             let mut cut = false;
             // An edge can be on the outline of several unions, and is cut out of each.
             for part in parts.iter_mut().chain(std::iter::once(&mut fallback_open)) {
-                for piece in &cuts {
+                for piece in cuts {
                     if let Some(r) = po::cut_out(part, piece, input.fill_closes, cut_tol) {
                         *part = r;
                         cut = true;

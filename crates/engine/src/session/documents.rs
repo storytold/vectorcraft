@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
-use vectorcraft_render::effects::stroke;
+use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
@@ -36,13 +36,18 @@ impl Session {
         vectorcraft_doc::placed_document::set_loader(cmd::place::document::read_document);
         vectorcraft_doc::placed_document::set_file_reader(cmd::place::document::read_file_again);
         vectorcraft_doc::placed_document::set_read_check(|path| file_access::check_read(path).is_ok());
-        // The background workers of placed documents read files in the scope that asked.
-        vectorcraft_render::placed_document::set_scope_capture(|| {
+        // Callers that may read different files get reads of their own of a placed document.
+        vectorcraft_doc::placed_document::set_read_scope(|| std::sync::Arc::new(file_access::ScopeHandle::capture_now()));
+        // The background workers of placed documents and the threads with a deep stack read files in
+        // the scope that asked.
+        vectorcraft_doc::placed_document::set_scope_capture(|| {
             let scope = file_access::ScopeHandle::capture();
             Box::new(move |f: &mut dyn FnMut()| scope.run(f))
         });
+        // The document crate keeps what the hooks for clicks and bounds give it, so they evaluate
+        // effects in full also while the geometry of a plug-in's output is limited.
         // Clicks find an image's own fills and strokes where their effects draw them.
-        vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        vectorcraft_doc::hit::set_image_paint(|doc, n| whole_geometry_work(|| vectorcraft_render::effects::image_paint(doc, n)));
         // Clicks and marquees find the letters that stand out of a type area or off a type path.
         vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
         // An image that a renderer found it can't decode covers nothing.
@@ -67,10 +72,10 @@ impl Session {
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
-        vectorcraft_doc::hit::set_clip_region(vectorcraft_render::effects::reshaped_clip_outline);
+        vectorcraft_doc::hit::set_clip_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::reshaped_clip_outline(clip)));
         // Clicks and marquees find paths, compound paths, groups, layers and live objects where their
         // geometry effects draw them.
-        vectorcraft_doc::hit::set_drawn_art(vectorcraft_render::effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_drawn_art(|symbols, n| whole_geometry_work(|| vectorcraft_render::effects::preview::drawn_art(symbols, n)));
         vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_render::effects::has_geometry(&n.appearance.effects));
         vectorcraft_doc::hit::set_trimmed_stroke_hit(
             stroke::trimmed_stroke_hit,
@@ -80,11 +85,17 @@ impl Session {
         );
         // Clicks find a blend's steps and an envelope's distorted art where the canvas draws them,
         // evaluated again when the fonts, hyphenation exceptions, plug-ins or stroke trimming change.
-        vectorcraft_doc::hit::set_live_art(vectorcraft_render::effects::expand_live, || {
-            let mut h = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()), &mut h);
-            std::hash::Hasher::finish(&h)
-        });
+        vectorcraft_doc::hit::set_live_art(
+            |doc, n| whole_geometry_work(|| vectorcraft_render::effects::expand_live(doc, n)),
+            || {
+                let mut h = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(
+                    &(vectorcraft_text::layout_inputs(), vectorcraft_render::effects::plugin_revision(), stroke::trim_key()),
+                    &mut h,
+                );
+                std::hash::Hasher::finish(&h)
+            },
+        );
         // Envelopes map type from the bounds of its glyph outlines, underlines and strikethroughs.
         vectorcraft_text::register_envelope_ink();
         // Exports bake Vector Halftone into the dots the renderer samples.
@@ -141,8 +152,10 @@ impl Session {
             depth: 0,
             suppress_step_subject: false,
             replaying: false,
+            drawn_by_hand: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            setter: vectorcraft_doc::process_setting::Setter::unique(),
             deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
@@ -217,6 +230,8 @@ impl Session {
             weight_given_back: None,
             explicit_undo_group: None,
             batch_stash: None,
+            action_art: None,
+            step_art: Vec::new(),
             rotate_pivot_rel: None,
             closed: Default::default(),
             batch_step_prefix: None,
@@ -237,7 +252,6 @@ impl Session {
             art_hand_off: None,
             embed_hand_off: None,
             trace_hand_off: None,
-            trace_enlarger: None,
             centerline_hand_off: None,
             concept: Default::default(),
             retype_hand_off: None,
@@ -269,6 +283,7 @@ impl Session {
             feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
+            pressed_art_in: None,
             press_drag: None,
             press_options: None,
             press_options_stored: false,
@@ -283,6 +298,7 @@ impl Session {
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
+            original_outlines: None,
             search_threads: None,
             link_stamps: Default::default(),
             link_scan: None,
@@ -336,24 +352,33 @@ impl Session {
         self.active
     }
 
-    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
-    /// active document when it is one of them, else the first.
-    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
-        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
-        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts. When
+    /// there is none and `converted` is set, a document without a file of its own that was
+    /// converted from such a file counts ([`DocState::converted_from`]), unless the file has
+    /// changed on disk since. Of several, the active document when it is one of them, else the
+    /// first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool, converted: bool) -> Option<usize> {
+        let find = |from_file: &dyn Fn(&DocState) -> bool| {
+            self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+        };
+        let own = find(&|st| st.path.as_deref().is_some_and(&is_file));
+        if own.is_some() || !converted {
+            return own;
+        }
+        find(&|st| st.converted_from().is_some_and(|source| is_file(&source.path) && !source.changed()))
     }
 
     /// What opening a file answers when it brings the open document `index` to the front instead
     /// of reading the file: `activated: true` with the keys of `document.open`'s result that
-    /// describe the document. `restored` and the link reports belong to a read, so they are left
-    /// out. `None`: no such document.
+    /// describe the document; `format` is the file's for a document converted from it. `restored`
+    /// and the link reports belong to a read, so they are left out. `None`: no such document.
     pub fn activated_reply(&self, index: usize) -> Option<Value> {
         let st = self.docs.get(index)?;
         Some(json!({
             "index": index,
             "title": st.title(),
             "fileInfoTitle": st.doc.info_title(),
-            "format": st.format,
+            "format": st.converted_from().map_or(st.format, |source| source.format.as_str()),
             "warnings": [],
             "activated": true,
         }))
@@ -695,10 +720,21 @@ impl Session {
 
     /// Refresh text bounds before opening, including already measured type when fonts were loaded.
     pub(crate) fn refresh_text_bounds_after_font_load(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
+        Self::measure_and_wrap_text(doc, fonts_loaded, None)
+    }
+
+    /// Measure type and resolve wrap, recording changed graph designs for clipboard placement when requested.
+    pub(crate) fn measure_and_wrap_text(doc: &mut Document, fonts_loaded: bool, rewrapped_designs: Option<&mut BTreeSet<String>>) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+        let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
         let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc, fonts_loaded);
-        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+        let refresh = |doc: &mut Document| cmd::textwrap::refresh_all_after_measurement(before.as_ref(), doc);
+        let warning = match rewrapped_designs {
+            Some(names) => cmd::textwrap::track_rewrapped_designs(doc, names, refresh),
+            None => refresh(doc),
+        };
+        if let Some(warning) = warning {
             warnings.push(warning.into());
         }
         // With the fonts and wrap shapes settled, type that keeps its file's lines can tell which
@@ -749,6 +785,7 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
+            let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             for tree in text_trees_mut(doc) {
                 each_text_where(tree, &mut stale, &mut cmd::typecmd::refresh_bounds_for_first_frame);
@@ -757,7 +794,7 @@ impl Session {
             // been measured again: the text holding one whose size changed is measured again too,
             // a symbol's type before the type that shows that symbol inline.
             doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-            if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+            if let Some(warning) = cmd::textwrap::refresh_all_after_measurement(before.as_deref(), doc) {
                 log::warn!("{warning}");
             }
         });
@@ -1006,6 +1043,9 @@ impl Session {
         doc.resolve_inline_art();
         // Ruler guides a reader left in the saved list become nodes on their layers.
         doc.guides_into_nodes();
+        // Clipping paths go on top of their art, where Make Clipping Mask leaves them, whatever
+        // file the document came from (after the ruler guides: they go under them).
+        vectorcraft_format::put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
         cmd::dimension::conform(&mut doc);
         // Type in no thread numbers its list paragraphs from 1 (an edit checks only what it changed).
         cmd::threads::restart_all_unthreaded_counts(&mut doc);
@@ -1044,6 +1084,7 @@ impl Session {
         cmd::compositefonts::filter_loaded(&mut doc);
         doc.resolve_inline_art();
         doc.guides_into_nodes();
+        vectorcraft_format::put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
         cmd::dimension::conform(&mut doc);
         cmd::threads::restart_all_unthreaded_counts(&mut doc);
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
@@ -1094,7 +1135,10 @@ impl Session {
         }
         st.converted = old.converted;
         st.imported_from = old.imported_from.clone();
+        st.also_imported_from = old.also_imported_from.clone();
         st.import_losses = old.import_losses.clone();
+        st.source_file = old.source_file.clone();
+        st.other_losses = old.other_losses.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
@@ -1102,7 +1146,7 @@ impl Session {
         st.document_fonts = old.document_fonts.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
-            stash.docs.push(old);
+            stash.keep(old);
         }
         if back {
             self.measure_back_document(index);
@@ -1189,7 +1233,7 @@ impl Session {
         let tabs = self.docs.iter().map(|d| d.uid).collect();
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
-            stash.docs.push(old);
+            stash.keep(old);
         } else if self.keeps_closed() {
             self.list_closed(old, tabs);
         }
@@ -1258,15 +1302,16 @@ fn measured_before_packs(doc: &Document) -> bool {
 }
 
 /// The threads of `doc` that may break between their frames elsewhere since the Language packs
-/// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
-/// the document was measured before that change or measuring it since then failed (`threads_wait`:
-/// [`DocState::threads_wait_for_packs`]). A word that moves to another frame can leave every frame
-/// measuring as before.
+/// changed, as a frame of each: those with type in a language whose breaks a pack changes, by its
+/// patterns or its exception words, when the document was measured before that change or measuring
+/// it since then failed (`threads_wait`: [`DocState::threads_wait_for_packs`]). A word that moves
+/// to another frame can leave every frame measuring as before.
 fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId> {
+    use vectorcraft_text::hyphen::language_breaks_change_with_a_pack;
     if !threads_wait && !measured_before_packs(doc) {
         return vec![];
     }
-    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
+    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| language_breaks_change_with_a_pack(r.style.language.as_deref()));
     let frame = |thread: &Vec<NodeId>| thread.iter().copied().find(|id| cmd::threads::text_of(doc, *id).is_some_and(reads_a_pack));
     doc.text_threads.iter().filter_map(frame).collect()
 }
@@ -1337,10 +1382,17 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     }
     // Inline graphics take their size from their symbols' art, measured above.
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-    // As after an edit: area type follows its wrap objects, threads with a frame that changed
-    // flow again, and the symbol or opacity mask being edited takes what its editing layer
-    // has now.
-    cmd::textwrap::refresh(&before, d);
+    // Area type in the art of symbols, graph designs and patterns and in opacity masks follows the
+    // wrap objects measured in that art.
+    if let Some(warning) = cmd::textwrap::refresh_stored_after_measurement(&before, d) {
+        log::warn!("{warning}");
+    }
+    // As after an edit: area type follows its wrap objects within the limit on the wrap work, threads
+    // with a frame that changed flow again, and the symbol or opacity mask being edited takes what
+    // its editing layer has now.
+    if let Some(warning) = cmd::textwrap::refresh_layers_after_measurement(&before, d) {
+        log::warn!("{warning}");
+    }
     // A thread flows again when a frame of it is another node than in `before`.
     for id in flowing {
         let _ = d.node_mut(id);
@@ -1407,13 +1459,15 @@ impl<'a> NamedFonts<'a> {
         self.0.get(run.style.font_family.as_str())?.get(run.style.font_style.as_str())
     }
 
-    /// Give the `runs` that have one of the names its family and style.
+    /// Give the `runs` that have one of the names its family and style. Shapes in them stay on the
+    /// baseline of the text.
     fn resolve(&self, runs: &mut [TextRun]) {
         for run in runs {
             if let Some(font) = self.of_run(run) {
                 let (family, style) = font.get_or_init(|| cmd::fileio::freehand_font(&run.style.font_family, &run.style.font_style));
                 run.style.font_family.clone_from(family);
                 run.style.font_style.clone_from(style);
+                cmd::fileio::seat_shape(run);
             }
         }
     }
@@ -1494,6 +1548,8 @@ fn write_font_changes(raw: &mut Value, before: &Value, after: Value) {
 /// ([`Document::unresolved_fonts`]) the family and style reading the file now would give it.
 fn resolve_fonts(doc: &mut Document) {
     let names = std::mem::take(&mut doc.unresolved_fonts);
+    // Seating shapes in the text reads their bounds, which a recovered document does not have yet.
+    doc.resolve_inline_art();
     NamedFonts::of(&names).resolve_in(doc);
 }
 
@@ -1518,18 +1574,30 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
         remeasure_tree(tree);
     }
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-    // Area type copied with its wrap objects follows the type in them. The clipboard holds objects
-    // of several layers in one, where type can lie under wrap objects of another layer: then it
-    // keeps its shapes until it is pasted.
-    if cmd::textwrap::wrapped_as_stored(&before)
-        && let Some(warning) = cmd::textwrap::refresh_after_measurement(&mut d)
-    {
+    // Symbols, graph designs, patterns and opacity masks are copied whole, with the wrap objects of
+    // their area type. Area type copied with its wrap objects follows the type in them. The clipboard
+    // holds objects of several layers in one, where type can lie under wrap objects of another layer:
+    // then it keeps its shapes until it is pasted.
+    let mut rewrapped_designs = clip.rewrapped_designs.clone();
+    let (stored, objects) = cmd::textwrap::track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| {
+        if cmd::textwrap::wrapped_as_stored(&before) {
+            (cmd::textwrap::refresh_stored_after_measurement(&before, d), cmd::textwrap::refresh_after_measurement(d))
+        } else {
+            (cmd::textwrap::refresh_stored_alone_after_measurement(&before, d), None)
+        }
+    });
+    let warning = stored.or(objects);
+    if let Some(warning) = warning {
         log::warn!("{warning}");
+    }
+    let mut read_warnings = clip.read_warnings.clone();
+    if let Some(warning) = warning.filter(|warning| !read_warnings.iter().any(|note| note.as_str() == *warning)) {
+        read_warnings.push(warning.into());
     }
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
-    Some(clip.with_type_of(d))
+    Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
@@ -1542,6 +1610,41 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     st.selection = selection;
     st.inline_resolved = inline;
     Ok(true)
+}
+
+/// The warning of an opened document whose Repeaters keep the letters saved for them.
+const SAVED_LETTERS_KEPT: &str = "The letters that a Repeater fills could not be laid out again, so its copies fill the letters saved in the file";
+
+/// `doc`, just read, with the letters that its Repeaters fill laid out in the fonts now, and a warning when that
+/// fails and the saved letters stay.
+pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<(Document, Option<&'static str>)> {
+    fn holds_text_boundary(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))))
+            || n.extras().mask.as_ref().is_some_and(|mask| holds_text_boundary(&mask.art))
+            || n.children().is_some_and(|children| children.iter().any(|child| holds_text_boundary(child)))
+    }
+
+    let in_brushes = || vectorcraft_brush::library(&doc).iter().any(|brush| brush.art().into_iter().any(holds_text_boundary));
+    if !text_trees(&doc).any(|tree| holds_text_boundary(tree)) && !in_brushes() {
+        return Ok((doc, None));
+    }
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+    // A file does not hold the sizes of the symbols that type shows inline, which its letters are set around.
+    let mut doc = doc;
+    let read = doc.clone();
+    let _ = cmd::inline::refresh(None, &read, &mut doc);
+    let doc = Arc::new(doc);
+    let (doc, warning) = match sample_repeaters(&doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts) {
+        Ok(Some(sampled)) => (sampled, None),
+        Ok(None) => (doc, None),
+        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+        Err(e) => {
+            log::warn!("Repeaters opened with their previous boundary samples: {e}");
+            (doc, Some(SAVED_LETTERS_KEPT))
+        }
+    };
+    Ok((Arc::unwrap_or_clone(doc), warning))
 }
 
 /// `doc` with what its Repeaters store of their boundaries refreshed after `inputs` changed, `None`
@@ -1568,7 +1671,7 @@ fn sample_repeaters(
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it
 /// measured differently. Only that type and the nodes on the way to it are copied.
-fn remeasure_tree(n: &mut Arc<Node>) -> bool {
+pub(crate) fn remeasure_tree(n: &mut Arc<Node>) -> bool {
     let mut changed = false;
     if let NodeKind::Text(t) = &n.kind {
         let mut measured = (**t).clone();
@@ -1609,14 +1712,14 @@ fn remeasure_tree(n: &mut Arc<Node>) -> bool {
 
 /// The trees of `doc` that hold type: its layers, symbol definitions, graph designs and pattern
 /// tiles.
-fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+pub(crate) fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     let trees = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art));
     let trees = trees.chain(doc.graph_designs.iter().map(|g| &g.art));
     trees.chain(doc.patterns.iter().flat_map(|p| p.art.iter()))
 }
 
 /// [`text_trees`], to change.
-fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
+pub(crate) fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
     let trees = doc.layers.iter_mut().chain(doc.symbols.iter_mut().map(|s| &mut s.art));
     let trees = trees.chain(doc.graph_designs.iter_mut().map(|g| &mut g.art));
     trees.chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))

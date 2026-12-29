@@ -15,19 +15,19 @@
 //! `learn.resetProgress` clears the progress, and `window.learn` shows or hides the panel. The Home
 //! screen's Learn section links to the list of skills and to each tutorial, which open the panel.
 
-pub mod catalog;
+pub use vectorcraft_ui_dialogs::panels::learn::catalog;
 pub mod locate;
-pub mod progress;
-pub mod samples;
+pub use vectorcraft_ui_dialogs::panels::learn::progress;
+pub use vectorcraft_ui_dialogs::panels::learn::samples;
 
 use std::borrow::Cow;
+pub(crate) use vectorcraft_ui_dialogs::panels::learn::picked;
 
-use craft::behavior::{IconId, SelectionChange, keyed};
+use craft::behavior::{IconId, keyed};
 use craft::ui::buttons::{Button, IconButton, Link};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, CollectionEvent, Gap, LabelKind, MemoProps, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, Sizing,
-    clicked,
+    Bind, Gap, LabelKind, MemoProps, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, Sizing, clicked,
 };
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
@@ -76,16 +76,6 @@ fn run(app: &mut VectorcraftApp, cmd: &str, params: Value) {
         Ok(_) => {}
         Err(e) => app.status(e),
     }
-}
-
-/// The key a collection's last pick chose, if any: a click on a row or a tab, a click on the row or tab already
-/// selected, or Enter on one.
-pub(crate) fn picked<K, E>(events: Vec<CollectionEvent<K, E>>) -> Option<K> {
-    events.into_iter().rev().find_map(|event| match event {
-        CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.into_iter().last(),
-        CollectionEvent::Picked { key, .. } | CollectionEvent::Activate(key) => Some(key),
-        _ => None,
-    })
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {

@@ -833,6 +833,28 @@ fn a_placed_files_brushes_are_not_the_documents_brush_library() {
     assert!(!measured(&super::placed_document::doc_with("widened-far-brush", FAR_BRUSH)), "a placed file's brush");
 }
 
+/// The outer half of a stroke that an override gives a square without one is drawn in a view that
+/// holds none of the square, from the instance and from a symbol that holds the instance.
+#[test]
+fn a_stroke_added_to_a_symbol_instance_is_drawn_outside_its_art() {
+    let stroked = |d: &mut Document| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 40.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 60.0, 60.0)), look);
+        let mut n = instance_of(d, "Square", square, Affine::IDENTITY);
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+        n
+    };
+    let nested = page(|d| {
+        let n = stroked(d);
+        instance_of(d, "Holder", n, Affine::IDENTITY)
+    });
+    for (what, d) in [("instance", page(stroked)), ("nested instance", nested)] {
+        // The stroke reaches from x 30 to the square's side at 50, and this tile from 32 to 42.
+        let tile = Renderer::new().render(&d, TILE, TILE, Affine::translate((-32.0, -50.0)), &on_white());
+        assert!(tile.pixel(5, 5)[0] < 30, "{what}: {:?}", tile.pixel(5, 5));
+    }
+}
+
 /// The Split view of an Image Trace object draws the miter of a traced shape on the side that shows
 /// the shapes, also where it is past the shape's bounds and the image.
 #[test]

@@ -499,8 +499,9 @@ fn source_text() -> impl proptest::strategy::Strategy<Value = String> {
     proptest::collection::vec(piece, 0..12).prop_map(|p| p.concat())
 }
 
-/// Every field of each open document but its next id, and the rest of what a rollback puts back.
-/// A failed run raises the next id past the ids it gave out, which [`next_ids`] reads.
+/// The debug text of each open document but its next id, and the rest of what a rollback puts back.
+/// The text leaves out the counts of font and plug-in changes, which other tests move. A
+/// failed run raises the next id past the ids it gave out, which [`next_ids`] reads.
 fn saved(s: &Session) -> (Value, Vec<String>) {
     let docs = s
         .documents()

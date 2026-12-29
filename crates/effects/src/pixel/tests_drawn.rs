@@ -366,6 +366,30 @@ fn drawn_filters_survive_odd_spaces() {
     }
 }
 
+/// In pixels wider than its glow, Neon Glow reads a clear pixel beside the art, which takes the color
+/// of the faint one beside it, which takes that of the next: three pixels, and it says so.
+#[test]
+fn neon_glow_counts_the_pixels_that_clear_and_faint_ones_take_their_color_from() {
+    let (w, h, px) = (12, 6, 12.0);
+    let f = fx("artistic.neonGlow", json!({"glowSize": 0, "glowBrightness": 50}));
+    // The blue of the glow in the first white pixel, with black up to column `black` at the left.
+    let glow = |black: usize| {
+        let mut d = image(w, h, |x, _| match x {
+            _ if x < black => grey(0),
+            4 => [8; 4],
+            5 => [0; 4],
+            _ => grey(255),
+        });
+        f.apply(&mut d, w, h, &PixelSpace { to_doc: Affine::scale(px), px, ..space(w, h) });
+        at(&d, w, 6, 3)[2]
+    };
+    let (three_away, four_away) = (glow(4), glow(3));
+    assert!(three_away > four_away + 100, "{three_away} beside black art and {four_away} without");
+    assert!(four_away.abs_diff(glow(0)) <= 1, "the art four pixels away does not count");
+    let reads = crate::RasterFx::Pixel(f.clone()).reads_on(Rect::new(0.0, 0.0, 144.0, 72.0), crate::PixelGrid { px, line: 1.0 });
+    assert!(reads >= 3.0 * px, "{reads} pt around a pixel {px} pt wide");
+}
+
 /// A part of a picture with the margin [`PixelFx::reach`] asks for draws as it does in the whole.
 #[test]
 fn drawn_filters_read_no_farther_than_their_reach() {

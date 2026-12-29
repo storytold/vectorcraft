@@ -51,3 +51,37 @@ fn first_matched(app: &VectorcraftApp, family: &str) -> u64 {
     assert!(v.fonts.iter().chain(&v.rest).any(|f| f.family == family && f.matched == v.fonts[0].matched), "{family}: {:?} {:?}", v.fonts, v.rest);
     v.fonts[0].matched
 }
+
+/// The app in a window with the words searched, and a driver that draws a frame with each list of events, then two more.
+fn on_canvas() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp, Vec<Vec<Event>>) -> egui::FullOutput) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    select_words(&mut app);
+    let ctx = app.ui_ctx().clone().unwrap();
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 850.0));
+    let mut time = 0.0;
+    let mut draw = move |app: &mut VectorcraftApp, frames: Vec<Vec<Event>>| {
+        let mut frame = |events| {
+            time += 0.25;
+            crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time), screen_rect: Some(screen), ..Default::default() })
+        };
+        for events in frames {
+            frame(events);
+        }
+        frame(vec![]);
+        frame(vec![])
+    };
+    draw(&mut app, vec![vec![]]);
+    // The search shows the panel, which would open floating over the words.
+    app.run("window.panel.dock", json!({"panel": "retype"})).unwrap();
+    find(&mut app);
+    draw(&mut app, vec![vec![], vec![]]);
+    (app, draw)
+}
+
+fn on_screen(app: &VectorcraftApp, [x, y]: [f64; 2]) -> Pos2 {
+    app.canvas_view().unwrap().to_screen(craft_geom::Point::new(x, y))
+}
+
+fn button(pos: Pos2, pressed: bool) -> Vec<Event> {
+    vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]
+}

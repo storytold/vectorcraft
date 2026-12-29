@@ -2,6 +2,7 @@
 //! the selection, the document and named objects, clipping layers, what stays whole, and refusals.
 
 use serde_json::{Value, json};
+use vectorcraft_addons::testing::release::made;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::Session;
@@ -29,24 +30,17 @@ fn release_all_counts_each_object_left_once() {
     for clips in [true, false] {
         let mut d = (*s.doc().unwrap().doc).clone();
         let n = d.node_arc(outer).unwrap().clone();
-        let mut run = super::Release {
-            kinds: super::Kinds { groups: true, clips, compounds: true },
-            named: false,
-            held: &held,
-            counts: [0; 3],
-            made: 0,
-            left: std::collections::HashMap::new(),
-        };
+        let mut run = super::Release::new(super::Kinds { groups: true, clips, compounds: true }, false, &held);
         let mut out = vec![];
         run.node(&mut d, n, false, &mut out).unwrap();
         if clips {
             assert_eq!(out.len(), 5);
-            assert_eq!(run.made, out.len(), "each path is counted once");
+            assert_eq!(made(&run), out.len(), "each path is counted once");
         } else {
             assert_eq!(out.len(), 1);
             let children = out[0].children().unwrap();
             assert_eq!(children.len(), 5);
-            assert_eq!(run.made, out.len() + children.len(), "the kept group and its paths are counted once");
+            assert_eq!(made(&run), out.len() + children.len(), "the kept group and its paths are counted once");
         }
     }
 }

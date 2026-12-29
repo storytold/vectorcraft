@@ -59,6 +59,8 @@ fn given(n: &Node, g: &GraphSpec) -> Option<Option<Kept>> {
         legend: None,
         legend_fill_set: *legend_fill_set && legend.is_none(),
         axis_rows: None,
+        axis_fold_angle: None,
+        ring_fold_angle: None,
         ..g.label_styles.clone()
     };
     let styles = [values.clone(), categories.clone(), legend.clone()];

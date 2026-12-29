@@ -11,6 +11,12 @@ pub(crate) struct MeshPickSnapshot {
     pub(crate) cleared: Option<MeshPointSelection>,
 }
 
+/// Error returned when a transformation would move an on-canvas object completely outside the drawing area.
+pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outside the drawing area";
+
+/// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
+pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -48,10 +54,15 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The art drawn or changed by the current stroke preview.
+    pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
+    /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
+    /// caller's preview can be the latest.
+    pub(crate) tool_preview: bool,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
@@ -162,6 +173,10 @@ pub struct Interaction {
     /// An edit of the Type tool's text moved its place into the document without the preview
     /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
     pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 /// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
@@ -525,14 +540,61 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
-/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+/// What a running `command.batch` keeps for its steps, for paint inheritance and remembered paints, or for an error to
+/// bring back ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
-    /// The documents its steps closed or replaced (Revert).
+    /// A step since the last paint note (or batch start) neither chose nor kept the defaults.
+    pub(crate) ordinary: bool,
+    /// A character edit is keeping these paints until a successful step runs without noting paints.
+    pub(crate) characters_edited: bool,
+    /// The current step noted a new-art paint choice or kept it during a character edit.
+    pub(crate) noted: bool,
+    pub(crate) chosen: Option<Option<crate::cmd::newart::NewArtSource>>,
+    /// The documents open when it started ([`crate::DocState::uid`]).
+    pub(crate) open: Vec<u64>,
+    /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
+    /// The documents of `open` that library items were opened in and that had no file of their own when it started
+    /// ([`crate::cmd::library::Libraries::opened`]).
+    pub(crate) item_docs: Vec<u64>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
+    /// Otherwise only the last paint of the batch does, as it ends.
+    pub(crate) remembers_each_paint: bool,
+}
+
+impl BatchStash {
+    /// The stash of a batch that starts with `docs` open.
+    pub(crate) fn of(docs: &[crate::DocState]) -> Self {
+        Self { open: docs.iter().map(|st| st.uid).collect(), ..Self::default() }
+    }
+
+    /// Keeps `st`, which a step closed or replaced. An error does not bring back a document the batch opened itself, so
+    /// that one is let go: an `action.batch` step can open and close thousands of files.
+    pub(crate) fn keep(&mut self, st: crate::DocState) {
+        if self.open.contains(&st.uid) {
+            self.docs.push(st);
+        }
+    }
+
+    /// Adds what a batch that ran as a step of this one kept. What its last step noted of the paint defaults is what
+    /// the step of this one noted.
+    pub(crate) fn include(&mut self, step: Self) {
+        self.noted = step.noted;
+        self.characters_edited = step.characters_edited;
+        if step.chosen.is_some() {
+            self.chosen = step.chosen;
+        }
+        for st in step.docs {
+            self.keep(st);
+        }
+        if self.journal.is_none() {
+            self.journal = step.journal;
+        }
+    }
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.

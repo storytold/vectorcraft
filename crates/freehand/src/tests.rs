@@ -1,3 +1,4 @@
+use super::synth::ShapeDamage;
 use super::*;
 
 #[test]
@@ -404,6 +405,210 @@ fn a_drawing_in_a_macbinary_file_opens_like_the_drawing_itself() {
     }
 }
 
+/// Reads `file` in parts after its first `head` bytes, with the offsets that it was read from.
+fn in_parts(file: &[u8], head: usize) -> (Result<Document, Error>, Vec<u64>) {
+    let (read, parts) = with_parts(file, head);
+    (read, parts.into_iter().map(|(at, _)| at).collect())
+}
+
+/// [`in_parts`] with the number of bytes that were read from each offset.
+fn with_parts(file: &[u8], head: usize) -> (Result<Document, Error>, Vec<(u64, usize)>) {
+    struct Counted<'a> {
+        bytes: &'a [u8],
+        parts: &'a std::cell::RefCell<Vec<(u64, usize)>>,
+        part: usize,
+    }
+    impl std::io::Read for Counted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.bytes.read(out)?;
+            self.parts.borrow_mut()[self.part].1 += n;
+            Ok(n)
+        }
+    }
+    let parts = std::cell::RefCell::new(vec![]);
+    let from = |at: u64| {
+        parts.borrow_mut().push((at, 0));
+        let part = parts.borrow().len() - 1;
+        Counted { bytes: &file[usize::try_from(at).unwrap()..], parts: &parts, part }
+    };
+    let read = crate::read_parts(&file[..head.min(file.len())], file.len() as u64, from, Limits::default());
+    (read, parts.into_inner())
+}
+
+#[test]
+fn a_file_read_in_parts_gives_the_same_drawing_or_error() {
+    for version in 8..=11 {
+        let drawing = synth::demo_at(version);
+        let wrapped = chunk_wrapped(&drawing);
+        let both = synth::macbinary(b"Drawing", &wrapped);
+        // Each with the length of what comes before the compressed records.
+        for (file, header) in [(drawing, 12), (wrapped, 9 + 12), (both, 128 + 9 + 12)] {
+            let whole = read(&file, Limits::default());
+            assert!(whole.is_ok(), "v{version}");
+            let dictionary = header as u64 - 12 + u64::from(u32::from_be_bytes(file[header - 4..header].try_into().unwrap()));
+            assert_eq!(in_parts(&file, header), (whole.clone(), vec![header as u64, dictionary]), "v{version}: the records, then the dictionary");
+            assert_eq!(in_parts(&file, header - 1), (whole.clone(), vec![0]), "v{version}: a header past the first bytes");
+            assert_eq!(in_parts(&file, file.len()), (whole, vec![]), "v{version}: all of it is in the first bytes");
+
+            let mut damaged = file.clone();
+            damaged[header..header + 4].fill(0xff);
+            let cuts = [header + 1, usize::try_from(dictionary).unwrap() + 1, file.len() - 1];
+            for bad in cuts.map(|cut| &file[..cut]).into_iter().chain([damaged.as_slice()]) {
+                assert_eq!(in_parts(bad, header).0, read(bad, Limits::default()), "v{version}: {} bytes", bad.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_trailer_is_left_out_and_a_long_dictionary_is_read_to_its_end() {
+    let drawing = synth::demo_at(11);
+    let whole = read(&drawing, Limits::default()).unwrap();
+    let dictionary = u32::from_be_bytes(drawing[8..12].try_into().unwrap()) as usize;
+
+    let mut trailer = drawing.clone();
+    trailer.resize(drawing.len() + (6 << 20), 7);
+    let (read_back, parts) = with_parts(&trailer, 12);
+    let [(12, records), tail] = parts[..] else { panic!("{parts:?}") };
+    assert_eq!((read_back.as_ref(), tail), (Ok(&whole), (dictionary as u64, 4 << 20)));
+    assert!(records <= dictionary - 12, "{records} bytes of records");
+
+    // Six more names of a megabyte each, which no record uses, come first in the dictionary.
+    let count = u16::from_be_bytes([drawing[dictionary], drawing[dictionary + 1]]);
+    let mut named = drawing[..dictionary].to_vec();
+    named.extend((count + 6).to_be_bytes());
+    named.extend(&drawing[dictionary + 2..dictionary + 4]);
+    for id in 0xFFF0..0xFFF6u16 {
+        named.extend(id.to_be_bytes());
+        named.resize(named.len() + (1 << 20) - 1, b'a');
+        named.push(0);
+    }
+    named.extend(&drawing[dictionary + 4..]);
+    let (read_back, parts) = with_parts(&named, 12);
+    let at = dictionary as u64;
+    assert_eq!((read_back.as_ref(), &parts[1..]), (Ok(&whole), &[(at, 4 << 20), (at, named.len() - dictionary)][..]));
+
+    // A name without an end is told by the first part, and the rest of the file is left out.
+    let mut endless = drawing[..dictionary].to_vec();
+    endless.extend([0, 1, 0, 0, 0, 1]);
+    endless.resize(dictionary + (12 << 20), b'a');
+    let (read_back, parts) = with_parts(&endless, 12);
+    assert_eq!((&read_back, &parts[1..]), (&read(&endless, Limits::default()), &[(at, 4 << 20)][..]));
+    assert_eq!(read_back, Err("the FreeHand file has a name longer than can be read".into()));
+}
+
+#[test]
+fn a_file_that_cannot_be_read_any_further_says_why() {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, Other, UnexpectedEof};
+    struct Gone(std::io::ErrorKind);
+    impl std::io::Read for Gone {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "the disk is gone"))
+        }
+    }
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        for (head, kind) in [(0, Other), (12, Other), (12, InvalidData), (12, InvalidInput), (12, UnexpectedEof)] {
+            let read = crate::read_parts(&file[..head], file.len() as u64, |_| Gone(kind), Limits::default());
+            assert_eq!(read, Err("the disk is gone".into()), "v{version}, {head} bytes at hand, {kind}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_ends_or_fails_before_its_length_is_an_error() {
+    use std::io::Read as _;
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        let dictionary = u64::from(u32::from_be_bytes(file[8..12].try_into().unwrap()));
+        let ended = |ends: u64| {
+            let from = |at: u64| file[usize::try_from(at).unwrap()..].take(if at == ends { 3 } else { u64::MAX });
+            crate::read_parts(&file[..12], file.len() as u64, from, Limits::default())
+        };
+        assert!(ended(u64::MAX).is_ok(), "v{version}");
+        let records = if version == 8 { "'s data block runs past the end of the file" } else { " is cut off in its compressed data" };
+        assert_eq!(ended(12), Err(format!("the FreeHand file{records}").into()), "v{version}");
+        assert_eq!(ended(dictionary), Err("the FreeHand file's data block runs past the end of the file".into()), "v{version}");
+    }
+}
+
+/// A trailer of several times the part that is read first is not read for an error that more bytes
+/// don't change.
+#[test]
+fn a_dictionary_past_the_limit_is_refused_after_one_read() {
+    let mut file = synth::demo_at(11);
+    let dictionary = u32::from_be_bytes(file[8..12].try_into().unwrap()) as usize;
+    file[dictionary..dictionary + 2].fill(0xff);
+    file.resize(file.len() + (12 << 20), 7);
+    let (refused, offsets) = in_parts(&file, 12);
+    assert_eq!(refused, Err("the FreeHand file claims a dictionary larger than can be read".into()));
+    assert_eq!(offsets, [12, dictionary as u64]);
+}
+
+#[test]
+fn an_interrupted_read_goes_on() {
+    struct Interrupted<'a>(&'a [u8], bool);
+    impl std::io::Read for Interrupted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            let n = out.len().min(50);
+            if self.1 { Err(std::io::ErrorKind::Interrupted.into()) } else { self.0.read(&mut out[..n]) }
+        }
+    }
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        let from = |at: u64| Interrupted(&file[usize::try_from(at).unwrap()..], false);
+        let read_back = crate::read_parts(&file[..12], file.len() as u64, from, Limits::default());
+        assert_eq!(read_back, read(&file, Limits::default()), "v{version}");
+        assert!(read_back.is_ok(), "v{version}");
+    }
+}
+
+#[test]
+fn a_record_stream_past_the_limit_is_refused_in_parts_too() {
+    let limits = Limits { max_decompressed: 100, max_stream: 100, ..Limits::default() };
+    for version in [8, 11] {
+        let file = synth::demo_at(version);
+        let from = |at: u64| &file[usize::try_from(at).unwrap()..];
+        let read = crate::read_parts(&file[..12], file.len() as u64, from, limits);
+        assert_eq!(read, Err("the FreeHand file decompresses past the safety limit".into()), "v{version}");
+    }
+}
+
+#[test]
+fn first_bytes_past_the_length_of_the_file_are_left_out() {
+    let file = synth::demo();
+    let from = |at: u64| -> &[u8] { panic!("read from {at}") };
+    let read = |len: usize| crate::read_parts(&file, len as u64, from, Limits::default());
+    assert_eq!(read(0), Err("the FreeHand file is empty".into()));
+    assert_eq!(read(20), Err("the FreeHand file's data block runs past the end of the file".into()));
+}
+
+#[test]
+fn a_file_past_the_limit_is_refused_before_it_is_read() {
+    let file = synth::demo();
+    let limits = Limits { max_input: file.len() - 1, ..Limits::default() };
+    for head in [0, 12] {
+        let from = |at: u64| -> &[u8] { panic!("read from {at}") };
+        let read = crate::read_parts(&file[..head], file.len() as u64, from, limits);
+        assert_eq!(read, Err("the FreeHand file is larger than can be read".into()));
+    }
+}
+
+#[test]
+fn a_prefix_that_starts_with_a_chunk_may_wrap_a_drawing() {
+    // Another chunk comes first, and the prefix ends inside it.
+    let mut file = vec![0x1C, 0, 1, 0x80, 4, 0, 0, 0, 100];
+    file.resize(9 + 100, 0);
+    file.extend(chunk_wrapped(&synth::demo_at(11)));
+    assert!(has_drawing_structure(&file));
+    assert!(may_wrap_drawing(&file[..100]) && !may_be_drawing(&file[..100]), "nothing of the drawing has arrived");
+    assert!(may_wrap_drawing(&synth::macbinary(b"Drawing", &file)[..200]));
+    assert!(may_wrap_drawing(&[0x1C, 0, 1, 0, 20]), "a short chunk");
+    assert!(!may_wrap_drawing(&[0x1C, 0, 1, 0x80, 3]), "no chunk has a length of three bytes");
+    assert!(!may_wrap_drawing(&synth::demo_at(11)) && !may_wrap_drawing(b""));
+}
+
 #[test]
 fn a_macbinary_file_reports_what_is_wrong_with_its_data_fork() {
     let drawing = synth::demo_at(11);
@@ -461,6 +666,24 @@ fn picture_tie_break_requires_complete_records_with_known_type_ids() {
         assert!(!has_drawing_structure(&file));
         assert!(!may_be_drawing(&file));
     }
+}
+
+/// A list of more records than one chunk may have, as a longer file can hold.
+#[test]
+fn a_drawing_with_the_records_of_several_chunks_has_its_structure() {
+    let count = u32::try_from(Limits::default().max_records + 1).unwrap();
+    let mut after = b"\0\x01\0\0\0\x01MList\0".to_vec();
+    after.extend(count.to_be_bytes());
+    for _ in 0..count {
+        after.extend(1u16.to_be_bytes());
+    }
+    let file = synth::envelope(9, &[0, 0], &after);
+    assert!(has_drawing_structure(&file));
+    assert!(may_be_drawing(&file[..file.len() - 2]) && !has_drawing_structure(&file[..file.len() - 2]));
+    let refused = "the FreeHand file claims more records than can be read";
+    assert_eq!(message(&file), refused);
+    let two = read(&file, Limits::default().for_chunks(2)).unwrap_err().to_string();
+    assert_ne!(two, refused, "two chunks may have them");
 }
 
 #[test]
@@ -832,6 +1055,74 @@ fn text_that_lost_its_path_stays_on_the_page_with_a_warning() {
     assert!(!doc.warnings.iter().any(|w| w.starts_with("text on a path was laid out again")), "{:?}", doc.warnings);
 }
 
+#[test]
+fn text_in_a_box_drawn_around_its_one_line_stands_on_its_stored_baseline() {
+    for version in 8..=11 {
+        let doc = read(&synth::one_line_box("One line", 9, version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0], "v{version}");
+        assert_eq!(text.baseline, Some([0.0, 16.0]), "v{version}");
+    }
+    // The stored line ends before the text does, so the box hides the rest of it.
+    let doc = read(&synth::one_line_box("One line", 3, 9), Limits::default()).expect("opens");
+    let text = only_text(&doc);
+    assert_eq!([text.x, text.y, text.width, text.height], [100.0, 100.0, 58.0, 21.0]);
+    assert_eq!(text.baseline, None);
+}
+
+fn run_texts(text: &Text) -> Vec<&str> {
+    text.runs.iter().map(|run| run.text.as_str()).collect()
+}
+
+/// The square is stored at (100, 200), and its group moves it to the baseline at the start of the
+/// shape.
+#[test]
+fn shapes_in_a_line_of_text_stand_in_for_their_letters() {
+    for (version, on_path) in (8..=11u8).flat_map(|version| [(version, false), (version, true)]) {
+        let doc = read(&synth::shapes_in_text(version, on_path, ShapeDamage::None), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        let text = only_text(&doc);
+        assert_eq!(text.path.is_some(), on_path, "v{version}");
+        assert_eq!(run_texts(text), ["\u{FFFC}", "\u{FFFC}", "-12"], "v{version}");
+        let shapes: Vec<_> = text.runs.iter().map(|run| run.shape.as_deref()).collect();
+        let [Some(first), Some(second), None] = shapes.as_slice() else { panic!("v{version}: {shapes:?}") };
+        for shape in [first, second] {
+            assert_eq!((shape.width, shape.height), (32.0, 40.0), "v{version}");
+            let mut art = Vec::new();
+            flat(&shape.items, &mut art);
+            let [Item::Group(_), Item::Path(square)] = art.as_slice() else { panic!("v{version}: {art:?}") };
+            let points: Vec<_> = square.subpaths.iter().flat_map(|sub| sub.cubics.iter().map(|c| c[2])).collect();
+            let far = |axis: usize, pick: fn(f64, f64) -> f64| points.iter().map(|p| p[axis]).reduce(pick).expect("points");
+            let corners = [far(0, f64::min), far(1, f64::min), far(0, f64::max), far(1, f64::max)];
+            assert!(corners.iter().zip([0.0, -30.0, 30.0, 0.0]).all(|(a, b)| near(*a, b)), "v{version}: {corners:?}");
+            assert!(matches!(square.fill, Fill::Solid(c) if near(c.r, 1.0) && near(c.g, 0.0)), "v{version}: {:?}", square.fill);
+        }
+        assert!(!doc.warnings.iter().any(|w| w.starts_with("shapes in a line of text")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn a_damaged_shape_in_text_is_left_out_with_one_warning() {
+    use ShapeDamage as D;
+    let unreadable = "shapes in a line of text that are missing, empty or damaged were left out (1)";
+    let holds_text = "shapes in a line of text that hold text of their own were left out (1)";
+    for (damage, warning) in [
+        (D::NoProperty, unreadable),
+        (D::WrongHolder, unreadable),
+        (D::WrongGroup, unreadable),
+        (D::NoHeight, unreadable),
+        (D::NoWidth, unreadable),
+        (D::NoArt, unreadable),
+        (D::HoldsText, holds_text),
+    ] {
+        for on_path in [false, true] {
+            let doc = read(&synth::shapes_in_text(9, on_path, damage), Limits::default()).unwrap_or_else(|e| panic!("{damage:?}: {e}"));
+            assert_eq!(run_texts(only_text(&doc)), ["\u{FFFC}", "-12"], "{damage:?}");
+            let warnings: Vec<_> = doc.warnings.iter().filter(|w| w.starts_with("shapes in a line of text")).collect();
+            assert_eq!(warnings, [warning], "{damage:?}");
+        }
+    }
+}
+
 /// The triangle is stored after the image, so it only comes back right when the reader took the
 /// whole image record.
 #[test]
@@ -843,13 +1134,75 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
         let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
             panic!("v{version}: {:?}", doc.layers)
         };
-        assert_eq!(*image.file, *file, "v{version}: the pieces are joined in the order of the list");
+        let ImageFile::Stored(joined) = &image.file else { panic!("v{version}: {:?}", image.file) };
+        assert_eq!(**joined, *file, "v{version}: the pieces are joined in the order of the list");
         let corners = |image: &Image| [image.origin, image.right, image.down];
         assert_eq!(corners(image), [[50.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
         let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
         assert_eq!(corners(again), [[110.0, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
-        assert!(std::sync::Arc::ptr_eq(&image.file, &again.file), "v{version}: both share the file");
+        let ImageFile::Stored(again) = &again.file else { panic!("v{version}: {:?}", again.file) };
+        assert!(std::sync::Arc::ptr_eq(joined, again), "v{version}: both share the file");
         assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The triangle is stored after the records that name the file, so it only comes back right when the
+/// reader took each of them whole.
+#[test]
+fn a_linked_image_names_its_file_and_keeps_its_place_in_every_version() {
+    for version in 8..=11u8 {
+        let bytes = synth::linked_image("logo.tif", br"C:\art\logo.tif", version);
+        let doc = read(&bytes, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert!(doc.warnings.is_empty(), "v{version}: {:?}", doc.warnings);
+        let [Item::Image(image), Item::Group(kids), Item::Path(triangle)] = doc.layers[0].items.as_slice() else {
+            panic!("v{version}: {:?}", doc.layers)
+        };
+        let [Item::Image(again)] = kids.as_slice() else { panic!("v{version}: {kids:?}") };
+        for (image, x) in [(image, 50.0), (again, 110.0)] {
+            assert_eq!([image.origin, image.right, image.down], [[x, 170.0], [0.0, -40.0], [30.0, 0.0]], "v{version}");
+            let ImageFile::Linked(file) = &image.file else { panic!("v{version}: {:?}", image.file) };
+            assert_eq!((file.name.as_str(), file.path.as_deref()), ("logo.tif", Some(r"C:\art\logo.tif")), "v{version}");
+        }
+        assert_eq!(triangle.subpaths[0].start, [0.0, 200.0], "v{version}");
+    }
+}
+
+/// The name decides which file is looked for, so it never holds a folder, and a path that ends in
+/// another name or cannot be read is not used.
+#[test]
+fn a_linked_image_keeps_only_a_plain_file_name_and_a_path_that_ends_in_it() {
+    let linked = |name: &str, path: &[u8]| {
+        let doc = read(&synth::linked_image(name, path, 9), Limits::default()).unwrap();
+        match doc.layers[0].items.first() {
+            Some(Item::Image(Image { file: ImageFile::Linked(file), .. })) => Some((file.name.clone(), file.path.clone())),
+            _ => {
+                assert_eq!(doc.warnings, ["placed images that name no file were left out (2)"], "{name:?}");
+                None
+            }
+        }
+    };
+    let found = |name: &str, path: Option<&str>| Some((name.to_string(), path.map(str::to_string)));
+    assert_eq!(linked("Logo.TIF", b"/art/logo.tif"), found("Logo.TIF", Some("/art/logo.tif")));
+    assert_eq!(linked("logo.tif", b"Disk:art:logo.tif"), found("logo.tif", Some("Disk:art:logo.tif")));
+    assert_eq!(linked("logo.tif", b"C:\\art\\other.tif"), found("logo.tif", None));
+    assert_eq!(linked("logo.tif", b""), found("logo.tif", None));
+    // The code page of the path is not known. The name is stored in Unicode.
+    assert_eq!(linked("caf\u{e9}.tif", b"C:\\art\\caf\xe9.tif"), found("caf\u{e9}.tif", None));
+    assert_eq!(linked(r"..\..\secret.tif", br"C:\art\secret.tif"), found("secret.tif", Some(r"C:\art\secret.tif")));
+    for name in ["", "..", r"C:\art\", "a\nb.tif"] {
+        assert_eq!(linked(name, b""), None, "{name:?}");
+    }
+}
+
+#[test]
+fn a_placed_image_says_whether_its_white_is_see_through() {
+    for version in 8..=11u8 {
+        for transparent in [false, true] {
+            let file = synth::placed_image_with(&[1, 2, 3], version, transparent);
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+            assert_eq!(image.transparent, transparent, "v{version}");
+        }
     }
 }
 
@@ -885,7 +1238,8 @@ fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count(
         let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
             panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
         };
-        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+        let ImageFile::Stored(joined) = &image.file else { panic!("{size}: a stored file") };
+        assert!(**joined == file, "{size}: {} bytes came back", joined.len());
     }
 }
 

@@ -1381,12 +1381,9 @@ fn vc_event_is_given_the_event_and_its_code_is_checked() {
     let (r, report) = p.run_event(event, None);
     r.unwrap();
     assert_eq!(report.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), [std::str::from_utf8(event).unwrap()]);
-    for (handler, says) in [
-        ("(i32.const 3)", "vc_event returned 3"),
-        ("unreachable", "trapped"),
-        // The instruction budget, or the time budget on a loaded machine.
-        ("(loop $l (br $l)) (i32.const 0)", "budget"),
-    ] {
+    for (handler, says) in
+        [("(i32.const 3)", "vc_event returned 3"), ("unreachable", "trapped"), ("(loop $l (br $l)) (i32.const 0)", INSTRUCTION_BUDGET)]
+    {
         let p = Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, handler)), Limits::default()).unwrap();
         let e = p.run_event(event, None).0.unwrap_err().to_string();
         assert!(e.contains(says), "{handler}: {e}");
@@ -1401,8 +1398,7 @@ fn vc_event_is_given_the_event_and_its_code_is_checked() {
 
 /// The start function, `vc_alloc` and `vc_event` share one event budget: work that fits it in the
 /// handler alone fits it no longer when the start function has done as much first. The budget is
-/// 200,000 instructions, which run in far less than the 200 ms an event is given, so the run that
-/// fails is stopped by its instruction budget.
+/// 200,000 instructions, and the run that fails is stopped by it.
 #[test]
 fn a_handler_and_its_start_function_share_the_event_budget() {
     let manifest = reacting_manifest("test.events.shared", r#"["layer.changed"]"#);
@@ -1430,6 +1426,91 @@ fn a_handler_and_its_start_function_share_the_event_budget() {
     assert!(plugin(0, k).run_event(event, None).0.is_ok());
     let e = plugin(k, k).run_event(event, None).0.unwrap_err().to_string();
     assert!(e.contains("instruction budget"), "{e}");
+}
+
+/// In a test build a tool event and an event handler that take half a minute, far longer than the app
+/// gives them, still finish, so a loaded machine doesn't end the ones of other tests. Both still end
+/// with the time budget once the longer one has passed, and at once when they are given no time. A
+/// filter's run keeps the time it is given.
+#[test]
+fn a_test_build_gives_events_time_on_a_loaded_machine() {
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    let out_of_time = || Error::Limit(TIME_BUDGET.into());
+    let half = EVENT_WALL_TIME_MS / 2;
+
+    let manifest =
+        r#"{"id":"test.tool.slow","name":"T","version":"1.0.0","abi":1,"api":8,"kind":"tool","toolGroup":"pen","permissions":["ui.tool"]}"#;
+    let tool = Plugin::load(&module(manifest, tpl::ECHO, ""), Limits::default()).unwrap();
+    let run = || tool.run(b"{}", b"{}");
+    assert_eq!(with_time_passed(half, run), Ok(b"{}".to_vec()));
+    assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, run), Err(out_of_time()));
+    let no_time = Limits { wall_time_ms: 0, ..tool.limits().clone() };
+    assert_eq!(tool.run_limited(b"{}", b"{}", &no_time), Err(out_of_time()));
+
+    // Its manifest is in a custom section, so it also loads when its code gets no time.
+    let manifest = r#"{"id":"test.events.slow","name":"T","kind":"filter","api":2,"permissions":["events"],"events":["layer.changed"],"abi":1}"#;
+    let handles = r#"(func (export "vc_event") (param i32 i32) (result i32) (i32.const 0))"#;
+    let handler = build(&tpl::sectioned(manifest, tpl::ECHO, handles, 1));
+    let event = br#"{"type":"layer.changed","document":1}"#;
+    let given = |limits: Limits| Plugin::load(&handler, limits).unwrap().run_event(event, None).0;
+    assert_eq!(with_time_passed(half, || given(Limits::default())), Ok(()));
+    assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, || given(Limits::default())), Err(out_of_time()));
+    assert_eq!(given(Limits { wall_time_ms: 0, ..Limits::default() }), Err(out_of_time()));
+
+    let filter = Plugin::load(&ok_module(tpl::ECHO), Limits::default()).unwrap();
+    let short = Limits { wall_time_ms: half, ..filter.limits().clone() };
+    assert_eq!(with_time_passed(half, || filter.run_limited(b"{}", b"{}", &short)), Err(out_of_time()));
+}
+
+/// Work that a press has the instructions for is too much for a hover event, and a tool without
+/// `ui.hover` gets none.
+#[test]
+fn a_hover_event_has_a_smaller_budget_than_a_press() {
+    use vectorcraft_plugins::tool::{self, EventKind, Gesture, Given};
+    let run = |permissions: &str, kind: EventKind, turns: u32| {
+        let manifest = format!(
+            r#"{{"id":"test.tool.hovers","name":"T","version":"1.0.0","abi":1,"api":10,"kind":"tool","toolGroup":"pen","permissions":{permissions}}}"#
+        );
+        let burn = format!(
+            "(local $k i32) (local.set $k (i32.const {turns}))
+    (loop $l (br_if $l (local.tee $k (i32.sub (local.get $k) (i32.const 1)))))"
+        );
+        let plugin = Plugin::load(&build(&tpl::with_imports(&manifest, "", &burn, "{}")), Limits::default()).unwrap();
+        let at = craft_geom::Point::new(1.0, 2.0);
+        let gesture =
+            Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 1.0, steps: [0, 0], tolerance: 4.0, moved: false };
+        let params = serde_json::Map::new();
+        tool::run(&plugin, &Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None, selected: None }).map(drop)
+    };
+    let hovers = r#"["ui.tool","ui.hover"]"#;
+    let mut turns = 1u32 << 16;
+    while run(hovers, EventKind::Hover, turns).is_ok() {
+        turns *= 2;
+        assert!(turns < 1 << 30, "a hover event that never runs out of its budget");
+    }
+    assert_eq!(run(hovers, EventKind::Hover, turns), Err(Error::Limit(INSTRUCTION_BUDGET.into())));
+    assert_eq!(run(hovers, EventKind::Down, turns), Ok(()));
+    let refused = run(r#"["ui.tool"]"#, EventKind::Hover, 1).unwrap_err().to_string();
+    assert!(refused.contains("ui.hover"), "{refused}");
+}
+
+#[test]
+fn hover_events_stop_at_the_runtime_deadline() {
+    use vectorcraft_plugins::steady::{EVENT_WALL_TIME_MS, with_time_passed};
+    use vectorcraft_plugins::tool::{self, EventKind, Gesture, Given};
+
+    let manifest = r#"{"id":"test.tool.deadline","name":"T","version":"1.0.0","abi":1,"api":10,"kind":"tool","toolGroup":"pen","permissions":["ui.tool","ui.hover"]}"#;
+    let plugin = Plugin::load(&build(&tpl::returning(manifest, "{}")), Limits::default()).unwrap();
+    let at = craft_geom::Point::new(1.0, 2.0);
+    let params = serde_json::Map::new();
+    for kind in [EventKind::Hover, EventKind::HoverEnd] {
+        let gesture =
+            Gesture { kind, press: at, pos: at, shift: false, alt: false, cmd: false, pressure: 0.0, steps: [0, 0], tolerance: 4.0, moved: false };
+        let given = Given { gesture, state: &Value::Null, params: &params, objects: None, selection: None, selected: None };
+        let run = || tool::run(&plugin, &given).map(drop);
+        assert_eq!(with_time_passed(EVENT_WALL_TIME_MS / 2, run), Ok(()));
+        assert_eq!(with_time_passed(EVENT_WALL_TIME_MS, run), Err(Error::Limit(TIME_BUDGET.into())));
+    }
 }
 
 /// The start function, both `vc_alloc` calls and `vc_run` of a tool share one event's budget of

@@ -5,6 +5,7 @@
 use craft_geom::{BezPath, CubicBez, ParamCurve, PathData, Point, Vec2};
 
 use super::rings::{CURVE_PIECES, Ring, Span};
+use crate::work::{POINT, spend_geometry_work};
 
 /// How far a fitted cubic may lie from the outline it follows, in points.
 pub(super) const CURVE_TOLERANCE: f64 = 0.001;
@@ -33,13 +34,14 @@ pub(super) struct Along<'a> {
 }
 
 /// `g` from `p` at `a` to `q` at `b` as cubics within `tolerance`, appended to `out`. False when it
-/// does not fit within [`MAX_DEPTH`] halvings, or reaches a point that is not finite.
+/// does not fit within [`MAX_DEPTH`] halvings, reaches a point that is not finite, or takes more
+/// steps than are left ([`spend_geometry_work`]).
 #[allow(clippy::too_many_arguments)]
 fn fit(g: &dyn Fn(f64) -> Point, p: Point, q: Point, a: f64, b: f64, tolerance: f64, depth: u32, out: &mut Vec<CubicBez>) -> bool {
     // Second-order one-sided differences, taken inside the piece: a handle of zero length at an end
     // of the source curve turns its normal, and so an inset outline's tangent, at that end.
     let h = (b - a) * 1e-5;
-    if h == 0.0 || !h.is_finite() {
+    if h == 0.0 || !h.is_finite() || !spend_geometry_work(POINT) {
         return false;
     }
     let (g0, g1, g2) = (g(a), g(a + h), g(a + 2.0 * h));
