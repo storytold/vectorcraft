@@ -6086,13 +6086,24 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed; a call of
   `importPerspectiveGridPreset` counts, since the saved presets are kept with the preferences).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,
-  template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3 and
-  unknown directives) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
+  template literals and XML literals that aren't closed, brackets that don't match, syntax newer than ES3,
+  unknown directives and the preprocessor lines below) and notes on its text (bytes that aren't valid UTF-8, mixed line endings, and nesting deeper
   than the check follows: more than 4,096 open brackets, or XML literals and the code in their braces nested more
   than 4,096 levels deep). Newer syntax includes a private name (`#name`, given with its escapes read, unless the
   name they spell would make the line a directive) and a `\u{…}` escape in a name (given as written). A `#` and a
   name at the start of a line is a private name, not a directive, when the name starts with an escape, or when the
   line is inside braces and the name is not a directive's.
+- `problems` also lists the preprocessor lines that `script.run` ends at for their value or place, with the line, cut
+  as other echoed text is, as `detail`. A file an `#include` line names that is not found is in `includes` instead.
+  `refusedDirective` is a line whose value a run does not take: a name on a `#targetengine` or `#engine` line that
+  breaks the rules under Script engines below, a `#strict` value other than `on` and `off`, an `#include`, `#script` or
+  `#target` line without a value, a value of more than 4,096 bytes, or a value that starts with a quote and does not
+  end with the same quote. A run reads the whole line as the value, so a `;` or a `//` comment after an engine's name
+  is reported, and so is one after the closing quote of any directive's value unless it ends with that quote too.
+  `misplacedEngine` is a `#targetengine` or `#engine` line after the script's
+  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one. An engine line in the
+  wrong place is listed once, and its name is not checked. A `#engine` line inside braces is listed as newer syntax,
+  since a class may have a private member with that name.
 
 Each entry of `targets`, `directives`, `includes` and `problems` has the `line` it is on (a problem with the whole
 text has none) and, when it is in an included file, that file's path as `file`. `features`, `menuCommands.strings`
@@ -11511,7 +11522,7 @@ already walks Image Trace. Short agent entry points:
   link in `destinationFolder` is a file of its own there, a hard link to the source file and a link that leads nowhere
   included. A write into `destinationFolder`, or a folder inside it, that would replace a file or link there that the
   batch did not write fails instead, other than
-  the source file (for data sets, the document's own file), so a write these names do not foresee, such as an
+  the source file (for data sets, the document's own file) and, when that is a link, the file it leads to, so a write these names do not foresee, such as an
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
   `images: link`, or a DXF or DWG export with images, does not write an image again when the file by its name is a
   plain file that is not read-only, that Batch can read under the file access in force, and that holds its bytes
@@ -16135,6 +16146,8 @@ complex regions (areas the raster/vector balance rasterizes whole), all rasteriz
 flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
 `outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
 `rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
+In a CMYK document, a report on the whole document that preserves overprints counts the areas that an export draws as images because the
+ink below an overprint shows. A report on `ids` does not, as `object.flattenTransparency` does not draw them as images.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or

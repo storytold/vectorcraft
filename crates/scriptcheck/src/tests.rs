@@ -309,8 +309,88 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
     assert_eq!((r.targets[1].app.as_str(), r.targets[1].instance.as_deref(), r.targets[1].version.as_deref()), ("second", None, None));
     let includes: Vec<_> = r.includes.iter().map(|i| (i.value.as_str(), i.line, i.status)).collect();
     assert_eq!(includes, [("lib/a.jsxinc", 3, IncludeStatus::NotRead)]);
-    assert_eq!(problems(&r), [("unknownDirective", Some(8), Some("#pragma")), ("unknownDirective", Some(9), Some("#!"))]);
+    assert_eq!(
+        problems(&r),
+        [
+            ("refusedDirective", Some(3), Some("#include 'lib/a.jsxinc'; // helpers")),
+            ("unknownDirective", Some(8), Some("#pragma")),
+            ("unknownDirective", Some(9), Some("#!")),
+        ]
+    );
     assert_eq!(r.needs, [Need::Language], "VectorCraft runs #targetengine");
+}
+
+#[test]
+fn directive_values_a_run_does_not_take_are_problems() {
+    let (long, fits) = ("a".repeat(65), "a".repeat(64));
+    for line in [
+        "#targetengine",
+        "#targetengine 9a",
+        "#targetengine a b",
+        "#targetengine größe",
+        "#targetengine session;",
+        "//@targetengine session // the shared one",
+        "#targetengine \"a\"b\"",
+        "#targetengine \"a\u{1}b\"",
+        "#targetengine \"\"",
+        "#engine 9a",
+        "#engine \"my lib\"",
+        "#engine \\u0061",
+        "#engine library;",
+        "#strict",
+        "#strict maybe",
+        "#include",
+        "#script ''",
+        "#target",
+        "#includepath \"lib",
+        &format!("#targetengine {long}"),
+        &format!("#engine {long}"),
+        &format!("#target {}", "a".repeat(4097)),
+    ] {
+        let limits = Limits { echo: 5000, ..Limits::default() };
+        let r = check("t.jsx", format!("  {line}\nvar a = 1;\n").as_bytes(), None, &limits);
+        assert_eq!(problems(&r), [("refusedDirective", Some(1), Some(line))]);
+    }
+    for line in [
+        "#targetengine _a1",
+        "#targetengine 'my lib;'",
+        "#targetengine \"größe\"",
+        "#engine größe",
+        "//@engine \"$lib\"",
+        "#strict 'OFF'",
+        "#includepath",
+        "#target acme; // the app",
+        &format!("#targetengine {fits}"),
+        &format!("#target {}", "a".repeat(4096)),
+    ] {
+        assert_eq!(problems(&report(&format!("{line}\nvar a = 1;\n"))), [], "{line}");
+    }
+}
+
+#[test]
+fn engine_lines_a_run_ends_at_for_their_place_are_problems() {
+    let first = "// a comment\n/* and\n another */\n#target acme\n#script Tidy\n  #targetengine a\nvar x;\n";
+    assert_eq!(problems(&report(first)), [], "blanks, comments and other directives may come first");
+    for (src, want) in [
+        ("var x;\n#targetengine a\n", vec![("misplacedEngine", Some(2), Some("#targetengine a"))]),
+        ("/* a */ 1;\n//@engine a\n", vec![("misplacedEngine", Some(2), Some("//@engine a"))]),
+        ("#include 'a.jsxinc'\n#engine 9a\n", vec![("misplacedEngine", Some(2), Some("#engine 9a"))]),
+        ("function f() {\n#targetengine a\n}\n", vec![("misplacedEngine", Some(2), Some("#targetengine a"))]),
+        // A run reads the line's text before it looks at the line's place.
+        ("var x;\n#engine \"a\n", vec![("refusedDirective", Some(2), Some("#engine \"a"))]),
+        ("#engine a\n#engine a\n", vec![("repeatedEngine", Some(2), Some("#engine a"))]),
+        ("#targetengine a\nvar x;\n#engine b\n", vec![("repeatedEngine", Some(3), Some("#engine b"))]),
+        (
+            "#engine 9a\n#targetengine b\n",
+            vec![("refusedDirective", Some(1), Some("#engine 9a")), ("repeatedEngine", Some(2), Some("#targetengine b"))],
+        ),
+    ] {
+        assert_eq!(problems(&report(src)), want, "{src}");
+    }
+    let mut m = mem(&[("lib.jsxinc", "\n#targetengine lib\n")]);
+    let r = check("main.jsx", b"#targetengine e\n#include 'lib.jsxinc'\n", Some(&mut m), &Limits::default());
+    let found: Vec<_> = r.problems.iter().map(|p| (p.code, p.line, p.file.as_deref(), p.detail.as_deref())).collect();
+    assert_eq!(found, [("misplacedEngine", Some(2), Some("lib.jsxinc"), Some("#targetengine lib"))]);
 }
 
 #[test]
