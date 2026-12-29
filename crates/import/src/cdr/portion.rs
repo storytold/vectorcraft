@@ -12,8 +12,7 @@ pub(super) const CHUNK_BYTES: u64 = 64 << 20;
 /// gets the limits of no more chunks than the free memory has room for, so that what the reader makes
 /// between two checks of the free memory fits.
 const CHUNK_MEMORY: u64 = 2 << 30;
-/// The bytes read, or made of bitmaps, between two checks of the free memory. On macOS a check starts a
-/// process.
+/// The bytes read, or made of bitmaps, between two checks of the free memory.
 pub(super) const CHECK_BYTES: u64 = 16 << 20;
 
 /// The chunks that a drawing gets the import limits for.

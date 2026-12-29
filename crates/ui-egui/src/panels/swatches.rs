@@ -59,7 +59,7 @@ mod libraries;
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
 pub(crate) use actions::{menu_rows, menu_states, popup_menu_rows, run};
-pub(crate) use dnd::{HeldRows, follow_drag};
+pub(crate) use dnd::{DragStart, HeldRows, follow, follow_drag};
 use index::{IndexCache, SwatchIndex};
 pub(crate) use libraries::{
     DOCUMENT_SWATCHES, SwatchLibraries, USER_SLOT, colour_libraries, library_entries, limit_key, limit_name, load_library, open_library,
@@ -611,7 +611,12 @@ pub(crate) fn swatch_of(d: &Document, paint: &Paint) -> Option<String> {
 
 /// The paint command params that apply swatch `name` (`paint.setFill`).
 fn swatch_params(d: &Document, name: &str) -> Value {
-    if d.swatch(name).is_some_and(|s| s.paint.is_none()) { json!({"none": true}) } else { json!({"swatch": name}) }
+    d.swatch(name).map_or_else(|| json!({"swatch": name}), |s| params_of(name, &s.paint))
+}
+
+/// [`swatch_params`] of swatch `name` with `paint`.
+fn params_of(name: &str, paint: &Paint) -> Value {
+    if paint.is_none() { json!({"none": true}) } else { json!({"swatch": name}) }
 }
 
 /// Apply a clicked swatch to the active proxy (`alt`: the inactive one). An Alt-click on a color swatch with a gradient
