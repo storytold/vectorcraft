@@ -21,10 +21,10 @@ pub use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
     Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
-    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, draws_image, drop_hidden_art, effects_bounds, effects_grid,
-    effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked,
-    members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece,
-    painted_clips, reach, region_unpainted, see_through_images, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source,
+    enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, members_beside_clip,
+    outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach,
+    region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
@@ -860,8 +860,6 @@ fn plan_keeping(
     };
     let spot_swatches = spot_names(src, &sc.placed_swatches, &o.converted_spots);
     let mut backdrops = vec![];
-    // The images with see-through pixels, looked for once an image flattens without anti-aliasing.
-    let mut faded_images = None;
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -898,14 +896,9 @@ fn plan_keeping(
         // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
         // it keeps its fade, and so does a raster effect, live or as the image it was expanded to.
         let fading_options;
-        let mut fades = || {
-            fading
-                || g.iter().any(|&i| fades_by_effect(&plain[i]) || fades_by_image(&plain[i]))
-                || (g.iter().any(|&i| shows_image(&plain[i])) && {
-                    let keys = faded_images.get_or_insert_with(|| see_through_images(&sc.doc));
-                    g.iter().any(|&i| draws_image(&plain[i], keys))
-                })
-        };
+        // Print has found such images above.
+        let faded_image = |i: usize| !inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i]));
+        let fades = || fading || g.iter().any(|&i| fades_by_effect(&plain[i]) || faded_image(i));
         let o = if !o.anti_alias && fades() {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
@@ -2021,6 +2014,16 @@ fn fades_by_effect(n: &Node) -> bool {
         && (raster(&n.appearance.effects)
             || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
             || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
+}
+
+/// Whether `n` shows an image of `d`, itself or inside, with partly transparent pixels. Clear pixels
+/// beside opaque ones, as around a cut-out, have a hard edge of their own.
+fn shows_faded_image(d: &Document, n: &Node) -> bool {
+    n.visible
+        && match &n.kind {
+            NodeKind::Image(im) => d.image_blob(im).is_some_and(|b| b.mime != "image/jpeg" && b.has_partial_transparency()),
+            _ => n.children().is_some_and(|children| children.iter().any(|c| shows_faded_image(d, c))),
+        }
 }
 
 /// Whether `n` shows an image, itself or inside.

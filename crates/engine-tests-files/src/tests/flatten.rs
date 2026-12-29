@@ -3179,9 +3179,8 @@ fn soft_effects_keep_their_fade_with_every_preset() {
         ("stylize.feather", json!({"radius": 10}), 136.5),
     ];
     for (effect, params, x) in effects {
-        for (expanded, preset, preserve_alpha) in
-            [(false, "high", false), (false, "medium", false), (false, "low", false), (true, "high", false), (true, "high", true)]
-        {
+        let settings = [(false, "medium", false), (false, "low", false), (false, "high", false), (false, "high", true)];
+        for (expanded, preset, preserve_alpha) in settings.into_iter().chain([(true, "high", false), (true, "high", true)]) {
             let what = format!("{effect}, expanded {expanded}, {preset}, Preserve Alpha {preserve_alpha}");
             let mut s = session();
             rect(&mut s, 40.0, 40.0, 100.0, 100.0, "#d0202a");
