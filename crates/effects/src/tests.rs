@@ -3848,7 +3848,7 @@ fn a_projection_carries_a_gradient_placed_past_its_horizon_with_its_path() {
     let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, vec![]));
     paint.geom = Some(GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
     let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
-    let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0)), look);
+    let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0)), look);
     project_leaves(&mut n, &h, None);
     let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
     // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point to
