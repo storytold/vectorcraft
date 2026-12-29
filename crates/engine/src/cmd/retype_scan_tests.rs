@@ -68,6 +68,56 @@ fn united_letters_count_one_each_in_the_font_list_and_the_scan() {
     assert!(s.doc().unwrap().doc == before, "nothing changes");
 }
 
+/// The shapes that the search for similar fonts takes of `area`, without the numbers of a scan.
+fn similar_shapes(s: &Session, area: Rect) -> Vec<kurbo::BezPath> {
+    let search = super::super::similar::SimilarSearch::prepare_in(s, Some(area), &[]).unwrap();
+    search.pieces(bundled()).unwrap().0.into_iter().map(|pc| pc.path).collect()
+}
+
+/// The middle of the outline that the d and the o make lies outside an area over the o.
+#[test]
+fn an_area_over_one_of_two_united_letters_finds_it() {
+    let mut s = session();
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    let b = ink.bounding_box();
+    let area = Rect::new(b.x0 + 0.55 * b.width(), b.y0 - 1.0, b.x1 + 1.0, b.y1 + 1.0);
+    assert!(!area.contains(b.center()));
+    let r = scan(&mut s, &[id], json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]}));
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"], &r["truncated"]), (&json!(1), &json!([0]), &json!(false)), "{r}");
+    assert_eq!(sans_matched(&r), 1, "{r}");
+    // The search for similar fonts compares the outline whole.
+    assert_eq!(similar_shapes(&s, area).len(), 1);
+    // The d and the o each have their middle beside an area between them.
+    let between = [b.x0 + 0.45 * b.width(), b.y0 - 1.0, b.x0 + 0.55 * b.width(), b.y1 + 1.0];
+    let r = scan(&mut s, &[id], json!({"installed": false, "area": between}));
+    assert_eq!(r["shapes"], json!(0), "{r}");
+}
+
+/// The letters beside the n reach into the area. Each is a letter by itself, with its middle outside.
+#[test]
+fn whole_letters_that_reach_into_an_area_are_not_listed() {
+    let mut s = session();
+    let id = outlined(&mut s, 40.0, 100.0, "Hand", SANS);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let roots = super::super::selected_roots(&s).unwrap();
+    let read = |s: &Session, area| -> Vec<kurbo::BezPath> {
+        let (pieces, ..) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), area).unwrap();
+        pieces.into_iter().map(|pc| pc.path).collect()
+    };
+    let mut letters = read(&s, None);
+    letters.sort_by(|a, b| a.bounding_box().x0.total_cmp(&b.bounding_box().x0));
+    assert_eq!(letters.len(), 4);
+    let n = letters.remove(2);
+    let area = n.bounding_box().inflate(6.0, 6.0);
+    let taken = read(&s, Some(area));
+    assert_eq!((taken.len(), &taken[0]), (3, &n), "the a and the d come along, after the n");
+    let r = scan(&mut s, &[id], json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]}));
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"], &r["truncated"]), (&json!(1), &json!([0]), &json!(false)), "{r}");
+    assert_eq!(sans_matched(&r), 1, "{r}");
+    assert_eq!(similar_shapes(&s, area), [n]);
+}
+
 #[test]
 fn words_in_two_fonts_are_two_groups_the_largest_first() {
     let mut s = session();

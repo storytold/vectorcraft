@@ -473,6 +473,19 @@ fn area_keeps_only_split_letters_centered_inside_it() {
 }
 
 #[test]
+fn area_counts_only_letters_centered_inside_it() {
+    let face = sans();
+    let left = Rect::new(0.0, 0.0, 12.0, 10.0).to_path(0.1);
+    let right = Rect::new(12.0, 0.0, 20.0, 10.0).to_path(0.1);
+    let letter = |path| Letter { path, matches: vec![n_match(face.clone())] };
+    let part = Touching { piece: 0, letters: vec![letter(left), letter(right)], conversion_face: face.id() };
+
+    assert_eq!(part.centered_letters(Some(Rect::new(9.0, -1.0, 21.0, 11.0))), 1);
+    assert_eq!(part.centered_letters(Some(Rect::new(9.0, -1.0, 11.0, 11.0))), 0);
+    assert_eq!(part.centered_letters(None), 2);
+}
+
+#[test]
 fn a_cut_drops_small_contours_at_the_cut_and_keeps_the_dot_and_counter() {
     let mut path = BezPath::new();
     for b in [

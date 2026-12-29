@@ -2045,6 +2045,23 @@ fn the_font_list_and_the_scan_count_each_letter_that_touches() {
     assert_eq!(s.doc().unwrap().doc, before, "nothing changes");
 }
 
+/// The d and the o trace as one part, whose middle lies outside an area over the o.
+#[test]
+fn an_area_over_one_of_two_touching_letters_of_an_image_finds_it() {
+    use kurbo::Shape;
+    let mut s = session();
+    let ink = touching_ink(&mut s, &["Hand", "o"]);
+    let (png, to_pixels) = drawn(&ink, 4.0, 12.0);
+    let (_, img_xf) = placed_image(&mut s, &png);
+    let b = ink.bounding_box();
+    // The o is about 18 points wide, and so is the d.
+    let area = (img_xf * to_pixels).transform_rect_bbox(kurbo::Rect::new(b.x1 - 14.0, b.y0 - 2.0, b.x1 + 2.0, b.y1 + 2.0));
+    let r = s.execute("type.retypeScan", &json!({"installed": false, "count": 96, "area": [area.x0, area.y0, area.x1, area.y1]})).unwrap();
+    assert_eq!((&r["shapes"], &r["groups"][0]["members"]), (&json!(1), &json!([0])), "{r}");
+    let fonts = r["groups"][0]["fonts"].as_array().unwrap();
+    assert!(fonts.contains(&json!({"family": "Source Sans 3", "style": "Regular", "matched": 1})), "{r}");
+}
+
 #[test]
 fn letters_that_overlap_deeply_stay_in_the_image() {
     use kurbo::Shape;

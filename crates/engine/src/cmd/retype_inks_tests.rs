@@ -382,8 +382,8 @@ fn reading_gives_letters_in_the_area_room_before_earlier_context() {
     assert_eq!(read.pieces.iter().map(|pc| &pc.path).collect::<Vec<_>>(), [&straight, &later]);
 }
 
-/// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter
-/// and are not listed, also when the area reaches past the middle of the d.
+/// The middle of the part that the d and the o join in lies outside the area. They tell that the I is a letter,
+/// and only the d is listed, when the area reaches past its middle.
 #[test]
 fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_lettering() {
     let mut s = session();
@@ -407,12 +407,21 @@ fn touching_letters_outside_an_area_tell_that_a_straight_letter_in_it_is_letteri
         inks::read(&search, pieces, inks::Near::left(&[], &[]), touching::Room::new(0), faces).unwrap()
     };
     assert_eq!(read(narrow, vec![straight.clone()]).from.len(), 0, "an I alone shows no lettering");
-    for area in [narrow, past_the_d] {
+    for (area, from) in [(narrow, vec![0]), (past_the_d, vec![0, 1])] {
         assert!(!area.contains(around.center()));
         let both = read(area, vec![straight.clone(), joined.clone()]);
-        assert_eq!(both.from, [0], "{area:?}");
+        assert_eq!(both.from, from, "{area:?}");
         assert_eq!(both.pieces[0].path, straight);
     }
+    // Shapes across the edge that are no letters leave a letter in the area listed.
+    let letter = touching::tests::touching("d", 36.0);
+    let b = letter.bounding_box();
+    let zigzag = |y: f64| Affine::translate((b.x0 - 11.0, y)) * BezPath::from_svg("M0 0H9V4.5H1.5V3H0Z M0 6H9V12H6V9H0Z").unwrap();
+    let shapes = vec![letter.clone(), zigzag(b.y0), zigzag(b.y0 + 13.0)];
+    let area = b.inflate(3.0, 3.0);
+    assert_eq!(inks::in_area(shapes.clone(), area).len(), 3, "both shapes reach into the area");
+    let one = read(area, shapes);
+    assert_eq!((one.from, &one.pieces[0].path), (vec![0], &letter));
 }
 
 /// The letters in the area come first, so that a limit drops those around them before it drops any of them.
@@ -426,8 +435,11 @@ fn a_long_row_around_a_straight_letter_brings_its_closest_letters_along() {
     assert!(read.len() > 1 && read.len() < group.len(), "{} of {}", read.len(), group.len());
     assert_eq!(read[..2], [straight, bent(59.0 * 40.0)]);
     // With a letter that is more than a solid shape in the area, only what is in the area is read.
-    let read = inks::in_area(group, Rect::new(2350.0, -10.0, 3020.0, 50.0));
+    let read = inks::in_area(group.clone(), Rect::new(2350.0, -10.0, 3020.0, 50.0));
     assert_eq!(read.len(), 2);
+    // A letter that reaches into the area comes after those in it, as it may be touching letters.
+    let read = inks::in_area(group, Rect::new(2335.0, -10.0, 3020.0, 50.0));
+    assert_eq!((read.len(), &read[2]), (3, &bent(58.0 * 40.0)));
 }
 
 #[test]
@@ -440,7 +452,8 @@ fn a_narrow_area_through_two_badges_reads_both_inks() {
     let (pieces, ..) = retype_pieces_in(&s.doc().unwrap().doc, &[NodeId(img)], Some(128), Some(strip)).unwrap();
     let in_badge = |top, bottom, other| {
         let badge = xf.transform_rect_bbox(Rect::new(60.0, top, 440.0, bottom));
-        pieces.iter().filter(|p| p.other.is_some() == other && badge.contains(p.path.bounding_box().center())).count()
+        let middle = |p: &super::super::Piece| p.path.bounding_box().center();
+        pieces.iter().filter(|p| p.other.is_some() == other && badge.contains(middle(p)) && strip.contains(middle(p))).count()
     };
     assert_eq!(in_badge(30.0, 190.0, true), 1, "the light t");
     assert_eq!(in_badge(230.0, 390.0, false), 1, "the dark T");

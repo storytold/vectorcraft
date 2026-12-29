@@ -28797,12 +28797,14 @@ shapes that match a glyph join the word beside them. When no such word is found,
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
 first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
-image's other ink right after those in its first. Letters of an image
+image's other ink right after those in its first. With `area`, the outlines and the parts in an image's first ink that reach
+into it from outside come after all the others. Letters of an image
 that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
 `[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
-Of letters that touch or are united, each counts only when its own middle lies in the area too, and none is read when the middle of the
-shape they make lies outside it. The part
+Of letters that touch or are united, each counts when its own middle lies in the area, wherever the middle of the shape they make
+lies: a shape that reaches into the area from outside is compared to find such letters, after the shapes whose middle lies in the
+area, and `truncated` is also true when a limit leaves it unread. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
 ground and lettering on a plate with transparent surroundings are read too. So is the lettering on a dark plate and on a
 light one in the same area, when each holds two or more letters of the other tone. Free-standing letters beside such a

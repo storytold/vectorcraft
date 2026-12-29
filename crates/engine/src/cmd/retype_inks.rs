@@ -313,21 +313,25 @@ fn letters_inner(
     Ok(out)
 }
 
-/// The letters of `group`, a group of the other ink, to read for a scan of `area`: those centered in it. When
-/// all of those are solid shapes, as the I of TI is, which show no lettering by themselves, the closest
-/// letters around them, at most [`MAX_AROUND`], come after them: [`read`] judges the group by them and
+/// The letters of `group`, a group of the other ink, to read for a scan of `area`: those centered in it, and
+/// after them the parts that lie across its edge, which may be touching letters with one centered in it. When
+/// all of those centered in it are solid shapes, as the I of TI is, which show no lettering by themselves, the
+/// closest letters around them, at most [`MAX_AROUND`], come last: [`read`] judges the group by them and
 /// leaves them out.
 pub(super) fn in_area(group: Vec<BezPath>, area: Rect) -> Vec<BezPath> {
-    let (mut inside, around): (Vec<BezPath>, Vec<BezPath>) = group.into_iter().partition(|path| area.contains(path.bounding_box().center()));
-    if inside.iter().all(is_solid_shape)
-        && let Some(held) = inside.iter().map(|path| path.bounding_box()).reduce(|a, b| a.union(b))
-    {
-        let off = |path: &BezPath| path.bounding_box().center().distance_squared(held.center());
+    let (mut read, around): (Vec<BezPath>, Vec<BezPath>) = group.into_iter().partition(|path| area.contains(path.bounding_box().center()));
+    let show_none = read.iter().all(is_solid_shape);
+    let (across, around): (Vec<BezPath>, Vec<BezPath>) = around.into_iter().partition(|path| super::lies_across(path.bounding_box(), area));
+    let held = |paths: &[BezPath]| paths.iter().map(|path| path.bounding_box()).reduce(|a, b| a.union(b));
+    let middle = held(&read).or_else(|| held(&across)).map(|held| held.center());
+    read.extend(across);
+    if let Some(middle) = middle.filter(|_| show_none) {
+        let off = |path: &BezPath| path.bounding_box().center().distance_squared(middle);
         let mut around: Vec<(f64, BezPath)> = around.into_iter().map(|path| (off(&path), path)).collect();
         around.sort_by(|a, b| a.0.total_cmp(&b.0));
-        inside.extend(around.into_iter().take(MAX_AROUND).map(|(_, path)| path));
+        read.extend(around.into_iter().take(MAX_AROUND).map(|(_, path)| path));
     }
-    inside
+    read
 }
 
 /// The pieces of group `group` of the letters in the other ink of image `n`, held by `parent`. They
@@ -360,7 +364,7 @@ pub(super) fn pieces_of(
 }
 
 /// Whether `pc` is centered in `area`, when one is given.
-fn is_centered_in(pc: &Piece, area: Option<Rect>) -> bool {
+pub(super) fn is_centered_in(pc: &Piece, area: Option<Rect>) -> bool {
     area.is_none_or(|area| area.contains(pc.path.bounding_box().center()))
 }
 
@@ -588,17 +592,15 @@ fn read_in(
     let search = touching::Search { db: s.db, d: s.d, pieces: &others, fitted: &fitted, script: s.script, tolerance: s.tolerance };
     let (apart, cut) = touching::read_with_near(&search, &mut cuts, Some(&mut near), || faces)?;
     limited |= cut;
-    let parts_in_area: Vec<bool> = others.iter().map(|pc| is_centered_in(pc, s.area)).collect();
     // Letters outside the area stay until [`settled`] has judged their group by them.
     let separated = touching::separated(others, apart, None);
     // The letters cut from a part keep the glyphs of one font for the type, and of every font for the list.
     let (from, every) = (separated.from.clone(), separated.matches.clone());
     let (pieces, split_letters) = separated.renumbered(&mut found, &mut rescued);
     let votes = if votes.is_empty() { face_votes(&found) } else { votes };
-    // A letter is listed when its middle and that of the part it was cut from lie in the area. The letters
-    // around those only tell whether the group is lettering ([`in_area`]).
-    let listed: Vec<bool> =
-        pieces.iter().zip(&from).map(|(pc, from)| is_centered_in(pc, s.area) && parts_in_area.get(*from) == Some(&true)).collect();
+    // A letter is listed when its own middle lies in the area, wherever that of the part it was cut from lies.
+    // The letters around those only tell whether the group is lettering ([`in_area`]).
+    let listed: Vec<bool> = pieces.iter().map(|pc| is_centered_in(pc, s.area)).collect();
     let (kept, hidden) = settled(s, &pieces, &found, &listed)?;
     // The indexes hold the comparisons kept back for them.
     let left = indexes.iter().map(RetypeIndex::near_work_left).fold(near.work, u64::saturating_add);
@@ -776,6 +778,26 @@ impl<'a> Places<'a> {
 /// The image of a letter in the other ink, and the number of its group there.
 type Group = (Option<NodeId>, Option<usize>);
 
+/// How many letters of a group are left, how many of them are read, and whether one shows lettering.
+#[derive(Default)]
+struct Tally {
+    all: usize,
+    read: usize,
+    lettering: bool,
+}
+
+impl Tally {
+    fn add(&mut self, read: bool, lettering: bool) {
+        self.all += 1;
+        self.read += usize::from(read);
+        self.lettering |= lettering;
+    }
+
+    fn is_lettering(&self) -> bool {
+        self.lettering && 2 * self.read >= self.all
+    }
+}
+
 /// Which of the letters `others` in the other ink are kept, given the glyphs `found` for each, and the
 /// shapes of `s.first` that are the inside of one of them.
 ///
@@ -786,7 +808,8 @@ type Group = (Option<NodeId>, Option<usize>);
 /// has multiple contours or bends away from its hull. A dotted i counts here, and a solid counter
 /// on its own does not.
 ///
-/// `listed` tells which of `others` the result can hold. What lies in any other stays.
+/// `listed` tells which of `others` the result can hold. What lies in any other stays. The listed letters
+/// that show lettering by themselves keep their group, whatever is read of the others.
 fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed: &[bool]) -> Result<(Vec<bool>, HashSet<usize>)> {
     let is_read = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| !is_combining_mark(m.ch)));
     let first_read = |i: usize| s.read.get(i).copied().unwrap_or(false);
@@ -815,16 +838,18 @@ fn settled(s: &Search, others: &[Piece], found: &[Vec<Vec<GlyphMatch>>], listed:
         }
     }
     let is_character = |i: usize| found.get(i).is_some_and(|parts| parts.iter().flatten().any(|m| m.ch.is_alphanumeric()));
-    // How many letters each group has left, how many of them are read, and whether one shows lettering.
-    let mut groups: HashMap<Group, (usize, usize, bool)> = HashMap::new();
+    // The listed letters of each group, and all of its letters.
+    let mut groups: HashMap<Group, (Tally, Tally)> = HashMap::new();
     for (i, pc) in others.iter().enumerate().filter(|(i, _)| kept.get(*i) == Some(&true)) {
-        let (all, read, lettering) = groups.entry((pc.image, pc.other)).or_default();
-        *all += 1;
-        *read += usize::from(is_read(i));
-        *lettering |= is_character(i) && !is_solid_shape(&pc.path);
+        let (own, all) = groups.entry((pc.image, pc.other)).or_default();
+        let (read, lettering) = (is_read(i), is_character(i) && !is_solid_shape(&pc.path));
+        all.add(read, lettering);
+        if listed.get(i) == Some(&true) {
+            own.add(read, lettering);
+        }
     }
     for (pc, kept) in others.iter().zip(&mut kept) {
-        *kept &= groups.get(&(pc.image, pc.other)).is_some_and(|(all, read, lettering)| *lettering && 2 * read >= *all);
+        *kept &= groups.get(&(pc.image, pc.other)).is_some_and(|(own, all)| own.is_lettering() || all.is_lettering());
     }
     let is_listed = |i: usize| kept.get(i) == Some(&true) && listed.get(i) == Some(&true);
     let hidden = inside.into_iter().filter(|(_, i)| is_listed(*i)).map(|(k, _)| k).collect();

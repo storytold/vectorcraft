@@ -472,6 +472,41 @@ fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
     Ok(None)
 }
 
+/// What [`letters_in_area`] reads.
+#[derive(Default)]
+pub(super) struct AreaLetters {
+    /// The letters in the first ink whose middle lies in the area.
+    pub(super) first: Vec<Piece>,
+    /// The parts in the first ink that lie across the edge of the area ([`super::lies_across`]).
+    pub(super) across: Vec<Piece>,
+    /// The letters in the other ink, those that tell about them included ([`inks::in_area`]).
+    pub(super) other: Vec<Piece>,
+}
+
+/// The letters `paths` of image `n`, held by `parent`, to compare with fonts, their ids from `next` on.
+fn compared(n: &Node, parent: Option<NodeId>, paths: Vec<BezPath>, next: &mut u64) -> Vec<Piece> {
+    let mut out = Vec::with_capacity(paths.len());
+    for (k, path) in paths.into_iter().enumerate() {
+        out.push(Piece {
+            id: NodeId(*next),
+            parent,
+            after_barrier: k == 0,
+            path,
+            nonzero: false,
+            filled: true,
+            appearance: Appearance::default(),
+            opacity: n.opacity,
+            blend: n.blend,
+            keeps_outline: false,
+            image: Some(n.id),
+            other: None,
+            sampled: None,
+        });
+        *next = next.saturating_add(1);
+    }
+    out
+}
+
 /// The letters of image `img` (object `n` of `d`) whose middle lies in `area` (document space), as
 /// [`letters`] gives them, to compare with fonts and not to set as type: their paint is the
 /// default one. Only the pixels under the area and a margin around it are traced, at the image's own
@@ -482,9 +517,7 @@ fn around_rows(parts: &[BezPath]) -> Result<Option<usize>> {
 /// traced. Once the first ink stops, wider rounds update only the other ink's groups and stop if
 /// the crop swaps the tones assigned to the two inks or switches between silhouettes and two tones.
 /// When the first margin holds too much and no letter in the area is read, the area is traced alone.
-/// The second list, the letters in the other ink, also has the letters outside the area that tell whether
-/// those in it are lettering ([`inks::in_area`]). Ink that still goes on past it, or that lies all around
-/// the area, is no letter.
+/// Ink that still goes on past it, or that lies all around the area, is no letter.
 pub(super) fn letters_in_area(
     d: &Document,
     n: &Node,
@@ -493,11 +526,11 @@ pub(super) fn letters_in_area(
     room: usize,
     next: &mut u64,
     truncated: &mut bool,
-) -> Result<(Vec<Piece>, Vec<Piece>)> {
+) -> Result<AreaLetters> {
     vectorcraft_doc::cancel::check()?;
     // An image elsewhere is not read at all.
     if !lies_in(d, n, img, area) {
-        return Ok((vec![], vec![]));
+        return Ok(AreaLetters::default());
     }
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
@@ -508,17 +541,18 @@ pub(super) fn letters_in_area(
     let sy = f64::from(img.height.max(1)) / f64::from(source.height.max(1));
     let xf = img.xf * Affine::scale_non_uniform(sx, sy);
     if xf.determinant().abs() < 1e-12 {
-        return Ok((vec![], vec![]));
+        return Ok(AreaLetters::default());
     }
     // The pixels under the area, with one more on each side.
     let under = xf.inverse().transform_rect_bbox(area).inflate(1.0, 1.0);
     let image = Rect::new(0.0, 0.0, f64::from(source.width), f64::from(source.height));
     let seen = under.expand().intersect(image);
     if seen.width() < 1.0 || seen.height() < 1.0 {
-        return Ok((vec![], vec![]));
+        return Ok(AreaLetters::default());
     }
     let mut margin = seen.width().min(seen.height());
     let (mut letters, mut others, mut limited) = (vec![], inks::Groups::default(), false);
+    let mut margin_across = vec![];
     let mut first_continues = true;
     // The other ink's tone in the crop that supplies the first ink's letters, if it separates two tones.
     let mut paired_light = None;
@@ -536,6 +570,9 @@ pub(super) fn letters_in_area(
             Ok((read, ..)) => left_out && !read.iter().any(|p| area.contains((xf * p.clone()).bounding_box().center())),
         };
         if round == 0 && fits && around != seen && hidden {
+            margin_across.extend(
+                found.into_iter().flat_map(|(read, ..)| read).map(|path| xf * path).filter(|path| super::lies_across(path.bounding_box(), area)),
+            );
             left_out = false;
             found = letters_around(&source, seen, seen, tr::MAX_PIXELS, paints_light, &mut left_out);
         }
@@ -570,37 +607,22 @@ pub(super) fn letters_in_area(
     drop(source);
     *truncated |= limited || others.limited;
     letters.iter_mut().for_each(|p| p.apply_affine(xf));
-    letters.retain(|p| area.contains(p.bounding_box().center()));
+    let (mut letters, mut across): (Vec<_>, Vec<_>) = letters.into_iter().partition(|p| area.contains(p.bounding_box().center()));
+    across.retain(|p| super::lies_across(p.bounding_box(), area));
+    across.extend(margin_across);
     if letters.len() > room {
         *truncated = true;
         letters.truncate(room);
     }
     let parent = d.parent_of(n.id);
-    let mut out = vec![];
-    for (k, path) in letters.into_iter().enumerate() {
-        out.push(Piece {
-            id: NodeId(*next),
-            parent,
-            after_barrier: k == 0,
-            path,
-            nonzero: false,
-            filled: true,
-            appearance: Appearance::default(),
-            opacity: n.opacity,
-            blend: n.blend,
-            keeps_outline: false,
-            image: Some(n.id),
-            other: None,
-            sampled: None,
-        });
-        *next = next.saturating_add(1);
-    }
+    let first = compared(n, parent, letters, next);
+    let across = compared(n, parent, across, next);
     let mut other = vec![];
     for (k, group) in others.groups.into_iter().enumerate() {
         let group = inks::in_area(group.into_iter().map(|path| xf * path).collect(), area);
         other.extend(inks::pieces_of(n, parent, k, group.into_iter(), &Appearance::default()));
     }
-    Ok((out, other))
+    Ok(AreaLetters { first, across, other })
 }
 
 /// The letters in and around `seen`, a part of `source` in whole pixels, traced from the pixels in
