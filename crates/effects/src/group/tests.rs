@@ -3963,6 +3963,120 @@ fn the_live_objects_that_an_instances_effect_reaches_keep_to_the_generation_limi
     }
 }
 
+/// A blend in a group with a geometry effect stays live when the generation budget refuses it, and draws
+/// without that effect. The blend before it, which fits, takes the effect. As the operand of a Pathfinder
+/// effect, in a piece that a Transform effect copies, or when taking only shapes, a refused blend gives no art.
+#[test]
+fn a_refused_blend_in_a_group_with_an_effect_stays_live() {
+    use vectorcraft_doc::live::{MAX_GENERATED, generation_left, with_generation_budget};
+
+    let one = Node::group(NodeId(20), vec![Arc::new(squares_blend(30))]);
+    let pair = Node::group(NodeId(21), vec![Arc::new(squares_blend(30)), Arc::new(squares_blend(40))]);
+    let art = |group: &Node, effect: Effect, limit| {
+        with_generation_budget(limit, || {
+            let art = evaluate_container(None, &with_effect(group.clone(), effect)).unwrap();
+            (art, limit - generation_left().unwrap())
+        })
+    };
+    // How many live objects are left, and how many paths are as wide as the keys and as the offset ones.
+    let counts = |art: &Node| {
+        let wide = |width: f64| paths_and_rest(art).0.iter().filter(|p| (p.width() - width).abs() < 1e-6).count();
+        (live_objects(art), wide(40.0), wide(60.0))
+    };
+    let (whole, one_blend) = art(&one, offset_10(), MAX_GENERATED);
+    assert_eq!(counts(&whole), (0, 0, 3));
+    assert_eq!(counts(&art(&pair, offset_10(), 0).0), (2, 4, 0));
+    assert_eq!(counts(&art(&pair, offset_10(), one_blend).0), (1, 2, 3));
+    assert_eq!(counts(&art(&pair, offset_10(), MAX_GENERATED).0), (0, 0, 6));
+
+    let subtracting = effect("pathfinder.subtract", serde_json::json!({}));
+    assert_eq!(live_objects(&art(&with_effect(pair.clone(), subtracting), offset_10(), 0).0), 0);
+
+    {
+        let _paths = crate::reshape::PathShapes::enter();
+        assert_eq!(live_objects(&art(&pair, offset_10(), 0).0), 0);
+    }
+
+    // The copies carry a shadow listed before the Transform effect, so they are copies of one piece.
+    let shadowed = with_effect(with_effect(pair.clone(), offset_10()), effect("stylize.dropShadow", serde_json::json!({})));
+    let copying = || effect("distort.transform", serde_json::json!({"moveV": 100, "copies": 2}));
+    assert_eq!(live_objects(&art(&shadowed, copying(), 0).0), 0);
+    assert_eq!(live_objects(&art(&pair, copying(), 0).0), 0);
+    let around = |inner: Node| Node::group(NodeId(22), vec![Arc::new(inner)]);
+    assert_eq!(live_objects(&art(&around(with_effect(pair, copying())), offset_10(), 0).0), 0);
+
+    // The square beside a refused blend in an inner group takes the effects of both groups.
+    let beside = Node::group(NodeId(23), vec![Arc::new(square_at_100()), Arc::new(squares_blend(30))]);
+    let nested = art(&around(with_effect(beside, offset_10())), offset_10(), 0).0;
+    assert_eq!(counts(&nested), (1, 2, 0));
+    assert_eq!(paths_and_rest(&nested).0.iter().filter(|p| (p.width() - 140.0).abs() < 1e-6).count(), 1);
+
+    // An empty group in another group that has the id of the blend stays empty.
+    let same_id = Node::group(NodeId(24), vec![Arc::new(Node::group(NodeId(30), vec![]))]);
+    let beside = Node::group(NodeId(25), vec![Arc::new(same_id.clone()), Arc::new(squares_blend(30))]);
+    let kept = art(&beside, offset_10(), 0).0;
+    assert_eq!(kept.children().unwrap().as_slice(), [Arc::new(same_id), Arc::new(squares_blend(30))]);
+}
+
+/// A blend that the generation budget refuses keeps the type and symbol instances it blends, also where
+/// the group around it clips to type with a fill or stroke.
+#[test]
+fn a_refused_blend_keeps_the_objects_it_blends() {
+    use vectorcraft_doc::live::{is_live, with_generation_budget};
+
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut blend = squares_blend(30);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    children[0] = Arc::new(effect_order_type(false));
+    children[1] = Arc::new(instance_of(31, "s"));
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let plain = Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(blend.clone())]);
+    let mut clip = type_h();
+    clip.set_clipping_path(true);
+    let clipped = |clip| Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blend.clone())], clip: true });
+    let filled = clipped(clip.clone());
+    let NodeKind::Text(text) = &mut clip.kind else { panic!("clipping type") };
+    for run in &mut text.runs {
+        (run.style.stroke, run.style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+    }
+    for (what, group) in [("a group", plain), ("a filled clip", filled), ("a stroked clip", clipped(clip))] {
+        let art = with_generation_budget(0, || evaluate_container(Some(&doc), &with_effect(group, offset_10())).unwrap());
+        let mut kept = vec![];
+        art.walk(&mut |c| {
+            if is_live(c) {
+                kept.push(c.clone());
+            }
+        });
+        assert_eq!(kept, std::slice::from_ref(&blend), "{what}");
+    }
+}
+
+/// A Transform effect that moves a group leaves a blend that the generation budget refuses, and the symbol
+/// instances it blends, where they are.
+#[test]
+fn a_group_transform_moves_the_square_but_keeps_a_refused_blend_in_place() {
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let mut blend = squares_blend(30);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    children[0] = Arc::new(instance_of(31, "s"));
+    let mut other = instance_of(32, "s");
+    other.transform(craft_geom::Affine::translate((200.0, 0.0)), vectorcraft_doc::Scaling::default());
+    children[1] = Arc::new(other);
+    let square = square_at_100();
+    let group = Node::group(NodeId(20), vec![Arc::new(square.clone()), Arc::new(blend.clone())]);
+    let group = with_effect(group, effect("distort.transform", serde_json::json!({"moveH": 50, "copies": 0})));
+
+    let art = with_generation_budget(0, || evaluate_container(Some(&doc), &group).unwrap());
+    let [moved, kept] = art.children().unwrap().as_slice() else { panic!("a square and a blend") };
+    assert_eq!(kept.as_ref(), &blend);
+    let dx = moved.geometric_bounds().unwrap().x0 - square.geometric_bounds().unwrap().x0;
+    assert!((dx - 50.0).abs() < 1e-6, "the square moves by 50 pt, got {dx}");
+}
+
 /// A blend refused inside a nested instance stays live in the outer instance's drawn art.
 #[test]
 fn a_nested_instances_refused_blend_stays_live_in_the_outer_instance() {
