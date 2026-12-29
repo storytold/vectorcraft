@@ -25165,8 +25165,9 @@ fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
 }
 
 /// The drawn steps that a live blend becomes again are linked as the document's other objects are: to
-/// a global color under the free name it took (the palette's gradient `Sky` has its own), to a listed
-/// graphic style and to an Asset Export asset.
+/// a global color under the free name it took (the palette's gradient `Sky` has its own) and to a listed
+/// graphic style. A step that an Asset Export asset lists keeps the blend as its drawn steps, and they
+/// have these links and the asset.
 #[test]
 fn drawn_steps_put_back_keep_their_links() {
     let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
@@ -25175,20 +25176,26 @@ fn drawn_steps_put_back_keep_their_links() {
     assert_eq!((near.matches(&red).count(), near.matches(&blue).count()), (1, 1), "the first and the last step");
     let sky = red.replacen("0 0 0 0 1 0 0 Xa", "0 0 0 0 1 0 0 (Sky) 0 1 Xk", 1);
     let styled = format!("0 Ae\nu\n{blue}U\n{}1 (Blue) XW\n", square(20.0, 40.0, 20.0, [0.0, 0.0, 1.0], true));
-    let near = near.replacen(&red, &format!("{sky}{}", art_id(2)), 1).replacen(&blue, &styled, 1);
     let gradient = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
     let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(Sky)\nPc\nPB\n%AI5_EndPalette\n";
     let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Blue"]);
-    let mut s = read_ok(&format!("{gradient}{palette}{styles}{}{}", asset_record(&[("1", "Step", &[2])]), layer(&near)));
-    let blend = art(&s.doc).into_iter().next().expect("an object");
-    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
-    assert!(put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false));
-    let back = art(&s.doc).into_iter().next().expect("an object");
-    let steps = back.children().expect("the drawn steps");
-    let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
-    assert!(matches!(fill(first), Paint::Solid { swatch: Some(link), .. } if link == "Sky 2"), "{:?}", fill(first));
-    assert_eq!(last.extras().graphic_style, Some(1), "{last:#?}");
-    assert_eq!(s.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![first.id]]);
+    for exported in [false, true] {
+        let (asset, tag) = if exported { (asset_record(&[("1", "Step", &[2])]), art_id(2)) } else { Default::default() };
+        let near = near.replacen(&red, &format!("{sky}{tag}"), 1).replacen(&blue, &styled, 1);
+        let mut s = read_ok(&format!("{gradient}{palette}{styles}{asset}{}", layer(&near)));
+        let blend = art(&s.doc).into_iter().next().expect("an object");
+        assert_eq!(matches!(blend.kind, NodeKind::Blend { .. }), !exported, "exported {exported}: {:?}", s.warnings);
+        if !exported {
+            assert!(put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false));
+        }
+        let back = art(&s.doc).into_iter().next().expect("an object");
+        let steps = back.children().expect("the drawn steps");
+        let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
+        assert!(matches!(fill(first), Paint::Solid { swatch: Some(link), .. } if link == "Sky 2"), "exported {exported}: {:?}", fill(first));
+        assert_eq!(last.extras().graphic_style, Some(1), "exported {exported}: {last:#?}");
+        let listed = if exported { vec![vec![first.id]] } else { vec![] };
+        assert_eq!(s.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), listed, "exported {exported}");
+    }
 }
 
 /// The scale a file opens at decides which blends stay live, not the one it declares: at the size it
