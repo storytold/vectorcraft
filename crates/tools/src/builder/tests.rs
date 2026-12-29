@@ -456,6 +456,29 @@ fn a_drag_keeps_its_map_when_outside_inputs_change() {
     assert!(matches!(acts.as_slice(), [Action::Exec(id, _)] if id == "shapeBuilder.merge"), "{acts:?}");
 }
 
+/// When the map for changed outside inputs failed to build on its thread, a press builds it instead of
+/// using the map of the inputs before.
+#[test]
+fn a_press_builds_the_map_that_failed_on_its_thread() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    t.pointer(&cx, &ev(PointerKind::Move, 5.0, 10.0));
+    poll_until_ready(&mut t, &cx);
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    let closed = t.opts.open_filled_as_closed;
+    let source = t.cache.source_for(&cx, closed);
+    // A thread that panicked has dropped its end of the channel.
+    let done = std::sync::mpsc::channel().1;
+    t.cache.pending = Some(super::cache::Pending { key: RegionCache::key_for(&cx, closed), source, done });
+    let reads = art_reads();
+    t.pointer(&cx, &ev(PointerKind::Down, 5.0, 10.0));
+    assert_eq!((art_reads() - reads, t.cache.is_current(&cx, closed)), (1, true));
+}
+
 /// Art read before stands for the art of another version of the document only when the selected objects and
 /// what the groups, layers and artboards around them do to them are the same.
 #[test]

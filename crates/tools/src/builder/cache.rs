@@ -185,10 +185,14 @@ impl RegionCache {
         Some(ReadArt { source, inputs: Arc::clone(&self.built.inputs) })
     }
 
-    /// Keeps the installed map for the gesture while only the outside inputs change.
+    /// The map for a gesture: the installed one while only the outside inputs differ from its key, so a
+    /// drag keeps the map it started on. After any other change of the key, and when the build for the
+    /// key failed on another thread, the map [`Self::get`] gives, which can read the art on this thread.
     pub(super) fn for_gesture(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> &BuilderMap {
         let doc = cx.doc as *const Document as usize;
-        if self.key.as_ref().is_some_and(|k| (k.0, k.1, k.3) == (doc, cx.revision, open_filled_as_closed) && k.2 == cx.selection.objects) {
+        let kept = |k: &CacheKey| (k.0, k.1, k.3) == (doc, cx.revision, open_filled_as_closed) && k.2 == cx.selection.objects;
+        let failed = self.failed.as_ref().is_some_and(|k| *k == Self::key_for(cx, open_filled_as_closed));
+        if !failed && self.key.as_ref().is_some_and(kept) {
             return &self.built.map;
         }
         self.get(cx, open_filled_as_closed)

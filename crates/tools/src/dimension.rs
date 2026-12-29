@@ -311,12 +311,15 @@ fn anchor_under_where(cx: &ToolContext, p: Point, keep: impl Fn(NodeId) -> bool)
     best.map(|(_, at, r)| (at, r))
 }
 
+/// What [`PreviewBoxes`] were measured for: the document's revision, stroke trimming, and the fonts,
+/// plug-ins and placed files as they were ([`hover_inputs`]).
+type PreviewKey = ((u64, u64), u64, (u64, u64));
+
 /// The geometric bounds of the objects [`preview_snap`] looked at, and the preview bounds of
-/// those it measured, kept while the document, stroke trimming and the fonts, plug-ins and placed files
-/// ([`hover_inputs`]) are unchanged.
+/// those it measured, kept while their [`PreviewKey`] is unchanged.
 #[derive(Default)]
 struct PreviewBoxes {
-    key: Option<((u64, u64), u64, (u64, u64))>,
+    key: Option<PreviewKey>,
     geometric: HashMap<NodeId, Option<Rect>>,
     preview: HashMap<NodeId, Option<Rect>>,
     /// The editable path or type object holding each corner of a measured object's preview
