@@ -4930,6 +4930,13 @@ mod tests {
         Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
     }
 
+    /// Adds a layer whose id is none of those the blend's parts use.
+    fn second_layer(doc: &mut Document) -> NodeId {
+        let id = NodeId(60);
+        doc.layers.push(Arc::new(Node::layer(id, "Second", vectorcraft_doc::LayerColor::Preset(1))));
+        id
+    }
+
     #[test]
     fn earlier_blends_share_the_budget_for_live_wrap() {
         // The five objects of type in each blend cost 18 units to lay out and compare.
@@ -5012,7 +5019,7 @@ mod tests {
                     doc.insert(Some(layer), usize::MAX, n).unwrap();
                 }
                 if matches!(area, "above" | "another layer") {
-                    let layer = if area == "above" { layer } else { doc.add_layer(None) };
+                    let layer = if area == "above" { layer } else { second_layer(&mut doc) };
                     doc.insert(Some(layer), usize::MAX, wrap_test_text(40, true)).unwrap();
                 }
                 let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
@@ -5104,7 +5111,7 @@ mod tests {
                 doc.insert(Some(layer), usize::MAX, n).unwrap();
             }
             if matches!(area, "above" | "another layer") {
-                let layer = if area == "above" { layer } else { doc.add_layer(None) };
+                let layer = if area == "above" { layer } else { second_layer(&mut doc) };
                 doc.insert(Some(layer), usize::MAX, wrap_test_text(41, true)).unwrap();
             }
             let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };

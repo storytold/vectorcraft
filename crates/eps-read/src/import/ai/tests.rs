@@ -21991,7 +21991,13 @@ fn a_live_blend_takes_the_text_wrap_options_of_its_drawn_steps() {
     let (own, rest) = plain.split_once(start).unwrap();
     let (steps, record) = rest.split_once(end.trim_start_matches('\n')).unwrap();
     let nested: String = steps.split_inclusive(step).map(|art| format!("u\n{art}{}U\n", options(3))).collect();
-    let nested = format!("{own}{start}{nested}{}{record}", end.trim_start_matches('\n'));
+    // Steps that are groups are drawn between key objects that are groups.
+    let grouped_keys = [(0.0, [1.0, 0.0, 0.0]), (100.0, [0.0, 0.0, 1.0])].into_iter().fold(own.to_string(), |own, (x, rgb)| {
+        let key = square(x, 40.0, 20.0, rgb, true);
+        assert_eq!(own.matches(&key).count(), 1, "{own}");
+        own.replacen(&key, &format!("%_u\n{key}%_U\n"), 1)
+    });
+    let nested = format!("{grouped_keys}{start}{nested}{}{record}", end.trim_start_matches('\n'));
     let differing = on_steps(3, 5).replacen("3 /Real", "4 /Real", 1);
     let area = wrapped_area("7");
     let square = masked(20.0);
