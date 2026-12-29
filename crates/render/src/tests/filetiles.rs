@@ -924,8 +924,10 @@ fn a_cmyk_image_past_the_limit_paints_its_own_inks() {
     for (scale, at) in [(1.0, 1080.0), (1.0, 980.0), (0.5, 980.0), (0.1, 980.0)] {
         let drawn = || with_allowance(ALLOWANCE, || Renderer::new().render_region_inks(&large, region(scale, at), scale, &hard_pixels()));
         let made = drawn();
+        assert_eq!(made.len(), 100 * 100 * 4, "four inks a pixel at {scale}");
         let px = made.as_chunks::<4>().0.get(20 * 100 + 20).unwrap();
-        assert!(px.iter().zip([1u8, 102, 255, 140]).all(|(a, b)| a.abs_diff(b) <= 2), "{px:?} at {scale}");
+        let off = px.iter().zip([1u8, 102, 255, 140]).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{px:?} at {scale}");
         let decodes = image_decodes();
         assert_eq!(drawn(), made);
         assert_eq!(image_decodes(), decodes, "kept at {scale}");

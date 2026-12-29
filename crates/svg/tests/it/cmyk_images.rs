@@ -9,7 +9,7 @@ use vectorcraft_color::cms::{self, Cms, ColorSettings};
 use vectorcraft_doc::cmyk::{jpeg_components, jpeg_with_icc, with_image_room};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 use vectorcraft_render::{RenderOptions, Renderer};
-use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
+use vectorcraft_svg::{CMYK_IMAGES, CMYK_NO_MEMORY, ExportOptions, ImageMode, export_full, import};
 
 /// Pixels a side of one flat area of [`file`].
 const AREA: u32 = 16;
@@ -187,8 +187,8 @@ fn a_cmyk_tiff_read_in_parts_is_reported() {
     vectorcraft_doc::with_max_raster_alloc(2_000, || {
         assert!(vectorcraft_doc::cmyk::InkRows::open(&d.images["pic"].bytes).is_some());
         let warnings = export_full(&d, &ExportOptions::default(), None).warnings;
-        assert!(warnings.iter().any(|w| w.contains("isn't enough memory for the inks")), "{warnings:?}");
-        assert!(!warnings.iter().any(|w| w.contains("CMYK images are written as sRGB")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains(CMYK_NO_MEMORY)), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains(CMYK_IMAGES)), "{warnings:?}");
     });
 }
 
