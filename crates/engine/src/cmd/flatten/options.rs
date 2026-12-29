@@ -79,7 +79,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     let contours = rasterfx::contour_counts();
     let left_out = rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (roots, opened) = open_knockout_groups(&src, roots, &o)?;
+    let (roots, mut opened) = open_knockout_groups(&src, roots, &o)?;
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
     let planning_warnings = |d: &Document, planned: &Plan| {
@@ -122,7 +122,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-            let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
+            let roots = place_selected_repeat_sources(d, roots, &mut opened, &o, &mut expansion)?;
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;

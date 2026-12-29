@@ -2745,16 +2745,20 @@ fn session_with(make: impl FnOnce(&mut vectorcraft_doc::Document) -> Vec<Arc<Nod
     s
 }
 
+/// The objects that the preview lists as affected by flattening `s` with `params`, in paint order.
+fn affected(s: &mut Session, params: &Value) -> Vec<u64> {
+    let mut preview = params.clone();
+    preview["highlight"] = json!("allAffected");
+    let regions = run(s, "flattener.preview", preview)["regions"].clone();
+    regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect()
+}
+
 /// Flattens objects `ids` of `s`, of which the preview lists `listed` as affected: those are replaced and
 /// the others stay. The colors at `points` stay the same.
 fn assert_flattens(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_alpha: bool, points: &[(f64, f64)], case: &str) {
     let before = picture(s);
     let params = json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha});
-    let mut preview = params.clone();
-    preview["highlight"] = json!("allAffected");
-    let regions = run(s, "flattener.preview", preview)["regions"].clone();
-    let affected: Vec<u64> = regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
-    assert_eq!(affected, listed.iter().map(|id| id.0).collect::<Vec<_>>(), "{case}: the preview");
+    assert_eq!(affected(s, &params), listed.iter().map(|id| id.0).collect::<Vec<_>>(), "{case}: the preview");
 
     let (flat, ..) = flatten(s, params);
     // The reply also names the objects that stay.
@@ -3246,24 +3250,37 @@ fn flat_art_keeps_a_knockout_shape_that_follows_its_opacity() {
 }
 
 /// In a knockout group, see-through art whose opacity defines its knockout shape shows the selected art
-/// below it, and so does its flat art when it flattens apart from that art.
+/// below it, and so does its flat art when it flattens apart from that art, also together with opaque art
+/// over it.
 #[test]
 fn art_split_in_a_knockout_group_keeps_a_knockout_shape() {
     let _settings = settings_lock();
-    let mut ids = vec![];
-    let mut s = session_with(|d| {
-        let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
-        let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
-        let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
-        red.knockout_shape = true;
-        ids = vec![blue.id, red.id];
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(blue), Arc::new(yellow), Arc::new(red)]);
-        group.knockout = vectorcraft_doc::Knockout::On;
-        vec![Arc::new(group)]
-    });
-    // The blue art, the yellow art, the red art over the blue art, and the red art alone.
-    let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 80.0)];
-    assert_flattens(&mut s, &ids, &ids[1..], false, &points, "a knockout group");
+    for opaque_over in [false, true] {
+        for preserve_alpha in [false, true] {
+            let case = format!("opaque art over it {opaque_over}, preserveAlpha {preserve_alpha}");
+            let mut ids = vec![];
+            let mut s = session_with(|d| {
+                let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
+                let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
+                let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
+                red.knockout_shape = true;
+                ids = vec![blue.id, red.id];
+                let mut art = vec![blue, yellow, red];
+                if opaque_over {
+                    let green = solid_art(d, Rect::new(90.0, 70.0, 180.0, 110.0), "#00a000", 1.0);
+                    ids.push(green.id);
+                    art.push(green);
+                }
+                let mut group = Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect());
+                group.knockout = vectorcraft_doc::Knockout::On;
+                vec![Arc::new(group)]
+            });
+            // The blue art, the yellow art, the red art over the blue art, the red art alone, and the place
+            // of the green art over both and alone.
+            let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 40.0), (110.0, 90.0), (170.0, 90.0)];
+            assert_flattens(&mut s, &ids, &ids[1..], preserve_alpha, &points, &case);
+        }
+    }
 }
 
 /// In a knockout group, see-through art that hides the selected art below it whole does not change that
@@ -3314,19 +3331,20 @@ fn art_that_knocks_out_in_two_ways_flattens_as_it_shows() {
 
 /// A selected plain group in a knockout group holds see-through art of both kinds, one of them in a group
 /// inside it. Each kind hides the selected art below as it did, and the group stays around the flat art.
+/// With opaque art in the place of the art that hides whole, the group is replaced as one object.
 #[test]
 fn a_group_whose_objects_knock_out_in_two_ways_flattens_as_it_shows() {
     let _settings = settings_lock();
-    for shaped_on_top in [false, true] {
+    for (shaped_on_top, green_opacity) in [(false, 0.5), (true, 0.5), (false, 1.0), (true, 1.0)] {
         for preserve_alpha in [false, true] {
-            let case = format!("shaped on top {shaped_on_top}, preserveAlpha {preserve_alpha}");
+            let case = format!("shaped on top {shaped_on_top}, green opacity {green_opacity}, preserveAlpha {preserve_alpha}");
             let (mut ids, mut members) = (vec![], vec![]);
             let mut s = session_with(|d| {
                 let blue = solid_art(d, Rect::new(20.0, 20.0, 120.0, 120.0), "#0000ff", 1.0);
                 let yellow = solid_art(d, Rect::new(60.0, 60.0, 100.0, 100.0), "#ffe000", 1.0);
                 let mut red = solid_art(d, Rect::new(80.0, 20.0, 160.0, 120.0), "#ff0000", 0.5);
                 red.knockout_shape = true;
-                let green = solid_art(d, Rect::new(90.0, 70.0, 180.0, 110.0), "#00a000", 0.5);
+                let green = solid_art(d, Rect::new(90.0, 70.0, 180.0, 110.0), "#00a000", green_opacity);
                 members = vec![red.id, green.id];
                 let green = Node::group(d.alloc_id(), vec![Arc::new(green)]);
                 let mut over = vec![Arc::new(red), Arc::new(green)];
@@ -3344,8 +3362,15 @@ fn a_group_whose_objects_knock_out_in_two_ways_flattens_as_it_shows() {
             let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 40.0), (170.0, 90.0), (110.0, 90.0), (140.0, 90.0)];
             let before = colors_at(&s, &points);
             assert_ne!(before[2], before[3], "{case}: the blue art shows through the red art");
-            flatten(&mut s, json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha}));
-            assert_eq!([members[0], members[1], ids[1]].map(|id| exists(&s, id.0)), [false, false, true], "{case}");
+            let params = json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha});
+            let opened = green_opacity < 1.0;
+            let mut listed = if opened { vec![members[0].0, members[1].0] } else { vec![ids[1].0] };
+            if shaped_on_top {
+                listed.reverse();
+            }
+            assert_eq!(affected(&mut s, &params), listed, "{case}: the preview");
+            flatten(&mut s, params);
+            assert_eq!([members[0], members[1], ids[1]].map(|id| exists(&s, id.0)), [false, false, opened], "{case}");
             for ((point, was), is) in points.iter().zip(before).zip(colors_at(&s, &points)) {
                 assert!(color_distance(was, is) <= 8, "{case}, at {point:?}: {was:?} became {is:?}");
             }
@@ -3391,31 +3416,81 @@ fn a_knockout_group_member_is_opened_only_when_its_objects_can_flatten_apart() {
 }
 
 /// The objects of such a group flatten into one piece with a selected object above the group when no
-/// selected art is below them. The flat art takes the place of that object, and the empty group goes.
+/// selected art is below them. The flat art takes the place of that object, and the empty group is
+/// removed. A group in another one that was empty before stays there, and so does the one around it.
 #[test]
 fn a_knockout_group_member_that_flattening_empties_is_removed() {
     let _settings = settings_lock();
-    let mut ids = vec![];
-    let mut s = session_with(|d| {
-        let mut red = solid_art(d, Rect::new(20.0, 20.0, 100.0, 120.0), "#ff0000", 0.5);
-        red.knockout_shape = true;
-        let green = solid_art(d, Rect::new(60.0, 40.0, 140.0, 100.0), "#00a000", 0.5);
-        let inner = Node::group(d.alloc_id(), vec![Arc::new(red), Arc::new(green)]);
-        let violet = solid_art(d, Rect::new(80.0, 60.0, 180.0, 110.0), "#8000ff", 0.5);
-        ids = vec![inner.id.0, violet.id.0];
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(violet)]);
-        group.knockout = vectorcraft_doc::Knockout::On;
-        vec![Arc::new(group)]
-    });
-    // The red art, the green art over it and alone, and the violet art over all of them and alone.
-    let points = [(40.0, 80.0), (70.0, 50.0), (120.0, 50.0), (90.0, 80.0), (160.0, 80.0)];
-    let before = colors_at(&s, &points);
-    let (flat, ..) = flatten(&mut s, json!({"ids": ids, "preserveAlpha": false}));
-    assert_eq!(flat.len(), 1, "one piece of flat art");
-    assert_eq!([ids[0], ids[1]].map(|id| exists(&s, id)), [false, false], "the group and the violet art are replaced");
-    for ((point, was), is) in points.iter().zip(before).zip(colors_at(&s, &points)) {
-        assert!(color_distance(was, is) <= 8, "at {point:?}: {was:?} became {is:?}");
+    for holds_empty in [false, true] {
+        let mut ids = vec![];
+        let mut listed = vec![];
+        let mut s = session_with(|d| {
+            let mut red = solid_art(d, Rect::new(20.0, 20.0, 100.0, 120.0), "#ff0000", 0.5);
+            red.knockout_shape = true;
+            let green = solid_art(d, Rect::new(60.0, 40.0, 140.0, 100.0), "#00a000", 0.5);
+            let violet = solid_art(d, Rect::new(80.0, 60.0, 180.0, 110.0), "#8000ff", 0.5);
+            listed = vec![red.id.0, green.id.0, violet.id.0];
+            let mut members = vec![Arc::new(red), Arc::new(green)];
+            let empty = Node::group(d.alloc_id(), vec![]);
+            let inner = d.alloc_id();
+            ids = vec![inner.0, violet.id.0, empty.id.0];
+            if holds_empty {
+                members.push(Arc::new(empty));
+            }
+            let inner = Node::group(inner, members);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(violet)]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            vec![Arc::new(group)]
+        });
+        // The red art, the green art over it and alone, and the violet art over all of them and alone.
+        let points = [(40.0, 80.0), (70.0, 50.0), (120.0, 50.0), (90.0, 80.0), (160.0, 80.0)];
+        let before = colors_at(&s, &points);
+        let params = json!({"ids": ids[..2], "preserveAlpha": false});
+        assert_eq!(affected(&mut s, &params), listed, "an empty group in it {holds_empty}: the preview");
+        let (flat, ..) = flatten(&mut s, params);
+        assert_eq!(flat.len(), 1, "an empty group in it {holds_empty}: one piece of flat art");
+        let left = [ids[0], ids[1], ids[2]].map(|id| exists(&s, id));
+        assert_eq!(left, [holds_empty, false, holds_empty], "the group, the violet art and the empty group");
+        for ((point, was), is) in points.iter().zip(before).zip(colors_at(&s, &points)) {
+            assert!(color_distance(was, is) <= 8, "an empty group in it {holds_empty}, at {point:?}: {was:?} became {is:?}");
+        }
     }
+}
+
+/// Outlining type in a Repeat places its copies before they flatten. The groups that flattening empties
+/// are removed from each copy.
+#[test]
+fn groups_that_flattening_empties_in_the_copies_of_a_repeat_are_removed() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let font = vectorcraft_text::FALLBACK_FAMILY;
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 60, "text": "H", "size": 40, "font": font}))["id"].as_u64().unwrap();
+    let [group, inner, violet] = s
+        .edit("Fixture", |d, _| {
+            let mut letter = d.node(NodeId(text)).unwrap().clone();
+            (letter.opacity, letter.knockout_shape) = (0.5, true);
+            let (parent, at, _) = d.position(NodeId(text)).unwrap();
+            d.remove(NodeId(text))?;
+            let green = solid_art(d, Rect::new(20.0, 20.0, 70.0, 50.0), "#00a000", 0.5);
+            let inner = Node::group(d.alloc_id(), vec![Arc::new(letter), Arc::new(green)]);
+            let violet = solid_art(d, Rect::new(25.0, 30.0, 80.0, 60.0), "#8000ff", 0.5);
+            let ids = [d.alloc_id(), inner.id, violet.id];
+            let mut group = Node::group(ids[0], vec![Arc::new(inner), Arc::new(violet)]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(parent, at, group)?;
+            Ok(ids)
+        })
+        .unwrap();
+    run(&mut s, "object.repeat.grid", json!({"ids": [group.0], "rows": 1, "cols": 2, "hSpacing": 20}));
+    flatten(&mut s, json!({"ids": [inner.0, violet.0], "textToOutlines": true}));
+
+    let (mut repeats, mut knockouts, mut empty) = (0, 0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        repeats += usize::from(matches!(n.kind, NodeKind::Repeat(_)));
+        knockouts += usize::from(n.knockout == vectorcraft_doc::Knockout::On);
+        empty += usize::from(matches!(n.kind, NodeKind::Group { .. }) && n.children().is_some_and(|children| children.is_empty()));
+    });
+    assert_eq!((repeats, knockouts, empty), (0, 2, 0), "the Repeat, its knockout groups and the empty groups");
 }
 
 /// In a knockout group, art that hides the art below it whole flattens together with art whose opacity

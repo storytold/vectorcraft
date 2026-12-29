@@ -535,7 +535,7 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
     let mut expansion = RepeatExpansion::new(&mut placed);
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
-        let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
+        let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), &mut vec![], o, &mut expansion)?;
         let mut result = report_with_plan(&prepared, o, &mut expansion, || changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared))?;
         result.prepared = Some(prepared);
         return Ok(result);
