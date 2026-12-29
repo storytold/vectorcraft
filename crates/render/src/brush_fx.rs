@@ -618,9 +618,12 @@ impl Renderer {
         }
         // While the paints have their own inks: a color with none on the visible plates looks white too.
         if let Some(white) = &overprints {
-            let makes_pixels = |fx: &[Effect]| crate::effects::raster_effects(fx).iter().any(crate::effects::changes_pixels);
+            let remakes = |fx: &[Effect]| {
+                fx.iter().any(|e| e.visible && crate::effects::is_three_d(&e.id))
+                    || crate::effects::raster_effects(fx).iter().any(crate::effects::changes_pixels)
+            };
             for piece in &mut made {
-                vectorcraft_brush::darken_overprinting_art(piece, &|paint| white.discards(paint), &makes_pixels);
+                vectorcraft_brush::darken_overprinting_art(piece, &|paint| white.discards(paint), &remakes);
             }
         }
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();

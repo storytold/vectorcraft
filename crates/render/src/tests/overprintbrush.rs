@@ -186,29 +186,33 @@ fn pixels_in_overprinting_brush_art_leave_the_inks_below_them() {
 /// An inline symbol in the type of a brush darkens what is below it, as a symbol instance in the brush does.
 #[test]
 fn an_inline_symbol_in_overprinting_brush_art_leaves_the_inks_below_it() {
-    let typed = |_: Node| {
+    let typed = |opacity: f32| {
         let style = CharStyle { size: 60.0, ..Default::default() };
         let mut text = TextObject::point(Point::new(0.0, 60.0), "", style.clone());
         text.runs[0] = TextRun::inline(InlineArt::new("Dot"), style);
-        let art = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
-        BrushKind::Scatter(Scatter { art, spacing: (100.0, 100.0), ..Default::default() })
+        let mut art = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
+        art.opacity = opacity;
+        under_brush(|_| BrushKind::Scatter(Scatter { art: art.clone(), spacing: (100.0, 100.0), ..Default::default() }), Paint::None)
     };
-    let mut d = under_brush(typed, cmyk(0.0, 0.0, 0.0, 0.0));
-    let dot = filled(906, Rect::new(0.0, 0.0, 60.0, 60.0), cmyk(0.0, 0.0, 1.0, 0.0));
-    d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
-    // The least and most ink of a plate on the left and right half, away from the edge between them.
-    let range = |plate: &str| {
-        let proof = proof::ProofSetup { separations: Some(vec![plate.to_string()]), ..Default::default() };
-        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
-        let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
-        [0..48, 52..100].map(|columns| {
-            let ink = || columns.clone().flat_map(|x| (0..100).map(move |y| (x, y))).map(|(x, y)| 255 - shown.pixel(x, y)[0]);
-            (ink().min().unwrap(), ink().max().unwrap())
-        })
-    };
-    assert_eq!(range("Yellow").map(|(_, most)| most), [255; 2], "the symbol shows on both halves");
-    assert_eq!(range("Magenta")[0], (255, 255), "over the magenta");
-    assert_eq!(range("Red Ink")[1], (255, 255), "over the spot color");
+    // The see-through type is drawn over nothing first, so it darkens as one picture.
+    for opacity in [1.0, 0.5] {
+        let mut d = typed(opacity);
+        let dot = filled(906, Rect::new(0.0, 0.0, 60.0, 60.0), cmyk(0.0, 0.0, 1.0, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        // The least and most ink of a plate on the left and right half, away from the edge between them.
+        let range = |plate: &str| {
+            let proof = proof::ProofSetup { separations: Some(vec![plate.to_string()]), ..Default::default() };
+            let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+            let shown = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+            [0..48, 52..100].map(|columns| {
+                let ink = || columns.clone().flat_map(|x| (0..100).map(move |y| (x, y))).map(|(x, y)| 255 - shown.pixel(x, y)[0]);
+                (ink().min().unwrap(), ink().max().unwrap())
+            })
+        };
+        assert_eq!(range("Yellow").map(|(_, most)| most > 120), [true; 2], "{opacity}: the symbol shows on both halves");
+        assert_eq!(range("Magenta")[0], (255, 255), "{opacity}: over the magenta");
+        assert_eq!(range("Red Ink")[1], (255, 255), "{opacity}: over the spot color");
+    }
 }
 
 /// The knockout setting has no effect on a path, whose paints overprint each other all the same.
