@@ -1147,6 +1147,13 @@ fn placements_interpolate_by_middle_angle_and_length() {
     let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
     let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
     assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between radials that draw alike, one with a negative aspect from a file, the focal point stays.
+    let round = GradientGeom { aspect: 0.5, focal: Some(Point::new(4.0, 1.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let negative = GradientGeom { aspect: -0.5, ..round };
+    for (from, to) in [(round, negative), (negative, round)] {
+        let g = from.lerp(&to, GradientKind::Radial, 0.5);
+        assert!(g.aspect == 0.5 && g.focal.is_some_and(|f| close(f, Point::new(4.0, 1.0))), "{g:?}");
+    }
     // Between a conic and its mirror image the sweep turns over without going flat.
     for magnitude in [1.0_f64, 0.0] {
         let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };

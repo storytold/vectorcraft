@@ -1851,6 +1851,28 @@ mod tests {
         assert_eq!(check_hpgl_bridges(&open), Err(CUT_BELOW_HPGL_STEP));
     }
 
+    /// A radial gradient with a negative aspect ratio, which a file can hold, is checked as the ellipse
+    /// it draws: clear inside half its radius of 100 pt along the vector and 50 pt across it.
+    #[test]
+    fn a_negative_radial_aspect_is_checked_as_its_size() {
+        use vectorcraft_color::{GradientGeom, GradientStop};
+        let radial = |aspect: f64| {
+            let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) };
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Radial, vec![stop(0.0, 0.0), stop(0.4, 0.0), stop(0.6, 1.0), stop(1.0, 1.0)]));
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect, focal: None });
+            g
+        };
+        let band = |y: f64| gradient_band(&radial(-0.5), Point::new(0.0, y)).map(|band| (band.clear, band.painted));
+        assert_eq!([band(10.0), band(45.0)], [Some((true, false)), Some((false, true))]);
+
+        let doc = Document::new(200.0, 200.0);
+        let thin = [-0.5, -0.001].map(|aspect| {
+            let paint = Paint::Gradient(Box::new(radial(aspect)));
+            matches!(CutPaint::new(&doc, &paint, None, false), CutPaint::Unverified)
+        });
+        assert_eq!(thin, [false, true]);
+    }
+
     #[test]
     fn body_clearance_includes_svg_gap_center_rounding() {
         let path = BezPath::from_svg("M-100 0H100").unwrap();

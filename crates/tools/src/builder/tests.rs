@@ -4197,6 +4197,25 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     };
     assert!(same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.5)));
     assert!(!same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.25)));
+    // A radial's negative aspect from a file draws as its size.
+    let oval = |aspect: f64, across: f64| {
+        let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
+        g.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        let geom = g.geom.as_mut().unwrap();
+        (geom.start, geom.end) = (Point::new(25.0, 25.0), Point::new(50.0, 25.0));
+        geom.focal = Some(Point::new(30.0, 25.0 + across));
+        g
+    };
+    let paint = |g: vectorcraft_color::GradientPaint| Paint::Gradient(Box::new(g));
+    assert!(same_lp_paint(&paint(oval(0.5, 5.0)), &paint(oval(-0.5, 5.0))));
+    assert!(!same_lp_paint(&paint(oval(0.5, 5.0)), &paint(oval(-0.5, -5.0))));
+    // One without a vector is compared by the aspect and focal point it takes to each box.
+    let fitted = |aspect: f64| {
+        let g = oval(aspect, 5.0);
+        paint(vectorcraft_color::GradientPaint { geom: None, shape: g.own_shape(), ..g })
+    };
+    assert!(same_lp_paint(&fitted(0.5), &paint(oval(0.5, 5.0))));
+    assert!(!same_lp_paint(&fitted(0.5), &fitted(0.25)));
     let conic = |aspect| {
         let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
         g.gradient.kind = vectorcraft_color::GradientKind::Conic;

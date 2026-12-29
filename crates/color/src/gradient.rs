@@ -1575,8 +1575,9 @@ impl GradientGeom {
         if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
             return *self;
         }
+        let (one, other) = (self.drawn_as(kind), other.drawn_as(kind));
         let mix = |a: f64, b: f64| a + (b - a) * t;
-        let (u, v) = (self.end - self.start, other.end - other.start);
+        let (u, v) = (one.end - one.start, other.end - other.start);
         let (from, to) = match (u.hypot() > 1e-9, v.hypot() > 1e-9) {
             (true, false) => (u.atan2(), u.atan2()),
             (false, true) => (v.atan2(), v.atan2()),
@@ -1585,11 +1586,11 @@ impl GradientGeom {
         // Vector angles run clockwise on the page, gradient angles counterclockwise.
         let turn = -Self::shorter_turn(-from.to_degrees(), -to.to_degrees()).to_radians();
         let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
-        let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
-        out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });
-        if self.focal.is_some() || other.focal.is_some() {
+        let mut out = one.with_vector(kind, one.middle(kind).lerp(other.middle(kind), t), vector);
+        out.aspect = mix(one.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { one.aspect } else { other.aspect });
+        if one.focal.is_some() || other.focal.is_some() {
             let place = |g: &Self| g.unit_frame().map(|m| m.inverse() * g.focal_point());
-            let (a, b) = (place(self), place(other));
+            let (a, b) = (place(&one), place(&other));
             if let (Some(a), Some(b), Some(m)) = (a.or(b), b.or(a), out.unit_frame()) {
                 out.set_focal(Some(m * a.lerp(b, t)));
             }

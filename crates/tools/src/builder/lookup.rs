@@ -261,11 +261,13 @@ fn same_gradient_shape(a: &GradientPaint, b: &GradientPaint) -> bool {
         return false;
     }
     let angle = |g: &GradientPaint| g.geom.filter(|geom| geom.length() > 0.0).map_or(g.angle, |geom| geom.angle_deg());
-    let aspect = |g: &GradientPaint| g.geom.map_or(1.0, |geom| geom.aspect);
+    // Without a vector, a gradient has the aspect and focal point that it takes to each box.
+    let shape = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind)).or_else(|| g.own_shape());
+    let aspect = |g: &GradientPaint| shape(g).map_or(1.0, |geom| geom.aspect);
     let focal = |g: &GradientPaint| {
-        let geom = g.geom.as_ref()?;
+        let geom = shape(g)?;
         // Measured from the ellipse's center, which loses no precision far from the origin.
-        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..*geom };
+        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..geom };
         Some((centered.unit_frame()?.inverse() * (geom.focal? - geom.start).to_point()).to_vec2())
     };
     let turn = (angle(a) - angle(b) + 180.0).rem_euclid(360.0) - 180.0;
