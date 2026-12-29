@@ -833,7 +833,7 @@ impl<'a> RowTransfer<'a> {
     /// ([`effect_work_room`]), with `held` of its objects charged already. `None` without an allowance.
     fn work_room(self, n: &Node, held: usize) -> Option<usize> {
         let left = self.print.and_then(|(cache, ..)| cache.left)?;
-        Some(effect_work_room(self.doc, n, left.get().saturating_add(held)))
+        Some(effect_work_room(self.doc, n, left.get().saturating_add(held), true))
     }
 
     /// What `make` makes, refused while it is made once it takes more than `room` ([`Self::work_room`]).
@@ -6516,11 +6516,11 @@ pub fn keep_pieces_told(n: &mut Node) {
 /// fills and strokes reserve the shapes that they paint, together at most the finished art, and one more
 /// group for each of them. Each stage ([`EffectStages`]) reserves at most twice the finished art: a
 /// Transform effect the original, the copies it keeps and one that it discards. Art without a stage has the
-/// room of one. When Pathfinder combines art that still needs to be made, the room is the larger of
-/// the copy limit and the room for one stage (three times `finished` plus the item count, with saturation).
+/// room of one. With `allow_pathfinder_room`, Pathfinder that combines art still to be made gets the
+/// larger of the copy limit and the room for one stage. Otherwise Pathfinder counts as one stage.
 /// `doc` has the symbols of the art.
-fn effect_work_room(doc: Option<&Document>, n: &Node, finished: usize) -> usize {
-    let stages = EffectStages { doc, symbols: HashMap::new(), depth: 0, symbol_depth: 0 }.of(n).max(1);
+fn effect_work_room(doc: Option<&Document>, n: &Node, finished: usize, allow_pathfinder_room: bool) -> usize {
+    let stages = EffectStages { doc, symbols: HashMap::new(), depth: 0, symbol_depth: 0, allow_pathfinder_room }.of(n).max(1);
     let items = n.appearance.items.len();
     if stages == usize::MAX {
         return crate::distort::max_copy_objects().max(finished.saturating_mul(3).saturating_add(items));
@@ -6538,6 +6538,8 @@ struct EffectStages<'a> {
     depth: usize,
     /// How many symbols the object being counted is in.
     symbol_depth: usize,
+    /// Whether Pathfinder can use the larger room.
+    allow_pathfinder_room: bool,
 }
 
 impl EffectStages<'_> {
@@ -6545,9 +6547,8 @@ impl EffectStages<'_> {
     /// they are ([`crate::raster::on_copies`]), one for a live object or symbol instance, which places art,
     /// and the most stages in one of its members, its opacity mask or the symbols it shows. A hidden root
     /// counts. Hidden children count only in a Blend, whose steps can show them. Art nested deeper than
-    /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`] has no stages. When Pathfinder combines art that still
-    /// needs to be made, this returns `usize::MAX` so [`effect_work_room`] uses the larger of the copy
-    /// limit and the room for one stage.
+    /// [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`] has no stages. With `allow_pathfinder_room`, this
+    /// returns `usize::MAX` when Pathfinder combines art that still needs to be made.
     fn of(&mut self, n: &Node) -> usize {
         if self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return 0;
@@ -6572,7 +6573,7 @@ impl EffectStages<'_> {
             _ => {}
         }
         self.depth -= 1;
-        if crate::group::has_pathfinder(n) && (within > 0 || self.symbol_depth > 0) {
+        if self.allow_pathfinder_room && crate::group::has_pathfinder(n) && (within > 0 || self.symbol_depth > 0) {
             return usize::MAX;
         }
         own.saturating_add(within)
@@ -6597,8 +6598,9 @@ impl EffectStages<'_> {
 /// where the pieces of an object are told by the ids they share ([`shares_ids`]). Those are no shapes that
 /// the fills and strokes paint, and new ids would make them shapes. The art of opacity masks gets new ids
 /// too, so the groups in it are painted as well. The added art is taken from `left`, how many objects
-/// may still be made, which also limits the work that makes it. Returns `false` when that is not enough
-/// or the work running here is canceled.
+/// may still be made, which also limits the work that makes it. Pathfinder counts as one stage so a
+/// member with Pathfinder keeps the group's paint within the work limit. Returns `false` when the room
+/// runs out or the work is canceled.
 pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, left: &mut usize) -> bool {
     if vectorcraft_doc::cancel::is_cancelled() {
         return false;
@@ -6620,7 +6622,7 @@ pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, lef
     }
     if crate::group::has_own_paint(n) && shares_ids(n) {
         // The exact limit applies to the objects the finished art adds.
-        let mut room = effect_work_room(doc, n, left.saturating_add(n.count_with_masks()));
+        let mut room = effect_work_room(doc, n, left.saturating_add(n.count_with_masks()), false);
         let made = vectorcraft_doc::live::with_placement_work(&mut room, || {
             let art = crate::evaluate_container(doc, n);
             let added = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()));
@@ -7009,7 +7011,7 @@ fn framed_group_art(doc: Option<&Document>, mut group: Node, frames: MarkedFrame
 /// where print may still make `left` objects. `None` once the effects take more work than art that fits
 /// does, before they make the rest. The caller charges the objects that the art adds to `group`.
 pub fn framed_group_art_within(doc: Option<&Document>, group: Node, frames: MarkedFrames, left: usize) -> Option<Node> {
-    let room = effect_work_room(doc, &group, left.saturating_add(group.count_with_masks()));
+    let room = effect_work_room(doc, &group, left.saturating_add(group.count_with_masks()), true);
     vectorcraft_doc::live::within_placement_room(room, || framed_group_art(doc, group, frames))
 }
 
@@ -16851,7 +16853,7 @@ mod row_effect_transfer_tests {
             ("a symbol that holds itself", instance(8), 3),
         ];
         for (what, n, stages) in cases {
-            let room = effect_work_room(Some(&doc), &n, 10);
+            let room = effect_work_room(Some(&doc), &n, 10, true);
             assert_eq!(room, 10 * (2 * stages + 1), "{what}");
         }
 
@@ -16861,7 +16863,7 @@ mod row_effect_transfer_tests {
         let shows_united = Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "United".into(), xf: Affine::IDENTITY });
         let hidden = Node { visible: false, ..united(moved(10)) };
         let plain = Node::group(NodeId(12), vec![Arc::new(hidden)]);
-        let rooms = [united(square(10)), united(moved(10)), shows_united, plain].map(|n| effect_work_room(Some(&doc), &n, 10));
+        let rooms = [united(square(10)), united(moved(10)), shows_united, plain].map(|n| effect_work_room(Some(&doc), &n, 10, true));
         let copy_limit = crate::distort::max_copy_objects();
         assert_eq!(rooms, [30, copy_limit, copy_limit, 30], "existing shapes, shapes to make, shapes in a symbol, and hidden shapes");
     }
@@ -17012,7 +17014,7 @@ mod row_effect_transfer_tests {
     /// Many fills on many shapes are refused before any of their art is made when it is far past the limit.
     #[test]
     fn many_fills_past_the_limit_are_refused_before_they_paint() {
-        let mut source = Arc::new(marked_group_with_many_fills(true));
+        let source = Arc::new(marked_group_with_many_fills(true));
         let paint = |source: &Arc<Node>, mut left: usize| {
             let mut painted = Arc::clone(source);
             crate::group::SHAPES_PAINTED.with(|n| n.set(0));
@@ -17026,12 +17028,14 @@ mod row_effect_transfer_tests {
         let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
         let mut moved = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
         moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
-        let mut hidden = Node::group(NodeId(51), vec![Arc::new(moved)]);
-        hidden.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
-        hidden.visible = false;
-
-        Arc::make_mut(&mut source).children_mut().unwrap().push(Arc::new(hidden));
-        assert_eq!(paint(&source, 100), (false, true, 0), "refused before painting with a hidden Pathfinder group");
+        let mut member = Node::group(NodeId(51), vec![Arc::new(moved)]);
+        member.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        for visible in [false, true] {
+            let mut source = Arc::clone(&source);
+            let member = Node { visible, ..member.clone() };
+            Arc::make_mut(&mut source).children_mut().unwrap().push(Arc::new(member));
+            assert_eq!(paint(&source, 50), (false, true, 0), "refused before painting with Pathfinder member visibility {visible}");
+        }
     }
 
     /// The type in the copies of a repeat in mask art keeps its marked frame while a group with a fill
