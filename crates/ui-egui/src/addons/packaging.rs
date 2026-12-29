@@ -341,8 +341,8 @@ pub(crate) fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// The Fold Angle row, while the selection holds lines that fold and can be changed: the angle
 /// they all fold at (empty when they differ), which sets theirs as it is typed, as one undo step
-/// that a cancel takes back, and Reset, which takes away the angles of their own. The field drops
-/// an unfinished value when the selection changes.
+/// that Escape takes back, and Reset, which takes away the angles of their own. When the selection
+/// changes, the field drops an unfinished value, and the lines keep what typing has already set.
 fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
     if !kept.selection || kept.fold_lines == 0 {
         return;

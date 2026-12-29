@@ -66,8 +66,20 @@ fn makes_given_field(m: &[u8], at: usize, name: &str) -> bool {
 
 /// Whether the function whose `fn` is at `start` and whose body opens at `open` returns a number field.
 fn returns_field(m: &[u8], start: usize, open: usize) -> bool {
-    let params = m[start..open].iter().position(|&c| c == b'(').and_then(|at| matching(m, start + at));
-    params.is_some_and(|end| end < open && contains(&m[end..open], b"NumberField"))
+    // The parameters open at the first `(` outside the generics, whose bounds can hold some too.
+    let mut angles = 0usize;
+    let params = (start..open).find(|&at| {
+        match m[at] {
+            b'<' => angles += 1,
+            b'>' if m[at - 1] != b'-' => angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        m[at] == b'(' && angles == 0
+    });
+    let Some(close) = params.and_then(|at| matching(m, at)) else { return false };
+    // A bound can name the type too: `where F: FnOnce(NumberField)`.
+    let end = words(m, b"where", close, open).first().copied().unwrap_or(open);
+    !words(m, b"NumberField", close, end).is_empty()
 }
 
 #[cfg(test)]
@@ -118,6 +130,15 @@ mod tests {
         }
         let built = format!("fn width(w: f64, lengths: LengthUnits) -> NumberField<'static> {{\n    {LENGTH}\n}}\n{}", panel("width(w, lengths)"));
         assert_eq!(hits_in(PANEL, &built), [], "the caller can set the target");
+        // A function that only takes one that returns a field shows its own.
+        for signature in [
+            "fn show<F>(app: &mut App, ui: &mut Ui, f: F) where F: Fn(f64) -> NumberField<'static> {",
+            "fn show<F: Fn(f64) -> NumberField<'static>>(app: &mut App, ui: &mut Ui, f: F) {",
+            "fn show(app: &mut App, ui: &mut Ui, f: &dyn Fn(f64) -> NumberField<'static>) {",
+        ] {
+            let src = panel(LENGTH).replace("fn show(app: &mut App, ui: &mut Ui) {", signature);
+            assert_eq!(hits_in(PANEL, &src).len(), 1, "{signature}");
+        }
     }
 
     #[test]

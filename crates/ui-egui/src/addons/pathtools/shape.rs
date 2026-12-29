@@ -220,7 +220,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .collect();
     let focus = options_focus::take(app, ui, tool::ID);
     let kind = |ui: &mut Ui| {
-        let select = Select::new(tl!("Shape"), Bind::given(s.kind), &entries);
+        // Not the kind, which this list edits.
+        let select = Select::new(tl!("Shape"), Bind::given(s.kind), &entries).edit_target(target.0);
         let select = match focus {
             Some(focus) => select.request_focus(focus),
             None => select,
@@ -460,6 +461,44 @@ mod tests {
             assert_eq!(shape_of(&app, second), before, "deselect {deselect}: the other shape stays");
             assert_eq!(next_shape(&app.session.tool_options_of(tool::ID)), next, "deselect {deselect}: the next shape stays");
         }
+    }
+
+    /// A width typed for the next shape and not entered is dropped when the next shape gets another kind.
+    #[test]
+    fn an_unfinished_width_of_the_next_shape_does_not_reach_another_kind() {
+        let mut panel = Panel::new(app("gear"), show);
+        panel.click_role("W", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("20+");
+        panel.app().run("tool.setOption", json!({"tool": tool::ID, "values": {"kind": "star"}})).unwrap();
+        panel.frame();
+        panel.type_text("30");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let next = next_shape(&panel.app().session.tool_options_of(tool::ID));
+        assert_eq!(next.kind, ShapeKind::Star);
+        assert!((next.width - 30.0).abs() < 1e-6, "the star takes 30, not 20+30: {next:?}");
+    }
+
+    /// The Shape picker drops its highlighted entry when another gear is selected.
+    #[test]
+    fn a_highlighted_shape_kind_does_not_reach_another_shape() {
+        let (mut app, first) = app_with_shape("gear");
+        let params = json!({"kind": "gear", "center": [230, 150], "width": 100, "height": 80, "radius": 2});
+        let second = NodeId(app.run("addon.pathtools.shape.create", params).unwrap()["id"].as_u64().unwrap());
+        app.run("select.set", json!({"ids": [first.0]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.click_role("Shape", Role::COMBO_BOX);
+        // Hover moves the highlight without applying a live preview to the first gear.
+        panel.hover("Speech Bubble");
+        assert!(panel.shows_role("Speech Bubble", Role::LIST_BOX_OPTION), "the Shape list is open");
+        panel.app().run("select.set", json!({"ids": [second.0]})).unwrap();
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(shape_of(&app, first).kind, ShapeKind::Gear, "the first shape keeps its kind");
+        assert_eq!(shape_of(&app, second).kind, ShapeKind::Gear, "the second shape keeps its kind");
     }
 
     /// With Keep Bounding Box Square to the Page on, W keeps the reference point of the box that the canvas
