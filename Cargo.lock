@@ -9489,6 +9489,7 @@ dependencies = [
  "proptest",
  "rustix 1.1.6",
  "ruzstd",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "skrifa 0.47.0",
@@ -9760,7 +9761,7 @@ dependencies = [
  "vectorcraft-brush",
  "vectorcraft-doc",
  "vectorcraft-format",
- "vectorcraft-testkit",
+ "vectorcraft-testkit-core",
 ]
 
 [[package]]

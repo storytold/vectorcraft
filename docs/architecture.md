@@ -37,7 +37,7 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 
 `testkit-core` holds the test helpers that do not need the engine (documents, hand-written files,
 render comparison), and `testkit` holds those that do (sessions, generators) and exports the first
-ones. Both are only dev-dependencies.
+ones. Every other crate uses them only as dev-dependencies.
 
 The former local `geom` and `pathops` implementations are now supplied by
 `craft-geom` and `craft-pathops` from the official Craft Libs dependency pin.

@@ -11,10 +11,9 @@ pub fn doc_json(doc: &Document) -> Value {
 }
 
 /// Tree invariants: ids unique, `node_count` equals the number of walked nodes other than ruler
-/// guides, ruler guides only at the top of a layer, `next_id` above
-/// every id, top level made of layers, layers only at the top or inside layers, clip groups have
-/// a first child, compound children are paths, no image holds its own pixels (the document keeps
-/// them).
+/// guides, ruler guides only at the top of a layer, `next_id` above every id, top level made of
+/// layers, layers only at the top or inside layers, compound children are paths, no image holds its
+/// own pixels (the document keeps them), every opacity from 0 to 1, and every id found by lookup.
 pub fn check_document(doc: &Document) -> Result<(), String> {
     let mut seen = HashSet::new();
     let mut walked = 0usize;

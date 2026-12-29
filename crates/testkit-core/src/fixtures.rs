@@ -9,16 +9,20 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
 
 /// Build documents directly (without the engine), e.g. for render tests.
 pub struct DocBuilder {
+    /// The document so far.
     pub doc: Document,
+    /// The layer that new art goes into.
     pub layer: NodeId,
 }
 
 impl DocBuilder {
+    /// A `w` × `h` document, whose first layer takes the art.
     pub fn new(w: f64, h: f64) -> Self {
         let doc = Document::new(w, h);
         let layer = doc.layers[0].id;
         Self { doc, layer }
     }
+    /// An id for a node that the caller makes.
     pub fn alloc(&mut self) -> NodeId {
         self.doc.alloc_id()
     }
@@ -65,6 +69,7 @@ impl DocBuilder {
         self.layer = self.doc.add_layer(Some(name));
         self.layer
     }
+    /// The document as built.
     pub fn build(self) -> Document {
         self.doc
     }

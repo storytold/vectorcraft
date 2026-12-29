@@ -38,7 +38,7 @@ fn kept_type1_glyphs_survive_saving_and_go_when_the_text_is_edited() {
     let mut s = Session::new();
     let opened = s.execute("document.open", &json!({"name": "kept.eps", "dataBase64": vectorcraft_testkit::format::base64_encode(&file)})).unwrap();
     assert!(opened["warnings"].to_string().contains("until their text is edited"), "{opened}");
-    // Whether each glyph is drawn in a font of the file, and the id of the last text.
+    // Whether each glyph is drawn in a font of the file, and the id of the text.
     let carried = |s: &Session| {
         let db = vectorcraft_text::FontDb::global();
         let (mut glyphs, mut id) = (vec![], None);
@@ -50,14 +50,13 @@ fn kept_type1_glyphs_survive_saving_and_go_when_the_text_is_edited() {
         });
         (glyphs, id)
     };
-    let (glyphs, id) = carried(&s);
-    assert_eq!(glyphs, [true, true]);
+    assert_eq!(carried(&s).0, [true, true]);
     let native = s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].as_str().unwrap().to_string();
     s.execute("document.open", &json!({"name": "kept.vectorcraft", "dataBase64": native})).unwrap();
-    assert_eq!(carried(&s).0, [true, true], "saved and opened again");
-    let id = carried(&s).1.or(id).unwrap();
-    s.execute("text.setText", &json!({"id": id, "text": "ABA"})).unwrap();
-    assert!(carried(&s).0.iter().all(|g| !g), "edited: the fallback font");
+    let (glyphs, id) = carried(&s);
+    assert_eq!(glyphs, [true, true], "saved and opened again");
+    s.execute("text.setText", &json!({"id": id.unwrap(), "text": "ABA"})).unwrap();
+    assert_eq!(carried(&s).0, [false, false, false], "edited: the fallback font");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(carried(&s).0, [true, true], "undone: the file's glyphs again");
 }

@@ -433,8 +433,10 @@ mod tests {
         );
         // Only the testkit builds on its part without the engine.
         assert!(check(&[c("vectorcraft-testkit", &[("vectorcraft-testkit-core", Normal, true)])]).is_empty());
-        let v = check(&[c("vectorcraft-engine-test-support", &[("vectorcraft-testkit-core", Normal, true)])]);
-        assert!(matches!(v[..], [Violation::TestkitAsNormalDep { .. }]), "{v:?}");
+        for (krate, kind) in [("vectorcraft-engine-test-support", Normal), ("vectorcraft-testkit", Build)] {
+            let v = check(&[c(krate, &[("vectorcraft-testkit-core", kind, true)])]);
+            assert!(matches!(v[..], [Violation::TestkitAsNormalDep { .. }]), "{krate} {kind:?}: {v:?}");
+        }
         // testkit itself may use anything up to L5 but not L6 crates.
         assert!(check(&[c("vectorcraft-testkit", &[("vectorcraft-engine", Normal, true)])]).is_empty());
         assert!(!check(&[c("vectorcraft-testkit", &[("vectorcraft-ui-egui", Normal, true)])]).is_empty());

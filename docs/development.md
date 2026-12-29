@@ -882,7 +882,7 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   the branch has no gate cache entry from after that job's start.
 - The test helpers that do not need `vectorcraft-engine` are in `crates/testkit-core`, and those that
   work on a session are in `crates/testkit`, which exports the first ones too. The `-eps`, `-eps-read`,
-  `-pdf`, `-render` and `-svg` crates take `vectorcraft-testkit-core` under the name
+  `-format`, `-pdf`, `-render` and `-svg` crates take `vectorcraft-testkit-core` under the name
   `vectorcraft-testkit`. A test of theirs that needs a session goes in a `vectorcraft-engine-tests`
   crate.
 - `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists

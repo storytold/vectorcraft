@@ -1,8 +1,8 @@
 //! A syntax check of the PostScript that EPS export and printing write.
 
-/// The program, checked for balanced procedures, arrays, dictionaries, strings and graphics
-/// state saves (the syntax a PostScript interpreter would reject first); image data and comments
-/// are skipped.
+/// The program, checked for balanced procedures, arrays, dictionaries and strings (the syntax a
+/// PostScript interpreter would reject first) and for as many `q` as `Q` operators, in any order;
+/// image data and comments are skipped.
 pub fn checked_page(ps: &str) -> String {
     let mut code = String::new();
     let mut lines = ps.lines();

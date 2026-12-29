@@ -17,7 +17,8 @@
 //! - [`type1`]: a hand-written Type 1 font program, for files that carry their fonts.
 //! - [`postscript`]: a syntax check of written PostScript.
 //!
-//! This crate may only be used as a dev-dependency (enforced by `cargo xtask layers`).
+//! Only `vectorcraft-testkit` may use this crate as a normal dependency. Every other crate uses it as
+//! a dev-dependency (enforced by `cargo xtask layers`).
 // Test support only (a dev-dependency of every crate that uses it): a failed setup or assertion
 // must panic, like `assert!`, so the shipped-code ban on panicking (AGENTS.md › Robustness) doesn't
 // apply here.

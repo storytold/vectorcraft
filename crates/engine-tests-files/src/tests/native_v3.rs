@@ -11,7 +11,7 @@ use vectorcraft_format::{FormatError, LIVE_STAR_SINCE, SaveOptions, VERSION, is_
 use vectorcraft_testkit::fixtures;
 use vectorcraft_testkit::invariants::{check_native_roundtrip, doc_json, json_approx_eq};
 
-fn rich_doc() -> Document {
+pub(super) fn rich_doc() -> Document {
     (*fixtures::rich_session().doc().unwrap().doc).clone()
 }
 
@@ -20,7 +20,7 @@ fn json_of(bytes: &[u8]) -> Value {
 }
 
 /// `v` (a document's JSON) with every live star's `live` taken off its path.
-fn without_live_stars(v: &mut Value) {
+pub(super) fn without_live_stars(v: &mut Value) {
     match v {
         Value::Object(o) => {
             if o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star") {

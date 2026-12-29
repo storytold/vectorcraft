@@ -378,6 +378,29 @@ mod tests {
         }
     }
 
+    /// A pull request's selection takes the crates that a changed crate reaches through dependencies of
+    /// any kind. A dev-dependency on the engine in a crate that vectorcraft-testkit-core uses would
+    /// bring `formats` back into it.
+    #[test]
+    fn a_change_to_the_engine_does_not_reach_the_formats_group() {
+        let (meta, _) = real();
+        let packages = meta["packages"].as_array().unwrap();
+        let mut reached = BTreeSet::from(["vectorcraft-engine"]);
+        loop {
+            let uses = |p: &Value| p["dependencies"].as_array().unwrap().iter().any(|d| reached.contains(d["name"].as_str().unwrap()));
+            let more: Vec<&str> = packages.iter().filter(|p| uses(p)).filter_map(|p| p["name"].as_str()).collect();
+            let before = reached.len();
+            reached.extend(more);
+            if reached.len() == before {
+                break;
+            }
+        }
+        assert!(reached.contains("vectorcraft-engine-tests-files"), "{reached:?}");
+        let formats = assigned("formats").unwrap();
+        let selected: Vec<&str> = formats.iter().map(|m| m.name.as_str()).filter(|name| reached.contains(name)).collect();
+        assert_eq!(selected, Vec::<&str>::new());
+    }
+
     #[test]
     fn every_workspace_member_is_tested_in_one_group() {
         let (_, members) = real();
