@@ -17,7 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind};
 use vectorcraft_effects::{is_geometry, is_raster, transform_from_result};
 
 /// The most fills and strokes of a style whose gradients are looked for in a drawn look
-/// ([`gradient_rows_fit`]).
+/// ([`gradient_rows_to_place`]).
 const MAX_ROWS: usize = 64;
 
 /// The most Transforms on a gradient that are undone.
@@ -27,18 +27,13 @@ const MAX_UNDONE: usize = 8;
 /// map's coefficients: that enlarges the rounding of the numbers in the file as well.
 const MAX_ENLARGED: f64 = 10.0;
 
-/// Are the fills and strokes that share a gradient or have one that a Transform moves few enough to look
-/// for in a drawn look? `rows`: how many of them have each gradient. `effects`: those of the object and
-/// of its fills and strokes.
-pub fn gradient_rows_fit<'a>(rows: impl Iterator<Item = usize>, mut effects: impl Iterator<Item = &'a Effect>) -> bool {
-    let moved = effects.any(transforms);
-    rows.filter(|count| moved || *count > 1).sum::<usize>() <= MAX_ROWS
-}
-
-/// Does any gradient need a lookup in the drawn look? Each row count is for one gradient.
-pub fn gradient_rows_need_lookup<'a>(mut rows: impl Iterator<Item = usize>, mut effects: impl Iterator<Item = &'a Effect>) -> bool {
-    let moved = effects.any(transforms);
-    rows.any(|count| count > 1 || (count > 0 && moved))
+/// How many fills and strokes share a gradient or have one that a Transform moves, which are looked for
+/// in a drawn look: `None` when they are more than it is searched for. `object`: the object's own
+/// effects. `gradients`: for each gradient, how many fills and strokes have it, and their effects.
+pub fn gradient_rows_to_place<'a, E: Iterator<Item = &'a Effect>>(object: &[Effect], gradients: impl Iterator<Item = (usize, E)>) -> Option<usize> {
+    let moved = object.iter().any(transforms);
+    let looked_for = |(rows, mut effects): (usize, E)| if rows > 1 || moved || effects.any(transforms) { rows } else { 0 };
+    Some(gradients.map(looked_for).sum::<usize>()).filter(|rows| *rows <= MAX_ROWS)
 }
 
 /// A fill or stroke of type that paints with a gradient.
@@ -97,6 +92,8 @@ pub struct GradientLook<'a> {
     pub is: &'a dyn Fn(&GradientPaint) -> bool,
     /// Are two gradients of that name the same? A file may define a name again.
     pub alike: &'a dyn Fn(&GradientPaint, &GradientPaint) -> bool,
+    /// Does the type have a painted frame? A Transform of the object measures it with the letters.
+    pub framed: bool,
 }
 
 impl GradientLook<'_> {
@@ -109,7 +106,7 @@ impl GradientLook<'_> {
 /// Where `rows`, the fills and strokes of a style that paint with one gradient, bottom first, have it,
 /// from the drawn `look`. `effects` are the object's own. When an effect moves the gradient in a way that
 /// can't be undone, fills have it at the look's one place, and a stroke's or one at more places isn't
-/// known.
+/// known. One that the object's Transform turns or scales isn't known beside a painted frame.
 pub fn type_gradient_places(look: GradientLook, effects: &[Effect], rows: &[GradientRow]) -> GradientPlaces {
     let strokes = rows.iter().any(|r| !r.fill);
     let several = rows.len() > 1;
@@ -140,6 +137,7 @@ pub fn type_gradient_places(look: GradientLook, effects: &[Effect], rows: &[Grad
         _ => return GradientPlaces::Unknown,
     };
     let mut at = Vec::with_capacity(rows.len());
+    let mut boxes = vec![];
     for (row, place) in shown.iter().zip(of_row) {
         // A Transform doesn't measure the outline of a stroke, which some strokes are drawn as, or, on one
         // fill or stroke, what the others at the place draw. Fills beside strokes at the place of several
@@ -147,12 +145,21 @@ pub fn type_gradient_places(look: GradientLook, effects: &[Effect], rows: &[Grad
         let shared = places.len() < shown.len() && row.effects.iter().any(transforms);
         let outlined = if shown.len() == 1 { place.fills > 0 } else { place.fills == place.painted.len() };
         let unmeasured = shared || (!row.fill && outlined);
-        let before = match before_effects(place, effects, row.effects).filter(|(_, turned)| !(unmeasured && *turned)) {
-            Some((paint, _)) => paint,
-            None if !strokes && places.len() == 1 => place.paint.clone(),
-            None => return GradientPlaces::Unknown,
+        let before = match before_effects(place, effects, row.effects) {
+            Some(before) if look.framed && before.object_turned => return GradientPlaces::Unknown,
+            Some(before) if !(unmeasured && before.turned) => {
+                if places.len() > 1 {
+                    boxes.push(bounds(&place.painted, before.back));
+                }
+                before.paint
+            }
+            _ if !strokes && places.len() == 1 => place.paint.clone(),
+            _ => return GradientPlaces::Unknown,
         };
         at.push(before);
+    }
+    if !over_each_other(&boxes) {
+        return GradientPlaces::Unknown;
     }
     if shown.len() < rows.len() {
         // The look has nothing of a hidden fill: it is where the shown ones are when those are at one
@@ -219,16 +226,19 @@ fn one_for_all(place: &Place, rows: &[&GradientRow]) -> bool {
 }
 
 /// Is each of `places` that of one of `rows`, in their order? Each of them then paints as many
-/// objects as the others, all of the type, with fills for a fill. The boxes of what they paint lie over
-/// each other, and for each outline the earlier place draws first.
+/// objects as the others, all of the type, with fills for a fill, and for each outline the earlier place
+/// draws first. The caller compares where the outlines lie ([`over_each_other`]).
 fn in_order(places: &[Place], rows: &[&GradientRow]) -> bool {
     let painted = places.first().map_or(0, |p| p.painted.len());
     let kinds = places.iter().zip(rows).all(|(p, r)| p.painted.len() == painted && (p.fills == painted || (p.fills == 0 && !r.fill)));
-    if !kinds || !places.windows(2).all(|pair| pair[0].order.iter().zip(&pair[1].order).all(|(a, b)| a < b)) {
-        return false;
-    }
-    let Some(boxes) = places.iter().map(|p| bounds(&p.painted, Affine::IDENTITY)).collect::<Option<Vec<Rect>>>() else { return false };
-    boxes.iter().all(|b| boxes.iter().all(|other| b.contains(other.center())))
+    kinds && places.windows(2).all(|pair| pair[0].order.iter().zip(&pair[1].order).all(|(a, b)| a < b))
+}
+
+/// Do `boxes`, those of what each fill and stroke paints before the effects that move it, lie over each
+/// other? One without a box doesn't.
+fn over_each_other(boxes: &[Option<Rect>]) -> bool {
+    let contains = |b: Rect, other: &Option<Rect>| other.is_some_and(|other| b.contains(other.center()));
+    boxes.iter().all(|b| b.is_some_and(|b| boxes.iter().all(|other| contains(b, other))))
 }
 
 /// The bounds of the outlines of `painted`, moved by `map`.
@@ -243,14 +253,24 @@ fn bounds(painted: &[&Node], map: Affine) -> Option<Rect> {
     painted.iter().filter_map(|n| outline(n, map, 0)).reduce(|a, b| a.union(b))
 }
 
+/// A gradient of the look before the Transforms that move it ([`before_effects`]).
+struct Before {
+    paint: GradientPaint,
+    /// The map that takes the look's art back.
+    back: Affine,
+    /// Does one of the Transforms do more than move it? The outline that is measured then matters.
+    turned: bool,
+    /// Does one of the object's own do so?
+    object_turned: bool,
+}
+
 /// The gradient at `place` before the Transforms among the `object`'s effects and those of its fill or
-/// stroke (`row`), which come after them, and whether one of these does more than move it, which depends
-/// on the outline that is measured. `None` when another geometry effect is among them, which takes the
-/// gradients of type along with its outline, when a Transform's map isn't known from what it drew, and
-/// past [`MAX_UNDONE`] and [`MAX_ENLARGED`].
-fn before_effects(place: &Place, object: &[Effect], row: &[Effect]) -> Option<(GradientPaint, bool)> {
+/// stroke (`row`), which come after them. `None` when another geometry effect is among them, which takes
+/// the gradients of type along with its outline, when a Transform's map isn't known from what it drew,
+/// and past [`MAX_UNDONE`] and [`MAX_ENLARGED`].
+fn before_effects(place: &Place, object: &[Effect], row: &[Effect]) -> Option<Before> {
     let mut back = Affine::IDENTITY;
-    let mut turned = false;
+    let (mut turned, mut object_turned) = (false, false);
     let mut undone = 0;
     // The point that a fill's or stroke's own Transform turns about takes in the shadows and blurs before
     // it, which the object's Transforms move too.
@@ -271,6 +291,7 @@ fn before_effects(place: &Place, object: &[Effect], row: &[Effect]) -> Option<(G
                     return None;
                 }
                 turned |= turns;
+                object_turned |= turns && !own;
                 back = map.inverse() * back;
                 let [a, b, c, d, ..] = back.as_coeffs();
                 if a.hypot(b).hypot(c.hypot(d)) > MAX_ENLARGED {
@@ -283,7 +304,7 @@ fn before_effects(place: &Place, object: &[Effect], row: &[Effect]) -> Option<(G
     if back != Affine::IDENTITY {
         paint.transform(back);
     }
-    Some((paint, turned))
+    Some(Before { paint, back, turned, object_turned })
 }
 
 #[cfg(test)]
@@ -313,8 +334,13 @@ mod tests {
 
     /// Two letters side by side, 20 wide in all, the second painted with `second`.
     fn letters(first: Vec<AppearanceItem>, second: Vec<AppearanceItem>) -> Node {
+        letters_at(0.0, first, second)
+    }
+
+    /// [`letters`] from `left` on.
+    fn letters_at(left: f64, first: Vec<AppearanceItem>, second: Vec<AppearanceItem>) -> Node {
         let letter = |x: f64, items: Vec<AppearanceItem>| {
-            let path = shapes::rectangle(Rect::new(x, 0.0, x + 8.0, 10.0));
+            let path = shapes::rectangle(Rect::new(left + x, 0.0, left + x + 8.0, 10.0));
             Arc::new(Node::path(NodeId(1), path, Appearance { items, ..Appearance::default() }))
         };
         Node::group(NodeId(1), vec![letter(0.0, first), letter(12.0, second)])
@@ -322,7 +348,7 @@ mod tests {
 
     /// All of `look`, which has one gradient.
     fn whole(look: &Node) -> GradientLook<'_> {
-        GradientLook { look, drawn: &|_| true, is: &|_| true, alike: &|_, _| true }
+        GradientLook { look, drawn: &|_| true, is: &|_| true, alike: &|_, _| true, framed: false }
     }
 
     /// Where fills (`true`) and strokes have the gradient in `look`, by the start of each: `None`
@@ -384,19 +410,62 @@ mod tests {
         assert_eq!(type_gradient_places(look, &[], &rows), GradientPlaces::Unknown);
     }
 
-    /// Only gradients that are shared or moved count toward the limit of what is looked for.
+    /// Only gradients that are shared or that a Transform of the object or of their own fill or stroke
+    /// moves count toward the limit of what is looked for.
     #[test]
     fn many_shared_or_moved_gradients_dont_fit() {
+        /// How many fills and strokes have each gradient, and whether a Transform of theirs moves it.
+        type Rows<'a> = &'a [(usize, bool)];
         let moved = [Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true }];
-        let cases: [(&[usize], &[Effect], bool); _] = [
-            (&[MAX_ROWS], &[], true),
-            (&[MAX_ROWS, 2], &[], false),
-            (&[MAX_ROWS, 1], &[], true),
-            (&[MAX_ROWS, 1], &moved, false),
-            (&[1; MAX_ROWS], &moved, true),
+        let cases: [(Rows<'_>, bool, Option<usize>); _] = [
+            (&[(64, false)], false, Some(64)),
+            (&[(64, false), (2, false)], false, None),
+            (&[(64, false), (1, false)], false, Some(64)),
+            (&[(64, false), (1, true)], false, None),
+            (&[(64, false), (1, false)], true, None),
+            (&[(1, false); 64], true, Some(64)),
+            (&[(1, false); 65], false, Some(0)),
+            (&[(40, false), (1, false), (3, true)], false, Some(43)),
         ];
-        for (rows, effects, fit) in cases {
-            assert_eq!(gradient_rows_fit(rows.iter().copied(), effects.iter()), fit, "{rows:?}");
+        for (rows, object_moved, expected) in cases {
+            let object: &[Effect] = if object_moved { &moved } else { &[] };
+            let gradients = rows.iter().map(|(count, own)| (*count, moved.iter().filter(move |_| *own)));
+            assert_eq!(gradient_rows_to_place(object, gradients), expected, "{rows:?}");
+        }
+    }
+
+    /// A fill and a stroke that share a gradient are matched by where they were before their own
+    /// Transforms, however far these move them apart. Without the Transform, letters beside the others
+    /// are of other type.
+    #[test]
+    fn rows_that_their_own_transforms_move_apart_are_matched() {
+        let moved = [Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true }];
+        let filled = letters_at(30.0, vec![fill(30.0)], vec![fill(30.0)]);
+        let look = Node::group(NodeId(1), vec![Arc::new(filled), Arc::new(both(&[stroke(5.0)]))]);
+        let places = |own: &[Effect]| {
+            let rows = [GradientRow { fill: true, shown: true, effects: own }, GradientRow { fill: false, shown: true, effects: &[] }];
+            type_gradient_places(whole(&look), &[], &rows)
+        };
+        let GradientPlaces::At(at) = places(&moved) else { panic!("the places are known") };
+        let starts: Vec<f64> = at.iter().map(|g| g.geom.unwrap().start.x).collect();
+        assert!(matches!(starts.as_slice(), [a, b] if a.abs() < 1e-9 && (b - 5.0).abs() < 1e-9), "{starts:?}");
+        assert_eq!(places(&[]), GradientPlaces::Unknown);
+    }
+
+    /// A Transform of the object that scales measures a painted frame with the letters, so the place of
+    /// a gradient beside one isn't known, of a fill either. One that only moves is taken back.
+    #[test]
+    fn a_painted_frame_hides_where_a_scaled_gradient_was() {
+        let fx = |params: serde_json::Value| [Effect { id: "distort.transform".into(), params, visible: true }];
+        let (scaled, moved) = (fx(serde_json::json!({"scaleH": 200.0, "scaleV": 200.0})), fx(serde_json::json!({"moveH": 30.0})));
+        for (look, fill) in [(both(&[fill(0.0)]), true), (both(&[stroke(0.0)]), false)] {
+            let rows = [GradientRow { fill, shown: true, effects: &[] }];
+            let places = |framed: bool, effects: &[Effect]| type_gradient_places(GradientLook { framed, ..whole(&look) }, effects, &rows);
+            assert_eq!(places(true, &scaled), GradientPlaces::Unknown, "fill: {fill}");
+            assert!(matches!(places(false, &scaled), GradientPlaces::At(_)), "fill: {fill}");
+            let GradientPlaces::At(at) = places(true, &moved) else { panic!("moved, fill: {fill}") };
+            let starts: Vec<f64> = at.iter().map(|g| g.geom.unwrap().start.x).collect();
+            assert!(matches!(starts.as_slice(), [x] if (x + 30.0).abs() < 1e-9), "{starts:?}");
         }
     }
 

@@ -147,7 +147,7 @@ pub use ai::{
     reshapes_whole, same_steps_scaled, short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
     type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
 };
-pub use ai::{GradientLook, GradientPlaces, GradientRow, gradient_rows_fit, gradient_rows_need_lookup, type_gradient_places};
+pub use ai::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{ImageLook, outlines_countable, save_work};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};

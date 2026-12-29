@@ -18,7 +18,7 @@ use super::{
 };
 use crate::ai_ops::keep_read_flat;
 use crate::import::ai::envelope::{Shared, Spent, WeighedStroke, aligns_dashes, show_members};
-use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_fit, type_gradient_places};
+use crate::import::ai::type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 use craft_geom::{PathData, Vec2};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect};
 use vectorcraft_effects::EffectWork;
@@ -1052,6 +1052,7 @@ impl<'a> Reader<'a> {
             copies: None,
             space,
             turn: self.turned.filter(|(id, _)| *id == object.id).map_or(0.0, |(_, turn)| turn),
+            framed: false,
         };
         let Some(appearance) = unmatched_appearance(object, &st, &paints) else {
             return self.warn(super::types::APPEARANCE_LEFT_OUT);
@@ -1187,6 +1188,7 @@ impl<'a> Reader<'a> {
             copies: (!hidden).then_some(&self.hidden_ids),
             space,
             turn,
+            framed: drawn_frame.is_some(),
         };
         let read = self.styles.get(&style).filter(reads).filter(|st| live(st) && !paints_partly(object, st, &self.partly_read));
         // A drawn look with something in it that isn't read stays, whatever the style: the page's art
@@ -2040,6 +2042,8 @@ struct StylePaints<'a> {
     space: Affine,
     /// How far the object is turned ([`Reader::turned`]), which places a freeform gradient.
     turn: f64,
+    /// Is the object type with a painted frame ([`Reader::painted_frames`])?
+    framed: bool,
 }
 
 /// The brush of `drafts` that the Brushes panel keeps under `name`. `kept`: which of them are kept.
@@ -3952,11 +3956,9 @@ fn type_gradients(look: &Node, st: &crate::import::ai::style::ArtStyle, paints: 
             rows.push(n);
         }
     }
-    if named.is_empty() {
+    let gradients = named.iter().map(|(_, rows)| (rows.len(), rows.iter().filter_map(|n| st.looks.get(*n)).flat_map(|l| &l.effects)));
+    if gradient_rows_to_place(&st.effects, gradients)? == 0 {
         return Some(out);
-    }
-    if !gradient_rows_fit(named.iter().map(|(_, rows)| rows.len()), st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects))) {
-        return None;
     }
     // The look is at the art's scale (a Large Canvas copy's is up), and the effects at the file's.
     let k = paints.space.determinant().abs().sqrt();
@@ -3982,7 +3984,7 @@ fn type_gradients(look: &Node, st: &crate::import::ai::style::ArtStyle, paints: 
         }
         // A file may define a name again: with other stops it is another gradient.
         let is = |g: &vectorcraft_color::gradient::GradientPaint| g.swatch.as_deref() == Some(name);
-        let look = GradientLook { look, drawn: &shows, is: &is, alike: &|a, b| a.gradient == b.gradient };
+        let look = GradientLook { look, drawn: &shows, is: &is, alike: &|a, b| a.gradient == b.gradient, framed: paints.framed };
         match type_gradient_places(look, &effects, &sharing) {
             GradientPlaces::AsDrawn => {}
             GradientPlaces::Unknown => return None,
@@ -7382,6 +7384,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(4), vec![square(5, red())]);
         // Whether `n` takes the style: with its drawn look, and where the file has none.
@@ -7435,6 +7438,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let checks = &mut OutlineChecks::new();
@@ -7486,6 +7490,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let image =
@@ -7569,6 +7574,7 @@ mod tests {
             copies: None,
             space: Affine::IDENTITY,
             turn: 0.0,
+            framed: false,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
         let image =

@@ -18030,7 +18030,8 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
 /// it: a fill and a stroke, over each other in either order, at the place of the type's box or by hand,
 /// two fills, a stroke inside the outline, gradients held by other settings that the data writes with
 /// the same stops, very short ones that run different ways, and a Transform that moves, or turns and
-/// scales about a corner, on the type or on its fill.
+/// scales about a corner, on the type or on its fill, also one that moves the fill off the stroke, or
+/// one of 65 fills with a gradient each.
 #[test]
 fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves() {
     let by_hand = |g: Gradient, from: (f64, f64), to: (f64, f64)| {
@@ -18043,6 +18044,12 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
     let mixed = Gradient { method: vectorcraft_color::gradient::GradientMethod::Perceptual, ..glow() };
     let moved = || fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "moveV": -3.0}));
     let turned = || fx("distort.transform", serde_json::json!({"copies": 0, "rotate": 20.0, "scaleH": 80.0, "scaleV": 120.0, "reference": 0}));
+    let away = fx("distort.transform", serde_json::json!({"copies": 0, "moveV": 30.0}));
+    let one_of_many = |i: u8| {
+        let stops = [(0.0, Color::rgb(f32::from(i) / 100.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
+        let fill = graded_fill(ramp(GradientKind::Linear, &stops));
+        if i == 64 { with_effect(fill, moved()) } else { fill }
+    };
     let cases: Vec<(&str, Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>)> = vec![
         ("a fill and a stroke", vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)], vec![]),
         ("a fill and a stroke by hand", vec![fill((20.0, 60.0), (90.0, 60.0)), stroke((40.0, 50.0), (60.0, 70.0))], vec![]),
@@ -18058,6 +18065,8 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
         ("a turned stroke", vec![graded_stroke(sunset(), 2.0)], vec![turned()]),
         ("a fill turned by its own effect", vec![with_effect(graded_fill(sunset()), turned())], vec![]),
         ("moved after it is turned", vec![graded_fill(sunset())], vec![turned(), moved()]),
+        ("a fill moved off the stroke", vec![with_effect(graded_fill(sunset()), away), graded_stroke(sunset(), 2.0)], vec![]),
+        ("one moved fill of many", (0..65).map(one_of_many).collect(), vec![]),
     ];
     for (what, items, effects) in cases {
         let mut doc = one_swatch_document(200.0, 100.0);

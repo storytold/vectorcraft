@@ -38,9 +38,7 @@ use super::paints::{
 use super::{ImageEffects, ImageRoom, MAX_NEST, Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::gradient_key::gradient_key;
-use crate::import::{
-    GradientLook, GradientPlaces, GradientRow, ImageLook, MAX_PATH_WARPS, gradient_rows_fit, gradient_rows_need_lookup, type_gradient_places,
-};
+use crate::import::{GradientLook, GradientPlaces, GradientRow, ImageLook, MAX_PATH_WARPS, gradient_rows_to_place, type_gradient_places};
 use crate::ps;
 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (including gradients with a position of their own), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
@@ -5395,10 +5393,6 @@ fn shared_gradient_places(
             _ => None,
         })
     };
-    let effects = || orig.appearance.effects.iter().chain(orig.appearance.items.iter().flat_map(|i| i.effects()));
-    if !gradient_rows_fit(gradients().map(|_| 1), effects()) {
-        return None;
-    }
     let mut buckets: HashMap<_, Vec<usize>> = HashMap::new();
     let mut groups: Vec<(Cow<'_, Gradient>, &GradientPaint, Vec<usize>)> = vec![];
     for (i, g) in gradients() {
@@ -5417,20 +5411,18 @@ fn shared_gradient_places(
             groups.push((curve, g, vec![i]));
         }
     }
-    let counts = || groups.iter().map(|(_, _, items)| items.len());
-    if !gradient_rows_need_lookup(counts(), effects()) {
-        return Some(HashMap::new());
-    }
-    if !gradient_rows_fit(counts(), effects()) {
-        return None;
-    }
     let mut out = HashMap::new();
+    let rows = groups.iter().map(|(_, _, items)| (items.len(), items.iter().filter_map(|i| placed.items.get(*i)).flat_map(|i| i.effects())));
+    if gradient_rows_to_place(&orig.appearance.effects, rows)? == 0 {
+        return Some(out);
+    }
     let look = &strokes_as_written(look);
+    let framed = vectorcraft_effects::has_painted_type_frame(orig);
     let shows = |n: &Node| std::ptr::eq(n, look) || (n.visible && n.opacity > 0.0);
     for (_, gradient, items) in groups {
         let rows: Vec<GradientRow> = items.iter().filter_map(|i| placed.items.get(*i)).map(GradientRow::of).collect();
         let is = |g: &GradientPaint| defs.one_definition(g, gradient, doc);
-        let drawn = GradientLook { look, drawn: &shows, is: &is, alike: &|_, _| true };
+        let drawn = GradientLook { look, drawn: &shows, is: &is, alike: &|_, _| true, framed };
         match type_gradient_places(drawn, &orig.appearance.effects, &rows) {
             GradientPlaces::AsDrawn => {}
             GradientPlaces::Unknown => return None,

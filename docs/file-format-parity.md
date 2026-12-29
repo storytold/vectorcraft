@@ -511,7 +511,7 @@ private editing data. VectorCraft:
   a stroke beside a Warp or a Free Distort or a stroke and a hidden fill or stroke, are bent by a Warp or a Free Distort, are moved by a Transform that
   makes copies or moves at random, are moved by a Transform or paint several fills and strokes beside an effect that reshapes the outline (such as
   Offset Path), are scaled or turned by a Transform on a stroke that a plain line can't draw or to about
-  a seventh of their size or less, are shared by fills and strokes that Transforms of their own move apart, are shared or moved on more than 64 fills
+  a seventh of their size or less, are at one place on a stroke and another fill or stroke that Transforms of their own move apart, are shared or moved on more than 64 fills
   and strokes or are hidden and placed by hand among them) or that has
   attributes the text document leaves out (lists and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
