@@ -146,7 +146,8 @@ pub fn has_expandable(s: &Session) -> bool {
 
 /// Every placed document in `roots` of `d` (at any depth) replaced by an editable copy of the art it
 /// shows, keeping its id and place; the resources the art uses join `d` (a name `d` uses for
-/// something else gets a free variant). A blend that holds one becomes a group of its steps first, so
+/// something else gets a free variant). When `passes` settles them, random effects in that art stay
+/// as the canvas shows them. A blend that holds one becomes a group of its steps first, so
 /// the steps between placed documents are placed as the canvas draws them. Adds the ids of those
 /// groups to `expanded_blends`. The objects of the blends and the copies of placed documents in
 /// all groups in `expanded_blends` are taken from `left` ([`super::live::expand_blends`]). The
