@@ -4841,6 +4841,13 @@ mod tests {
         Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
     }
 
+    /// Adds a layer whose id is none of those the blend's parts use.
+    fn second_layer(doc: &mut Document) -> NodeId {
+        let id = NodeId(60);
+        doc.layers.push(Arc::new(Node::layer(id, "Second", vectorcraft_doc::LayerColor::Preset(1))));
+        id
+    }
+
     /// A waiting blend keeps its drawn steps, without its own art, where area type wraps around it (its
     /// steps, or a group round them, have text wrap options), and when it is to stay as drawn. Text
     /// wrap options without area type leave it live.
@@ -4885,7 +4892,7 @@ mod tests {
                     doc.insert(Some(layer), usize::MAX, n).unwrap();
                 }
                 if matches!(area, "above" | "another layer") {
-                    let layer = if area == "above" { layer } else { doc.add_layer(None) };
+                    let layer = if area == "above" { layer } else { second_layer(&mut doc) };
                     doc.insert(Some(layer), usize::MAX, wrap_test_text(40, true)).unwrap();
                 }
                 let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
@@ -4932,7 +4939,7 @@ mod tests {
                 doc.insert(Some(layer), usize::MAX, n).unwrap();
             }
             if matches!(area, "above" | "another layer") {
-                let layer = if area == "above" { layer } else { doc.add_layer(None) };
+                let layer = if area == "above" { layer } else { second_layer(&mut doc) };
                 doc.insert(Some(layer), usize::MAX, wrap_test_text(41, true)).unwrap();
             }
             let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
