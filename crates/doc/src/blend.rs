@@ -5362,10 +5362,33 @@ impl GroupPaint {
         let reach = |n: &Arc<Node>, groups: GroupReach| self.reach_round(n, groups, inner);
         let widened = sides.iter().filter(|(_, own)| own.is_narrower_than(self.step));
         let copies = widened.filter_map(|(n, _)| Some(reach((*n)?, self.step))).fold(0.0, f64::max);
-        let held = sides.iter().map(|(n, own)| n.map_or(own.beyond + own.widest, |n| reach(n, *own)));
-        let held = self.held.unwrap_or_else(|| if self.undrawn { 0.0 } else { held.fold(0.0, f64::max) });
-        (copies > held).then_some(copies)
+        let held = || {
+            if self.undrawn {
+                return 0.0;
+            }
+            // The reach of an inside stroke is that round an open path, as in [`outgrows`]. Against other
+            // strokes, only the group paint is certain to lie past such a member.
+            let aligned = [x, y].map(|n| n.map_or((false, false), |n| stroke_alignments(n)));
+            let mixed = aligned.iter().any(|a| a.0) && aligned.iter().any(|a| a.1);
+            let side = |((n, own), (inside, _)): ((Option<&Arc<Node>>, GroupReach), (bool, bool))| match n {
+                Some(n) if !(mixed && inside) => reach(n, own),
+                _ => own.beyond + own.widest,
+            };
+            sides.into_iter().zip(aligned).map(side).fold(0.0, f64::max)
+        };
+        (copies > self.held.unwrap_or_else(held)).then_some(copies)
     }
+}
+
+/// Whether strokes that paint in `n` lie inside their paths, and whether others do not.
+fn stroke_alignments(n: &Node) -> (bool, bool) {
+    let (mut inside, mut other) = (false, false);
+    n.walk(&mut |c| {
+        for s in c.appearance.painted_strokes() {
+            if s.align == StrokeAlign::Inside { inside = true } else { other = true }
+        }
+    });
+    (inside, other)
 }
 
 /// Whether the strokes of steps between `x` and `y`, which reach `step`, reach past both their own.
@@ -20106,6 +20129,30 @@ mod tests {
                 let blend = blend_of((**a).clone(), (**b).clone(), BlendSpacing::Steps(3));
                 assert!(outset(&blend) >= -step.y0, "{} holds {step:?}", outset(&blend));
             }
+        }
+    }
+
+    /// An inside stroke of a closed path paints nothing past the path, however wide it is, so it does not
+    /// cover a step that copies the centered stroke of the other key.
+    #[test]
+    fn reach_covers_copies_of_a_centered_stroke_against_an_inside_one() {
+        let key = |x: f64, group: f64, align: StrokeAlign| {
+            let stroked = |mut n: Node, width: f64, align: StrokeAlign| {
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+                (stroke.cap, stroke.join, stroke.align) = (LineCap::Round, LineJoin::Round, align);
+                n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+                n
+            };
+            let square = stroked(filled_square(x, 0.0, 10.0), 40.0, align);
+            let live = Node::new(NodeId(2), NodeKind::Intertwine { children: vec![Arc::new(square)] });
+            Arc::new(stroked(group_of(vec![live]), group, StrokeAlign::Center))
+        };
+        let (inside, centered) = (key(0.0, 40.0, StrokeAlign::Inside), key(100.0, 2.0, StrokeAlign::Center));
+        let painted = craft_geom::union_opt(inside.visual_bounds(), centered.visual_bounds()).expect("the keys have bounds");
+        for (a, b, t) in [(&inside, &centered, 0.55), (&centered, &inside, 0.45)] {
+            let step = Lerp::new(a, b, (None, None)).at(t).visual_bounds().expect("the step has bounds");
+            assert!(step.y0 < painted.y0 - 5.0, "{step:?} paints past the keys, {painted:?}");
+            assert_steps_within(a, b, point_pair_reach(a, b, None).expect("the steps paint past the keys"));
         }
     }
 
