@@ -9,17 +9,19 @@ use std::sync::Arc;
 use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, ReadDocument, full_bytes, read, read_saved_preview};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{Result, bad};
+use vectorcraft_render::effects::{has_random, settle_random};
 
 use super::adopt::{adopt_beside, each_mut, placed_documents};
 
 /// A copy of `d` in which the placed documents that the objects in `n`, a live object of `d`, show
 /// give art that names the copy's resources; `None` when they show no placed document. The files
-/// in the opacity mask and effects of `n` itself, which stay live, are left out. No object of
-/// that art has an id in `own`, the ids `n` holds. A file that can't be read shows its
-/// preview, as on the canvas. An error when the preview of a file placed in the objects themselves
-/// can't be read either, when resources can't join the document, when the files show each other or
-/// go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested files need
-/// to be read.
+/// in the opacity mask and effects of `n` itself, which stay live, are left out. The objects of
+/// that art get new ids in place of those in `own`, the ids `n` holds, and its random effects are
+/// fixed at the results they have on the canvas ([`settle_random`]). A file that can't be read shows
+/// its preview, as on the canvas. An error when the preview of a file placed in the objects
+/// themselves can't be read either, when resources can't join the document, when the files show each
+/// other or go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested
+/// files need to be read.
 /// [`super::adopt::copy_added`] brings the resources that the expanded art uses into `d`.
 pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str) -> Result<Option<Document>> {
     if !crate::plates::with_brush_art(d).has_placed() {
@@ -63,7 +65,12 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
         let mut entry = Shown { name: p.link.name().to_owned(), art: None, inner: vec![] };
         if let Some(file) = file {
             let mut art = [(*file.art).clone()];
-            let source = previews_by_content(&file.doc, &mut art[0]);
+            let mut source = previews_by_content(&file.doc, &mut art[0]);
+            let tiles = file.doc.patterns.iter().flat_map(|p| &p.art);
+            if file.doc.symbols.iter().map(|s| &s.art).chain(tiles).any(|art| has_random(art)) {
+                settle_resources(source.get_or_insert_with(|| Document::clone(&file.doc)));
+            }
+            settle_random(&mut art[0]);
             let beside: Vec<&Node> = shown.values().filter_map(|entry| Some(&entry.art.as_ref()?.1)).collect();
             adopt_beside(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &beside, cmd)?;
             for q in placed_documents(&doc, &art) {
@@ -132,9 +139,8 @@ fn files_below<'a>(
     if open.len() + 1 + depth > MAX_DEPTH { Err(too_deep()) } else { Ok(depth) }
 }
 
-/// Give the objects of `art` whose ids are in `own` new ids of `d`, and drop
-/// the references of connectors and dimensions to objects of the file, whose ids can name other
-/// objects in `d`. The other objects keep the ids of their file, which seed their random effects.
+/// Give the objects of `art` whose ids are in `own` new ids of `d`, and drop the references of
+/// connectors and dimensions to objects of the file, whose ids can name other objects in `d`.
 fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
     vectorcraft_render::effects::fresh_ids_with(d, art, &mut own.clone(), Some(own), &mut |_, _| {});
     each_mut(art, &mut |n| {
@@ -145,6 +151,15 @@ fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
             }
         }
     });
+}
+
+/// Fixes the random effects in the art of the symbols and pattern tiles of `d`, the document of a
+/// placed file, at the results that the ids of the file give them ([`settle_random`]).
+pub fn settle_resources(d: &mut Document) {
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    for art in symbols.chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)).filter(|art| has_random(art)) {
+        settle_random(Arc::make_mut(art));
+    }
 }
 
 /// `d` with the previews that `art` shows stored under the keys of their content, as other images

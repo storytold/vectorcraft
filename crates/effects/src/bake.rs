@@ -2450,6 +2450,12 @@ pub fn drawn_patterns(d: &Document, masks: bool) -> HashSet<String> {
     drawn_levels(d, masks).into_keys().filter(|(pattern, _)| *pattern).map(|(_, name)| name.to_owned()).collect()
 }
 
+/// The symbols (`false`) and patterns (`true`) that the art of `d` draws, by name, as
+/// [`drawn_patterns`] finds the patterns.
+pub fn drawn_definitions(d: &Document, masks: bool) -> HashSet<(bool, String)> {
+    drawn_levels(d, masks).into_keys().map(|(pattern, name)| (pattern, name.to_owned())).collect()
+}
+
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
 /// places, as the art it draws: the symbol's art with the instance's own appearance changes and
 /// its stain ([`vectorcraft_doc::symbol_overrides::instance_art`]), placed by the instance as the exporters

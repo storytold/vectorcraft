@@ -1473,6 +1473,30 @@ fn a_span_over_two_lines_stays_type_in_a_kept_font() {
     assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
 }
 
+/// The lines of a span in an installed font draw their parts of its ActualText, so those in a font kept
+/// with the document before and after them stay type in that font, also where the installed one draws its
+/// part with a glyph for another character. So does the installed one at the end of the span.
+#[test]
+fn a_line_in_an_installed_font_leaves_the_other_lines_of_a_span_type_in_a_kept_font() {
+    let installed = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let kept = "0 -100 Td /F 20 Tf";
+    let other = "0 -100 Td /I gs";
+    for (content, want) in [
+        (format!("/Span << /ActualText (ab) >> BDC /I gs (a) Tj {kept} (b) Tj EMC (c) Tj"), vec![("a", false), ("bc", true)]),
+        (format!("/Span << /ActualText (ab) >> BDC (a) Tj {other} (b) Tj EMC"), vec![("a", true), ("b", false)]),
+        (format!("/Span << /ActualText (abc) >> BDC (a) Tj {other} (b) Tj {kept} (c) Tj EMC"), vec![("a", true), ("b", false), ("c", true)]),
+        (format!("/Span << /ActualText (ab) >> BDC /I gs (A) Tj {kept} (b) Tj EMC"), vec![("a", false), ("b", true)]),
+    ] {
+        let bytes = kept_pdf_with(&content, "/ExtGState << /I << /Font [8 0 R 20] >> >>", std::slice::from_ref(&installed));
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let got: Vec<(String, bool)> = texts(&report).iter().map(|text| (text.plain_text(), text.file_fonts.is_some())).collect();
+        let want: Vec<(String, bool)> = want.into_iter().map(|(text, kept)| (text.to_string(), kept)).collect();
+        assert_eq!(got, want, "{content}: {:?}", report.warnings);
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
+        assert_no_outline(&report);
+    }
+}
+
 /// In a font kept with the document, a glyph of a span drawn on a line after the one its
 /// ActualText went to (it goes to the glyphs before art drawn within the span) draws characters on
 /// that earlier line: type on its own line couldn't draw it, so that line comes in as outlines, type
