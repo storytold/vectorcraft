@@ -242,6 +242,8 @@ impl VectorcraftApp {
                 global_edit_count: None,
                 shape_angle: None,
                 shape_edit_target: None,
+                blend_selected: None,
+                selected_shapes: None,
                 radius_corners: None,
                 selected_rectangles: None,
                 trace_presets: None,

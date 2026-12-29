@@ -4958,8 +4958,8 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
 /// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
-/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points every node the bar
-/// keeps lies inside it.
+/// shows them with the rectangle's Radius, and at 1870 points also with the width profile, Recolor Artwork and Global
+/// Edit Options. At 1000 points every node the bar keeps lies inside it.
 #[test]
 fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -4974,8 +4974,12 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
         assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
     }
     bar.room(egui::vec2(1720.0, 300.0)).settle();
-    for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
+    for name in [x, y, w, h, "Radius"] {
         assert!(bar.find(name).is_some(), "1720: {name} shows: {:?}", bar.names());
+    }
+    bar.room(egui::vec2(1870.0, 300.0)).settle();
+    for name in [x, y, w, h, "Radius", "Profile", "Recolor Artwork", "Global Edit Options"] {
+        assert!(bar.find(name).is_some(), "1870: {name} shows: {:?}", bar.names());
     }
     let profile = bar.find("Profile").unwrap();
     let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
@@ -5005,7 +5009,7 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
     let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
     app.run("select.set", json!({ "ids": [id] })).unwrap();
     let mut bar = control_shown(app);
-    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    bar.room(egui::vec2(1870.0, 300.0)).settle();
     let extents = |bar: &mut Shown, state: &str| {
         let rect = bar.find("Profile").expect("the closed Profile picker is visible").rect;
         let mut meshes = Vec::new();

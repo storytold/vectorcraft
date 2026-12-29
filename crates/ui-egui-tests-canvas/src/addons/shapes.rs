@@ -3,6 +3,8 @@ use serde_json::json;
 use vectorcraft_tools::{addons::box3d::CustomShape, shape::MAX_CORNER_RADIUS};
 use vectorcraft_ui_egui::VectorcraftApp;
 
+mod selection_tests;
+
 mod cancel_tests {
     use super::*;
     use crate::tests::panel_harness::Panel;

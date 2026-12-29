@@ -21351,7 +21351,8 @@ names, or at the top. Another `edge`, or none, fails with "`edge` must be one of
 where it is.
 `window.control.options {group, visible?}` (desktop app) turns a group of the Control bar's options on (`visible:
 true`), off (`false`) or toggles it (omitted), and returns `{group, visible}`. The groups are `snapping` (the Smart
-Guides and Snapping menus), `anchors` (Convert and Anchors), `toolOptions` (the active tool's options), `objectOptions` (Isolate Selected
+Guides and Snapping menus), `anchors` (Convert and Anchors), `toolOptions` (the active tool's options and,
+with the Selection tool, the fields of the selected live shapes), `objectOptions` (Isolate Selected
 Object or Exit Isolation Mode, the envelope controls, the symbol instance controls and Select Similar Objects),
 `imageOptions` (a selected
 image's or Image Trace object's controls), `fillStroke` (the fill and stroke chips, Stroke and its weight and width
@@ -33027,13 +33028,15 @@ The ranges are VectorCraft's own:
 | `radii` | `rectangle`, `configure` | four numbers, each as `radius`: `[tl, tr, br, bl]` |
 | `radius1` | `star` | pt, 0 or more |
 | `radius2` | `star` | 0.01 to 1 times `radius1` (half of it) |
-| `sides`, `points` | `polygon`, `star`, `configure` (`sides`) | a whole number from 3 to 1000 (6 sides, 5 points) |
+| `sides`, `points` | `polygon`, `star` | a whole number from 3 to 1000 (6 sides, 5 points) |
+| `sides` | `configure` | a whole number from 3 to 1000, or 2 if every polygon or star receiving `sides` ends up a star after applying `isStar` and `spokeRatio`. Converting a two-point star to a polygon without giving `sides` gives it three sides. |
 | `rounded`, `randomized` | `polygon`, `star`, `configure` | −10 to 10 (0) |
 | `spokeRatio` | `configure` | 0.01 to 1 |
 | `turns` | `spiral`, `configure` | 0.01 to 1024 (3) |
 | `divergence` | `spiral`, `configure` | 0 to 1000 (1) |
 | `innerRadius` | `spiral`, `configure` | 0 to 0.999 of the radius (0) |
 | `arcMode` | `rectangle`, `ellipse`, `polygon`, `star`, `configure` | `whole`, `pie` (or `slice`), `chord`, `arc` (or `open`) (`whole`) |
+| `cutWhole` | `configure` | Boolean (default `false`). Requires `startAngle` or `endAngle` and cannot be combined with `arcMode` or `reset`. When true, each whole shape becomes a pie unless its resulting angles span a full turn modulo 360°, in which case its angles and mode stay as they were. A shape with an arc keeps its mode. |
 
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
 A shape that is moved, turned, scaled, skewed or mirrored keeps its settings, and `configure` draws it where it is then.

@@ -48,7 +48,7 @@ use crate::panel_docking::visible;
 use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
 
 mod shape;
-pub(crate) use shape::live_shape_rows;
+pub(crate) use shape::{live_shape_rows, shape_edit_target};
 
 pub const ANGLE_PRESETS: [f64; 9] = [-180.0, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0];
 /// The shear angle's presets: steep enough to be useful, short of the degenerate ±90°.

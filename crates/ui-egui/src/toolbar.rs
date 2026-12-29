@@ -1196,12 +1196,14 @@ pub fn open_settings(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json:
     }
 }
 
-/// The active tool's options in the Control bar: the Selection tool's Selection Options menu
-/// ([`selection_options`]), the Type tools' New Type Options menu ([`new_type_options`]), Mirror & Cut's axis and
+/// The active tool's options in the Control bar: a shape tool's fields ([`crate::addons::shapes::control_bar`]), the
+/// Selection tool's Selection Options menu ([`selection_options`]) and the fields of the selected live shapes
+/// ([`crate::addons::shapes::selection_control_bar`]), the Type tools' New Type Options menu ([`new_type_options`]), Mirror & Cut's axis and
 /// the side it keeps, Puppet Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join,
 /// and Select by Path's Ignore Fill Areas (set through `tool.setOption`), and the preferences of the Width tool (Start
 /// Arrow), the Pen (the Pen Options menu), the Curvature tool, the Scissors and the Rotate tool (Angle Ticks and
-/// Level Guides). The Artboard tool's options are drawn by [`crate::panels::artboards::control_bar`]. A bar too
+/// Level Guides). Another tool with settings shows the main ones and a button that opens them all ([`bar_options`]).
+/// The Artboard tool's options are drawn by [`crate::panels::artboards::control_bar`]. A bar too
 /// narrow for its controls leaves the rows with a `crate::chrome::rank` out.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
@@ -1209,7 +1211,8 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     if app.session.tool_id() == "selection" {
-        return selection_options(app, ui);
+        selection_options(app, ui);
+        return crate::addons::shapes::selection_control_bar(app, ui);
     }
     if crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id()) {
         return new_type_options(app, ui);
@@ -1253,7 +1256,7 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         _ => {}
     }
     if app.session.tool_id() != "mirrorCut" {
-        return;
+        return bar_options::show(app, ui);
     }
     let opts = app.session.tool_options();
     for (key, label, choices) in MIRROR {
@@ -1800,6 +1803,8 @@ fn puppet_warp_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+mod bar_options;
+pub(crate) use bar_options::commit_bar_tool_draft;
 pub(crate) mod card;
 /// Search and Edit Toolbar share a row in a wide rail. A one-column rail shows Edit Toolbar alone, so the default
 /// rail still fits a 1000 pt window; Search Commands stays in the title bar, the Help menu and on its shortcut.
