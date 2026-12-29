@@ -10698,6 +10698,43 @@ active tool operation. The panel uses the existing tool-location marks; command 
 menu path. Articles, Quick Actions, personalized recommendations, and Discover preferences are
 not included.
 
+## What's New
+
+`help.whatsNew {}` opens What's New, a list of the main new features of the version that runs, and
+returns `{open: true}`. Any parameter is an error and opens nothing. Help › What's New…, the bell in the
+application bar and the button on the Home screen run it. The entries are in sections, each with a
+heading. Each entry has a picture, a name and one line about the feature. Show Me closes the list and
+opens the feature:
+
+- its panel, its dialog, its tab of Create Font or the options of its tool;
+- its tool, which is chosen and marked in the toolbar;
+- Preferences on the page of its setting. When Preferences is open already, the edits in it stay;
+- the Help panel with the feature's menu command or effect picked, which tells where it is in the menus,
+  for a command that needs a selection or acts at once.
+
+An entry can be about several features. Its line says where they are, and Show Me opens the first one.
+
+Show Me ends Presentation Mode first, and opens a panel that is minimized to its title bar. While Tab hides the
+toolbars, a tool is chosen but not marked, and the status bar says why. An entry with a
+setting that is off by default has a Turn On switch, which sets it as `prefs.set` does, and an Off or
+On mark. The switch for Push Together also ends Hide Options in the Align panel.
+
+An entry has a New mark the first time the list shows it, except Centerline and Autosave, which the
+version before had already.
+
+The bell has a dot while there are entries with a New mark the list has not shown. Opening the list removes it. The
+list's "Show a dot when there is something new" check box turns the dot off for later versions. The
+first start with no saved interface state has nothing unread. The web build saves none, so there the
+list opens from the menu, the bell and Home, and the bell has no dot.
+
+The list leaves out what the app does not have. The web build has no entry for the Fonts panel, dragging
+art between windows, automatic saves or files that are read from disk in parts, and its other entries do not name installing a font, similar fonts to
+download or picking colors outside the window. On a system where the app cannot sample the screen, the entry about colors does not name the Eyedropper.
+In a build that cannot read AVIF, the entry about AVIF and JPEG XL is about JPEG XL only.
+
+The entries and their pictures are part of the app, so the list needs no network; its Release Notes link
+opens a web page.
+
 ## Learn panel
 
 Window › Learn shows and hides the Learn panel. Its For you tab holds a Get started section with a Quick skill guide card; choosing the card opens
@@ -10781,13 +10818,14 @@ rules.
 A step that names a tool shows the tool's name as a blue link. A click on it, or Enter or Space while it has the
 keyboard focus, runs `learn.locateTool {tool}`, which marks where the tool is in the current layout without choosing
 it: its toolbar button, or the tool's row in its group's flyout, which opens when the button shows another tool of the
-group. A group torn off into a strip comes to the front with the tool marked in it. A tool that no shown toolbar holds
+group. A group torn off into a strip comes to the front with the tool marked in it. A tool with no toolbar to show it
 is marked in the All Tools drawer, which opens; the tool is not added to a toolbar. A Tools panel hidden with
-Window › Tools shows again, reopening a hidden strip if a current group starts with the strip's first tool. A target
-below the window's bottom scrolls into view. The mark lasts 3 seconds after it
-first shows; Escape or the next locate removes it. The reply is `{tool, location, toolbar}`: `location` is `toolbar`,
-`flyout`, `strip`, `allTools` or `unavailable`, and `toolbar` names the toolbar made with New Toolbar that holds the
-tool (null for the Tools panel's). While Presentation Mode or Tab hides the toolbars, the reply is `unavailable` with
+Window › Tools shows again, reopening a hidden strip if a current group starts with the strip's first tool. The dock
+group holding the target toolbar or strip expands if minimized. A target below the window's bottom scrolls into view.
+The mark lasts 3 seconds after it first shows; Escape or the next locate removes it. The reply is
+`{tool, location, toolbar}`: `location` is `toolbar`, `flyout`, `strip`, `allTools` or `unavailable`, and `toolbar` names
+the toolbar made with New Toolbar that holds the tool (null for the Tools panel's). While Presentation Mode or Tab hides
+the toolbars, the reply is `unavailable` with
 a `reason`, and nothing changes. A missing, non-string or unknown `tool` is an error and changes nothing. The mark,
 its 3 seconds, the flyout, strip and All Tools behavior and the hidden-toolbar replies are VectorCraft's own rules;
 the help page (https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/learn-skills-quick-skill-guide.html)

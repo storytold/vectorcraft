@@ -298,6 +298,7 @@ impl VectorcraftApp {
             home_previews: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
+            whats_new: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,
             clipboard_out: None,
@@ -1219,6 +1220,7 @@ impl VectorcraftApp {
         if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {
             ctx.request_repaint();
         }
+        crate::whats_new::show(self, ui);
         prefs_dialog::show(self, ui);
         crate::shortcut_editor::show(self, ui);
         credits::open_taken_link(self);
