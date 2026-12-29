@@ -67,8 +67,9 @@ fn a_look_that_stores_its_stamps_between_the_polls_reads_keeps_them() {
     let id = place(&mut s, &path);
     look(&mut s);
     let uid = s.doc().unwrap().uid;
-    let stamps: Vec<_> =
-        link_watch::linked_files(&s.doc().unwrap().doc).into_iter().map(|(p, ids)| (p, ids, Some(link_watch::Stamp::metadata_only(1, 1)))).collect();
+    let st = s.doc().unwrap();
+    let files = crate::cmd::links::watched_files(&crate::cmd::links::watched_links(&st.doc), crate::cmd::links::LinkBase::of(st));
+    let stamps: Vec<_> = files.found.into_iter().map(|file| (file, Some(link_watch::Stamp::metadata_only(1, 1)))).collect();
     let scan = link_watch::LinkScan::default();
     s.link_scan = Some(scan.clone());
     // The worker takes its turn after the slot is read and before the flag is, if the slot is free.

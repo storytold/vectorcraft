@@ -41,9 +41,10 @@ pub struct RasterImage {
     /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), unsupported spot
     /// channels or the ink plates of a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]),
     /// the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
-    /// [`psdread::ink_profile_note`]), or the extra channels of a TIFF besides its alpha
-    /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]). Also that the resolution of a JPEG XL file was
-    /// not looked for in all of it.
+    /// [`psdread::ink_profile_note`]), the extra channels of a TIFF besides its alpha
+    /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]), the strips or tiles of a TIFF whose file is
+    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]). Also
+    /// that the resolution of a JPEG XL file was not looked for in all of it.
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -141,7 +142,7 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// A TIFF's extra channels besides its alpha are left out, with a [`RasterImage::note`].
 /// BMP, Targa, PCX and Pixar files are read in order ([`in_order::image`]).
 /// A PCX file is recognized by its header ([`super::pcxread::is_pcx`]) and read by
-/// [`super::pcxread::decode`], which refuses an image past [`raster_allowance`] before decoding.
+/// [`super::pcxread::decode`], which refuses an image past the allowance it is given before decoding.
 /// A Pixar picture file is recognized by its magic number ([`super::pxrread::is_pxr`]) and read by
 /// [`super::pxrread::decode`], which does the same.
 /// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
@@ -152,9 +153,12 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// A Targa file, which starts with no signature, is recognized by its header
 /// ([`super::tgaread::is_targa`]) and becomes RGBA with the transparency it stores
 /// ([`super::tgaread::fix_alpha`]). An image stored as PNG whose decoded samples, or whose pixels
-/// as RGBA, need more than [`raster_allowance`] is refused as too large to draw, except that an upright
-/// gray or RGB TIFF is then read a group of strips or rows of tiles at a time
-/// ([`super::large_tiff::image`]).
+/// as RGBA, need more than [`raster_allowance`] is refused as too large to draw, except that a gray or
+/// RGB TIFF is then read a group of strips or rows of tiles at a time ([`super::large_tiff::image`]),
+/// and a BMP, Targa, PCX or Pixar file a band of rows at a time ([`super::by_rows::image`]).
+/// When the TIFF reader can recover part of the image, it leaves the missing strips or tiles empty
+/// and reports a warning in [`RasterImage::note`].
+/// A file whose reader needs the missing data, such as a Group 3 fax TIFF, returns an error.
 /// A TIFF with more strips or tiles than the decoder can count
 /// ([`vectorcraft_doc::cmyk::oversized_tiff`]) is refused as too large to draw. JPEG XL images are
 /// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.
@@ -321,16 +325,16 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
     }
     // An image read for its pixels, within `most`, has to be whole.
     if kind == F::Tiff
-        && !turned
         && most == u64::MAX
         && past_one_part(bytes, allowance)
-        && let Some(img) = super::large_tiff::image(bytes, ppi, allowance)?
+        && let Some(img) = super::large_tiff::image(bytes, orientation, shown_ppi, allowance)?
     {
         return Ok(img);
     }
     let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes, most);
-    // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
-    let mut icc = None;
+    // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels and
+    // refuse a file that is cut short.
+    let (mut icc, mut cut_short) = (None, false);
     let mut img = match (kind == F::Tiff).then(extra_samples).transpose().map_err(err)?.flatten() {
         Some(img) => image::DynamicImage::ImageRgba8(img),
         None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_rgba_within(bytes, most)).flatten() {
@@ -343,8 +347,10 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
                     return Err(err(too_large_to_draw(w, h, per_pixel, allowance)));
                 }
                 let (img, profile) = if kind == F::Tiff {
-                    let ((img, profile), photoshop) = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, allowance).map_err(err)?;
-                    let restored = match (&img, photoshop.as_ref()) {
+                    let tiff = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, allowance).map_err(err)?;
+                    cut_short = tiff.cut_short;
+                    let (img, profile) = tiff.image;
+                    let restored = match (&img, tiff.photoshop.as_ref()) {
                         (image::DynamicImage::ImageRgb8(flat), Some(photoshop)) => {
                             psdread::tiff_layer_transparency(flat, &photoshop.layers, photoshop.image_resources.as_deref(), allowance)
                         }
@@ -367,7 +373,7 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
         D::ImageLuma16(_) | D::ImageLumaA16(_) | D::ImageRgb16(_) | D::ImageRgba16(_) => img,
         other => D::ImageRgba8(other.into_rgba8()),
     };
-    samples_png(img, icc, shown_ppi)
+    Ok(RasterImage { note: super::large_tiff::note(bytes, cut_short, false), ..samples_png(img, icc, shown_ppi)? })
 }
 
 /// Does TIFF `bytes` hold an image that takes more than `allowance` bytes, as decoded or as RGBA, and

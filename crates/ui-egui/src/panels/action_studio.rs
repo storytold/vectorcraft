@@ -576,19 +576,14 @@ fn pause_items(ui: &mut Ui, row: &Row, any_type_paused: bool, acts: &mut Vec<Act
 /// Changes the pause for entry `id`'s command type and queues a live region announcement.
 /// A type stays paused while any entry's pause field is set, so resuming clears them all.
 fn pause_type(app: &mut VectorcraftApp, id: u64, paused: bool) {
-    let (command, mut ids, before) = {
+    let (command, before) = {
         let Some(live) = app.session.active().map(|st| &st.action_studio) else { return };
         let Some(entry) = live.find_entry(id) else { return };
-        let ids = if paused { vec![id] } else { all_entries(live).filter(|e| e.pause_type && e.command == entry.command).map(|e| e.id).collect() };
-        (entry.command.clone(), ids, live.entry_count())
+        (entry.command.clone(), live.entry_count())
     };
-    // Clearing each flag applies the history limit, so make older entries removable first.
-    ids.sort_unstable();
-    for id in ids {
-        if let Err(e) = app.run("actionStudio.setPauseType", json!({ "id": id, "paused": paused })) {
-            app.status(e);
-            return;
-        }
+    if let Err(e) = app.run("actionStudio.setPauseType", json!({ "id": id, "paused": paused, "sameType": !paused })) {
+        app.status(e);
+        return;
     }
     let label = vectorcraft_engine::cmd::find_command(&command).map_or(command.as_str(), |spec| crate::i18n::t(spec.label));
     let said = if paused { tl!("Command type paused: {command}") } else { tl!("Command type no longer paused: {command}") };
@@ -2773,6 +2768,35 @@ mod tests {
         assert_eq!(
             app.ui.action_studio_ui.notice.as_deref(),
             Some("Command type no longer paused: Rectangle. Entries removed by the history limit: 1")
+        );
+    }
+
+    /// A longer group name takes the list past its memory limit. The group ends with the second entry removed, which
+    /// makes enough room.
+    #[test]
+    fn resuming_a_command_type_keeps_a_newer_entry_of_another_command() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        let live = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().action_studio);
+        live.recording_paused = false;
+        let mut record = |command: &str| live.record(command.into(), command.into(), json!({ "data": "" })).unwrap();
+        let ids = [record("shape.rectangle"), record("shape.rectangle"), record("shape.rectangle"), record("shape.ellipse")];
+        let group = live.group_onto(ids[1], ids[0]).unwrap();
+        assert_eq!(live.group_onto(ids[2], ids[0]), Some(group));
+        let fill = ActionStudio::MAX_BYTES - live.bytes() - 1024;
+        assert!(live.set_params(ids[3], json!({ "data": "x".repeat(fill) })));
+        for &id in &ids[..3] {
+            assert!(live.set_pause_type(id, true));
+        }
+        assert!(live.rename(group, "n".repeat(8192)));
+        assert_eq!(live.entry_count(), 4);
+
+        pause_type(&mut app, ids[2], false);
+        let left: Vec<u64> = all_entries(&app.session.active().unwrap().action_studio).map(|e| e.id).collect();
+        assert_eq!(left, ids[2..]);
+        assert_eq!(
+            app.ui.action_studio_ui.notice.as_deref(),
+            Some("Command type no longer paused: Rectangle. Entries removed by the history limit: 2")
         );
     }
 

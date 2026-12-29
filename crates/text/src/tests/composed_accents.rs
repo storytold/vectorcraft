@@ -87,15 +87,75 @@ fn a_fallback_font_with_only_the_composed_letter_draws_it() {
     assert_eq!(drawn, [(face.id(), face.glyph_for('\u{1B06}'), 0, text.len())]);
 }
 
-/// The Standard composers set Arabic glyph by glyph, without the shaper that composes letters.
+/// The first font loaded with the mark has no letter, and only the parts of the typed letter lead to
+/// the font that draws both.
 #[test]
-fn every_composer_draws_the_composed_letter() {
+fn a_fallback_font_is_found_by_the_parts_of_a_letter() {
+    let (db, mark_only) = db_with(&[('\u{1B02}', 'a')]);
+    let mapping = [('\u{1B05}', 'A'), ('\u{1B35}', 'b'), ('\u{1B02}', 'c')];
+    let font = remapped_source_sans("Letter Parts Test", "LetterPartsTest-Regular", &mapping).expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let parts = db.face("Letter Parts Test", "Regular").expect("the test font is registered");
+    let drawn = glyphs(&db, &point("\u{1B06}\u{1B02}", style(20.0)));
+    let gids: Vec<u32> = drawn.iter().map(|g| g.1).collect();
+    assert_eq!(gids, ['\u{1B05}', '\u{1B35}', '\u{1B02}'].map(|c| parts.glyph_for(c)));
+    assert_ne!(parts.id(), mark_only.id());
+    assert_eq!(drawn.iter().map(|g| g.0).collect::<Vec<_>>(), [parts.id(); 3]);
+}
+
+/// Characters that show nothing stay with the letters beside them in a font with no glyph for them.
+#[test]
+fn hidden_characters_stay_in_a_font_without_them() {
+    let (db, face) = db_with(&[('e', 'e'), (' ', ' ')]);
+    let text = "e\u{180B}e\u{200B}e\u{2060}e\u{34F}";
+    let drawn = glyphs(&db, &point(text, in_test_font()));
+    assert_eq!(drawn.iter().filter(|g| g.1 == face.glyph_for('e')).count(), 4);
+    assert!(drawn.iter().all(|g| g.0 == face.id()), "{drawn:?}");
+    assert_eq!(undrawn_chars(Some(&face), text, &in_test_font()), Vec::<char>::new());
+}
+
+#[test]
+fn a_hidden_character_between_fallback_letters_uses_the_fallback_font() {
+    let (db, _) = db_with(&[('e', 'e'), (' ', ' '), ('\u{2060}', ' ')]);
+    let mapping = [('\u{1B05}', 'A'), (' ', ' ')];
+    let font = remapped_source_sans("Fallback Space Test", "FallbackSpaceTest-Regular", &mapping).expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let face = db.face("Fallback Space Test", "Regular").expect("the test font is registered");
+    for text in ["\u{1B05}\u{200B}\u{1B05}", "\u{1B05}\u{2060}\u{1B05}"] {
+        let drawn = glyphs(&db, &point(text, in_test_font()));
+        assert_eq!(drawn.len(), 3);
+        assert_eq!(drawn.iter().filter(|g| g.1 == face.glyph_for('\u{1B05}')).count(), 2);
+        assert!(drawn.iter().any(|g| g.2 == '\u{1B05}'.len_utf8()), "{drawn:?}");
+        assert!(drawn.iter().all(|g| g.0 == face.id()), "{drawn:?}");
+    }
+}
+
+#[test]
+fn every_composer_uses_the_fonts_composition_rules() {
+    // A Standard composer sets Arabic glyph by glyph.
     let (db, face) = db_with(&[('\u{622}', 'A')]);
     let text = "\u{627}\u{653}";
     for composer in [Composer::EveryLine, Composer::StandardEveryLine] {
         let mut t = point(text, in_test_font());
         t.para.composer = composer;
         assert_eq!(glyphs(&db, &t), [(face.id(), face.glyph_for('\u{622}'), 0, text.len())], "{composer:?}");
+    }
+
+    let db = FontDb::with_font_dirs(vec![]);
+    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+    let letters = ['\u{09A1}', '\u{09BC}', '\u{09BF}'].map(|ch| FileGlyph { ch, outline: kurbo::BezPath::new(), advance: 600.0 });
+    assert_eq!(db.add_font(build_file_font(&info, &letters).unwrap()), 1);
+    let face = db.face(FAMILY, "Regular").unwrap();
+    // Keep the Bengali cluster in the test face.
+    db.set_system_fallback(false);
+    db.write_faces().retain(|f| f.id() == face.id());
+    let parts = ['\u{09A1}', '\u{09BC}'].map(|c| face.glyph_for(c));
+    let mut t = point("\u{09DC}\u{09BF}", in_test_font());
+    for composer in [Composer::EveryLine, Composer::StandardEveryLine] {
+        t.para.composer = composer;
+        let drawn = glyphs(&db, &t);
+        assert!(drawn.iter().any(|g| g.1 == 0), "{composer:?}: {drawn:?}");
+        assert!(drawn.iter().all(|g| g.0 == face.id() && !parts.contains(&g.1)), "{composer:?}: {drawn:?}");
     }
 }
 

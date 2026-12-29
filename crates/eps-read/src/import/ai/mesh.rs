@@ -416,7 +416,7 @@ impl MeshReader {
                         self.named_inks |= self.pending_named_inks;
                         for (name, color, spot) in self.pending_named.drain(..) {
                             if self.linked.insert(name.clone()) {
-                                self.named.push(Named { name: name.to_string(), color, tint: 1.0, spot });
+                                self.named.push(Named { name: name.to_string(), color, rgb: None, tint: 1.0, spot });
                             }
                         }
                         // A patch past the caps leaves no cell: its anchors would take memory for a
@@ -611,6 +611,23 @@ fn same_color(a: &Color, b: &Color) -> bool {
         (Color::Rgb { r, g, b }, Color::Rgb { r: r2, g: g2, b: b2 }) => near(&[*r, *g, *b], &[*r2, *g2, *b2]),
         (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: c2, m: m2, y: y2, k: k2 }) => near(&[*c, *m, *y, *k], &[*c2, *m2, *y2, *k2]),
         _ => a == b,
+    }
+}
+
+/// Give the points of `meshes` that show a tint below 100% of a spot ink the tint of the RGB color that
+/// the file defines the ink in ([`Names::tint_source`]). `named`: the named colors of the meshes, of
+/// which global process colors keep their tints.
+pub(super) fn show_tints<'m>(meshes: impl IntoIterator<Item = &'m mut GradientMesh>, named: &[Named], names: &Names) {
+    if names.sources.is_empty() {
+        return;
+    }
+    let process: HashSet<&str> = named.iter().filter(|n| !n.spot).map(|n| n.name.as_str()).collect();
+    for p in meshes.into_iter().flat_map(|mesh| &mut mesh.points).filter(|p| p.tint < 1.0) {
+        if let Some(source) = p.swatch.as_deref().filter(|name| !process.contains(name)).and_then(|name| names.tint_source(name))
+            && same_color(&p.color, &source.shown.tinted(p.tint))
+        {
+            p.color = source.ink.tinted(p.tint);
+        }
     }
 }
 
