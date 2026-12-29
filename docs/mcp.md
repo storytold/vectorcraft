@@ -16139,8 +16139,7 @@ no seams show; concentric ellipses for a radial one, largest first; just the ban
 `gradient: "mesh"` into a gradient mesh that paints the gradient (columns or rings where its colour changes, sharp at
 coincident stops), each inside a clip group shaped like the object. A freeform gradient becomes a mesh shaped like the
 object either way. Expanded colors keep the color model their stops share, except in a CMYK document, which the
-canvas draws as ink planes: there a linear, radial, conic or diamond gradient whose expanded stops (including
-generated midpoint colors) are not all CMYK or all gray, or that a method other than Classic mixes, has its curve
+canvas draws as ink planes: there a linear, radial, conic or diamond gradient whose stops are not all CMYK or all gray, or that a method other than Classic mixes, has its curve
 expanded into stops and separated into C, M, Y and K through the document's own profiles (the working spaces where
 none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
 that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
