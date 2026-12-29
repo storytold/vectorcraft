@@ -68,15 +68,16 @@ impl<'a> Mixes<'a> {
     /// [`Self::look_at`] for `n` alone. The art of the symbols that it shows goes to `pending`.
     fn look_at_art(&mut self, n: &Node, pending: &mut Vec<Cow<'a, Node>>) {
         each_shown(n, false, &mut |n| match &n.kind {
+            _ if self.found => {}
             NodeKind::Blend { children, .. } => {
-                self.found |= children.windows(2).any(|keys| self.steps_mix(&keys[0], &keys[1]));
+                self.found = children.windows(2).any(|keys| self.steps_mix(&keys[0], &keys[1]));
             }
             NodeKind::Text(t) => {
                 pending.extend(t.runs.iter().filter_map(|r| self.symbol_art(&r.inline.as_ref()?.symbol)));
             }
             // The color that a copy in a Repeater samples covers all that its symbol mixes.
             NodeKind::SymbolInstance { symbol, .. } if n.extras().repeater_color.is_none() => {
-                self.found |= self.instance_mixes(n, symbol);
+                self.found = self.instance_mixes(n, symbol);
                 if !self.found {
                     pending.extend(self.instance_art(n, symbol));
                 }
@@ -211,10 +212,11 @@ fn draws(item: &AppearanceItem) -> bool {
 }
 
 /// Run `look` on `n` and the objects in it that draw, or on all of them in a blend (`steps`), whose steps
-/// also show hidden keys. The sources of a Repeater that samples its colors draw none of their paints.
+/// also show hidden keys. The members of a compound path and the sources of a Repeater that samples its
+/// colors draw none of their paints.
 fn each_shown(n: &Node, steps: bool, look: &mut dyn FnMut(&Node)) {
     look(n);
-    if matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()) {
+    if matches!(n.kind, NodeKind::Compound { .. }) || matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()) {
         return;
     }
     let steps = steps || matches!(n.kind, NodeKind::Blend { .. });

@@ -1108,6 +1108,10 @@ fn rasterize_effect_image(
         (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
         (report, _) => make(d, report.map(|r| &r.spot_plates))?,
     };
+    // Only the first use of a shared raster looks for mixes, so they are noted before that use can be refused.
+    if let Some(report) = report.as_deref_mut() {
+        report.record_ink_mix(d, &image, mixes.found.get());
+    }
     // A shared raster can cost more than the remaining allowance.
     let cost = placement_cost(&image);
     if cost > room {
@@ -1141,7 +1145,6 @@ fn rasterize_effect_image(
     };
     if let Some(report) = report {
         report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
-        report.record_ink_mix(d, &image, mixes.found.get());
         report.keep_resolution(&image);
     }
     Some(image)

@@ -5154,7 +5154,7 @@ fn characters(n: &Node) -> usize {
 
 /// The room that the type in `art` takes while the instances in it are drawn on their planes. The effects
 /// of an instance and its plane each reserve the characters of type that is still to be outlined, that in
-/// opacity masks and type that draws nothing included ([`draw_instance_on_plane`]). None when there are more
+/// opacity masks and type that draws nothing included ([`draw_instance_on_plane`]). 0 when there are more
 /// than any limit has room for, so that drawing them is refused.
 fn typed_room_on_planes(doc: Option<&Document>, art: &Node) -> usize {
     let symbols = vectorcraft_doc::live::subtree_has_live(art) || combines_instances(art);

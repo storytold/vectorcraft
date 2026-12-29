@@ -56,7 +56,7 @@ pub(super) fn leaves_mixes(d: &Document, spots: &Spots, art: &Node, converted: &
         copies.visit(Arc::make_mut(&mut n));
     }
     copies.settle_pending(&mut |_, _| ());
-    copies.mixes.is_some_and(|mixes| mixes.found)
+    copies.found_mix()
 }
 
 struct Copies<'a> {
@@ -71,7 +71,8 @@ struct Copies<'a> {
     /// Copies whose own art is still to be visited, each with the name of the symbol it is a copy of.
     pending: Vec<(String, Symbol)>,
     objects_left: usize,
-    /// Looks at the instances that get no copy ([`leaves_mixes`]).
+    /// Looks at the instances that get no copy ([`leaves_mixes`]). No more copies are made once it finds
+    /// a mix.
     mixes: Option<Mixes<'a>>,
 }
 
@@ -92,10 +93,17 @@ impl<'a> Copies<'a> {
     /// Visit the art of the copies that wait for it, and give each to `add` with the name of the symbol it
     /// is a copy of.
     fn settle_pending(&mut self, add: &mut dyn FnMut(&str, Symbol)) {
-        while let Some((from, mut symbol)) = self.pending.pop() {
+        while !self.found_mix()
+            && let Some((from, mut symbol)) = self.pending.pop()
+        {
             self.visit_shown(Arc::make_mut(&mut symbol.art));
             add(&from, symbol);
         }
+    }
+
+    /// Whether [`Self::mixes`] found a stain that mixes the amounts of two inks.
+    fn found_mix(&self) -> bool {
+        self.mixes.as_ref().is_some_and(|mixes| mixes.found)
     }
 
     /// Note whether `n`, whose instances keep their symbols, or art in those symbols mixes the amounts of
@@ -108,7 +116,7 @@ impl<'a> Copies<'a> {
 
     /// Point the instances and inline graphics shown in `n` at copies of their symbols.
     fn visit(&mut self, n: &mut Node) {
-        if n.visible {
+        if n.visible && !self.found_mix() {
             self.visit_shown(n);
         }
     }
@@ -132,6 +140,8 @@ impl<'a> Copies<'a> {
             NodeKind::Blend { .. } => return self.note_left(n),
             // The color each copy samples replaces the instance's own paints and what they mix.
             NodeKind::Repeat(spec) if spec.samples_colors() => return,
+            // A compound path paints with its own fills and strokes, not with those of its members.
+            NodeKind::Compound { .. } => return,
             _ => {}
         }
         for c in n.children_mut().into_iter().flatten() {
@@ -259,6 +269,29 @@ mod tests {
             let mut copies = Copies::new(&d, false);
             copies.visit(&mut art);
             assert_eq!((copies.definitions.scans, copies.names.len()), (scans, copies_made), "{stain:?}");
+        }
+    }
+
+    /// The search for a stain that mixes the amounts of two inks copies no symbol after it found one.
+    #[test]
+    fn the_search_for_mixed_amounts_stops_at_the_first() {
+        let ink = Paint::Solid { color: Color::rgb(0.8, 0.0, 0.4), swatch: Some("Ink".into()), tint: 1.0 };
+        let mark = Node::path(NodeId(100), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::basic(ink, Paint::None, 0.0));
+        let mut d = Document::new(40.0, 40.0);
+        let paint = Paint::solid(Color::rgb(0.8, 0.0, 0.4));
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint, global: true, spot: true });
+        d.symbols = vec![Symbol { name: "Mark".into(), art: Arc::new(mark), dynamic: false }];
+        let keys = [101, 102].map(|id| Arc::new(instance(id, "Mark", Some(0.5)))).to_vec();
+        let blend = Node::new(NodeId(103), NodeKind::Blend { children: keys, spec: Box::default() });
+        let single = instance(104, "Mark", Some(0.5));
+        let (separate, converted) = (BTreeSet::from(["Ink".to_owned()]), BTreeSet::new());
+        for (members, copies_made) in [([&blend, &single], 0), ([&single, &blend], 1)] {
+            let mut art = Node::group(NodeId(105), members.map(|n| Arc::new(n.clone())).to_vec());
+            let spots = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+            let mut copies = Copies::new(&d, false);
+            copies.mixes = Some(Mixes::new(&d, &spots, &converted));
+            copies.visit(&mut art);
+            assert_eq!((copies.found_mix(), copies.names.len()), (true, copies_made));
         }
     }
 }

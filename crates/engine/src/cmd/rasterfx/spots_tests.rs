@@ -426,7 +426,15 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
         |paint: &Paint, a: f32, b: f32| blended(instance(102, "Mark", Some((paint.clone(), a))), instance(103, "Mark", Some((paint.clone(), b))));
     let black = Paint::solid(Color::BLACK);
     let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    // A compound path in the ink, whose member has paints of its own.
+    let compound = |member: Node| {
+        let kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: craft_geom::FillRule::NonZero };
+        let mut n = Node::new(NodeId(109), kind);
+        n.appearance = Appearance::basic(ink(), Paint::None, 0.0).into();
+        n
+    };
     for (what, mark, art, mixed) in [
+        ("a blend in a compound path", &black, compound(keys(&ink(), 0.5, 0.5)), false),
         ("an instance alone", &black, instance(102, "Mark", Some((ink(), 0.5))), false),
         ("half stains", &black, keys(&ink(), 0.5, 0.5), true),
         ("a process stain on the ink", &ink(), keys(&black, 0.5, 0.5), true),
@@ -463,6 +471,7 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
     for (what, card, art, mixed) in [
         ("a full stain in the symbol", instance(101, "Mark", Some((ink(), 1.0))), cards(0.5), false),
         ("a stroke of no width in the symbol", unstroked, cards(0.5), false),
+        ("a black member of a compound path in the ink", compound(square(black.clone())), cards(0.5), false),
         ("a half stain in the symbol of the keys", instance(101, "Mark", Some((ink(), 0.5))), cards(0.0), true),
         ("a half stain in black that full ones put in the ink", instance(101, "Mark", Some((black.clone(), 0.5))), cards(1.0), true),
         ("an unstained instance beside art in the ink", beside, cards(0.5), false),
