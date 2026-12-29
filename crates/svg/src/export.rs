@@ -489,6 +489,8 @@ pub(crate) enum KnockoutMark {
     Clip,
     /// The isolated `<g>` that export writes around one element.
     Element,
+    /// The `<g>` of a neutral group whose members are elements of the knockout group around it.
+    Neutral,
 }
 
 impl KnockoutMark {
@@ -499,6 +501,7 @@ impl KnockoutMark {
             Self::Group { isolate: true } => "isolate",
             Self::Clip => "clip",
             Self::Element => "element",
+            Self::Neutral => "neutral",
         }
     }
 
@@ -510,7 +513,9 @@ impl KnockoutMark {
     /// The mark on element `g`.
     pub(crate) fn of(g: usvg::roxmltree::Node) -> Option<Self> {
         let value = g.attribute(KNOCKOUT)?;
-        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element].into_iter().find(|m| m.label() == value)
+        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element, Self::Neutral]
+            .into_iter()
+            .find(|m| m.label() == value)
     }
 }
 

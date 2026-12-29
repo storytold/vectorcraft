@@ -3748,7 +3748,7 @@ fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
     }
     // In a knockout group the canvas draws a clip group and its clipping path's strokes as one
     // element, whose clipped members knock each other out.
-    if m.knockout == Knockout::Neutral && knocked_out_in(d, n) {
+    if m.knockout == Knockout::Neutral && (knocked_out_in(d, n) || knocked_out_in_definition(d, n)) {
         m.knockout = Knockout::On;
     }
     Some(crate::reshape::wrap_clip(n, m, members, None, stroke))
@@ -3787,6 +3787,27 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
     let Some(around) = d.ancestry(n.id) else { return false };
     around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.knocks_out(on))
+}
+
+/// Do the groups around `n` in the art of a symbol, a pattern or an opacity mask of `d` make it an
+/// element of a knockout group there? What is around the object that shows that art does not reach
+/// into it. `false` for an object in the layers of `d`.
+fn knocked_out_in_definition(d: &Document, n: &Node) -> bool {
+    /// Whether the object `id` in `art` is such an element, where `on` tells whether `art` is one.
+    fn within(art: &Node, id: NodeId, on: bool) -> Option<bool> {
+        if art.id == id {
+            return Some(on);
+        }
+        let inside = art.knocks_out(on);
+        let member = art.children().into_iter().flatten().find_map(|c| within(c, id, inside));
+        member.or_else(|| art.extras().mask.as_deref().and_then(|m| within(&m.art, id, false)))
+    }
+    if d.ancestry(n.id).is_some() {
+        return false;
+    }
+    let symbols = d.symbols.iter().map(|s| &s.art);
+    let tiles = d.patterns.iter().flat_map(|p| &p.art);
+    symbols.chain(tiles).chain(&d.layers).find_map(|art| within(art, n.id, false)).unwrap_or(false)
 }
 
 /// Does the canvas draw the fills or strokes of `clip`, the clipping path of a clip group, through

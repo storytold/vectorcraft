@@ -370,13 +370,11 @@ fn a_clipping_paths_overlapping_copies_both_paint_a_see_through_stroke() {
     }
 }
 
-/// In a knockout group a clip group is one element, so the copies of its clipping path's see-through
-/// stroke paint over the clipped art instead of erasing it.
-#[test]
-fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group() {
-    let mut d = Document::new(100.0, 100.0);
+/// A knockout group of one clip group, whose clipping path has a half-opaque stroke that a Transform
+/// effect copies 20 pt to the right.
+fn copied_stroke_in_a_knockout_group(d: &mut Document) -> Node {
     let square = Rect::new(30.0, 30.0, 50.0, 70.0);
-    let member = path(&mut d, rect(square), FillRule::NonZero);
+    let member = path(d, rect(square), FillRule::NonZero);
     let mut clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![member], rule: FillRule::NonZero });
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
     look.stroke_mut().unwrap().opacity = 0.5;
@@ -387,10 +385,42 @@ fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group() {
     let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
     let mut knockout = Node::group(d.alloc_id(), vec![Arc::new(g)]);
     knockout.knockout = vectorcraft_doc::Knockout::On;
+    knockout
+}
+
+/// Asserts that the stroke of [`copied_stroke_in_a_knockout_group`] paints over the clipped art: its
+/// left side covers x 26 to 34, and the art starts at x 30.
+fn assert_stroke_over_the_art(what: &str, r: &Rendered) {
+    assert!(r.pixel(32, 50)[3] >= 253, "{what}: the clipped art under the stroke");
+    assert!(r.pixel(28, 50)[3].abs_diff(128) <= 2, "{what}: the stroke outside the art");
+}
+
+/// In a knockout group a clip group is one element, so the copies of its clipping path's see-through
+/// stroke paint over the clipped art instead of erasing it.
+#[test]
+fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group() {
+    let mut d = Document::new(100.0, 100.0);
+    let knockout = copied_stroke_in_a_knockout_group(&mut d);
     for (what, r) in canvas_and_export(d, knockout) {
-        // The left side of the stroke covers x 26 to 34, and the clipped art starts at x 30.
-        assert!(r.pixel(32, 50)[3] >= 253, "{what}: the clipped art under the stroke");
-        assert!(r.pixel(28, 50)[3].abs_diff(128) <= 2, "{what}: the stroke outside the art");
+        assert_stroke_over_the_art(what, &r);
+    }
+}
+
+/// The same in the art of a symbol, which an export places as art of its own.
+#[test]
+fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group_of_a_symbol() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = Arc::new(copied_stroke_in_a_knockout_group(&mut d));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, instance).unwrap();
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&d, true, Default::default()).unwrap();
+    let mut instances = 0;
+    baked.layers[0].walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 0, "the export places the art of the symbol");
+    for (what, d) in [("canvas", &d), ("export", &baked)] {
+        assert_stroke_over_the_art(what, &Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions::default()));
     }
 }
 
