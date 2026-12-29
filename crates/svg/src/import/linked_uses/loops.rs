@@ -3,12 +3,25 @@
 
 use std::collections::HashSet;
 
-/// The most steps [`Graph::leading_back`] may take up from elements to those around them: VectorCraft's own
-/// limit.
+use crate::chunks;
+
+/// The most steps [`Graph::leading_back`] may take up from elements to those around them, for each chunk of the
+/// imported SVG: VectorCraft's own limit.
 pub(super) const MAX_STEPS: usize = 10_000_000;
 
-/// The most links a [`Graph`] may have, each of which takes about 100 bytes: VectorCraft's own limit.
-pub(super) const MAX_LINKS: usize = 4_000_000;
+/// The most links a [`Graph`] may have for each chunk of the imported SVG, each of which takes about
+/// [`LINK_BYTES`]: VectorCraft's own limit.
+const MAX_LINKS: usize = 4_000_000;
+
+/// About the most bytes that a link of a [`Graph`] takes while [`Graph::leading_back`] searches: in up to four graphs
+/// at once, in two lists of each, which have room for four links when they hold one.
+const LINK_BYTES: u64 = 1 << 10;
+
+/// The most links a [`Graph`] may have in the drawing being imported: past [`MAX_LINKS`], as many as the free
+/// memory has room for.
+pub(super) fn most_links() -> usize {
+    usize::try_from(chunks::available(MAX_LINKS as u64 * LINK_BYTES) / LINK_BYTES).unwrap_or(usize::MAX)
+}
 
 /// How an element leads to another.
 #[derive(Clone, Copy, PartialEq)]
@@ -288,6 +301,35 @@ mod tests {
         let mut cut: Vec<usize> = graph.leading_back(&[0], MAX_STEPS).unwrap().into_iter().collect();
         cut.sort_unstable();
         cut
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn links_past_one_chunk_need_free_memory() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let most = |count: u64, free: u64| with_free(Some(free), None, || chunks::with_at_least(count, || chunks::reading("<svg/>", most_links)));
+        assert_eq!([most(1, 0), most(1, u64::MAX)], [MAX_LINKS; 2]);
+        assert_eq!([most(2, 0), most(2, u64::MAX)], [MAX_LINKS, 2 * MAX_LINKS]);
+        let some_more = MAX_LINKS + 1000;
+        assert_eq!(most(2, SPARE_MEMORY + some_more as u64 * LINK_BYTES), some_more);
+    }
+
+    /// Lists that hold one link each take the most memory for it.
+    #[test]
+    fn a_link_takes_no_more_than_is_counted_for_it() {
+        let count = 1000;
+        let mut graph = Graph::new(2 * count, count);
+        for n in 0..count {
+            graph.lead(n, count + n, Way::Holds);
+        }
+        // With what the allocator keeps for each list.
+        let bytes = |links: &[Vec<(usize, Option<usize>)>]| -> usize {
+            links.iter().filter(|l| !l.is_empty()).map(|l| l.capacity() * size_of::<(usize, Option<usize>)>() + 2 * size_of::<usize>()).sum()
+        };
+        // The graph, the one without the links cut, the one with its markers and the one that is searched.
+        let most = 4 * (bytes(&graph.to) + bytes(&graph.from));
+        assert!(most as u64 <= count as u64 * LINK_BYTES, "{most}");
     }
 
     #[test]
