@@ -2512,6 +2512,10 @@ click does. It requires a type path selection and no `ids` or `id`; an invalid o
 `paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
 they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
 selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one.
+While only type paths are selected, `object.setOverprint` and the overprint values of `attributes.set` and
+`attributes.info` without `ids` or `id` act on the type paths too: on `item`, else on the active row when every type path
+has the edited kind at that index, else on every row of the kind. `attributes.set` and `attributes.info` take
+`typePaths` for those values as `object.setOverprint` does.
 With `aligned: true`, `item` is a row of the first named type path, and a type path without a matching row stays as it is.
 `appearance.setItem` accepts `typePaths` too, and its `index` is then a row of the first named type path. An
 id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
@@ -29410,6 +29414,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   changes to the new language too, but stays while no style sets a language.
 - An edit of a character or paragraph style, its new name and its deletion also reach the character and paragraph
   attributes a graph keeps for its labels, so `graph.setData` and `graph.setType` draw the labels with them.
+- `charStyle.apply` and `paraStyle.apply` on a graph or on whole graph labels also give the style to what the graph
+  keeps for every label of their kind. Applied to a range (`start` and `end`), a style changes that label only.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.

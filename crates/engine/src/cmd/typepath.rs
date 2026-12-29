@@ -121,7 +121,7 @@ pub(crate) fn gradient_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 
 /// The stored fills and strokes of `n`'s type path, in paint order (none for anything but type),
 /// read without building the type path's geometry.
-fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
+pub(crate) fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
     match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[], |ap| ap.items.as_slice()),
         _ => &[],

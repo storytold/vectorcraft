@@ -12,7 +12,7 @@
 //! and under those of the character's own style and its overrides ([`TypeStyles`]), so applying a
 //! paragraph style changes only the characters that follow the paragraph's old style.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -654,19 +654,28 @@ fn restyle_chars(t: &mut TextObject, changes: &mut TypeChanges, clear: bool, mov
 
 /// Give the characters of the paragraphs `paras` of `t` what paragraph style `to` sets where they
 /// follow the style they are in ([`TypeChanges::follow`]), before those paragraphs are put in `to`.
+/// For a graph label, `label` supplies the document styles used to temporarily place its gradients
+/// as the first paragraph's style places them.
 /// Returns the first character that got another leading.
 pub(crate) fn follow_paragraph_style(
     t: &mut TextObject,
     changes: &mut TypeChanges,
     paras: std::ops::Range<usize>,
     to: &Option<String>,
+    label: Option<&TypeStyles>,
 ) -> Option<usize> {
     if !changes.holds_chars() {
         return None;
     }
     let moves: Vec<Option<StyleMove>> =
         para_names(t).into_iter().enumerate().map(|(i, from)| paras.contains(&i).then(|| (from, to.clone()))).collect();
-    restyle_chars(t, changes, false, &moves).1
+    let mut follow = |t: &mut TextObject| restyle_chars(t, changes, false, &moves).1;
+    if let Some(styles) = label {
+        let para = t.para_at(0).style_name.clone();
+        with_label_gradients_placed(styles, para.as_deref(), t, follow)
+    } else {
+        follow(t)
+    }
 }
 
 /// The style name of each paragraph of `t`.
@@ -856,6 +865,8 @@ fn left_to_normal_para(d: &Document, defs: [&Map<String, Value>; 2]) -> HashMap<
 /// holds `new`, under `name` or a new name.
 fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new: &StyleAttrs) -> Result<()> {
     let styles = TypeStyles::of(d);
+    let painted = |style: &StyleAttrs| ["fill", "stroke"].into_iter().any(|k| style.attrs.contains_key(k) || style.chars.contains_key(k));
+    let labels = if painted(old) || painted(new) { graph_labels(d) } else { HashSet::new() };
     let (was, now) = match kind {
         Kind::Char => (styles.with_char(name, &old.attrs), styles.with_char(name, &new.attrs)),
         Kind::Para => (styles.with_para(name, &old.chars), styles.with_para(name, &new.chars)),
@@ -961,12 +972,20 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &StyleAttrs, new:
         // The labels of a graph follow when it is drawn again too.
         if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
             super::graph::update_kept_labels(g, mode, &mut |t| {
-                update(t);
+                let (kept, para) = (t.first_style(), t.para.style_name.clone());
+                with_label_gradients_placed(&was, para.as_deref(), t, &mut update);
+                t.runs.iter_mut().for_each(|r| without_new_placement(&mut r.style, &kept));
             });
         }
         if let NodeKind::Text(t) = &mut n.kind {
+            let updated = if labels.contains(&n.id) {
+                let para = t.para_at(0).style_name.clone();
+                with_label_gradients_placed(&was, para.as_deref(), t, &mut update)
+            } else {
+                update(t)
+            };
             // With Block on, a leading the new definition gives goes to the frame's line gap.
-            match update(t) {
+            match updated {
                 (true, Some(at)) => super::typecmd::refresh_with_given_leading(t, at),
                 (true, None) => refresh_bounds(t),
                 (false, _) => {}
@@ -1529,9 +1548,10 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let text_range = super::typecmd::TextRange::parse(p, &c)?;
     let given = object_param(p, "id", &c)?;
     let range = given.filter(|_| text_range.is_some());
-    let ids = match given {
-        Some(id) => vec![id],
-        None => text_targets(s, p, &c)?,
+    let ids = match (range, given) {
+        (Some(id), _) => vec![id],
+        (None, Some(id)) => text_targets(s, &json!({ "ids": [id.0] }), &c)?,
+        (None, None) => text_targets(s, p, &c)?,
     };
     // Characters: Normal and the character attributes of the paragraph's style, then the style, over
     // the defaults (clear) or over the current attributes.
@@ -1623,6 +1643,8 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     };
     let count = ids.len();
     s.edit_named("Apply {name}", &name, name == kind.normal(), |d, _| {
+        // The graph labels among the text, by the paragraph style their graph keeps for their kind.
+        let labels = super::graph::kept_label_para_styles(d, ids.iter().copied());
         // By the paragraph's style.
         let mut layers: HashMap<Option<String>, Layer> = HashMap::new();
         let mut changes = TypeChanges::new(styles.clone(), styles.clone());
@@ -1678,6 +1700,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                         _ => 0..v.len(),
                     };
                     ends.insert(*id, (span.start == 0, span.end >= v.len()));
+                    let first_para = v.first().and_then(|st| st.style_name.clone());
                     let mut moves: Vec<Option<StyleMove>> = vec![None; v.len()];
                     for (st, to) in v.iter_mut().zip(&mut moves).take(span.end).skip(span.start) {
                         *to = Some((st.style_name.clone(), style_name.clone()));
@@ -1686,7 +1709,9 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                     t.set_paragraph_styles(v);
                     // The characters follow, keeping their own styles and, without
                     // `clearOverrides`, their overrides.
-                    (_, leading_at) = restyle_chars(t, &mut changes, clear, &moves);
+                    let mut follow = |t: &mut TextObject| restyle_chars(t, &mut changes, clear, &moves).1;
+                    leading_at =
+                        if labels.contains_key(id) { with_label_gradients_placed(&styles, first_para.as_deref(), t, follow) } else { follow(t) };
                 }
             }
             // With Block on, a leading the style sets goes to the frame's line gap.
@@ -1711,9 +1736,115 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 }
             }
         }
-        Ok(())
+        // Like `text.setFormat`, only a style given to whole text objects changes what a graph keeps.
+        if range.is_some() {
+            return Ok(());
+        }
+        match kind {
+            Kind::Char => keep_label_characters(d, &labels, &|para, cur| char_fn(cur, &layer(para)?).map(Some)),
+            Kind::Para => {
+                let changes = std::cell::RefCell::new(changes);
+                let to = style_name.as_deref();
+                keep_label_characters(d, &labels, &|from, cur| {
+                    let (mut changes, cur) = (changes.borrow_mut(), with_style_placement(&styles, from, cur));
+                    Ok(if clear { changes.clear(from, to, &cur) } else { changes.follow(from, to, &cur) })
+                })?;
+                let labels: Vec<NodeId> = labels.into_keys().collect();
+                super::graph::capture_label_paragraphs(d, &labels, &|para| {
+                    *para = para_fn(para)?;
+                    Ok(())
+                })?;
+                Ok(())
+            }
+        }
     })?;
     Ok(json!({ "count": count }))
+}
+
+/// Give the character style each graph keeps for the kinds of the labels `labels` (by label, the paragraph style kept
+/// for its kind) what `change` makes of it in that paragraph style (`None`: no change), so that the labels keep an
+/// applied style when the graph is drawn again.
+fn keep_label_characters(
+    d: &mut Document,
+    labels: &HashMap<NodeId, Option<String>>,
+    change: &dyn Fn(Option<&str>, &CharStyle) -> Result<Option<CharStyle>>,
+) -> Result<()> {
+    let ids: Vec<NodeId> = labels.keys().copied().collect();
+    let failed = std::cell::RefCell::new(None);
+    let kept = |id: NodeId, st: &mut CharStyle| match change(labels.get(&id).and_then(Option::as_deref), st) {
+        Ok(Some(mut next)) => {
+            without_new_placement(&mut next, st);
+            *st = next;
+        }
+        Ok(None) => {}
+        Err(e) => *failed.borrow_mut() = Some(e),
+    };
+    super::graph::capture_label_text(d, &ids, Some(&kept), None)?;
+    failed.into_inner().map_or(Ok(()), Err)
+}
+
+/// `kept`, the character style a graph keeps for labels in paragraph style `para`, with each gradient that `styles` give
+/// such characters placed as the style places it. The graph keeps gradients without their placement
+/// ([`without_new_placement`]), and a gradient that differs from the style's counts as set on the characters.
+pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept: &CharStyle) -> CharStyle {
+    let mut st = kept.clone();
+    if [&st.fill, &st.stroke].into_iter().any(|paint| matches!(paint, vectorcraft_color::Paint::Gradient(_))) {
+        let look = styles.layered(para, st.style_name.as_deref());
+        for (own, given) in [(&mut st.fill, &look.fill), (&mut st.stroke, &look.stroke)] {
+            if super::gradient::unplaced(given) == *own {
+                own.clone_from(given);
+            }
+        }
+    }
+    st
+}
+
+/// The labels that the graphs of `d` generate.
+fn graph_labels(d: &Document) -> HashSet<NodeId> {
+    let mut texts = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            texts.push(n.id);
+        }
+    });
+    super::graph::graph_labels_among(d, &texts)
+}
+
+/// Run `change`, which gives the characters of `t` another style, on graph label `t` with its gradients placed as
+/// `styles` place them in paragraph style `para` ([`with_style_placement`]): a graph draws its labels with gradients
+/// that have no placement. A gradient that `change` leaves alone loses that placement again.
+pub(crate) fn with_label_gradients_placed<R>(
+    styles: &TypeStyles,
+    para: Option<&str>,
+    t: &mut TextObject,
+    change: impl FnOnce(&mut TextObject) -> R,
+) -> R {
+    let own = t.first_style();
+    let placed = with_style_placement(styles, para, &own);
+    // A generated label is one run.
+    if t.runs.len() != 1 || placed == own {
+        return change(t);
+    }
+    t.runs.iter_mut().for_each(|r| r.style.clone_from(&placed));
+    let out = change(t);
+    for r in &mut t.runs {
+        for (now, placed, own) in [(&mut r.style.fill, &placed.fill, &own.fill), (&mut r.style.stroke, &placed.stroke, &own.stroke)] {
+            if now == placed {
+                now.clone_from(own);
+            }
+        }
+    }
+    out
+}
+
+/// Take the placement off the gradients of `st` that differ from those of `kept`, the style a graph keeps for its
+/// labels, so that they fit each label.
+pub(crate) fn without_new_placement(st: &mut CharStyle, kept: &CharStyle) {
+    for (own, was) in [(&mut st.fill, &kept.fill), (&mut st.stroke, &kept.stroke)] {
+        if own != was {
+            *own = super::gradient::unplaced(own);
+        }
+    }
 }
 
 fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: StyleAttrs, verb: &str) -> Result<Value> {

@@ -10509,6 +10509,110 @@ fn labels_keep_an_edit_of_their_styles_when_the_graph_is_drawn_again() {
     assert_eq!((st.fill.color().unwrap().to_hex(), st.baseline_shift), ("#ffffff".into(), 3.0), "on the black wedge");
 }
 
+/// A character or paragraph style applied to a graph label, or to the whole graph, is kept for every label of the kind, so
+/// drawing the graph again brings it back. A style given to a range of a label's text is not kept.
+#[test]
+fn labels_keep_an_applied_style_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("charStyle.new", &json!({"name": "Spaced", "attrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {"space_before": 2.0}, "charAttrs": {"baseline_shift": 3.0}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Plain", "attrs": {"space_before": 1.0}})).unwrap();
+    // The character style's name and tracking, and the paragraph style's name, space before and baseline shift.
+    type Look = (Option<String>, f64, Option<String>, f64, f64);
+    let redrawn = |s: &mut Session, first: &str, text: &str| -> Look {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first}\nQ2,5,4\nQ3,-1,6")})).unwrap();
+        let group = if text == "2024" { "Legend" } else { "Axes" };
+        let label = text_id(s, id, group, text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        let st = &t.runs[0].style;
+        (st.style_name.clone(), st.tracking, t.para.style_name.clone(), t.para.space_before, st.baseline_shift)
+    };
+    let name = |n: &str| Some(n.to_string());
+    let label = text_id(&s, id, "Axes", "4");
+    s.execute("charStyle.apply", &json!({"name": "Spaced", "id": label.0, "start": 0, "end": 1})).unwrap();
+    assert_eq!(redrawn(&mut s, "4,2", "4"), (None, 0.0, None, 0.0, 0.0), "a range of the text");
+    let label = text_id(&s, id, "Axes", "4");
+    s.execute("charStyle.apply", &json!({"name": "Spaced", "ids": [label.0]})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "0"), (name("Spaced"), 40.0, None, 0.0, 0.0), "another value label");
+    assert_eq!(redrawn(&mut s, "4,2", "Q1"), (None, 0.0, None, 0.0, 0.0), "a label of another kind");
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": id.0})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "4"), (name("Spaced"), 40.0, name("Wide"), 2.0, 3.0), "over the character style");
+    for text in ["Q1", "2024"] {
+        assert_eq!(redrawn(&mut s, "4,2", text), (None, 0.0, name("Wide"), 2.0, 3.0), "{text}");
+    }
+    // The next style leaves the baseline shift out, so the labels lose the one the old style gave them.
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [label.0]})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "Q1"), (None, 0.0, name("Plain"), 1.0, 0.0), "all category labels");
+    assert_eq!(redrawn(&mut s, "4,2", "4"), (name("Spaced"), 40.0, name("Wide"), 2.0, 3.0), "value labels stay");
+    // Clearing overrides also takes away what the graph keeps beside the style.
+    let kept = |s: &Session| spec(s, id).label_styles.categories.map(|st| (st.style_name, st.tracking));
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("text.setStyle", &json!({"ids": [label.0], "tracking": 25})).unwrap();
+    assert_eq!(kept(&s), Some((None, 25.0)));
+    s.execute("charStyle.apply", &json!({"name": "[Normal Character Style]", "ids": [label.0], "clearOverrides": true})).unwrap();
+    assert_eq!(kept(&s), Some((None, 0.0)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&s), Some((None, 25.0)), "undone with the edit");
+}
+
+/// A gradient that a paragraph style places on its characters is kept without that placement for the labels in the style,
+/// and still follows the style: another style, or another paint in the style, replaces it.
+#[test]
+fn a_placed_gradient_of_a_paragraph_style_on_labels_follows_the_style() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = NodeId(s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap());
+    let gradient = json!({"start": [600, 600], "end": [650, 600]});
+    s.execute("paint.setFill", &json!({"ids": [source.0], "gradient": gradient})).unwrap();
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(source).unwrap().kind else { panic!("not text") };
+    let fill = t.runs[0].style.fill.clone();
+    assert!(matches!(&fill, Paint::Gradient(g) if g.geom.is_some()));
+    s.execute("paraStyle.new", &json!({"name": "Fade", "attrs": {}, "charAttrs": {"fill": fill}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Plain", "attrs": {}, "charAttrs": {}})).unwrap();
+    let kept = |s: &Session| spec(s, id).label_styles.values.unwrap().fill;
+    let fitted = |fill: &Paint| matches!(fill, Paint::Gradient(g) if g.geom.is_none());
+    let drawn = |s: &Session| {
+        let label = text_id(s, id, "Axes", "4");
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        t.runs[0].style.fill.clone()
+    };
+    let redraw = |s: &mut Session, first| {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first},2\nQ2,5,4\nQ3,-1,6")})).unwrap();
+    };
+    let apply = |s: &mut Session, name: &str| {
+        let label = text_id(s, id, "Axes", "4");
+        s.execute("paraStyle.apply", &json!({"name": name, "ids": [label.0]})).unwrap();
+    };
+    let before = spec(&s, id).label_styles.values.map_or(Paint::solid(vectorcraft_color::Color::BLACK), |st| st.fill);
+    apply(&mut s, "Fade");
+    assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    redraw(&mut s, 4);
+    assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
+    apply(&mut s, "Plain");
+    assert_eq!(kept(&s), before, "the style without a fill");
+    assert_eq!(drawn(&s), before, "the drawn label follows Plain");
+    apply(&mut s, "Fade");
+    assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    redraw(&mut s, 3);
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    s.execute("paraStyle.setAttrs", &json!({"name": "Fade", "charAttrs": {"fill": red}})).unwrap();
+    assert_eq!(kept(&s), red, "the style's new fill");
+    assert_eq!(drawn(&s), red, "the drawn label follows the new fill");
+
+    s.execute("paraStyle.setAttrs", &json!({"name": "Fade", "charAttrs": {"fill": fill}})).unwrap();
+    redraw(&mut s, 4);
+    assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
+    s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [source.0], "clearOverrides": true})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "ids": [label.0], "apply": picks})).unwrap();
+    assert_eq!(drawn(&s), before, "the drawn label follows the picked style");
+}
+
 #[test]
 fn a_legend_across_top_spaces_its_labels_by_their_kept_paragraph_settings() {
     let mut s = Session::new();
