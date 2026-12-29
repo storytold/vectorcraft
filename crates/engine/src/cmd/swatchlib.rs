@@ -961,9 +961,9 @@ fn stop_limit_warning(names: &[String]) -> Option<String> {
     const NAMED: usize = 20;
     let (named, rest) = names.split_at(names.len().min(NAMED));
     let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
-    let list = named.join(", ");
+    let (list, limit) = (named.join(", "), MAX_SPREAD_STOPS);
     (!names.is_empty())
-        .then(|| format!("some color stops were left out of gradient swatches that need more than {MAX_SPREAD_STOPS} of them in CSS: {list}{more}"))
+        .then(|| format!("some color stops were left out of gradient swatches that need more than {limit} of them in CSS: {list}{more}"))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {

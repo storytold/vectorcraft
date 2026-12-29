@@ -18200,12 +18200,15 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
 }
 
 /// The gradients of `got`, type read back, start and end where those of `want` do, within a hundredth
-/// of a point.
+/// of a point. One that isn't placed is fitted to the box of the type, on a stroke with the stroke's
+/// width around it.
 fn assert_shared_places(got: &Node, want: &Node, what: &str) {
     let NodeKind::Text(t) = &want.kind else { panic!("{what}: type: {want:?}") };
     let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     let places = |n: &Node| {
-        let gradients = n.appearance.items.iter().map(|i| match i.paint() {
+        let mut appearance = (*n.appearance).clone();
+        appearance.pin_gradients(bounds);
+        let gradients = appearance.items.iter().map(|i| match i.paint() {
             Paint::Gradient(g) => (i.is_fill(), g.resolve(bounds)),
             other => panic!("{what}: a gradient: {other:?}"),
         });
@@ -20684,8 +20687,9 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             let hidden = StrokeLayer { visible: false, dash, ..StrokeLayer::new(black_fill(), 1.0) };
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(hidden)], ..Appearance::default() }.into();
         }),
-        ("one gradient on a fill and a stroke", |doc, ids| {
-            let items = vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)];
+        ("one gradient on a fill and a hidden stroke", |doc, ids| {
+            let hidden = StrokeLayer { visible: false, ..StrokeLayer::new(gradient_paint(sunset(), None, None), 2.0) };
+            let items = vec![graded_fill(sunset()), AppearanceItem::Stroke(hidden)];
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
         }),
         ("a Warp without a map version", |doc, ids| doc.node_mut(ids[2]).unwrap().appearance.effects = vec![old_warp()]),
@@ -20892,7 +20896,8 @@ fn a_style_is_looked_for_once_for_each_type_object() {
     let mut n = label(&mut doc, 10.0, 50.0, "");
     let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
     t.runs = (0..20u8).map(|i| vectorcraft_doc::TextRun::new("ab", style(10.0, Color::rgb(f32::from(i) / 20.0, 0.0, 0.0)))).collect();
-    n.appearance = Appearance { items: vec![graded_fill(sunset()), graded_stroke(sunset(), 1.0)], ..Appearance::default() }.into();
+    let hidden = StrokeLayer { visible: false, ..StrokeLayer::new(gradient_paint(sunset(), None, None), 1.0) };
+    n.appearance = Appearance { items: vec![graded_fill(sunset()), AppearanceItem::Stroke(hidden)], ..Appearance::default() }.into();
     put(&mut doc, n);
     writer::TYPE_STYLES_TRIED.set(0);
     let out = export_ai_editing(&doc, &opts()).unwrap();

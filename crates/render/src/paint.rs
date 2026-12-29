@@ -37,7 +37,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             // A gradient that repeats or reflects: one run of its stops over its period, which
             // the renderer extends past both ends.
             // Give each constant padded color at least one cell in the renderer's lookup table.
-            let padded = g.with_hard_padding(bounds, 1.0 / 1024.0);
+            let padded = g.with_drawn_padding(bounds, 1.0 / 1024.0);
             let g = padded.as_ref().unwrap_or(g);
             let spread = g.gradient.is_spread();
             let geom = if spread { g.resolve(bounds).period(g.gradient.kind, g.gradient.repeat_count()) } else { g.resolve(bounds) };

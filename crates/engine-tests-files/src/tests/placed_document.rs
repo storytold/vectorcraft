@@ -6937,7 +6937,8 @@ fn flattening_regression_documented_raster_and_placement_limits() {
                     &json!({"ids": [id.0, over], "balance": balance, "clipComplexRegions": false, "lineArtPpi": 72}),
                 )
                 .unwrap();
-            assert_eq!(r["rasterized"].as_u64().unwrap() > 0, own_fill || balance == 0, "{r}");
+            // The placed document draws only its file's art, so a fill of its own changes nothing.
+            assert_eq!(r["rasterized"].as_u64().unwrap() > 0, balance == 0, "own fill {own_fill}: {r}");
             if balance == 0 {
                 assert_eq!(r["vector"], 0, "balance zero rasterizes solid paths too");
             } else {

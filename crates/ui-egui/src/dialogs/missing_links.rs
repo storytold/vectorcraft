@@ -775,7 +775,7 @@ mod tests {
     fn replacements_are_read_off_the_ui_thread_before_the_next_question() {
         for (all, left) in [(false, 2), (true, 1)] {
             let (mut app, dir, _) = opened_without_link_files(&format!("read-apart-{all}"), &["a.png", "b.png", "c.png"]);
-            crate::tests_background::threaded(&mut app);
+            crate::tests_background::threaded_in_window(&mut app);
             app.set_place_off_the_ui_thread(true);
             let found = dir.join("found");
             std::fs::create_dir_all(&found).unwrap();
@@ -803,7 +803,7 @@ mod tests {
     fn canceling_the_read_of_a_replacement_shows_the_open_notes_again() {
         for closed in [false, true] {
             let (mut app, dir, _) = opened_without_links(&format!("read-canceled-{closed}"));
-            crate::tests_background::threaded(&mut app);
+            crate::tests_background::threaded_in_window(&mut app);
             app.set_place_off_the_ui_thread(true);
             let other = dir.join("other.png");
             std::fs::write(&other, png([0, 0, 200])).unwrap();
@@ -834,7 +834,7 @@ mod tests {
     fn images_changed_while_a_replacement_is_read_are_not_asked_about() {
         for (all, removed) in [(false, false), (true, false), (true, true)] {
             let (mut app, dir, _) = opened_without_link_files(&format!("changed-meanwhile-{all}-{removed}"), &["a.png", "b.png", "c.png", "d.png"]);
-            crate::tests_background::threaded(&mut app);
+            crate::tests_background::threaded_in_window(&mut app);
             app.set_place_off_the_ui_thread(true);
             let (found, own) = (dir.join("found"), dir.join("own.png"));
             std::fs::create_dir_all(&found).unwrap();

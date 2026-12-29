@@ -892,13 +892,18 @@ fn a_stroked_letter_outlined_as_the_outside_of_its_glyph_becomes_type() {
     let _adding = vectorcraft_engine_test_support::adding_fonts();
     let stroke = Paint::solid(Color::BLACK);
     let style = vectorcraft_doc::CharStyle { size: 120.0, stroke: stroke.clone(), stroke_width: 4.0, ..Default::default() };
-    let text = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::new(40.0, 150.0), "H", style).unwrap();
+    let text = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::new(40.0, 150.0), "H", style.clone()).unwrap();
+    // The fonts of the document's live type are compared first, so the font added last is compared
+    // however many others are loaded.
+    let live = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::new(40.0, 400.0), "O", style).unwrap();
     let family = text.first_style().font_family.clone();
     let mut s = session();
     let open = s.doc_mut().unwrap();
     let d = std::sync::Arc::make_mut(&mut open.doc);
+    let live = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(live)));
     let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     let (id, layer) = (node.id, d.layers[0].id);
+    d.insert(Some(layer), 0, live).unwrap();
     d.insert(Some(layer), 0, node).unwrap();
     open.selection.objects = vec![id];
     s.execute("type.createOutlines", &json!({})).unwrap();

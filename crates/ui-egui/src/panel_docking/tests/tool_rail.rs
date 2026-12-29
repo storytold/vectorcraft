@@ -328,7 +328,7 @@ fn a_command_floating_a_bottom_toolbar_restores_resize_steps() {
     run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
     run(&mut h, "toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"}));
     let panel = Owner::Toolbar(h.app.ui.custom_toolbars.first().unwrap().id).panel();
-    let bottom = Action::move_beside(panel.clone(), CANVAS.to_owned(), DockPlacement::Split(DockSide::Bottom));
+    let bottom = Action::move_beside(panel.clone(), CANVAS.to_owned(), DockPlacement::Edge(DockSide::Bottom));
     run(&mut h, "window.panel.layout", json!({"action": bottom}));
     let layout = layout_of(&h.app.ui);
     assert!(floating_window(layout, &panel).is_none());

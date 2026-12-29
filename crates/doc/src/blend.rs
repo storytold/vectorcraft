@@ -8970,9 +8970,15 @@ impl Spine {
         let t = c.inv_arclen(local_s, 1e-9).clamp(0.0, 1.0);
         let e = c.eval(t);
         let tv = c.deriv().eval(t).to_vec2();
-        // Where a handle sits on its anchor the derivative vanishes there: take the
-        // direction between points a little before and after instead.
-        let tv = if tv.hypot2() < 1e-24 { c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)) } else { tv };
+        // Where a handle sits on its anchor the derivative vanishes there: take the direction of a
+        // straight segment, or that between points a little before and after on a curve.
+        let tv = if tv.hypot2() >= 1e-24 {
+            tv
+        } else if self.subpath.segment_is_line(i) {
+            c.p3 - c.p0
+        } else {
+            c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0))
+        };
         (Point::new(e.x, e.y), tv.y.atan2(tv.x))
     }
 
@@ -16845,7 +16851,11 @@ mod tests {
                 let t = c.inv_arclen(local_s, 1e-9).clamp(0.0, 1.0);
                 let e = c.eval(t);
                 let tv = c.deriv().eval(t).to_vec2();
-                let tv = if tv.hypot2() < 1e-24 { c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)) } else { tv };
+                let tv = match (tv.hypot2() < 1e-24, sp.subpath.segment_is_line(i)) {
+                    (false, _) => tv,
+                    (true, true) => c.p3 - c.p0,
+                    (true, false) => c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)),
+                };
                 return (Point::new(e.x, e.y), tv.y.atan2(tv.x));
             }
             start = end;

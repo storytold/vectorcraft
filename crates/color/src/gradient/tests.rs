@@ -34,6 +34,29 @@ fn hard_padding_keeps_stop_geometry_and_outer_ink() {
     }
 }
 
+/// An end color over an interval narrower than a cell of a lookup table gets a cell of its own, with
+/// the jump where it was. An exported shading already holds it, and a wider interval needs none.
+#[test]
+fn a_narrow_end_color_gets_a_cell_to_draw() {
+    let bounds = Rect::new(0.0, 0.0, 100.0, 10.0);
+    let paint = |at: f32| {
+        let stops = [(0.0, Color::WHITE), (at, Color::WHITE), (at, Color::BLACK), (1.0, Color::BLACK)];
+        let stops = stops.map(|(o, c)| GradientStop::new(o, c)).to_vec();
+        let geom = GradientGeom { start: Point::new(0.0, 5.0), end: Point::new(100.0, 5.0), aspect: 1.0, focal: None };
+        GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }
+    };
+    let cell = 1.0 / 1024.0;
+    let narrow = paint(1e-5);
+    let drawn = narrow.with_drawn_padding(bounds, cell).unwrap();
+    let geom = drawn.resolve(bounds);
+    let at = |x: f64| drawn.gradient.sample(geom.param_at(GradientKind::Linear, Point::new(x, 5.0)) as f32).0;
+    assert_eq!((at(-20.0), at(-0.05), at(1.0), at(99.0)), (Color::WHITE, Color::WHITE, Color::BLACK, Color::BLACK));
+    let first_jump = drawn.gradient.stops.windows(2).find(|w| w[0].color != w[1].color).unwrap()[1].offset;
+    assert!(f64::from(first_jump) > cell * 0.99, "{first_jump}");
+    assert_eq!(narrow.with_hard_padding(bounds, 1e-5), None);
+    assert_eq!(paint(0.1).with_drawn_padding(bounds, cell), None);
+}
+
 #[test]
 fn sample_endpoints_and_mid() {
     let g = Gradient::default();

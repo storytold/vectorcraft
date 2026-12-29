@@ -1878,23 +1878,37 @@ impl GradientPaint {
         Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
     }
 
-    /// Does the extent of an axial or radial gradient end at a color jump where it pads?
-    fn has_hard_padding(&self) -> bool {
+    /// Does an axial or radial gradient change color within `near` of its start, and of its end,
+    /// where it pads? A radial one doesn't pad at its start.
+    fn hard_padding(&self, near: f64) -> (bool, bool) {
         let g = &self.gradient;
         if g.is_spread() || !matches!(g.kind, GradientKind::Linear | GradientKind::Radial) {
-            return false;
+            return (false, false);
         }
-        let stops = &g.stops;
-        let first = matches!(stops.as_slice(), [a, b, ..] if a.offset == 0.0 && b.offset == 0.0);
-        let last = matches!(stops.as_slice(), [.., a, b] if a.offset == 1.0 && b.offset == 1.0);
-        (g.kind == GradientKind::Linear && first) || last
+        let stops = g.stops.as_slice();
+        let first = matches!(stops, [a, b, ..] if a.offset == 0.0 && f64::from(b.offset) <= near);
+        let last = matches!(stops, [.., a, b] if b.offset == 1.0 && f64::from(a.offset) >= 1.0 - near);
+        (g.kind == GradientKind::Linear && first, last)
     }
 
     /// Represent a hard padded end as an explicit constant span for a shading that skips
     /// zero-width intervals. The original transitions stay in place, and the outside color
     /// keeps its opacity, swatch link and ink amounts. This is for drawing or export only.
     pub fn with_hard_padding(&self, bounds: Rect, padding: f64) -> Option<Self> {
-        if !self.has_hard_padding() || !padding.is_finite() || padding <= 0.0 {
+        self.padded_ends(bounds, padding, 0.0)
+    }
+
+    /// [`Self::with_hard_padding`] for a lookup table whose cells are `cell` wide, which also misses
+    /// the color at an end whose interval is narrower than a cell.
+    pub fn with_drawn_padding(&self, bounds: Rect, cell: f64) -> Option<Self> {
+        self.padded_ends(bounds, cell, cell)
+    }
+
+    /// The ends that change color within `near` ([`Self::hard_padding`]) with a constant span of
+    /// `padding` before them.
+    fn padded_ends(&self, bounds: Rect, padding: f64, near: f64) -> Option<Self> {
+        let (at_start, at_end) = self.hard_padding(near);
+        if !(at_start || at_end) || !padding.is_finite() || padding <= 0.0 {
             return None;
         }
         let g = &self.gradient;
@@ -1902,10 +1916,9 @@ impl GradientPaint {
         if !geom.length().is_finite() || geom.length() < 1e-9 {
             return None;
         }
-        let [first, second, ..] = g.stops.as_slice() else { return None };
-        let [.., before_last, last] = g.stops.as_slice() else { return None };
-        let lo = if g.kind == GradientKind::Linear && first.offset == 0.0 && second.offset == 0.0 { -padding } else { 0.0 };
-        let hi = if last.offset == 1.0 && before_last.offset == 1.0 { 1.0 + padding } else { 1.0 };
+        let (first, last) = (g.stops.first()?, g.stops.last()?);
+        let lo = if at_start { -padding } else { 0.0 };
+        let hi = if at_end { 1.0 + padding } else { 1.0 };
         let span = hi - lo;
         let geom = match g.kind {
             GradientKind::Linear => GradientGeom { start: geom.start.lerp(geom.end, lo), end: geom.start.lerp(geom.end, hi), ..geom },

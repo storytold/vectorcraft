@@ -338,6 +338,10 @@ const MIN_TILE_CLIP_WORK: usize = 1_000_000;
 /// A region of at most this many anchors isn't cut down further for the tiles in it.
 const SMALL_TILE_CLIP: usize = 64;
 
+/// How many times a region is cut down to a run of tiles, each time a little farther out, before the run
+/// keeps the region around it.
+const CUT_TRIES: u32 = 3;
+
 /// The region that a shape's pattern tiles are cut to, cut down to what each tile can reach. The tiles
 /// are halved in the order they are written, and each half gets its part of the region of both, so all
 /// tiles together read each anchor of the shape about as often as the tiles can be halved, not once each.
@@ -390,15 +394,23 @@ impl<'o> TileClips<'o> {
         self.runs.last().map(|run| &*run.region)
     }
 
-    /// The part of `region` that the tiles `run` can reach. Returns `None` if the cut fails or drops a contour.
+    /// The part of `region` that the tiles `run` can reach. A cut whose edge takes a piece off a detailed
+    /// outline that is too thin to keep is made again a little farther out. Returns `None` if each of
+    /// [`CUT_TRIES`] cuts fails or drops a contour.
     fn cut_down(&self, region: &Rc<PathData>, run: Range<usize>) -> Option<Rc<PathData>> {
         let area = self.offsets.get(run)?.iter().map(|o| self.reach + *o).reduce(|a, b| a.union(b))?;
         if area.contains_rect(region.to_bezpath().bounding_box()) {
             return Some(region.clone());
         }
-        let (area, rule) = (shapes::rectangle(area), FillRule::NonZero);
-        // The tiles are cut to the part again, so it is made finer than what is written.
-        craft_pathops::try_boolean_checked(region, rule, &area, rule, BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION * 0.01).ok().map(Rc::new)
+        let rule = FillRule::NonZero;
+        let step = self.reach.width().max(self.reach.height()) * 0.01;
+        (0..CUT_TRIES).find_map(|k| {
+            let room = step * f64::from(k);
+            let area = shapes::rectangle(area.inflate(room, room));
+            // The tiles are cut to the part again, so it is made finer than what is written.
+            let precision = craft_pathops::DEFAULT_PRECISION * 0.01;
+            craft_pathops::try_boolean_checked(region, rule, &area, rule, BoolOp::Intersect, precision).ok().map(Rc::new)
+        })
     }
 }
 

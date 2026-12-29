@@ -272,7 +272,7 @@ fn the_files_chosen_are_read_off_the_ui_thread() {
     let root = folder("read-apart");
     let mut app = app_for(&root);
     let files = opened_without(&mut app, &root, &["a.png", "b.png", "c.png"]);
-    crate::tests_background::threaded(&mut app);
+    crate::tests_background::threaded_in_window(&mut app);
     app.set_place_off_the_ui_thread(true);
     let found = ["found/one.png", "found/two.png"].map(|rel| at(&root, rel));
     for (path, bytes) in found.iter().zip(&files) {
@@ -300,7 +300,7 @@ fn canceling_the_read_of_the_files_chosen_shows_the_open_notes_again() {
     let root = folder("read-canceled");
     let mut app = app_for(&root);
     let files = opened_without(&mut app, &root, &["a.png"]);
-    crate::tests_background::threaded(&mut app);
+    crate::tests_background::threaded_in_window(&mut app);
     app.set_place_off_the_ui_thread(true);
     let found = at(&root, "found/a.png");
     write(&found, &files[0]);

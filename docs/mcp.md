@@ -14610,9 +14610,8 @@ regions that overprint or keep alpha, into that margin, or from one line of type
 `clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
 area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the
 output limits over the larger area, or when the group is so complex that the work limit for it is reached.
-A placed document without a visible fill or stroke of its own flattens as the art it shows. Placements with their own
-visible fill or stroke stay single objects for flattening and are rasterized when affected. Subject to the raster/vector
-balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
+A placed document flattens as the art it shows. A fill or stroke of its own is not drawn, so it does not change the flat
+art. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
 and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
 transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. In a pattern tile

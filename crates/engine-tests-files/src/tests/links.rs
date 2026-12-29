@@ -4183,6 +4183,7 @@ fn a_file_read_ahead_of_relinks_is_not_read_again() {
     write(&other, &blue);
     let mut s = session();
     let ids = [place(&mut s, &first), place(&mut s, &first)];
+    std::fs::create_dir(dir.file("doc")).unwrap();
     save(&mut s, &dir.file("doc/art.vectorcraft"));
     let calls = [json!({"ids": [ids[0].0], "path": other}), json!({"ids": [ids[1].0], "path": other, "copy": true})];
     let job = s.prepare_relink(&calls).unwrap();

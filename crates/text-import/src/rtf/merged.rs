@@ -839,7 +839,9 @@ mod tests {
     #[test]
     fn deleted_marks_keep_the_place_of_their_cells() {
         let across = [(A, 100), (ACROSS, 200), ("", 300)];
-        assert_eq!(text(&row(&across, &[r"a{\deleted\cell}x", "c"])), "a\tc");
+        // A cell whose mark is deleted starts no set, so the cell after it keeps its text, which the text
+        // before the mark joins.
+        assert_eq!(text(&row(&across, &[r"a{\deleted\cell}x", "c"])), "ax\tc");
         assert_eq!(text(&row(&across, &["a", r"x{\deleted\cell}c"])), "a\tc");
         // The cells of two rows stay apart when the mark between them is deleted.
         let table = defs(&across) + &cells(&["a", "x", "b"]) + r"{\deleted\row}" + &row(&across, &["c", "y", "d"]);

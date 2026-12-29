@@ -11721,9 +11721,11 @@ fn effects_on_a_group_follow_the_symbol_instances_in_it() {
     let mut moved = stamp_page(14.0, |_, square| Node::clone(&square));
     let instance = &mut Arc::make_mut(&mut moved.layers[0]).children_mut().unwrap()[0];
     Arc::make_mut(instance).appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 7}), visible: true }];
-    let repeat = |mut d: Document| {
+    // A grid spaces an instance by the 20 pt square that stands for a symbol and a path by its own 14 pt
+    // box, so these gaps put the second copy of each 24 pt to the right.
+    let repeat = |mut d: Document, gap: f64| {
         let member = Arc::clone(&d.layers[0].children().unwrap()[0]);
-        let mut spec = RepeatSpec::grid(vec![member], 4.0, 0.0);
+        let mut spec = RepeatSpec::grid(vec![member], gap, 0.0);
         if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
             (*rows, *cols) = (1, 2);
         }
@@ -11735,7 +11737,7 @@ fn effects_on_a_group_follow_the_symbol_instances_in_it() {
         ("an instance", stamp_page(14.0, |_, square| Node::clone(&square)), square(0.0)),
         ("an instance in a symbol", stamp_page(14.0, nested), square(0.0)),
         ("a moved instance", moved, square(7.0)),
-        ("a repeated instance", repeat(stamp_page(14.0, |_, square| Node::clone(&square))), repeat(square(0.0))),
+        ("a repeated instance", repeat(stamp_page(14.0, |_, square| Node::clone(&square)), 4.0), repeat(square(0.0), 10.0)),
     ];
     for (name, instance, path) in cases {
         assert_group_effects_match(name, &instance, &path);

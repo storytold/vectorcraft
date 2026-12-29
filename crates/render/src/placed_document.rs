@@ -237,6 +237,9 @@ struct Inputs {
     image_places: bool,
     /// The contour gradients in the pixels that were not drawn at their resolution.
     contours: ContourCounts,
+    /// The [`shown_key`] without a preview, for a bitmap drawn from its file: beside another saved
+    /// preview the file shows the same ([`Bitmaps::adopt`]).
+    from_file: Option<u64>,
 }
 
 impl Inputs {
@@ -454,6 +457,26 @@ impl Bitmaps {
         Some((b.pm.clone(), b.inputs))
     }
 
+    /// Keep a bitmap drawn from the file beside another saved preview as bitmap `k` too, when there is
+    /// no bitmap `k`. `from_file` is what [`Inputs::from_file`] of such a bitmap is.
+    fn adopt(&mut self, k: &BitmapKey, from_file: u64) {
+        if self.map.contains_key(k) {
+            return;
+        }
+        let same = |other: &BitmapKey| (&other.0, other.1, other.2, other.4) == (&k.0, k.1, k.2, k.4);
+        let Some(b) = self.map.iter().find(|(other, b)| b.inputs.from_file == Some(from_file) && same(other)).map(|(_, b)| b) else {
+            return;
+        };
+        let size = b.pm.width() as usize * b.pm.height() as usize * 4;
+        if self.bytes + size > MAX_BYTES {
+            return;
+        }
+        self.clock += 1;
+        let adopted = Bitmap { pm: b.pm.clone(), step: b.step, used: self.clock, inputs: b.inputs };
+        self.bytes += size;
+        self.map.insert(k.clone(), adopted);
+    }
+
     /// The nearest zoom step for the same file, image options and color context. Prefer the
     /// requested trimming setting. An exact preview yields only if there is a cross-setting render,
     /// and never to one that lacks an image for want of memory for its inks. The bitmap with its zoom
@@ -569,6 +592,8 @@ struct Job {
     scope: Option<Scoped>,
     /// The color context the requesting frame used to key this bitmap.
     cms: Arc<vectorcraft_color::cms::Cms>,
+    /// The bitmap's [`Inputs::from_file`] when it is drawn from the file. 0 for the read of a file.
+    from_file: u64,
 }
 
 /// Device pixels per point of `object`'s box its preview `bytes` have.
@@ -1209,7 +1234,8 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places: e.holds_image_places(), contours };
+    let image_places = e.holds_image_places();
+    let inputs = Inputs { plugins, fonts, trim, stand_ins, ended_pauses, unread: false, no_inks, image_places, contours, from_file: None };
     Some((Pixmap::from_parts(data, w, h), inputs))
 }
 
@@ -1257,7 +1283,10 @@ fn run(r: &mut Renderer, mut job: Job) {
             let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
-            let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            if let Some((_, inputs)) = &mut bitmap {
+                inputs.from_file = inputs.trim.map(|_| job.from_file);
+            }
             let kept = bitmap
                 .as_ref()
                 .filter(|(_, inputs)| inputs.unread)
@@ -1413,7 +1442,8 @@ pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, sco
     let shown = shown_key(&cms, object, Some(&blob));
     let key = (object.key.clone(), step.to_bits(), (false, (true, false), true, false), shown, trims_inner_lobes());
     lock(&PENDING).insert(key.clone());
-    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
+    let from_file = shown_key(&cms, object, None);
+    run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms, from_file });
 }
 
 /// Could a bitmap of file `key` not be made?
@@ -2155,7 +2185,7 @@ fn ask_for_file(f: &Frame, p: PlacedDocument, wanted: impl Fn(&PlacedDocument) -
     }
     let Some(blob) = f.doc.images.get(&p.key).cloned() else { return };
     let (scope, cms) = (Some(capture_scope()), vectorcraft_color::cms::active());
-    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms });
+    schedule(Job { key, object: p, blob, step: 0.0, keep, scope, cms, from_file: 0 });
 }
 
 /// Whether drafts can change placed documents' art, by key: found once, when a bitmap or a draft
@@ -2565,8 +2595,13 @@ impl Renderer {
         if lock(&UNKEPT).contains(&key) {
             return false;
         }
+        let known = lock(&BITMAPS).map.contains_key(&key);
+        let from_file = (!known).then(|| shown_key(&cms, p, None));
         let (found, nearest, keep) = {
             let mut b = lock(&BITMAPS);
+            if let Some(from_file) = from_file {
+                b.adopt(&key, from_file);
+            }
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.for_display(&key);
@@ -2586,7 +2621,8 @@ impl Renderer {
             // step's doesn't count as lacking an image: drawing again wouldn't make it either.
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
             _ => {
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms });
+                let from_file = shown_key(&cms, p, None);
+                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file });
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);

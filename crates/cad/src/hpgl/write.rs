@@ -865,7 +865,9 @@ impl<'a> Walk<'a> {
             match self.reach(n) {
                 Some(b) => {
                     let skipped = skips && !overlaps(b, self.region) && !self.type_reaches(n, b, self.region);
-                    unsure = !self.shows(b);
+                    // The effects of a clipping path whose fill and stroke were measured apart have been
+                    // looked at, so they count here only when the path itself can show.
+                    unsure = !self.shows(b) || (self.spread_asked && self.paints_off(n));
                     if unsure && !skipped && !self.warned(RASTER_FX) {
                         // The outlines of type have the effects of its own fills and strokes.
                         let own = self.effects_reach(n, b, !matches!(n.kind, NodeKind::Text(_)));
@@ -1119,8 +1121,16 @@ impl<'a> Walk<'a> {
     }
 
     /// Is the clipping path `n` off the region, with raster effects that can paint past it?
-    fn spreads_from_off(&self, n: &Node) -> bool {
-        self.has_spread(n) && self.reach(n).is_some_and(|b| !overlaps(b, self.region))
+    fn spreads_from_off(&mut self, n: &Node) -> bool {
+        self.has_spread(n) && self.paints_off(n)
+    }
+
+    /// Is what `n` paints, without its raster effects, off the region? [`Walk::reach`] can touch the region
+    /// where it does not: that box allows for the longest corners a stroke's miter limit gives.
+    fn paints_off(&mut self, n: &Node) -> bool {
+        let region = self.region;
+        let off = |b: Rect| !overlaps(b, region);
+        self.reach(n).is_some_and(off) || self.painted_box(n, false).is_some_and(off)
     }
 
     /// The box of what the canvas paints of `n`, which raster effects around it are measured from: type

@@ -3278,9 +3278,10 @@ fn the_image_of_flat_art_has_the_fill_up_to_its_edges() {
         }
     });
     let [(image, pixels)] = images[..] else { panic!("one image: {images:?}") };
-    // It reaches a pixel past the art on each side, and less than one more where its size is rounded up.
+    // It reaches the art's margin of 1 pt for antialiasing and a pixel past the art on each side, and
+    // less than one more pixel where its size is rounded up.
     let px = image.width() / pixels;
-    let most = bounds.inflate(2.0 * px, 2.0 * px);
+    let most = bounds.inflate(1.0 + 2.0 * px, 1.0 + 2.0 * px);
     assert_eq!(image.union(most), most, "the image is as large as the art: {image:?}");
     // One and two points beside the art on each side, and on the art.
     let points = [

@@ -633,8 +633,10 @@ fn top_level_placed_file_without_preview_uses_page_art() {
     assert!(notes.iter().any(|n| n.contains("placed files (1)")), "{notes:?}");
 }
 
+/// A group that shows only a placed file without a preview takes the page art in the file's other box when
+/// the page has no art in the group's own box.
 #[test]
-fn nested_previewless_placed_file_at_box_corner_falls_back() {
+fn nested_previewless_placed_file_at_box_corner_uses_page_art() {
     let place = "%AI5_BeginPlace\n[1 0 0 -1 -7970 8070] 8000 8000 8040 8040 4 4 0\n(missing.png)`\n~\n%AI5_EndPlace";
     let art = native(&layer("Placed", true, &os1_group(place))).replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
@@ -648,8 +650,15 @@ fn nested_previewless_placed_file_at_box_corner_falls_back() {
     )
     .unwrap();
     let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
-    assert!(!read, "a nested placeholder has no group-wide corner alternative: {notes:?}");
-    assert_eq!(names(&doc), ["Layer 1"]);
+    assert!(read, "{notes:?}");
+    assert_eq!(names(&doc), ["Placed"]);
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"]);
+    let art = &doc.layers[0].children().unwrap()[0].children().unwrap()[0];
+    let b = art.geometric_bounds().unwrap();
+    for (got, want) in [(b.x0, 30.0), (b.y0, 30.0), (b.x1, 70.0), (b.y1, 70.0)] {
+        assert!((got - want).abs() < 1e-6, "{b:?}");
+    }
+    assert!(notes.iter().any(|n| n.contains("placed files (1)")), "{notes:?}");
 }
 
 #[test]

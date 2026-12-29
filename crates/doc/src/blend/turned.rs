@@ -9,6 +9,7 @@ use super::{
     AppearanceItem, Node, NodeKind, Rail, blend_steps_at, color_distance, counted_bounds, density_steps, item_source, level_steps, ratio_steps,
     requested_steps,
 };
+use crate::NodeExtras;
 use crate::live::{BlendSpacing, BlendSpec};
 
 /// The directions that [`most_ratio`] measures two keys along.
@@ -89,9 +90,11 @@ fn smooth_steps_turned(a: &Node, b: &Node, distance: Option<f64>, scale: f64, me
     }
 }
 
-/// Plain filled paths and their containers have no stroke or effect reach to account for.
+/// Plain filled paths and their containers have no stroke or effect reach to account for. The axes of a
+/// path's ports, which every transform sets, paint nothing.
 fn only_fills(n: &Node) -> bool {
-    n.extras() == &Default::default()
+    let e = n.extras();
+    *e == NodeExtras { port_frame: e.port_frame, port_segment_delta: e.port_segment_delta, ..NodeExtras::default() }
         && n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|row| {
             row.effects().is_empty()
