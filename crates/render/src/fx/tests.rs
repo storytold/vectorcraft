@@ -1986,34 +1986,34 @@ fn a_wide_feather_leaves_the_art_inside_it_sharp() {
     assert_ne!(beside(vec![("stylize.feather", json!({"radius": 4}))]), plain);
 }
 
-/// A group of a symbol instance has no outline to fade from, so both fades blur its art alike.
+/// Both fades follow the outline of the art that a symbol instance in a group shows: they give the pixels
+/// of the same square drawn in its place.
 #[test]
-fn a_wide_feather_blurs_art_without_an_outline() {
+fn a_wide_feather_on_a_group_fades_the_art_of_a_symbol_instance_like_a_path() {
     use vectorcraft_doc::{NodeKind, Symbol};
 
     let mut d = Document::new(100.0, 100.0);
-    let art = Node::path(
+    let square = Node::path(
         d.alloc_id(),
         shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)),
         Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
     );
-    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square.clone()) });
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
-    // The group draws its symbol instance, which contributes no path to the group's outline.
-    let group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
-    let id = group.id;
-    d.insert(Some(d.layers[0].id), 0, group).unwrap();
-    let sharp = render(&d);
-    let mut feather = |wide| {
-        d.node_mut(id).unwrap().appearance.effects =
-            vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 8, "wide": wide}), visible: true }];
+    let feathered = |member: &Node, wide: bool| {
+        let mut d = d.clone();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+        group.appearance.effects = vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 8, "wide": wide}), visible: true }];
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
         render(&d)
     };
-    let plain = feather(false);
-    let wide = feather(true);
-    let edge = lum(plain.pixel(30, 50));
-    assert!(lum(sharp.pixel(30, 50)) < edge && edge < WHITE, "Feather softens the square's edge: {edge}");
-    assert_eq!(wide.pixels, plain.pixels);
+    for wide in [false, true] {
+        let (path, symbol) = (feathered(&square, wide), feathered(&instance, wide));
+        let inside = lum(path.pixel(32, 50));
+        assert!(0 < inside && inside < WHITE, "wide {wide}: Feather softens the square's edge: {inside}");
+        let off = most_off(&symbol.pixels, &path.pixels);
+        assert!(off <= 2, "wide {wide}: a pixel is {off} levels off that of the square");
+    }
 }
 
 /// Feather on a stroke that scatters a clip group fades a faint patch of the art as it fades an
