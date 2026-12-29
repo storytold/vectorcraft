@@ -112,13 +112,17 @@ pub(super) fn smudge_stick(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     // Light specks go, but not dark lines as thin: the strokes widen those.
     let (before, cleared) = (art.tone(), art.ranked((SMUDGE_CLEAR, SMUDGE_CLEAR), 0.5));
     let own = std::mem::replace(&mut art.colour, cleared);
-    let thin: Vec<bool> = before.into_iter().zip(art.tone()).map(|(before, after)| after.saturating_sub(before) > 80).collect();
+    let mut thin: Vec<bool> = before.into_iter().zip(art.tone()).map(|(before, after)| after.saturating_sub(before) > 80).collect();
     for (k, _) in thin.iter().enumerate().filter(|(_, thin)| **thin) {
         for (plane, own) in art.colour.iter_mut().zip(&own) {
             plane[k] = own[k];
         }
     }
     let mut tone = art.tone();
+    // A clear pixel between painted ones is no dark mark.
+    for (thin, covered) in thin.iter_mut().zip(art.covered()) {
+        *thin &= *covered;
+    }
     join_corners(&mut tone, &thin, w);
     let along = LEFT * smudge_length(stroke);
     let [a, b, c, d, ..] = place.to_px.as_coeffs();

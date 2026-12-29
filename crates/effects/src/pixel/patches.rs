@@ -97,6 +97,11 @@ impl Canvas {
         Some(art)
     }
 
+    /// Which pixels a window reads: not clear or faint ones, nor those an outline runs through.
+    pub(super) fn covered(&self) -> &[bool] {
+        &self.covered
+    }
+
     /// Whether the colours are the black ink of a CMYK object. Marks that darken go in its other
     /// inks: in both, they would darken twice.
     pub(super) fn black_ink(&self) -> bool {

@@ -407,10 +407,10 @@ fn smudge_stick_draws_unbroken_strokes_at_any_resolution() {
 #[test]
 fn smudge_strokes_do_not_slip_through_a_thin_slanted_line() {
     let side = 48;
-    for per_point in [1.0, 2.0] {
+    for per_point in [1.0f64, 2.0] {
         // Strokes run 1.8 points to either side along each axis, and each pixel on one is two lines
         // away from the next.
-        let reach = 2 * (1.8 * per_point as f64).round() as isize;
+        let reach = 2 * (1.8 * per_point).round() as isize;
         // The line rises to the right, or falls in a view turned by 90 degrees, as the strokes rise there.
         // The joined pixels lie on its upper side.
         for (turn, band) in [(0.0, -reach - 1..=reach), (90.0, -reach..=reach + 1)] {
@@ -426,6 +426,18 @@ fn smudge_strokes_do_not_slip_through_a_thin_slanted_line() {
             }
         }
     }
+}
+
+/// Clear pixels that touch at a corner in light art are no dark mark, so no stroke starts there.
+#[test]
+fn smudge_stick_draws_no_dark_strokes_from_clear_pixels() {
+    let (w, h) = (32, 32);
+    // A pair that falls to the right, and one that rises.
+    let clear = [(10, 10), (11, 11), (21, 20), (20, 21)];
+    let src = image(w, h, |x, y| if clear.contains(&(x, y)) { [0; 4] } else { grey(200) });
+    let out = run("artistic.smudgeStick", json!({"intensity": 0}), &src, w, h);
+    let dark = Vec::from_iter((0..w * h).filter(|k| out[k * 4 + 3] > 0 && out[k * 4] < 120).map(|k| (k % w, k / w)));
+    assert_eq!(dark, []);
 }
 
 /// Without an intensity, Smudge Stick reads no farther than it says in pixels of any size, upright or
