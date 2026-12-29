@@ -5745,20 +5745,33 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
 
     /// How much farther than the other object copies of `a` and copies of `b` paint on any side, when the
     /// steps between the two are such copies. The size and the weight of the steps between two objects of
-    /// type change evenly, and only their type paths have the strokes of the nearer one. So does the size of
-    /// the steps between two instances, which show the symbol of the nearer one.
+    /// type change evenly, and their type paths keep the strokes of the nearer key. Between symbol
+    /// instances, the size changes evenly and the steps show the symbol of the nearer key.
     fn copied(&self, a: &Arc<Node>, b: &Arc<Node>) -> (f64, f64) {
-        let (ra, rb) = ((self.inner)(a), (self.inner)(b));
-        if ra.max(rb) <= 0.0 {
-            return (0.0, 0.0);
-        }
         match (&a.kind, &b.kind) {
             (NodeKind::Text(x), NodeKind::Text(y)) => {
+                let (ra, rb) = ((self.inner)(a), (self.inner)(b));
+                if ra.max(rb) <= 0.0 {
+                    return (0.0, 0.0);
+                }
                 let path = |n: &Node, t: &TextObject| if n.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
                 return ((path(a, x) - rb).max(0.0), (path(b, y) - ra).max(0.0));
             }
             (NodeKind::SymbolInstance { symbol: x, .. }, NodeKind::SymbolInstance { symbol: y, .. }) if x == y => return (0.0, 0.0),
             _ => {}
+        }
+
+        // Self::stacks counts the interpolated strokes. Measure the copied contents here,
+        // or the whole object when the step keeps the nearer key's appearance.
+        let has_items_or_effects = |n: &Node| !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
+        let contents = (!copies_blend_paint(a, b) && (has_items_or_effects(a) || has_items_or_effects(b))).then(|| {
+            let without_appearance = |n: &Arc<Node>| Arc::new(Node { appearance: Appearance::default().into(), ..(**n).clone() });
+            (without_appearance(a), without_appearance(b))
+        });
+        let (a, b) = contents.as_ref().map_or((a, b), |(a, b)| (a, b));
+        let (ra, rb) = ((self.inner)(a), (self.inner)(b));
+        if ra.max(rb) <= 0.0 {
+            return (0.0, 0.0);
         }
         let estimated = holds_blend(a) || holds_blend(b);
         let margins = |n: &Arc<Node>, reach: f64| if estimated { [reach; 4] } else { side_margins(n, reach, self.measure) };
@@ -5876,14 +5889,22 @@ pub(crate) fn uneven_reach(
         }
         let (rail, steps) = drawn.get_or_init(|| {
             let rail = Rail::new(keys, spec);
-            // Counting Smooth Color steps measures the keys' visual boxes.
-            let steps = (!keys.iter().any(|key| holds_blend(key))).then(|| StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ()).0);
+            // Counting Smooth Color steps measures the keys' visual boxes, and the steps of a blend depend on
+            // those of the blends in its keys. Only a pair that Specified Distance gives no steps is known
+            // without them.
+            let steps: Vec<Option<usize>> = if !keys.iter().any(|key| holds_blend(key)) {
+                StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ()).0.into_iter().map(Some).collect()
+            } else if matches!(spec.spacing, BlendSpacing::Distance(_)) {
+                requested_steps(keys, spec, rail.as_ref(), None).into_iter().map(|steps| (steps == 0).then_some(0)).collect()
+            } else {
+                Vec::new()
+            };
             (rail, steps)
         });
         if rail.as_ref().is_some_and(|rail| rail.moves_steps(a, i)) {
             continue;
         }
-        let steps = steps.as_ref().map(|steps| steps.get(i).copied().unwrap_or(0));
+        let steps = steps.get(i).copied().flatten();
         reach = craft_geom::union_opt(reach, uneven_pair_reach((*first, *second), excess, spec, rail.is_some(), steps));
     }
     reach
@@ -21168,6 +21189,17 @@ mod tests {
         let near = BlendSpec { spacing: BlendSpacing::Distance(1000.0), ..Default::default() };
         let [bounds, _, keys] = blend_boxes(&plain(0.0), &stroked(20.0), near);
         assert_boxes_match(bounds, keys, "no steps");
+        // A blend among the keys does not change that.
+        let far = blend_of(filled_square(200.0, 0.0, 10.0), filled_square(220.0, 0.0, 10.0), BlendSpacing::Steps(1));
+        let keys: Vec<Arc<Node>> = [plain(0.0), stroked(20.0), far].map(Arc::new).into();
+        let room = |distance: f64| {
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(distance), ..Default::default() };
+            let painted: Vec<Option<Rect>> = keys.iter().map(|key| key.visual_bounds()).collect();
+            let measure = |n: &Node, visual: bool| if visual { n.visual_bounds() } else { n.geometric_bounds() };
+            uneven_reach((&keys, &spec), &painted, None, &measure)
+        };
+        assert!(room(10.0).is_some(), "the steps get room");
+        assert_eq!(room(1000.0), None);
         // Along axes at 45 degrees to the squares, their miters reach farther.
         let mut mitered = filled_square(20.0, 0.0, 10.0);
         mitered.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0).into();
@@ -21256,7 +21288,8 @@ mod tests {
     #[test]
     fn a_blends_box_holds_the_strokes_in_the_nearer_instances_symbol() {
         let mut d = crate::Document::new(100.0, 100.0);
-        for (name, art) in [("plain", filled_square(0.0, 0.0, 10.0)), ("stroked", round_square(0.0, 40.0))] {
+        for (name, art) in [("plain", filled_square(0.0, 0.0, 10.0)), ("stroked", round_square(0.0, 40.0)), ("other", filled_square(0.0, 0.0, 10.0))]
+        {
             d.symbols.push(crate::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
         }
         let instance = |name: &str, x: f64| Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, 0.0)) });
@@ -21271,6 +21304,16 @@ mod tests {
         for step in &steps {
             assert!(bounds(&blend).inflate(1e-6, 1e-6).contains_rect(bounds(step)), "{:?} holds {:?}", bounds(&blend), bounds(step));
         }
+
+        let stroked_instance = |name: &str, x: f64, width: f64| {
+            let mut n = instance(name, x);
+            n.appearance = Appearance { items: vec![round_stroke(Paint::solid(Color::BLACK), width, None)], ..Appearance::default() }.into();
+            n
+        };
+        let (a, b) = (stroked_instance("plain", 0.0, 8.0), stroked_instance("other", 20.0, 40.0));
+        let keys = bounds(&a).union(bounds(&b));
+        let blend = blend_of(a, b, BlendSpacing::Steps(4));
+        assert_boxes_match(bounds(&blend), keys, "strokes on the instances");
     }
 
     /// Halfway between type with a wide inside character stroke and type with a thin centered one, a step
