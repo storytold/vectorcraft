@@ -32,6 +32,12 @@ fn key(s: &mut Session, k: ToolKey) {
     s.tool_key(k, Mods::default(), ViewInfo::default()).unwrap();
 }
 
+/// Presses Escape: the tools that it asks the interface to switch to.
+fn escape(s: &mut Session) -> Vec<String> {
+    let requests = s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap();
+    requests.into_iter().filter_map(|r| if let UiRequest::SwitchTool(tool) = r { Some(tool) } else { None }).collect()
+}
+
 /// The text objects in the document: (id, kind is point type, plain text).
 fn texts(s: &Session) -> Vec<(NodeId, bool, String)> {
     let mut v = vec![];
@@ -235,8 +241,7 @@ fn escape_after_a_sample_goes_back_to_the_tool_the_edit_began_with() {
             s.select_tool("type", v).unwrap();
             assert!(s.tool_wants_text(), "{goes_to}: the edit goes on");
         }
-        key(&mut s, ToolKey::Escape);
-        assert_eq!(s.tool_id(), goes_to);
+        assert_eq!(escape(&mut s), [goes_to]);
     }
 }
 
@@ -268,11 +273,10 @@ fn a_failed_batch_that_ended_the_edit_of_new_type_leaves_the_type_new() {
             s.execute("select.all", &json!({})).unwrap();
             key(&mut s, ToolKey::Backspace);
         }
-        key(&mut s, ToolKey::Escape);
+        assert_eq!(escape(&mut s), ["directSelection"]);
         assert_eq!(texts(&s).len(), usize::from(!emptied));
         assert_eq!(undo_labels(&s) == steps, emptied);
         assert_eq!(s.doc().unwrap().selection.objects, [rect], "emptied: {emptied}");
-        assert_eq!(s.tool_id(), "directSelection");
     }
 }
 
