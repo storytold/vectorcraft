@@ -1099,26 +1099,32 @@ impl<'a> Writer<'a> {
 }
 
 /// What `n`, a piece that a Warp effect or the drawing of a distorted image cut from an image, shows:
-/// itself, or what its clip group clips. `None` for other objects.
+/// itself, or the lowest object its clip group clips, below or above the clipping path. A piece with
+/// more art over that object is still a piece: it can knock out its whole outline, which the core cannot
+/// carry. `None` for other objects and for a clip group that clips nothing.
 fn piece_art(n: &Node) -> Option<&Node> {
     if !n.extras().warp_piece {
         return None;
     }
     match &n.kind {
         NodeKind::Image(_) => Some(n),
-        NodeKind::Group { children, clip: true } => children.get(1).map(|c| &**c),
+        NodeKind::Group { children, clip: true } => {
+            let (_, mut clipped) = vectorcraft_doc::split_clipping_path(children)?;
+            clipped.next().map(|c| &**c)
+        }
         _ => None,
     }
 }
 
 /// Whether `n` is the art that draws a distorted image ([`vectorcraft_doc::image_quad::distorted_art`]),
 /// into which Expand cuts one under an effect: pieces of the image that a path with its four corners
-/// clips, in a group of its own or not.
+/// clips from below or above them, in a group of its own or not.
 fn is_cut_image(n: &Node) -> bool {
     let NodeKind::Group { children, clip } = &n.kind else { return false };
     match (&children[..], clip) {
         ([only], false) => is_cut_image(only),
-        ([edge, mesh], true) => {
+        ([below, above], true) => {
+            let (edge, mesh) = if n.clipping_path_index() == Some(1) { (above, below) } else { (below, above) };
             let corners = edge.path_data().is_some_and(|p| matches!(&p.subpaths[..], [sub] if sub.closed && sub.anchors.len() == 4));
             let NodeKind::Group { children: pieces, clip: false } = &mesh.kind else { return false };
             corners && !pieces.is_empty() && pieces.iter().all(|c| c.warp_piece_image().is_some())
