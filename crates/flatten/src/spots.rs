@@ -661,7 +661,8 @@ impl Spots {
         let image = blob.separated()?;
         let cms = cms::active();
         let icc = blob.cmyk_icc_profile();
-        // Keep the tag only when every added ink has an equivalent in the source space.
+        // The process plates keep their amounts and their profile, so the added inks go into that space.
+        // Without a profile that can be used, the amounts are in the working space.
         let in_source_space = icc.as_ref().and_then(|icc| {
             let working_space = cms.has_cmyk_icc(icc);
             let embedded = std::cell::LazyCell::new(|| cms.with_cmyk_icc(icc).ok());
@@ -670,10 +671,15 @@ impl Spots {
                 .filter(|p| !own(&p.name) && p.data.iter().any(|&v| v != 0))
                 .map(|p| {
                     let swatch = d.swatch(&p.name).and_then(|w| Some(d.linked_color(w.paint.color()?, w.spot)));
-                    let amounts = match swatch {
-                        Some(_) if working_space => d.plate_equivalent(p, &cms),
-                        Some(color) => cms.inks_in(embedded.as_ref()?, &color, cms.settings().intent),
-                        None => image.psd_equivalent(&p.name)?,
+                    let recorded = image.psd_equivalent(&p.name).filter(|_| swatch.is_none());
+                    let amounts = match recorded {
+                        Some(amounts) => amounts,
+                        None if working_space => d.plate_equivalent(p, &cms),
+                        None => {
+                            let [c, m, y, k] = p.cmyk;
+                            let color = swatch.unwrap_or(Color::cmyk(c, m, y, k));
+                            cms.inks_in(embedded.as_ref()?, &color, cms.settings().intent)
+                        }
                     };
                     Some((p.name.as_str(), amounts))
                 })
