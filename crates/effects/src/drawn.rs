@@ -25,9 +25,10 @@ pub type BrushArt<'a> = &'a mut dyn FnMut(Option<&BezPath>, &StrokeLayer, &mut u
 
 /// Does `n` draw anything in `doc`? Hidden art, guides, fills and strokes without a paint, gradients
 /// with only clear stops and brushes that place no art don't, and nor do containers, symbols and
-/// live objects that hold only such art. `n` itself counts as visible. Art at 0% opacity counts only
-/// when `clear_counts`, for a file that holds it with its opacity. The objects looked at come off
-/// `left`, which starts at [`MAX_LOOKED_AT`] and which the calls of one export share.
+/// live objects that hold only such art. Crop Marks draw around an object or a type path that has no
+/// paint. `n` itself counts as visible. Art at 0% opacity counts only when `clear_counts`, for a file
+/// that holds it with its opacity. The objects looked at come off `left`, which starts at
+/// [`MAX_LOOKED_AT`] and which the calls of one export share.
 pub fn art_draws(doc: &Document, n: &Node, clear_counts: bool, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
     without_lobe_fallback(|| Drawn::new(doc, clear_counts, left, brush_art).node(n, true))
 }
@@ -104,6 +105,10 @@ impl<'a> Drawn<'a> {
         if !self.take(1) || crate::raster_effects_draw(self.doc, n, false, self.left, &mut |_, _, _| None) {
             return true;
         }
+        // Finding what the marks go around measures the whole object.
+        if crate::has_crop_marks(n) && (!self.take(n.count_with_masks()) || crate::marks::has_marked_bounds(self.doc, n)) {
+            return true;
+        }
         // A group's or layer's own fills and strokes paint the shapes of its members, unpainted ones too.
         if crate::group::has_own_paint(n)
             && n.children().into_iter().flatten().any(|c| c.visible)
@@ -128,7 +133,11 @@ impl<'a> Drawn<'a> {
             NodeKind::Compound { children, .. } => {
                 children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty())) && n.appearance.items.iter().any(|i| self.item(n, i))
             }
-            NodeKind::Text(_) => crate::outline_text_with_graphics(self.doc, n).is_some_and(|o| self.node(&o, true)),
+            NodeKind::Text(_) => {
+                // The type path can draw where the outlines leave it out, such as one that only Crop Marks draw.
+                n.type_path_shape().is_some_and(|frame| self.node(&frame, true))
+                    || crate::outline_text_with_graphics(self.doc, n).is_some_and(|o| self.node(&o, true))
+            }
             NodeKind::Image(_) => true,
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;

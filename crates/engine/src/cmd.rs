@@ -100,7 +100,7 @@ pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
-pub(crate) use path::{check_handle_move, forget_lost_points};
+pub(crate) use path::{check_handle_move, forget_lost_points, repeat_neighbors};
 pub(crate) mod pathops;
 pub(crate) mod patterncmds;
 pub mod patternlib;
@@ -764,10 +764,27 @@ pub(crate) fn point_indices(v: &Value) -> Option<Vec<usize>> {
     v.as_array()?.iter().map(|i| usize::try_from(i.as_u64()?).ok()).collect()
 }
 
+/// The `[x, y]` that `p` gives for `key`: `None` when it is missing or not a list of exactly two
+/// numbers. While a saved step plays, numbers after the first two are left out, as when the step was
+/// recorded.
 pub(crate) fn point_param(p: &Value, key: &str) -> Option<Point> {
-    let a = p.get(key)?.as_array()?;
-    Some(Point::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+    match p.get(key)?.as_array()?.as_slice() {
+        [x, y] => Some(Point::new(x.as_f64()?, y.as_f64()?)),
+        [x, y, ..] if is_reading_saved_step() => Some(Point::new(x.as_f64()?, y.as_f64()?)),
+        _ => None,
+    }
 }
+
+/// The `[x, y]` that `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null
+/// included, is an error: "`{key}` must be [x, y]". While a saved step plays, such a value reads as
+/// an omitted one, as when the step was recorded.
+pub(crate) fn optional_point(p: &Value, key: &str, cmd: &str) -> Result<Option<Point>> {
+    match point_param(p, key) {
+        None if given(p, key).is_some() && !is_reading_saved_step() => Err(bad(cmd, format!("`{key}` must be [x, y]"))),
+        point => Ok(point),
+    }
+}
+
 /// `[a, b, c, d, e, f]` affine coefficients.
 pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
     let a = p.get(key)?.as_array()?;
@@ -961,6 +978,7 @@ pub(crate) use docinfo::path_metrics_measured;
 /// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
+pub use edit::check_paste;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
