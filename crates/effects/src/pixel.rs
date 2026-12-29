@@ -766,7 +766,6 @@ impl PixelFx {
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { width, pressure, .. } => brushstrokes::sumi_carry(width, pressure),
-            PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             // Without depth there are neither cracks nor relief.
             PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
             PixelFx::AccentedEdges { .. }
@@ -774,6 +773,7 @@ impl PixelFx {
             | PixelFx::ColoredPencil { .. }
             | PixelFx::Crosshatch { .. }
             | PixelFx::NeonGlow { .. }
+            | PixelFx::PlasticWrap { .. }
             | PixelFx::PosterEdges { .. }
             | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
@@ -844,14 +844,13 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => Some(pixelate::crystallize_reach(cell)),
             PixelFx::StainedGlass { cell, .. } => Some(texture::glass_reach(cell)),
             PixelFx::ColoredPencil { width, .. } => Some(drawn::colored_pencil_reach(width)),
+            PixelFx::PlasticWrap { smoothness, .. } => Some(drawn::plastic_wrap_reach(smoothness)),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } => Some(0.0),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
             PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             // Cutout's pieces and the tones Fresco and Watercolor spread come from the whole object.
-            // The Sketch filters but Stamp measure where the object ends, and Plastic Wrap how far
-            // from every edge a pixel lies.
+            // The Sketch filters but Stamp measure where the object ends.
             PixelFx::Cutout { .. }
-            | PixelFx::PlasticWrap { .. }
             | PixelFx::Fresco { .. }
             | PixelFx::Watercolor { .. }
             | PixelFx::BasRelief { .. }
@@ -906,8 +905,8 @@ impl PixelFx {
             PixelFx::NeonGlow { size, .. } => drawn::neon_glow_steps(size).to_vec(),
             PixelFx::PosterEdges { .. } => drawn::poster_edges_steps().to_vec(),
             PixelFx::ColoredPencil { width, .. } => drawn::colored_pencil_steps(width).to_vec(),
-            PixelFx::RoughPastels { length, .. } => drawn::rough_pastels_steps(length).to_vec(),
-            PixelFx::Underpainting { brush_size, .. } => drawn::underpainting_steps(brush_size).to_vec(),
+            PixelFx::PlasticWrap { smoothness, .. } => drawn::plastic_wrap_steps(smoothness).to_vec(),
+            PixelFx::Underpainting { .. } => drawn::underpainting_steps().to_vec(),
             PixelFx::Pointillize { .. } | PixelFx::Crystallize { .. } | PixelFx::StainedGlass { .. } => vec![pixelate::CELL_SOFT],
             _ => vec![],
         }

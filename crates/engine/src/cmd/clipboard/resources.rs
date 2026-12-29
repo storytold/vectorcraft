@@ -2054,11 +2054,19 @@ impl Imported {
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
-    /// `src` keeps the name.
+    /// `src` keeps the name. Nodes that share too large an opacity mask keep the stored names too
+    /// ([`Self::check_mask_copies`]): finding the fonts copies the mask of each node.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
+        let shared_mask_objects = crate::cmd::object::shared_mask_objects(&nodes);
+        let clip = Self { shared_mask_objects, ..Self::gather_resources(src, nodes) };
+        if clip.check_mask_copies(1).is_err() { clip } else { Session::resolve_clipboard_fonts(src, clip) }
+    }
+
+    /// `nodes` and the resources they use, with their font names as stored in `src`.
+    pub(super) fn gather_resources(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
+        Self::with_used(src, &used, &library, nodes)
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named

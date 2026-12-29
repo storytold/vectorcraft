@@ -126,15 +126,71 @@ pub fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
     Some(out)
 }
 
+/// The string `p` gives for `key` without the white space around it, or `None` when `p` leaves it
+/// out or gives nothing else. A value that is not a string is the error of [`text_param`].
+pub fn trimmed_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    Ok(text_param(p, key, cmd)?.map(str::trim).filter(|v| !v.is_empty()))
+}
+
+/// Reads the list `p` gives for `key`. An omitted key or a null in a saved step gives `None`.
+/// Any other value gives the error "`{key}` must be a list".
+pub fn list_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a [Value]>> {
+    match given(p, key) {
+        None => Ok(None),
+        Some(Value::Array(v)) => Ok(Some(v)),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be a list"))),
+    }
+}
+
+/// The strings `p` lists for `key`, as [`list_param`] reads the list. An entry that is not a string
+/// is an error: "`{key}` must contain only strings".
+pub fn texts_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<Vec<&'a str>>> {
+    let entry = |v: &'a Value| v.as_str().ok_or_else(|| bad(cmd, format!("`{key}` must contain only strings")));
+    list_param(p, key, cmd)?.map(|list| list.iter().map(entry).collect()).transpose()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{at_least, reading_saved_step};
+    use serde_json::json;
+
+    use super::*;
+
+    const C: &str = "test.command";
+
+    fn message<T: std::fmt::Debug>(r: Result<T>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_trimmed_text_is_none_only_when_left_out_or_blank() {
+        let p = json!({"name": "  Ink ", "blank": "  ", "none": null, "count": 5});
+        assert_eq!(trimmed_param(&p, "name", C).unwrap(), Some("Ink"));
+        assert_eq!(trimmed_param(&p, "blank", C).unwrap(), None);
+        assert_eq!(trimmed_param(&p, "missing", C).unwrap(), None);
+        for key in ["none", "count"] {
+            assert!(message(trimmed_param(&p, key, C)).contains(&format!("`{key}`")), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_another_type_is_refused() {
+        let p = json!({"names": ["A", "B"], "empty": [], "mixed": ["A", 5], "one": "A", "none": null});
+        assert_eq!(texts_param(&p, "names", C).unwrap(), Some(vec!["A", "B"]));
+        assert_eq!(texts_param(&p, "empty", C).unwrap(), Some(vec![]));
+        assert_eq!(texts_param(&p, "missing", C).unwrap(), None);
+        for key in ["mixed", "one", "none"] {
+            assert!(message(texts_param(&p, key, C)).contains(&format!("`{key}`")), "{key}");
+        }
+        assert_eq!(list_param(&p, "mixed", C).unwrap().map(<[Value]>::len), Some(2));
+        // A saved step was recorded when a null read as an omitted value.
+        assert_eq!(reading_saved_step(true, || texts_param(&p, "none", C)).unwrap(), None);
+    }
 
     #[test]
     fn a_saved_step_uses_the_lower_limit_and_refuses_nan() {
         reading_saved_step(true, || {
-            assert!(at_least(f64::NAN, "offset", 0.0, "test").is_err());
-            assert_eq!(at_least(-1.0, "offset", 0.0, "test").unwrap(), 0.0);
+            assert!(at_least(f64::NAN, "offset", 0.0, C).is_err());
+            assert_eq!(at_least(-1.0, "offset", 0.0, C).unwrap(), 0.0);
         });
     }
 }
