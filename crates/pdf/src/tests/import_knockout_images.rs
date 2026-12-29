@@ -253,8 +253,9 @@ fn a_soft_masked_image_alone_in_a_masked_form_hides_the_art_of_the_knockout_grou
     }
 }
 
-/// The two masks stay apart outside a knockout group, where the green shows through both, when the form holds
-/// another object, and when the mask of the image is a shape, which leaves the green where it is clear.
+/// The two masks stay apart outside a knockout group, where the green shows through both, and when the mask of
+/// the image is a shape, which leaves the green where it is clear. Beside another object in the form they are
+/// one mask, so that the image hides the green in all of its rectangle.
 #[test]
 fn a_masked_form_keeps_its_mask_apart_from_one_that_its_image_needs() {
     let image = drawn("", "I");
@@ -267,10 +268,10 @@ fn a_masked_form_keeps_its_mask_apart_from_one_that_its_image_needs() {
         let d = import(&page_with_masked_form(pixels, Clear::Soft, true, &format!("{image} 0 g 60 40 10 20 re f"))).unwrap();
         let drawn_two = render_artboard(&d);
         // Black at 50% on the yellow.
-        for (at, want) in [(5, GREEN), (40, [255, 255, 128]), (65, [128, 128, 0]), (80, GREEN)] {
+        for (at, want) in [(5, GREEN), (20, YELLOW), (40, [255, 255, 128]), (65, [128, 128, 0]), (80, GREEN)] {
             assert_rgb(&drawn_two, at, 50, want, 5);
         }
-        assert_eq!(masks_in_one(&d), 0, "{}", pixels.space);
+        assert_eq!(masks_in_one(&d), 1, "{}", pixels.space);
 
         let d = import(&page_with_masked_form(pixels, Clear::Soft, true, &drawn("/S gs", "I"))).unwrap();
         assert_colors(&d, GREEN, [255, 255, 128], pixels.space);
@@ -303,6 +304,55 @@ fn a_half_clear_soft_mask_that_is_a_shape_shows_half_of_the_art_of_a_knockout_gr
         for clip in ["", CUT] {
             let d = import(&page(pixels, Clear::Half, true, &drawn(&format!("{clip} /S gs"), "I"))).unwrap();
             assert_colors(&d, half, WHITE, &format!("{} {clip}", pixels.space));
+        }
+    }
+}
+
+/// A black image whose soft mask is a shape at 50% over a white square at 50%, both in a knockout group with
+/// the blend mode Difference in another one. The mode is on what the two make together, a gray at 75%, so
+/// the gray page below it is darker (ISO 32000-1, 11.4.6). On each of them alone it would leave the page as
+/// it is. Over other art of the outer group they are elements of it, which hide that art, with a warning.
+#[test]
+fn a_blend_mode_on_a_knockout_group_is_on_the_mix_that_a_mask_as_shape_makes() {
+    let x = first_extra(1);
+    let form = |entries: &str, resources: &str, content: &str| {
+        let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true";
+        stream(&format!("{dict} {entries} >> /Resources << {resources} >>"), content)
+    };
+    let pixel = |entries: &str, sample: &str| {
+        let size = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode";
+        stream(&format!("{size} {entries}"), sample)
+    };
+    let inner_resources = format!("/XObject << /I {} 0 R >> /ExtGState << {STATES} /M << /BM /Multiply >> >>", x + 2);
+    let square = "1 g 10 40 80 20 re f";
+    for (other, held) in [
+        ("0 g 90 90 5 5 re f", vec![2, 2]),
+        // The black rectangle meets the inner group only outside the outer group's clip.
+        ("20 35 70 30 re W n 0 g 10 40 8 20 re f", vec![2, 2]),
+        ("0 0.5 0 rg 0 0 100 100 re f", vec![3]),
+    ] {
+        // Multiply keeps the image black and gives the clip group a blend mode of its own.
+        let clipped = (held.len() == 2).then_some(("/I true", "15 35 30 30 re W n 25 42 15 16 re W n /M gs /S gs"));
+        for (isolated, image_state) in [("", "/S gs"), ("/I true", "/S gs")].into_iter().chain(clipped) {
+            let extra = [
+                form("", &format!("/XObject << /F {} 0 R >> /ExtGState << /D << /BM /Difference >> >>", x + 1), &format!("{other} /D gs /F Do")),
+                form(isolated, &inner_resources, &format!("q /H gs {square} Q {}", drawn(image_state, "I"))),
+                pixel(&format!("/SMask {} 0 R", x + 3), "00>"),
+                pixel("", "80>"),
+            ];
+            let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+            let resources = format!("/XObject << /X0 {x} 0 R >>");
+            let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "0.5 g 0 0 100 100 re f /X0 Do") };
+            let report = import_with_report(&pdf_with(&[page], &extra, None), &ImportOptions::default()).unwrap();
+            let apart = report.warnings.iter().any(|w| w == crate::import::GROUP_BLENDS_APART);
+            assert_eq!(apart, held.len() == 1, "{other} {isolated} {image_state}: {:?}", report.warnings);
+            let d = report.document;
+            let mut groups = vec![];
+            d.walk(|n| groups.extend(n.children().filter(|_| n.knockout == Knockout::On).map(Vec::len)));
+            assert_eq!(groups, held, "{other} {isolated} {image_state}");
+            if held.len() == 2 {
+                assert_rgb(&render_artboard(&d), 30, 50, [64; 3], 5);
+            }
         }
     }
 }
