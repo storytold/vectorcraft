@@ -2054,6 +2054,31 @@ fn releasing_a_nested_group_keeps_the_wrap_of_type_in_a_clipping_path() {
     }
 }
 
+/// In a sublayer that is a clipping path, Release to Layers of a group with text wrap options above area type
+/// gives each member the options. That is refused with Invert Wrap and with a negative offset, where separate
+/// shapes leave the type other room than the shape of the whole group.
+#[test]
+fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() {
+    for (offset, invert, taken) in [(0.0, false, true), (3.0, false, true), (0.0, true, false), (-3.0, false, false)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let mask = area_type(&mut s);
+        let members = [rect(&mut s, 20.0), rect(&mut s, 60.0)];
+        let group = grouped(&mut s, &members, false);
+        s.edit("t", |d, _| {
+            d.node_mut(group).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset, invert });
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+        rect(&mut s, 5.0);
+        clip_layer(&mut s, layer, sub);
+        assert_eq!(children(&s, sub), [mask, group]);
+        assert_released(&mut s, group, taken, &format!("offset {offset} invert {invert}"));
+    }
+}
+
 /// Release to Layers of a layer that clips by area type is refused when an object with text wrap options is
 /// above that type and would go below it. Type that the layer clips can wrap in another way.
 #[test]
@@ -2104,7 +2129,8 @@ fn building_layers_does_not_copy_a_frame_that_continues_a_numbered_list_in_a_cli
     let mut s = session();
     let layer = s.doc().unwrap().doc.layers[0].id;
     let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
-    let a = id(&run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": ["One"; 12].join("\n"), "area": {"width": 150, "height": 60}})));
+    let lines = ["One"; 12].join("\n");
+    let a = id(&run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": lines, "area": {"width": 150, "height": 60}})));
     let b = id(&run(&mut s, "shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 250})));
     run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
     run(&mut s, "text.thread.create", json!({}));
