@@ -358,6 +358,22 @@ fn a_gradient_between_two_spot_inks_gives_stops_for_the_overprint() {
     assert!(css.matches("%").count() > 2, "{css}");
 }
 
+/// The inks of two process colors mix in a CMYK document, which CSS follows with stops of its own.
+#[test]
+fn a_gradient_in_a_cmyk_document_gives_stops_for_its_inks() {
+    for (mode, more) in [(vectorcraft_doc::ColorMode::Cmyk, true), (vectorcraft_doc::ColorMode::Rgb, false)] {
+        let mut d = doc();
+        d.color_mode = mode;
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.7, 1.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.8, 0.0, 0.9, 0.2))];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = add(&mut d, n);
+        let r = one(&d, id, &CssOptions::default());
+        let css = prop(&r, "background-image").unwrap();
+        assert_eq!(css.matches("%").count() > 2, more, "{mode:?}: {css}");
+    }
+}
+
 /// Close ink stops keep distinct CSS percentages for linear, radial and conic gradients.
 #[test]
 fn very_close_spot_ink_stops_keep_distinct_css_percentages() {

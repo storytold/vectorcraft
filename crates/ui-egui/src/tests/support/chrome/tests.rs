@@ -189,10 +189,12 @@ fn status_shown(mut app: crate::VectorcraftApp) -> Shown {
     Shown::new(app, egui::vec2(1200.0, 300.0), status_bar_and_readouts)
 }
 
-/// An English test document with a status message, its status bar shown in a window 1400 points wide.
+/// An English test document with a status message, its status bar shown with its render times in a window 1400 points
+/// wide.
 fn status_readout_app() -> Shown {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_status_bar_timings = true;
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     app.ui.status = "Saved recovery data for Untitled-1".to_owned();
     let mut bar = status_shown(app);

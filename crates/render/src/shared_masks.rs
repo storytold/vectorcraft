@@ -144,8 +144,14 @@ impl Renderer {
         shared
     }
 
-    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
+    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`. It is dimmed
+    /// when the clipping path is art around the isolated object.
     pub(crate) fn draw_clip_part(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
+        self.dimmed_around(ctx, f, part, &mut |r, c, fr| r.draw_clip_part_now(c, fr, part, shared, source));
+    }
+
+    /// [`Self::draw_clip_part`] past isolation mode's dimming.
+    fn draw_clip_part_now(&mut self, ctx: &mut RenderContext, f: &Frame, part: &Arc<Node>, shared: &mut SharedMasks, source: Option<&Node>) {
         std::mem::swap(&mut self.shared_masks, shared);
         if let Some(source) = source.filter(|_| crate::fx::draws_type_rows(part)) {
             let art = crate::frame::SourceArt::new(source);
