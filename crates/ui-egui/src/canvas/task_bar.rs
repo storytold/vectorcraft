@@ -1187,7 +1187,7 @@ mod tests {
         let bounds = |points: Vec<Point>| {
             let mut points = points.into_iter();
             let first = points.next().unwrap();
-            points.fold(Rect::from_points(first, first), Rect::union_pt)
+            points.fold(Rect::from_points(first, first), |bounds, point| bounds.union_pt(point))
         };
         for (end, points) in [(3, selected), (4, vec![top, bottom])] {
             let flat = bounds(points.iter().map(|point| xf * *point).collect());
