@@ -322,6 +322,8 @@ pub struct RegionFill {
     /// Whether the art of the region shows transparency or blending, or loses a spot ink. The region
     /// of opaque art that keeps its look does not.
     pub(super) changes: bool,
+    /// The inks of the piece of a gradient mesh that shows in it ([`FillLayer::mesh_inks`]).
+    pub(super) mesh_inks: Option<Arc<vectorcraft_doc::MeshInks>>,
 }
 
 /// A rendered image of complex regions, clipped to them or not.
@@ -2925,7 +2927,7 @@ fn region_fill(elems: &[Elem], sources: &[usize], spots: Option<&SpotInks>, o: &
 fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spots: Option<&SpotInks>, o: &FlattenOptions, cmyk: bool) -> Filled {
     let px = got.px;
     let rgb = [px[0], px[1], px[2]];
-    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false, changes: false };
+    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false, changes: false, mesh_inks: None };
     let used = spots.and_then(|spots| Some((spots, RegionSpots::of(elems, c.sources)?)));
     let printed = used.as_ref().filter(|(_, used)| used.by_plate).map(|(_, used)| Printed::of(c, elems, used, o, cmyk));
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
@@ -2938,12 +2940,20 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
                 near(&f.solid_process(cmyk), &p.process) && p.spots.iter().all(|&(ink, amount)| near(&[f.solid_tint(ink)], &[amount]))
             })
     };
+    // A piece of a gradient mesh keeps the inks it mixes where each plate shows that they print. Those
+    // of a placed file have names of its own there, which only paints are linked by afterward.
+    let mesh_inks = c
+        .top
+        .and_then(|f| f.mesh_inks.as_ref())
+        .filter(|_| used.is_some())
+        .map(|inks| printed.is_some() && !used.as_ref().is_some_and(|(spots, _)| inks.links(|name| spots.placed.contains_key(name))));
     if let Some(f) = c.top
         && matches!(f.paint, Paint::Solid { .. })
-        && o.preserve_overprints
+        && mesh_inks.unwrap_or(o.preserve_overprints)
         && same(f)
     {
-        return Filled::Paint(fill(f.paint.clone(), f.overprint));
+        let mesh_inks = f.mesh_inks.clone().filter(|_| mesh_inks.is_some());
+        return Filled::Paint(RegionFill { mesh_inks, ..fill(f.paint.clone(), o.preserve_overprints && f.overprint) });
     }
     let color = got.inks.map_or_else(|| flat_color(rgb, o), |[c, m, y, k]| Color::cmyk(c, m, y, k));
     let process = fill(Paint::solid(color), false);
@@ -3120,7 +3130,7 @@ fn ramp_fill(
     if paint.gradient.is_spread() && !path.bounds().is_some_and(|b| spread_fits(&paint, b)) {
         return Filled::Complex;
     }
-    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false, changes: false };
+    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false, changes: false, mesh_inks: None };
     if mixed { Filled::Mixed(fill) } else { Filled::Paint(fill) }
 }
 
@@ -6621,8 +6631,12 @@ pub fn apply_with_repeat_placement(
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
+            if let Some(inks) = &fill.mesh_inks {
+                // A writer that can't print the inks of the piece warns about them.
+                n.extras_mut().mesh_ink_sources = inks.sources();
+            }
             n.appearance = Appearance {
-                items: vec![AppearanceItem::Fill(FillLayer { overprint: fill.overprint, ..FillLayer::new(fill.paint) })],
+                items: vec![AppearanceItem::Fill(FillLayer { overprint: fill.overprint, mesh_inks: fill.mesh_inks, ..FillLayer::new(fill.paint) })],
                 ..Appearance::default()
             }
             .into();
@@ -10227,7 +10241,15 @@ mod tests {
                     n
                 })
                 .collect();
-            let fill = RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false };
+            let fill = RegionFill {
+                paint: Paint::solid(Color::BLACK),
+                alpha: 1.0,
+                overprint: false,
+                line: 0,
+                wraps: false,
+                changes: false,
+                mesh_inks: None,
+            };
             let regions = vec![(right.clone(), fill)];
             // The pixels from x 48 to 51 in the middle row: the image reaches a pixel past its area.
             let row = |edges: Option<SharedEdges>| -> Vec<[u8; 4]> {

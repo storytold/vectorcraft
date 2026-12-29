@@ -580,8 +580,13 @@ fn effect_image_with_cache(
             return None;
         }
         let image = ink_node(out, &px.finished(&look), stored.png, region, scale)?;
+        if !whole_object {
+            return Some(image);
+        }
         // The object that the image replaces keeps an opacity mask of its own.
-        return Some(if whole_object { nest_masked(out, image) } else { image });
+        let mut image = nest_masked(out, image);
+        vectorcraft_doc::note_recolored_meshes(Some(&*out), whole, &mut image);
+        return Some(image);
     }
     let mut img = render(out, whole.clone(), region, scale, how);
     if effects::render_allowance::refused() {
@@ -602,7 +607,11 @@ fn effect_image_with_cache(
     if let Some((cache, key)) = cache.zip(key) {
         cache.remember(key, &blob, size);
     }
-    Some(effect_node(out, blob, size, region, scale))
+    let mut image = effect_node(out, blob, size, region, scale);
+    if whole_object {
+        vectorcraft_doc::note_recolored_meshes(Some(&*out), whole, &mut image);
+    }
+    Some(image)
 }
 
 /// Limit fast compression to small effect images (`bytes` of pixels), where it shortens the whole
@@ -655,20 +664,17 @@ fn effect_images_in_spots(
     look: &vectorcraft_doc::RasterEffectsSettings,
     ink_amounts: bool,
 ) -> Option<Node> {
-    // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
-    // colors are, so each plate and the process image sample the same art.
-    let fine_images = out.color_mode == ColorMode::Cmyk;
+    // The plates are drawn in RGB: where the process colors are ink amounts, they are drawn as finely
+    // as those are, so each plate and the process image sample the same art.
+    let ink_amounts = ink_amounts || found.fixes_process();
+    let fine_images = out.color_mode == ColorMode::Cmyk || found.fixes_process();
     let how = RenderOptions { anti_alias, fine_images, overprint_preview: found.overprints(), ..Default::default() };
     let raster = |(mut doc, art): (Document, Node)| {
         let img = render(&mut doc, art, region, scale, how.clone());
         (!effects::render_allowance::refused()).then_some(img)
     };
-    let mut plates = vec![];
-    for ink in found.inks() {
-        // A cancelled export drops the result.
-        vectorcraft_doc::cancel::check().ok()?;
-        plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink))?.pixels)));
-    }
+    // A cancelled export drops the result.
+    let plates = found.plates(out, whole, &mut |plate| Some(spots::coverage(&raster(plate)?.pixels)))?;
     let (mut doc, art) = found.process(out, whole);
     let (process, size) = if ink_amounts {
         let px = render_inks(&mut doc, art, region, scale, how.clone())?;
@@ -684,7 +690,12 @@ fn effect_images_in_spots(
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
-    spots::group(out, &process, plates, found.keeps_process(), &place)
+    let mut images = spots::group(out, process, plates, found.keeps_process(), &place)?;
+    // The images have the inks of the mesh pieces, but not those that an effect took from them.
+    if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(out, whole) {
+        images.extras_mut().mesh_ink_sources = Some(lost);
+    }
+    Some(images)
 }
 
 /// The image node of `out` that shows `blob`, `width` × `height` pixels of raster effects over
@@ -919,7 +930,7 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 /// keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
     if !below && let Some(spots) = spots::Spots::of(d, &effect_art(d, n, below, members)) {
-        return spots.images();
+        return spots.images(|| raster_pixels(d, n, below, members));
     }
     let masked = d.color_mode == ColorMode::Cmyk
         && match (!below).then(|| rasterize_effect_size(d, n)).flatten() {
@@ -1042,7 +1053,9 @@ fn rasterize_effect_image(
                 let image =
                     super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", ink_amounts, false, false).ok()?.into_node(d);
                 // The replacement can keep its own opacity mask.
-                nest_masked(d, image)
+                let mut image = nest_masked(d, image);
+                vectorcraft_doc::note_recolored_meshes(Some(&*d), &whole, &mut image);
+                image
             }
         };
         if placement_cost(&image) > room {
@@ -1129,19 +1142,15 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
     }
     let found = spots::Spots::for_plates(d, whole, spot_plates)?;
     // As in `effect_images_in_spots`: the plates sample the art as the process image does.
-    let (fine, overprints) = (d.color_mode == ColorMode::Cmyk, found.overprints());
+    let ink_amounts = ink_amounts || found.fixes_process();
+    let (fine, overprints) = (d.color_mode == ColorMode::Cmyk || found.fixes_process(), found.overprints());
     let raster = |(doc, art): (Document, Node), p: &Value| {
         super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", ink_amounts, fine, overprints).ok()
     };
     // The paper white of a white background goes in the process image.
     let mut clear = p.clone();
     clear["background"] = json!("transparent");
-    let mut plates = vec![];
-    for ink in found.inks() {
-        vectorcraft_doc::cancel::check().ok()?;
-        let (_, _, cover) = raster(found.plate(d, whole, ink), &clear)?.blob.coverage()?;
-        plates.push((ink.to_string(), cover));
-    }
+    let plates = found.plates(d, whole, &mut |plate| raster(plate, &clear)?.blob.coverage().map(|(_, _, cover)| cover))?;
     let process = raster(found.process(d, whole), p)?;
     let pixels = if process.blob.is_cmyk() {
         spots::Process::Inks(InkPixels::read(&process.blob, process.alpha.as_deref())?)
@@ -1154,7 +1163,11 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
         (image.blob, image.alpha) = (blob, None);
         image.into_node(d)
     };
-    spots::group(d, &pixels, plates, found.keeps_process(), &place)
+    let mut images = spots::group(d, pixels, plates, found.keeps_process(), &place)?;
+    if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(d, whole) {
+        images.extras_mut().mesh_ink_sources = Some(lost);
+    }
+    Some(images)
 }
 
 /// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
@@ -1262,6 +1275,11 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
         v.extras_mut().baked_stroke_lobes = false;
     }
     if !v.is_layer() {
+        // The mesh inks that the image is without, for a warning.
+        let lost_inks = image.extras().mesh_ink_sources.clone();
+        if lost_inks.is_some() || v.extras().mesh_ink_sources.is_some() {
+            v.extras_mut().mesh_ink_sources = lost_inks;
+        }
         if let Some(e) = v.extras_if_any() {
             // The new pixels already show a distorted image's distortion and a colorized image's
             // color.
@@ -2485,6 +2503,14 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
     let mut report = FlattenReport::new(Which::All, doc);
     if let Some(set) = print.filter(|set| set.output.mode.separates()) {
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
+        let spots = doc.spot_ink_names();
+        // In a CMYK document without spot inks, the process colors of Registration are its tint already.
+        if !spots.is_empty() || doc.color_mode == ColorMode::Rgb {
+            // The plates separate the display color of a swatch that the job converts to process.
+            let converted = vectorcraft_pdf::spots_printed_as_process(doc, set, None);
+            let process = spots.into_iter().filter(|name| vectorcraft_doc::inks::spot_color(doc, name).is_none() && !converted.contains(name));
+            report.spot_plates.extend(process.chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]));
+        }
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
     let run = || match masked {

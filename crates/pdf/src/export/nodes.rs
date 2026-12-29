@@ -2519,7 +2519,7 @@ impl Exporter<'_> {
                 _ => self.doc.swatch(name).is_some_and(|w| w.spot),
             })
         }) {
-            self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
+            self.warn(crate::print::MESH_INKS_LOST);
         }
     }
 

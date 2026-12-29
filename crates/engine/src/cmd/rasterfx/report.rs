@@ -27,7 +27,9 @@ pub(super) struct FlattenReport {
     pub knocked_out: bool,
     pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
-    /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
+    /// The spot inks that the job prints on plates of their own, and, where the document has spot
+    /// swatches or RGB colors, Registration and the swatches named like a process ink
+    /// ([`super::spots::Spots::for_plates`]).
     pub spot_plates: BTreeSet<String>,
     /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,

@@ -1188,7 +1188,10 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
     let colorize_items = |items: &mut [AppearanceItem]| {
         for item in items {
             match item {
-                AppearanceItem::Fill(fill) => colorize(&mut fill.paint, &mut fill.source_inks),
+                AppearanceItem::Fill(fill) => {
+                    colorize(&mut fill.paint, &mut fill.source_inks);
+                    fill.mesh_inks = None;
+                }
                 AppearanceItem::Stroke(stroke) => {
                     if stroke.visible
                         && !stroke.paint.is_none()
