@@ -2521,7 +2521,8 @@ fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
     masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
     doc.insert(Some(layer), usize::MAX, masked).unwrap();
     doc.insert(Some(layer), usize::MAX, plain).unwrap();
-    let (_, back, _) = saved_as(&doc, AiVersion::default());
+    let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| w == writer::MASK_SWATCH), "no swatch: {warnings:?}");
     let middle = |n: &Node| {
         let Some(Paint::Gradient(g)) = n.appearance.fill().map(|f| &f.paint) else { panic!("a gradient: {n:?}") };
         let stop = g.gradient.stops.iter().find(|s| (s.offset - 0.25).abs() < 0.01).unwrap_or_else(|| panic!("a stop: {:?}", g.gradient.stops));
@@ -2533,6 +2534,33 @@ fn a_midpoint_beside_a_gray_mixes_on_screen_in_an_opacity_mask() {
     let shown = middle(&masked.extras().mask.as_ref().unwrap().art).to_rgb();
     let mix = Color::lerp(&black, &cyan, 0.5).to_rgb();
     assert_eq!([0, 1, 2].map(|i| (shown[i] - mix[i]).abs() < 0.03), [true; 3], "{shown:?}, on screen {mix:?}");
+    // A swatch with the gradient holds the inks. The fill on the page keeps its link to it, and the one in the
+    // mask is written without it, with a warning.
+    let gradient = |n: &Node| n.appearance.fill().unwrap().paint.clone();
+    let paint = gradient(doc.layers[0].children().unwrap().last().unwrap());
+    let linked = |in_mask: bool| {
+        let mut doc = doc.clone();
+        doc.swatches.push(Swatch { name: "Ramp".into(), paint: paint.clone(), global: false, spot: false });
+        let link = |n: &mut Node| {
+            let Paint::Gradient(g) = &mut n.appearance.fill_mut().unwrap().paint else { panic!("a gradient") };
+            g.swatch = Some("Ramp".into());
+        };
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let objects = layer.children_mut().unwrap();
+        if in_mask {
+            let mask = Arc::make_mut(&mut objects[0]).extras_mut().mask.as_mut().unwrap();
+            link(Arc::make_mut(&mut mask.art));
+        } else {
+            link(Arc::make_mut(&mut objects[1]));
+        }
+        let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+        let objects = back.layers[0].children().unwrap();
+        let read = if in_mask { gradient(&objects[0].extras().mask.as_ref().unwrap().art) } else { gradient(&objects[1]) };
+        let Paint::Gradient(g) = read else { panic!("a gradient") };
+        (g.swatch.is_some(), warnings.iter().filter(|w| *w == writer::MASK_SWATCH).count())
+    };
+    assert_eq!(linked(false), (true, 0), "on the page");
+    assert_eq!(linked(true), (false, 1), "in the mask");
 }
 
 /// An opacity mask whose art doesn't all fit within the object limit is left out with its art,

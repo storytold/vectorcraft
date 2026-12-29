@@ -15,7 +15,7 @@ pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod spot;
 pub use spot::SpotMix;
 mod spread;
-pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
+pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded, RunColors};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GradientKind {

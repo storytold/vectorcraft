@@ -19,7 +19,7 @@ use super::texts::TextMark;
 use super::{Charges, MAX_NEST, SAVE_LIMITS, Writer, Xy};
 use crate::ai_ops::{self, average, tile_flip, unit, written_inverts, written_placement};
 use crate::gradient_key::gradient_key;
-use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_runs};
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors, written_runs};
 use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str = "freeform gradients on a large canvas, in art cut to a clipping object and on brushed strokes, those that overprint, those with a see-through point in version 14 files and those past 262,144 mesh patches, gradients along or across brushed strokes or strokes whose pieces are too many or show too many stops, and both kinds on clipping paths with an opacity mask and in pattern tiles, live envelopes and blends are written as their average color in the editing data for other apps";
@@ -31,6 +31,7 @@ pub(in crate::ai_editing) const GRADIENT_HUE: &str = "gradients mixed around the
 pub(in crate::ai_editing) const GRADIENT_MIDPOINTS: &str = "Straight midpoints between a spot color and another ink, and those that would take a gradient past 256 stops, are written as midpoints, which the editing data for other apps mixes along a smooth curve";
 pub(in crate::ai_editing) const CONIC: &str =
     "conic gradients are written as linear gradients along their vector, with the same stops, in the editing data for other apps";
+pub(in crate::ai_editing) const MASK_SWATCH: &str = "gradients between a gray and a CMYK color with a moved midpoint are written without their link to a swatch in opacity masks, where they mix in screen colors, in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_LINKS: &str =
     "gradient stops linked to global process colors are written as their colors in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_MIXES: &str = "gradient stops that mix a spot ink with process inks are written in process colors as they look, without their spot ink, in the editing data for other apps";
@@ -674,16 +675,26 @@ impl Writer<'_> {
             if !g.gradient.method.is_classic() {
                 self.warn_curve(&g.gradient);
             }
-            g.gradient = curve_as_stops(&g.gradient, self.doc, in_mask).into_owned();
+            let written = curve_as_stops(&g.gradient, self.doc, in_mask).into_owned();
+            // The swatch's definition mixes a gray and a CMYK color in inks, as the page does.
+            if in_mask && g.swatch.is_some() && !g.gradient.is_spread() {
+                let on_page = curve_as_stops(&g.gradient, self.doc, false);
+                let named = |ramp: &Gradient| self.gradients.find(ramp, g.swatch.as_deref()).is_some_and(|i| self.gradients.list[i].swatch);
+                if named(&on_page) && !named(&written) {
+                    self.warn(MASK_SWATCH);
+                }
+            }
+            g.gradient = written;
         }
         if g.gradient.is_spread() {
             self.warn(SPREAD);
-            match g.gradient.padded_within(&geom, area, crate::import::MAX_GRADIENT_STOPS) {
+            let colors = written_run_colors(self.doc, in_mask);
+            match g.gradient.padded_in(&geom, area, crate::import::MAX_GRADIENT_STOPS, colors) {
                 Some(padded) => {
                     g.gradient = padded.gradient;
                     geom = padded.geom;
                 }
-                None => g.gradient = g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(),
+                None => g.gradient = g.gradient.unrolled_in(crate::import::MAX_GRADIENT_STOPS, colors).into_owned(),
             }
             g.gradient = written_midpoints(&g.gradient, self.doc, in_mask).into_owned();
         }

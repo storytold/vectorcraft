@@ -705,6 +705,32 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
     }
 }
 
+/// With more Smooth midpoints than are drawn on their curves, a repeating gradient between a gray and a CMYK color
+/// has stops on the curves. In a CMYK document they hold the two colors' inks, as the canvas shows them.
+#[test]
+fn the_repeated_curves_between_a_gray_and_cyan_hold_their_inks() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::gray(1.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 3.0, color) }
+    };
+    let g = Gradient {
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        spread: vectorcraft_color::GradientSpread::Repeat,
+        repeats: 100,
+        ..Gradient::new(GradientKind::Linear, (0..4).map(stop).collect())
+    };
+    let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
+    let inks: Vec<Vec<f32>> = text
+        .split("/C0[")
+        .skip(1)
+        .map(|f| f.split(']').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect())
+        .filter(|v: &Vec<f32>| v.len() == 4)
+        .collect();
+    assert!(inks.iter().filter(|v| v[0] > 0.1 && v[3] > 0.1).count() > 2, "stops between the colors: {inks:?}");
+    let odd: Vec<_> = inks.iter().filter(|v| (v[0] + v[3] - 1.0).abs() > 0.01 || v[1].max(v[2]) > 0.01).collect();
+    assert!(odd.is_empty(), "other inks: {odd:?}");
+}
+
 /// A gradient that repeats so often that its runs have no room for every stop along the curves of
 /// its Smooth midpoints is exported with fewer of them, and says so.
 #[test]
