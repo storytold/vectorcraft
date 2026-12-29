@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
-use kurbo::PathEl;
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
+use kurbo::{ParamCurveArclen, PathEl};
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
@@ -49,9 +49,11 @@ fn no_unit_code(unit: Unit, metric: bool) -> String {
 
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
-/// The warning for a fill whose overlapping subpaths could not be united.
+/// The warning for a fill written with a hatch whose overlaps could not be united.
 pub(crate) const UNRESOLVED_FILLS: &str =
-    "fills too complex to unite are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
+    "fills that could not be united are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
+/// [`UNRESOLVED_FILLS`] for a fill written without a hatch.
+pub(crate) const UNRESOLVED_OUTLINES: &str = "fills that could not be united are written with every outline they are made of";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
@@ -405,6 +407,88 @@ fn closed_fill(bp: &BezPath) -> BezPath {
     }
     close(&mut out, segs, curved);
     out
+}
+
+/// Unites the outlines of a non-zero fill. Returns `None` for a single subpath without overlaps,
+/// and an error if the union fails or cleanup removes the entire outline of a single subpath.
+fn united_fill(bp: &BezPath) -> Option<Result<BezPath, craft_pathops::PathOpsError>> {
+    let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
+    if !several && !turns_twice(bp) {
+        return None;
+    }
+    if !several && !overlaps_itself(bp) {
+        return None;
+    }
+    let united = craft_pathops::try_normalize_in_parts(&PathData::from_bezpath(bp), FillRule::NonZero)
+        .and_then(|path| if !several && path.is_empty() { Err(craft_pathops::PathOpsError::Degenerate) } else { Ok(path.to_bezpath()) });
+    Some(united)
+}
+
+/// Checks whether the closed subpath of `bp` winds around any area more than once.
+/// Returns true if the area calculation fails.
+fn overlaps_itself(bp: &BezPath) -> bool {
+    let closed = closed_fill(bp);
+    let around = closed.control_box().inflate(1.0, 1.0);
+    let frame = around.to_path(0.1);
+    // A frame around the path adds a turn to every area in it. It is empty where the path goes around
+    // once the other way, and filled elsewhere.
+    let once_against = |frame: &BezPath| {
+        let mut framed = closed.clone();
+        framed.extend(frame.iter());
+        non_zero_area(&framed).map(|filled| around.area() - filled)
+    };
+    let areas = (non_zero_area(&closed), once_against(&frame), once_against(&frame.reverse_subpaths()));
+    let (Ok(all), Ok(one_way), Ok(other_way)) = areas else { return true };
+    // Allow a small absolute error and roundoff proportional to the frame's area.
+    let slack = 1e-6 + 1e-14 * around.area();
+    all - one_way - other_way > slack
+}
+
+/// The area that a non-zero fill of `bp` covers.
+fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
+    craft_pathops::try_area(&PathData::from_bezpath(bp), FillRule::NonZero)
+}
+
+/// Keeps subpaths with no area or an area too thin to survive cleanup, using the midpoint of
+/// the first nonzero segment to check whether each lies outside the united outline.
+fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
+    let contours: Vec<_> = outline.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))).map(|c| (c, c.bounding_box())).collect();
+    let winding = |p: Point| {
+        contours.iter().filter(|(_, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).map(|(contour, _)| contour.winding(p)).sum::<i32>()
+    };
+    let mut out = BezPath::new();
+    for sub in subpaths(bp) {
+        let path = sub.open_path();
+        // The area of an open path depends on where the path lies, so a single line is closed here too.
+        let mut closed = path.clone();
+        closed.close_path();
+        let path = if sub.closed { closed.clone() } else { path };
+        let wide = 2.0 * closed.area().abs() >= craft_pathops::DEFAULT_PRECISION * closed.perimeter(1e-3);
+        let thin = || craft_pathops::try_normalize(&PathData::from_bezpath(&closed), FillRule::NonZero).is_ok_and(|area| area.is_empty());
+        if !wide && thin() && path.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| winding(seg.eval(0.5)) == 0) {
+            out.extend(path);
+        }
+    }
+    out
+}
+
+/// Can the one subpath of `bp`, closed, go around a point twice? Its line then turns by two full
+/// turns or more in all, and the polygon of its control points turns at least as much as its line.
+fn turns_twice(bp: &BezPath) -> bool {
+    let mut points: Vec<Point> = vec![];
+    for el in bp.elements() {
+        match *el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => points.push(p),
+            PathEl::QuadTo(a, p) => points.extend([a, p]),
+            PathEl::CurveTo(a, b, p) => points.extend([a, b, p]),
+            PathEl::ClosePath => {}
+        }
+    }
+    points.dedup();
+    let next = points.iter().cycle().skip(1);
+    let edges: Vec<Vec2> = points.iter().zip(next).map(|(a, b)| *b - *a).filter(|e| *e != Vec2::ZERO).collect();
+    let turns = edges.iter().zip(edges.iter().cycle().skip(1)).map(|(a, b)| a.cross(*b).atan2(a.dot(*b)).abs());
+    turns.sum::<f64>() >= 2.0 * std::f64::consts::TAU - 1e-6
 }
 
 /// The most pixels of an image written (it is held decoded, as RGBA and encoded at once).
@@ -1287,17 +1371,26 @@ impl<'a> Scene<'a> {
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
-    /// outlines alone). Laser and cutter software reads the outlines and skips hatches. `clean`: the path has no
-    /// overlaps, so the hatch's even-odd rule reads it as it is.
+    /// outlines alone). Laser and cutter software reads the outlines and skips hatches. The overlaps
+    /// of a non-zero fill are united when possible. If the union fails, writes the original path
+    /// with a warning. `clean` marks paths that already work with the hatch's even-odd rule.
     fn area(&mut self, bp: &BezPath, rule: FillRule, style: &EntityStyle, clean: bool) {
+        let united = if rule == FillRule::NonZero && !clean { united_fill(bp) } else { None };
         if !self.o.version.handles() {
             self.warn(NO_FILLS);
-            self.lines(&closed_fill(bp), style, 0.0, None);
+            if matches!(united, Some(Err(_))) {
+                self.warn(UNRESOLVED_OUTLINES);
+            }
+            match united {
+                Some(Ok(mut outline)) => {
+                    let outside = thin_subpaths(bp, &outline);
+                    outline.extend(outside);
+                    self.lines(&closed_fill(&outline), style, 0.0, None);
+                }
+                _ => self.lines(&closed_fill(bp), style, 0.0, None),
+            }
             return;
         }
-        let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
-        let united = (rule == FillRule::NonZero && several && !clean)
-            .then(|| craft_pathops::try_normalize_in_parts(&PathData::from_bezpath(bp), rule).map(|p| p.to_bezpath()));
         let outline = united.as_ref().and_then(|u| u.as_ref().ok()).unwrap_or(bp);
         // A fill with no loop of three points or more encloses no area: no outline and no hatch.
         let loops: Vec<Vec<Point>> = polygons(outline).into_iter().filter(|p| p.len() >= 3).collect();
@@ -1305,7 +1398,7 @@ impl<'a> Scene<'a> {
             return;
         }
         if matches!(united, Some(Err(_))) {
-            self.warn(UNRESOLVED_FILLS);
+            self.warn(if self.o.include_hatches { UNRESOLVED_FILLS } else { UNRESOLVED_OUTLINES });
         }
         // The outlines close as the fill does, so an open path's fill keeps its closing edge.
         self.lines(&closed_fill(outline), style, 0.0, None);

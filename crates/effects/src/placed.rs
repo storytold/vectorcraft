@@ -635,6 +635,60 @@ pub(crate) fn follow_effects(effects: &mut [Effect], a: Affine, outer: Later, se
     }
 }
 
+/// Whether `e` is a Transform effect with Random on, or stores one that is shown
+/// ([`crate::raster::stores_random`]).
+fn is_random(e: &Effect) -> bool {
+    e.id == TRANSFORM && (crate::util::flag(&e.params, "random", false) || crate::raster::stores_random(e))
+}
+
+/// Whether the art `n`, its opacity masks included, has a Transform effect with Random on, shown or
+/// hidden.
+pub fn has_random(n: &Node) -> bool {
+    let random = |look: &Appearance| look.effects.iter().chain(look.items.iter().flat_map(|item| item.effects())).any(is_random);
+    let mut found = false;
+    n.walk(&mut |n| {
+        found = found
+            || random(&n.appearance)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(random))
+            || n.extras().mask.as_ref().is_some_and(|m| has_random(&m.art));
+    });
+    found
+}
+
+/// Gives the Transform effects with Random on in the art `n`, its opacity masks included, the
+/// values that the ids of their objects give them, with Random off, so that they stay when the
+/// objects get other ids. Effects that objects without an id of their own take too are left alone:
+/// those in blends, repeats and Intertwine groups, and those on a fill or stroke of a symbol
+/// instance.
+pub fn settle_random(n: &mut Node) {
+    if !has_random(n) {
+        return;
+    }
+    let id = n.id.0;
+    let settle = |effects: &mut [Effect]| {
+        for e in effects.iter_mut().filter(|e| is_random(e)) {
+            crate::distort::settle_random(&mut e.params, id);
+        }
+    };
+    let settle_in = |look: &mut Appearance, items: bool| {
+        settle(&mut look.effects);
+        look.items.iter_mut().filter(|_| items).for_each(|item| settle(item.effects_mut()));
+    };
+    settle_in(&mut n.appearance, !matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    // The type path of type is drawn as a path with the id of the type.
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        settle_in(path, true);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        settle_random(Arc::make_mut(&mut mask.art));
+    }
+    if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }) {
+        n.children_mut().into_iter().flatten().for_each(|c| settle_random(Arc::make_mut(c)));
+    }
+}
+
 /// Sets the finite numbers of `values` in the parameters of `e`.
 fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
     if !e.params.is_object() {
@@ -651,7 +705,8 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 /// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
 /// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
-/// follows as the file draws it, except a random one, whose limit then applies once placed.
+/// follows as the file draws it, except one that Random took ([`crate::distort::is_random`]), whose
+/// limit then applies once placed.
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
@@ -662,7 +717,7 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     // Art placed in a file that is itself placed can have a map already.
     if let Some(inner) = crate::distort::move_map(&p) {
         let drawn = crate::distort::mapped_move(inner, offset);
-        if random || drawn.to_point() == inner * offset.to_point() {
+        if crate::distort::is_random(&p) || drawn.to_point() == inner * offset.to_point() {
             map = moves * inner;
         } else {
             // The file draws the move at the largest reach: the placement takes that move.
@@ -695,7 +750,7 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         scale: [num("scaleH", 100.0).clamp(-limit, limit), num("scaleV", 100.0).clamp(-limit, limit)],
         reflect: [flag("reflectX"), flag("reflectY")],
     };
-    let placed = turn.placed(a, random);
+    let placed = turn.placed(a, crate::distort::is_random(&p));
     if placed != turn {
         set_params(e, [("rotate", placed.rotate), ("scaleH", placed.scale[0]), ("scaleV", placed.scale[1])]);
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);

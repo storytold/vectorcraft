@@ -1750,6 +1750,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             // The members' raster effects then follow the group's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
             let mut m = crate::reshape::outlined_members_with(None, doc, &shown, outline, nodes);
+            crate::reshape::restore_clip_appearance(&mut m);
             // The members' own effects run first, as on the canvas.
             three_d::keeping_three_d_members(|| counted_in(nodes, || members_as_drawn(doc, &mut m)));
             drop(later);
@@ -3103,11 +3104,17 @@ fn pathfinder_pieces(
                 return past_budget(lv, members, nodes, taken_in);
             };
             taken_in = true;
+            // The shapes have the opacity of the groups around them, but not their masks, and lose their own blend
+            // mode in one that isolates it ([`within`]).
+            let mut covers = HashMap::new();
+            stack.iter().for_each(|n| crate::trap::add_covers(n, crate::trap::Cover::Opaque, &mut covers));
             let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
-                    Some((l, crate::trap::TrapSource { path, rule, fill: crate::trap::top_fill(&l.appearance) }))
+                    let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
+                    let cover = source.cover.max(covers.get(&l.id).copied().unwrap_or_default());
+                    Some((l, crate::trap::TrapSource { cover, ..source }))
                 })
                 .unzip();
             let options = crate::trap::TrapOptions::from_params(&e.params);
@@ -4248,6 +4255,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
                 crate::member_images::place_type_members(doc, &mut m);
             }
             m = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &m));
+            crate::reshape::restore_clip_appearance(&mut m);
             members_as_drawn(doc, &mut m);
         }
         // Art without a visible fill or stroke of its own can be copied whole, which leaves out the
@@ -4310,9 +4318,56 @@ pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) ->
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
 /// their place in the paint order. A hidden one ([`paints_when_shown`]) makes paths whose one fill or
 /// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
-/// effects measure like the other paths.
+/// effects measure like the other paths. A live object in `n` that the generation budget refuses stays
+/// live and draws without the effects around it ([`put_back_refused`]), except in art of which the shapes
+/// alone are taken: an operand or part of a clipping path.
 pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
-    evaluate_container_carrying(doc, n, None, keep, false).map(|(art, _)| art)
+    let refusals = generation_refusals();
+    let (mut art, _) = evaluate_container_carrying(doc, n, None, keep, false)?;
+    let shapes_only = OPERAND_ART.get() || IN_REGION.get() || crate::reshape::PathShapes::on();
+    if generation_refusals() != refusals
+        && !shapes_only
+        && let Some(whole) = put_back_refused(n, &art)
+    {
+        art = whole;
+        crate::reshape::note_unexpanded_live_art();
+    }
+    Some(art)
+}
+
+/// `art`, what evaluation makes of group or layer `n`, with the live objects of `n` back in place of the
+/// empty groups that live evaluation makes of those it refuses, at any depth of its groups and layers.
+/// Those in a clipping path, the operands of a Pathfinder effect and the objects that a Transform effect
+/// copies are left out: each copy of a live object would be evaluated with a budget of its own. So are
+/// members of one group that share an id, which the art does not tell apart. `None` when nothing is put
+/// back.
+fn put_back_refused(n: &Node, art: &Node) -> Option<Node> {
+    if !is_container(n) || has_pathfinder(n) || crate::reshape::geometry_makes_copies(&n.appearance.effects) {
+        return None;
+    }
+    let clip = n.clipping_path_index();
+    let mut sources: HashMap<NodeId, Option<&Arc<Node>>> = HashMap::new();
+    for (_, c) in n.children()?.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
+        sources.entry(c.id).and_modify(|other| *other = None).or_insert(Some(c));
+    }
+    let mut out: Option<Node> = None;
+    for (i, c) in art.children()?.iter().enumerate().filter(|(_, c)| is_container(c)) {
+        let member = match sources.get(&c.id).copied().flatten() {
+            Some(source) if vectorcraft_doc::live::is_live(source) => {
+                c.children().is_some_and(|members| members.is_empty()).then(|| Arc::clone(source))
+            }
+            Some(source) => put_back_refused(source, c).map(Arc::new),
+            // The clip group of painted type has the id of the group that holds it and the strokes.
+            None if c.id == n.id && c.clips() => put_back_refused(n, c).map(Arc::new),
+            None => None,
+        };
+        if let Some(member) = member
+            && let Some(slot) = out.get_or_insert_with(|| art.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = member;
+        }
+    }
+    out
 }
 
 /// `solids`, the art that a 3D effect of an object builds, after the geometry effects listed after
@@ -4388,6 +4443,14 @@ fn evaluated_container(
     keep: fn(&AppearanceItem) -> bool,
     budget_paint: bool,
 ) -> Option<(Node, crate::Carry)> {
+    // The fills and strokes of a clip group taken apart paint what its geometry effects made of it.
+    let taken_apart = crate::reshape::painted_clip_inner(n).is_some() && !crate::reshape::geometry_effects(n).is_empty();
+    let restored = taken_apart.then(|| {
+        let mut whole = n.clone();
+        crate::reshape::restore_clip_appearance(&mut whole);
+        whole
+    });
+    let n = restored.as_ref().unwrap_or(n);
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return (!budget_paint).then(|| copied_container(doc, n, t, keep));
     }
@@ -4396,8 +4459,9 @@ fn evaluated_container(
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
-        // that clip group. Such groups among the members are measured as their clip groups.
-        let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
+        // that clip group. So do those of such a group that is evaluated again. Such groups among
+        // the members are measured as their clip groups.
+        let wrapped = crate::reshape::painted_clip_inner(&m).is_some();
         // Members that are still live here (under traps, or past a Pathfinder's budget) stay live.
         let charges = RepeaterCharges::now();
         let mut shapes = sources.map_or_else(Vec::new, |s| member_shapes(doc, &s));
@@ -4517,6 +4581,7 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
             crate::member_images::place_type_members(doc, &mut source);
         }
         source = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &source));
+        crate::reshape::restore_clip_appearance(&mut source);
         members_as_drawn(doc, &mut source);
     }
     (m, guides, source)
@@ -4777,7 +4842,7 @@ fn replaced(was: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
 }
 
 fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
-    use vectorcraft_doc::live::{generation_refusals, subtree_has_live};
+    use vectorcraft_doc::live::generation_refusals;
 
     let container = is_container(c);
     let refusals = generation_refusals();
@@ -4790,7 +4855,7 @@ fn draw_member_art(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
             None
         }
     });
-    if container && generation_refusals() != refusals && subtree_has_live(c) {
+    if container && generation_refusals() != refusals && crate::reshape::holds_drawn_live(c) {
         crate::reshape::note_unexpanded_live_art();
         return;
     }

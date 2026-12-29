@@ -3237,7 +3237,8 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let inner = outset_of(art, symbols, art_turned, if container { own } else { 0.0 }, art_around);
         let mut reach = own.max(inner).max(content_outset(c, symbols, turned, around));
         if let NodeKind::Blend { children, .. } = &c.kind {
-            reach = reach.max(crate::blend::steps_outset(children, inner));
+            let paint = |n: &Arc<Node>| outset_of(std::slice::from_ref(n), symbols, art_turned, 0.0, art_around);
+            reach = reach.max(crate::blend::steps_outset(children, inner, &paint));
         }
         o = o.max(match c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),

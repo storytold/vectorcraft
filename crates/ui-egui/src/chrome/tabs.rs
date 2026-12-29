@@ -366,6 +366,14 @@ pub(crate) fn canvas_bars(app: &mut VectorcraftApp, ui: &mut Ui) {
     crate::language_packs::bar(app, ui, view.rect);
 }
 
+/// Forgets an edit of Dim others that has not ended when the pass that ends did not draw the isolation bar: its
+/// control is gone, and the edit with it. The canvas goes back to the saved opacity in the next pass.
+pub(crate) fn drop_unshown_dim(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.ui.isolation_dim_shown) && app.ui.isolation_dim_drag.take().is_some() {
+        ctx.request_repaint();
+    }
+}
+
 fn read_dim_events<T: Copy>(
     events: &craft::behavior::EditEvents<T>,
     to_f64: impl Fn(T) -> Option<f64>,
@@ -395,6 +403,7 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
         app.ui.isolation_dim_drag = None;
         return;
     };
+    app.ui.isolation_dim_shown = true;
     let ancestry = st.doc.ancestry(iso).unwrap_or_default();
     // Each crumb's node, whether it is a layer, and its name; a crumb's value in the bar is its index.
     let mut crumbs: Vec<(Option<vectorcraft_doc::NodeId>, bool, String)> =
@@ -442,68 +451,70 @@ pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     // The bar must own empty-space presses ahead of the canvas beneath it.
-    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).background_press(BarBackgroundPress::Absorb).show(&mut bar_ui, |ui, _| {
-        Row::new().fill().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
-            Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
-                    if pattern_edit.is_some() {
-                        pattern_cmd = Some("object.pattern.done");
-                    } else {
-                        nav = Some(up.clone());
-                    }
-                }
-                if let Some(i) = BreadcrumbBar::new(tl!("Isolation path"), &entries).show(ui).picked
-                    && let Some(&(Some(target), is_layer, _)) = crumbs.get(i)
-                {
-                    // The top-level layer's crumb leaves isolation mode; a sublayer's or a group's crumb
-                    // isolates that level.
-                    nav = Some(if is_layer && i == 0 {
-                        ("object.exitIsolation", json!({ "all": true }))
-                    } else {
-                        ("object.isolate", json!({ "id": target.0 }))
-                    });
-                }
-            });
-            Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                if !hide_dim {
-                    let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
-                        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
-                            let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
-                                .short(true)
-                                .step(1.0)
-                                .label(tl!("Dim others"))
-                                .id_salt("isolation-dim-slider")
-                                .show(ui);
-                            read_dim_events(&slid.events, Some, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
-                            if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
-                                dim_interacted = true;
-                            }
-                            let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
-                                .size(ControlSize::Sm)
-                                .range(0.0..=100.0)
-                                .unit("%")
-                                .id_salt("isolation-dim-pct")
-                                .show(ui);
-                            read_dim_events(&pct.edit.events, |v| v, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
-                            if pct.response.clicked() || pct.response.dragged() || pct.response.hovered() {
-                                dim_interacted = true;
-                            }
-                        });
-                    });
-                    if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
-                        dim_interacted = true;
-                    }
-                }
+    // In a canvas too narrow for one line, the controls go under the path, and on more lines when they need them.
+    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).wrap().align(RowAlign::SpaceBetween).background_press(BarBackgroundPress::Absorb);
+    let bar = bar.show(&mut bar_ui, |ui, _| {
+        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+            if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
                 if pattern_edit.is_some() {
-                    for (label, cmd) in
-                        [("Save a Copy", "object.pattern.saveCopy"), ("Done", "object.pattern.done"), ("Cancel", "object.pattern.cancel")]
-                    {
-                        if Button::new(tl!(label)).show(ui).clicked() {
-                            pattern_cmd = Some(cmd);
+                    pattern_cmd = Some("object.pattern.done");
+                } else {
+                    nav = Some(up.clone());
+                }
+            }
+            if let Some(i) = BreadcrumbBar::new(tl!("Isolation path"), &entries).show(ui).picked
+                && let Some(&(Some(target), is_layer, _)) = crumbs.get(i)
+            {
+                // The top-level layer's crumb leaves isolation mode; a sublayer's or a group's crumb
+                // isolates that level.
+                nav = Some(if is_layer && i == 0 {
+                    ("object.exitIsolation", json!({ "all": true }))
+                } else {
+                    ("object.isolate", json!({ "id": target.0 }))
+                });
+            }
+        });
+        if hide_dim && pattern_edit.is_none() {
+            return;
+        }
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if !hide_dim {
+                let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
+                    Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                        let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
+                            .short(true)
+                            .step(1.0)
+                            .label(tl!("Dim others"))
+                            .id_salt("isolation-dim-slider")
+                            .show(ui);
+                        read_dim_events(&slid.events, Some, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
+                        if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
+                            dim_interacted = true;
                         }
+                        let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
+                            .size(ControlSize::Sm)
+                            .range(0.0..=100.0)
+                            .unit("%")
+                            .id_salt("isolation-dim-pct")
+                            .show(ui);
+                        read_dim_events(&pct.edit.events, |v| v, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
+                        if pct.response.clicked() || pct.response.dragged() || pct.response.hovered() {
+                            dim_interacted = true;
+                        }
+                    });
+                });
+                if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
+                    dim_interacted = true;
+                }
+            }
+            if pattern_edit.is_some() {
+                for (label, cmd) in [("Save a Copy", "object.pattern.saveCopy"), ("Done", "object.pattern.done"), ("Cancel", "object.pattern.cancel")]
+                {
+                    if Button::new(tl!(label)).show(ui).clicked() {
+                        pattern_cmd = Some(cmd);
                     }
                 }
-            });
+            }
         });
     });
     if hide_dim || dim_canceled {
@@ -573,6 +584,89 @@ mod tests {
     fn draw_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0));
         isolation_bar(app, ui, area);
+    }
+
+    /// Pattern editing mode, with a group in the tile isolated when `in_group`.
+    fn pattern_app(in_group: bool) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 400, "height": 200 })).unwrap();
+        let art = app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 30, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": [art] })).unwrap();
+        app.run("object.pattern.make", json!({ "name": "Dots", "width": 40, "height": 40 })).unwrap();
+        if in_group {
+            let member = app.run("shape.rectangle", json!({ "x": 12, "y": 12, "width": 8, "height": 8 })).unwrap()["id"].as_u64().unwrap();
+            let group = app.run("object.group", json!({ "ids": [member] })).unwrap()["id"].as_u64().unwrap();
+            app.run("object.isolate", json!({ "id": group })).unwrap();
+        }
+        assert!(app.session.active().unwrap().doc.pattern_edit.is_some());
+        app
+    }
+
+    /// Every control of the bar lies whole and apart from the others inside the canvas, whatever the canvas's width.
+    #[test]
+    fn every_control_of_the_bar_is_in_reach_in_a_narrow_canvas() {
+        for in_group in [false, true] {
+            for width in [260.0, 300.0, 360.0, 420.0, 500.0, 640.0, 1200.0] {
+                let case = format!("{width} wide, in a group: {in_group}");
+                let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0));
+                let mut panel = Panel::showing(pattern_app(in_group), move |app, ui| isolation_bar(app, ui, area));
+                panel.room(area.size());
+                panel.frame();
+                panel.frame();
+                // The back arrow is Done too while a pattern is edited.
+                let mut controls: Vec<(&str, egui::Rect)> =
+                    ["Save a Copy", "Done", "Cancel"].into_iter().flat_map(|name| panel.rects(name).into_iter().map(move |r| (name, r))).collect();
+                assert_eq!(controls.len(), 4, "{case}: {controls:?}");
+                if in_group {
+                    controls.push(("slider", panel.rect_role("Dim others", Role::SLIDER)));
+                    controls.push(("percentage", panel.rect_role("Dim others", Role::SPIN_BUTTON)));
+                }
+                for (i, (name, rect)) in controls.iter().enumerate() {
+                    assert!(rect.is_positive() && area.contains_rect(*rect), "{case}: {name} at {rect:?}");
+                    for (other, at) in &controls[..i] {
+                        assert!(!rect.shrink(1.0).intersects(at.shrink(1.0)), "{case}: {name} at {rect:?} and {other} at {at:?}");
+                    }
+                }
+                panel.click_role("Cancel", Role::BUTTON);
+                assert!(panel.app().session.active().unwrap().doc.pattern_edit.is_none(), "{case}: Cancel ends pattern editing");
+            }
+        }
+    }
+
+    /// With room for the whole bar, the path and the buttons share one line, the buttons at its end.
+    #[test]
+    fn a_wide_bar_keeps_its_controls_on_one_line() {
+        let mut panel = Panel::new(pattern_app(true), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+        let cancel = panel.rect_role("Cancel", Role::BUTTON);
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        let path = panel.rect("Isolation path");
+        assert!(path.y_range().contains(cancel.center().y) && path.y_range().contains(slider.center().y), "{path:?}, {slider:?}, {cancel:?}");
+        assert!(path.right() <= slider.left() && slider.right() < cancel.left() && cancel.right() > 1100.0, "{path:?}, {slider:?}, {cancel:?}");
+    }
+
+    /// When the bar stops showing during a wheel edit of Dim others, as in Presentation Mode, the canvas goes back to
+    /// the saved opacity.
+    #[test]
+    fn dim_others_clears_pending_wheel_preview_when_the_bar_is_not_drawn() {
+        let mut panel = Panel::new(isolated_app(), VectorcraftApp::ui);
+        panel.exact_window(vec2(1400.0, 900.0)).room(vec2(1400.0, 900.0));
+        panel.frame();
+        panel.frame();
+        let saved = panel.app().session.prefs.isolation_dim_opacity;
+        panel.focus_role("Dim others", Role::SLIDER);
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_some(), "the wheel edit is pending");
+
+        panel.app().run("view.presentation", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows_role("Dim others", Role::SLIDER), "Presentation Mode hides the bar");
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "the group stays isolated");
+        assert_eq!(panel.app().ui.isolation_dim_drag, None, "the canvas shows the saved opacity");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved).abs() < 1e-6, "the preference keeps its value");
     }
 
     #[test]

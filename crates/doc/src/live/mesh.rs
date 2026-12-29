@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
+use super::envelope::{CornerAxes, EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
     Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
@@ -220,12 +220,26 @@ impl Coons {
         Self::top_object(path, corners).map(|(patch, _)| patch)
     }
 
-    /// The anchors the corners of [`Self::from_top_object`] lie on, as a saved file would give
+    /// [`Self::from_top_object`] as it is in the axes `frame` (a linear map to the document), where
+    /// corners are found too ([`super::CornerAxes::frame`]). `None`: in the page's axes.
+    pub fn from_top_object_in(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<Self> {
+        let Some(frame) = frame else { return Self::from_top_object(path, corners) };
+        let mut c = Self::from_top_object(&path.transformed(frame.inverse()), corners)?;
+        for p in [&mut c.top, &mut c.right, &mut c.bottom, &mut c.left].into_iter().flatten() {
+            *p = frame * *p;
+        }
+        Some(c)
+    }
+
+    /// The anchors the corners of [`Self::from_top_object_in`] lie on, as a saved file would give
     /// them: `corners` when they fit the outline, else those found from it. The patch is the same
     /// with them. `None` when a corner lies between two anchors, two corners share one, the found
     /// corners don't run in the patch's direction, or the outline has too few points to have corners.
-    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>) -> Option<[u32; 4]> {
-        Self::top_object(path, corners)?.1
+    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<[u32; 4]> {
+        match frame {
+            Some(frame) => Self::top_object(&path.transformed(frame.inverse()), corners)?.1,
+            None => Self::top_object(path, corners)?.1,
+        }
     }
 
     /// [`Self::from_top_object`] and the anchors its corners lie on ([`Self::top_object_corners`]).
@@ -2263,7 +2277,7 @@ pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -
             let (rows, cols) = (*rows as usize, *cols as usize);
             Box::new(move |u: f64, v: f64| grid_eval(rows, cols, points, u, v))
         }
-        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object(path, *corners) {
+        EnvelopeKind::TopObject { path, corners, axes } => match Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame)) {
             Some(co) => Box::new(move |u: f64, v: f64| co.eval(u, v)),
             None => Box::new(flat),
         },
