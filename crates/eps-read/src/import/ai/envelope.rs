@@ -2900,15 +2900,20 @@ fn ungroup(doc: &mut Document, group: NodeId, id: NodeId) -> bool {
     doc.insert_beside(vec![(group, vec![text])], true).is_ok()
 }
 
-/// `text`, in the group `g` with nothing else to stay there, with the group's transparency, visibility
-/// and lock. `None` when the group has more than those. The type keeps its own knockout where the group
-/// has none set, and is hidden or locked where either is: the group round a mask's art has no state of
-/// its own, and one that has the type's transparency holds type with none.
+/// `text`, in the group `g` with nothing else to stay there, with the group's transparency, opacity mask,
+/// visibility and lock. `None` when the group has more than those, or when both have a mask. The type
+/// keeps its own knockout where the group has none set, and is hidden or locked where either is: the group
+/// round a mask's art has no state of its own, and one that has the type's transparency holds type with none.
 fn without_group(g: &Node, text: &Node) -> Option<Node> {
-    if g.name.is_some() || !g.appearance.items.is_empty() || !g.appearance.effects.is_empty() || g.extras().mask.is_some() {
+    let mask = &g.extras().mask;
+    let two_masks = mask.is_some() && text.extras().mask.is_some();
+    if g.name.is_some() || !g.appearance.items.is_empty() || !g.appearance.effects.is_empty() || two_masks {
         return None;
     }
     let mut text = text.clone();
+    if mask.is_some() {
+        text.extras_mut().mask = mask.clone();
+    }
     (text.opacity, text.blend, text.isolate, text.knockout_shape) = (g.opacity, g.blend, g.isolate, g.knockout_shape);
     if g.knockout != Knockout::Neutral {
         text.knockout = g.knockout;
@@ -4640,6 +4645,31 @@ mod tests {
     fn look_and_text(doc: &mut Document) -> [Arc<Node>; 2] {
         let [look, text] = doc.layers[0].children().unwrap().as_slice() else { panic!("{:?}", doc.layers[0]) };
         [look.id, text.id].map(|id| doc.remove(id).unwrap())
+    }
+
+    /// Type that takes the place of its look and of the group of both takes the opacity mask of that group.
+    /// Where the type has a mask too, the group stays round it.
+    #[test]
+    fn type_with_aligned_dashes_takes_the_opacity_mask_of_its_group() {
+        for own_mask in [false, true] {
+            let (mut doc, mut warped) = dashed_type(false, true, Some(aligned(vec![6.0, 4.0])));
+            let [look, mut text] = look_and_text(&mut doc);
+            let art = Arc::new(square_node(doc.alloc_id().0, None));
+            let mask = masked_square(&mut doc, &art).extras().mask.clone();
+            if own_mask {
+                Arc::make_mut(&mut text).extras_mut().mask = mask.clone();
+            }
+            let (id, slot, layer) = (text.id, warped.dashed[0].slot, doc.layers[0].id);
+            let mut group = Node::group(doc.alloc_id(), vec![look, text]);
+            group.extras_mut().mask = mask;
+            let round = group.id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            let grouped = HashMap::from([(slot, round)]);
+            let settled = warped.settle_dashed(&mut doc, &mut [], |_| Some(id), &grouped, &BTreeSet::new(), &mut vec![]);
+            assert_eq!((settled.live, settled.ungrouped), (vec![id], if own_mask { vec![] } else { vec![slot] }), "{own_mask}");
+            let [n] = doc.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", doc.layers[0]) };
+            assert_eq!((n.id, mask_of(n).id), (if own_mask { round } else { id }, art.id), "{own_mask}");
+        }
     }
 
     /// In mask art that two objects and art kept aside share, type takes the place of its look, and of the

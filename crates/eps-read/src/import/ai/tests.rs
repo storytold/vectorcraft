@@ -5541,6 +5541,88 @@ fn a_drawn_look_stands_for_its_object() {
     assert!(r.warnings.iter().any(|w| w.contains("drawn look (1)")), "{:?}", r.warnings);
 }
 
+/// The opacity mask is written on the object alone, and the drawn look that stays in place of a path, a
+/// compound path or a group has it, unless what the look draws is masked already.
+#[test]
+fn a_drawn_look_takes_the_opacity_mask_of_its_object() {
+    // GUARDS: the mask went with a path or a compound path, and the look showed whole.
+    let path = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mask = mask_of([0.0, 0.0, 5.0, 10.0]);
+    for (what, own) in [("a path", path.clone()), ("a compound path", format!("*u\n{path}{path}*U\n")), ("a group", format!("u\n{path}U\n"))] {
+        for (look, masked) in [(path.clone(), true), (format!("{path}{mask}"), false)] {
+            let r = read_ok(&layer(&styled_shown("Unlisted", &look, &format!("{own}{mask}"))));
+            let a = art(&r.doc);
+            let [kept] = a.as_slice() else { panic!("{what}: {a:#?}") };
+            assert!(r.warnings.iter().any(|w| w.contains("drawn look (1)")), "{what}: {:?}", r.warnings);
+            let [piece] = kept.children().unwrap().as_slice() else { panic!("{what}: {kept:#?}") };
+            assert_eq!((kept.extras().mask.is_some(), piece.extras().mask.is_some()), (masked, !masked), "{what}: {kept:#?}");
+        }
+    }
+}
+
+/// Type whose style isn't read stays over its drawn look. Its opacity mask, written on the type alone, is
+/// on a group of the two then, which has the transparency too. A disabled mask stays on the type, and so
+/// does the mask of type whose look is masked already.
+#[test]
+fn an_opacity_mask_of_type_covers_its_drawn_look() {
+    // GUARDS: the look showed whole beside the masked type.
+    let path = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mask = mask_of([0.0, 0.0, 5.0, 10.0]);
+    let read = |look: &str, state: &str, mask: &str| {
+        let own = hidden_once(&format!("{}{mask}", slot_object(7)));
+        art(&read_ok(&layer(&format!("0 Ae\nu\n{look}U\n{state}{own}1 (Unlisted) XW\n"))).doc)
+    };
+    for (state, opacity) in [("", 1.0), ("0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", 0.5)] {
+        let a = read(&path, state, &mask);
+        let [group] = a.as_slice() else { panic!("{opacity}: {a:#?}") };
+        assert_eq!((group.opacity, group.extras().mask.is_some()), (opacity, true), "{opacity}: {group:#?}");
+        let [look, text] = group.children().unwrap().as_slice() else { panic!("{opacity}: {group:#?}") };
+        assert_eq!((slot_of(look.name.as_deref()), slot_of(text.name.as_deref())), (None, Some(Some(7))), "{opacity}");
+        assert_eq!((look.extras().mask.is_some(), text.extras().mask.is_some()), (false, false), "{opacity}");
+    }
+    for (what, look, mask) in [("a disabled mask", path.clone(), disabled_mask(&mask)), ("a masked look", format!("{path}{mask}"), mask.clone())] {
+        let a = read(&look, "", &mask);
+        let [look, text] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert_eq!((look.extras().mask.is_some(), text.extras().mask.is_some()), (false, true), "{what}");
+    }
+}
+
+/// In a clipping group without a clipping path, the final type can clip when it only shares an opacity mask with its
+/// drawn look. Both receive the mask. Group transparency or an explicit clipping path keeps the type with its look.
+#[test]
+fn masked_type_over_its_drawn_look_clips_a_group_without_a_clipping_path() {
+    // GUARDS: a shared mask allows type to clip, and group opacity keeps type and its look together.
+    let path = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let own = hidden_once(&format!("{}{}", slot_object(7), mask_of([0.0, 0.0, 5.0, 10.0])));
+    let object = |transparency| format!("0 Ae\nu\n{path}U\n{transparency}{own}1 (Unlisted) XW\n");
+    let state = |n: &Node| (n.opacity, n.extras().mask.is_some());
+    let r = read_ok(&layer(&format!("q\n{path}{}Q\n", object(""))));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let [_, look, slot] = group.children().unwrap().as_slice() else { panic!("{group:#?}") };
+    assert_eq!(slot_of(slot.name.as_deref()), Some(Some(7)), "{group:#?}");
+    assert_eq!([state(look), state(slot)], [(1.0, true); 2], "{group:#?}");
+    assert_eq!(r.type_clips.get(&group.id), Some(&slot.id), "{group:#?}");
+
+    let object = object("0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let r = read_ok(&layer(&format!("q\n{path}{object}Q\n")));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let [_, typed] = group.children().unwrap().as_slice() else { panic!("{group:#?}") };
+    assert!(r.type_clips.is_empty(), "{group:#?}");
+    assert_eq!(state(typed), (0.5, true), "{typed:#?}");
+    let [look, slot] = typed.children().unwrap().as_slice() else { panic!("{typed:#?}") };
+    assert_eq!(slot_of(slot.name.as_deref()), Some(Some(7)), "{typed:#?}");
+    assert_eq!([state(look), state(slot)], [(1.0, false); 2], "{typed:#?}");
+
+    let r = read_ok(&layer(&format!("q\n{object}{}h\nW\nn\nQ\n", rect_path(0.0, 0.0, 8.0, 8.0))));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }) && r.type_clips.is_empty(), "{group:#?}");
+    let [_, typed] = group.children().unwrap().as_slice() else { panic!("{group:#?}") };
+    assert_eq!((state(typed), typed.children().map(Vec::len)), ((0.5, true), Some(2)), "{typed:#?}");
+}
+
 /// An object kept as its drawn look: the look (a group), then the object on `%_` lines and its style.
 fn drawn_look_art() -> String {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");

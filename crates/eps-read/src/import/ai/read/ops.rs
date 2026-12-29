@@ -1458,6 +1458,7 @@ impl<'a> Reader<'a> {
         let Some(f) = self.frames.last_mut() else { return };
         // The look stands for an object other than type, which goes.
         f.wraps.forget_from(f.children.len() + usize::from(is_text));
+        let clips = f.clips.last() == Some(&f.children.len());
         let Some(look) = f.children.last_mut() else { return };
         // As in [`Self::skip_if`].
         self.skipped += usize::from(look.visible || object.visible || in_compound);
@@ -1492,7 +1493,10 @@ impl<'a> Reader<'a> {
             // As many wait as there are checks left, those that later take none among them.
             let dashed = dashed.filter(|(_, brushed)| check_left_for(&self.dashed_type, *brushed, self.dash_checks));
             self.dashed_type.extend(dashed.and_then(|(ap, brushed)| dashed_look(&object, look, ap, type_copies, style, brushed)));
-            if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
+            // Type used as a clipping path keeps its own mask. When the clipping group has no path,
+            // the last type can clip if its look and type do not need to composite together.
+            let mask = mask_for_look(look, &object, &self.alpha_masked).filter(|m| !m.disabled && !empty && !clips);
+            if empty || (is_opaque(look) && mask.is_none()) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
                 if empty && let Some(at) = f.children.len().checked_sub(1) {
@@ -1501,7 +1505,7 @@ impl<'a> Reader<'a> {
                 f.children.push(object);
                 return;
             }
-            // The look and the type go into a group that has the transparency.
+            // The look and the type go into a group that has the transparency and the opacity mask.
             let Some(mut look) = f.children.pop() else { return };
             let state = (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
             (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
@@ -1512,7 +1516,7 @@ impl<'a> Reader<'a> {
             (look.visible, look.locked) = (true, false);
             object.visible = true;
             object.locked = false;
-            let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
+            let mut group = look_and_type(self.doc.alloc_id(), look, object, mask);
             (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
             group.visible = visible;
             group.locked = locked;
@@ -1523,7 +1527,6 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        take_group_mask(look, &mut object);
         if let Some(st) = self.styles.get(&style) {
             hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
         }
@@ -1536,7 +1539,7 @@ impl<'a> Reader<'a> {
         stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
-        take_image_mask(look, &object, &self.alpha_masked);
+        take_object_mask(look, &object, &self.alpha_masked);
         if hidden {
             // One that stays in an opacity mask is counted already.
             if !look_stays {
@@ -1653,17 +1656,17 @@ fn type_beside(look: &Node, type_copies: usize, room: &mut usize) -> Vec<NodeId>
     beside
 }
 
-/// The own opacity mask of group `object` can be written on the group and on nothing in its drawn look
-/// `look`, which then takes it.
-fn take_group_mask(look: &mut Node, object: &mut Node) {
-    if matches!(object.kind, NodeKind::Group { .. }) && object.extras().mask.is_some() && !masked(look, 0) {
-        look.extras_mut().mask = object.extras_mut().mask.take();
+/// Group `id` of the drawn look `look` and the type `object` over it. It has the opacity mask `mask` of the
+/// type ([`mask_for_look`]) in place of the type, so that the mask covers both.
+fn look_and_type(id: NodeId, look: Node, mut object: Node, mask: Option<Box<vectorcraft_doc::OpacityMask>>) -> Node {
+    if mask.is_some() {
+        object.extras_mut().mask = None;
     }
-}
-
-/// Does `n` or anything in it have an opacity mask? Deeper than [`MAX_DEPTH`] counts as yes.
-fn masked(n: &Node, depth: usize) -> bool {
-    depth > MAX_DEPTH || n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| masked(c, depth + 1))
+    let mut group = Node::group(id, vec![Arc::new(look), Arc::new(object)]);
+    if mask.is_some() {
+        group.extras_mut().mask = mask;
+    }
+    group
 }
 
 /// Does the drawn look `n` have an opacity mask that is on, on itself or on something in it that
@@ -1817,17 +1820,30 @@ pub(crate) fn take_attributes(look: &mut Node, object: &Node) {
     }
 }
 
-/// The opacity mask of an image `object` goes to its drawn look unless the look has its own written
-/// mask or enabled written masks cover all its pieces. Alpha channels are handled separately
-/// ([`written_mask`]).
-fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
-    if !matches!(object.kind, NodeKind::Image(_)) || written_mask(look, alpha_masked).is_some() {
-        return;
-    }
+/// The opacity mask of `object` that its drawn look `look` doesn't have and needs: none when the look has
+/// its own written mask or enabled written masks cover all its pieces. The file can write the mask on the
+/// object alone. Alpha channels are handled separately ([`written_mask`]).
+fn mask_for_look(look: &Node, object: &Node, alpha_masked: &HashSet<NodeId>) -> Option<Box<vectorcraft_doc::OpacityMask>> {
+    let mask = written_mask(object, alpha_masked)?;
     // A look that shows nothing is weighed by what it hides.
     let covers = |hidden: bool| covered_by_written_masks(look, alpha_masked, hidden, 0);
-    let mask = written_mask(object, alpha_masked).filter(|_| covers(false).or_else(|| covers(true)) != Some(true));
-    let Some(mask) = mask.cloned().map(Box::new) else { return };
+    let covered = written_mask(look, alpha_masked).is_some() || covers(false).or_else(|| covers(true)) == Some(true);
+    (!covered).then(|| Box::new(mask.clone()))
+}
+
+/// Whether `n` has default compositing apart from any opacity mask.
+pub(super) fn is_opaque(n: &Node) -> bool {
+    n.opacity >= 1.0 && n.blend == BlendMode::Normal && !n.isolate && !n.knockout_shape
+}
+
+/// The opacity mask of `object` goes to its drawn look where the look needs it ([`mask_for_look`]).
+fn take_object_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
+    let Some(mask) = mask_for_look(look, object, alpha_masked) else { return };
+    put_mask(look, mask, alpha_masked);
+}
+
+/// Apply a written mask to the alpha mask's art when the node has an alpha channel.
+pub(super) fn put_mask(look: &mut Node, mask: Box<vectorcraft_doc::OpacityMask>, alpha_masked: &HashSet<NodeId>) {
     let own_alpha = alpha_masked.contains(&look.id);
     let mut extras = look.extras_mut();
     match &mut extras.mask {
@@ -1844,15 +1860,15 @@ fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a v
 }
 
 /// Do enabled [`written_mask`]s cover all that `n` draws, as [`draws_art`] tells it: its own mask, or
-/// those of its members? Hidden members count only with `hidden`, and a clipping path only when it
-/// paints. `None` when nothing draws. Art deeper than [`MAX_DEPTH`] counts as covered.
+/// those of its members? Hidden members and what is at 0% opacity count only with `hidden`, and a
+/// clipping path only when it paints. `None` when nothing draws. Art deeper than [`MAX_DEPTH`] counts as covered.
 fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, hidden: bool, depth: usize) -> Option<bool> {
     if depth > MAX_DEPTH {
         return Some(true);
     }
     let paints = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
-        || n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
-    let members = n.children().into_iter().flatten().filter(|c| hidden || c.visible);
+        || n.appearance.items.iter().any(|i| i.visible() && (hidden || i.opacity() > 0.0) && !i.paint().is_none());
+    let members = n.children().into_iter().flatten().filter(|c| hidden || (c.visible && c.opacity > 0.0));
     let covered = members
         .filter_map(|c| covered_by_written_masks(c, alpha_masked, hidden, depth + 1))
         .chain(paints.then_some(false))
@@ -7544,12 +7560,12 @@ mod tests {
         }
     }
 
-    /// The drawn look kept for an image takes the image's opacity mask unless written masks cover it
-    /// entirely. The look takes the written mask on the image's alpha channel art, if present, and
+    /// The drawn look kept for an object takes the object's opacity mask unless written masks cover it
+    /// entirely. The look takes the written mask on an image's alpha channel art, if present, and
     /// puts it beside its own alpha channel.
     #[test]
-    fn the_look_kept_for_an_image_takes_its_opacity_mask() {
-        // GUARDS: the opacity mask of an image went with it when its drawn look was kept.
+    fn the_look_kept_for_an_object_takes_its_opacity_mask() {
+        // GUARDS: the opacity mask of an object went with it when its drawn look was kept.
         let mask = |id: u64, nested: Option<u64>| {
             let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(id), vec![]), true);
             if let Some(nested) = nested {
@@ -7577,6 +7593,10 @@ mod tests {
             n.visible = false;
             Arc::new(n)
         };
+        let clear = |mut n: Node| {
+            n.opacity = 0.0;
+            Arc::new(n)
+        };
         // A masked image beside `other`.
         let beside = |other: Arc<Node>| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), other]);
         // A masked image under a clipping path with `paint`.
@@ -7590,6 +7610,10 @@ mod tests {
         let black = || Paint::solid(vectorcraft_color::Color::BLACK);
         let mut path = Node::clone(&square(3, Paint::None));
         path.extras_mut().mask = mask(20, None);
+        let mut compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![square(3, Paint::None)], rule: FillRule::NonZero });
+        compound.extras_mut().mask = mask(20, None);
+        let mut group = look_of(square(3, Paint::None));
+        group.extras_mut().mask = mask(20, None);
         // Images 10 and 11 have an alpha channel.
         let alpha_masked = HashSet::from([NodeId(10), NodeId(11)]);
         let cases = [
@@ -7601,10 +7625,17 @@ mod tests {
             ("an alpha channel under a mask", image(10, mask(20, Some(21))), pieces(), (Some(21), None)),
             ("alpha in the look", image(10, mask(20, Some(21))), look_of(Arc::new(image(11, mask(30, None)))), (Some(21), None)),
             ("alpha on the look", image(10, mask(20, Some(21))), image(11, mask(30, None)), (Some(30), Some(21))),
-            ("a path", path, pieces(), (None, None)),
+            ("a path", path.clone(), pieces(), (Some(20), None)),
+            ("a path over a masked piece", path, look_of(Arc::new(image(5, mask(30, None)))), (None, None)),
+            ("a compound path", compound, pieces(), (Some(20), None)),
+            ("a group", group.clone(), pieces(), (Some(20), None)),
+            ("a group with one masked member", group.clone(), two_pieces(None), (Some(20), None)),
+            ("a group over an alpha channel", group.clone(), look_of(Arc::new(image(11, mask(30, None)))), (Some(20), None)),
+            ("a group drawn as an image with an alpha channel", group, image(11, mask(30, None)), (Some(30), Some(20))),
             ("one masked piece", image(4, mask(20, None)), two_pieces(None), (Some(20), None)),
             ("two masked pieces", image(4, mask(20, None)), two_pieces(mask(31, None)), (None, None)),
             ("a masked piece and a hidden one", image(4, mask(20, None)), beside(hidden(image(6, None))), (None, None)),
+            ("a masked piece and one at no opacity", image(4, mask(20, None)), beside(clear(image(6, None))), (None, None)),
             ("a masked piece and a group of a hidden one", image(4, mask(20, None)), beside(Arc::new(look_of(hidden(image(6, None))))), (None, None)),
             ("a hidden piece alone", image(4, mask(20, None)), look_of(hidden(image(6, None))), (Some(20), None)),
             ("a hidden masked piece alone", image(4, mask(20, None)), look_of(hidden(image(6, mask(31, None)))), (None, None)),
@@ -7615,7 +7646,7 @@ mod tests {
             ("a disabled mask on the image", image(4, disabled_mask(20)), pieces(), (Some(20), None)),
         ];
         for (what, object, mut look, want) in cases {
-            take_image_mask(&mut look, &object, &alpha_masked);
+            take_object_mask(&mut look, &object, &alpha_masked);
             let own = look.extras().mask.as_deref().map(|m| &m.art);
             let nested = own.and_then(|art| art.extras().mask.as_deref()).map(|m| m.art.id.0);
             assert_eq!((own.map(|art| art.id.0), nested), want, "{what}");
