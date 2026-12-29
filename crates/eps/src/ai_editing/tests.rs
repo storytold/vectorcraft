@@ -47313,6 +47313,8 @@ fn a_stroke_given_to_type_keeps_its_width() {
         Character,
         UnusedCharacter,
         Paragraph,
+        /// As `Paragraph`, but the first paragraph's characters have a stroke of their own.
+        ParagraphAfterStroke,
     }
 
     let blue = solid(Color::rgb(0.0, 0.0, 1.0));
@@ -47331,8 +47333,10 @@ fn a_stroke_given_to_type_keeps_its_width() {
         (1.0, 3.0, false, StrokeSheet::Character, 3.0, false),
         (1.0, 3.0, false, StrokeSheet::UnusedCharacter, 3.0, true),
         (1.0, 3.0, false, StrokeSheet::Paragraph, 3.0, false),
+        (1.0, 3.0, false, StrokeSheet::ParagraphAfterStroke, 3.0, false),
     ] {
         let what = format!("scale {scale}, weight {weight}, guided {guided}, sheet {sheet:?}");
+        let paragraphs = matches!(sheet, StrokeSheet::Paragraph | StrokeSheet::ParagraphAfterStroke);
         let change = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(blue.clone()), ..Default::default() };
         let art = |doc: &mut Document| {
             let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
@@ -47341,7 +47345,13 @@ fn a_stroke_given_to_type_keeps_its_width() {
             t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(scale);
             t.runs[0].style.stroke_width = weight;
             t.runs[0].style.style_name = matches!(sheet, StrokeSheet::Character).then(|| "Outlined".into());
-            if matches!(sheet, StrokeSheet::Paragraph) {
+            if matches!(sheet, StrokeSheet::ParagraphAfterStroke) {
+                let mut first = t.runs[0].clone();
+                first.text = "Tag\n".into();
+                first.style.stroke = solid(LEAF);
+                t.runs.insert(0, first);
+            }
+            if paragraphs {
                 let outlined = vectorcraft_doc::ParaStyle { style_name: Some("Outlined".into()), ..Default::default() };
                 t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle::default(), outlined]);
             }
@@ -47355,7 +47365,7 @@ fn a_stroke_given_to_type_keeps_its_width() {
             StrokeSheet::Character | StrokeSheet::UnusedCharacter => {
                 doc.char_styles = in_character_styles((200.0, 100.0), &[("Outlined", outlined())], vec![]).char_styles;
             }
-            StrokeSheet::Paragraph => {
+            StrokeSheet::Paragraph | StrokeSheet::ParagraphAfterStroke => {
                 doc.para_styles = in_type_styles((200.0, 100.0), &[("Outlined", outlined())], &[], vec![]).para_styles;
             }
         }
@@ -47434,6 +47444,29 @@ fn styled_groups_in_one_another_share_their_scaled_art() {
     assert!(Arc::ptr_eq(&only(&inner), &styled[&leaf.id]), "the inner group holds the square");
     let boxes = [&leaf, &outer, &apart].map(|n| styled[&n.id].geometric_bounds().unwrap());
     assert_eq!(boxes, [Rect::new(0.0, 0.0, 5.0, 10.0), Rect::new(0.0, 0.0, 5.0, 10.0), Rect::new(20.0, 0.0, 30.0, 10.0)]);
+}
+
+/// Two groups with a drop shadow in one another come back from a large canvas as from an ordinary one:
+/// their members at the same places, each with its stroke weight and effects.
+#[test]
+fn groups_with_effects_in_one_another_on_a_large_canvas_come_back_at_their_size() {
+    for large in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut leaf = square(&mut doc, Rect::new(20.0, 20.0, 60.0, 50.0), LEAF);
+        leaf.appearance = Appearance::basic(solid(LEAF), solid(Color::BLACK), 3.0).into();
+        let inner = with_effects(group(&mut doc, vec![leaf], false), &[drop_shadow()]);
+        let beside = square(&mut doc, Rect::new(80.0, 20.0, 120.0, 50.0), LEAF);
+        let outer = with_effects(group(&mut doc, vec![inner, beside], false), &[drop_shadow()]);
+        put(&mut doc, outer.clone());
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!loses_styles(&out), "large canvas: {large}, {:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("%AI24_LargeCanvasScale: 10\n"), large);
+        let back = read_back(&doc);
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("large canvas: {large}, {:#?}", back.layers[0]) };
+        assert_same_art(got, &outer, if large { "a large canvas" } else { "an ordinary canvas" });
+        same_lines(&outlines(&back), &outlines(&doc));
+    }
 }
 
 /// A document whose one instance of a dynamic symbol makes `change` to the symbol's type `text` with

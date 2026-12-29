@@ -450,7 +450,8 @@ pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
     if held { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
 }
 
-/// The least stroke weight, in units of the text document, that its eight decimals hold.
+/// The least stroke weight, in units of the text document, that counts as held. Its eight decimals hold
+/// a smaller one with a single digit, or as 0.
 const MIN_WEIGHT: f64 = 1e-7;
 
 /// The reader takes a length of type this long, or longer, as 0.
@@ -1961,24 +1962,44 @@ impl TextDoc {
     /// the run has no weight or loses its weight, including where it turns off an inherited stroke.
     pub(super) fn keeps_given_stroke(&self, t: &TextObject, xf: Affine) -> bool {
         let [a, b, c, d, ..] = read_space(t, xf).as_coeffs();
-        let mut placed = t.clone();
-        placed.transform(xf);
-        let (scale, held) = (story_scale(&placed), !placed_paints(t) && holds_type(&placed, false));
         let (x, y) = (a.hypot(b), c.hypot(d));
-        let mut para = 0;
-        let last = t.runs.iter().rposition(|r| !r.text.is_empty());
-        t.runs.iter().enumerate().all(|(at, r)| {
+        // Whether run `r` keeps the width whatever its styles set.
+        let kept = |r: &TextRun| {
             let s = &r.style;
             let width = if s.stroke_width == 0.0 { 1.0 } else { s.stroke_width };
             let keeps_default = (width * x - 1.0).abs() < 1e-9 && (width * y - 1.0).abs() < 1e-9;
-            let holds_weight = held && (MIN_WEIGHT..MAX_WEIGHT).contains(&(s.stroke_width / scale));
-            let place = self.char_sheets.sheets.place(s.style_name.as_deref());
+            r.text.is_empty() || keeps_default || (s.stroke_width != 0.0 && !s.stroke.is_none())
+        };
+        if t.runs.iter().all(kept) {
+            return true;
+        }
+        let mut placed = t.clone();
+        placed.transform(xf);
+        let (scale, held) = (story_scale(&placed), !placed_paints(t) && holds_type(&placed, false));
+        // The paragraphs are looked for only where their styles can turn a stroke on.
+        let by_paragraph = self.char_sheets.under_paragraphs();
+        let mut para = 0;
+        let last = t.runs.iter().rposition(|r| !r.text.is_empty());
+        t.runs.iter().enumerate().all(|(at, r)| {
+            if kept(r) {
+                if by_paragraph {
+                    para += r.text.matches(['\r', '\n']).count();
+                }
+                return true;
+            }
+            if !held || !(MIN_WEIGHT..MAX_WEIGHT).contains(&(r.style.stroke_width / scale)) {
+                return false;
+            }
+            let place = self.char_sheets.sheets.place(r.style.style_name.as_deref());
+            if !by_paragraph {
+                return !self.char_sheets.inherits_stroke(place, 0);
+            }
             // The story writes a final paragraph terminator in the last nonempty run.
             let tail = (last == Some(at) && r.text.ends_with(['\r', '\n'])).then_some("\r");
             r.text.split_inclusive(['\r', '\n']).chain(tail).all(|line| {
                 let sheet = self.para_sheets.place(t.para_at(para));
                 para += usize::from(line.ends_with(['\r', '\n']));
-                keeps_default || (s.stroke_width != 0.0 && !s.stroke.is_none()) || (holds_weight && !self.char_sheets.inherits_stroke(place, sheet))
+                !self.char_sheets.inherits_stroke(place, sheet)
             })
         })
     }

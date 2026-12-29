@@ -3939,12 +3939,13 @@ impl Writer<'_> {
         }
         if alone && styling == Styling::NoRoom {
             self.forget_left_out(start);
-            if instance {
-                self.instance_entries = None;
-            }
             styling = Styling::Cut;
         }
         if styling == Styling::Cut {
+            if instance {
+                // The instance written without a style prepares its entries again.
+                self.instance_entries = None;
+            }
             if warped {
                 self.warn(WARPED_PATHS);
             }
