@@ -2054,12 +2054,13 @@ impl Imported {
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
-    /// `src` keeps the name. Nodes that share too large an opacity mask keep the stored names too
-    /// ([`Self::check_mask_copies`]): finding the fonts copies the mask of each node.
+    /// `src` keeps the name. Nodes that share too large an opacity mask, or use a definition whose
+    /// objects do, keep the stored names too ([`Self::check_document_masks`]): finding the fonts copies the
+    /// mask of each object.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
         let shared_mask_objects = crate::cmd::object::shared_mask_objects(&nodes);
         let clip = Self { shared_mask_objects, ..Self::gather_resources(src, nodes) };
-        if clip.check_mask_copies(1).is_err() { clip } else { Session::resolve_clipboard_fonts(src, clip) }
+        if clip.check_document_masks().is_err() { clip } else { Session::resolve_clipboard_fonts(src, clip) }
     }
 
     /// `nodes` and the resources they use, with their font names as stored in `src`.
@@ -2113,10 +2114,17 @@ impl Clipboard {
             under.follow(&Defs::of(src, library), normal);
             normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
         }
+        let symbols: Vec<Symbol> = src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect();
+        let patterns: Vec<PatternDef> = src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect();
+        let graph_designs: Vec<GraphDesign> = src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect();
+        let art = symbols.iter().map(|s| &s.art).chain(patterns.iter().flat_map(|p| &p.art)).chain(graph_designs.iter().map(|g| &g.art));
+        let shared_masks = crate::cmd::object::shared_mask_objects(nodes.iter().chain(art.map(|a| &**a)));
+        let shared_definition_masks = shared_masks - crate::cmd::object::shared_mask_objects(&nodes);
         Self {
+            shared_definition_masks,
             composite_fonts: used.composite_fonts_from(src),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
-            symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
+            symbols,
             symbol_options: src
                 .symbols
                 .iter()
@@ -2124,7 +2132,7 @@ impl Clipboard {
                 .map(|s| (s.name.clone(), SymbolOptions::of(src, &s.name)))
                 .collect(),
             symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
-            patterns: src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect(),
+            patterns,
             swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
             tint_sources: src.tint_sources.iter().filter(|(name, _)| used.has(Res::Swatch, name)).map(|(name, s)| (name.clone(), *s)).collect(),
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
@@ -2132,7 +2140,7 @@ impl Clipboard {
             para_styles: pick(Res::ParaStyle, &src.para_styles),
             normal_type,
             brushes,
-            graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
+            graph_designs,
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
             dont_fill_open_paths: src.setup.dont_fill_open_paths,
@@ -2284,6 +2292,7 @@ impl Clipboard {
         same_doc: bool,
         same_doc_images: bool,
     ) -> Result<Imported> {
+        self.check_added_masks(d, same_doc)?;
         let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
         out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;
@@ -3282,14 +3291,19 @@ pub(crate) fn import_patterns(src: &Document, d: &mut Document, attrs: &mut Map<
 
 /// A document holding the patterns that the character attributes `attrs` of `src` paint with and
 /// the resources their art uses, for [`import_patterns`] to add to another document. `None` when
-/// they paint with no pattern of `src`.
-pub(crate) fn pattern_resources(src: &Document, attrs: &Map<String, Value>) -> Option<Document> {
+/// they paint with no pattern of `src`. An error when the document would copy the opacity masks shared
+/// in that art into too many objects ([`Clipboard::check_document_masks`]).
+pub(crate) fn pattern_resources(src: &Document, attrs: &Map<String, Value>) -> Result<Option<Document>> {
     let paints = pattern_paints(attrs);
     let library = OnceCell::new();
     let mut used = Used::default();
     used.follow(&Defs::of(src, &library), vec![Source::Attrs(&paints)]);
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
-    (!clip.patterns.is_empty()).then(|| clip.to_document())
+    if clip.patterns.is_empty() {
+        return Ok(None);
+    }
+    clip.check_document_masks()?;
+    Ok(Some(clip.to_document()))
 }
 
 /// The resources graph designs `names` of `src` use, through the definitions they lead to.

@@ -34,9 +34,9 @@ use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
-    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, choice, ensure_stayed_on_drawing_area, keep_aligned_in_with,
-    keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit,
-    transform_node, transform_patterns,
+    aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_copied_objects, check_shared_masks, choice, ensure_stayed_on_drawing_area,
+    keep_aligned_in_with, keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping, on_drawing_area, refit_drawn,
+    scaling, snaps_after_edit, transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
 use super::super::typecmd::refresh_bounds_of;
@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace with Top Object",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected. With \"bounds\" or \"proportional\" it is refused when the exact bounds of a selected object exceed the measuring work limit → {ids}",
+            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected. With \"bounds\" or \"proportional\" it is refused when the exact bounds of a selected object exceed the measuring work limit. An error when the copies after the first would hold more than 250,000 objects in all, the art of their opacity masks included → {ids}",
             has_multi,
             replace
         ),
@@ -421,6 +421,14 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// An error when `count` copies of object `top` would hold too many objects: those of the copies after
+/// the first, and those that one copy has more because objects in `top` share an opacity mask.
+fn check_replacements(d: &Document, top: NodeId, count: usize) -> Result<()> {
+    let Some(n) = d.node(top) else { return Ok(()) };
+    check_shared_masks([n])?;
+    check_copied_objects([(n, count.saturating_sub(1))])
+}
+
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.replace";
     check_switches(p, &["symbolArtStrokes", "patterns"], C)?;
@@ -450,6 +458,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         };
         xfs.push((id, object_bounds_transform(s, &with_art_strokes(p, place(b.center(), size, strokes, corners)), top)?));
     }
+    check_replacements(&s.doc()?.doc, top, xfs.len())?;
     let p = scaling_params(p, strokes, corners);
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &[top])?;

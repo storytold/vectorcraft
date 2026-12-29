@@ -17,6 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKin
 use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
+use super::object::check_shared_masks;
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
@@ -469,10 +470,14 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
     art_roots(s, p, cmd)
 }
 
-/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept.
+/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept. What
+/// is made of the art holds a copy of an opacity mask for each object that shares it, so too many of them
+/// are an error ([`check_shared_masks`]).
 pub(crate) fn selection_art(s: &Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
     let d = &s.doc()?.doc;
-    Ok(as_one_art(art_roots(s, p, cmd)?.iter().filter_map(|id| d.node(*id).cloned()).collect()))
+    let roots = art_roots(s, p, cmd)?;
+    check_shared_masks(roots.iter().filter_map(|id| d.node(*id)))?;
+    Ok(as_one_art(roots.iter().filter_map(|id| d.node(*id).cloned()).collect()))
 }
 
 /// `nodes` as one art node (a group for several, in their order), ids kept.

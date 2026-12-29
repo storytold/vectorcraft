@@ -1638,7 +1638,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
-            let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs });
+            let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs })?;
             let data = patterns.map(|d| encode_art(&d, C)).transpose()?.unwrap_or_default();
             Item::Style(para, attrs, data)
         }
@@ -1913,9 +1913,9 @@ struct StoredArt {
 /// layers in a symbol's art and instances of symbols that draw nothing are kept without adding to
 /// the size. Art that draws nothing is the error `nothing`. `from` is the top-level layer of each
 /// object, for [`layers::keep_layers_apart`]. The library keeps a copy of an opacity mask for each
-/// object that shares it, so too many of them are an error too ([`Clipboard::check_mask_copies`]).
+/// object that shares it, so too many of them are an error too ([`Clipboard::check_document_masks`]).
 fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
-    clip.check_mask_copies(1)?;
+    clip.check_document_masks()?;
     let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
     let mut doc = clip.document_in(mode);
     layers::keep_layers_apart(&mut doc, from);
@@ -2246,7 +2246,9 @@ fn pattern_item(d: &Document, name: &str, cmd: &str) -> Result<Item> {
     let r = craft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
     let paint = vectorcraft_doc::pattern::pattern_paint(name);
     let node = Node::path(NodeId(1), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
-    let mut doc = Clipboard::gather(d, vec![node]).to_document();
+    let clip = Clipboard::gather(d, vec![node]);
+    clip.check_document_masks()?;
+    let mut doc = clip.to_document();
     doc.artboards.truncate(1);
     match doc.artboards.first_mut() {
         Some(a) => a.rect = r,

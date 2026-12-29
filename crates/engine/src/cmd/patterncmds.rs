@@ -24,14 +24,13 @@ use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, Pa
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 pub(super) use vectorcraft_flatten::repeats::RepeatExpansion;
-use vectorcraft_flatten::repeats::copies;
 #[cfg(test)]
 use vectorcraft_flatten::repeats::holds_repeat;
 
 use super::brushsym::frame_marker;
 use super::clipboard::resources::SwatchChoices;
 use super::edit::{editable_roots, outermost_once, roots_in_paint_order, selected_roots};
-use super::object::transform_character_tiles;
+use super::object::{check_shared_masks, transform_character_tiles};
 use super::pathops::Beside;
 use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
@@ -441,11 +440,18 @@ pub(crate) fn set_pattern(
     Ok(())
 }
 
+/// Copies of `art` with new ids. An error when they would copy the opacity masks its objects share into
+/// too many objects ([`check_shared_masks`]).
+fn copies(d: &mut Document, art: &[Arc<Node>]) -> Result<Vec<Node>> {
+    check_shared_masks(art.iter().map(|n| &**n))?;
+    Ok(vectorcraft_flatten::repeats::copies(d, art))
+}
+
 /// Enter pattern editing mode for `name`: a top layer with copies of the tile art.
 fn enter_edit(d: &mut Document, sel: &mut Selection, name: &str, original: Option<PatternDef>) -> Result<NodeId> {
     let art = d.pattern(name).map(|p| p.art.clone()).ok_or_else(|| EngineError::Other(format!("no pattern `{name}`")))?;
     let layer = d.add_layer(Some(PATTERN_EDIT_LAYER));
-    let nodes = copies(d, &art);
+    let nodes = copies(d, &art)?;
     let mut ids = vec![];
     for n in nodes {
         ids.push(n.id);
@@ -516,7 +522,7 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
             None => next_pattern_name(d),
         };
         let src: Vec<Arc<Node>> = roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
-        let art: Vec<Arc<Node>> = copies(d, &src).into_iter().map(Arc::new).collect();
+        let art: Vec<Arc<Node>> = copies(d, &src)?.into_iter().map(Arc::new).collect();
         let mut def = PatternDef::sized_to_art(&name, art, d);
         def.tile_type = tt;
         let c = def.tile.center();
@@ -629,6 +635,8 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     if paints_pattern(d, &src, &name) {
         return Err(bad(C, format!("art painted with `{name}` can't be its tile")));
     }
+    // Before the tile is fitted to the art, which reads every object of it.
+    check_shared_masks(src.iter().map(|n| &**n))?;
     let mut next = def.clone();
     next.tile = match (marked, nodes_bounds_alike([&def.art, &src], d)) {
         (Some(tile), _) => tile,
@@ -642,13 +650,14 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
         next.fit_tile_to_art(d);
     }
     let tile = next.tile;
-    // Copies made from the same next id are equal when the art matches the tile art.
-    let fresh = |art: &[Arc<Node>]| copies(&mut Document::clone(d), art);
-    if tile == def.tile && fresh(&def.art) == fresh(&src) {
+    // Copies made from the same next id are equal when the art matches the tile art. Tile art that shares
+    // too large a mask to copy does not match.
+    let fresh = |art: &[Arc<Node>]| copies(&mut Document::clone(d), art).ok();
+    if tile == def.tile && fresh(&def.art).is_some_and(|tile_art| fresh(&src).is_some_and(|art| art == tile_art)) {
         return Ok(json!({ "name": name }));
     }
     s.edit("Replace Pattern Art", |d, _| {
-        let art: Vec<Arc<Node>> = copies(d, &src).into_iter().map(Arc::new).collect();
+        let art: Vec<Arc<Node>> = copies(d, &src)?.into_iter().map(Arc::new).collect();
         if let Some(def) = d.pattern_mut(&name) {
             def.art = art;
             def.tile = tile;
@@ -691,6 +700,7 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     if def.art.is_empty() {
         return Err(bad(C, "no artwork"));
     }
+    check_shared_masks(def.art.iter().map(|n| &**n))?;
     let unpainted = vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0);
     let marker = Node::path(NodeId(0), craft_geom::shapes::rectangle(def.tile), unpainted);
     let mut art = Node::group(NodeId(0), std::iter::once(Arc::new(marker)).chain(def.art.iter().cloned()).collect());
@@ -744,6 +754,8 @@ fn pattern_add_from_document(s: &mut Session, p: &Value) -> Result<Value> {
         clip.source_profiles = Some(super::colormgmt::effective_profiles(&src));
         clip.type_measured = src.type_measured.clone();
         clip.source_canvas = src.canvas;
+        // Before the colors are converted, which copies the mask of each object.
+        clip.check_paste_masks(st, 1)?;
         let (converted, _) = super::colormgmt::paste_profiles(&clip, &d, None, true, false);
         let imported = converted.as_ref().unwrap_or(&clip).import_into(&mut d, &SwatchChoices::add_all(), false)?;
         (patternlib::imported_name(&imported, name), imported.added != 0)
@@ -974,7 +986,7 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
         let art = edited_tile_art(d, pe.layer).unwrap_or_default();
         let name = unique_pattern_name(d, wanted.as_deref().unwrap_or(&format!("{} copy", pe.pattern.trim())));
         def.name = name.clone();
-        def.art = copies(d, &art).into_iter().map(Arc::new).collect();
+        def.art = copies(d, &art)?.into_iter().map(Arc::new).collect();
         if def.size_tile_to_art {
             def.fit_tile_to_art(d);
         }

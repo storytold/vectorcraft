@@ -111,7 +111,8 @@ impl SymbolLibrary {
 
     /// Document `src`'s symbols `names` (empty: all the Symbols panel lists, in panel order) as a
     /// library named `name`: the symbols, the symbols they nest and every other resource they use,
-    /// with their Symbol Options.
+    /// with their Symbol Options. An error when the library would copy the opacity masks shared in their
+    /// art into too many objects.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         // Each name's first place in the panel, looked up rather than scanned for: scanning the
         // symbols for each one made a library of N symbols cost N² comparisons.
@@ -129,6 +130,7 @@ impl SymbolLibrary {
             false => wanted.contains(s.name.as_str()),
         });
         let clip = Clipboard::gather(src, picked.map(|s| instance(&s.name)).collect());
+        clip.check_document_masks().map_err(|e| e.to_string())?;
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
             if let Some(ch) = Arc::make_mut(l).children_mut() {

@@ -485,9 +485,9 @@ impl Clipboard {
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
     /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
     /// when there are no objects or their visual bounds have no area. An error when the document would
-    /// copy the opacity masks the objects share into too many objects ([`Self::check_mask_copies`]).
+    /// copy the opacity masks the objects share into too many objects ([`Self::check_document_masks`]).
     fn cropped(&self) -> Result<Option<(Document, Rect, Vec<String>)>> {
-        self.check_mask_copies(1)?;
+        self.check_document_masks()?;
         let Some(visual) = self.bounds().filter(has_area) else { return Ok(None) };
         let doc = self.shown_document();
         // The visual bounds, with room for rounding.
@@ -575,7 +575,7 @@ impl Clipboard {
     /// Path coordinates are already points. Give even a horizontal or vertical
     /// unpainted path a non-empty artboard without changing its scale.
     fn legacy_paths(&self) -> Option<Vec<u8>> {
-        if !self.has_legacy_paths() || self.check_mask_copies(1).is_err() {
+        if !self.has_legacy_paths() || self.check_document_masks().is_err() {
             return None;
         }
         let mut b = self.bounds()?;
@@ -597,13 +597,13 @@ impl Clipboard {
     /// looks. The app asks for the types on the UI thread, so the art is measured by its visual
     /// bounds, without its brush art and effects: a PNG that those make too large is listed here and
     /// left out when it is made ([`Self::flavour_data`]). Objects that share too large an opacity mask
-    /// ([`Self::check_mask_copies`]) offer only the text of type.
+    /// ([`Self::check_document_masks`]) offer only the text of type.
     pub fn flavour_types(&self, svg: bool, pdf: bool, emf: bool) -> Vec<&'static str> {
         if !self.has_art() {
             return vec![];
         }
         let type_only = self.nodes.iter().all(type_only);
-        if self.check_mask_copies(1).is_err() {
+        if self.check_document_masks().is_err() {
             return if type_only { vec![TEXT] } else { vec![] };
         }
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || type_only;
@@ -662,9 +662,9 @@ impl Clipboard {
     }
 
     /// The note of a Copy that makes no formats of its art, because each would copy the opacity masks
-    /// the objects share into too many objects ([`Self::check_mask_copies`]). `None` for other copies.
+    /// the objects share into too many objects ([`Self::check_document_masks`]). `None` for other copies.
     pub fn mask_note(&self) -> Option<String> {
-        self.check_mask_copies(1).is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
+        self.check_document_masks().is_err().then(|| TOO_MANY_MASK_COPIES.to_string())
     }
 
     /// One of [`Self::flavour_types`], made; without data when it can't be made (art too large to

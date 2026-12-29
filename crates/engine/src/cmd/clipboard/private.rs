@@ -118,13 +118,13 @@ impl Clipboard {
 
     /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` past it, and
     /// for a copy that holds more than [`Self::from_private`] takes, or that would hold the opacity masks
-    /// the objects share too many times ([`Self::check_mask_copies`]).
+    /// the objects share too many times ([`Self::check_document_masks`]).
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_with_limit(super::process_tag(), max_bytes)
     }
 
     fn private_with_limit(&self, process: Option<u64>, max_bytes: usize) -> Option<Vec<u8>> {
-        self.check_mask_copies(1).ok()?;
+        self.check_document_masks().ok()?;
         let mut profiles = self.source_settings.carried_profiles();
         // A read takes the images and the profiles together up to a limit.
         let unpacked = self.images.values().map(|i| i.bytes.len()).chain(profiles.values().map(Vec::len)).fold(0_u64, |sum, n| sum + n as u64);

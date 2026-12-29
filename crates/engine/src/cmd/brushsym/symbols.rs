@@ -8,6 +8,7 @@ use super::{
     color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
     switch_or, symbol_art_roots,
 };
+use crate::cmd::object::check_shared_masks;
 use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::{VariantBases, VariantLookup};
@@ -410,8 +411,10 @@ fn refuse_clipping_path(d: &Document, ids: &[NodeId], cmd: &str, what: &str) -> 
 
 /// The objects `ids` as the art of a symbol, each with the text wrap options it takes along from a live
 /// object it leaves ([`crate::cmd::textwrap::taken_to`]). An instance goes where the last of them is, or,
-/// with `keep_art`, the art is a copy and the objects stay.
+/// with `keep_art`, the art is a copy and the objects stay. The symbol gets a copy of an opacity mask for
+/// each object that shares it, so too many of them are an error ([`check_shared_masks`]).
 fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<Node> {
+    check_shared_masks(ids.iter().filter_map(|id| d.node(*id)))?;
     let to = ids.last().filter(|_| !keep_art).and_then(|id| d.parent_of(*id));
     let taken = ids.iter().filter_map(|id| crate::cmd::textwrap::taken_to(d, *id, to));
     as_one_art(taken.map(std::borrow::Cow::into_owned).collect()).ok_or_else(|| EngineError::Other("nothing selected".into()))
@@ -1250,6 +1253,7 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let name = d.base_symbol(name_param(p, C)?).to_string();
     let sym = d.symbols.iter().find(|x| x.name == name).cloned().ok_or_else(|| bad(C, format!("no symbol named `{name}`")))?;
+    check_shared_masks([&*sym.art])?;
     let given = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty());
     let new = d.unique_symbol_name(&given.map_or_else(|| format!("{} copy", name.trim()), str::to_string));
     let size = natural_size(d, &name);
