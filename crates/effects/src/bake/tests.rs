@@ -550,8 +550,9 @@ fn the_adjustment_of_a_member_recolors_the_facets_of_its_groups_bevel() {
         let got = facets(one, own);
         assert_eq!(got.len(), want.len(), "{what}");
         for (got, want) in got.iter().map(Color::to_rgb).zip(want) {
-            let off = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-            assert!(off < 5e-3, "{what}: {got:?}, not {want:?}");
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 5e-3, "{what}: {got:?}, not {want:?}");
+            }
         }
     }
 }
