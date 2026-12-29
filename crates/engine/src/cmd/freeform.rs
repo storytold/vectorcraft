@@ -11,7 +11,9 @@ use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
-use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, number_or, point_indices, point_param, switch_or};
+use super::{
+    CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, is_reading_saved_step, number_or, point_indices, point_param, switch_or,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -253,9 +255,13 @@ struct Space {
     scale: f64,
 }
 
-/// The `opacity` / `spread` convention: 0..1, or a percentage above 1.
+/// The `opacity` / `spread` convention: 0..1, or a percentage above 1. A number below 0 or above 100
+/// is an error. While a saved step plays, the nearest end is used, as when the step was recorded.
 fn fraction(v: &Value, key: &str) -> std::result::Result<f32, String> {
     let x = v.as_f64().ok_or_else(|| format!("`{key}` must be a number"))?;
+    if !(0.0..=100.0).contains(&x) && !is_reading_saved_step() {
+        return Err(format!("`{key}` must be from 0 to 1, or a percentage up to 100, not {v}"));
+    }
     Ok((if x > 1.0 { x / 100.0 } else { x }).clamp(0.0, 1.0) as f32)
 }
 
@@ -480,7 +486,10 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     let item = super::gradient::gradient_item_target(s, p, C)?;
     let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
     let owner = point_owner(s, p, C, !stroke)?;
-    let at = point_param(p, "at").ok_or_else(|| bad(C, "missing `at` [x, y]"))?;
+    let at = point_param(p, "at").ok_or_else(|| {
+        let message = if p.get("at").is_none() { "missing `at` [x, y]" } else { "`at` must be [x, y]" };
+        bad(C, message)
+    })?;
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i),
@@ -626,6 +635,10 @@ fn split_line(s: &mut Session, p: &Value) -> Result<Value> {
     let line = index_param(p, "line", C)?;
     let segment = index_param(p, "segment", C)?;
     let t = number_or(p, "t", 0.5, C)?;
+    // A saved step takes the nearest end, as when it was recorded.
+    if !(0.0..=1.0).contains(&t) && !is_reading_saved_step() {
+        return Err(bad(C, format!("`t` must be from 0 to 1, not {t}")));
+    }
     let index = edit(s, p, C, |f, _| f.split_line(line, segment, t).ok_or_else(|| format!("no segment {segment} on line {line}")))?;
     s.select_freeform_point(Some(index), owner);
     Ok(json!({ "index": index }))
