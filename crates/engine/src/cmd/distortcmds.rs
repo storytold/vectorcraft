@@ -13,7 +13,7 @@ use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Res
 use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
     PinSet, arap, bounds_in_perspective, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
-    smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
+    smooth_closed_start, start_warp_corner_axes, stroke_owner, warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
@@ -1143,9 +1143,12 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
     let deformed = arap::deform(&mesh, &pins);
     let f = |q: Point| mesh.map(&deformed, q);
     s.edit("Puppet Warp", |d, _| {
-        d.start_corner_axes(ids.iter().copied(), None);
+        let placements = d.corner_placements(ids.iter().copied());
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if let Some(&placement) = placements.get(id) {
+                start_warp_corner_axes(n, placement, None);
+            }
             warp_node_with(n, &f);
         }
         Ok(())

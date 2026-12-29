@@ -1003,13 +1003,13 @@ fn apply_transform_moving_guides(
                 }
                 let frame = frame_for(id);
                 let by = stored_transform_in(frame, xf);
-                if let Some(placement) = corners.get(copied_from.get(id).unwrap_or(id)) {
-                    n.start_corner_axes(*placement, Some((by, sc.repeater_extent)));
-                }
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     // A frame out of reach is refused: transforming the object would scale its type.
                     if objects && areas && super::bounds::area_text(n).is_some() {
                         return Err(bad("object.transform", "an area type frame would reach past the canvas"));
+                    }
+                    if let Some(placement) = corners.get(copied_from.get(id).unwrap_or(id)) {
+                        n.start_corner_axes(*placement, Some((by, sc.repeater_extent)));
                     }
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                     if before_extent.is_some() {

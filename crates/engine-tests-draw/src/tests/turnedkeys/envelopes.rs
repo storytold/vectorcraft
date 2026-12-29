@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Vec2};
 use vectorcraft_doc::live::EnvelopeMap;
 use vectorcraft_doc::{EnvelopeKind, NodeKind, OpacityMask, RepeatSpec, RepeaterExtent};
+use vectorcraft_tools::distort::perspective::{Plane, set_attachment};
 
 use super::*;
 
@@ -112,11 +113,61 @@ fn an_older_envelope_in_a_turned_key_gets_no_axes_from_a_move_or_a_stretch() {
     assert_eq!((corners, axes), (None, None));
 }
 
+/// Whether the top object envelope has corner axes.
 fn has_corner_axes(n: &Node) -> bool {
     let NodeKind::Envelope { kind, .. } = &n.kind else { panic!("expected an envelope") };
     matches!(**kind, EnvelopeKind::TopObject { axes: Some(_), .. })
 }
 
+/// Rotating a copy starts its axes from the drawn corners and leaves the original envelope alone.
+#[test]
+fn rotating_a_copy_of_an_older_envelope_in_a_turned_key_keeps_the_drawn_corners() {
+    let kinds = [true, false].map(|copy| {
+        let mut s = session();
+        let (e, _) = older_key(&mut s);
+        let before = stored(&s, e);
+        s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+        let reply = s.execute("object.rotate", &json!({"angle": 30, "copy": copy})).unwrap();
+        let id = NodeId(reply["ids"][0].as_u64().unwrap());
+        if copy {
+            assert_ne!(id, e);
+            assert_eq!(stored(&s, e), before);
+        }
+        let rotated = stored(&s, id);
+        assert!(has_corner_axes(&rotated));
+        let NodeKind::Envelope { kind, .. } = rotated.kind else { panic!("expected an envelope") };
+        kind
+    });
+    assert_eq!(kinds[0], kinds[1]);
+}
+
+/// Attaching an older envelope in a turned key to a perspective plane starts its axes.
+#[test]
+fn attaching_an_older_envelope_in_a_turned_key_starts_its_axes() {
+    let (mut s, _) = crate::tests_persp_select::persp_session();
+    let (e, _) = older_key(&mut s);
+    s.execute("perspective.attach", &json!({"ids": [e.0], "plane": "right"})).unwrap();
+    assert!(has_corner_axes(&stored(&s, e)));
+}
+
+/// A perspective move that would take an older envelope past the horizon leaves it and Undo alone.
+#[test]
+fn refusing_a_perspective_move_keeps_an_older_envelope_in_a_turned_key_unchanged() {
+    let (mut s, _) = crate::tests_persp_select::persp_session();
+    let (e, _) = older_key(&mut s);
+    let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+    // Put the stored box 10 points from the right plane's vanishing point, at (104, 360) to (774, 400).
+    n.transform(Affine::translate((104.0, 360.0)) * Affine::scale_non_uniform(670.0 / 60.0, 2.0) * Affine::translate((-220.0, -240.0)), false);
+    set_attachment(n, Plane::Right, 0.0);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    assert_ne!(before.corner_placement(e), Affine::IDENTITY);
+    let p = json!({"ids": [e.0], "from": [584, 380], "to": [551, 380], "snap": false});
+    let error = s.execute("perspective.move", &p).unwrap_err();
+    assert!(error.to_string().contains("would cross the horizon"), "{error}");
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_steps(&s)), (before, steps));
+}
+
+/// Resizing only a Repeater's boundary leaves its source envelope without axes.
 #[test]
 fn resizing_a_repeaters_boundary_keeps_its_source_envelope_without_axes() {
     let mut s = session();
@@ -130,6 +181,7 @@ fn resizing_a_repeaters_boundary_keeps_its_source_envelope_without_axes() {
     assert!(!has_corner_axes(&repeat.children().unwrap()[0]));
 }
 
+/// An unturned Repeat starts axes in the turned keys of its linked mask.
 #[test]
 fn an_unturned_repeat_starts_axes_in_its_linked_mask() {
     let mut s = session();

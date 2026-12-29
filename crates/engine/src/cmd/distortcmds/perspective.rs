@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
-use vectorcraft_doc::RepeaterExtent;
 use vectorcraft_doc::hit::drawn_transform;
-use vectorcraft_tools::distort::affine_of;
+use vectorcraft_tools::distort::start_warp_corner_axes;
 
 use crate::cmd::edit::{check_editable, not_editable};
 use crate::cmd::oncanvas::holding;
@@ -325,7 +324,7 @@ type Corners = HashMap<NodeId, Affine>;
 fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, corners: &Corners, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     if let Some(placement) = corners.get(&id) {
-        n.start_corner_axes(*placement, affine_of(h).map(|a| (a, RepeaterExtent::Whole)));
+        start_warp_corner_axes(n, *placement, Some(h));
     }
     let [from, to] = [planes.from, planes.to].map(|h| h.and_then(|h| h.inverse()));
     let before = from.map(|hi| members_in_front(n, symbols, &hi)).unwrap_or_default();

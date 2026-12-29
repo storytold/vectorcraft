@@ -604,8 +604,8 @@ fn snapped_art(
     };
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
-        Arc::make_mut(&mut after).start_corner_axes(ids.iter().copied(), Some((xf, sc.repeater_extent)));
-        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
+        let corners = after.corner_placements(ids.iter().copied());
+        transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false), &corners);
         if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
@@ -617,11 +617,21 @@ fn snapped_art(
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
-fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
+fn transform_and_snap<'a>(
+    d: &mut Document,
+    at: impl Iterator<Item = &'a [usize]> + Clone,
+    xf: Affine,
+    sc: Scaling,
+    areas: bool,
+    corners: &HashMap<NodeId, Affine>,
+) {
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
             && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
+            if let Some(&placement) = corners.get(&n.id) {
+                n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
+            }
             transform_node(n, xf, sc, true);
         }
     }

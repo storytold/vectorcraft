@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, PuppetPin, PuppetPins};
 
 use super::arap::{self, Mesh, MeshOptions, default_pins};
-use super::{BLUE, collect_points, warp_node};
+use super::{BLUE, collect_points, start_warp_corner_axes, warp_node};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// Outlines and bounds of the given objects (what the mesh is built over).
@@ -168,7 +168,7 @@ pub fn warp_from_rest(doc: &mut Document, ids: &[NodeId], pins: Vec<PuppetPin>, 
         for (id, r) in ids.iter().zip(&rest) {
             let mut n = Node::clone(r);
             if moved {
-                n.start_corner_axes(placements.get(id).copied().unwrap_or(Affine::IDENTITY), None);
+                start_warp_corner_axes(&mut n, placements.get(id).copied().unwrap_or(Affine::IDENTITY), None);
             }
             warp_node(&mut n, &f, None, None);
             *doc.node_mut(*id).ok_or("the artwork is gone")? = n;

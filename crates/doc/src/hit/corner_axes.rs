@@ -9,6 +9,7 @@ use craft_geom::{Affine, Vec2};
 
 use super::drawn::{lineage_at, places_keys};
 use crate::live::envelope_frame;
+use crate::pattern::MaskScope;
 use crate::{Document, Node, NodeId, NodeKind, RepeaterExtent};
 
 /// Whether `m` turns, reflects or slants art, so that contents found along the page would not follow it.
@@ -21,12 +22,13 @@ fn only_moves(xf: Option<(Affine, RepeaterExtent)>) -> bool {
     xf.is_some_and(|(a, _)| a.with_translation(Vec2::ZERO) == Affine::IDENTITY)
 }
 
-/// Whether `n`, an object in it or the art of a linked opacity mask in it is a top object envelope
-/// without corner axes.
-fn awaits_axes(n: &Node) -> bool {
+/// Whether the edit reaches a top object envelope without corner axes in `n` or its mask art.
+fn awaits_axes(n: &Node, outer: MaskScope, by_points: Option<&dyn Fn(&Node) -> bool>) -> bool {
+    let by_points = by_points.filter(|maps| maps(n));
+    let scope = if by_points.is_some() { outer } else { outer.at(n) };
     matches!(&n.kind, NodeKind::Envelope { kind, .. } if kind.lacks_axes())
-        || n.children().into_iter().flatten().any(|c| awaits_axes(c))
-        || n.extras().mask.as_ref().is_some_and(|m| m.linked && awaits_axes(&m.art))
+        || n.children().into_iter().flatten().any(|c| awaits_axes(c, scope, by_points))
+        || by_points.is_none() && n.extras().mask.as_ref().is_some_and(|m| scope.moves(m) && awaits_axes(&m.art, scope.mask_art(), None))
 }
 
 /// The transform from where each key of blend `n` is stored to where it is drawn, when `placement` draws
@@ -47,7 +49,9 @@ fn key_placements(n: &Node, placement: Affine) -> Vec<Affine> {
 }
 
 /// [`Node::start_corner_axes`] of `n`, which holds an envelope without axes.
-fn start(n: &mut Node, placement: Affine, xf: Option<(Affine, RepeaterExtent)>) {
+fn start(n: &mut Node, placement: Affine, xf: Option<(Affine, RepeaterExtent)>, outer: MaskScope, by_points: Option<&dyn Fn(&Node) -> bool>) {
+    let by_points = by_points.filter(|maps| maps(n));
+    let scope = if by_points.is_some() { outer } else { outer.at(n) };
     let whole = xf.map(|(a, _)| (a, RepeaterExtent::Whole));
     let xf = if n.extras().graph.is_some() { whole } else { xf };
     let keys = key_placements(n, placement);
@@ -65,16 +69,17 @@ fn start(n: &mut Node, placement: Affine, xf: Option<(Affine, RepeaterExtent)>) 
     };
     if visit_children {
         for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-            if awaits_axes(c) {
-                start(Arc::make_mut(c), keys.get(i).copied().unwrap_or(placement), child_xf);
+            if awaits_axes(c, scope, by_points) {
+                start(Arc::make_mut(c), keys.get(i).copied().unwrap_or(placement), child_xf, scope, by_points);
             }
         }
     }
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && m.linked
-        && awaits_axes(&m.art)
+    if by_points.is_none()
+        && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && scope.moves(m)
+        && awaits_axes(&m.art, scope.mask_art(), None)
     {
-        start(Arc::make_mut(&mut m.art), placement, xf);
+        start(Arc::make_mut(&mut m.art), placement, xf, scope.mask_art(), None);
     }
 }
 
@@ -86,11 +91,19 @@ impl Node {
     /// same until the edit. Ones that the edit only moves or stretches along the page both as stored and
     /// as drawn keep their axes as they are. [`Node::transform`] starts axes for envelopes drawn as stored.
     /// A boundary-only Repeater resize leaves the axes of its source art alone. Repeaters inside
-    /// a Repeat's source art or a graph scale whole. Linked opacity masks are visited even when
-    /// the edit skips the source art.
+    /// a Repeat's source art or a graph scale whole. Opacity masks that move with the object are
+    /// visited even when the edit skips the source art.
     pub fn start_corner_axes(&mut self, placement: Affine, xf: Option<(Affine, RepeaterExtent)>) {
-        if !only_moves(xf) && awaits_axes(self) {
-            start(self, placement, xf);
+        self.start_corner_axes_in(placement, xf, None);
+    }
+
+    /// Start axes as in [`Self::start_corner_axes`]. A warp with `by_points` visits the children of
+    /// each object the predicate matches and skips its mask. It transforms other objects whole,
+    /// including their masks that move with them.
+    pub fn start_corner_axes_in(&mut self, placement: Affine, xf: Option<(Affine, RepeaterExtent)>, by_points: Option<&dyn Fn(&Node) -> bool>) {
+        let scope = MaskScope::default();
+        if !only_moves(xf) && awaits_axes(self, scope, by_points) {
+            start(self, placement, xf, scope, by_points);
         }
     }
 }
@@ -108,13 +121,14 @@ impl Document {
     pub fn corner_placements(&self, ids: impl IntoIterator<Item = NodeId>) -> HashMap<NodeId, Affine> {
         let placed = |(id, path): (NodeId, Vec<usize>)| {
             let nodes = lineage_at(self, &path)?;
-            awaits_axes(nodes.last()?).then(|| (id, super::lineage_transform(&nodes)))
+            awaits_axes(nodes.last()?, MaskScope::default(), None).then(|| (id, super::lineage_transform(&nodes)))
         };
         self.index_paths(ids).into_iter().filter_map(placed).filter(|(_, m)| turns(*m)).collect()
     }
 
     /// [`Node::start_corner_axes`] for the objects `ids` with the edit's stored transform and Repeater
-    /// resize policy in `xf`.
+    /// resize policy in `xf`. Skips objects that no blend draws turned. Their own turned keys
+    /// are handled by [`Node::start_corner_axes`] or [`Node::transform`].
     pub fn start_corner_axes(&mut self, ids: impl IntoIterator<Item = NodeId>, xf: Option<(Affine, RepeaterExtent)>) {
         if only_moves(xf) {
             return;
