@@ -697,7 +697,7 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
 /// export that writes the art past the pages and in clip groups whole (WMF, PICT, CMX): nothing it
 /// draws is cut by a page's edge or a clipping path.
 pub(super) fn whole_art_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
-    let mut walk = Printed { uncombined: Some(Uncombined::SHAPES), ..Printed::new(d) };
+    let mut walk = Printed { uncombined: Some(Uncombined::SHAPES), unclipped: true, ..Printed::new(d) };
     let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
         walk.node(l, areas.as_ref());
@@ -711,7 +711,7 @@ pub(super) fn whole_art_warnings(d: &Document, layers: &[Arc<Node>], areas: Opti
 /// of it), and the hidden art that `hidden` writes, about compound shapes too complex to combine. For
 /// an export that writes the art in clip groups whole and gives no warning about type (DXF, DWG).
 pub(super) fn members_apart_warning(d: &Document, areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Option<String> {
-    let mut walk = Printed { hidden, uncombined: Some(Uncombined::SHAPES), ..Printed::new(d) };
+    let mut walk = Printed { hidden, uncombined: Some(Uncombined::SHAPES), unclipped: true, ..Printed::new(d) };
     let areas = areas.map(PrintAreas::Sheet);
     for l in &d.layers {
         walk.node(l, areas.as_ref());
@@ -928,6 +928,8 @@ struct Printed<'a> {
     ruby_omitted: BTreeSet<NodeId>,
     /// The art too complex to combine among what was walked so far. `None` when that is not checked.
     uncombined: Option<Uncombined>,
+    /// Whether the output writes the art in clip groups whole, also outside their clipping paths.
+    unclipped: bool,
     /// Whether the walk is in a hidden object that the output writes.
     in_hidden: bool,
     /// The pages an export crops to (empty: none is checked), and the objects of the document whose
@@ -1167,6 +1169,7 @@ impl<'a> Printed<'a> {
             overflow: BTreeSet::new(),
             ruby_omitted: BTreeSet::new(),
             uncombined: None,
+            unclipped: false,
             in_hidden: false,
             pages: &[],
             cut: BTreeSet::new(),
@@ -1375,7 +1378,7 @@ impl<'a> Printed<'a> {
             NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } => Some(*clip),
             _ => None,
         };
-        let open = !moved && container_clip == Some(false);
+        let open = !moved && container_clip.is_some_and(|clip| !clip || self.unclipped);
         let bounds = (!open && (areas.is_some() || container_clip == Some(true))).then(|| self.painted_bounds(n)).flatten();
         if let Some(a) = areas
             && !open
@@ -1529,7 +1532,8 @@ impl<'a> Printed<'a> {
                 }
                 // The measured bounds include the move. Bring them back to child coordinates
                 // so the clip is intersected before the query is translated to its parent.
-                let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
+                let clipped =
+                    bounds.filter(|_| *clip && !self.unclipped).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
                 let areas = clipped.as_ref().or(areas);
                 if *clip && let Some((mask, rest)) = vectorcraft_doc::split_clipping_path(children) {
                     let rest: Vec<Arc<Node>> = rest.cloned().collect();
@@ -3460,6 +3464,23 @@ mod tests {
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         Arc::make_mut(&mut doc.layers[0]).visible = false;
         assert_eq!(found(&mut s, "dxf"), [1, 0], "a hidden layer");
+
+        // A filled compound shape in a clip group, outside its clipping path: only EMF leaves it out.
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mask = Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(570.0, 570.0, 590.0, 590.0)), Default::default()));
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        layer.visible = true;
+        let members = layer.children_mut().unwrap();
+        members.retain(|n| n.is_compound_shape());
+        let mut shape = members.pop().unwrap();
+        let black = Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        Arc::make_mut(&mut shape).appearance = vectorcraft_doc::Appearance::basic(black, Paint::None, 0.0);
+        let id = doc.alloc_id();
+        let set = Node::new(id, NodeKind::Group { children: vec![mask, shape], clip: true });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(set));
+        for (format, expected) in [("emf", [0, 0]), ("wmf", [1, 0]), ("pict", [1, 0]), ("cmx", [1, 0]), ("dxf", [1, 0])] {
+            assert_eq!(found(&mut s, format), expected, "outside the clipping path, {format}");
+        }
     }
 
     /// All the type of a clipping path shapes its region, but the type on a template layer in the

@@ -930,18 +930,19 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
 /// Is `n`, or a visible object in it that takes part in Pathfinder operations ([`shape_members`]), a
 /// compound shape too complex to combine ([`vectorcraft_render::effects::compound_shape_too_complex`]),
 /// or a clip group whose clipping path clips by only some of its members
-/// ([`vectorcraft_render::effects::clips_partly`])? Without `clips`, only the clip groups that a live
-/// Pathfinder effect takes its shapes from count.
+/// ([`vectorcraft_render::effects::clips_partly`])? Without `clips`, only the clipping paths in art that
+/// a live Pathfinder effect takes its shapes from count.
 fn holds_uncombined(d: &Document, n: &Node, clips: bool) -> bool {
     use vectorcraft_render::effects::{clips_partly, compound_shape_too_complex, measuring_effects, outline_object, stroke::without_lobe_fallback};
 
     let hook = |c: &Node| outline_object(Some(d), c);
     let shape_refused = || without_lobe_fallback(|| measuring_effects(|| compound_shape_too_complex(Some(d), n, Some(&hook))));
     let clips = clips || last_operation(n).is_some();
+    let takes = |c: &Arc<Node>| clips || !n.clipping_path().is_some_and(|clip| Arc::ptr_eq(clip, c));
     n.visible
         && (clips && n.clipping_path().is_some_and(|clip| clips_partly(clip))
             || n.is_compound_shape() && shape_refused()
-            || shape_members(n).any(|c| holds_uncombined(d, c, clips)))
+            || shape_members(n).any(|c| takes(c) && holds_uncombined(d, c, clips)))
 }
 
 /// The error of Pathfinder command `label` for art that [`holds_uncombined`] shapes.
@@ -2208,7 +2209,7 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(too_complex(TRAP_LABEL));
         }
         let art = trap::TrapArt::of(d, &roots)?;
-        let scopes = art.scopes()?;
+        let scopes = art.scopes(d)?;
         if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| pathfinder_leaves_nothing(d, n))) {
             let label = "Trap";
             return Err(EngineError::Other(format!("{label}: the effects of the selected art leave nothing")));
@@ -3737,14 +3738,23 @@ mod unite_tests {
     }
 
     /// Traps between the objects of one clip group go inside it, where its clipping path clips them,
-    /// so they are made also when that path clips by only some of its members.
+    /// so they are made also when that path clips by only some of its members or is a compound shape
+    /// too complex to combine. Traps with an object outside the group need the region of that path.
     #[test]
     fn trap_works_inside_a_clip_group_whose_clipping_path_is_too_complex_to_combine() {
-        let (mut s, [group, ..]) = session_with_bars_too_complex_to_combine();
-        s.execute("select.set", &json!({"ids": [group]})).unwrap();
-        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
-        let traps = NodeId(made["ids"][0].as_u64().unwrap());
-        assert_eq!(s.doc().unwrap().doc.parent_of(traps), Some(group));
+        for compound in [false, true] {
+            let (mut s, [group, _, black]) = session_with_bars_too_complex_to_combine();
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let clip = Arc::make_mut(&mut doc.node_mut(group).unwrap().children_mut().unwrap()[0]);
+            (clip.extras_mut().compound_shape, clip.extras_mut().clip_intersect) = (compound, !compound);
+            s.execute("select.set", &json!({"ids": [group, black]})).unwrap();
+            let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err();
+            assert_eq!(error.to_string(), format!("Trap: {}", po::PathOpsError::TooComplex), "compound shape: {compound}");
+            s.execute("select.set", &json!({"ids": [group]})).unwrap();
+            let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+            let traps = NodeId(made["ids"][0].as_u64().unwrap());
+            assert_eq!(s.doc().unwrap().doc.parent_of(traps), Some(group), "compound shape: {compound}");
+        }
     }
 
     /// 200 squares in one place overlap in 19,900 pairs, past the budget that the area of a compound

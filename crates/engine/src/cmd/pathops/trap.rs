@@ -13,7 +13,7 @@ use vectorcraft_render::effects;
 use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, top_fill, trap_appearance, try_traps_between};
 
 use super::{
-    Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
+    Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, holds_uncombined, leaves, node_path,
     offsets_stay_outside, operated_leaves, shape_node, style_of, takes_offsets, too_complex,
 };
 
@@ -265,7 +265,7 @@ impl TrapArt {
     /// A clip group shows only what is inside its clipping path, but it clips the traps inside it as
     /// well, so those are made from the whole shapes in it, whatever else is selected. Shapes that
     /// don't show at all are left out.
-    pub(super) fn scopes(&self) -> Result<Vec<Scope>> {
+    pub(super) fn scopes(&self, d: &Document) -> Result<Vec<Scope>> {
         let new = |clip| (clip, Scope { clip, sources: vec![], shapes: vec![] });
         // In paint order, what any two shapes share is what two neighbors between them share.
         let mut scopes: BTreeMap<Option<usize>, Scope> = (1..self.shapes.len()).map(|i| new(self.clip_around(i - 1, i))).collect();
@@ -280,7 +280,7 @@ impl TrapArt {
             let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
             for (clip, below) in [(None, 0)].into_iter().chain(clips) {
                 let Some(scope) = scopes.get_mut(&clip) else { continue };
-                let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
+                let (path, rule) = self.cut(d, whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
                 if !path.is_empty() {
                     scope.sources.push(TrapSource { path, rule, fill: fill.clone() });
                     scope.shapes.push(i);
@@ -291,7 +291,7 @@ impl TrapArt {
     }
 
     /// `path` where the clip groups among `steps`, which hold it, show it.
-    fn cut(&self, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
+    fn cut(&self, d: &Document, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
         let mut clips = steps.iter().copied().filter(|s| self.clips(*s)).peekable();
         let Some(outermost) = clips.peek().copied() else { return Ok((path, rule)) };
         let mut region: Option<Arc<Clip>> = None;
@@ -299,7 +299,7 @@ impl TrapArt {
             let Some(first) = self.steps.get(s).and_then(|s| s.clip.as_ref()) else { continue };
             let inner = match regions.get(&(s, outermost)) {
                 Some(known) => known.clone(),
-                None if effects::clips_partly(first) => return Err(too_complex(effects::trap::TRAP_LABEL)),
+                None if effects::clips_partly(first) || holds_uncombined(d, first, true) => return Err(too_complex(effects::trap::TRAP_LABEL)),
                 None => Arc::new(clip_region(first, region.as_deref(), UNITE_RUN_PRECISION)?),
             };
             regions.insert((s, outermost), inner.clone());
