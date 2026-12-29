@@ -1727,11 +1727,21 @@ impl SaveJob {
     /// [`crate::EngineError::Cancelled`]: the filler fails, so `stream` keeps the file as it was
     /// (the atomic writer checks once more before it puts the file in place).
     pub fn write_streamed(&self, stream: StreamWrite) -> Result<Value> {
+        self.write_streamed_unless(|_, _| None, stream)
+    }
+
+    /// [`SaveJob::write_streamed`], once `stop` has seen the paths of every file it writes to a path
+    /// and the range of those named after their content: when `stop` returns a value, nothing is
+    /// written and that value is returned.
+    fn write_streamed_unless(&self, stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>, stream: StreamWrite) -> Result<Value> {
         let (Some(path), true) = (&self.plan.path, self.streams()) else {
-            return self.write(|p, b| stream(p, &mut |w| w.write_all(b)));
+            return self.write_unless_with_content_names(stop, |p, b| stream(p, &mut |w| w.write_all(b)));
         };
         self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
         crate::cancel::check()?;
+        if let Some(stopped) = stop(&[path.as_str()], Range::default()) {
+            return Ok(stopped);
+        }
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let ((limited, fallback), written) = stream_file(path, stream, |w| {
             let (limited, kept_lobes) = with_lobe_fallback(|| {
@@ -1925,10 +1935,55 @@ fn save_to_library(s: &mut Session) -> Result<Value> {
 }
 
 /// A save command: plan, then write with the file system (a native file as it is encoded).
-pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
+fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     if saves_library_graphic(s, mode, p) {
         return save_to_library(s);
     }
+    save_unless(s, mode, p, |_, _| None)
+}
+
+/// What [`save_to_new_names`] fails with when it wrote some of a copy's files before it found the
+/// name of another one taken.
+pub(crate) const COPY_INCOMPLETE: &str =
+    "another program created a file at one of the copy's names while it was written. That file was kept, so the copy is not complete";
+
+/// A save in `mode` that only creates files: `taken` tells whether a file is at a path, and the
+/// writers refuse a name that another program takes after that ([`super::new_names::only_create`]). `None` when
+/// a name is taken: nothing is written, and the caller tries another `path`. A name taken once a
+/// file of the copy is written is an error ([`COPY_INCOMPLETE`]). Images named after their content
+/// are written as in every save.
+pub(crate) fn save_to_new_names(s: &mut Session, mode: SaveMode, p: &Value, taken: &dyn Fn(&str) -> bool) -> Result<Option<Value>> {
+    let names = super::NewNames::default();
+    let (mut noted, mut stopped) = (0, false);
+    let stop = |paths: &[&str], content_named: Range<usize>| {
+        let own: Vec<&str> = paths.iter().enumerate().filter(|(i, _)| !content_named.contains(i)).map(|(_, path)| *path).collect();
+        if own.iter().any(|path| taken(path)) {
+            stopped = true;
+            return Some(Value::Null);
+        }
+        own.iter().for_each(|path| super::new_names::only_create(path));
+        noted = own.len();
+        None
+    };
+    let (saved, late) = names.run(|| super::asking_if_taken(|| save_unless(s, mode, p, stop)));
+    let error = match saved {
+        Ok(saved) => return Ok((!stopped).then_some(saved)),
+        Err(error) => error,
+    };
+    // A written name is no longer noted.
+    let left = names.take();
+    let none_written = left.len() == noted;
+    // The checks before the first write refuse a folder or a read-only file that came late with
+    // errors of their own.
+    if none_written && (late || left.iter().any(|path| taken(path))) {
+        return Ok(None);
+    }
+    Err(if late { bad(mode.command(), COPY_INCOMPLETE) } else { error })
+}
+
+/// [`save`] to files, once `stop` has seen their paths ([`SaveJob::write_streamed_unless`]): when it
+/// returns a value, nothing is written, the document stays as it is, and that value is returned.
+fn save_unless(s: &mut Session, mode: SaveMode, p: &Value, stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
     let job = save_job(s, plan)?;
     let given = job.plan.path_given;
@@ -1950,7 +2005,12 @@ pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> 
         }
         Ok(())
     };
-    let mut out = job.write_streamed(&mut write)?;
+    let mut stopped = false;
+    let stop = |paths: &[&str], content_named: Range<usize>| stop(paths, content_named).inspect(|_| stopped = true);
+    let mut out = job.write_streamed_unless(stop, &mut write)?;
+    if stopped {
+        return Ok(out);
+    }
     job.complete(s, uid);
     if let (Some(path), Some((metadata, digest))) = (target, wrote) {
         s.note_saved_file(SavedFile { uid, path, metadata, digest, scope: crate::file_access::ScopeHandle::capture_roots() });

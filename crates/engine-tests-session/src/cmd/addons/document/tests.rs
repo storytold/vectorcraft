@@ -141,6 +141,51 @@ fn a_link_out_of_the_write_root_takes_a_name() {
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
 }
 
+/// A link to a missing file keeps its name too: the copy takes the next number.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_nowhere_takes_a_name() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-dangling");
+    let (out, missing) = (dir.join("out"), dir.join("missing.svg"));
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = session();
+    let p = json!({"folder": out, "time": TIME, "format": "svg"});
+    let first = stamp(&mut s, p.clone()).unwrap()["path"].as_str().unwrap().to_owned();
+    std::fs::remove_file(&first).unwrap();
+    std::os::unix::fs::symlink(&missing, &first).unwrap();
+    let next = stamp(&mut s, p).unwrap();
+    assert_eq!(next["path"].as_str().unwrap(), first.replace(".svg", "-2.svg"));
+    assert_eq!(std::fs::read_link(&first).unwrap(), missing);
+    assert!(!missing.exists());
+}
+
+/// A document saved with a file per artboard copies the same way. While one of those names is taken the
+/// copy takes the next number for all of its files, and the artboard files that are there stay.
+#[test]
+fn a_timestamped_copy_replaces_no_artboard_file() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-board-files");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = boards();
+    s.execute("document.save", &json!({"path": dir.join("poster.vectorcraft"), "separateArtboards": true})).unwrap();
+    let p = json!({"folder": out, "time": TIME});
+    let first = stamp(&mut s, p.clone()).unwrap();
+    let main = first["path"].as_str().unwrap();
+    let boards: Vec<&str> = first["files"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|f| *f != main).collect();
+    assert_eq!(boards.len(), 3, "{first}");
+    std::fs::remove_file(main).unwrap();
+    for file in &boards {
+        std::fs::write(file, "kept").unwrap();
+    }
+    let second = stamp(&mut s, p).unwrap();
+    assert_eq!(second["path"].as_str().unwrap(), main.replace(".vectorcraft", "-2.vectorcraft"));
+    assert_eq!(second["files"].as_array().unwrap().len(), 4, "{second}");
+    for file in boards {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "kept", "{file}");
+    }
+    assert!(!Path::new(main).exists(), "nothing is written under the first number");
+}
+
 #[test]
 fn a_file_held_by_a_script_for_writing_takes_a_name() {
     use vectorcraft_engine_base::file_access::{ScriptGate, ScriptScope, check_write_unguarded, with_script_gate};
