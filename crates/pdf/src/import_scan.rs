@@ -202,7 +202,7 @@ impl Ocgs {
                 left_out.push(i);
                 continue;
             }
-            // Art marked with a membership dictionary can print where its first group doesn't.
+            // Art marked with a membership dictionary can print where the group of its layer doesn't.
             let print = if i == g && printing { prints } else { layer.print };
             printing &= layer.print;
             parent = Some(if layer.parent == parent && layer.print == print { i } else { self.copy_under(i, parent, print) });
@@ -1807,27 +1807,34 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// The group whose layer content marked with `d` (`id`) goes to, where `first` is the one
-    /// [`Ocgs::group_of`] gives. For visible membership content, use the first noted group that is
-    /// on in `/OCGs`, or look in the visibility expression if no such member is on. Use `first`
-    /// when no group is on or when the content is hidden.
+    /// [`Ocgs::group_of`] gives. Visible membership content goes to a noted group that is on and shows
+    /// it: the one in the visibility expression ([`Self::group_that_shows`]), which takes precedence over
+    /// `/OCGs` and `/P` where it is valid (ISO 32000-1, 8.11.2.2), else the first in `/OCGs`. `None` leaves
+    /// it on the layer round it, also under the policies `AnyOff` and `AllOff`, whose content shows because
+    /// a group is off. Use `first` when no member is on or when the content is hidden.
     fn shown_group(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, first: Option<usize>, shown: bool) -> Option<usize> {
-        if !shown || !is_membership(d, id) || first.is_some_and(|g| self.ocgs.is_on(g)) {
+        if !shown || !is_membership(d, id) {
+            return first;
+        }
+        let on = |id: &ObjectIdentifier| self.ocgs.noted_on(*id).is_some();
+        if let Some(expr) = d.get::<Array<'_>>(b"VE").filter(|expr| self.visibility_expression(expr, &on, 0).is_some()) {
+            return self.group_that_shows(&expr, false);
+        }
+        if matches!(d.get::<Name<'_>>(b"P").as_deref(), Some(b"AnyOff" | b"AllOff")) {
+            return None;
+        }
+        if first.is_some_and(|g| self.ocgs.is_on(g)) {
             return first;
         }
         let groups = d.get::<Array<'_>>(b"OCGs");
         let mut groups = groups.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref());
-        groups.find_map(|id| self.ocgs.noted_on(id.into())).or_else(|| self.expression_group(d)).or(first)
+        groups.find_map(|id| self.ocgs.noted_on(id.into())).or(first)
     }
 
-    /// The first noted group that is on in the visibility expression of membership dictionary `d`.
-    /// Skip groups under an odd number of `/Not` operators, and those in a part of the expression that
-    /// doesn't show the content. Return `None` if the expression is invalid or has no such group.
-    fn expression_group(&self, d: &Dict<'_>) -> Option<usize> {
-        self.group_that_shows(&d.get::<Array<'_>>(b"VE")?, false)
-    }
-
-    /// [`Self::expression_group`] in the part `expr` of an expression. `negated`: an odd number of `/Not`
-    /// operators is round it. A part deeper than [`Self::visibility_expression`] reads has no value.
+    /// The first noted group that is on in the part `expr` of a visibility expression. Groups under an odd
+    /// number of `/Not` operators don't count, nor do those in a part that doesn't show the content.
+    /// `negated`: an odd number of `/Not` operators is round `expr`. A part deeper than
+    /// [`Self::visibility_expression`] reads has no value.
     fn group_that_shows(&self, expr: &Array<'_>, negated: bool) -> Option<usize> {
         let on = self.visibility_expression(expr, &|id| self.ocgs.noted_on(*id).is_some(), 0)?;
         if on == negated {

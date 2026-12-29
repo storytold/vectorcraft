@@ -4955,7 +4955,11 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
             let warnings = r["warnings"].as_array().unwrap();
             assert_eq!(warnings.len(), usize::from(policy == "convert"), "{name}, {policy}: {warnings:?}");
             for warning in warnings {
-                assert!(warning.as_str().unwrap().contains(&format!("isn't a profile of {model} colors")), "{name}: {warnings:?}");
+                let expected = format!(
+                    "the {model} profile the image embeds can't be used (it is damaged or isn't a profile of {model} colors), \
+                     so its colors were not converted"
+                );
+                assert_eq!(warning.as_str(), Some(expected.as_str()), "{name}");
             }
         }
     }
