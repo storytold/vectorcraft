@@ -7,10 +7,11 @@ use serde_json::json;
 use std::sync::Arc;
 use vectorcraft_color::{BlendMode, Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextObject, WidthProfile,
+    Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, InlineArt, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, Symbol, TextObject,
+    TextRun, WidthProfile,
 };
 use vectorcraft_effects::RasterFx;
-use vectorcraft_svg::{ExportOptions, base64_encode, export, export_full, import_with_report};
+use vectorcraft_svg::{ExportOptions, ObjectIds, base64_encode, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, assert_rgb, assert_similar, render_artboard, render_region};
 
 /// Pixels to a point in the pictures that are compared.
@@ -256,6 +257,141 @@ fn a_wide_feather_from_an_outline_reopens_with_its_mask() {
     back.walk(|n| masks += usize::from(n.extras().mask.is_some()));
     assert_eq!(masks, 1, "{svg}");
     assert_similar(&render_artboard(&d), &render_artboard(&back), 40.0, 0.02);
+}
+
+/// The green square without its stroke, half opaque, with `effects`.
+fn faint(effects: Vec<Effect>) -> Node {
+    let mut n = square(StrokeAlign::Inside, effects);
+    n.appearance.items.pop();
+    n.appearance.fill_mut().unwrap().opacity = 0.5;
+    n
+}
+
+/// An Inner Glow and a Feather on translucent art that holds a shadow, glow or blur start at the outline
+/// of the art. They reopen live around the object that has the other effect, as in its own list they would
+/// follow what that one paints.
+#[test]
+fn effects_around_art_with_a_shadow_start_at_its_outline() {
+    let halo = Effect { id: "stylize.outerGlow".into(), params: json!({"blur": 6.0, "color": "#ff0000", "mode": "normal"}), visible: true };
+    let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 6.0}), visible: true };
+    for held in [shadow(), halo, blur] {
+        for effect in [glow(12.0, "edge", "normal"), glow(12.0, "center", "normal"), feather(8.0)] {
+            let mut on_fill = faint(vec![effect.clone()]);
+            on_fill.appearance.fill_mut().unwrap().effects.push(held.clone());
+            let mut member = Node::group(NodeId(99), vec![Arc::new(faint(vec![held.clone()]))]);
+            member.appearance.effects.push(effect.clone());
+            for (place, n) in [("a fill", on_fill), ("a member", member)] {
+                let what = format!("{} {} on art with {} on {place}", effect.id, effect.params, held.id);
+                let d = doc(n);
+                let (canvas, file, svg) = alike(&what, &d, &ExportOptions::default());
+                assert!(svg.contains(OUTLINED) && !svg.contains(KEPT), "{what}: {svg}");
+                let unique = export(&d, &ExportOptions { object_ids: ObjectIds::Unique, ..Default::default() });
+                if effect.params["source"] == "edge" {
+                    // The glow reaches 18 points in, and leaves the middle as it is.
+                    let (c, f) = (canvas.over_white(100 * SCALE, 60 * SCALE), file.over_white(100 * SCALE, 60 * SCALE));
+                    assert!(apart(c, f) <= 3, "{what}: canvas {c:?}, file {f:?}");
+                }
+                for source in [&svg, &as_image(&svg), &unique] {
+                    let (back, warnings) = import_with_report(source).unwrap();
+                    assert!(warnings.is_empty(), "{what}: {warnings:?}");
+                    assert_eq!(live(&back), vectorcraft_effects::raster_effects(&[held.clone(), effect.clone()]), "{what}: {source}");
+                    assert_similar(&canvas, &render_region(&back, back.artboards[0].rect, f64::from(SCALE)), 40.0, 0.02);
+                }
+            }
+        }
+    }
+}
+
+/// An Inner Glow keeps geometry that import drops. An unpainted clipping path survives import.
+#[test]
+fn an_inner_glow_keeps_unpainted_geometry_that_does_not_reopen() {
+    let effect = glow(12.0, "edge", "normal");
+    let grouped = |path, clips| {
+        let mut group = Node::group(NodeId(99), vec![Arc::new(path), Arc::new(faint(vec![shadow()]))]);
+        group.set_clips(clips);
+        group.appearance.effects.push(effect.clone());
+        doc(group)
+    };
+    let unpainted = |rect| Node::path(NodeId(101), shapes::rectangle(rect), Appearance::default());
+    let rect = Rect::new(30.0, 44.0, 52.0, 76.0);
+    let d = grouped(unpainted(rect), false);
+    let opts = ExportOptions::default();
+    let (canvas, _, svg) = alike("glow with an unpainted member", &d, &opts);
+    assert!(svg.contains(KEPT), "{svg}");
+    let (back, _) = import_with_report(&svg).unwrap();
+    let reopened = render_region(&back, back.artboards[0].rect, f64::from(SCALE));
+    assert_similar(&canvas, &reopened, 40.0, 0.02);
+
+    let mut transparent = unpainted(rect);
+    transparent.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    transparent.appearance.fill_mut().unwrap().opacity = 0.0;
+    let svg = export(&grouped(transparent, false), &opts);
+    assert!(svg.contains(OUTLINED) && !svg.contains(KEPT), "{svg}");
+
+    let stops = [GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)].map(|stop| GradientStop { opacity: 0.0, ..stop });
+    for (kind, kept) in [(GradientKind::Linear, false), (GradientKind::Contour, true)] {
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec()))));
+        let path = Node::path(NodeId(101), shapes::rectangle(rect), Appearance::basic(fill, Paint::None, 0.0));
+        let svg = export(&grouped(path, false), &opts);
+        assert!(svg.contains(OUTLINED), "{svg}");
+        assert_eq!(svg.contains(KEPT), kept, "{svg}");
+    }
+
+    let d = grouped(unpainted(Rect::new(54.0, 14.0, 155.0, 115.0)), true);
+    let svg = export(&d, &opts);
+    assert!(svg.contains(OUTLINED) && !svg.contains(KEPT), "{svg}");
+    let (back, _) = import_with_report(&svg).unwrap();
+    assert_eq!(live(&back), vectorcraft_effects::raster_effects(&[shadow(), effect]), "{svg}");
+}
+
+/// The outline of type has its characters where they are drawn, past an inline graphic wider than an em.
+#[test]
+fn effects_on_type_start_at_the_characters_after_a_wide_inline_graphic() {
+    let style = CharStyle { size: 60.0, fill: Paint::solid(Color::rgb(0.0, 0.6, 0.0)), ..CharStyle::default() };
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut wide = Node::path(NodeId(500), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 10.0)), look);
+    wide.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true });
+    for effect in [feather(3.0), glow(3.0, "edge", "normal")] {
+        let mut text = TextObject::point(Point::new(20.0, 80.0), "I", style.clone());
+        text.runs.push(TextRun::inline(InlineArt::new("Wide"), style.clone()));
+        text.runs.push(TextRun::new("I", style.clone()));
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(effect.clone());
+        let mut d = doc(n);
+        d.symbols.push(Symbol { dynamic: false, name: "Wide".into(), art: Arc::new(wide.clone()) });
+        let (canvas, _, svg) = alike(&effect.id, &d, &ExportOptions { outline_text: true, ..Default::default() });
+        // The graphic is no part of the outline, and would be in a live effect on what reopens.
+        assert!(svg.contains(KEPT), "{}: {svg}", effect.id);
+        let (back, _) = import_with_report(&svg).unwrap();
+        assert_similar(&canvas, &render_region(&back, back.artboards[0].rect, f64::from(SCALE)), 40.0, 0.02);
+    }
+}
+
+/// The bars of type are not in its outline, so an effect on underlined type with a stroke reopens as the file
+/// draws it.
+#[test]
+fn an_effect_on_underlined_type_keeps_the_outline_of_the_characters() {
+    for underline in [false, true] {
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let style = CharStyle { size: 60.0, stroke: blue, stroke_width: 2.0, underline, ..CharStyle::default() };
+        let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "I", style))));
+        n.appearance.effects.push(feather(3.0));
+        let svg = export(&doc(n), &ExportOptions::default());
+        assert!(svg.contains(OUTLINED), "{underline}: {svg}");
+        assert_eq!(svg.contains(KEPT), underline, "{svg}");
+    }
+}
+
+/// An Inner Glow listed after a shadow or an Outer Glow of the same object follows all that they painted,
+/// so it tints the middle of a translucent fill, in the file as on the canvas.
+#[test]
+fn an_inner_glow_after_a_shadow_of_the_object_follows_what_it_paints() {
+    let halo = Effect { id: "stylize.outerGlow".into(), params: json!({"blur": 6.0, "color": "#ff0000", "mode": "normal"}), visible: true };
+    for before in [shadow(), halo] {
+        let d = doc(faint(vec![before.clone(), glow(12.0, "edge", "normal")]));
+        let (_, _, svg) = alike(&before.id, &d, &ExportOptions::default());
+        assert!(!svg.contains(OUTLINED), "{}: {svg}", before.id);
+    }
 }
 
 /// An effect after one that paints past the art or fades it follows what that one painted.

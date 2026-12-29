@@ -2269,6 +2269,30 @@ impl Writer<'_> {
         self.holds_in(nodes, true, found, |_| true, |n| !paints_nothing(n) && !shapeless(n) && super::glow::written_opacity(n.opacity) > 0.0)
     }
 
+    /// Does a path or compound path give the silhouette shape that SVG import leaves out?
+    pub(super) fn holds_dropped_outline(&self, n: &Node) -> bool {
+        let shape = |c: &Node| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let eligible = |c: &Node| c.visible && !c.is_guide() && !shapeless(c) && (shape(c) || !paints_nothing(c));
+        let dropped = |c: &Node| {
+            if !shape(c) {
+                return false;
+            }
+            let mut paint = c.appearance.items.iter().filter(|i| item_paints(i)).peekable();
+            if paint.peek().is_none() {
+                return unpainted_mark(c, true).is_empty();
+            }
+            // Native paint keeps the path even at zero opacity. Clear contour paint can be omitted.
+            paint.all(|i| {
+                matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some()
+                    && (i.opacity() <= 0.0 || i.opacity().is_nan()
+                        || g.has_only_transparent_stops() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())))
+            })
+        };
+        // A clip group's outline comes from the clip path that reopens. Type contributes glyphs.
+        let enters = |c: &Node| !matches!(c.kind, NodeKind::Group { clip: true, .. } | NodeKind::Text(_));
+        self.holds_in(&[n], true, dropped, enters, eligible)
+    }
+
     /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
     /// Objects and their subtrees are visited only when `eligible` accepts the object. With `drawn`, the members
     /// of compound paths, which only give them their shape, are left out, a clipping path counts with what
