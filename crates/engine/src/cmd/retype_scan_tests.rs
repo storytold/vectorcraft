@@ -586,8 +586,9 @@ fn a_crowded_image_beside_a_large_area_does_not_hide_its_letters() {
 }
 
 /// Two bars joined by a crossbar, with an area over the right one, whose first margin holds the whole shape or
-/// ends in the crossbar. The margin that holds the shape has more dots than are traced. Dots above the shape
-/// leave it whole. Dots beside it are in its row, which is too long to read.
+/// cuts it off. The margin that holds the shape has more dots than are traced, and for the last area so does
+/// the one that cuts it off. Dots above the shape leave it whole. Dots beside it are in its row, which is too
+/// long to read.
 #[test]
 fn a_shape_that_reaches_into_an_area_is_read_whole_from_a_crowded_margin_or_reported() {
     const W: u32 = 1200;
@@ -606,7 +607,7 @@ fn a_shape_that_reaches_into_an_area_is_read_whole_from_a_crowded_margin_or_repo
     };
     let above: fn(u32, u32) -> bool = |x, y| y < 330 && x % 5 < 3 && y % 5 < 3;
     let beside: fn(u32, u32) -> bool = |x, y| x >= 870 && (500..800).contains(&y) && x % 4 < 3 && y % 4 < 3;
-    for area in [[540.0, 480.0, 860.0, 820.0], [620.0, 480.0, 760.0, 820.0]] {
+    for area in [[540.0, 480.0, 860.0, 820.0], [620.0, 480.0, 760.0, 820.0], [590.0, 480.0, 870.0, 820.0]] {
         let (boxes, truncated) = read(above, area);
         assert_eq!((boxes.len(), truncated), (1, false), "{area:?}: {boxes:?}");
         let b = boxes[0];

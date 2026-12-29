@@ -28908,8 +28908,8 @@ a dark ground reads the dark letters on the label, and an area around the label 
 letters on it as `type.retype` reads those in the other ink. When
 the art around the area holds more than is traced, the area is traced alone, and the letters in the image's first ink that reach
 out of it are read whole from the art around it, where the rows of parts that reach into the area are read before the others.
-`truncated` is true when a letter that the area cuts may stay cut off because such a row alone holds too many parts, or because the
-art around the area cannot be traced.
+`truncated` is true when a letter that the area cuts may stay cut off because such a row alone holds too many parts, because the
+art around the area cannot be traced or is read with the two inks swapped, or because the letter is in the other ink.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
 `installed` is false, as `type.retypeFonts` searches them. These

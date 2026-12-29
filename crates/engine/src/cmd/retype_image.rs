@@ -546,12 +546,16 @@ fn first_margin(source: &tr::Raster, seen: Rect, around: Rect, paints_light: boo
 
 /// Puts the letters of the first ink that reach into `seen`, as the trace `margin` of a wider part of the image has
 /// them, in the place of what `alone`, the trace of `seen` alone, has of them. A trace that takes the other tone
-/// as the first ink gives none. `false` when `alone` keeps a shape in either ink that touches a side of `seen` inside
-/// the `image`, where it may be cut off.
+/// as the first ink gives none. First ink that goes on past `margin` goes on past `alone` too, which asks for a wider
+/// round. `false` when `alone` keeps a shape in either ink that touches a side of `seen` inside the `image`, where it
+/// may be cut off.
 fn completed(alone: &mut Traced, margin: Option<Traced>, seen: Rect, image: Rect) -> Result<bool> {
-    let (letters, others, _) = alone;
+    let (letters, others, goes_on) = alone;
     let whole: Vec<BezPath> = match margin {
-        Some((read, other, _)) if other.light == others.light => read.into_iter().filter(|path| path.bounding_box().overlaps(seen)).collect(),
+        Some((read, other, past)) if other.light == others.light => {
+            *goes_on |= past;
+            read.into_iter().filter(|path| path.bounding_box().overlaps(seen)).collect()
+        }
         _ => vec![],
     };
     let mut points: Vec<(usize, kurbo::Point)> = letters.iter().enumerate().filter_map(|(i, path)| Some((i, inks::ink_point(path)?))).collect();
