@@ -67,26 +67,26 @@ fn tiles_within(doc: &Document, limit: usize) -> Option<(Document, OverprintingT
     if doc.patterns.is_empty() && placed.is_empty() {
         return None;
     }
-    let layers = doc.layers.iter().map(|n| (n.clone(), Shown::Normally));
-    let symbols = doc.symbols.iter().map(|s| (s.art.clone(), Shown::Root));
-    let art = doc.patterns.iter().flat_map(|p| &p.art).chain(placed.iter().map(|(_, art)| art));
-    let roots: Vec<_> = layers.chain(symbols).chain(art.map(|n| (n.clone(), Shown::Normally))).collect();
+    let definitions = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    let roots: Vec<_> = doc.layers.iter().chain(definitions).chain(placed.iter().map(|(_, art)| art)).collect();
     let mut brushed = false;
-    for (root, shown) in &roots {
-        shown.walk(root, &mut |n| brushed |= brushed_strokes(n).next().is_some());
+    for root in &roots {
+        Shown::Root.walk_where(root, Shown::includes_definition, &mut |n| brushed |= brushed_strokes(n).next().is_some());
     }
     let repainted = symbols_repainted_with_patterns(doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)));
     let uses_overprinting_pattern = |n: &Arc<Node>| can_overprint_patterns(n, &repainted);
-    if !brushed && !roots.iter().any(|(n, _)| uses_overprinting_pattern(n)) {
+    if !brushed && !roots.iter().any(|n| uses_overprinting_pattern(n)) {
         return None;
     }
+    // Definitions that nothing printed uses get no copies, so they neither warn nor take from the limit.
+    let drawn = super::plates::DrawnArt::of(doc, doc);
     let mut symbols = BTreeMap::new();
     for s in &doc.symbols {
         symbols.entry(s.name.as_str()).or_insert_with(|| (&*s.art, s.art.count_with_masks()));
     }
     // A copy doesn't take the name of a missing pattern that some art uses.
     let mut taken: BTreeSet<String> = doc.patterns.iter().map(|p| p.name.clone()).chain(doc.images.keys().cloned()).collect();
-    for (root, _) in &roots {
+    for root in &roots {
         vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| super::plates::reserve_node_names(n, &mut taken));
     }
     if brushed {
@@ -103,24 +103,24 @@ fn tiles_within(doc: &Document, limit: usize) -> Option<(Document, OverprintingT
         limited: false,
         undistorted: false,
         keeps_instances: false,
+        drawn: &drawn,
+        in_definition: false,
         stamp_symbols: BTreeSet::new(),
         files: BTreeMap::new(),
         pending_files: vec![],
         brushes: BrushLookup::default(),
         stamped: BTreeSet::new(),
     };
-    for (root, shown) in &roots {
-        shown.walk(root, &mut |n| brushed_strokes(n).for_each(|st| copies.brush(st, st.overprint)));
-    }
+    copies.drawn_brushes(&placed);
     let mut d = doc.clone();
     // Keep instances in symbol definitions so enclosing instances can override their art.
-    copies.keeps_instances = true;
-    for s in &mut d.symbols {
+    (copies.keeps_instances, copies.in_definition) = (true, true);
+    for s in d.symbols.iter_mut().filter(|s| drawn.symbols.contains(&s.name)) {
         if uses_overprinting_pattern(&s.art) {
             copies.node(&mut s.art, Place::Own, 0, Shown::Root);
         }
     }
-    copies.keeps_instances = false;
+    (copies.keeps_instances, copies.in_definition) = (false, false);
     for n in &mut d.layers {
         if uses_overprinting_pattern(n) {
             copies.node(n, Place::Own, 0, Shown::Normally);
@@ -136,7 +136,8 @@ fn tiles_within(doc: &Document, limit: usize) -> Option<(Document, OverprintingT
     }
     copies.finish_pending(&mut d);
     // Give printed art and its copies first use of the budget.
-    for n in d.patterns.iter_mut().take(doc.patterns.len()).flat_map(|p| &mut p.art) {
+    let tiles = d.patterns.iter_mut().take(doc.patterns.len()).filter(|p| drawn.patterns.contains(&p.name));
+    for n in tiles.flat_map(|p| &mut p.art) {
         if uses_overprinting_pattern(n) {
             copies.node(n, Place::Own, 0, Shown::Normally);
         }
@@ -227,13 +228,6 @@ fn repaints_with_pattern(n: &Node, repainted: &BTreeSet<String>) -> bool {
     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if overrides_with_pattern(n) || repainted.contains(symbol))
 }
 
-fn holds_instance(n: &Node, shown: Shown) -> bool {
-    if !shown.includes(n) {
-        return false;
-    }
-    matches!(n.kind, NodeKind::SymbolInstance { .. }) || art_members(n).iter().any(|c| holds_instance(c, shown.members(n)))
-}
-
 /// Whether a pattern of `n`'s subtree overprints, or can where a symbol instance gives its symbol's art one
 /// ([`repaints_with_pattern`]).
 fn can_overprint_patterns(n: &Node, repainted: &BTreeSet<String>) -> bool {
@@ -262,6 +256,10 @@ struct Copies<'a> {
     undistorted: bool,
     /// Keep instances in symbol definitions and in blends or repeats that draw their own copies.
     keeps_instances: bool,
+    /// What the printed art uses.
+    drawn: &'a super::plates::DrawnArt,
+    /// The art looked at is a symbol's own, whose transparent objects an instance can show.
+    in_definition: bool,
     /// Symbols already checked for patterns, keyed by whether the whole stamp overprints.
     stamp_symbols: BTreeSet<(&'a str, bool)>,
     /// The key of the copy of each placed file used so far, by where the copy goes and the file's key.
@@ -281,7 +279,21 @@ struct FileCopy {
     place: Place,
 }
 
-impl Copies<'_> {
+impl<'a> Copies<'a> {
+    /// Make the copies that the art of the brushes of printed art uses. `placed`: the art of the placed
+    /// files that print.
+    fn drawn_brushes(&mut self, placed: &[(String, Arc<Node>)]) {
+        let (doc, drawn) = (self.doc, self.drawn);
+        let mut brushes = |n: &Node| brushed_strokes(n).for_each(|st| self.brush(st, st.overprint));
+        let tiles = doc.patterns.iter().filter(|p| drawn.patterns.contains(&p.name)).flat_map(|p| &p.art);
+        for n in doc.layers.iter().chain(tiles).chain(placed.iter().map(|(_, art)| art)) {
+            Shown::Normally.walk(n, &mut brushes);
+        }
+        for s in doc.symbols.iter().filter(|s| drawn.symbols.contains(&s.name)) {
+            Shown::Root.walk_where(&s.art, |shown, n| drawn.shows(shown, n), &mut brushes);
+        }
+    }
+
     fn finish_pending(&mut self, d: &mut Document) {
         loop {
             if let Some(mut tile) = self.pending.pop() {
@@ -301,14 +313,15 @@ impl Copies<'_> {
     /// Give the overprinting patterns of `n`'s subtree, which is in `place`, their copies, and mark what
     /// overprints in the copy of a stamped file.
     fn node(&mut self, n: &mut Arc<Node>, place: Place, depth: usize, shown: Shown) {
-        if !shown.includes(n) {
+        let included = if self.in_definition { self.drawn.shows(shown, n) } else { shown.includes(n) };
+        if !included {
             return;
         }
         let n = Arc::make_mut(n);
         let copied = place != Place::Own;
         let outer = self.keeps_instances;
         let mut members = shown.members(n);
-        if copied && !outer && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) && holds_instance(n, shown) {
+        if copied && !outer && matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) && self.holds_instance(n, shown) {
             match self.arrangement(n) {
                 Some(group) => {
                     *n = group;
@@ -467,24 +480,30 @@ impl Copies<'_> {
         }
     }
 
+    /// Whether `n`'s subtree shows an instance that draws ([`Self::drawn_symbol`]).
+    fn holds_instance(&self, n: &Node, shown: Shown) -> bool {
+        shown.includes(n) && (self.drawn_symbol(n).is_some() || art_members(n).iter().any(|c| self.holds_instance(c, shown.members(n))))
+    }
+
+    /// The art of the symbol of instance `n` and how many objects it has. `None` for other objects and
+    /// for an instance that shows nothing, also when its opacity override hides the art.
+    fn drawn_symbol(&self, n: &Node) -> Option<(&'a Node, usize)> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+        let (art, count) = *self.symbols.get(symbol.as_str())?;
+        let opacity = vectorcraft_doc::symbol_overrides::root_opacity(art, &n.extras().symbol_overrides);
+        (Shown::Root.includes_definition(art) && opacity > 0.0).then_some((art, count))
+    }
+
     /// The art that instance `n` of a symbol draws, `None` for other objects and past the limits on
     /// what instances draw.
     fn symbol(&mut self, n: &Node, depth: usize) -> Option<Node> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-        let (art, count) = *self.symbols.get(symbol.as_str())?;
-        if !Shown::Root.includes(art)
-            && (!Shown::Root.includes_definition(art) || !n.extras().symbol_overrides.iter().any(|o| o.path.is_empty() && o.opacity.is_some()))
-        {
-            return None;
-        }
+        let (art, count) = self.drawn_symbol(n)?;
         // The count comes off before the art is copied, so that nothing is copied past the limit.
         let left = self.left.checked_sub(count).filter(|_| depth < vectorcraft_doc::depth::MAX_DRAWN_DEPTH);
         self.limited |= left.is_none();
         self.left = left?;
         let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
-        if !Shown::Root.includes(&art) {
-            return None;
-        }
         let mut room = Some(self.left);
         let placed = self.doc.place_symbol_art_reserving(symbol, &art, *xf, |pieces| {
             room = usize::try_from(pieces).ok().and_then(|pieces| self.left.checked_sub(pieces));
@@ -577,6 +596,92 @@ mod tests {
         assert_eq!(patterns(painted).next(), Some((tiles.patterns["Art"].as_str(), true)));
     }
 
+    /// Let the instance of [`pattern_instance_doc`] change only the opacity of the object at `path` of its art.
+    fn override_opacity_only(doc: &mut Document, path: &[u32], opacity: f32) {
+        let instance = &mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0];
+        let own = vectorcraft_doc::SymbolOverride { path: path.to_vec(), opacity: Some(opacity), ..Default::default() };
+        Arc::make_mut(instance).extras_mut().symbol_overrides = vec![own];
+    }
+
+    /// The definition stays an instance's source, so its transparent art takes the names of the copies.
+    #[test]
+    fn an_opacity_override_can_show_an_overprinting_pattern_of_the_definition() {
+        let mut painted = square(Rect::new(0.0, 0.0, 40.0, 40.0), pattern_paint("Art"), true);
+        painted.opacity = 0.0;
+        let mut root = pattern_instance_doc(painted.clone());
+        override_opacity_only(&mut root, &[], 1.0);
+        let (drawn, tiles) = overprinting_tiles(&root).unwrap();
+        assert_eq!(patterns(&drawn.symbols[0].art).next(), Some((tiles.patterns["Art"].as_str(), true)));
+
+        let hidden = Node { opacity: 0.0, ..square(Rect::new(0.0, 0.0, 40.0, 40.0), pattern_paint("Hidden"), true) };
+        let mut member = pattern_instance_doc(Node::group(NodeId(0), vec![Arc::new(painted), Arc::new(hidden)]));
+        let tile = member.patterns[0].art.clone();
+        member.patterns.push(PatternDef::new("Hidden", tile));
+        override_opacity_only(&mut member, &[0], 1.0);
+        let (drawn, tiles) = overprinting_tiles(&member).unwrap();
+        let shown = &drawn.symbols[0].art.children().unwrap()[0];
+        assert_eq!(patterns(shown).next(), Some((tiles.patterns["Art"].as_str(), true)));
+        assert_eq!(tiles.patterns.keys().collect::<Vec<_>>(), ["Art"], "the other object stays hidden");
+
+        override_opacity_only(&mut root, &[], 0.0);
+        assert!(overprinting_tiles(&root).is_none(), "no instance shows the art");
+    }
+
+    #[test]
+    fn an_opacity_override_can_show_an_overprinting_brush_of_the_definition() {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Stamp".into()), true);
+        let mut line = Node::path(NodeId(0), shapes::line((0.0, 20.0).into(), (40.0, 20.0).into()), look);
+        line.opacity = 0.0;
+        let mut doc = pattern_instance_doc(line);
+        let art = square(Rect::new(0.0, 0.0, 10.0, 10.0), pattern_paint("Art"), false);
+        store(&mut doc, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        override_opacity_only(&mut doc, &[], 1.0);
+
+        let (drawn, tiles) = overprinting_tiles(&doc).unwrap();
+        assert!(drawn.pattern(&tiles.patterns["Art"]).is_some());
+    }
+
+    #[test]
+    fn an_instance_that_its_opacity_override_hides_leaves_the_budget() {
+        let art = square(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::solid(Color::BLACK), true);
+        let limit = art.count_with_masks();
+        let mut doc = pattern_instance_doc(art);
+        let mut hidden = (*doc.layers[0].children().unwrap()[0]).clone();
+        hidden.id = doc.alloc_id();
+        hidden.extras_mut().symbol_overrides[0].opacity = Some(0.0);
+        doc.insert(doc.default_layer(), 0, hidden).unwrap();
+
+        let (drawn, tiles) = tiles_within(&doc, limit).unwrap();
+        assert!(!tiles.limited);
+        let children = drawn.layers[0].children().unwrap();
+        let kinds: Vec<_> = children.iter().map(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).collect();
+        assert_eq!(kinds, [true, false], "only the visible instance is drawn as its art");
+        let painted = &children[1].children().unwrap()[0];
+        assert_eq!(patterns(painted).next(), Some((tiles.patterns["Art"].as_str(), true)));
+    }
+
+    /// The repeat has no art to lay out, so the budget of 0 is enough.
+    #[test]
+    fn a_repeat_of_an_instance_that_its_opacity_override_hides_stays_live() {
+        let mut doc = pattern_instance_doc(square(Rect::new(0.0, 0.0, 5.0, 5.0), Paint::solid(Color::BLACK), true));
+        override_opacity_only(&mut doc, &[], 0.0);
+        let instance = doc.layers[0].children().unwrap()[0].id;
+        let instance = doc.remove(instance).unwrap();
+        let kind =
+            RepeatKind::Grid { h_spacing: 3.0, v_spacing: 4.0, rows: 2, cols: 2, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+        let live = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![instance] })));
+        doc.patterns.push(PatternDef::new("Outer", vec![live.clone()]));
+        let mut fill = square(doc.artboards[0].rect, pattern_paint("Outer"), true);
+        fill.id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, fill).unwrap();
+
+        let (drawn, tiles) = tiles_within(&doc, 0).unwrap();
+        assert!(!tiles.limited);
+        assert_eq!(drawn.pattern(&tiles.patterns["Outer"]).unwrap().art[0], live);
+    }
+
     #[test]
     fn an_instance_in_an_ordinary_tile_uses_the_overprinting_copy_of_its_fill() {
         let mut doc = pattern_instance_doc(square(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::solid(Color::BLACK), true));
@@ -619,6 +724,36 @@ mod tests {
         let (drawn, tiles) = overprinting_tiles(&doc).unwrap();
         assert!(drawn.placed_art_of(&tiles.stamps["read-stamp"]).is_some());
         assert!(!tiles.stamps.contains_key("unread-stamp"));
+    }
+
+    #[test]
+    fn an_image_with_the_key_of_a_placed_file_leaves_the_files_patterns_drawn() {
+        let mut doc = Document::new(40.0, 40.0);
+        let mut file = Document::new(40.0, 40.0);
+        let bounds = file.artboards[0].rect;
+        file.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(bounds, Paint::solid(Color::BLACK), false))]));
+        let placed = place(&mut doc, "shared-key", file, square(bounds, pattern_paint("Tile"), false));
+        let image = vectorcraft_doc::ImageObject {
+            key: "shared-key".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        // An image on each side of the file, so that one is found first in either order.
+        let image = NodeKind::Image(Box::new(image));
+        let (below, above) = (Node::new(doc.alloc_id(), image.clone()), Node::new(doc.alloc_id(), image));
+        for n in [above, placed, below] {
+            doc.insert(doc.default_layer(), 0, n).unwrap();
+        }
+        scope_placed_brushes(&mut doc);
+        let doc = doc.with_placed_art();
+
+        assert_eq!(doc.patterns.len(), 1);
+        let drawn = crate::print::plates::DrawnArt::of(&doc, &doc);
+        assert!(drawn.patterns.contains(&doc.patterns[0].name));
     }
 
     #[test]

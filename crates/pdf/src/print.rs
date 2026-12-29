@@ -2281,7 +2281,8 @@ mod repeater_review_tests {
         let mut look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), vectorcraft_color::Paint::None, 0.0);
         look.fill_mut().unwrap().overprint = true;
         let painted = Node::path(doc.alloc_id(), shapes::rectangle(doc.artboards[0].rect), look);
-        doc.insert(doc.default_layer(), 0, painted).unwrap();
+        let mut nested = doc.clone();
+        doc.insert(doc.default_layer(), 0, painted.clone()).unwrap();
 
         let mut opts = PrintOptions { postscript: true, ..Default::default() };
         opts.settings.output.mode = OutputMode::Separations;
@@ -2296,5 +2297,17 @@ mod repeater_review_tests {
             assert!(matches!(art.kind, NodeKind::Group { .. }));
             assert_eq!(count_warning(&plan.warnings), 1);
         });
+
+        // In a pattern and a symbol that no object uses, and then in the pattern of an object that prints.
+        nested.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(painted.clone()), dynamic: false });
+        nested.patterns.push(PatternDef::new("Outer", vec![Arc::new(painted)]));
+        let mut shape = Node::path(nested.alloc_id(), shapes::rectangle(nested.artboards[0].rect), Appearance::default_art());
+        nested.insert(nested.default_layer(), 0, shape.clone()).unwrap();
+        let warned = |doc: &Document| with_repeater_allowance(0, || count_warning(&plan(doc, &opts).unwrap().warnings));
+        assert_eq!(warned(&nested), 0, "unused definitions print nothing");
+        shape.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Outer"));
+        let id = shape.id;
+        *nested.node_mut(id).unwrap() = shape;
+        assert_eq!(warned(&nested), 1, "the Repeater in the pattern's tile prints undistorted");
     }
 }

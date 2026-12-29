@@ -642,7 +642,8 @@ impl ShownArt {
         self.walk_where(n, Self::includes, visit);
     }
 
-    fn walk_where<'a>(self, n: &'a Node, includes: impl Fn(Self, &Node) -> bool + Copy, visit: &mut impl FnMut(&'a Node)) {
+    /// [`Self::walk`], with `includes` in place of [`Self::includes`].
+    pub fn walk_where<'a>(self, n: &'a Node, includes: impl Fn(Self, &Node) -> bool + Copy, visit: &mut impl FnMut(&'a Node)) {
         if includes(self, n) {
             visit(n);
             let shown = self.members(n);
