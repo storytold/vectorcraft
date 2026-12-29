@@ -4539,7 +4539,7 @@ mod tests {
             }),
             ("an envelope beside it", false, |n| {
                 let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
-                let kind = Box::new(vectorcraft_doc::EnvelopeKind::TopObject { path, corners: None });
+                let kind = Box::new(vectorcraft_doc::EnvelopeKind::TopObject { path, corners: None, axes: None });
                 let content = vec![Arc::new(square(Paint::solid(Color::BLACK)))];
                 let (options, frame) = Default::default();
                 beside(n, Node::new(NodeId(900), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame }));
@@ -4725,7 +4725,7 @@ mod tests {
         let grid = |handles| EnvelopeKind::Mesh { rows: 9, cols: 9, points: vec![Point::ZERO; 100], handles };
         assert_eq!(envelope(grid(vec![])), MEMBER_WORK + 100 * ANCHOR_WORK);
         assert_eq!(envelope(grid(vec![[kurbo::Vec2::ZERO; 4]; 100])), MEMBER_WORK + 200 * ANCHOR_WORK);
-        assert_eq!(envelope(EnvelopeKind::TopObject { path: lines(30), corners: None }), MEMBER_WORK + 60 * ANCHOR_WORK);
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: lines(30), corners: None, axes: None }), MEMBER_WORK + 60 * ANCHOR_WORK);
         let spec = Box::new(BlendSpec { spine: Some(lines(30)), ..BlendSpec::default() });
         let blend = Node::new(NodeId(1), NodeKind::Blend { children: vec![], spec });
         assert_eq!(object_work(&blend), MEMBER_WORK + 60 * ANCHOR_WORK);

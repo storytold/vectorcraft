@@ -760,6 +760,55 @@ fn point_commands_without_a_target_leave_the_selection_alone_under_the_bucket() 
     assert_ne!(points(&s, id), before, "with ids the object's point changes");
 }
 
+/// A refused gradient edit leaves typing in progress. A successful edit records typing and paint separately.
+#[test]
+fn character_gradient_edits_keep_typing_until_an_edit_succeeds() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].clone();
+    let id = NodeId(text.as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let text_and_opacity = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(t) = &node(s, id).kind else { panic!("expected text") };
+        let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("expected a gradient fill") };
+        (t.plain_text(), g.freeform_on(t.local_bounds()).points[0].opacity)
+    };
+    let original = text_and_opacity(&s);
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    s.tool_text("form", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    assert!(s.typing_in_progress());
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, p, expected) in [
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "color": "no color"}), "`color`"),
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "opacity": "half"}), "`opacity`"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150]}), "`at`"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": "wide"}), "`spread`"),
+        ("paint.freeform.setPoint", json!({"index": 99, "opacity": 0.25}), "no point 99"),
+        ("paint.editGradient", json!({"kind": "bogus"}), "unknown gradient kind `bogus`"),
+        ("paint.setGradientGeom", json!({"aspect": -100}), "a negative `aspect` applies to conic gradients"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if msg.contains(expected)), "{cmd} {p}: {error}");
+        assert!(s.typing_in_progress(), "{cmd} {p}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {p}");
+    }
+
+    let result = run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.25}));
+    assert_eq!(result, json!({"index": 0}));
+    assert!(!s.typing_in_progress());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
+    assert_eq!(text_and_opacity(&s), (String::from("Freeform"), 0.25));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text_and_opacity(&s), (String::from("Freeform"), original.1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text_and_opacity(&s), original);
+}
+
 /// The point and line commands refuse a point, line or segment of 2^32 + k, where k names one that
 /// exists, and the points and the selected point stay as they were. A 32-bit build read the number
 /// as k.
