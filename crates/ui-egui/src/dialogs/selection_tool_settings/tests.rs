@@ -38,7 +38,7 @@ fn answer(app: &mut VectorcraftApp, values: &[(&str, Value)], ok: bool) {
 }
 
 fn prefs(app: &mut VectorcraftApp) -> Value {
-    app.run("prefs.get", json!({})).unwrap()
+    app.run("prefs.get", json!({})).unwrap()["prefs"].take()
 }
 
 /// The dialog holds every choice of the Selection Options menu and the two rotation preferences. OK saves the changed

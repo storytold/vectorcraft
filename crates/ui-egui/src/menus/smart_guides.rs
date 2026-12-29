@@ -176,8 +176,10 @@ pub(super) fn run_step(app: &mut VectorcraftApp, step: &StepOption, params: &Val
     Ok(json!({"angle": step.step(&app.session.prefs)}))
 }
 
-/// Whether a row of `step` with `params` names the step in use.
+/// Whether a row of `step` with `params` names the step in use. An `angle` that is not a number names no step, and
+/// [`run_step`] refuses it.
 pub(super) fn is_step(prefs: &Prefs, step: &StepOption, params: &Value) -> bool {
+    // test-lint: allow ignored-type this only marks the row, and `run_step` refuses an angle of another type
     params.get("angle").and_then(Value::as_f64).is_some_and(|angle| same_step(angle, step.step(prefs)))
 }
 
