@@ -267,6 +267,101 @@ fn a_measured_panel_opens_the_name_field() {
     assert_eq!(panel.app().ui.artboards_ui.rename, None, "the request is taken");
 }
 
+/// Where the row of the artboard named `name` paints its name.
+fn name_at(panel: &crate::tests::panel_harness::Panel, name: &str) -> egui::Pos2 {
+    panel.painted(name).first().expect("the name is painted").center()
+}
+
+/// A panel of four artboards, the first three selected with a click and a Shift-click on their rows.
+fn three_of_four_selected() -> crate::tests::panel_harness::Panel {
+    let mut panel = click_panel(4, false);
+    panel.advance(1.0);
+    panel.click("Artboard 1");
+    panel.advance(1.0);
+    panel.click_with("Artboard 3", egui::Modifiers::SHIFT);
+    panel.advance(1.0);
+    panel.frame();
+    assert_eq!(picked(&panel.app(), 4), [0, 1, 2], "CONTROL: three artboards are selected");
+    panel
+}
+
+/// With several artboards selected, a double-click on a name, F2 and the panel menu's Rename open an empty name field,
+/// and the name typed there goes to all of them, numbered in panel order, in one undo step. A name ended by a click on
+/// another row goes to them as well.
+#[test]
+fn a_name_typed_in_a_row_goes_to_every_selected_artboard() {
+    use crate::tests::panel_harness::Panel;
+    /// A gesture in the panel, by name.
+    type Gesture = (&'static str, fn(&mut Panel));
+    let ways: [Gesture; 3] = [
+        ("a double-click", |panel| panel.double_click_at(name_at(panel, "Artboard 2"))),
+        ("F2", |panel| panel.key(egui::Key::F2, egui::Modifiers::NONE)),
+        ("the panel menu", |panel| {
+            run(&mut panel.app(), "ui.artboards.rename", &json!({})).unwrap().unwrap();
+        }),
+    ];
+    let ends: [Gesture; 2] = [
+        ("Enter", |panel| panel.key(egui::Key::Enter, egui::Modifiers::NONE)),
+        ("a click on another row", |panel| {
+            panel.advance(1.0);
+            panel.click("Artboard 4");
+        }),
+    ];
+    for (way, open) in ways {
+        for (end, finish) in ends {
+            let mut panel = three_of_four_selected();
+            let steps = undo_steps(&panel.app());
+            open(&mut panel);
+            panel.frame();
+            panel.frame();
+            assert_eq!(picked(&panel.app(), 4), [0, 1, 2], "{way}: the artboards stay selected");
+            panel.type_text("abc");
+            finish(&mut panel);
+            panel.frame();
+            assert_eq!(board_names(&panel.app()), ["abc-1", "abc-2", "abc-3", "Artboard 4"], "{way}, {end}");
+            assert_eq!(undo_steps(&panel.app()), steps + 1, "{way}, {end}: one undo step");
+        }
+    }
+}
+
+/// Escape in the name field several artboards share renames none of them and keeps them selected.
+#[test]
+fn escape_in_the_shared_name_field_renames_no_artboard() {
+    let mut panel = three_of_four_selected();
+    let steps = undo_steps(&panel.app());
+    panel.double_click_at(name_at(&panel, "Artboard 2"));
+    panel.frame();
+    panel.type_text("abc");
+    assert!(panel.shows_value("abc"), "CONTROL: the field takes the name");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.frame();
+    assert!(!panel.shows_value("abc"), "the field closes");
+    assert_eq!(board_names(&panel.app()), ["Artboard 1", "Artboard 2", "Artboard 3", "Artboard 4"]);
+    assert_eq!(undo_steps(&panel.app()), steps);
+    assert_eq!(picked(&panel.app(), 4), [0, 1, 2]);
+}
+
+/// A right-click on a selected row, whose menu's Rename acts on the selection, and a click on its lock icon keep the
+/// selection. A single click selects that row's artboard alone.
+#[test]
+fn a_right_click_and_the_lock_keep_the_selected_artboards_and_a_click_selects_one() {
+    let mut panel = three_of_four_selected();
+    panel.secondary_click("Artboard 2");
+    assert_eq!(picked(&panel.app(), 4), [0, 1, 2]);
+    assert_eq!(tool_and_row(&panel), ("artboard", 1), "the row's artboard is the active one");
+
+    let mut panel = three_of_four_selected();
+    panel.click("Lock Artboard 2");
+    assert_eq!(picked(&panel.app(), 4), [0, 1, 2]);
+    let locked: Vec<bool> = panel.app().session.active().unwrap().doc.artboards.iter().map(|a| a.locked).collect();
+    assert_eq!(locked, [false, true, false, false]);
+
+    let mut panel = three_of_four_selected();
+    panel.click("Artboard 2");
+    panel.frame();
+    assert_eq!(picked(&panel.app(), 4), [1]);
+}
+
 /// With the Artboard tool, Paste and Paste in Place make the pasted artboard the active one
 /// (the navigator's and the panel's), and Cut makes the artboard before the cut one active, the
 /// one the tool then has active.

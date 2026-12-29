@@ -440,7 +440,7 @@ pub(super) fn tiff_layer_transparency(
     }
     let header = Header { version: source.version, reserved: [0; 6], channels: 3, height, width, depth: 8, color_mode: ColorMode::Rgb };
     let file = source.into_psd(header, Vec::new(), ImageData::new(Compression::Raw, Vec::new()));
-    let layer = file.layer(0)?.rgba8().ok()?;
+    let layer = file.layer(0)?.rgba8_within(allowance.saturating_sub(used)).ok()?;
     let pixels = image::RgbaImage::from_raw(layer.width, layer.height, layer.data)?;
     let mut rgba = image::RgbaImage::new(width, height);
     image::imageops::replace(&mut rgba, &pixels, i64::from(layer.left), i64::from(layer.top));
@@ -1122,12 +1122,11 @@ pub const CMYK_PROFILE_NOTE_PREFIX: &str = "the profile the file embeds can't be
 /// The warning for a document whose images carry no profile because the one it embeds can't be used
 /// for its `colors`, and `why`.
 fn left_out_note(colors: &str, why: &str) -> String {
-    let prefix = if colors == "CMYK" {
-        Cow::Borrowed(CMYK_PROFILE_NOTE_PREFIX)
+    if colors == "CMYK" {
+        format!("{CMYK_PROFILE_NOTE_PREFIX}{why}), so they show as those of a file without one")
     } else {
-        Cow::Owned(format!("the profile the file embeds can't be used for its {colors} colors ("))
-    };
-    format!("{prefix}{why}), so they show as those of a file without one")
+        format!("the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one")
+    }
 }
 
 /// A profile as a file, and as read.
