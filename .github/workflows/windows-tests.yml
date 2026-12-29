@@ -32,6 +32,9 @@ concurrency:
 #
 # `cargo xtask shards` compares the `build` and `test` jobs with the shards. Formatting, clippy, the
 # doctests and the other checks run in ci.yml on Linux.
+#
+# The jobs repeat their common steps in full: packaging/nightly-release-tests.py refuses a workflow
+# with YAML anchors. The comments on a step are in the first job that has it.
 jobs:
   # Each of the two library jobs starts compiles for 35 minutes, lets the running ones end, and hands
   # its build to the next job. The build jobs compile whatever is still missing.
@@ -42,21 +45,19 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     # The dependency cache's key includes the CARGO_ variables, so they are the shared gate's.
-    env: &env
+    env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
       RUST_BACKTRACE: 1
     steps:
-      - &harden
-        name: Harden runner
+      - name: Harden runner
         # v2.24.0
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: audit
       # v7.0.1
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       # Restores the Windows cache entry that print.yml saves on main, which holds nearly every
@@ -77,32 +78,27 @@ jobs:
           cache-job: gate
       # The script raises the Windows commit limit for the build. If it fails, Cargo runs two compiles
       # at a time. After the cache restore, because rust-cache keys on every CARGO_* variable.
-      - &paging
-        name: Raise the commit limit
+      - name: Raise the commit limit
         shell: bash
         run: |
           if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
             echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           fi
       # Starts a compile only while the memory it needs is free (xtask/src/rustc_lock.rs).
-      - &libraries
-        name: Build
+      - name: Build
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: cargo xtask ci libraries 35
       # A build that changed Cargo.lock ran against a lockfile that is not the one in the repository.
-      - &lockfile
-        name: Lockfile unchanged
+      - name: Lockfile unchanged
         shell: bash
         run: git diff --exit-code -- Cargo.lock
       # The commit and the checkout path of the build, which the next job compares with its own.
-      - &record
-        name: Record the commit
+      - name: Record the commit
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: record
-      - &pack
-        name: Pack the build
+      - name: Pack the build
         shell: bash
         run: bash .github/scripts/build-output.sh save "$RUNNER_TEMP/build.tar.zst"
       # v7.0.2
@@ -122,13 +118,23 @@ jobs:
     needs: libraries
     runs-on: windows-latest
     timeout-minutes: 120
-    env: *env
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
     steps:
-      - *harden
-      - *checkout
+      - name: Harden runner
+        # v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       # No cache: the build of the job before holds everything the cache entry has.
-      - &setup
-        name: Setup
+      - name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
         with:
           craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
@@ -138,27 +144,40 @@ jobs:
           tools: cargo-nextest@0.9.150
           cache-job: gate
           rust-cache: "false"
-      - *paging
+      - name: Raise the commit limit
+        shell: bash
+        run: |
+          if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          fi
       # v8.0.2
       - name: Download the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: libraries
           path: ${{ runner.temp }}
-      - &unpack
-        name: Unpack the build
+      - name: Unpack the build
         shell: bash
         run: bash .github/scripts/build-output.sh restore "$RUNNER_TEMP/build.tar.zst"
       # The checkout gave every file the time of this job, so Cargo would build it all again.
-      - &mtimes
-        name: Restore the file times
+      - name: Restore the file times
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: restore
-      - *libraries
-      - *lockfile
-      - *record
-      - *pack
+      - name: Build
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci libraries 35
+      - name: Lockfile unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+      - name: Record the commit
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+      - name: Pack the build
+        shell: bash
+        run: bash .github/scripts/build-output.sh save "$RUNNER_TEMP/build.tar.zst"
       - name: Upload the build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -187,19 +206,44 @@ jobs:
       GATE_SHARD: ${{ matrix.shard }}
       GATE_SHARDS: 7
     steps:
-      - *harden
-      - *checkout
-      - *setup
-      - *paging
+      - name: Harden runner
+        # v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          rust-cache: "false"
+      - name: Raise the commit limit
+        shell: bash
+        run: |
+          if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          fi
       - name: Download the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: more-libraries
           path: ${{ runner.temp }}
-      - *unpack
-      - *mtimes
-      - &archive-path
-        name: Archive path
+      - name: Unpack the build
+        shell: bash
+        run: bash .github/scripts/build-output.sh restore "$RUNNER_TEMP/build.tar.zst"
+      - name: Restore the file times
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: restore
+      - name: Archive path
         shell: bash
         env:
           FILE: ${{ runner.temp }}/nextest-archive.tar.zst
@@ -208,7 +252,9 @@ jobs:
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: cargo xtask ci archive
-      - *lockfile
+      - name: Lockfile unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
       - name: Upload the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -245,19 +291,46 @@ jobs:
       GATE_SHARD: ${{ matrix.shard }}
       GATE_SHARDS: 7
     steps:
-      - *harden
-      - *checkout
-      - *setup
-      - *paging
+      - name: Harden runner
+        # v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          rust-cache: "false"
+      - name: Raise the commit limit
+        shell: bash
+        run: |
+          if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          fi
       - name: Download the archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: tests-${{ matrix.archive }}
           path: ${{ runner.temp }}
-      - *archive-path
+      - name: Archive path
+        shell: bash
+        env:
+          FILE: ${{ runner.temp }}/nextest-archive.tar.zst
+        run: echo "NEXTEST_ARCHIVE_FILE=$FILE" >> "$GITHUB_ENV"
       # A shard runs all of its tests and lists every failure (the profile in .config/nextest.toml).
       - name: Tests
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: NEXTEST_PROFILE=all-failures cargo xtask ci shard
-      - *lockfile
+      - name: Lockfile unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
