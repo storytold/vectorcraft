@@ -564,6 +564,12 @@ pub trait Tool: Send {
     fn shape_builder_map(&self) -> Option<(std::sync::Arc<builder::BuilderMap>, f64)> {
         None
     }
+    /// The inputs of [`Tool::shape_builder_map`] with the art they were read from.
+    /// `shapeBuilder.merge` uses them in place of reading the same art again
+    /// ([`builder::ReadArt::leaves_in`]).
+    fn shape_builder_art(&self) -> Option<builder::ReadArt> {
+        None
+    }
     /// The Shape Builder merge the tool computed on another thread for its last gesture, which
     /// `shapeBuilder.merge` takes when it would compute the same ([`builder::PreparedMerge`]).
     fn shape_builder_merge(&self) -> Option<std::sync::Arc<builder::PreparedMerge>> {
