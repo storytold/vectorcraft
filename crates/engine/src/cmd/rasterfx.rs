@@ -21,7 +21,7 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -745,13 +745,8 @@ fn retain_effects(n: &mut Node, members: bool, keep: &dyn Fn(&Effect) -> bool) {
 
 /// The blend modes of the shadows and outer glows `fx`, in the order they first come.
 fn below_modes(fx: &[RasterFx]) -> Vec<BlendMode> {
-    let mut modes: Vec<BlendMode> = vec![];
-    for mode in fx.iter().filter_map(RasterFx::mode) {
-        if !modes.contains(&mode) {
-            modes.push(mode);
-        }
-    }
-    modes
+    let mut seen = HashSet::new();
+    fx.iter().filter_map(RasterFx::mode).filter(|mode| seen.insert(*mode)).collect()
 }
 
 /// `n` with those of its shadows and outer glows that paint in `mode`.
