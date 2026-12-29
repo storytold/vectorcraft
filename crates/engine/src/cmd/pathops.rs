@@ -23,10 +23,12 @@ pub(crate) use vectorcraft_flatten::outline::{
     Style, assemble, drop_copied_attributes, leaves, node_path, outlinable, outlined_stroke, replace_leaves, separate, shape_node, stand_in_once,
     styled_copy, text_outline, try_outline_strokes, with_transparency,
 };
+use vectorcraft_flatten::own_paint::{PaintScope, before_targets};
 use vectorcraft_render::effects::offset_filled;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
+use super::expand::{LEFT_AS_THEY_ARE, report_left_because};
 use super::oncanvas::holding;
 use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
@@ -151,7 +153,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim, or an outline lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: with lost options, the same warnings as separate strings}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off). The own fills and strokes of a group or layer around a stroked path become paths among its members, so they do not paint the outline, and in a selected group these paths are outlined too; where they can't (an effect reshapes the members), the path keeps its strokes, and the command fails when nothing else is outlined → {ids, leftLive?: [the paths that keep their strokes for that], warning?: a stroke outline was too complex to trim, paths kept their strokes for the paint of a group around them, or an outline lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: with paths left or lost options, the same warnings as separate strings}",
             has_selection,
             outline_stroke
         ),
@@ -2823,9 +2825,10 @@ const OUTLINE_EFFECT_INCOMPLETE: &str = "Outline Stroke: a geometry effect could
 
 const NO_STROKED_PATHS: &str = "Outline Stroke: no stroked paths selected";
 
-/// Expand can have no remaining strokes after its earlier stages. Other outline errors must propagate.
+/// Expand can have no remaining strokes after its earlier stages, or only strokes that stay for the paint
+/// of a group around them. Other outline errors must propagate.
 pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
-    matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS)
+    matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS || message == LEFT_AS_THEY_ARE)
 }
 
 /// Whether a path of the document keeps its strokes while others are outlined.
@@ -2852,25 +2855,79 @@ pub(crate) fn outline_strokes_under(
 }
 
 fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
-    outline_stroke_except(s, p, &mut |_, _| false)
+    outline_stroke_except(s, p, &mut |_, _| false, &mut vec![])
 }
 
-/// `object.path.outlineStroke` for the selected paths that `stays` does not pick.
-pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStroked) -> Result<Value> {
-    with_trim_param(s, p, "object.path.outlineStroke", |s| outline_selection(s, stays))
+/// `object.path.outlineStroke` for the selected paths that `stays` does not pick. `left` gets the paths
+/// that keep their strokes because the own paint of a group around them stays, also with an error.
+pub(super) fn outline_stroke_except(s: &mut Session, p: &Value, stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Value> {
+    with_trim_param(s, p, "object.path.outlineStroke", |s| outline_selection(s, stays, left))
 }
 
-/// Replace the selected strokes with filled outlines using the current trimming setting.
-fn outline_selection(s: &mut Session, stays: StaysStroked) -> Result<Value> {
+/// Replace the selected strokes with filled outlines using the current trimming setting. `left` as for
+/// [`outline_stroke_except`].
+fn outline_selection(s: &mut Session, stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays))?;
+    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots, stays, left))?;
     let mut reply = ids_json(&ids);
+    report_left_because(&mut reply, left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
-/// Replace the strokes of `roots` with filled outlines in one undo step, and select the results.
-fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked) -> Result<Vec<NodeId>> {
+/// The paths with strokes to outline in `n` that the own fills or strokes of a group or layer paint. `scope`
+/// is what the groups around `n` do to it.
+fn painted_strokes(n: &Node, scope: PaintScope, out: &mut Vec<NodeId>) {
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            if scope.is_painted() && has_outlinable_stroke(n, &[]) {
+                out.push(n.id);
+            }
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            let clip_at = n.clipping_path_index();
+            for (i, c) in children.iter().enumerate() {
+                painted_strokes(c, scope.member(n, clip_at == Some(i)), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Make paths of the own fills and strokes of the groups around the strokes to outline under `roots`, which
+/// would paint the outlines ([`before_targets`]). Returns, for each path those reach, whether it keeps its
+/// strokes, and the paths that keep them because the paint around them stays. `stays` as for
+/// [`outline_strokes_under`].
+fn paint_before_outlining(d: &mut Document, roots: &[NodeId], stays: StaysStroked) -> Result<(HashMap<NodeId, bool>, Vec<NodeId>)> {
+    let mut painted = vec![];
+    for root in roots {
+        if let Some(n) = d.node(*root) {
+            painted_strokes(n, PaintScope::of(d, *root), &mut painted);
+        }
+    }
+    if painted.is_empty() {
+        return Ok((HashMap::new(), painted));
+    }
+    let limit = vectorcraft_doc::live::max_generated();
+    let mut prepared = d.clone();
+    let kept = before_targets(&mut prepared, &painted, limit)?;
+    // `stays` counts the paths that it lets go, so it is asked once, and only for those that can.
+    let (left, open): (Vec<NodeId>, Vec<NodeId>) = painted.iter().partition(|id| kept.contains(*id));
+    let mut keeps: HashMap<NodeId, bool> = open.iter().filter_map(|id| Some((*id, stays(d, d.node(*id)?)))).collect();
+    let outlined: Vec<NodeId> = open.iter().copied().filter(|id| keeps.get(id) == Some(&false)).collect();
+    if outlined.len() == open.len() {
+        *d = prepared;
+    } else {
+        // The paint around paths that keep their strokes stays.
+        before_targets(d, &outlined, limit)?;
+    }
+    keeps.extend(left.iter().map(|id| (*id, true)));
+    Ok((keeps, left))
+}
+
+/// Replace the strokes of `roots` with filled outlines in one undo step, and select the results. `left` as
+/// for [`outline_stroke_except`].
+fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Vec<NodeId>> {
     s.edit("Outline Stroke", |d, sel| {
         let before = d.clone();
         // Outlining the strokes in a graph does not move or scale its plot at the next redraw.
@@ -2880,11 +2937,13 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked) -> Resu
         let lifted = super::dimension::lift(d, roots);
         let kept = !lifted.is_empty();
         let ended = super::dimension::end_links(d, roots);
+        let (keeps, stroked) = paint_before_outlining(d, roots, stays)?;
+        *left = stroked;
         let brushes = vectorcraft_brush::library(d);
         let mut new_sel = vec![];
         let mut changed = 0;
         for root in roots {
-            let (id, n) = outline_strokes_under(d, &brushes, *root, stays)?;
+            let (id, n) = outline_strokes_under(d, &brushes, *root, &mut |d, l| keeps.get(&l.id).copied().unwrap_or_else(|| stays(d, l)))?;
             new_sel.push(id);
             changed += n;
         }
@@ -2892,7 +2951,8 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked) -> Resu
         // A dimension whose source was outlined stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);
         if changed == 0 || (kept && d.layers == before.layers) {
-            return Err(EngineError::Other(NO_STROKED_PATHS.into()));
+            let why = if left.is_empty() { NO_STROKED_PATHS } else { LEFT_AS_THEY_ARE };
+            return Err(EngineError::Other(why.into()));
         }
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());
