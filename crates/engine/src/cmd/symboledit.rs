@@ -64,7 +64,7 @@ fn editing_xf(d: &Document, name: &str, xf: Affine) -> Affine {
 /// Enter symbol editing mode (`symbol.edit`).
 pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.edit";
-    let (named, artboard) = (super::text_param(p, "name", C)?, super::index_opt(p, "artboard", C)?.unwrap_or(0));
+    let (named, artboard) = (super::recorded_text(p, "name", C)?, super::recorded_index(p, "artboard", C)?.unwrap_or(0));
     let st = s.doc()?;
     if st.doc.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -72,6 +72,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.pattern_edit.is_some() {
         return Err(bad(C, "finish editing the pattern first"));
     }
+    let view_center = super::optional_point(p, "viewCenter", C)?;
     let ids = super::ids_param(p, "ids", C)?;
     let given = object_param(p, "id", C)?.map(|i| vec![i]).or_else(|| ids.filter(|v| !v.is_empty()));
     let (name, xf, instance) = match given {
@@ -108,7 +109,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                     };
                     let center = match d.artboards.get(artboard).or(d.artboards.first()) {
                         Some(a) => a.rect.center(),
-                        None => super::point_param(p, "viewCenter").unwrap_or(Point::ZERO),
+                        None => view_center.unwrap_or(Point::ZERO),
                     };
                     let at = Point::new(number_or(p, "x", center.x, C)?, number_or(p, "y", center.y, C)?);
                     (name.clone(), place_xf(at, natural_size(d, &name), SymbolRegistration::CENTER), None)
