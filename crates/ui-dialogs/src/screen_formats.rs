@@ -368,6 +368,8 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         for (id, o) in given {
             match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
                 (Some(mine), Some(o)) => fileio::dxf::merge_format_settings(id, mine, o),
+                // Null leaves the format's settings as they are.
+                _ if o.is_null() => {}
                 _ => _ = all.insert(id.clone(), o.clone()),
             }
         }
@@ -626,11 +628,17 @@ pub(crate) fn settings(
         _ => png_options::raster_params(id, true, None),
     };
     let mut given = form::fields_of(&params, &mine);
+    let unread = form::unread_of(&params, &mine);
     if drawing {
         drawing_options::settle_dxf(&mut given);
         if drawing_options::needs_color_note(&given) {
             params = drawing_options::dxf_rows(true, true, true, dwg);
         }
+    }
+    // A value its row can't read shows blank and stays until the row or a drawing's preset is edited, for the export
+    // to refuse.
+    for key in unread.keys() {
+        given.set_mixed(key.as_str());
     }
     let formats: Vec<Entry<&'static str>> = settings_formats().map(|(f, label)| Entry::new(f, label)).collect();
     let pdf_presets: Vec<Entry<String>> =
@@ -690,6 +698,9 @@ pub(crate) fn settings(
                         *value = color.clone();
                     }
                 }
+                let is_edited = |key: &str| shown.edited.iter().any(|row| row == key);
+                let preset_picked = drawing && is_edited(drawing_options::DXF_PRESET);
+                next.extend(unread.iter().filter(|(key, _)| !preset_picked && !is_edited(key)).map(|(key, value)| (key.clone(), value.clone())));
                 changed = Some(next);
             }
             picking = shown.pick_color.map(|request| (id, request));

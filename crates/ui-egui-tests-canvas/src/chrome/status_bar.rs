@@ -6,10 +6,11 @@ pub(crate) use vectorcraft_ui_egui::testing::steps::chrome::status_bar::test_rea
 mod tests {
     use super::*;
 
-    /// The whole window runs one pass in each of thirty frames that write a new frame time.
+    /// The whole window runs one pass in each of thirty frames that write a new frame time in the status bar.
     #[test]
     fn a_window_whose_frame_time_changes_runs_one_pass_a_frame() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.session.prefs.show_status_bar_timings = true;
         let ctx = app.ui_ctx().clone().unwrap();
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         let mut time = 0.0;

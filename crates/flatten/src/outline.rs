@@ -572,6 +572,54 @@ fn take_place(art: &mut Node, l: &Node) {
     art.stand_in_for(l);
 }
 
+/// The objects under `n` that Outline Stroke takes one by one, in paint order: its [`leaves`], but a
+/// compound shape as a whole, since its own appearance paints the area its members make and theirs
+/// paints nothing. One that clips is skipped, as a clipping path is.
+pub fn stroked_objects(n: &Node, out: &mut Vec<Node>) {
+    match &n.kind {
+        NodeKind::Group { .. } if n.is_compound_shape() => {
+            if !n.is_clipping_path() {
+                out.push(n.clone());
+            }
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| stroked_objects(c, out)),
+        _ => leaves(n, out),
+    }
+}
+
+/// Compound shape `n` as the path of the area it draws, with its appearance, transparency and
+/// attributes. An error when its members can't be combined.
+pub fn compound_shape_path(d: &Document, n: &Node) -> Result<Node> {
+    let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
+    let area = vectorcraft_render::effects::compound_shape_area(Some(d), n, Some(&hook))
+        .ok_or_else(|| EngineError::Other("Outline Stroke: the compound shape is too complex to outline".into()))?;
+    let mut path = n.clone();
+    path.kind = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    path.extras_mut().compound_shape = false;
+    path.appearance.contents_index = None;
+    Ok(path)
+}
+
+/// Compound shape `n`, whose area is `path` ([`compound_shape_path`]), as plain art with its strokes
+/// outlined ([`try_outline_strokes`]). `None` when it has no stroke to outline. With geometry or
+/// Pathfinder effects of its own, the strokes in the art that the canvas draws are outlined: the fills of
+/// all the copies a Transform effect makes lie below their strokes.
+pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, path: &Node) -> Result<Option<Node>> {
+    let reshapes = |e: &Effect| e.visible && (vectorcraft_render::effects::is_geometry(&e.id) || vectorcraft_render::effects::is_pathfinder(&e.id));
+    if !n.appearance.effects.iter().any(reshapes) {
+        // An area of nothing draws nothing.
+        return if path.path_data().is_none_or(PathData::is_empty) { Ok(None) } else { try_outline_strokes(d, brushes, path) };
+    }
+    if !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st))) {
+        return Ok(None);
+    }
+    let Some(mut art) = vectorcraft_render::effects::evaluate_container(Some(&*d), n) else { return Ok(None) };
+    art.extras_mut().compound_shape = false;
+    stand_in_once(&mut art, n);
+    outline_member_strokes(d, brushes, &mut art)?;
+    Ok(Some(d.reid(&art)))
+}
+
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
 /// crop marks that a copy in it carries stay lines.
 fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
@@ -663,12 +711,23 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
 /// ([`note_dropped`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
-pub fn replace_leaves(d: &mut Document, root: NodeId, mut f: impl FnMut(&mut Document, &Node) -> Result<Option<Node>>) -> Result<(NodeId, usize)> {
-    let Some(n) = d.node(root).cloned() else { return Ok((root, 0)) };
+pub fn replace_leaves(d: &mut Document, root: NodeId, f: impl FnMut(&mut Document, &Node) -> Result<Option<Node>>) -> Result<(NodeId, usize)> {
     let mut lv = vec![];
-    leaves(&n, &mut lv);
+    if let Some(n) = d.node(root) {
+        leaves(n, &mut lv);
+    }
+    replace_objects(d, root, lv, f)
+}
+
+/// [`replace_leaves`] for `objects` under `root` ([`stroked_objects`]), none of which holds another.
+pub fn replace_objects(
+    d: &mut Document,
+    root: NodeId,
+    objects: Vec<Node>,
+    mut f: impl FnMut(&mut Document, &Node) -> Result<Option<Node>>,
+) -> Result<(NodeId, usize)> {
     let (mut replacement, mut changed) = (root, 0);
-    for l in lv {
+    for l in objects {
         let Some(mut new) = f(d, &l)? else { continue };
         note_dropped(new.take_text_wrap(&l));
         let nid = new.id;
