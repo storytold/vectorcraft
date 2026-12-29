@@ -974,8 +974,8 @@ pub struct UiState {
     /// An export status and the error from trying to open its location, translated separately.
     #[serde(skip)]
     pub status_reveal_error: Option<(String, String)>,
-    /// The status text of a failed font install and its error with the detail on a line of its own, kept for
-    /// localization at draw time.
+    /// The status text of a failed font install or font command and its error with the detail on a line of its own, kept
+    /// for localization at draw time.
     #[serde(skip)]
     pub(crate) status_font_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
