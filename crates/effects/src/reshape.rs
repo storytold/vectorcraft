@@ -7459,6 +7459,9 @@ pub(crate) fn instance_effects_art(doc: &Document, n: &Node) -> Option<Node> {
 
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let source = &doc.symbols.iter().find(|s| s.name == *symbol)?.art;
+    // The adjustments of the instance's fill change the color that stains the art.
+    let adjusted = crate::adjust::with_adjusted_rows(doc, n);
+    let n: &Node = &adjusted;
     let doc = Some(doc);
     let mut art = crate::group::in_symbol_of(n, || {
         let own = || {

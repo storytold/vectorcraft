@@ -3102,6 +3102,29 @@ fn an_instances_offset_reaches_the_symbols_nested_in_its_art_and_its_transform_m
     assert_eq!((paths.len(), instances, effects), (0, 1, 0), "a Transform effect of the instance too");
 }
 
+/// The art that a group's Offset Path makes of an instance is stained with the instance's fill as a color
+/// adjustment of that fill changes it.
+#[test]
+fn an_offset_keeps_the_adjusted_stain_of_a_plain_instance() {
+    let doc = doc_with_nested_symbols();
+    let fills = |stain: Color, adjustments: Vec<Effect>| {
+        let mut instance = instance_of(6, "s");
+        instance.appearance = Appearance::basic(Paint::solid(stain), Paint::None, 0.0).into();
+        instance.appearance.fill_mut().unwrap().effects = adjustments;
+        let mut fills = vec![];
+        drawn_group(&doc, vec![instance], offset_10()).walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                fills.push(n.appearance.fill_paint().color().unwrap().to_hex());
+            }
+        });
+        fills
+    };
+    let green = fills(Color::rgb(0.0, 1.0, 0.0), vec![]);
+    assert_ne!(green, fills(Color::rgb(1.0, 0.0, 0.0), vec![]), "the fill stains the art");
+    let turn = effect("adjust.hueSaturation", serde_json::json!({"hue": 120}));
+    assert_eq!(fills(Color::rgb(1.0, 0.0, 0.0), vec![turn]), green);
+}
+
 /// An instance without effects that shows a symbol with an instance that has an Offset Path of its own, in
 /// a group with an Offset Path too, takes part in a Pathfinder operation as the canvas draws it: the 100 pt
 /// square offset twice by 10 pt is 140 pt wide.

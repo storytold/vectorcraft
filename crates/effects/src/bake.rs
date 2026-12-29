@@ -3195,12 +3195,15 @@ fn bake_adjustment(
         leave_out_instance_art(None);
         return Err(InstanceArtRefused);
     }
-    let symbol = symbol_art_for_bake(d, n);
     // Inside the art of another instance, the count from before the art, which counts as it does in
-    // [`bake_through_outlines`].
+    // [`bake_through_outlines`]. An instance without room costs no copy of its symbol's art.
     let nested = (instance && INSTANCE_DEPTH.get() > 0).then(|| NESTED_NODES.get());
     if let Some(before) = nested {
-        let spent = before.saturating_add(symbol.as_ref().map_or(0, |a| a.count() as u64));
+        let placed = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => d.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| s.art.count() as u64),
+            _ => 0,
+        };
+        let spent = before.saturating_add(placed);
         let full = spent.saturating_add(NESTED_DROPPED.get()) > crate::SYMBOL_ART_MAX_NODES;
         if full || INSTANCE_DEPTH.get() >= vectorcraft_doc::depth::MAX_DEPTH {
             leave_out_instance_art(None);
@@ -3208,6 +3211,7 @@ fn bake_adjustment(
         }
         NESTED_NODES.set(spent);
     }
+    let symbol = symbol_art_for_bake(d, n);
     let Some(m) = copies::adjusted(d, n, symbol.clone()) else {
         if let Some(before) = nested {
             NESTED_NODES.set(before);

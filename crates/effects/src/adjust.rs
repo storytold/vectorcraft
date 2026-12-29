@@ -497,6 +497,13 @@ fn holds_instance(n: &Node) -> bool {
     n.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }) || holds_instance(c))
 }
 
+/// `n`, an object of `d`, with the adjustments of its fills and strokes applied to their paints.
+pub(crate) fn with_adjusted_rows<'a>(d: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
+    let mut m = None;
+    adjust_rows(n, &mut m, &|name| crate::addons::duotone::swatch_kind(d, name));
+    m.map_or(std::borrow::Cow::Borrowed(n), std::borrow::Cow::Owned)
+}
+
 /// Apply row adjustments to the drawn paints and the paints kept for generated art.
 fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
     let top_fill = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));

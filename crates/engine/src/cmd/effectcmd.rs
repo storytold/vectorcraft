@@ -3861,16 +3861,14 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
             symbols.push(symbol.clone());
         }
-        // The effects of a group or layer make art of the instances in it that have no effects.
-        let around = &c.appearance.effects;
-        if !in_art && c.children().is_some() && (effects::reaches_instances(around) || effects::color_map(around).is_some()) {
-            c.walk(&mut |m| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &m.kind
-                    && !keep.contains(&m.id)
-                {
-                    symbols.push(symbol.clone());
-                }
-            });
+        // The effects of a group or layer make art of the instances in it that have no effects: a color
+        // adjustment reaches all of them, and geometry effects reach the ones that contribute visible art.
+        if !in_art && c.children().is_some_and(|children| !children.is_empty()) {
+            let around = &c.appearance.effects;
+            let hidden = effects::color_map(around).is_some();
+            if hidden || effects::reaches_instances(around) {
+                note_member_symbols(c, hidden, false, keep, &mut symbols);
+            }
         }
     });
     holds
@@ -3878,6 +3876,18 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         || symbols.into_iter().any(|name| {
             seen.insert(name.clone()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| holds_plugin_effect(d, &s.art, true, seen, keep))
         })
+}
+
+/// Add to `symbols` the names of the symbols whose instances `n` holds at any depth, those of `keep` and
+/// their members aside. Hidden members count with `hidden` or when they contribute to blend steps.
+fn note_member_symbols(n: &Node, hidden: bool, in_blend: bool, keep: &HashSet<NodeId>, symbols: &mut Vec<String>) {
+    let blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    for c in n.children().into_iter().flatten().filter(|c| (hidden || blend || c.visible) && !keep.contains(&c.id)) {
+        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+            symbols.push(symbol.clone());
+        }
+        note_member_symbols(c, hidden, blend, keep, symbols);
+    }
 }
 
 /// [`holds_plugin_effect`] of target `id` of `d` where it is: one that is a clipping path, or in

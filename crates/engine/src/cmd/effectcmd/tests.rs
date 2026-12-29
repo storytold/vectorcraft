@@ -932,17 +932,29 @@ fn safe_mode_preflight_checks_the_symbols_that_a_groups_effects_reach() {
     art.appearance.effects.push(effect("plugin.test.nested", json!({})));
     d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
     let instance = Arc::new(Node::new(NodeId(102), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY }));
-    for (id, params, reached) in [
-        ("adjust.hueSaturation", json!({"hue": 90}), true),
-        ("path.offsetPath", json!({"offset": 5}), true),
-        ("distort.transform", json!({"moveH": 5}), false),
+    for (id, params, visible, reached) in [
+        ("adjust.hueSaturation", json!({"hue": 90}), true, true),
+        ("adjust.hueSaturation", json!({"hue": 90}), false, true),
+        ("path.offsetPath", json!({"offset": 5}), true, true),
+        // An Offset Path leaves the hidden members of its group as they are.
+        ("path.offsetPath", json!({"offset": 5}), false, false),
+        ("distort.transform", json!({"moveH": 5}), true, false),
     ] {
-        let inner = Arc::new(Node::group(NodeId(103), vec![instance.clone()]));
-        let mut group = Node::group(NodeId(104), vec![inner]);
+        let mut inner = Node::group(NodeId(103), vec![instance.clone()]);
+        inner.visible = visible;
+        let mut group = Node::group(NodeId(104), vec![Arc::new(inner)]);
         group.appearance.effects.push(effect(id, params));
         let holds = super::holds_plugin_effect(&d, &group, false, &mut Default::default(), &Default::default());
-        assert_eq!(holds, reached, "{id}");
+        assert_eq!(holds, reached, "{id}, members visible: {visible}");
     }
+
+    let hidden = Arc::new(Node { visible: false, ..(*instance).clone() });
+    let other =
+        Arc::new(Node::path(NodeId(105), craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 100.0, 100.0)), Appearance::default_art()));
+    let blend = Node::new(NodeId(106), NodeKind::Blend { children: vec![hidden, other], spec: Box::default() });
+    let mut group = Node::group(NodeId(107), vec![Arc::new(blend)]);
+    group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 5})));
+    assert!(super::holds_plugin_effect(&d, &group, false, &mut Default::default(), &Default::default()), "a hidden key of a visible blend");
 }
 
 /// The check for plug-in effects looks at the paths in a clipping path that expands, and not at a
