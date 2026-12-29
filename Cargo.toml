@@ -291,8 +291,8 @@ skrifa = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d
 # usvg 0.48.1 (craft-svg, resvg, vectorcraft-svg) that lists a drawing's gradients, patterns, clip paths, masks and
 # filters in time that grows with their number (craft-libs vendor/usvg). `cargo xtask pdf-deps` checks that it is used.
 usvg = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
-# simplecss 0.2.2 (usvg, vectorcraft-svg) that reads long styles in time that grows with their length and tells when a
-# sheet has more rules and declarations than it keeps (craft-libs vendor/simplecss).
+# simplecss 0.2.2 (usvg, vectorcraft-svg) that reads long styles in time that grows with their length, keeps as many
+# rules and declarations as its caller allows and tells when a sheet has more (craft-libs vendor/simplecss).
 simplecss = { git = "https://github.com/storytold/craft-libs", rev = "193aafd484d8d748f4a276303e7752456043fbd8" }
 # jxl-oxide 0.12.6 and its crates (craft-jxl, vectorcraft-import) whose memory limit also counts ICC profiles, splines,
 # patches and noise (craft-libs vendor/README.craft-jxl.md). All four move together. `cargo xtask pdf-deps` checks them.

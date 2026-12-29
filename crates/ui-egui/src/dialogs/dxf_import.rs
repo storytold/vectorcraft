@@ -189,6 +189,8 @@ pub(crate) struct Converted {
     held: Option<vectorcraft_cad::dwg::Held>,
     /// Where it is placed, taken when Place started; `None` when it opens.
     placement: Option<crate::opening::Placement>,
+    /// Continue in Background was used while it was read, so the read that OK starts shows no progress window.
+    hidden: bool,
 }
 
 /// The drawing a preview imported, or why it can't be imported.
@@ -943,7 +945,8 @@ fn place_on_disk(app: &VectorcraftApp, p: &Value) -> Option<(String, Held, ReadO
 /// A drawing read off the UI thread ([`convert_in_background`]): its dialog opens, to
 /// place it with the `file.place` params `place` where `placement` says, or else to open it (it
 /// goes on the recent files once it opens); a drawing that can't be read is reported. The file at
-/// `path` was `origin` when it was read.
+/// `path` was `origin` when it was read. `hidden`: the read went on without the progress window, and so
+/// does the one that OK starts.
 pub(crate) fn converted(
     app: &mut VectorcraftApp,
     name: &str,
@@ -951,12 +954,13 @@ pub(crate) fn converted(
     (path, origin): (Option<String>, ReadOrigin),
     place: Option<&Value>,
     placement: Option<crate::opening::Placement>,
+    hidden: bool,
 ) {
     let (file, info) = conversion;
     match info {
         Ok((info, held)) => {
             let file = Drawing::new(file, origin);
-            let asked = show(app, name, file, path.clone(), place, &info, Some(Converted { held, placement }));
+            let asked = show(app, name, file, path.clone(), place, &info, Some(Converted { held, placement, hidden }));
             if asked && place.is_none() {
                 super::import_opens::note_asked(app, path.as_deref());
             }
@@ -1112,9 +1116,11 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                 }));
             }
             app.placing.select_on_failure = user_selection.clone();
+            app.placing.hidden_next = source.converted.as_ref().is_some_and(|c| c.hidden);
             let r = crate::place::run_from_dialog(app, &p, source.path.as_deref(), source.file.file.clone(), &source.file.origin);
             app.placing.keep_next = None;
             app.placing.select_on_failure = None;
+            app.placing.hidden_next = false;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
             }
@@ -1143,8 +1149,9 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
                     }
                     let file = file.again();
                     let conversions = (source.converted.as_ref().and_then(|c| c.held.clone()), xref_held);
+                    let hidden = source.converted.as_ref().is_some_and(|c| c.hidden);
                     let then: crate::opening::Then = Box::new(move |_| drop(conversions));
-                    crate::opening::start_with_then(app, &source.name, file.into(), p, false, Some(then));
+                    crate::opening::start_with_then(app, &source.name, file.into(), p, hidden, Some(then));
                     Ok(())
                 }
                 Held::OnDisk(file) => io::open_document_on_disk(app, &source.name, file, &p).map(|_| ()),
@@ -2379,6 +2386,54 @@ pub(super) mod tests {
                 assert!(refused.unwrap_or_else(|| app.ui.status.clone()).contains(&changed), "{}", app.ui.status);
                 assert_eq!(app.session.doc().unwrap().doc.node_count(), placed);
                 std::fs::write(&path, &large).unwrap();
+            }
+        });
+    }
+
+    /// Continue in Background while a large drawing is read for its options holds for the read that OK starts,
+    /// to open the drawing and to place it.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn continue_in_background_holds_for_the_read_that_ok_starts() {
+        let dir = crate::tests_folder::Folder::new("dxf-import-large-hidden");
+        let mut large = drawing();
+        large.resize(MAX_HELD as usize + 1, b'\n');
+        let path = dir.join("plan.dxf");
+        std::fs::write(&path, &large).unwrap();
+        let plan = path.to_string_lossy().into_owned();
+        crate::opening::tests::with_threads(|| {
+            for hidden in [false, true] {
+                let mut app = host::app();
+                app.services.read = Some(Box::new(|_| panic!("the drawing is read in parts")));
+                app.services.open_source = Some(Box::new(|p| OpenFile::open(std::path::Path::new(p))));
+                let read_options = |app: &mut VectorcraftApp| {
+                    assert!(crate::opening::any_shown(app));
+                    if hidden {
+                        assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 1);
+                    }
+                    finish_conversions(app);
+                    let ctx = app.ui_ctx.clone().unwrap();
+                    pump(app, &ctx);
+                    finish_preview(app).unwrap();
+                    pump(app, &ctx);
+                    host::confirm(app, KIND).unwrap();
+                };
+                io::open_file(&mut app, &plan, true).unwrap();
+                read_options(&mut app);
+                assert_eq!(app.opening.pending.iter().map(|p| p.hidden).collect::<Vec<_>>(), [hidden]);
+                assert_eq!(crate::opening::any_shown(&app), !hidden);
+                crate::opening::wait_read(&mut app);
+                crate::opening::poll(&mut app);
+
+                crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
+                read_options(&mut app);
+                assert_eq!(app.placing.pending.iter().map(|p| p.hidden).collect::<Vec<_>>(), [hidden]);
+                assert_eq!(crate::placing::any_shown(&app), !hidden);
+                assert!(!app.placing.hidden_next);
+                while !app.placing.pending.is_empty() {
+                    crate::placing::wait(&mut app);
+                    crate::placing::poll(&mut app);
+                }
             }
         });
     }

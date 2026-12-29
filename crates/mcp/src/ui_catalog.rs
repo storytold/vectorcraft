@@ -2372,7 +2372,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.openInBackground",
         "Continue in Background",
         "",
-        "{} close the progress window for file opens and DWG conversions. Files queued in the same picker open with status bar progress too. Files keep that setting after PDF import or color profile confirmation → {hidden: n}",
+        "{} close the progress window for file opens and DWG conversions. Files queued in the same picker open with status bar progress too. Files keep that setting after PDF import, DXF import or color profile confirmation → {hidden: n}",
     ),
     (
         "file.cancelPlace",

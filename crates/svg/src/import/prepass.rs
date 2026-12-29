@@ -9,7 +9,7 @@ use std::collections::hash_map::Entry;
 
 mod id_styles;
 mod shown_links;
-pub(super) use id_styles::{root_style, styles_room};
+pub(super) use id_styles::{root_style, styles_room, styles_room_after};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -196,9 +196,10 @@ impl Edits {
     /// Does a `style` value replaced by `preserve_matches` (list entries from `first` on), or a new
     /// `style` attribute, have too many parts? XML escapes can add parts to this count.
     fn has_too_many_style_parts(&self, first: usize) -> bool {
-        use super::budget::{MAX_STYLE_PARTS, attribute_parts};
+        use super::budget::{attribute_parts, max_style_parts};
 
-        let past = |text: &str| text.len() > MAX_STYLE_PARTS && attribute_parts(text) > MAX_STYLE_PARTS;
+        let most = max_style_parts();
+        let past = |text: &str| text.len() > most && attribute_parts(text) > most;
         // Additions to existing attributes left here are on elements no rule matched.
         self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|(_, has_style, text)| !*has_style && past(text))
     }
@@ -665,6 +666,8 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     }
     if showing.too_long {
         found.warnings.push("hidden art was left out: the styles it inherits are too long".into());
+        // The files the SVG links to are read after this, and can make room.
+        crate::chunks::note_short(MAX_INHERITED as u64, showing.most_inherited as u64);
     }
     if showing.unstyled {
         found.warnings.push("hidden art was left out: the style sheet can't be kept when it is shown".into());
@@ -686,7 +689,8 @@ struct Showing<'a> {
     unread_important: bool,
     /// The properties to resolve for a wrapper. Without a resolver, omit those set by unsupported selectors.
     inherited: Vec<&'static str>,
-    /// The bytes left for the values that [`Showing::values_inherited`] finds ([`MAX_INHERITED`]).
+    /// The bytes for the values that [`Showing::values_inherited`] finds ([`inherited_room`]), and those left.
+    most_inherited: usize,
     inherited_room: usize,
     has_sheet: bool,
     /// Can the rules go in the elements' `style` attributes? Found out once something needs it.
@@ -710,6 +714,7 @@ impl<'a> Showing<'a> {
         let is_read =
             |name: &&str| resolver.is_some() || !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true);
         let inherited = INHERITED.iter().copied().filter(is_read).collect();
+        let most_inherited = inherited_room();
         Self {
             svg,
             css,
@@ -717,7 +722,8 @@ impl<'a> Showing<'a> {
             important,
             unread_important: unread.contains(&true),
             inherited,
-            inherited_room: inherited_room(),
+            most_inherited,
+            inherited_room: most_inherited,
             has_sheet,
             can_move_rules: None,
             drawing: None,

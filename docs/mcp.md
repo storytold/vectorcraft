@@ -3597,7 +3597,7 @@ beside it with the same text. With `dataBase64` or pasted text the path isn't kn
 SVG's folder with the same text counts as the SVG itself, and a link in it that leads back to itself is left out. `warnings` counts the `<use>` elements left out: the file or the element can't be read,
 the link names no element or leads back to itself, or the SVG with the art of other files is past an import limit (then
 linked elements that fit come in, small ones first, found by measuring at most 16 sets of them and importing at most eight
-others). The links (`<a href>`) in art that a `<use>` shows come in with each copy; one whose `<a>` has both a clip path
+others for each chunk of the drawing, linked files included; a file whose art is left out adds nothing to the limits below). The links (`<a href>`) in art that a `<use>` shows come in with each copy; one whose `<a>` has both a clip path
 and a mask, holds a filter, nests too deeply, is in an XML entity or takes styles that can't be kept is left out, with one
 of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
 out and counted too.
@@ -3613,13 +3613,17 @@ other images, the shown ones first. Past the limit it reads only the linked imag
 others give no warning.
 An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of copied styles, 50,000,000 selector tests, 256 SVG
 images, 256 MB of filters copied into the objects' effects, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each chunk:
-64 MB of the SVG's text or 999,999 start and end tags in it, whichever gives the higher limit. An SVGZ file may unpack to 512 MB
-for each 4 MB of it. In the web app they hold for the whole file, with 500,000 elements and objects. The style
-sheets of an SVG may have 4,000,000 parts (selectors, declarations and values) in all, and as many declarations when each counts once
-for every selector of its rule: a rule with 2,001 selectors and 2,000 declarations is past that. Each `style` attribute may have
-4,000,000 parts too. These two limits hold for a whole SVG, and an SVG image is counted alone. Installed memory or a container's memory limit can lower the element limit.
-Beyond one chunk's limits, only elements, objects made by converting patterns, masks, clip paths, filters, and markers, copied styles,
-and text or bytes kept in memory require free memory. Selector tests, the count of imported objects, and image counts use the
+64 MB of the SVG's text or 999,999 start and end tags in it, whichever gives the higher limit. SVG files linked by `<image>` or `<use>`,
+and the files that a linked SVG image shows, count once toward that length. Files linked by `<image>` are read only
+once the SVG's own elements and styles fit the limits without them. An SVGZ file may unpack to 512 MB
+for each 4 MB of it. SVGZ images can unpack to 512 MB for
+each chunk, together. The text that linked SVGZ files unpack to does not raise that limit. Each 4 MB of their bytes, or part of
+it, past the first 4 MB raises it by 512 MB. In the web app the limits hold for the whole file, with 500,000 elements and objects. The style
+sheets of an SVG may have 4,000,000 parts (selectors, declarations and values) for each chunk, and as many declarations when each counts once
+for every selector of its rule: a rule with 2,001 selectors and 2,000 declarations is past that in one chunk. Each `style` attribute may have
+4,000,000 parts for each chunk too. An SVG image is counted alone for these two limits. Installed memory or a container's memory limit can lower the element limit.
+Beyond one chunk's limits, only elements, objects made by converting patterns, masks, clip paths, filters, and markers, copied styles, style sheet
+parts, and text or bytes kept in memory require free memory. Selector tests, the count of imported objects, and image counts use the
 per-chunk limits alone. If the required memory is unavailable, the SVG is refused with
 `there isn't enough memory to read the file`, or an image or an object's filters are left out with a warning, or text shown through `<use>` elements comes in
 without the properties the `<use>` passes on, with a warning.
@@ -3629,6 +3633,8 @@ A color import can't read
 An attribute stays as it is written when changing it would change what a style sheet's attribute selector
 (`[fill="currentcolor"]`) matches.
 CSS custom properties (`--name`) and `var()` are worked out, and `warnings` names those without a usable value.
+What they add to the text is at most 16 MB for each chunk of the drawing, linked SVG files included (see the limits above). Past one
+chunk's 16 MB it needs free memory.
 A `var()` that gives a color import can't read counts as one without a value: the inherited or initial color
 applies, and `warnings` names the color. Variables set in an at-rule (`@media`) or with a selector import doesn't read aren't seen. What a `<use>` shows doesn't take the ones set on or around the `<use>`; those that would change it
 are named too.
@@ -18958,7 +18964,7 @@ are named this way:
   (type.fitHeadline). `file.exportInBackground`, `file.openInBackground` and `file.saveInBackground` are File ›
   Continue in Background (file.exportInBackground), File › Continue in Background (file.openInBackground) and File ›
   Continue in Background (file.saveInBackground). On the desktop, `file.openInBackground` also applies to files
-  waiting in the same picker batch. PDF import options and color profile questions still ask for confirmation.
+  waiting in the same picker batch. PDF and DXF import options and color profile questions still ask for confirmation.
   The file read then continues in the background.
 
 `shortcuts.list` gives such a row's group in `group` and the command's own label in `label`, so the rows that show
@@ -23429,7 +23435,8 @@ An `AD10nn` code other than `AD1006` is read as `AC10nn`. The web build answers 
 DXF.
 When the user opens or places a DWG drawing, or a DXF drawing over 64 MB, in the desktop app, it is converted or read off the UI thread: the status bar and,
 after 0.4 s, the open progress window show it (`file.cancelOpen` drops it, `file.openInBackground` closes the window),
-and its DXF Import Options open once that is done. A drawing being placed goes in the document, on the layer and
+and its DXF Import Options open once that is done. When `file.openInBackground` closed the window, a file read that OK
+starts shows in the status bar only too. A drawing being placed goes in the document, on the layer and
 (with `replace`) in place of the object that were current when Place started; it is not placed when that document
 was closed or reverted meanwhile, or when the object to replace was changed or deleted.
 
