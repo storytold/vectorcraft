@@ -333,8 +333,8 @@ fn the_answer_about_the_path_of_a_save_asks_about_the_files_beside_it() {
         answer_replace(&mut app, proceed);
         crate::background::wait_all(&mut app);
         assert!(!app.any_dialog_open(), "the answer asks nothing more");
-        let kept = [&path, &sibling].map(|file| std::fs::read(file).unwrap()) == saved;
-        assert_eq!((kept, app.session.active().unwrap().is_dirty()), (!proceed, !proceed));
+        let written = [(&path, &saved[0]), (&sibling, &saved[1])].map(|(file, saved)| std::fs::read(file).unwrap() != *saved);
+        assert_eq!((written, app.session.active().unwrap().is_dirty()), ([proceed; 2], !proceed));
     }
     // The files hold what the document has now, so the next save asks nothing.
     rect(&mut app);
@@ -413,8 +413,8 @@ fn file_save_asks_before_it_replaces_the_file_read_from_with_a_file_written_besi
         answer_replace(&mut app, proceed);
         crate::background::wait_all(&mut app);
         assert!(!app.any_dialog_open(), "the answer asks nothing more");
-        let kept = [&path, &sibling].map(|file| std::fs::read(file).unwrap()) == saved;
-        assert_eq!((kept, app.session.active().unwrap().is_dirty()), (!proceed, !proceed));
+        let written = [(&path, &saved[0]), (&sibling, &saved[1])].map(|(file, saved)| std::fs::read(file).unwrap() != *saved);
+        assert_eq!((written, app.session.active().unwrap().is_dirty()), ([proceed; 2], !proceed));
     }
     let _ = std::fs::remove_dir_all(d);
 }
