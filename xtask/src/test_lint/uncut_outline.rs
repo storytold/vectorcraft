@@ -4,13 +4,14 @@
 //! `node_outline` gives the outline of a path as if nothing clips it. A tool that builds faces from the
 //! paths of a selection with it lets a click land on a part that the clip group hides. In
 //! `crates/tools/src/builder`, `shape_builder_shapes` cuts a path to every mask around it, and
-//! `shown_paths` and `clip_area` read the masks inside the object they get.
+//! `shown_paths` cuts the paths inside the object it gets to the masks inside that object.
+//! `clip_area` gives the outline that one clip group clips to. It leaves the group's members uncut.
 //!
 //! The rule reads the code of `crates/tools/src` and `crates/engine/src/cmd` that ships, and reports each
 //! use of the `node_outline` of the builder. It exempts uses whose owning function names one of those
-//! three helpers or `is_masked` in its own body, excluding nested function bodies. It does not check
-//! that the function gives them the outermost clip group. A function that reads the path of a node
-//! without `node_outline` is not found.
+//! three helpers or `is_masked` in its own body, excluding imports and nested function bodies. The
+//! rule does not follow an import under another name or check which object a helper gets. A function
+//! that reads the path of a node without `node_outline` is not found.
 
 use super::flow::{Span, callables};
 use super::loops::shipped;
@@ -34,14 +35,16 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     // A named closure has a scope, and it belongs to the function around it.
     let functions: Vec<Span> = callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
     let owner = |at| functions.iter().copied().filter(|&(from, to)| from < at && at < to).max();
-    let reads_masks =
-        |(from, to): Span| CUTS.iter().any(|name| words(m, name.as_bytes(), from, to).into_iter().any(|at| owner(at) == Some((from, to))));
     // The `use` of `impl Iterator + use<'a>` is no import.
     let imports = words(m, b"use", 0, m.len()).into_iter().filter(|&at| !m[..at].trim_ascii_end().ends_with(b"+"));
     let imports: Vec<Span> = imports.map(|at| (at, statement_end(m, at))).collect();
+    let in_import = |at| imports.iter().any(|&(from, to)| from < at && at < to);
+    let reads_masks = |(from, to): Span| {
+        CUTS.iter().any(|name| words(m, name.as_bytes(), from, to).into_iter().any(|at| !in_import(at) && owner(at) == Some((from, to))))
+    };
     let mut hits = vec![];
     for at in words(m, b"node_outline", 0, m.len()) {
-        if owner(at).is_none_or(reads_masks) || imports.iter().any(|&(from, to)| from < at && at < to) {
+        if in_import(at) || owner(at).is_none_or(reads_masks) {
             continue;
         }
         hits.push(file.hit(at, Rule::UncutOutline, "", "the outline is read as if no clipping mask cuts the path".to_owned()));
@@ -96,6 +99,12 @@ mod tests {
         assert_eq!(hits_in(FILE, &format!("fn other() {{\n    clip_area(root);\n{PLAIN}}}\n")).len(), 1);
         let src = PLAIN.replace("    let found", "    fn other(root: &Node) { clip_area(root); }\n    let found");
         assert_eq!(hits_in(FILE, &src).len(), 1);
+    }
+
+    #[test]
+    fn importing_a_mask_helper_does_not_exempt_the_function() {
+        let src = PLAIN.replace("    let found", "    use super::builder::{clip_area as area, shown_paths};\n    let found");
+        assert_eq!(hits_in(FILE, &src).iter().map(|h| h.line).collect::<Vec<_>>(), [5]);
     }
 
     #[test]

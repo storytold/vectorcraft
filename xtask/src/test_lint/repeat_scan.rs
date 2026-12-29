@@ -1,7 +1,7 @@
 //! The `repeat-scan-in-loop` rule: a loop that searches the list it builds for an equal entry.
 //!
 //! `if !kept.contains(&id) { kept.push(id); }` in a loop looks at every entry kept so far for each
-//! item. A document with 100,000 objects takes seconds, and twice as many objects take four times as
+//! item. For 100,000 objects that is 5 billion entries, and twice as many objects take four times as
 //! long. A `HashSet` next to the list tells in one step whether an entry is new.
 //!
 //! In code that ships, the rule reports a loop that adds to `list` with `push`, `push_back`, `insert` or
@@ -16,11 +16,13 @@
 //! searches by name that rule reports, a closure that also compares with `<` or `>`, which a set cannot
 //! answer, and the lists of messages (`warnings`, `skipped_notes`), which hold each text once. A search
 //! in a function that the loop calls, one in the head of a `for` or the closure of a `for_each`, and a
-//! `find` or `position` whose result the loop uses, are not found.
+//! `find` or `position` whose result the loop uses, are not found, and neither is a search in a closure
+//! that has a name and that a walk calls.
 
 use super::flow::{Span, arguments, receiver};
 use super::loops::{checked_open, is_word};
 use super::name_scan::{GROWS, Scan, compares_name, scans, searched, text};
+use super::os_paths::grouping_paren;
 use super::{File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, skip_ws, statement_start, words};
 
 /// The ends of the names of lists of messages.
@@ -57,18 +59,22 @@ fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
 
 /// The block of the `if` whose condition has the search in `from..to`, when it ends with `continue`.
 fn ending_block(m: &[u8], from: usize, to: usize) -> Option<Span> {
+    let mut around = enclosing_open(m, from);
     let mut open = to;
+    while let Some(group) = around.filter(|&at| m[at] == b'(' && grouping_paren(m, at)) {
+        open = matching(m, group)? + 1;
+        around = enclosing_open(m, group);
+    }
     loop {
         match m.get(open)? {
             b'{' => break,
             b'(' | b'[' => open = matching(m, open)? + 1,
-            // The end of the statement or of a call around the search: it is not the condition itself.
+            // A statement or argument list ends before the block.
             b';' | b'}' | b')' | b']' => return None,
             _ => open += 1,
         }
     }
-    let around = enclosing_open(m, from).unwrap_or(0);
-    words(m, b"if", around, from).into_iter().rfind(|at| checked_open(m, at + "if".len()) == Some(open))?;
+    words(m, b"if", around.unwrap_or(0), from).into_iter().rfind(|at| checked_open(m, at + "if".len()) == Some(open))?;
     let close = matching(m, open)?;
     let body = m[..close].trim_ascii_end();
     let last = statement_start(m, open + 1, body.strip_suffix(b";").unwrap_or(body).len());
@@ -116,6 +122,7 @@ mod tests {
             // A known item ends the pass.
             ("for i in items {\n    if out.iter().any(|o| o.id == i.id) {\n        skipped += 1;\n        continue;\n    }\n    out.push(i);\n}", 3),
             ("for i in items {\n    if i.hidden || self.ids.contains(&i.id) {\n        continue\n    }\n    self.ids.push(i.id);\n}", 3),
+            ("for i in items {\n    if (i.hidden || ids.contains(&i.id)) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}", 3),
             // The braces of a pattern in the condition.
             ("for i in items {\n    if let Item::Path { id, .. } = i && ids.contains(id) {\n        continue;\n    }\n    ids.push(i.id());\n}", 3),
             // A new item is added and ends the pass.
@@ -152,6 +159,8 @@ mod tests {
             "for i in items {\n    let known = ids.contains(&i.id);\n    ids.push(i.id);\n}",
             "for i in items {\n    if ids.contains(&i.id) {\n        repeats += 1;\n    }\n    ids.push(i.id);\n}",
             "for i in items {\n    if ids.contains(&i.id) {\n        continue_editing();\n    }\n    ids.push(i.id);\n}",
+            "for i in items {\n    if check((i.hidden || ids.contains(&i.id))) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}",
+            "for i in items {\n    if check(|| (i.hidden || ids.contains(&i.id))) && !force {\n        continue;\n    }\n    ids.push(i.id);\n}",
             "for i in items {\n    if out.iter().all(|o| o.id == i.id) {\n        out.push(i);\n    }\n}",
             // Only a known item is added.
             "for i in items {\n    if !ids.contains(&i.id) {\n        continue;\n    }\n    ids.push(i.id);\n}",

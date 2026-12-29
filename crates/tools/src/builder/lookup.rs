@@ -603,7 +603,7 @@ pub(super) fn live_paint_at_where(doc: &Document, p: Point, takes: impl Fn(NodeI
 
 /// Whether `n` contributes an outline with at least one segment to Live Paint Make.
 /// A selected Live Paint group contributes its source paths. A path that a clipping mask hides counts
-/// too, and Make gives an error when the masks hide every path.
+/// too, and Make can then find no path to paint and give an error.
 pub fn has_live_paint_outline(n: &Node) -> bool {
     let has_outline = |n: &Node| {
         // test-lint: allow uncut-outline the panels ask on each frame, too often to cut every path to its masks

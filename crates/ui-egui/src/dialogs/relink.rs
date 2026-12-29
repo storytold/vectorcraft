@@ -78,14 +78,12 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let embedded: Vec<Value> = ids.iter().filter(|id| listed.insert(*id)).cloned().collect();
     if !embedded.is_empty() {
         let list = app.session.execute("links.list", &json!({})).map_err(|e| e.to_string())?;
-        let rows = list["links"].as_array().cloned().unwrap_or_default();
+        let mut rows = HashMap::new();
+        for row in list["links"].as_array().into_iter().flatten() {
+            rows.entry(&row["id"]).or_insert(row);
+        }
         for id in embedded {
-            let name = rows
-                .iter()
-                .find(|r| r["id"] == id)
-                .and_then(|r| r["name"].as_str())
-                .ok_or_else(|| format!("no image or placed document with id {id}"))?
-                .to_owned();
+            let name = rows.get(&id).and_then(|r| r["name"].as_str()).ok_or_else(|| format!("no image or placed document with id {id}"))?.to_owned();
             links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
         }
     }

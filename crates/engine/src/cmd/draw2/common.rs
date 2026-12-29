@@ -690,10 +690,11 @@ pub(super) fn brush_region(pts: &[Point], size: f64) -> PathData {
 pub(super) fn target_paths(st: &DocState, sel: &Selection, area: Rect) -> Vec<NodeId> {
     let doc = &st.doc;
     let mut out = vec![];
+    let mut seen = std::collections::HashSet::new();
     let mut push = |n: &Node| {
         if let NodeKind::Path { guide: false, path, .. } = &n.kind
             && path.control_bounds().is_some_and(|b| b.inflate(0.5, 0.5).intersect(area).area() > 0.0 || b.width() == 0.0 || b.height() == 0.0)
-            && !out.contains(&n.id)
+            && seen.insert(n.id)
         {
             out.push(n.id);
         }
