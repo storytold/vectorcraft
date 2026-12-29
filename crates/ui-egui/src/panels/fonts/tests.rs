@@ -233,11 +233,17 @@ fn font_sources(store: Arc<FakeStore>, jobs: &Arc<ManualJobs>) -> Panel {
 
 /// Closes Font Sources during an update of the sources. `seen_running` says that a tick ran during the update.
 fn update_ends_after_font_sources_closed(seen_running: bool) {
+    use crate::font_downloads::tests::{ADDED_URL, added_file, one_file_family};
+
     let folder = Folder::new("font-sources-closed");
-    let store = store(&folder);
+    let file = added_file(&[one_file_family("Studio Only", "studio", 40)]);
+    let store = Arc::new(FakeStore::new(folder.to_path_buf(), HashMap::new()).with_index(list()).serving_index(ADDED_URL, file));
     store.allow_downloads(true).unwrap();
     let jobs = Arc::new(ManualJobs::new());
-    let mut panel = font_sources(store, &jobs);
+    let mut panel = font_sources(store.clone(), &jobs);
+    store.add_user_source(ADDED_URL).unwrap();
+    panel.frame();
+    assert!(!lists(&panel, "Studio Fonts"), "The source name is absent before the update.");
     let version = panel.app().font_downloads.list_version();
     panel.click("Update sources");
     if seen_running {
@@ -245,6 +251,7 @@ fn update_ends_after_font_sources_closed(seen_running: bool) {
     }
     panel.click("Close");
     panel.frame();
+    assert!(!sources::is_open(&panel.app()));
     if seen_running {
         tick(&mut panel.app());
         assert!(matches!(panel.app().fonts_panel.model, Model::Open(_)), "the update goes on");
@@ -255,6 +262,11 @@ fn update_ends_after_font_sources_closed(seen_running: bool) {
     tick(&mut panel.app());
     assert_ne!(panel.app().font_downloads.list_version(), version);
     assert!(!panel.app().fonts_panel.is_busy(), "the update ended");
+    assert!(matches!(panel.app().fonts_panel.model, Model::Open(_)));
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    panel.frame();
+    assert!(lists(&panel, "Studio Fonts"), "{:?}", panel.texts());
 }
 
 #[test]

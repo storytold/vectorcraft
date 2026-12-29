@@ -1026,8 +1026,6 @@ pub(super) struct Builder<'p> {
     /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
     /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
     pub(super) mixed: HashMap<NodeId, MixedClip>,
-    /// For each form and image in [`Self::marked`], how many of those are around it.
-    pub(super) marked_round: Vec<usize>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,

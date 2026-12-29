@@ -1093,7 +1093,6 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
-        self.marked_round.push(self.marked.len());
         self.begin_marked(Mark::xobject(xobject));
     }
 
@@ -1101,16 +1100,11 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
-        let Some(round) = self.marked_round.pop() else { return };
-        // Its art is finished here, also that of a sequence its content leaves open.
-        if self.marked.iter().skip(round).any(|(group, _)| group.is_some()) {
+        // The interpreter has ended the sequences its content leaves open. Its art is finished here.
+        if self.marked.last().is_some_and(|(group, _)| group.is_some()) {
             self.flush();
         }
-        // One level ends with it. The sequences still open past that one end with their `EMC`, and the
-        // art after it is on the layer of the art round it.
-        self.marked.truncate(self.marked.len().saturating_sub(1).max(round));
-        let current = round.checked_sub(1).and_then(|i| self.marked.get(i)).and_then(|(_, current)| *current);
-        self.marked.iter_mut().skip(round).for_each(|open| *open = (None, current));
+        self.marked.pop();
     }
 
     fn actual_text(&mut self, text: &[u8]) {
