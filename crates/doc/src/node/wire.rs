@@ -740,11 +740,11 @@ impl From<NodeWire> for Node {
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,
-            envelope_edit_margin: w.envelope_edit_margin,
+            envelope_edit_margin: w.envelope_edit_margin.filter(|m| !m.iter().any(|v| !v.is_finite())),
             pixel_aligned: w.pixel_aligned,
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
-            warp_outline: w.warp_outline,
+            warp_outline: w.warp_outline.filter(|t| !t.as_flattened().iter().any(|v| !v.is_finite())),
             clip_pieces: w.clip_pieces,
             // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
             clip_intersect: w.clip_intersect,
