@@ -43,7 +43,10 @@ fn doc_with(n: Node) -> Document {
 
 /// An envelope bakes a compound shape to its area when bending its members could change that area: for a
 /// member with a pattern fill, whose tiles reach past its path, and for a symbol instance, whose art can
-/// hold strokes. Without a document the instance has no art, and a hidden member takes no part.
+/// hold strokes. Without a document the instance has no art, and a hidden member takes no part. An
+/// Intertwine group counts as its members do, and the copy of a raised member takes no part. A member with
+/// a visible 3D effect takes part with its outline, not with the faces that the envelope would bend, and
+/// one without paint takes part with the outline that its geometry effects give.
 #[test]
 fn an_envelope_bakes_a_compound_shape_with_a_pattern_or_an_instance_among_its_members() {
     let square = |fill: Paint| {
@@ -52,6 +55,19 @@ fn an_envelope_bakes_a_compound_shape_with_a_pattern_or_an_instance_among_its_me
     };
     let tiled = || square(vectorcraft_doc::pattern::pattern_paint("Tile"));
     let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf: Affine::IDENTITY });
+    let woven = |member: Node| Node::new(NodeId(5), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+    let copy = |raised: bool| {
+        let mut copy = Node::group(NodeId(6), vec![Arc::new(tiled())]);
+        copy.extras_mut().raised_copy = raised;
+        copy
+    };
+    let solid = || square(Paint::solid(Color::WHITE));
+    let with_effect = |mut member: Node, id: &str, visible: bool| {
+        let mut effect = fx(id, json!({}));
+        effect.visible = visible;
+        member.appearance.effects.push(effect);
+        member
+    };
     let doc = Document::new(100.0, 100.0);
     for (what, member, without_document, with_document) in [
         ("a solid fill", square(Paint::solid(Color::WHITE)), false, false),
@@ -59,6 +75,18 @@ fn an_envelope_bakes_a_compound_shape_with_a_pattern_or_an_instance_among_its_me
         ("a pattern fill in a group", Node::group(NodeId(4), vec![Arc::new(tiled())]), true, true),
         ("a hidden pattern fill", Node { visible: false, ..tiled() }, false, false),
         ("a symbol instance", instance, false, true),
+        ("a solid fill in an Intertwine group", woven(square(Paint::solid(Color::WHITE))), false, false),
+        ("a pattern fill in an Intertwine group", woven(tiled()), true, true),
+        ("the copy of a raised member", copy(true), false, false),
+        ("the same group without the mark", copy(false), true, true),
+        ("a path with Extrude & Bevel", with_effect(solid(), "threeD.extrude", true), true, true),
+        ("a path with Revolve", with_effect(solid(), crate::REVOLVE, true), true, true),
+        ("a path with a hidden Extrude & Bevel", with_effect(solid(), "threeD.extrude", false), false, false),
+        ("a group with Extrude & Bevel", with_effect(Node::group(NodeId(7), vec![Arc::new(solid())]), "threeD.extrude", true), true, true),
+        ("an Intertwine group with Extrude & Bevel", with_effect(woven(solid()), "threeD.extrude", true), true, true),
+        ("a path with Offset Path", with_effect(solid(), "path.offsetPath", true), false, false),
+        ("a path without paint", square(Paint::None), false, false),
+        ("a path without paint with Offset Path", with_effect(square(Paint::None), "path.offsetPath", true), true, true),
     ] {
         let mut shape = Node::group(NodeId(1), vec![Arc::new(member)]);
         shape.extras_mut().compound_shape = true;
