@@ -845,8 +845,8 @@ fn the_own_paint_of_a_moved_group_leaves_out_the_frame_and_the_graphics_of_type(
 
 /// Stroked type in a group with a fill, a stroke or both of its own has its fill on the contours of the font
 /// and its stroke on the outside of the letters when a Transform effect moves a group around that one, and
-/// the own fill and stroke keep these shapes too. Under Scale Strokes & Effects, and in a clipping path, the
-/// group keeps its own fill live.
+/// the own fill and stroke keep these shapes too. Under Scale Strokes & Effects, and in art taken
+/// for its shapes, the group keeps its own fill live.
 #[test]
 fn a_painted_group_in_a_moved_group_keeps_the_painted_contours_of_stroked_type() {
     let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
