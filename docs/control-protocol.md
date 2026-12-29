@@ -1354,10 +1354,15 @@ dialog on the remembered settings (`webExport.settings`). Its export fields are 
 the names and values `ui.inspect` lists for it; these differ from `document.exportForWeb`'s parameters in places (for
 example `format` takes `jpeg`, and the size is `size` or `width` and `height` in pixels). Its other fields are `preset`
 (setting it loads a preset), `view` (`original`, `optimized`, `twoUp`, `fourUp`), `zoom` (`fit` or a scale, 1 for
-100%), `kbps` (the download speed the panes' times use), `colorSelection` (the color table's selected colors), `path`
-(the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
-settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
-page's path with HTML output. Slice images go to the images folder beside that path, even when there is only one.
+100%), `kbps` (the download speed the panes' times use), `colorSelection` (the color table's selected colors),
+`path` (the file Save… writes; null until one is set) and `choice` (`save` or `done`). With slices, the size and time
+cover all the image slice files together. The dialog measures those files after showing the picture, and the pane
+keeps its previous size or shows that it is encoding until its first size is ready. If an encode fails, the pane
+shows the reason. The pane shows 0 bytes when Save would write no image. The status bar gives the reason if Save
+refuses the chosen slices because none is in the image, or because none is an image and there is no page.
+`ui.dialog.confirm` remembers the settings and saves. On desktop, it writes to `path` when set;
+otherwise, a save panel asks for the image's path, or the page's path with HTML output. Slice images go to the images
+folder beside that path, even when there is only one.
 Setting `path` first saves without a panel. In a Flatpak sandbox, when the save panel grants access to one file and the
 export needs to write other files, a folder panel follows if the platform provides one, and otherwise the app refuses
 the save and gives the reason. In the selected folder, the page or image uses the file name chosen in the save panel, and
