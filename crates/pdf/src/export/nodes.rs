@@ -5476,7 +5476,8 @@ mod tests {
             let mut piece = Node::new(NodeId(0), NodeKind::Group { children: vec![path(outline), path(square(4.0))], clip: true });
             piece.extras_mut().warp_piece = true;
             let elements = [(&*below, measured()), (&piece, measured())];
-            assert_eq!(knockout_masks(BrushSearch::new(&symbols, &brushes), &elements).map(|m| m.above), Ok(above));
+            let masks = knockout_masks(BrushSearch::new(&symbols, &brushes), &elements, None, false);
+            assert_eq!(masks.map(|m| m.above), Ok(above));
         }
     }
 
