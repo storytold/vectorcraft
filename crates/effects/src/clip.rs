@@ -1,7 +1,7 @@
 //! The region a clip group clips to ([`Node::clip_outline`]) with text outlined by the font engine
 //! and several shapes united, so the renderer and the SVG and PDF writers clip alike.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 
 use craft_geom::{BezPath, FillRule, PathData};
@@ -1594,11 +1594,12 @@ fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
     shows_linked_stand_in(doc, im)
 }
 
-/// Whether the image of each of `pieces`, the pieces of one mesh, covers its knockout outline
-/// ([`image_reaches_outline`]). The outline can also reach past the image by the overlap that the mesh
-/// was cut with ([`vectorcraft_doc::live::grown_cell_overlap`]). That is the overlap in the middle of
-/// those of all the pieces, when at least two pieces share it. A piece whose image was shrunk has a
-/// larger one, and one whose image was moved has none, which counts as the largest.
+/// Whether the image of each of `pieces`, the pieces of one or more meshes, covers its knockout outline
+/// ([`image_reaches_outline`]). The outline of a piece that does not hold the triangle it was cut with
+/// ([`vectorcraft_doc::NodeExtras::warp_outline`]) can also reach past the image by the overlap that the
+/// mesh was cut with ([`vectorcraft_doc::live::grown_cell_overlap`]). That is the overlap in the middle of
+/// those of all such pieces of the same image, when at least two of them share it. A piece whose image was
+/// shrunk has a larger one, and one whose image was moved has none, which counts as the largest.
 fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
     /// The largest ratio of two overlaps that count as the same.
     const SAME: f64 = 1.01;
@@ -1606,13 +1607,20 @@ fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
     if !whole.contains(&false) {
         return whole;
     }
-    let overlaps: Vec<f64> = pieces.iter().map(|piece| outline_overlap(piece).unwrap_or(f64::INFINITY)).collect();
-    let mut sorted = overlaps.clone();
-    sorted.sort_unstable_by(f64::total_cmp);
-    let shared = sorted[(sorted.len() - 1) / 2];
-    if shared.is_finite() && overlaps.iter().filter(|&&overlap| overlap <= shared * SAME && shared <= overlap * SAME).nth(1).is_some() {
-        for (whole, overlap) in whole.iter_mut().zip(overlaps) {
-            *whole |= overlap <= shared * SAME;
+    // The overlaps of the pieces of each image, each with the place of its piece.
+    let mut images: HashMap<&str, Vec<(f64, usize)>> = HashMap::new();
+    for (at, piece) in pieces.iter().enumerate().filter(|(_, piece)| piece.extras().warp_outline.is_none()) {
+        let Some(NodeKind::Image(im)) = piece.warp_piece_image().map(|image| &image.kind) else { continue };
+        images.entry(im.key.as_str()).or_default().push((outline_overlap(piece).unwrap_or(f64::INFINITY), at));
+    }
+    for overlaps in images.values_mut() {
+        overlaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(&(shared, _)) = overlaps.get(overlaps.len().saturating_sub(1) / 2) else { continue };
+        let same = |overlap: f64| overlap <= shared * SAME && shared <= overlap * SAME;
+        if shared.is_finite() && overlaps.iter().filter(|(overlap, _)| same(*overlap)).nth(1).is_some() {
+            for &(_, at) in overlaps.iter().take_while(|(overlap, _)| *overlap <= shared * SAME) {
+                whole[at] = true;
+            }
         }
     }
     whole
@@ -1632,9 +1640,9 @@ fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(|e| e.visible)
 }
 
-/// Whether the image covers the knockout outline. A triangle that no effect reshapes can reach half a
-/// point past the image ([`inset_triangle`]), or as far as a warp cell does
-/// ([`vectorcraft_doc::live::is_warp_cell`]).
+/// Returns whether the image covers the knockout outline. An unreshaped triangle counts as covered
+/// if it matches the stored cut or passes the half-point allowance in [`inset_triangle`]. A piece
+/// without a stored cut can also match a warp cell ([`vectorcraft_doc::live::is_warp_cell`]).
 fn image_reaches_outline(piece: &Node) -> bool {
     /// How far a piece reaches past its cell, in points.
     const OVERLAP: f64 = 0.5;
@@ -1647,11 +1655,30 @@ fn image_reaches_outline(piece: &Node) -> bool {
     let Some((region, _)) = clip_outline(outline) else { return true };
     match straight_triangle(&region) {
         Some(triangle) if !has_visible_effects(outline) => {
-            let as_cut = !image.is_distorted_image() && vectorcraft_doc::live::is_warp_cell(im, triangle);
+            let as_cut = !image.is_distorted_image()
+                && match vectorcraft_doc::live::cut_outline(piece, im) {
+                    Some(cut) => cut_corners_match(im, cut, triangle, OFF),
+                    None => piece.extras().warp_outline.is_none() && vectorcraft_doc::live::is_warp_cell(im, triangle),
+                };
             as_cut || holds_points(&corners, &inset_triangle(triangle, OVERLAP), OFF)
         }
         _ => holds_points(&corners, &path_points(&region), OFF),
     }
+}
+
+/// Returns whether every corner has a nearby corner in the other triangle.
+fn cut_corners_match(im: &vectorcraft_doc::ImageObject, cut: [craft_geom::Point; 3], triangle: [craft_geom::Point; 3], off: f64) -> bool {
+    let det = im.xf.determinant();
+    let inverse = im.xf.inverse();
+    if det == 0.0 || !det.is_finite() || !inverse.is_finite() {
+        return false;
+    }
+    // The image-space tolerance accounts for storing the cut in single precision.
+    let pixel_off = f64::from(im.width.max(im.height)) * 1e-6;
+    let corners_match = |a: [craft_geom::Point; 3], b: [craft_geom::Point; 3]| {
+        a.into_iter().all(|p| b.iter().any(|&q| p.distance(q) <= off || (inverse * p).distance(inverse * q) <= pixel_off))
+    };
+    corners_match(cut, triangle) && corners_match(triangle, cut)
 }
 
 /// Whether each of `points` lies in the convex polygon `corners` or at most `reach` past its sides.
@@ -1700,6 +1727,32 @@ fn inset_triangle(t: [craft_geom::Point; 3], by: f64) -> [craft_geom::Point; 3] 
         scale
     };
     t.map(|p| incenter + (p - incenter) * scale)
+}
+
+/// Whether the appearance and the clipping path of `piece` paint nothing outside its knockout outline.
+pub fn paints_within_knockout_outline(piece: &Node) -> bool {
+    let appearance = &piece.appearance;
+    if appearance.effects.iter().any(|e| e.visible)
+        || appearance.items.iter().any(|i| i.visible() && (!i.paint().is_none() || i.effects().iter().any(|e| e.visible)))
+    {
+        return false;
+    }
+    piece.clipping_path().is_none_or(|clip| {
+        let paint = clip.clip_paint();
+        paint.stroke.is_none() && paint.background.is_none()
+    })
+}
+
+/// Returns whether `mode` can move from `piece` to its knockout group when all pieces share that mode.
+/// The piece must knock out by its outline and paint within it. At an antialiased seam, mixing source
+/// colors before blending gives the same result as mixing blended colors when the blend is affine in
+/// the source for a fixed backdrop. Multiply, Screen, Exclusion, and Overlay have this property.
+/// Overlay selects its formula using the backdrop alone.
+pub fn blends_with_its_group(piece: &Node, mode: BlendMode) -> bool {
+    matches!(mode, BlendMode::Multiply | BlendMode::Screen | BlendMode::Exclusion | BlendMode::Overlay)
+        && piece.knocked_out_outline().is_some()
+        && paints_within_knockout_outline(piece)
+        && piece.extras().mask.as_deref().is_none_or(|mask| mask.disabled || mask.clip)
 }
 
 /// Whether the piece's masks, appearance and children leave its image as it is inside its knockout
@@ -1777,7 +1830,7 @@ fn warp_piece_reads<'a>(doc: &'a Document, pieces: &'a [&'a Node], under: Option
 pub struct WarpSeams {
     pieces: Vec<Option<SeamPiece>>,
     /// The width, height and alpha of each distinct image: `None` for the alpha of an opaque one.
-    alphas: Vec<(u32, u32, Option<Vec<u8>>)>,
+    alphas: Vec<SeamAlpha>,
 }
 
 /// A piece of a mesh-warped image whose pixels decide whether its overlaps show through.
@@ -1793,9 +1846,91 @@ struct SeamPiece {
     whole: bool,
 }
 
+/// Holds a piece's outline and image reference before its pixels are read.
+struct SeamSource<'a> {
+    shape: Vec<craft_geom::Point>,
+    image: &'a Node,
+    im: &'a vectorcraft_doc::ImageObject,
+}
+
+type SeamAlpha = (u32, u32, Option<Vec<u8>>);
+
+/// Reads each image once and tracks the alpha bytes retained for a group.
+struct SeamReader<'a> {
+    doc: &'a Document,
+    under: Option<&'a PieceAlpha<'a>>,
+    links: bool,
+    /// Controls whether the supplied grid counts against the retained-alpha budget.
+    limit_under: bool,
+    /// A missing blob key identifies the supplied alpha grid. A missing index marks unavailable alpha.
+    images: HashMap<Option<*const vectorcraft_doc::ImageBlob>, Option<usize>>,
+    held: usize,
+}
+
+impl<'a> SeamReader<'a> {
+    fn new(doc: &'a Document, under: Option<&'a PieceAlpha<'a>>, links: bool, limit_under: bool) -> Self {
+        Self { doc, under, links, limit_under, images: HashMap::new(), held: 0 }
+    }
+
+    /// Finds the outline and image of a piece whose alpha can determine coverage.
+    fn source<'n>(&self, node: &'n Node) -> Option<SeamSource<'n>> {
+        let image = node.warp_piece_image()?;
+        let NodeKind::Image(im) = &image.kind else { return None };
+        let e = image.extras();
+        if node.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(node) {
+            return None;
+        }
+        let outline = node.knockout_outline()?;
+        let paints_edge = matches!(node.kind, NodeKind::Group { .. }) && clip_paints(outline);
+        if paints_edge || !shows_image_plainly(node) || image.is_distorted_image() || (self.links && shows_linked_stand_in(self.doc, im)) {
+            return None;
+        }
+        Some(SeamSource { shape: convex_corners(outline)?, image, im })
+    }
+
+    /// Returns the index of the image's alpha grid and caches any failure to read or retain it.
+    fn alpha(&mut self, source: &SeamSource<'_>, alphas: &mut Vec<SeamAlpha>) -> Option<usize> {
+        let under = self.under.filter(|a| a.over(self.doc, source.image, source.im));
+        let blob = if under.is_some() { None } else { Some(self.doc.image_blob(source.im)?) };
+        *self.images.entry(blob.map(std::ptr::from_ref)).or_insert_with(|| {
+            let (w, h, alpha) = match under {
+                Some(a) => (a.width, a.height, a.alpha.to_vec()),
+                None => blob?.alpha()?,
+            };
+            let opaque = alpha.len() as u64 >= u64::from(w) * u64::from(h) && alpha.iter().all(|a| *a == 255);
+            let alpha = (!opaque).then_some(alpha);
+            if under.is_none() || self.limit_under {
+                let more = self.held.saturating_add(alpha.as_ref().map_or(0, Vec::len));
+                if more > MAX_SEAM_ALPHA {
+                    return None;
+                }
+                self.held = more;
+            }
+            let at = alphas.len();
+            alphas.push((w, h, alpha));
+            Some(at)
+        })
+    }
+
+    /// Maps a piece into its decoded image's pixel space.
+    fn read(&mut self, source: &SeamSource<'_>, whole: bool, alphas: &mut Vec<SeamAlpha>) -> Option<SeamPiece> {
+        let alpha = self.alpha(source, alphas)?;
+        let &(w, h, _) = alphas.get(alpha)?;
+        let im = source.im;
+        if im.width == 0 || im.height == 0 || im.xf.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let scale = craft_geom::Affine::scale_non_uniform(f64::from(w) / f64::from(im.width), f64::from(h) / f64::from(im.height));
+        Some(SeamPiece { shape: source.shape.clone(), to_pixels: scale * im.xf.inverse(), alpha, whole })
+    }
+}
+
 /// How far from an overlap, in image pixels, a less than opaque pixel makes the overlap show
 /// through: a smoothed image blends each pixel with its neighbors.
 const SEAM_MARGIN: f64 = 2.0;
+
+/// Caps the alpha bytes retained for a group. An image that exceeds the budget cannot prove opaque coverage.
+const MAX_SEAM_ALPHA: usize = 256 << 20;
 
 impl WarpSeams {
     /// The overlaps of `pieces` (pieces of a mesh-warped image, in paint order), with the pixels of
@@ -1813,58 +1948,17 @@ impl WarpSeams {
     }
 
     fn read(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>, links: bool) -> Self {
-        // Each decoded image and the index of its alpha in `alphas`.
-        let mut images: Vec<(*const vectorcraft_doc::ImageBlob, usize)> = vec![];
+        let mut reader = SeamReader::new(doc, under, links, false);
         let mut alphas = vec![];
-        // The index of the supplied grid in `alphas`.
-        let mut combined = None;
         let pieces = pieces
             .iter()
             .zip(images_reach_outlines(pieces))
-            .map(|(n, whole)| {
-                let image = n.warp_piece_image()?;
-                let NodeKind::Image(im) = &image.kind else { return None };
-                let e = image.extras();
-                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
-                    return None;
-                }
-                let outline = n.knockout_outline()?;
-                // A clipping path that paints can reach past the triangle.
-                let paints_edge = matches!(n.kind, NodeKind::Group { .. }) && clip_paints(outline);
-                if paints_edge || !shows_image_plainly(n) || image.is_distorted_image() || (links && shows_linked_stand_in(doc, im)) {
-                    return None;
-                }
-                let shape = convex_corners(outline)?;
-                let alpha = match under.filter(|a| a.over(doc, image, im)) {
-                    Some(a) => *combined.get_or_insert_with(|| {
-                        alphas.push((a.width, a.height, a.alpha.to_vec()));
-                        alphas.len() - 1
-                    }),
-                    None => {
-                        let blob = doc.image_blob(im)?;
-                        match images.iter().find(|(b, _)| std::ptr::eq(*b, blob)) {
-                            Some((_, i)) => *i,
-                            None => {
-                                alphas.push(blob.alpha()?);
-                                images.push((std::ptr::from_ref(blob), alphas.len() - 1));
-                                alphas.len() - 1
-                            }
-                        }
-                    }
-                };
-                let (w, h, _) = &alphas[alpha];
-                if im.width == 0 || im.height == 0 || im.xf.determinant().abs() < 1e-12 {
-                    return None;
-                }
-                let scale = craft_geom::Affine::scale_non_uniform(f64::from(*w) / f64::from(im.width), f64::from(*h) / f64::from(im.height));
-                Some(SeamPiece { shape, to_pixels: scale * im.xf.inverse(), alpha, whole })
+            .map(|(node, whole)| {
+                let source = reader.source(node)?;
+                reader.read(&source, whole, &mut alphas)
             })
             .collect();
-        let translucent = |(w, h, alpha): (u32, u32, Vec<u8>)| {
-            let opaque = alpha.len() >= w as usize * h as usize && alpha.iter().all(|a| *a == 255);
-            (w, h, (!opaque).then_some(alpha))
-        };
-        WarpSeams { pieces, alphas: alphas.into_iter().map(translucent).collect() }
+        WarpSeams { pieces, alphas }
     }
 
     /// The same overlaps for pieces drawn as `drawn`, one for each piece in the same order: those that
@@ -1933,14 +2027,42 @@ impl WarpSeams {
         overlap.iter().map(|q| p.to_pixels * *q).any(|q| !(inside(q.x, *w) && inside(q.y, *h)))
     }
 
-    /// Whether a pixel of piece `p`'s image within [`SEAM_MARGIN`] of the convex polygon `overlap`
-    /// (document space) is less than opaque.
-    fn translucent_near(&self, p: &SeamPiece, overlap: &[craft_geom::Point]) -> bool {
-        let Some((w, h, alpha)) = self.alphas.get(p.alpha) else { return true };
-        let Some(alpha) = alpha else { return false };
-        let poly: Vec<craft_geom::Point> = overlap.iter().map(|q| p.to_pixels * *q).collect();
+    /// The corners of piece `p`'s image, in document space.
+    fn image_quad(&self, p: &SeamPiece) -> Option<[craft_geom::Point; 4]> {
+        let (w, h, _) = self.alphas.get(p.alpha)?;
+        let (w, h) = (f64::from(*w), f64::from(*h));
+        let to_document = p.to_pixels.inverse();
+        Some([(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| to_document * craft_geom::Point::new(x, y)))
+    }
+
+    /// Whether the image of piece `below` paints in the outline of piece `above` past the image of that
+    /// piece. The outline of a piece at the edge of a mesh reaches past its image, where only a piece of
+    /// another image or a moved one paints.
+    fn paints_past(&self, a: &SeamPiece, b: &SeamPiece, overlap: &[craft_geom::Point]) -> bool {
+        /// How far apart the edges of the images of two neighboring pieces can be, in points.
+        const APART: f64 = 0.1;
+        let (Some(lower), Some(upper)) = (self.image_quad(a), self.image_quad(b)) else { return true };
+        let painted = convex_intersection(overlap, &lower);
+        let maps_agree = || {
+            let to_document = a.to_pixels.inverse();
+            painted.iter().all(|&p| (to_document * (b.to_pixels * p)).distance(p) <= APART)
+        };
+        let tolerance = if a.alpha == b.alpha && maps_agree() { APART } else { 1e-3 };
+        let orientation = signed_area(&upper).signum();
+        painted.len() >= 3
+            && painted.iter().any(|p| {
+                upper.iter().zip(upper.iter().cycle().skip(1)).any(|(s, e)| {
+                    let edge = *e - *s;
+                    orientation * edge.cross(*p - *s) < -tolerance * edge.hypot()
+                })
+            })
+    }
+
+    /// The rows and columns of the pixels within [`SEAM_MARGIN`] of the box of `poly`, in an image of `w` ×
+    /// `h` pixels.
+    fn pixels_near(poly: &[craft_geom::Point], w: u32, h: u32) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for q in &poly {
+        for q in poly {
             (x0, y0, x1, y1) = (x0.min(q.x), y0.min(q.y), x1.max(q.x), y1.max(q.y));
         }
         let span = |lo: f64, hi: f64, n: u32| {
@@ -1948,9 +2070,30 @@ impl WarpSeams {
             let hi = (hi + SEAM_MARGIN).ceil().clamp(0.0, f64::from(n)) as u32;
             lo..hi
         };
+        (span(y0, y1, h), span(x0, x1, w))
+    }
+
+    /// Returns an upper bound on the pixels scanned for the two pieces at the overlap.
+    fn scanned_pixels(&self, a: &SeamPiece, b: &SeamPiece, overlap: &[craft_geom::Point]) -> usize {
+        let pixels = |p: &SeamPiece| {
+            let Some((w, h, Some(_))) = self.alphas.get(p.alpha) else { return 0 };
+            let poly: Vec<craft_geom::Point> = overlap.iter().map(|q| p.to_pixels * *q).collect();
+            let (rows, columns) = Self::pixels_near(&poly, *w, *h);
+            rows.len().saturating_mul(columns.len())
+        };
+        pixels(a).saturating_add(pixels(b))
+    }
+
+    /// Whether a pixel of piece `p`'s image within [`SEAM_MARGIN`] of the convex polygon `overlap`
+    /// (document space) is less than opaque.
+    fn translucent_near(&self, p: &SeamPiece, overlap: &[craft_geom::Point]) -> bool {
+        let Some((w, h, alpha)) = self.alphas.get(p.alpha) else { return true };
+        let Some(alpha) = alpha else { return false };
+        let poly: Vec<craft_geom::Point> = overlap.iter().map(|q| p.to_pixels * *q).collect();
+        let (rows, columns) = Self::pixels_near(&poly, *w, *h);
         let orientation = signed_area(&poly).signum();
-        for y in span(y0, y1, *h) {
-            for x in span(x0, x1, *w) {
+        for y in rows {
+            for x in columns.clone() {
                 let c = craft_geom::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
                 let near = poly.iter().zip(poly.iter().cycle().skip(1)).all(|(s, e)| {
                     let edge = *e - *s;
@@ -1963,6 +2106,124 @@ impl WarpSeams {
             }
         }
         false
+    }
+}
+
+/// Which pieces of mesh-warped images cover the pieces below them in a knockout group that also holds
+/// other objects. The writers leave such a piece out of the soft mask of the lower piece: along its
+/// antialiased edge the mask would take away part of the lower piece that the edge does not cover.
+pub struct ElementSeams<'a> {
+    /// The group has a reader when it holds at least two pieces.
+    state: Option<RefCell<ElementSeamState<'a>>>,
+    /// Each element maps to its place among the pieces.
+    pieces: Vec<Option<usize>>,
+    sources: Vec<ElementSeamSource<'a>>,
+    /// The coverage check infers the overlap of pieces without stored cuts from the group's pieces of the
+    /// same image.
+    whole: OnceCell<Vec<bool>>,
+    /// Counts the remaining pair comparisons.
+    left: Cell<usize>,
+    /// Counts the remaining pixels the comparisons can scan.
+    pixels: Cell<usize>,
+    resampled: bool,
+}
+
+struct ElementSeamState<'a> {
+    reader: SeamReader<'a>,
+    seams: WarpSeams,
+}
+
+struct ElementSeamSource<'a> {
+    node: &'a Node,
+    source: OnceCell<Option<SeamSource<'a>>>,
+}
+
+impl<'a> ElementSeams<'a> {
+    /// The most pairs compared for each element, on average.
+    const PAIRS_PER_ELEMENT: usize = 512;
+    /// The comparisons of a corner of one piece with a side of the other that count as one more pair.
+    const CORNERS_PER_PAIR: usize = 64;
+    /// The most pixels looked at for one group.
+    const MAX_PIXELS: usize = 256 << 20;
+
+    /// Indexes the pieces among the knockout group's `elements` in paint order. Coverage comparisons
+    /// load image alpha on demand. `under` and `links` select the image data as in [`WarpSeams`].
+    /// When `resampled` is true, an overlap requires both images to be opaque everywhere.
+    pub fn new(doc: &'a Document, elements: &[&'a Node], under: Option<&'a PieceAlpha<'a>>, links: bool, resampled: bool) -> Self {
+        let mut sources = vec![];
+        let pieces: Vec<Option<usize>> = elements
+            .iter()
+            .map(|&node| {
+                node.knockout_outline()?;
+                let at = sources.len();
+                sources.push(ElementSeamSource { node, source: OnceCell::new() });
+                Some(at)
+            })
+            .collect();
+        let state = (sources.len() > 1).then(|| {
+            let seams = WarpSeams { pieces: (0..sources.len()).map(|_| None).collect(), alphas: vec![] };
+            RefCell::new(ElementSeamState { reader: SeamReader::new(doc, under, links, true), seams })
+        });
+        let left = Cell::new(elements.len().saturating_mul(Self::PAIRS_PER_ELEMENT));
+        Self { state, pieces, sources, whole: OnceCell::new(), left, pixels: Cell::new(Self::MAX_PIXELS), resampled }
+    }
+
+    /// Returns whether the group holds at least two pieces.
+    pub fn any(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Returns whether the upper piece needs no mask for the lower piece at their seam.
+    /// A comparison that would exceed a budget keeps the mask.
+    fn covers(&self, below: usize, above: usize) -> bool {
+        let at = |i: usize| self.pieces.get(i).copied().flatten();
+        let (Some(state), Some(below), Some(above)) = (&self.state, at(below), at(above)) else { return false };
+        let Some(left) = self.left.get().checked_sub(1) else { return false };
+        self.left.set(left);
+        let mut state = state.borrow_mut();
+        let ElementSeamState { reader, seams } = &mut *state;
+        let source = |at: usize| {
+            let entry = &self.sources[at];
+            entry.source.get_or_init(|| reader.source(entry.node)).as_ref()
+        };
+        let (Some(a), Some(b)) = (source(below), source(above)) else { return false };
+        let corners = a.shape.len().saturating_mul(b.shape.len());
+        let Some(left) = self.left.get().checked_sub(corners / Self::CORNERS_PER_PAIR) else { return false };
+        self.left.set(left);
+        let overlap = convex_intersection(&a.shape, &b.shape);
+        if signed_area(&overlap).abs() == 0.0 {
+            return true;
+        }
+        let whole = self.whole.get_or_init(|| images_reach_outlines(&self.sources.iter().map(|entry| entry.node).collect::<Vec<_>>()));
+        for (at, source) in [(below, a), (above, b)] {
+            if seams.pieces[at].is_none() {
+                seams.pieces[at] = reader.read(source, whole[at], &mut seams.alphas);
+            }
+        }
+        let (Some(a), Some(b)) = (&seams.pieces[below], &seams.pieces[above]) else { return false };
+        if self.resampled && !(seams.paints_opaque(below) && seams.paints_opaque(above)) {
+            return false;
+        }
+        let Some(pixels) = self.pixels.get().checked_sub(seams.scanned_pixels(a, b, &overlap)) else { return false };
+        self.pixels.set(pixels);
+        !seams.overlap_shows_through(a, b, &overlap) && !seams.paints_past(a, b, &overlap)
+    }
+
+    /// The elements of `above`, in paint order, that the mask of element `below` has to hold: those that
+    /// are not opaque pieces over it. A piece that `mixes` with what is below it stays, and so does one
+    /// that a held element partly takes away again, which `fades` tells for the piece and that element.
+    pub fn masking(&self, below: usize, above: Vec<usize>, mixes: impl Fn(usize) -> bool, fades: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+        if !self.any() {
+            return above;
+        }
+        let mut held: Vec<usize> = Vec::with_capacity(above.len());
+        for j in above.into_iter().rev() {
+            if mixes(j) || !self.covers(below, j) || held.iter().any(|&k| fades(j, k)) {
+                held.push(j);
+            }
+        }
+        held.reverse();
+        held
     }
 }
 
@@ -2191,6 +2452,43 @@ mod warp_tests {
         assert!(!image_reaches_outline(&piece));
     }
 
+    #[test]
+    fn wide_thin_cut_stops_matching_when_the_image_moves_along_the_short_axis() {
+        let xf = Affine::scale_non_uniform(1000.0, 0.1);
+        let im = ImageObject { key: "pic".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
+        let mut piece = Node::clone(&mesh.children().unwrap()[0]);
+        assert!(image_reaches_outline(&piece));
+
+        // The shift leaves part of the inset triangle outside the image.
+        let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+        im.xf = Affine::translate((0.0, 0.75)) * im.xf;
+        assert!(!image_reaches_outline(&piece));
+    }
+
+    #[test]
+    fn edited_clip_in_scaled_cut_overhang_is_uncovered() {
+        let im =
+            ImageObject { key: "pic".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
+        let mut piece = Node::clone(&mesh.children().unwrap()[0]);
+        piece.transform(Affine::scale(1000.0), true);
+        assert!(image_reaches_outline(&piece));
+
+        let image = piece.warp_piece_image().unwrap();
+        let NodeKind::Image(im) = &image.kind else { panic!("an image") };
+        let cut = live::cut_outline(&piece, im).unwrap();
+        let triangle = [(6500.0, -60.0), (6508.0, -60.0), (6500.0, -52.0)].map(Point::from);
+        assert!(holds_points(&cut, &triangle, 0.0));
+        let clip = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[0]);
+        let NodeKind::Path { path, .. } = &mut clip.kind else { panic!("a clipping path") };
+        *path = PathData::single(SubPath::polyline(&triangle, true));
+        assert!(!image_reaches_outline(&piece));
+    }
+
     /// A thin piece grown by the overlap of a mesh counts as covered, and one whose image was shrunk away
     /// from its ends does not.
     #[test]
@@ -2250,6 +2548,238 @@ mod warp_tests {
             whole[..2].fill(false);
             assert_eq!(images_reach_outlines(&pieces.iter().collect::<Vec<_>>()), whole, "scale {scale}, edited");
             assert_eq!(images_reach_outlines(&[&pieces[0]]), [false], "scale {scale}, single shrunken piece");
+        }
+    }
+
+    /// Shrinks the image of `piece` by `by` about the incenter of the triangle that clips it.
+    fn shrink_image(piece: &mut Node, by: f64) {
+        let corners = live::warp_piece_corners(piece).unwrap();
+        let sides = [0, 1, 2].map(|i| corners[(i + 1) % 3].distance(corners[(i + 2) % 3]));
+        let perimeter: f64 = sides.iter().sum();
+        let center = corners.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+        let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+        im.xf = Affine::translate(center) * Affine::scale(by) * Affine::translate(-center) * im.xf;
+    }
+
+    /// The two pieces of image `key`, 400 points along each side, whose triangles reach `overlap` points past
+    /// their cells. Each piece holds its triangle.
+    fn halves(key: &str, overlap: f64) -> Vec<Node> {
+        let xf = Affine::scale(4.0);
+        let im = ImageObject { key: key.into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
+        let mut pieces: Vec<Node> = mesh.children().unwrap().iter().map(|piece| (**piece).clone()).collect();
+        let cells = [[(0.0, 0.0), (400.0, 0.0), (400.0, 400.0)], [(0.0, 0.0), (400.0, 400.0), (0.0, 400.0)]];
+        assert_eq!(pieces.len(), cells.len());
+        for (piece, cell) in pieces.iter_mut().zip(cells) {
+            let triangle = inset_triangle(cell.map(Point::from), -overlap);
+            let clip = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[0]);
+            let NodeKind::Path { path, .. } = &mut clip.kind else { panic!("a clipping path") };
+            *path = PathData::single(SubPath::polyline(&triangle, true));
+            piece.extras_mut().warp_outline = Some(triangle.map(|p| [(p.x / 400.0) as f32, (p.y / 400.0) as f32]));
+        }
+        pieces
+    }
+
+    /// Pieces that do not hold the triangles they were cut with are compared with the overlap of their own
+    /// image, whichever of two images in the group has more pieces. In each image, the one piece whose image
+    /// was shrunk does not count as covered.
+    #[test]
+    fn each_image_has_its_own_shared_overlap() {
+        let pieces = |key: &str, overlap: f64, copies: usize| {
+            let mut pieces: Vec<Node> = (0..copies).flat_map(|_| halves(key, overlap)).collect();
+            for piece in &mut pieces {
+                piece.extras_mut().warp_outline = None;
+            }
+            // The outline of this piece then reaches a little more than two points further past its image.
+            shrink_image(&mut pieces[0], 0.98);
+            pieces
+        };
+        for (narrow, wide) in [(2, 4), (4, 2)] {
+            let mut group = pieces("narrow", 1.0, narrow);
+            let at = group.len();
+            group.extend(pieces("wide", 5.0, wide));
+            let mut want = vec![true; group.len()];
+            (want[0], want[at]) = (false, false);
+            assert_eq!(images_reach_outlines(&group.iter().collect::<Vec<_>>()), want, "{narrow} and {wide} copies");
+        }
+    }
+
+    /// Two pieces with the same overlap whose images were shrunk by the same amount do not count as covered.
+    /// Without the triangles they were cut with, the overlap that they share counts as that of the mesh.
+    #[test]
+    fn equally_shrunken_images_leave_their_outlines_uncovered() {
+        let mut pieces = halves("pic", 0.5);
+        let whole = |pieces: &[Node]| images_reach_outlines(&pieces.iter().collect::<Vec<_>>());
+        assert_eq!(whole(&pieces), [true, true]);
+        for piece in &mut pieces {
+            shrink_image(piece, 0.6);
+        }
+        assert_eq!(whole(&pieces), [false, false]);
+        for piece in &mut pieces {
+            piece.extras_mut().warp_outline = None;
+        }
+        assert_eq!(whole(&pieces), [true, true]);
+    }
+
+    /// The pieces of a warped image that were scaled out of proportion count as covered, one by one too,
+    /// and one whose image was scaled down a little does not.
+    #[test]
+    fn unevenly_scaled_warp_pieces_count_as_covered() {
+        let im =
+            ImageObject { key: "pic".into(), width: 100, height: 100, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mut art = live::mesh_warp_image(&n, &im, &|p| Point::new(p.x * 4.0, p.y * 4.0 + p.x), 2, false, false);
+        art.transform(Affine::scale_non_uniform(10.0, 2.0), true);
+        let pieces = art.children().unwrap();
+        assert_eq!(pieces.len(), 8);
+        for (at, piece) in pieces.iter().enumerate() {
+            assert_eq!(images_reach_outlines(&[piece]), [true], "piece {at}");
+            let mut shrunk = (**piece).clone();
+            shrink_image(&mut shrunk, 0.98);
+            assert_eq!(images_reach_outlines(&[&shrunk]), [false], "piece {at}, shrunk");
+        }
+    }
+
+    /// Checks that the group accepts the supported blend modes for pieces that paint and knock out by their outlines.
+    #[test]
+    fn blend_modes_that_can_be_on_the_group_of_the_pieces() {
+        let im =
+            ImageObject { key: "pic".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, true);
+        let piece = Node::clone(&mesh.children().unwrap()[0]);
+        let allowed: Vec<BlendMode> = BlendMode::ALL.into_iter().filter(|mode| blends_with_its_group(&piece, *mode)).collect();
+        assert_eq!(allowed, [BlendMode::Multiply, BlendMode::Screen, BlendMode::Overlay, BlendMode::Exclusion]);
+        let mut by_alpha = piece.clone();
+        by_alpha.knockout_shape = true;
+        let mut unclipped = piece;
+        unclipped.extras_mut().mask.as_deref_mut().unwrap().clip = false;
+        for (what, piece) in [("by its alpha", by_alpha), ("past its outline", unclipped)] {
+            assert!(!blends_with_its_group(&piece, BlendMode::Multiply), "{what}");
+        }
+    }
+
+    /// A lower piece's mask leaves out an opaque piece over it, but holds it when it mixes with what is
+    /// below it or when another held element fades it.
+    #[test]
+    fn only_pieces_that_show_the_lower_one_stay_in_its_mask() {
+        use vectorcraft_doc::ImageBlob;
+
+        let mut d = Document::new(100.0, 100.0);
+        let opaque = image::RgbaImage::from_pixel(10, 10, image::Rgba([200, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(vec![]);
+        opaque.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        d.images.insert("pic".into(), ImageBlob::new("image/png", bytes.clone()));
+        d.images.insert("other".into(), ImageBlob::new("image/png", bytes));
+        let xf = Affine::scale(10.0);
+        let im = ImageObject { key: "pic".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
+        let square = Node::path(NodeId(2), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+        let [lower, upper] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
+        let seams = ElementSeams::new(&d, &[lower, upper, &square], None, false, false);
+        let masking = |mixes: bool, fades: bool| seams.masking(0, vec![1, 2], |j| mixes && j == 1, |_, _| fades);
+        assert_eq!(masking(false, false), [2]);
+        assert_eq!(masking(true, false), [1, 2]);
+        assert_eq!(masking(false, true), [1, 2]);
+        // Moved along the edge between them, the lower piece paints where the outline of the upper one
+        // reaches past its image.
+        let mut moved = Node::clone(lower);
+        moved.transform(Affine::translate((-20.0, -20.0)), false);
+        let seams = ElementSeams::new(&d, &[&moved, upper, &square], None, false, false);
+        assert_eq!(seams.masking(0, vec![1, 2], |_| false, |_, _| false), [1, 2]);
+        let mut near = Node::clone(lower);
+        near.transform(Affine::translate((-0.05, -0.05)), false);
+        assert!(ElementSeams::new(&d, &[&near, upper], None, false, false).covers(0, 1));
+        let image = std::sync::Arc::make_mut(&mut near.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+        im.key = "other".into();
+        assert!(!ElementSeams::new(&d, &[&near, upper], None, false, false).covers(0, 1));
+        // The square is no piece, so what is above it stays in its mask.
+        let seams = ElementSeams::new(&d, &[&square, lower, upper], None, false, false);
+        assert_eq!(seams.masking(0, vec![1, 2], |_| false, |_, _| false), [1, 2]);
+    }
+
+    /// A piece of an image with a transparent pixel away from the overlap covers the lower piece, unless the
+    /// image is resampled or the group has no comparisons or pixels left.
+    #[test]
+    fn resampled_images_must_be_opaque_away_from_the_overlap() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut pixels = image::RgbaImage::from_pixel(10, 10, image::Rgba([200, 0, 0, 255]));
+        pixels.put_pixel(9, 0, image::Rgba([200, 0, 0, 128]));
+        let mut png = std::io::Cursor::new(vec![]);
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        doc.images.insert("pic".into(), vectorcraft_doc::ImageBlob::new("image/png", png.into_inner()));
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&node, &im, &|p| p, 1, false, false);
+        let [lower, upper] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
+        assert!(ElementSeams::new(&doc, &[lower, upper], None, false, false).covers(0, 1));
+        assert!(!ElementSeams::new(&doc, &[lower, upper], None, false, true).covers(0, 1));
+
+        // Without room for another comparison, or for the pixels it reads, the piece stays in the mask.
+        let masking = |pairs: usize, pixels: usize| {
+            let seams = ElementSeams::new(&doc, &[lower, upper], None, false, false);
+            seams.left.set(pairs);
+            seams.pixels.set(pixels);
+            seams.masking(0, vec![1], |_| false, |_, _| false)
+        };
+        assert_eq!(masking(1, ElementSeams::MAX_PIXELS), [0_usize; 0]);
+        assert_eq!(masking(0, ElementSeams::MAX_PIXELS), [1]);
+        assert_eq!(masking(1, 0), [1]);
+    }
+
+    #[test]
+    fn element_seams_read_only_images_in_overlapping_pairs() {
+        let mut doc = Document::new(100.0, 100.0);
+        let opaque = image::RgbaImage::from_pixel(10, 10, image::Rgba([200, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(vec![]);
+        opaque.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        let pieces = |doc: &mut Document, key: &str, xf: Affine| {
+            doc.images.insert(key.into(), vectorcraft_doc::ImageBlob::new("image/png", bytes.clone()));
+            let im = ImageObject { key: key.into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+            let node = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+            live::mesh_warp_image(&node, &im, &|p| p, 1, false, false)
+        };
+        let mesh = pieces(&mut doc, "near", Affine::IDENTITY);
+        let far = pieces(&mut doc, "far", Affine::translate((50.0, 0.0)));
+        let [a, b] = mesh.children().unwrap().as_slice() else { panic!("two pieces") };
+        let c = &far.children().unwrap()[0];
+        let seams = ElementSeams::new(&doc, &[a, b, c], None, false, false);
+        let images_read = || seams.state.as_ref().unwrap().borrow().reader.images.len();
+        assert!(seams.any());
+        assert_eq!(images_read(), 0);
+        assert!(seams.covers(0, 2));
+        assert_eq!(images_read(), 0);
+        for _ in 0..2 {
+            assert!(seams.covers(0, 1));
+            assert_eq!(images_read(), 1);
+        }
+
+        // Pieces apart from each other cover nothing below them, until comparing their corners costs too much.
+        let ring = |x: f64, corners: u32| -> Vec<craft_geom::Point> {
+            let angle = |i: u32| std::f64::consts::TAU * f64::from(i) / f64::from(corners);
+            (0..corners).map(|i| craft_geom::Point::new(x + angle(i).cos(), angle(i).sin())).collect()
+        };
+        for (corners, compared) in [(64, true), (640, false)] {
+            let mut seams = ElementSeams::new(&doc, &[a, b], None, false, false);
+            assert!(seams.covers(0, 1));
+            for (entry, x) in seams.sources.iter_mut().zip([0.0, 1000.0]) {
+                entry.source.get_mut().and_then(Option::as_mut).unwrap().shape = ring(x, corners);
+            }
+            assert_eq!(seams.covers(0, 1), compared, "{corners} corners");
         }
     }
 }
