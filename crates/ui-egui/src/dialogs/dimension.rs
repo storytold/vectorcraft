@@ -574,7 +574,7 @@ fn units_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 fn line_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     field_grid(ui, tl!("Dimension Lines"), e.one_column, |ui| {
         number_row(ui, o, e, LINE_WEIGHT);
-        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.line_type);
+        e.set |= choose_in(ui, "Line Type", Some("Dimension Lines"), LINE_TYPES, &mut o.line_type);
         arrow_style_row(ui, o, e);
         number_row(ui, o, e, ARROW_SCALE);
         captioned_color_row(ui, o, e, LINE_TINT);
@@ -584,7 +584,7 @@ fn line_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
 fn extension_fields(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited) {
     field_grid(ui, tl!("Extension Lines"), e.one_column, |ui| {
         number_row(ui, o, e, EXTENSION_WEIGHT);
-        e.set |= choose(ui, "Line Type", LINE_TYPES, &mut o.extension_type);
+        e.set |= choose_in(ui, "Line Type", Some("Extension Lines"), LINE_TYPES, &mut o.extension_type);
         number_row(ui, o, e, EXTENSION_OFFSET);
         number_row(ui, o, e, EXTENSION_LENGTH);
         captioned_color_row(ui, o, e, EXTENSION_TINT);
@@ -725,11 +725,19 @@ fn field_grid(ui: &mut Ui, title: &'static str, one_column: bool, mut fields: im
 
 /// A labelled dropdown over `choices`, whose values are the serde names of `slot`'s type; whether it changed `slot`.
 fn choose<T: Serialize + DeserializeOwned>(ui: &mut Ui, label: &'static str, choices: Choices, slot: &mut T) -> bool {
+    choose_in(ui, label, None, choices, slot)
+}
+
+/// [`choose`] for a dropdown that shares its label with another: its accessible name adds the title `part`.
+fn choose_in<T: Serialize + DeserializeOwned>(ui: &mut Ui, label: &'static str, part: Option<&'static str>, choices: Choices, slot: &mut T) -> bool {
     let entries: Vec<Entry<String>> = choices.iter().map(|&(value, name)| Entry::new(value.to_owned(), tl!(name).to_owned())).collect();
     let current = serde_json::to_value(&*slot).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let role = if part.is_none() { FieldLabelRole::Names } else { FieldLabelRole::Describes };
+    let name = part.map_or_else(|| tl!(label).to_owned(), |part| named(tl!(label), tl!(part)));
     let mut picked = None;
     Field::new(tl!(label))
-        .show(ui, |ui, _| picked = Select::new(tl!(label), Bind::given(current.clone()), &entries).show(ui).events.committed().cloned());
+        .side(SideLabel::new().role(role))
+        .show(ui, |ui, _| picked = Select::new(name.clone(), Bind::given(current.clone()), &entries).show(ui).events.committed().cloned());
     match picked.and_then(|name| serde_json::from_value(Value::String(name)).ok()) {
         Some(value) => {
             *slot = value;
@@ -1130,6 +1138,8 @@ mod tests {
         for name in [
             "Line Weight",
             "Line Weight, Extension Lines",
+            "Line Type, Dimension Lines",
+            "Line Type, Extension Lines",
             "Offset, Extension Lines",
             "Offset, Dimension Text",
             "Color, Dimension Lines",

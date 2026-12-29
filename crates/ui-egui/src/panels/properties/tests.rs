@@ -2933,6 +2933,7 @@ fn explicitly_typing_the_shown_liquify_percentage_replaces_the_saved_fraction() 
             // The field proposes the percentage it already shows when it commits, which follows a press on the canvas.
             if press {
                 commit_tool_draft(&mut panel.app());
+                assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}: the press saves the typed value");
             }
             panel.key(Key::Enter, Modifiers::NONE);
             assert_eq!(tool_option(&panel, "wrinkle", key).as_f64(), Some(0.3), "{field}, canvas press: {press}");

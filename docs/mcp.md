@@ -2418,7 +2418,12 @@ its range is not moved to the nearer end. The error names the value, and in many
 
 In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
 the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.
-OK checks preferences that are set as a group.
+OK checks preferences that are set as a group. OK also checks `recoveryFolder` and `pluginsFolder`: `ui.dialog.set`
+takes a folder that does not exist, and OK refuses it, as `prefs.set` does. In a window that cannot invert colors,
+`ui.dialog.set` refuses `true` for `invertTextSelection`, which `prefs.set` takes.
+
+In Glass, Texturizer and Rough Pastels, `textureImage` takes an image and refuses `null`. To stop using a loaded image,
+set `texture` to another choice.
 
 In Export for Screens, `boards` takes one `true` or `false` for each artboard. The dialog keeps `boards`, `select`,
 and `range` in sync for artboard selections. For example, checked artboards `[true, false, true]` give

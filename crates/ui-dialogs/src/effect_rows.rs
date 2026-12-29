@@ -256,7 +256,8 @@ fn set_texturizer_texture(fields: &mut DialogFields, key: &str, value: Value) ->
 }
 
 /// Sets a texture menu ID, ignoring case, or sets the image from a stored string or an image source object.
-/// A null image clears the image. The texture selection is its own field.
+/// A null image is refused, because `effect.setParams` cannot take a stored image out of an effect. The texture
+/// selection is its own field.
 fn set_texture(fields: &mut DialogFields, key: &str, value: &Value, menu: fn(bool) -> form::Choices) -> Result<(), String> {
     use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
     let refused = || FieldRefusal::Rejects(value).message(key);
@@ -265,8 +266,6 @@ fn set_texture(fields: &mut DialogFields, key: &str, value: &Value, menu: fn(boo
         let table = menu(true);
         let id = value.as_str().and_then(|text| table.iter().find(|(_, id)| id.eq_ignore_ascii_case(text)));
         fields.set(key, id.ok_or_else(refused)?.1);
-    } else if value.is_null() {
-        fields.remove(key);
     } else if value.is_object() {
         let stored = vectorcraft_engine::cmd::read_texture_image(value, "ui.dialog.set").map_err(|e| format!("`{key}`: {e}"))?;
         fields.set(key, stored);

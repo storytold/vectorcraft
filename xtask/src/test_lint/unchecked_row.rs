@@ -10,18 +10,22 @@
 //! - draws one of [`CHOICES`], in its closure or in a function of the file that the closure calls.
 //!
 //! A row takes its `.on_set(…)` from its own chain, from a later one on the local that holds it, or from every call of
-//! the function that returns it.
+//! the function that returns it, without the calls in tests. A local that takes the row over, as in
+//! `let row = row.full_width();`, holds it too.
 
 use std::cell::OnceCell;
 
 use super::command_params::after;
-use super::flow::{Callable, Span, arguments, callables, called, calls_of, holder, path_start, plain_let, receiver, value_of};
+use super::flow::{Callable, Source, Span, arguments, binding, callables, called, calls_of, holder, path_start, plain_let, receiver, value_of};
 use super::loops::shipped;
 use super::unknown_command::{in_app, statement};
-use super::{File, Hit, Rule, calls_at, contains, is_ident, skip_ws};
+use super::{File, Hit, Rule, calls_at, contains, is_assignment, is_ident, name_byte, skip_ws};
 
 /// The controls that offer a list of values: a type with a `new`, or a function.
 const CHOICES: &[&str] = &["Select", "Segmented", "id_select"];
+
+/// The methods that give a copy of a row, which leaves the row itself without what the copy gets.
+const COPIES: &[&str] = &["clone", "to_owned"];
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !in_app(file.path) || !contains(&file.m, b"custom") {
@@ -62,8 +66,12 @@ pub(super) fn custom_rows(m: &[u8]) -> Vec<usize> {
 /// The names of the methods called one after another on the call at `at`: `companions` and `on_set` in
 /// `Param::custom(…).companions(…).on_set(…)`.
 fn chained(m: &[u8], at: usize) -> Vec<String> {
+    methods_from(m, after(m, at))
+}
+
+/// The names of the methods called one after another from `next`, where the code after a value starts.
+fn methods_from(m: &[u8], mut next: Option<usize>) -> Vec<String> {
     let mut names = vec![];
-    let mut next = after(m, at);
     while let Some(dot) = next.filter(|&dot| m.get(dot) == Some(&b'.')) {
         let name = skip_ws(m, dot + 1);
         next = after(m, name);
@@ -106,15 +114,38 @@ fn choice_in(m: &[u8], (from, to): Span) -> Option<&'static str> {
 /// Whether the local that holds the row at `at` gets an `.on_set(…)` in the function around it.
 fn checked_later(m: &[u8], all: &[Callable], at: usize) -> bool {
     let start = statement(m, at);
-    let Some((name, _)) = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten() else { return false };
+    if !m[start..].starts_with(b"let ") || plain_let(m, start).is_none() {
+        return false;
+    }
     let end = holder(all, at).map_or(m.len(), |own| all[own].body.1);
-    calls_at(m, at, end).into_iter().any(|(set, method, _)| {
-        let (from, to) = receiver(m, set);
-        method == "on_set" && m[from..to].strip_prefix(name.as_bytes()).is_some_and(|rest| !rest.first().is_some_and(|&c| is_ident(c)))
-    })
+    calls_at(m, at, end).into_iter().any(|(set, method, _)| method == "on_set" && holds_row(m, all, receiver(m, set).0, start))
 }
 
-/// Whether the row at `at` is the value of a function of the file whose every call adds an `.on_set(…)`.
+/// Whether the local named at `at` holds the row that the `let` at `row` binds: that local itself, or a later one that
+/// takes the row over and is no copy of it. A local that got another value before does not hold the row.
+fn holds_row(m: &[u8], all: &[Callable], mut at: usize, row: usize) -> bool {
+    let name_end = |at: usize| at + m[at..].iter().take_while(|&&c| name_byte(c)).count();
+    loop {
+        let end = name_end(at);
+        // The methods up to the check, or all of them in the value of a later local.
+        let methods = methods_from(m, Some(skip_ws(m, end)));
+        if methods.iter().take_while(|method| *method != "on_set").any(|method| COPIES.contains(&method.as_str())) {
+            return false;
+        }
+        // In `row = row.on_set(…);` the second `row` still has the value from before the statement.
+        let start = statement(m, at);
+        let target = name_end(start);
+        let assigns = m[start..target] == m[at..end] && is_assignment(m, skip_ws(m, target));
+        match binding(m, all, &String::from_utf8_lossy(&m[at..end]), if assigns { start } else { at }) {
+            Some((own, Some(Source::Let(_)))) if own == row => return true,
+            Some((_, Some(Source::Let((from, _))))) if from < at => at = from,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether the row at `at` is the value of a function of the file whose every call in the code that ships adds an
+/// `.on_set(…)`. `m` has spaces for the other code.
 fn checked_by_callers(file: &File, all: &[Callable], m: &[u8], at: usize) -> bool {
     let Some(own) = holder(all, at) else { return false };
     // Only space stands between the start of the function's value and the row.
@@ -122,7 +153,8 @@ fn checked_by_callers(file: &File, all: &[Callable], m: &[u8], at: usize) -> boo
     if value_of(m, &all[own]).is_none_or(|(from, _)| m.get(from..row).is_none_or(|before| !before.trim_ascii().is_empty())) {
         return false;
     }
-    let calls = calls_of(file, all, own);
+    let mut calls = calls_of(file, all, own);
+    calls.retain(|&(call, _)| m[call] != b' ');
     !calls.is_empty() && calls.into_iter().all(|(call, _)| chained(m, call).iter().any(|method| method == "on_set"))
 }
 
@@ -149,6 +181,11 @@ mod tests {
             "rows.push(Param::custom(\"side\", \"\", |ui, f, _| {\n    craft::ui::choice::Segmented::new(\"\", bind).show(ui)\n}));\nrows",
             "vec![Param::custom(\"style\", \"\", |ui, f, _| id_select(ui, f, \"style\", STYLES))]",
             "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nvec![row, other.on_set(set)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet first = row;\nlet row = made(\"b\");\nvec![first, row.on_set(set)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet other = row.clone();\nvec![row, other.on_set(set)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet other = row.to_owned();\nvec![row, other.on_set(set)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nvec![row.clone().on_set(set), row]",
+            "let mut row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet first = row;\nrow = made(\"b\");\nlet other = row;\nvec![first, other.on_set(set)]",
         ] {
             assert_eq!(in_params(body), 1, "{body}");
         }
@@ -171,6 +208,11 @@ mod tests {
             "vec![Param::custom(\"preset\", \"\", |ui, f, _| Select::new(\"\", bind, &all).show(ui).response).on_set(set_preset)]",
             "vec![Param::custom(\"preview\", \"\", |ui, f, _| Picture::new(\"\").show(ui))]",
             "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nvec![row.on_set(set_tones)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet row = row.full_width();\nvec![row.on_set(set_tones)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet row = row.visible_when(\"mode\", mode.clone());\nvec![row.on_set(set_tones)]",
+            "let rangée = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nvec![rangée.on_set(set_tones)]",
+            "let row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nlet first = row;\nvec![first.on_set(set_tones)]",
+            "let mut row = Param::custom(\"tones\", \"\", draw).companions(KEYS);\nrow = row.on_set(set_tones);\nvec![row]",
             "vec![Row::custom(\"tones\", \"\", draw).companions(KEYS)]",
         ] {
             assert_eq!(in_params(body), 0, "{body}");
@@ -186,6 +228,11 @@ mod tests {
         assert_ne!(one, both);
         assert_eq!(hits_in(DIALOG, &format!("{row}{one}")).len(), 1);
         assert_eq!(hits_in(DIALOG, row).len(), 1, "a row that another file uses");
+        let test = "#[cfg(test)]\nfn raw() -> Param {\n    tones(\"c\")\n}\n";
+        assert!(hits_in(DIALOG, &format!("{row}{both}{test}")).is_empty(), "a test takes the row without a check");
+        let checked_in_test = test.replace("tones(\"c\")", "tones(\"c\").on_set(set_c)");
+        assert_ne!(test, checked_in_test);
+        assert_eq!(hits_in(DIALOG, &format!("{row}{checked_in_test}")).len(), 1, "only a test checks the row");
     }
 
     #[test]

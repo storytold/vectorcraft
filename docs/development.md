@@ -833,6 +833,8 @@ The lint fails on a hit of `unchecked-row` in the shipped code of `crates/ui-egu
 
 It also fails on a hit of `dropped-range` in the same code. A `NumberField` that holds a typed value within its range gives the message for it in `out_of_range`. The rule reports code that reads only the events of the field, such as `NumberField::new(…).show(ui).edit.events`. It also reports a `Param::custom` row that shows a `NumberField` and calls `cx.gesture(…)` without `cx.unparsed(typed.edit.unparsed)`: OK would then use the value from before the text. A custom row that calls `cx.unparsed(…)` passes, as it cannot pass the range message on. Allow a case with `// test-lint: allow dropped-range <reason>`.
 
+A hit of either rule on an unchanged line also fails the lint when the base did not have it, for example after a change to a later statement that reads the field's events.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.

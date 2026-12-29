@@ -1281,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn ok_refuses_a_loaded_texture_after_its_image_is_cleared() {
+    fn a_null_texture_image_is_refused_and_the_stored_image_stays() {
         let mut app = app();
         let node = rect(&mut app, 10);
         app.run("select.all", json!({})).unwrap();
@@ -1290,16 +1290,16 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let source = json!({"name": "texture.png", "dataBase64": vectorcraft_format::base64_encode(&png)});
-        app.run("effect.apply", json!({"effect": GLASS, "item": null, "params": {"textureImage": source}})).unwrap();
+        app.run("effect.apply", json!({"effect": GLASS, "item": null, "params": {"textureImage": source, "texture": "blocks"}})).unwrap();
         let before = params(&app, node);
+        assert!(before["textureImage"].is_string());
         app.run("effect.dialog", json!({"effect": GLASS, "item": null, "index": 0})).unwrap();
-        let dialog = id(&app);
-        set(&mut app, "preview", json!(false));
-        set(&mut app, "textureImage", Value::Null);
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id(&app));
+        let refused = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "textureImage", Value::Null));
+        assert!(refused.is_err());
+        assert_eq!(fields(&app, dialog).text("textureImage"), before["textureImage"].as_str());
         ok(&mut app);
-
-        let held = app.dialogs().unwrap().with(|h| h.held_state(dialog));
-        assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Load a texture image")));
+        assert!(app.effect_dialogs.effect.is_none());
         assert_eq!(params(&app, node), before);
     }
 
