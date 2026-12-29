@@ -6728,7 +6728,8 @@ through `$`:
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. On the document, `add()` runs `layer.new` and makes a
   layer above every top-level layer; on a layer it runs `layer.newSublayer` and makes a sublayer on top of that
   layer's contents. The new layer becomes the current one. `removeAll()` runs `layer.delete`; on the document's
-  layers it throws, since a document keeps at least one layer. Assigning a layer to `activeLayer` runs
+  layers it throws, since a document keeps at least one layer. `removeAll()` and a layer's `remove()` throw `cannot
+  delete objects on a locked artboard` and delete nothing when a layer they would delete has art on one. Assigning a layer to `activeLayer` runs
   `layer.setCurrent`. A `Layer` (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/) has `typename`, `name`,
   `visible`, `locked`, `printable`, `preview`, `dimPlacedImages`, `opacity` (0 to 100), `color`, `parent`,
   `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `symbolItems`, `placedItems`,
@@ -7511,11 +7512,14 @@ through `$`:
   Assigning a color whose `gradient` is null throws an error. The angle, origin, length and matrix of a `GradientColor`
   are not read or written, and a path that draws the gradient already keeps it at the angle and place it has. Assigning a `PatternColor`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PatternColor/) paints the fill or stroke with its `pattern`, a `Pattern` of the path's
-  document, placed by its `matrix`, a `Matrix` such as `app.getScaleMatrix` makes. VectorCraft's own rules: the `matrix` holds the whole
-  placement, from where the pattern's art was drawn to where the paint draws it, with Y up from the bottom-left corner of the first
-  artboard whatever `app.coordinateSystem` is, and is the identity when it is left out. A `matrix` that cannot be undone throws, and
-  so does a `pattern` that is null or was never given. `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle` and
-  `shiftDistance` read as `false`, 0 and `[100, 100]`, and any other value given to one throws an error that says to use `matrix`.
+  document, placed by its `matrix`, a `Matrix` such as `app.getScaleMatrix` makes. VectorCraft's own rules: the `matrix` of a color read from a
+  path holds the whole placement, from where the pattern's art was drawn to where the paint draws it, with Y up from the bottom-left corner of the first
+  artboard whatever `app.coordinateSystem` is, and is the identity when it is left out. `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle` and
+  `shiftDistance` then read as `false`, 0 and `[100, 100]`. An assigned color applies them before its `matrix`, about the same corner and
+  in this order: the shear by `shearAngle` along the line at `shearAxis`, the reflection about the line at `reflectAngle` when `reflect` is true, the
+  counterclockwise `rotation`, the scale by the horizontal and vertical percentages of `scaleFactor`, and the move by `shiftDistance` points in the
+  direction `shiftAngle`, which the scale does not change. The angles are degrees. A placement that cannot be undone throws, and so do a `shearAngle` that is a right angle, a
+  `scaleFactor` with a 0, a member of another type and a `pattern` that is null or was never given.
   The `pattern` of a color read from a path is null when the document does not have the pattern. `filled = true` on a path without a fill gives it the fill new
   art gets (a color, gradient or pattern), or black when new art has none, and `stroked = true` does the same with the
   stroke. A copied solid new-art color keeps its color model. A new-art gradient goes on the bounds of the path, or of the compound path or compound shape whose paint
@@ -7617,7 +7621,7 @@ through `$`:
   `GradientColor` gives the swatch a copy of its gradient, and a swatch in a color group refuses one. Any color
   assigned to a swatch that holds a tint, a gradient or a pattern replaces it, and art linked to a spot or global
   swatch that takes another kind of color keeps its color, unlinked. A `PatternColor` gives the swatch its `pattern`; a
-  swatch holds a pattern without a placement, so the `matrix` is not kept, and a swatch in a color group refuses one.
+  swatch holds a pattern without a placement, so the `matrix` and the other placement members are not kept, and a swatch in a color group refuses one.
   `Spot.color` takes none of the three. `patterns` lists the document's patterns, with or without a swatch.
   `patterns.add()` makes a pattern with no art and a 10 × 10 pt tile, and a swatch of the same name; `object.pattern.replaceArt`
   gives it art. Renaming a `Pattern` renames its swatch of that name, and renaming a `Swatch` does not rename its
@@ -15800,7 +15804,8 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.newSublayer {parent?, bottom?, name?, …options}` (on top of the parent's contents; `bottom`, under them,
   with Ctrl/Cmd+Alt; both refused while an opacity mask is edited),
   `layer.delete {ids?}` (rows with what they hold; the
-  last layer stays; it does not ask), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
+  last layer stays; it does not ask; when an object among them is on a locked artboard it is an error that lists up to 20
+  such objects, and nothing is deleted), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
   Selection, and Delete or Backspace on highlighted rows: when a layer or sublayer among the rows holds art, hidden,
   locked or nested art included, dialog `confirm` asks "Delete this layer and its artwork?" for one layer, else "Delete
   the selected items and their artwork?"; OK deletes the rows it asked about in that document, one undo step, and
@@ -15836,7 +15841,7 @@ and `layerRows`, the rows highlighted in the panel.
   rows are refused. The clipping masks of the emptied layers are released, and so is that of the layer merged into when
   an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
-  clipping masks are released as by `layer.merge`),
+  refused, as `layer.delete` is, when a hidden layer has an object on a locked artboard; clipping masks are released as by `layer.merge`),
   `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for art that would
   leave a clipping path or go into one, as by `layer.merge`, for art of a clipping path that a Pathfinder effect other
   than Trap combines, for the sources group of a Live Paint group or a Shaper Group, for the last path such a group

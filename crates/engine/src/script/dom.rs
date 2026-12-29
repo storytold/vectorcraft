@@ -3214,7 +3214,7 @@ fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) use crate::cmd::layer::ON_LOCKED_ARTBOARD;
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
