@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::envelope::{EnvelopeKind, H_LEFT, H_RIGHT};
 use super::mesh::{Coons, top_object_subpath};
-use super::{Node, NodeKind, PathData, Point, SubPath, Vec2};
+use super::{Affine, Node, NodeKind, PathData, Point, SubPath, Vec2};
 
 /// The fewest anchors [`remove_outline_anchors`] leaves in the outline the content maps onto.
 pub const MIN_OUTLINE_ANCHORS: usize = 3;
@@ -110,11 +110,17 @@ pub fn set_outline_handle(sp: &mut SubPath, index: usize, handle: usize, at: Poi
 /// removing any) and keep its `corners` on the anchors they lie on, so that moving an anchor
 /// doesn't make the content jump to other corners. Corners found between two anchors, and those
 /// of an edit after which another subpath is the outline, are found from the outline again.
-pub fn reshape_outline<T, E>(path: &mut PathData, corners: &mut Option<[u32; 4]>, f: impl FnOnce(&mut PathData) -> Result<T, E>) -> Result<T, E> {
+/// `frame` is the axes they are found in ([`super::CornerAxes::frame`]).
+pub fn reshape_outline<T, E>(
+    path: &mut PathData,
+    corners: &mut Option<[u32; 4]>,
+    frame: Option<Affine>,
+    f: impl FnOnce(&mut PathData) -> Result<T, E>,
+) -> Result<T, E> {
     let (before, mapped) = (path.clone(), top_object_subpath(path));
     let r = f(path)?;
     if *path != before {
-        *corners = Coons::top_object_corners(&before, *corners).filter(|_| top_object_subpath(path) == mapped);
+        *corners = Coons::top_object_corners(&before, *corners, frame).filter(|_| top_object_subpath(path) == mapped);
     }
     Ok(r)
 }
@@ -123,8 +129,9 @@ pub fn reshape_outline<T, E>(path: &mut PathData, corners: &mut Option<[u32; 4]>
 /// a top object's outline `path`, joining their neighbors without opening it. The `corners` stay
 /// on the anchors they lie on; when one of those is removed, all four are found from the outline
 /// again. False, changing nothing, when fewer than [`MIN_OUTLINE_ANCHORS`] anchors would be left
-/// in the outline the content maps onto. Another subpath left with one anchor is removed.
-pub fn remove_outline_anchors(path: &mut PathData, corners: &mut Option<[u32; 4]>, gone: &BTreeSet<usize>) -> bool {
+/// in the outline the content maps onto. Another subpath left with one anchor is removed. `frame` as
+/// for [`reshape_outline`].
+pub fn remove_outline_anchors(path: &mut PathData, corners: &mut Option<[u32; 4]>, frame: Option<Affine>, gone: &BTreeSet<usize>) -> bool {
     let Some(mapped) = top_object_subpath(path) else { return false };
     let mut of = vec![vec![]; path.subpaths.len()];
     for (si, ai) in outline_anchor_pairs(path, gone) {
@@ -143,7 +150,7 @@ pub fn remove_outline_anchors(path: &mut PathData, corners: &mut Option<[u32; 4]
     if of.iter().all(Vec::is_empty) {
         return true;
     }
-    let kept = Coons::top_object_corners(path, *corners).filter(|c| !c.iter().any(|i| gone_mapped.contains(&(*i as usize))));
+    let kept = Coons::top_object_corners(path, *corners, frame).filter(|c| !c.iter().any(|i| gone_mapped.contains(&(*i as usize))));
     let mut at = mapped;
     let mut left = path.clone();
     // The last subpath first, so the indexes still to come stay valid.
@@ -186,7 +193,7 @@ mod tests {
     }
 
     fn move_by(path: &mut PathData, corners: &mut Option<[u32; 4]>, index: usize, d: Vec2) {
-        let r: Result<(), ()> = reshape_outline(path, corners, |p| {
+        let r: Result<(), ()> = reshape_outline(path, corners, None, |p| {
             let (si, ai) = outline_anchor(p, index).unwrap();
             p.anchor_mut(si, ai).unwrap().translate(d);
             Ok(())
@@ -218,7 +225,7 @@ mod tests {
         let at = Coons::from_top_object(&outline(), Some([3, 2, 1, 0])).unwrap().corners();
         assert_eq!(at, [(100.0, 50.0), (100.0, 0.0), (30.0, 0.0), (0.0, 0.0)].map(Point::from));
         // Corners with a number no anchor has are found from the outline.
-        assert_eq!(Coons::top_object_corners(&outline(), Some([999, 3, 2, 1])), Some([0, 2, 3, 4]));
+        assert_eq!(Coons::top_object_corners(&outline(), Some([999, 3, 2, 1]), None), Some([0, 2, 3, 4]));
     }
 
     /// The four box corners run counterclockwise, but the crossings give the outline positive signed area.
@@ -238,7 +245,7 @@ mod tests {
         let mut corners = None;
         let at = Coons::from_top_object(&path, corners).unwrap().corners();
         assert_eq!(at, [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(Point::from));
-        assert_eq!(Coons::top_object_corners(&path, None), None);
+        assert_eq!(Coons::top_object_corners(&path, None, None), None);
         move_by(&mut path, &mut corners, 0, Vec2::new(0.0, 0.01));
         let moved = Coons::from_top_object(&path, corners).unwrap().corners();
         for (a, b) in at.iter().zip(moved) {
@@ -265,13 +272,13 @@ mod tests {
     #[test]
     fn removed_anchors_keep_the_other_corners() {
         let (mut path, mut corners) = (outline(), None);
-        assert!(remove_outline_anchors(&mut path, &mut corners, &BTreeSet::from([1])));
+        assert!(remove_outline_anchors(&mut path, &mut corners, None, &BTreeSet::from([1])));
         assert_eq!((path.anchor_count(), corners), (4, Some([0, 1, 2, 3])));
         assert!(path.is_closed());
-        assert!(remove_outline_anchors(&mut path, &mut corners, &BTreeSet::from([2])));
+        assert!(remove_outline_anchors(&mut path, &mut corners, None, &BTreeSet::from([2])));
         assert_eq!((path.anchor_count(), corners), (3, None));
         let triangle = path.clone();
-        assert!(!remove_outline_anchors(&mut path, &mut corners, &BTreeSet::from([0])));
+        assert!(!remove_outline_anchors(&mut path, &mut corners, None, &BTreeSet::from([0])));
         assert_eq!(path, triangle);
         // The box loses so much area that a curve between two anchors is the largest subpath.
         let mut arc = SubPath::new(vec![Anchor::corner(Point::new(0.0, 0.0)), Anchor::corner(Point::new(100.0, 0.0))], true);
@@ -279,11 +286,11 @@ mod tests {
         let mut two = PathData::new(vec![closed(&[(0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (100.0, 50.0), (0.0, 50.0)]), arc]);
         assert_eq!(top_object_subpath(&two), Some(0));
         let before = two.clone();
-        assert!(!remove_outline_anchors(&mut two, &mut None, &BTreeSet::from([3, 4])));
+        assert!(!remove_outline_anchors(&mut two, &mut None, None, &BTreeSet::from([3, 4])));
         assert_eq!(two, before);
         // A smaller subpath goes once one anchor is left of it, and the outline keeps its corners.
         let mut two = PathData::new(vec![closed(&[(5.0, 5.0), (9.0, 5.0), (9.0, 9.0)]), outline().subpaths[0].clone()]);
-        assert!(remove_outline_anchors(&mut two, &mut corners, &BTreeSet::from([0, 2, 4])));
+        assert!(remove_outline_anchors(&mut two, &mut corners, None, &BTreeSet::from([0, 2, 4])));
         assert_eq!((two.subpaths.len(), two.anchor_count(), corners), (1, 4, Some([0, 1, 2, 3])));
     }
 
@@ -332,6 +339,50 @@ mod tests {
                         if !closed && i == 2 {
                             assert_eq!(moved.h_out, a.h_out);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The patch of a turned, mirrored or sheared top object is its patch before, transformed: the
+    /// content goes with it (#16208). The outlines have their corners on anchors, inside curves and
+    /// sides, two on one anchor, and on the closing segment of an open path.
+    #[test]
+    fn a_turned_outline_takes_its_patch_along() {
+        let open = |pts: &[(f64, f64)]| SubPath { closed: false, ..closed(pts) };
+        let outlines = [
+            ("slanted box", closed(&[(10.0, 0.0), (90.0, 20.0), (120.0, 80.0), (0.0, 60.0)])),
+            ("octagon", closed(&[(30.0, 0.0), (70.0, 0.0), (100.0, 30.0), (100.0, 70.0), (70.0, 100.0), (30.0, 100.0), (0.0, 70.0), (0.0, 30.0)])),
+            ("oval", craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 160.0, 70.0)).subpaths[0].clone()),
+            ("triangle", closed(&[(50.0, 0.0), (100.0, 80.0), (0.0, 80.0)])),
+            ("pennant", closed(&[(0.0, 0.0), (300.0, 20.0), (0.0, 40.0)])),
+            ("open", open(&[(50.0, 0.0), (100.0, 60.0), (0.0, 60.0)])),
+        ];
+        let turns = [
+            ("mirrored", Affine::FLIP_X),
+            ("rotated 90", Affine::rotate(std::f64::consts::FRAC_PI_2)),
+            ("rotated 180", Affine::rotate(std::f64::consts::PI)),
+            ("rotated and halved", Affine::scale(0.5) * Affine::rotate(0.5)),
+            ("sheared", Affine::skew(0.7, 0.0)),
+        ];
+        let places = || (0..=8).flat_map(|v| (0..=8).map(move |u| (f64::from(u) / 8.0, f64::from(v) / 8.0)));
+        for (shape, sp) in outlines {
+            for (turn, a) in turns {
+                let EnvelopeKind::TopObject { mut path, corners, axes: Some(mut axes) } = EnvelopeKind::top_object(PathData::single(sp.clone()))
+                else {
+                    panic!("a new top object has corner axes")
+                };
+                let before = Coons::from_top_object(&path, None).unwrap();
+                let stretch = Affine::scale_non_uniform(2.0, 0.7);
+                let back = a.inverse() * stretch * a;
+                for (step, to) in [(a, a), (a, a * a), (a.inverse(), a), (stretch, stretch * a), (a.inverse(), back)] {
+                    axes = axes.turned(step);
+                    path.transform(step);
+                    let after = Coons::from_top_object_in(&path, corners, axes.frame()).unwrap();
+                    for (u, v) in places() {
+                        let off = after.eval(u, v).distance(to * before.eval(u, v));
+                        assert!(off < 1e-6, "{shape}, {turn}: ({u}, {v}) is {off} pt off");
                     }
                 }
             }

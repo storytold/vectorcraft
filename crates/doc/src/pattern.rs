@@ -7672,7 +7672,7 @@ mod tests {
             };
             art_size(&Node::new(NodeId(3), kind))
         };
-        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None }), 1 + 7 + plain);
+        assert_eq!(envelope(EnvelopeKind::TopObject { path: line(7), corners: None, axes: None }), 1 + 7 + plain);
         assert_eq!(envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 1 + 4 + plain);
     }
 
