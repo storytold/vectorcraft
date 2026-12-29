@@ -73,10 +73,7 @@ impl GuideSettings<'_> {
         let Some(value) = doc.unknown.get(KEY) else {
             return Ok(GuideSettings { sequence: Cow::Borrowed(""), baseline: default_baseline(), metrics: FontMetrics::default() });
         };
-        let object = value.as_object().ok_or("Specify a font settings object.")?;
-        if object.get("features").is_some_and(|features| features.as_object().is_none()) {
-            return Err("Specify a font features object.".into());
-        }
+        crate::font_export::check_saved_objects(value)?;
         let saved = <Saved as serde::Deserialize>::deserialize(value).map_err(|error| error.to_string())?;
         Ok(GuideSettings { sequence: Cow::Owned(saved.sequence), baseline: saved.baseline, metrics: saved.features.font_metrics })
     }
