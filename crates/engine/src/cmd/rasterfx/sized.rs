@@ -13,8 +13,7 @@ use craft_geom::Affine;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::{dynamic_art, scales_art_strokes};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, Symbol};
-use vectorcraft_render::effects;
+use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
 
 use super::super::brushsym::{art_symbols, placed_symbols};
 use super::report::FlattenReport;
@@ -34,21 +33,20 @@ thread_local! {
 
 /// [`MAX_SIZED_OBJECTS`] and [`MAX_SIZED_ANCHORS`].
 #[cfg(not(test))]
-pub(super) fn room() -> (usize, usize) {
+fn room() -> (usize, usize) {
     (MAX_SIZED_OBJECTS, MAX_SIZED_ANCHORS)
 }
 
 /// [`ROOM`].
 #[cfg(test)]
-pub(super) fn room() -> (usize, usize) {
+fn room() -> (usize, usize) {
     ROOM.get()
 }
 
 /// `doc` with the instances of the symbols whose art has effects that become images for `report`, in
 /// that art or in the art of the symbols it places, as instances of art at their size. `None` when
-/// there are none. Instances in live objects and in groups that [`measures_members`], and the inline graphics
-/// of type, stay as they are. `room` is how many more objects and anchors the art made may hold ([`room`]).
-pub(super) fn sized_symbols(doc: &Document, room: &mut (usize, usize), report: &mut FlattenReport) -> Option<Document> {
+/// there are none. Instances in live objects, and the inline graphics of type, stay as they are.
+pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let imaged = symbols_with(doc, &|n| needs_shown(n, report.which));
     if imaged.is_empty() {
         return None;
@@ -56,17 +54,16 @@ pub(super) fn sized_symbols(doc: &Document, room: &mut (usize, usize), report: &
     let anchored = symbols_with(doc, &holds_anchored_paint);
     let holds_guides = symbols_with(doc, &|n| shows_guides(doc, n));
     let rescaled = rescaled_with_guides(doc, &holds_guides);
-    let (left, anchors_left) = *room;
+    let (left, anchors_left) = room();
     // Type can still show a deleted symbol inline, which draws nothing: no new symbol takes its name.
     let placed = placed_symbols(doc, vec![]);
     let mut names: HashSet<String> = placed.iter().cloned().collect();
     names.extend(doc.symbols.iter().map(|s| s.name.clone()));
     let mut sizing = Sizing {
         out: doc.clone(),
+        imaged,
         anchored,
         rescaled,
-        measured: measured_symbols(doc, &imaged),
-        imaged,
         keeps_sliced: false,
         names,
         clips: report.clips,
@@ -98,11 +95,7 @@ pub(super) fn sized_symbols(doc: &Document, room: &mut (usize, usize), report: &
     // instances of symbols with 9-slice guides, which apply at the size that they are drawn at.
     let drawn = placed_symbols(&sizing.out, vec![]);
     let mut definitions = vec![];
-    let goes_through = |sizing: &Sizing, name: &str| (drawn.contains(name) || in_placed_document(name)) && !sizing.measured.contains(name);
-    for (i, s) in doc.symbols.iter().enumerate() {
-        if !goes_through(&sizing, &s.name) {
-            continue;
-        }
+    for (i, s) in doc.symbols.iter().enumerate().filter(|(_, s)| drawn.contains(&s.name) || in_placed_document(&s.name)) {
         sizing.within.push(s.name.clone());
         // An instance that there was no room for scales the art as well.
         sizing.keeps_sliced = sizing.rescaled.contains(&s.name) || (sizing.cut && holds_guides.contains(&s.name));
@@ -118,13 +111,8 @@ pub(super) fn sized_symbols(doc: &Document, room: &mut (usize, usize), report: &
     let undrawn = sizing.undrawn(placed);
     sizing.out.symbols.retain(|s| !undrawn.contains(&s.name));
     report.unsized_symbols |= sizing.cut;
-    *room = (sizing.left, sizing.anchors_left);
-    for ((symbol, ..), name) in &sizing.made {
-        if let Some(name) = name {
-            let source = report.sized_from.get(symbol).unwrap_or(symbol).clone();
-            report.sized_from.insert(name.clone(), source);
-        }
-    }
+    let names = sizing.made.iter().filter_map(|((symbol, ..), name)| Some((name.clone()?, symbol.clone())));
+    report.sized_from.extend(names);
     // What only opacity masks show stays so at another size.
     let of_masks = sizing.made.iter().filter(|((symbol, ..), _)| report.mask_definitions.contains(symbol));
     let of_masks: Vec<String> = of_masks.filter_map(|(_, name)| name.clone()).collect();
@@ -144,11 +132,11 @@ fn shows_guides(doc: &Document, n: &Node) -> bool {
 /// Those of `holds_guides`, the symbols of `doc` whose art shows 9-slice guides at any depth, that are
 /// drawn at another scale than their art's by something other than an instance that gets art at its
 /// size: an inline graphic, a blend, a repeat, an envelope, a graphic on a 3D object, a graph design, a
-/// brush, a graphic style, a group that [`measures_members`] or an instance that [`keeps_symbol`]. The guides apply at the size that gives.
+/// brush, a graphic style or an instance that [`keeps_symbol`]. The guides apply at the size that gives.
 fn rescaled_with_guides(doc: &Document, holds_guides: &HashSet<String>) -> HashSet<String> {
     /// The symbols that something in `n` other than the instances [`Sizing::node`] goes through draws.
     fn drawn_otherwise(n: &Node, names: &mut Vec<String>) {
-        if (!is_container(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. })) || measures_members(n) {
+        if !is_container(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return art_symbols(n, names);
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
@@ -156,7 +144,7 @@ fn rescaled_with_guides(doc: &Document, holds_guides: &HashSet<String>) -> HashS
         {
             names.push(symbol.clone());
         }
-        names.extend(effects::graphic_symbols(n));
+        names.extend(vectorcraft_render::effects::graphic_symbols(n));
         if let Some(m) = &n.extras().mask {
             drawn_otherwise(&m.art, names);
         }
@@ -178,52 +166,9 @@ fn rescaled_with_guides(doc: &Document, holds_guides: &HashSet<String>) -> HashS
 }
 
 /// Whether instance `n` draws its symbol's own art at any size: its fill or stroke passes effects to the
-/// art, which baking places, an effect of its own [`measures`] the art, or a placed document holds it.
+/// art, which baking places, or a placed document holds it.
 fn keeps_symbol(n: &Node) -> bool {
-    measures(n) || n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().mounted_source_xf.is_some()
-}
-
-/// Whether `n` has an effect, its own or a fill's or stroke's, that takes the box of its art: a Warp, Convert
-/// to Shape or Transform, for example. An instance counts in that box as the square of its symbol placed by
-/// its transform, and one that is only moved into place would count as a square of another size.
-fn measures(n: &Node) -> bool {
-    let measures = |e: &Effect| e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id);
-    n.appearance.effects.iter().any(measures) || n.appearance.items.iter().any(|i| i.effects().iter().any(measures))
-}
-
-/// Whether `n` is a group or layer that [`measures`] the instances in it, which stay as they are.
-fn measures_members(n: &Node) -> bool {
-    is_container(n) && measures(n)
-}
-
-/// The symbols of `doc` whose art an instance that [`measures`] it draws, at any depth, and holds instances
-/// of `imaged` symbols, which stay as they are in it.
-fn measured_symbols(doc: &Document, imaged: &HashSet<String>) -> HashSet<String> {
-    let mut names = vec![];
-    let patterns = doc.patterns.iter().flat_map(|p| &p.art);
-    for n in doc.layers.iter().chain(patterns).chain(doc.symbols.iter().map(|s| &s.art)) {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && measures(n)
-            {
-                names.push(symbol.clone());
-            }
-        });
-    }
-    let (mut seen, mut found) = (HashSet::new(), HashSet::new());
-    while let Some(name) = names.pop() {
-        if let Some(s) = doc.symbols.iter().find(|s| s.name == name)
-            && seen.insert(name)
-        {
-            let mut held = vec![];
-            art_symbols(&s.art, &mut held);
-            if held.iter().any(|name| imaged.contains(name)) {
-                found.insert(s.name.clone());
-            }
-            names.append(&mut held);
-        }
-    }
-    found
+    n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().mounted_source_xf.is_some()
 }
 
 /// The anchors of the paths in `n`, those in its opacity masks included, and the points of its meshes.
@@ -308,8 +253,6 @@ struct Sizing {
     anchored: HashSet<String>,
     /// The symbols that [`rescaled_with_guides`] finds.
     rescaled: HashSet<String>,
-    /// The symbols that [`measured_symbols`] finds. Their own art stays as it is.
-    measured: HashSet<String>,
     /// Whether the art being looked through is drawn at another scale, so that instances of symbols with
     /// 9-slice guides in it stay as they are.
     keeps_sliced: bool,
@@ -354,11 +297,9 @@ impl Sizing {
     }
 
     /// `n` with the instances it is or holds, in its opacity mask too, at their size. `None` when
-    /// nothing changes. Hidden objects, template layers and disabled masks are not drawn, and what is in a
-    /// group that [`measures_members`] stays as it is.
+    /// nothing changes. Hidden objects, template layers and disabled masks are not drawn.
     fn node(&mut self, n: &Node) -> Option<Node> {
-        let hidden = !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. });
-        if hidden || measures_members(n) || vectorcraft_doc::cancel::is_cancelled() {
+        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) || vectorcraft_doc::cancel::is_cancelled() {
             return None;
         }
         let mut out = self.instance(n);
@@ -380,9 +321,9 @@ impl Sizing {
     /// Instance `n` as an instance of art at its size, with its changes to a dynamic symbol. The
     /// instance keeps its stain, which print plates mix ink by ink. `None` for other objects, for an
     /// instance that already draws the art at its own size, for one whose fill or stroke passes effects
-    /// to the art, which baking places, or that has an effect that [`measures`] it, and for one with 9-slice
-    /// guides in art drawn at another scale ([`Self::keeps_sliced`]). An instance at its own size of a
-    /// symbol that is also drawn at another scale, or [`Self::measured`], gets art of its own, with the instances in it at their size.
+    /// to the art, which baking places, and for one with 9-slice guides in art drawn at another scale
+    /// ([`Self::keeps_sliced`]). An instance at its own size of a symbol that is also drawn at another
+    /// scale gets art of its own, with the instances in it at their size.
     fn instance(&mut self, n: &Node) -> Option<Node> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         if !self.imaged.contains(symbol) || self.within.contains(symbol) || keeps_symbol(n) {
@@ -392,7 +333,7 @@ impl Sizing {
         let changes = !e.symbol_overrides.is_empty() || scales_art_strokes(n);
         let [a, b, c, d, x, y] = xf.as_coeffs();
         let sliced = self.out.symbol_nine_slice(symbol).is_some();
-        let own_art = !self.keeps_sliced && (self.rescaled.contains(symbol) || self.measured.contains(symbol));
+        let own_art = !self.keeps_sliced && self.rescaled.contains(symbol);
         if (sliced && self.keeps_sliced) || (!changes && !sliced && !own_art && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]) {
             return None;
         }

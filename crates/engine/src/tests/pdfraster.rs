@@ -476,39 +476,6 @@ fn letters_after_an_inline_symbol_with_a_turned_instance_keep_their_place() {
     assert!(diff < blank / 5.0, "{:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
 }
 
-/// An effect that takes the box of its art, here Convert to Shape, covers the same area as on the canvas
-/// around a group that holds an instance, and around an instance whose symbol shows another one.
-#[test]
-fn effects_that_measure_instances_take_the_box_of_the_canvas() {
-    let ellipse = || effect("convertToShape.ellipse", json!({}));
-    let mark = || marked(Effect { params: json!({"radius": 0.5}), ..blur() });
-    let placed = Affine::translate((90.0, 90.0)) * Affine::rotate(0.4) * Affine::scale(4.0);
-
-    let mut group = mark();
-    let (large, square) = (instance(&mut group, "Mark", placed), rect(&mut group, Rect::new(120.0, 120.0, 150.0, 150.0), Color::BLACK));
-    let g = Node::group(group.alloc_id(), vec![Arc::new(large), Arc::new(square)]);
-    add(&mut group, with(g, ellipse()));
-
-    let mut nested = mark();
-    let (inner, square) = (instance(&mut nested, "Mark", Affine::scale(2.0)), rect(&mut nested, Rect::new(5.0, 5.0, 25.0, 25.0), Color::BLACK));
-    let art = Node::group(nested.alloc_id(), vec![Arc::new(inner), Arc::new(square)]);
-    nested.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
-    let outer = instance(&mut nested, "Outer", placed * Affine::scale(0.5));
-    add(&mut nested, with(outer, ellipse()));
-
-    for (what, mut d) in [("a group", group), ("an instance", nested)] {
-        // The same symbols at another size, which get art of their own.
-        let beside = instance(&mut d, "Mark", Affine::translate((20.0, 20.0)) * Affine::scale(1.5));
-        add(&mut d, beside);
-        let canvas = render(&d);
-        let blank = mean_diff(&canvas, &render(&Document::new(200.0, 200.0)));
-        assert!(blank > 0.05, "{what}: the canvas draws it, {blank}");
-        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
-        let diff = mean_diff(&canvas, &render(&vectorcraft_pdf::import(&r.bytes).unwrap()));
-        assert!(diff < blank / 10.0, "{what}: {:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
-    }
-}
-
 /// The PDF warns of an image at a lower resolution in the art of a symbol that is drawn at another size,
 /// when a later effect moves that image too.
 #[test]

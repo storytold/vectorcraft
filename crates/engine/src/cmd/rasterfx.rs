@@ -2483,8 +2483,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let shown = symbol_roots_shown(&scoped);
-    let mut room = sized::room();
-    let sized = sized::sized_symbols(&shown, &mut room, report);
+    let sized = sized::sized_symbols(&shown, report);
     let doc = sized.as_ref().unwrap_or(&shown);
     // Rasterize images that Transform effects after them move, before those effects are baked.
     report.staging = true;
@@ -2495,9 +2494,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document(doc);
-    // The instances that such an effect measured had to stay as they were until now.
-    let resized = baked.as_ref().and_then(|doc| sized::sized_symbols(doc, &mut room, report));
-    let src = resized.as_ref().or(baked.as_ref()).unwrap_or(doc);
+    let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
     // inline keeps its layout. The art of placed files is mounted by now, and only sizing and staging,
