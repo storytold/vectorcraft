@@ -944,7 +944,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
     if at.is_some() == lasso.is_some() {
         return Err(bad(C, "give either at (a click) or area (a path drawn around the overlaps)"));
     }
-    let order = match super::text_param(p, "order", C)?.unwrap_or("toggle") {
+    let order = match super::recorded_text(p, "order", C)?.unwrap_or("toggle") {
         "toggle" => Order::Toggle,
         "front" => Order::Front,
         "forward" => Order::Forward,

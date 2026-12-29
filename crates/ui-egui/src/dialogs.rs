@@ -36,6 +36,7 @@ pub(crate) mod action_step;
 pub use vectorcraft_ui_dialogs::action_stop;
 pub use vectorcraft_ui_dialogs::action_studio_limit;
 pub(crate) use vectorcraft_ui_dialogs::actions;
+pub(crate) mod added_fonts;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;

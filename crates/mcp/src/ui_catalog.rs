@@ -159,7 +159,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens the Compare Fonts dialog for the selected text object. {fonts, id?} starts a comparison with 2 to 6 {font, style?} entries and shows copies beside the text on the canvas until one is clicked or the comparison is canceled. If id is omitted, the comparison uses the selected text object. Passing id alone is an error. See text.compareFonts and text.keepFont.",
     ),
-    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
+    (
+        "type.addSessionFonts",
+        "Add Font Files…",
+        "",
+        "{} choose document font files (TTF, OTF, TTC or OTC) in the web app. They are kept in this browser for the next visit and are not sent anywhere; the status line says when the browser could not keep one, which then lasts until the page reloads",
+    ),
+    (
+        "type.addedFonts",
+        "Added Fonts…",
+        "",
+        "{remove?: string} open the list of the font files the browser keeps from Type → Add Font Files and return null. With `remove`, a font's `id` or `all`, start removal without the dialog and return `{background: true, status}`. The status line reports success or failure. In the web app's `addedFonts` dialog, `selected` is a font's `id` or null. Read-only fields are `fonts` (`[{id, name, size}]`), `state` (`reading`, `ready` or `failed`), and `error`. Use Remove for the selected font or Remove All. A removed font stays in use until the page reloads",
+    ),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
