@@ -344,6 +344,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "type.addSessionFonts" => io::add_session_fonts(app),
+        crate::dialogs::added_fonts::COMMAND => crate::dialogs::added_fonts::run(app, p),
         _ => return None,
     };
     Some(r)

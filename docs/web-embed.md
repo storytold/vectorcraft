@@ -114,13 +114,25 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   field the contract requires (`bytes`, a whole `page` from 1, three `insertion` numbers, a
   positive `width` and `height`), or carrying a `file` (even beside `bytes`), isn't heard.
 
-## Add document fonts for this session
+## Add document fonts
 
 The Type menu's Add Font Files command opens the browser's file picker for
 TTF, OTF, TTC and OTC files. The chosen fonts become available to document text
-and font menus until the page reloads.
+and font menus.
 
-A script running in the app's page can also register bytes it already has:
+The app keeps the chosen files in the browser, in the IndexedDB database
+`vectorcraft-fonts` of the site that serves the app, and loads them at the next
+visit after the first frame. It does not send them anywhere. The tabs of the
+site share them. Type > Added Fonts lists them, with Remove and Remove All; a
+removed font stays in use until the page reloads. If the browser refuses the
+storage (it is full or turned off, or an `<iframe>` on another site may not use
+it), the font works until the page reloads and the status line says that it was
+not kept. A browser can delete a site's storage when the disk is nearly full,
+and a private window deletes it when the window closes.
+
+A script running in the app's page can also register bytes it already has. These
+fonts last until the page reloads and are not kept in the browser, so the page
+adds them again after each load:
 
 ```js
 const result = vectorcraft.addFont("MyFamily-Regular.ttf", fontBytes);
