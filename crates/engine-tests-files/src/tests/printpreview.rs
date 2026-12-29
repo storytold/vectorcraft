@@ -1813,6 +1813,12 @@ fn a_moved_image_of_one_stroke_leaves_the_brush_of_a_plain_one_alone() {
     let [live, ..] = print_jobs();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    // A new document has Discard White Overprint on, which would draw the image in both brushes.
+    s.edit("Keep white overprints", |d, _| {
+        d.setup.discard_white_overprint = false;
+        Ok(())
+    })
+    .unwrap();
     paper_white_brushes(&mut s);
     for (brush, rasterized, notes) in [("Overprints", false, 0), ("Overprints", true, 1), ("Knocks Out", false, 1)] {
         let id = brushed_rectangle(&mut s, brush);
