@@ -7675,24 +7675,33 @@ fn inlines_place_images(doc: Option<&Document>, n: &Node) -> bool {
 
 /// Where the effects of `n`, a path or compound path in an image that its own Transform effects place
 /// ([`crate::staged`]), split when a Rasterize effect makes that image of art of several objects, such as
-/// the copies of a path with a fill and a stroke: the index after its last effect that is no raster
-/// effect. The effects before it make the art ([`has_transform_art`]), and the raster effects from it on
-/// paint around that art. With Transform Patterns or Scale Strokes & Effects on, Rasterize makes one
-/// image of all the copies and this returns `None`.
+/// the copies of a path with a fill and a stroke. The split follows the last visible non-raster
+/// effect, skipping Transform effects that leave the art in place without copies. The effects before
+/// the split make the art ([`has_transform_art`]), and the raster effects after it paint around that
+/// art. With Transform Patterns or Scale Strokes & Effects on, Rasterize makes one image of all the
+/// copies and this returns `None`.
 ///
 /// Returns `None` also for a path drawn as one path, a path whose preceding effects place another
 /// image, or a path with a fill or stroke whose raster effects its copies carry or whose image is
-/// placed. A later Rasterize effect is required, and the list can have at most [`MAX_RASTERIZE`] of them.
+/// placed. The split requires a visible Rasterize effect after it. If the list has more than
+/// [`MAX_RASTERIZE`] visible Rasterize effects, they must all follow the split so the same effects
+/// survive the limit.
 pub(crate) fn copies_in_image_end(n: &Node) -> Option<usize> {
     // Checked first: this runs for every object drawn.
     if n.extras().image_marks.as_ref().is_none_or(|marks| marks.images <= marks.symbol_images) {
         return None;
     }
     let effects = &n.appearance.effects;
-    let end = effects.iter().rposition(|e| e.visible && !crate::is_raster(&e.id))? + 1;
+    let shapes_art = |e: &Effect| {
+        e.visible
+            && !crate::is_raster(&e.id)
+            && (e.id != "distort.transform" || crate::raster::transform_image_places(&merged_params(&e.id, &e.params), n.id.0).is_some())
+    };
+    let end = effects.iter().rposition(shapes_art)? + 1;
     let rasterizes = |e: &Effect| e.visible && e.id == crate::RASTERIZE;
+    let (before, after) = effects.split_at(end);
     // Past the limit, an earlier Rasterize effect is left out for the later ones in the same list.
-    if !effects.iter().skip(end).any(rasterizes) || effects.iter().filter(|e| rasterizes(e)).count() > MAX_RASTERIZE {
+    if !after.iter().any(rasterizes) || (before.iter().any(rasterizes) && effects.iter().filter(|e| rasterizes(e)).count() > MAX_RASTERIZE) {
         return None;
     }
     let copied = (has_gradient_copies(n) || has_layered_copies(n)) && !has_transform_options(n);
@@ -7729,8 +7738,8 @@ pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
         (piece.name, piece.visible) = (None, true);
         // The effects of the object are still to be applied: its fills find their subpaths after them.
         piece.appearance.items.clone_from(&n.appearance.items);
-        // A Transform effect with Transform Objects off can still scale the strokes and move the
-        // patterns of the art.
+        // Later Transform effects that leave geometry in place still belong on the member, where
+        // they can scale its strokes or move its patterns if those options are on.
         piece.appearance.effects = effects.iter().take(end).chain(&on_the_art).cloned().collect();
         piece.extras_mut().image_marks = Some(Box::new(marks.clone()));
         crate::raster::blend_image(piece, blend);

@@ -1620,10 +1620,24 @@ fn the_last_image_that_fits_holds_copies_that_are_objects_of_their_own() {
         // Both images fit here, so the first one is placed in the last.
         let turn = transform(json!({"rotate": 30}));
         let few = transform(json!({"moveH": 60, "copies": 2}));
-        n.appearance.effects = vec![rasterize(), few, rasterize(), turn];
+        n.appearance.effects = vec![rasterize(), few, rasterize(), turn.clone()];
         let stage = crate::staged(&n, &[3]);
         assert_eq!((crate::raster::placed_image_end(&stage), crate::reshape::copies_in_image_end(&stage)), (Some(2), None));
         assert!(crate::PlacedImage::of(&n).is_some());
+
+        let idle = transform(json!({"objects": false, "patterns": false, "strokes": false}));
+        n.appearance.effects = vec![copies("moveH"), rasterize(), idle, turn.clone()];
+        let stage = crate::staged(&n, &crate::rasterize_stage(&n).expect("the rotation places the image"));
+        let group = crate::placed_image_group(&stage).expect("the image groups the copies");
+        assert_eq!(ids(&group), [crate::RASTERIZE]);
+        let [member] = &group.children().unwrap()[..] else { panic!("one member") };
+        assert!(crate::reshape::has_transform_copies(member));
+
+        n.appearance.effects = vec![copies("moveH")];
+        n.appearance.effects.extend(vec![rasterize(); vectorcraft_doc::appearance::MAX_RASTERIZE + 1]);
+        n.appearance.effects.push(turn);
+        let stage = crate::staged(&n, &crate::rasterize_stage(&n).expect("the rotation places the image"));
+        assert!(crate::placed_image_group(&stage).is_some());
     }
 }
 
