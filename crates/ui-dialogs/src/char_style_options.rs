@@ -1044,8 +1044,9 @@ fn color_rows(opening: &Opening) -> Vec<PropertyRow> {
 }
 
 fn opentype_rows() -> Vec<PropertyRow> {
-    let figures: Vec<(&'static str, &'static str)> = FIGURE_VALUES.into_iter().zip(crate::panels::opentype::FIGURES).collect();
-    let positions: Vec<(&'static str, &'static str)> = POSITION_VALUES.into_iter().zip(crate::panels::opentype::POSITIONS).collect();
+    let named = |(value, name): (&'static str, &'static str)| (value, tl!(name));
+    let figures: Vec<(&'static str, &'static str)> = FIGURE_VALUES.into_iter().zip(crate::panels::opentype::FIGURES).map(named).collect();
+    let positions: Vec<(&'static str, &'static str)> = POSITION_VALUES.into_iter().zip(crate::panels::opentype::POSITIONS).map(named).collect();
     let captions = [
         tl!("Standard Ligatures"),
         tl!("Contextual Alternates"),

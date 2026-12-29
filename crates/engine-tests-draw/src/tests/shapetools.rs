@@ -994,6 +994,165 @@ fn action_studio_links_a_batch_by_what_a_removal_leaves_selected() {
     }
 }
 
+/// A batch follows the objects that `select.remove` leaves when it opens a group, and a Blob Brush step that merges
+/// only with the selection links to the stroke when the stroke alone is left.
+#[test]
+fn action_studio_links_a_batch_by_what_an_opened_group_leaves_selected() {
+    #[derive(Clone, Copy)]
+    enum Pick {
+        Stroke,
+        /// In the stroke's group.
+        Sibling,
+        Group,
+        /// In the other group, with the seed.
+        Third,
+        OtherGroup,
+        Seed,
+    }
+    use Pick::{Group, OtherGroup, Seed, Sibling, Stroke, Third};
+    type Picks<'a> = &'a [(&'a str, &'a [Pick])];
+    let cases: &[(Picks<'_>, bool, bool)] = &[
+        // The steps that pick, whether a move after them links, and whether a merge does.
+        (&[("select.set", &[Group]), ("select.remove", &[Sibling]), ("select.remove", &[Group])], true, true),
+        (&[("select.set", &[Group]), ("select.remove", &[Sibling, Group])], true, true),
+        (&[("select.set", &[Group]), ("select.remove", &[Stroke]), ("select.remove", &[Group])], false, false),
+        (&[("select.set", &[Group, Seed]), ("select.remove", &[Sibling]), ("select.toggle", &[Stroke])], false, false),
+        (&[("select.set", &[Stroke, Seed]), ("select.remove", &[Seed])], true, true),
+        (&[("select.set", &[Stroke, Seed]), ("select.toggle", &[Seed])], true, true),
+        (&[("select.set", &[Stroke, Seed, Sibling]), ("select.remove", &[Seed])], true, false),
+        // The third object stays selected when the seed's group opens.
+        (&[("select.set", &[Stroke, OtherGroup]), ("select.remove", &[Seed]), ("select.remove", &[OtherGroup])], true, false),
+        (&[("select.set", &[Stroke, OtherGroup, Seed]), ("select.remove", &[Seed]), ("select.remove", &[OtherGroup])], true, false),
+        // The sibling's copy, made in the same group, stays selected with the stroke.
+        (&[("object.move", &[Sibling]), ("select.set", &[Group]), ("select.remove", &[Sibling])], true, false),
+        // A copy may be selected in place of the objects picked before it.
+        (&[("select.set", &[Stroke, Seed]), ("object.move", &[Seed]), ("select.add", &[Stroke]), ("select.remove", &[Seed])], true, false),
+        (&[("select.all", &[]), ("select.remove", &[Third]), ("select.add", &[Stroke])], true, false),
+    ];
+    for &(picks, moves, merges) in cases {
+        for (step, linked) in [
+            (json!({"command": "object.move", "params": {"dx": 40, "dy": 60}}), moves),
+            (json!({"command": "path.blob", "params": {"points": [[120, 500], [220, 510]], "size": 10, "mergeOnlySelection": true}}), merges),
+        ] {
+            let (mut s, seed) = seeded(true);
+            s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+            let [sibling, third] = [300.0, 400.0].map(|y| {
+                stroke_with(&mut s, "blobBrush", false, y);
+                newest(&s)
+            });
+            assert_ne!(sibling, third);
+            s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+            stroke_with(&mut s, "blobBrush", false, 100.0);
+            let stroke = newest(&s);
+            s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+            let [group, other_group] = [[stroke.0, sibling.0], [seed.0, third.0]]
+                .map(|ids| s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+            s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+            let id = |pick: &Pick| match pick {
+                Stroke => stroke.0,
+                Sibling => sibling.0,
+                Group => group,
+                Third => third.0,
+                OtherGroup => other_group,
+                Seed => seed.0,
+            };
+            let mut steps: Vec<_> = picks
+                .iter()
+                .map(|&(command, picked)| {
+                    let ids: Vec<u64> = picked.iter().map(id).collect();
+                    let params = match command {
+                        "select.all" => json!({}),
+                        "object.move" => json!({"ids": ids, "dx": 0, "dy": 50, "copy": true}),
+                        _ => json!({"ids": ids}),
+                    };
+                    json!({"command": command, "params": params})
+                })
+                .collect();
+            steps.push(step);
+            s.execute("command.batch", &json!({"commands": steps})).unwrap();
+            let live = &s.doc().unwrap().action_studio;
+            assert_eq!(live.nodes.len(), 2, "{steps:?}");
+            let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+            assert_eq!(link, linked.then(|| live.nodes[0].id()), "group {group}, stroke {}: {steps:?}", stroke.0);
+        }
+    }
+}
+
+/// `select.remove` does not open a group with selected anchors, so a batch that then takes the group out leaves
+/// nothing of the stroke selected.
+#[test]
+fn action_studio_does_not_open_a_partly_selected_group() {
+    // Whether the anchors are selected before the batch, what a step adds as a whole after that, and the link.
+    let cases =
+        [(true, "none", false), (false, "none", false), (true, "group", true), (false, "group", true), (true, "outer", true), (false, "outer", true)];
+    for (picks_before, whole, linked) in cases {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 300.0);
+        let sibling = newest(&s);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [stroke.0, sibling.0]})).unwrap()["id"].as_u64().unwrap();
+        let outer = s.execute("object.group", &json!({"ids": [group]})).unwrap()["id"].as_u64().unwrap();
+        assert_ne!(outer, group);
+        let anchors = json!({"id": group, "anchors": [[0, 0]]});
+        let mut steps = Vec::new();
+        if picks_before {
+            s.execute("select.anchors", &anchors).unwrap();
+        } else {
+            steps.push(json!({"command": "select.anchors", "params": anchors}));
+        }
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        let added = if whole == "outer" { outer } else { group };
+        steps.push(json!({"command": "select.add", "params": {"ids": [added, seed.0], "whole": whole != "none"}}));
+        if whole == "outer" {
+            // The group in it stays selected.
+            steps.push(json!({"command": "select.toggle", "params": {"id": outer}}));
+        }
+        steps.extend([
+            json!({"command": "select.remove", "params": {"id": sibling.0}}),
+            json!({"command": "select.remove", "params": {"id": group}}),
+            json!({"command": "object.move", "params": {"dx": 40, "dy": 60}}),
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!((selection.contains(stroke), selection.contains(seed)), (linked, true), "{steps:?}");
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{steps:?}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "group {group}, stroke {}: {steps:?}", stroke.0);
+    }
+}
+
+/// Selecting anchors starts a new selection unless the step adds to it, so a step after it runs on the stroke only when
+/// its own anchors were picked or it stayed selected.
+#[test]
+fn action_studio_links_a_batch_by_the_anchors_it_selects() {
+    for (of_stroke, mode, linked) in [(false, None, false), (false, Some("add"), true), (true, None, true), (true, Some("set"), true)] {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        let picked = if of_stroke { stroke } else { seed };
+        let mut anchors = json!({"id": picked.0, "anchors": [[0, 0]]});
+        if let Some(mode) = mode {
+            anchors["mode"] = json!(mode);
+        }
+        let steps = json!([
+            {"command": "select.set", "params": {"ids": [stroke.0]}},
+            {"command": "select.anchors", "params": anchors},
+            {"command": "object.move", "params": {"dx": 40, "dy": 60}},
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{steps}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "{steps}");
+    }
+}
+
 /// A Blob Brush step that merges only with the selection does not link its batch to the stroke when a step before it
 /// picked the stroke with other objects: it may merge with one of those.
 #[test]

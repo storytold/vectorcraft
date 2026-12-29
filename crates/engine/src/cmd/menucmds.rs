@@ -1102,13 +1102,14 @@ fn rasterize_art_showing(
         vectorcraft_render::effects::Rasterize::whole_pixels(pixels)
     };
     let region = Rect::new(b.x0, b.y0, b.x0 + px(b.x0, b.x1) / scale, b.y0 + px(b.y0, b.y1) / scale);
-    // Create Clipping Mask: the image is clipped to the art's outline with its geometry effects
-    // applied, as on the canvas.
+    // Create Clipping Mask uses the art's outline with its geometry effects applied. The outline
+    // places letters on the grid of the image that draws them with Type anti-aliasing.
+    let pixels = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
     let clip = look
         .clipping_mask
         .then(|| {
             let outlines = nodes.iter().filter_map(|n| {
-                let (bp, rule) = vectorcraft_render::drawn_outline(doc, n)?;
+                let (bp, rule) = vectorcraft_render::drawn_outline_on_pixels(doc, n, pixels, anti_alias)?;
                 let mut p = Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default());
                 if let NodeKind::Path { rule: r, .. } = &mut p.kind {
                     *r = rule;
