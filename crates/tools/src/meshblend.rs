@@ -110,10 +110,12 @@ fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<Start> {
     let n = cx.doc.node(id)?;
     let tol = cx.tol(5.0);
     let opt = vectorcraft_doc::hit::HitOptions { outline: vectorcraft_doc::hit::object_outline(cx.doc, id, cx.hit_options()), ..cx.hit_options() };
-    let clips = vectorcraft_doc::hit::AncestorClips::new(cx.doc, id, cx.hit_options());
+    let clips = crate::builder::masks_around(cx.doc, id, cx.hit_options());
+    // Type in a mask inside the object clips by its letters, as type in a mask around it does.
+    let types: vectorcraft_doc::hit::TypeSource = (cx.doc, vectorcraft_effects::clip_outline);
     // The anchor of `n` nearest `p` and its distance, counted as `start_paths` counts them.
     let nearest = |n: &vectorcraft_doc::Node, transform: craft_geom::Affine| {
-        vectorcraft_doc::blend::placed_start_points(n, opt, transform, |a| (transform * a).distance(p) <= tol)
+        vectorcraft_doc::blend::placed_start_points(n, opt, Some(types), transform, |a| (transform * a).distance(p) <= tol)
             .into_iter()
             .map(|(i, a)| (i, transform * a))
             .filter(|(_, a)| clips.contains_inclusive(*a))
@@ -1109,6 +1111,20 @@ mod tests {
             assert!(anchor_at(&c, id, point).is_none(), "isolating the object ignores its outer layer Preview");
             c.outline = true;
             assert_eq!(anchor_at(&c, id, point), expected, "global outline also uses plain masks in isolation");
+        }
+    }
+
+    /// The Blend tool picks no anchor in the hole of a letter that clips the art, for the clip group and
+    /// for a path in it.
+    #[test]
+    fn blend_anchors_follow_the_letters_of_a_mask() {
+        let (d, group, art, [hole, ink]) = doc_masked_by_a_letter(craft_geom::shapes::line);
+        let (selection, paint) = (Selection::default(), paint());
+        let c = cx(&d, &selection, &paint);
+        let outline = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+        for id in [group, art] {
+            assert_eq!([hole, ink].map(|p| anchor_at(&c, id, p)), [None, Some(Start::Object(1))]);
+            assert_eq!(anchor_at(&outline, id, hole), Some(Start::Object(0)), "Outline view keeps the frame of the type");
         }
     }
 

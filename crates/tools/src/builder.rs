@@ -53,7 +53,9 @@ pub use live_paint::{
     LivePaintBucketTool, LivePaintSelectionTool,
 };
 use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
-pub use live_paint_masks::{live_paint_masks, made_face_shows, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches};
+pub use live_paint_masks::{
+    MasksKey, live_paint_masks, made_face_shows, masks_around, masks_key, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches,
+};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
     connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,

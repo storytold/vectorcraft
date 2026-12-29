@@ -898,6 +898,30 @@ pub(crate) mod testutil {
         (d, g, clip, art)
     }
 
+    /// A clip group whose clipping path is a large letter O, over a filled path. `art` makes that path
+    /// from a point in the middle of the letter's hole and one on its left stroke. Returns the document,
+    /// the group, the path and the two points.
+    pub fn doc_masked_by_a_letter(art: impl Fn(Point, Point) -> craft_geom::PathData) -> (Document, NodeId, NodeId, [Point; 2]) {
+        use craft_geom::Shape as _;
+        use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
+
+        let mut d = Document::new(500.0, 500.0);
+        let style = CharStyle { size: 200.0, ..Default::default() };
+        let letter = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 300.0), "O", style))));
+        let (outline, rule) = vectorcraft_effects::clip_outline(&letter).expect("the letter has an outline");
+        let r = outline.bounding_box();
+        let (hole, ink) = (r.center(), Point::new(r.x0 + 0.02 * r.width(), r.center().y));
+        let outline = craft_geom::PathData::from_bezpath(&outline);
+        assert_eq!([hole, ink].map(|p| crate::builder::path_contains(&outline, rule, p)), [false, true], "the letter is a ring in {r:?}");
+        let path = Node::path(d.alloc_id(), art(hole, ink), Appearance::default_art());
+        let id = path.id;
+        let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(letter), std::sync::Arc::new(path)]);
+        let group_id = group.id;
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        (d, group_id, id, [hole, ink])
+    }
+
     /// A document with the rectangle of [`doc_with_rect`] and a clip group whose clipping path,
     /// (400, 400)–(500, 500), has a live effect that moves the region it clips to 100 pt right
     /// (registered with [`vectorcraft_doc::hit::set_clip_region`]), over art at (420, 420)–(480, 480),

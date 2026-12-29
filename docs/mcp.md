@@ -9890,8 +9890,8 @@ other object, the command clears the selection.
 
 ## Shaper Groups
 
-By default, clipping masks hide art from `shaper.scribble` and `shaper.select`. A scribble can
-still reach a stroke that shows within `tolerance` across a mask edge. So can a `shaper.select`
+By default, clipping masks hide art from `shaper.scribble` and `shaper.select`. Type in a mask shows
+what its letters cover, not what is in their holes or between them. A scribble can still reach a stroke that shows within `tolerance` across a mask edge. So can a `shaper.select`
 click on an original shape's outline while its group or one of the group's faces is selected.
 Any other click without `source` needs a point that the masks show. With `source: true` the
 click reaches an outline that shows less than 6 points away, whatever `tolerance` is. Pass
@@ -31189,7 +31189,8 @@ keeps its own value for the others, so a call with `colorShift` alone leaves eac
 and ramp as they were. `starts` needs `id`: per key object of that blend, in order, it gives the anchor the blend
 starts from on that key, counted as `object.blend.make`'s `starts` counts them, and `null` keeps the key's own start.
 The `starts` value must be an array; a top-level `null` is an error. An open path start must be an endpoint;
-interior anchors are rejected. The Blend tool offers only endpoints on open paths and any anchor on closed paths.
+interior anchors are rejected. The Blend tool offers only endpoints on open paths and any anchor on closed paths, where clipping masks show them; type
+in a mask shows what its letters cover.
 More entries than the blend has keys, and an index past a key's last anchor, are errors. With the Blend tool, a click
 on an anchor of one of a blend's key objects and then on an anchor of another of its keys runs it with those two
 anchors; a click on a key's anchor and then on another object adds that object to the blend. `spacing` without
@@ -33029,7 +33030,8 @@ An Action replay checks the exact recorded opacity of edited objects and existin
 ### Smart Connectors
 
 Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Top, right, bottom,
-left, and center ports attach when the pointer comes close. The Control bar sets Straight, Curved, or Elbow routing
+left, and center ports attach when the pointer comes close, where the clipping masks around the shape show them.
+Type in a mask shows what its letters cover. The Control bar sets Straight, Curved, or Elbow routing
 and an optional arrowhead. A bound end follows its shape when it moves, scales, or rotates. Moving an end with
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight

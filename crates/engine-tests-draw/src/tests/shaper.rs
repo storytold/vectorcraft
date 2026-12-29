@@ -1186,6 +1186,27 @@ fn shaper_scribble_reaches_clipped_art_when_layer_preview_is_off() {
     assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
 }
 
+/// A scribble in the hole of a letter that clips the art reaches nothing, and one on the letter does.
+#[test]
+fn shaper_scribble_follows_the_letters_of_a_mask() {
+    use kurbo::Shape as _;
+
+    let mut s = session();
+    let art = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap()["id"].as_u64().unwrap());
+    let text = s.execute("text.create", &json!({"x": 100, "y": 300, "text": "O", "size": 200})).unwrap()["id"].as_u64().unwrap();
+    let letter = vectorcraft_render::effects::clip_outline(node(&s, NodeId(text))).unwrap().0.bounding_box();
+    mask_art(&mut s, &[art], text);
+    let around = |x: f64| {
+        let y = letter.center().y;
+        json!({"points": [[x - 1.0, y - 1.0], [x + 1.0, y + 1.0]], "ids": [art.0]})
+    };
+    let missed = s.execute("shaper.scribble", &around(letter.center().x)).unwrap();
+    assert_eq!(missed, json!({"id": null, "regions": 0, "strokes": 0}));
+    let reached = s.execute("shaper.scribble", &around(letter.x0 + 0.02 * letter.width())).unwrap();
+    assert_eq!(reached["regions"], json!(1), "{reached}");
+    assert_eq!(source_ids(&s, NodeId(reached["id"].as_u64().unwrap())), vec![art]);
+}
+
 /// The fill of an open path is reached where a mask shows it and hides the whole outline.
 #[test]
 fn shaper_scribble_erases_the_visible_fill_of_an_open_triangle() {

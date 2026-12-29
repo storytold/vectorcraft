@@ -2975,6 +2975,14 @@ impl PreparedClip {
         Self::of_region(clip, clip_region(clip).or_else(|| type_region(clip, outlines)))
     }
 
+    /// [`Self::by_type_outlines`] with the region and the document of `types`, or [`Self::new`] without.
+    pub(crate) fn with_types(clip: &Arc<Node>, outline: bool, types: Option<TypeSource>) -> Self {
+        match types {
+            Some((doc, outlines)) => Self::by_type_outlines(doc, clip, outline, outlines),
+            None => Self::new(clip, outline),
+        }
+    }
+
     /// The computed `region` of `clip` as one part, or without one its plain parts.
     fn of_region(clip: &Node, region: Option<Rc<Option<(BezPath, FillRule)>>>) -> Self {
         let parts = match region {
@@ -3478,6 +3486,10 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
 /// The region of a clipping path that holds type, with the type clipping by its glyph outlines, or
 /// `None` when nothing is left to clip by. Glyph outlines need the font engine, above this crate.
 pub type TypeRegion = fn(&Node) -> Option<(BezPath, FillRule)>;
+
+/// The document whose symbols give the inline graphics in clipping type their bounds, with what gives
+/// the region that the type clips to.
+pub type TypeSource<'a> = (&'a Document, TypeRegion);
 
 /// The region `outlines` gives for clipping path `clip` when `clip` clips by type, or `None` when it
 /// clips by no type. Kept as [`clip_region`] keeps its regions.
