@@ -1913,8 +1913,9 @@ fn shape_builder_stroke_options_round_trip_and_pick_the_side_under_the_pointer()
     assert_eq!(t.cursor(&cx, Point::new(-1.0, 25.0), Mods::default()), Cursor::ShapeBuilder);
     t.set_option("clickStrokeSplitsPath", &json!(true));
     t.set_option("highlightColor", &json!("#00ff00"));
-    // A value that is not a color or not a switch is ignored.
+    // A value that is not a color, a color with an alpha part and a value that is not a switch are ignored.
     t.set_option("highlightColor", &json!("nope"));
+    t.set_option("highlightColor", &json!("#ff000080"));
     t.set_option("highlightStroke", &json!("off"));
     let o = t.options();
     assert_eq!((&o["clickStrokeSplitsPath"], &o["highlightStroke"], &o["highlightColor"]), (&json!(true), &json!(true), &json!("#00ff00")));

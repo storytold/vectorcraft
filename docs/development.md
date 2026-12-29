@@ -852,6 +852,16 @@ The lint fails on a hit of `dropped-refusal`, which reads the code of `crates/ui
 
 - `ignored-type` reads the code of the commands that ships (`crates/engine/src/cmd` and `crates/ui-egui/src/menus`), in the lines a change has. It reports a `str_param` with a literal key, and `p.get("key").and_then(Value::as_…)`, when the result goes to a fallback such as `unwrap_or`, `map_or`, `is_some` or `== Some(…)`, or to a `match` that accepts `None` without an error. It reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an alternative. It goes on to the next arms when that arm has a guard and returns an error, or when its guard holds only for a param that was left out. It skips an `if` that tests `is_none()` and directly returns an error. It does not report a key that the same function also gives to another call with the params, such as `check_numbers(p, &["size"], C)`, a result that an `ok_or_else` or an `if let` takes, or a key that is not a literal. These do not count as such a call: a `p.get("size").is_some()`, a call in a function declared inside that function, and another `str_param` or `and_then(Value::as_…)` read that does not lead to an error. When another function checked the value, write `// test-lint: allow ignored-type <reason>` on the line above.
 
+### Hex colors with an alpha part
+
+`Color::from_hex` reads `#ff000080` as `#ff0000`, so a command or a dialog that takes a color through it drops the alpha without an error. Read a color param with `color_value`, which refuses such a text, or refuse it with `hex_with_alpha`. Both are in `vectorcraft_color::value`.
+
+The lint fails on a hit of `hex-alpha`, which reads the code that ships in the engine's commands (`crates/engine/src/cmd`), `crates/addons`, `crates/plugins`, `crates/script`, `crates/tools`, `crates/ui-dialogs` and `crates/ui-egui`. It reports a `Color::from_hex` or a `Srgba::from_hex` of the text of a JSON value (`v.as_str()`, `Value::String(s)`), of a dialog field (`fields.text("color")`, `FieldValue::Text(s)`) or of a param from `str_param`, `text_param`, `trimmed_param` or `opt_text`. Indexed reads like `params["color"].as_str()` count when they start with `p`, `params` or `args`. It follows the text through locals, closures and the parameters of functions in the file. A text passes when the function asks `hex_with_alpha` about the same local or the same input and key. A parameter passes when every caller checks its text. A call that only asks `.is_none()` passes too. `Srgba::from_hex` keeps the alpha, but document colors have no alpha, so the rule also reports it. Allow a color that is only shown. For text that another function checked or that the app supplies, write `// test-lint: allow hex-alpha <reason>` above the line.
+
+The rule does not read what the code does with the result of `hex_with_alpha`. It does not read what a closure in `map` returns.
+
+A hit on an unchanged line also fails the lint when the base did not have it, for example after a change that takes the check away.
+
 ### Params read inside an edit
 
 `Session::edit` ends typing in progress before it runs its closure. When `number_or(p, "rows", 1.0, C)?` inside the closure refuses the command, the typing has already become an undo step of its own. Read and check the params before the edit, and use the values inside it.

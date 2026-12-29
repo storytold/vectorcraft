@@ -715,6 +715,7 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
 /// [`Color::from_hex`]: vectorcraft_color::Color::from_hex
 fn is_effect_color(v: &Value) -> bool {
     match v {
+        // test-lint: allow hex-alpha the effects take `#rrggbbaa`, keep the text as given and draw it without the alpha
         Value::String(s) => vectorcraft_color::Color::from_hex(s).is_some(),
         Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(|n| n.as_f64().is_some_and(|n| (n as f32).is_finite())),
         Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok_and(|c| color_is_finite(&c)),

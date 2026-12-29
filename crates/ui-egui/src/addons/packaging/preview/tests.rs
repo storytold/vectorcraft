@@ -132,6 +132,7 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
         json!({"perspective": 170}),
         json!({"inside": "no such swatch"}),
         json!({"inside": 7}),
+        json!({"inside": "#ff000080"}),
         json!({"showFoldLines": "yes"}),
         json!({"base": [1, "2"]}),
         json!({"base": [5, 5]}),
@@ -153,6 +154,8 @@ fn ui_fold_preview_sets_the_window_and_refuses_bad_values() {
     assert_eq!(inside_color(doc, "#brand"), Some([0, 0, 255, 255]));
     assert_eq!(inside_color(doc, "#00ff00"), Some([0, 0, 255, 255]));
     assert_eq!(inside_color(doc, "#ff0000"), Some([255, 0, 0, 255]));
+    // A saved color with an alpha part keeps its color.
+    assert_eq!(inside_color(doc, "#ff000080"), Some([255, 0, 0, 255]));
     // White, the default, stays white beside a swatch named #ffffff.
     app.run("swatch.new", json!({"name": "#ffffff", "color": "#0000ff"})).unwrap();
     let doc = &app.session.active().expect("a document").doc;

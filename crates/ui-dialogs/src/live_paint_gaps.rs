@@ -14,12 +14,13 @@ use craft::ui::layout_components::Row;
 use craft_geom::{BezPath, Point};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::GapSize;
 use vectorcraft_tools::Overlay;
 
 use super::option_form::{self, OptionForm, OptionSpec, Rows, is_on};
 use super::preview::LivePreview;
-use super::tile_edge_color::{checked, has_alpha};
+use super::tile_edge_color::checked;
 use crate::VectorcraftApp;
 
 /// The dialog kind of Gap Options.
@@ -183,7 +184,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         let mut params = params(&form.values, &form.extra);
         // OK refuses a color with an alpha part, so the preview leaves each group's own color.
-        if form.values.get("color").and_then(Value::as_str).is_some_and(has_alpha) {
+        if form.values.get("color").and_then(Value::as_str).is_some_and(hex_with_alpha) {
             params["color"] = Value::Null;
         }
         Some((form.id(), document, params, form.preview))

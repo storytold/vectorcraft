@@ -18,6 +18,8 @@ fn a_color_row_starts_at_the_numbers_of_its_default() {
         assert_eq!(hex(&serde_json::to_value(Color::rgb8(77, 166, 255)).unwrap()), "#4da6ff");
         let ink = Color::gray(0.25);
         assert_eq!(Color::from_hex(&hex(&serde_json::to_value(ink).unwrap())).unwrap().to_hex(), ink.to_hex());
-        assert_eq!(color_numbers(&json!("#zz")), None);
+        for text in ["#zz", "#4da6ff80"] {
+            assert_eq!(color_numbers(&json!(text)), None, "{text}");
+        }
     });
 }

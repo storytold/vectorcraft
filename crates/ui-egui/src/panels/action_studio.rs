@@ -30,6 +30,7 @@ use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::style::StyleCx;
 use egui::{Color32, Rect, Ui};
 use serde_json::{Value, json};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::{ActionStudio, Document, LiveEntry, LiveNode, Lock};
 
 use crate::VectorcraftApp;
@@ -379,6 +380,7 @@ fn color_value_of(command: &str, params: &serde_json::Value, doc: &Document) -> 
         return swatch_color(doc, name, tint);
     }
     let color = match params.get("color")? {
+        serde_json::Value::String(s) if hex_with_alpha(s) => return None,
         serde_json::Value::String(s) => vectorcraft_color::Color::from_hex(s)?,
         serde_json::Value::Array(items) if items.len() == 3 => {
             let mut channel = [0.0f32; 3];
@@ -2418,6 +2420,8 @@ mod tests {
         let st = app.session.active().unwrap();
         let params = &st.action_studio.find_entry(fill_id).unwrap().params;
         assert_eq!(color_value_of("paint.setFill", params, &st.doc), Some(ink));
+        // The command refuses a hex color with an alpha part, so the entry shows none.
+        assert_eq!(color_value_of("paint.setFill", &json!({ "color": "#ff000080" }), &st.doc), None);
     }
 
     #[test]

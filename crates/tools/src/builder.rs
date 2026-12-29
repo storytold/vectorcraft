@@ -52,7 +52,7 @@ pub use live_paint::{
     LP_BUCKET_EDGE_FRACTION, LP_BUCKET_WIDTH, LP_BUCKET_WIDTH_RANGE, LP_FILL_CHUNK_POINTS, LP_SELECT_WIDTH, LP_SELECT_WIDTH_RANGE,
     LivePaintBucketTool, LivePaintSelectionTool,
 };
-use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
+use live_paint::{check_live_paint_options, lp_color};
 pub use live_paint_masks::{live_paint_masks, made_face_shows, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
@@ -1019,7 +1019,7 @@ pub fn check_builder_options(tool: &str, values: &serde_json::Map<String, Value>
             "pickColorFrom" => one_of(key, v, &["artwork", "swatches"]),
             "selection" => one_of(key, v, &["freeform", "straightLine"]),
             "gapLength" => (!v.as_f64().is_some_and(f64::is_finite)).then(|| format!("`{key}` must be a number")),
-            "highlightColor" => (!lp_rgb_color(v)).then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
+            "highlightColor" => lp_color(v).is_none().then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
             _ => Some(format!("unknown Shape Builder option `{key}`")),
         };
         if let Some(e) = error {
