@@ -31,7 +31,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, 
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 
-use super::super::expand::{clear_own_paint, discard_own_paint};
+use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
@@ -409,6 +409,8 @@ std::thread_local! {
     pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The keys of the placed documents opened to prepare output on this thread, in order.
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
+    pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -427,16 +429,29 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
 }
 
 /// The bytes of the linked file at `path`, when it can be read and is no longer than its [`file_room`].
+/// One output tries a path where there is none once
+/// ([`vectorcraft_doc::placed_document::OutputReads`]).
 fn read_linked_file(path: &str) -> Option<Vec<u8>> {
+    use vectorcraft_doc::placed_document::{note_path_failed_for_output, path_failed_for_output};
+
+    if let Some(max) = path_failed_for_output(path) {
+        super::super::links::watch_output_read_failure(path, max);
+        return None;
+    }
+    #[cfg(test)]
+    LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
     let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
     let max = file_room(len);
-    if len > max as u64 {
+    let failed = || {
         super::super::links::watch_output_read_failure(path, max as u64);
+        note_path_failed_for_output(path, max as u64);
+    };
+    if len > max as u64 {
+        failed();
         return None;
     }
     // One byte over the limit tells a file that is too big, without reading it all.
-    let bytes =
-        fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| super::super::links::watch_output_read_failure(path, max as u64)).ok()?;
+    let bytes = fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| failed()).ok()?;
     (bytes.len() <= max).then_some(bytes)
 }
 
@@ -666,7 +681,7 @@ const MEMO_SIZE: usize = 32;
 /// What decides the colors a read shows: the identities of the RGB and CMYK profiles, the intent and
 /// the black point compensation. It does not keep the profiles loaded.
 #[derive(Clone, PartialEq, Eq)]
-struct ColorsShown {
+pub(crate) struct ColorsShown {
     profiles: [Option<String>; 2],
     intent: Intent,
     bpc: bool,
@@ -674,10 +689,15 @@ struct ColorsShown {
 
 impl ColorsShown {
     /// Those of the color settings `cms`.
-    fn of(cms: &cms::Cms) -> Self {
+    pub(crate) fn of(cms: &cms::Cms) -> Self {
         let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
         Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
     }
+}
+
+/// Whether the preview of a file shows the same colors in the color settings `a` and `b`.
+pub(crate) fn previews_alike(a: &cms::Cms, b: &cms::Cms) -> bool {
+    ColorsShown::of(a) == ColorsShown::of(b)
 }
 
 /// A file read for placing.
@@ -913,14 +933,16 @@ pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     (out, warnings)
 }
 
-/// Resolve the preview keys needed by `d` using links throughout `sources`. Fallback warnings
-/// are collected from the sheets after layout.
-pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> Cow<'a, Document> {
-    use super::super::links::{OutputArt, output_linked_images};
+/// Resolve the preview keys needed by `d` using links throughout `sources`. Return color warnings
+/// from the image reads. Fallback warnings are collected from the sheets after layout.
+pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    use super::super::links::{OutputArt, ProfileNotes, output_linked_images};
 
-    let (mut out, mut warnings) = output_linked_images(d, sources, base, OutputArt::Visible);
-    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), OutputArt::Visible);
-    out
+    let colors = RefCell::new(ProfileNotes::default());
+    let art = OutputArt::Print(&colors);
+    let (mut out, mut warnings) = output_linked_images(d, sources, base, art);
+    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), art);
+    (out, colors.into_inner().warnings())
 }
 
 #[derive(Default)]
@@ -1331,7 +1353,8 @@ fn verified_placed_file(
 /// the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored. Art that nests too deep there is merged or left out, as placing
-/// does, and `warnings` get the notes of that, each once.
+/// does, and `warnings` get the notes of that, each once. Random effects follow the new ids of their
+/// objects.
 pub(crate) fn expand(d: &mut Document, id: NodeId, warnings: &mut Vec<String>, cmd: &str) -> Result<()> {
     let mut passes = Passes { warnings: std::mem::take(warnings), ..Default::default() };
     let done = expand_all(d, &[id], &mut passes, cmd, |_, _| Ok(()));
@@ -1347,15 +1370,20 @@ pub(crate) struct Passes {
     spent: BTreeMap<(String, String), super::symbols::Spent>,
     /// The notes of art that nested too deep, each once.
     pub(crate) warnings: Vec<String>,
-    /// Refuse a placed document whose own paint an effect can read, instead of dropping that paint.
+    /// Refuse a placed document that shows and whose own paint the faces of a 3D effect can follow,
+    /// instead of dropping that paint, and a change to what the groups around the documents paint.
     pub(crate) discard_paint: bool,
     /// The placed documents and blends that Object › Expand leaves as they are.
     pub(crate) kept: HashSet<NodeId>,
+    /// Fix random effects at the results they have on the canvas
+    /// ([`settle_random`](vectorcraft_render::effects::settle_random)), as Object › Expand does.
+    pub(crate) settle: bool,
 }
 
 impl Passes {
+    /// What Object › Expand starts with.
     pub(crate) fn new(discard_paint: bool) -> Self {
-        Self { discard_paint, ..Self::default() }
+        Self { discard_paint, settle: true, ..Self::default() }
     }
 }
 
@@ -1413,6 +1441,10 @@ fn expand_copies(
     let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
+    if passes.settle {
+        vectorcraft_flatten::settle_resources(&mut src);
+        nodes.iter_mut().for_each(vectorcraft_render::effects::settle_random);
+    }
     let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];
@@ -1451,7 +1483,7 @@ fn expand_copies(
         art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
         if passes.discard_paint {
-            discard_own_paint(&mut out)?;
+            discard_own_paint(&mut out, PaintScope::of(d, id))?;
         } else {
             clear_own_paint(&mut out);
         }

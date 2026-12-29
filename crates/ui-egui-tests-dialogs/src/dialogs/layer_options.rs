@@ -195,6 +195,41 @@ mod tests {
         assert_eq!(st.history.undo.len(), undo);
     }
 
+    #[test]
+    fn invalid_xml_id_is_refused_then_corrected_in_the_held_dialog() {
+        let mut app = app();
+        app.session.prefs.identify_objects_by = "xmlId".into();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("ui.layerOptions", json!({"id": id})).unwrap();
+        set(&mut app, "name", json!(" My_Rect"));
+        set(&mut app, "locked", json!(true));
+        let before = app.session.active().unwrap().doc.clone();
+        let revision = app.session.active().unwrap().revision;
+        let undo = app.session.active().unwrap().history.undo.len();
+        let ctx = app.ui_ctx().clone().unwrap();
+        let dialog = open_id(&app);
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let state = app.dialogs().unwrap().with(|host| host.held_state(dialog));
+        assert!(matches!(state, Some(HeldOk::Refused(_))), "{state:?}");
+        assert!(app.any_dialog_open());
+        assert_eq!(fields(&app)["name"], " My_Rect");
+        assert_eq!(fields(&app)["locked"], true);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.revision, revision);
+        assert_eq!(st.history.undo.len(), undo);
+
+        set(&mut app, "name", json!("My_Rect"));
+        ok(&mut app);
+        assert!(!app.any_dialog_open());
+        let st = app.session.active().unwrap();
+        let node = st.doc.node(NodeId(id)).unwrap();
+        assert_eq!(node.display_name(), "My Rect");
+        assert!(node.locked);
+        assert_eq!(st.history.undo.len(), undo + 1);
+    }
+
     /// Explicit object ids must not silently disappear or fall back to the highlighted row.
     #[test]
     fn invalid_layer_options_targets_do_not_open_a_partial_dialog() {

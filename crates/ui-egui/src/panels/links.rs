@@ -81,6 +81,17 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// The params of `links.list` for these options, without `sort` when the rows are in document order.
+    pub(super) fn list_params(&self) -> Value {
+        let mut p = json!({ "show": self.show, "dcsTransparency": self.dcs });
+        if let Some(sort) = self.sort {
+            p["sort"] = json!(sort);
+        }
+        p
+    }
+}
+
 /// The rows outside the layer tree picked in the panel.
 #[derive(Clone, Debug)]
 struct NestedPicks {
@@ -189,7 +200,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     let stale = c.key != key || now - c.at > RECHECK;
     if stale {
         let same_doc = c.key == key;
-        let list = app.session.links_view_list(&json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
+        let list = app.session.links_view_list(&o.list_params()).ok()?;
         // One pass over the stored art for the rows outside the layer tree and the objects whose
         // opacity masks hold them, not one per frame. An object in the layer tree is looked up by
         // its index when drawn.
@@ -344,11 +355,8 @@ fn set_nested_picks(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// the layer tree picked in the panel.
 fn selected_links(app: &VectorcraftApp) -> Vec<u64> {
     let mut ids = selected_images(app);
-    for id in nested_picks(app) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    let mut listed: HashSet<u64> = ids.iter().copied().collect();
+    ids.extend(nested_picks(app).into_iter().filter(|id| listed.insert(*id)));
     ids
 }
 
@@ -838,8 +846,14 @@ pub(crate) fn openable_original(path: &str) -> Result<(), String> {
 /// (`links.list`'s `owner`): the symbol, graph design, pattern or brush whose art holds it, and the
 /// object whose opacity mask holds it, by `mask` (that object's name) or else by its id.
 pub(super) fn status_tip(r: &Value, mask: Option<String>) -> String {
-    let tip = file_tip(r);
-    let owner = &r["owner"];
+    let mut lines = vec![file_tip(r)];
+    lines.extend(owner_lines(&r["owner"], mask));
+    lines.join("\n")
+}
+
+/// Where an image outside the layer tree is stored, by its row's `owner` ([`status_tip`]): the art that holds it, then
+/// the object whose opacity mask holds it. Empty without an `owner`.
+pub(crate) fn owner_lines(owner: &Value, mask: Option<String>) -> Vec<String> {
     let name = owner["name"].as_str().unwrap_or_default();
     let art = match owner["kind"].as_str() {
         Some("symbol") => Some(tl!("Symbols")),
@@ -848,14 +862,9 @@ pub(super) fn status_tip(r: &Value, mask: Option<String>) -> String {
         Some("brush") => Some(tl!("Brushes")),
         _ => None,
     };
-    let tip = match art {
-        Some(kind) => format!("{tip}\n{} {name}", crate::i18n::colon(kind)),
-        None => tip,
-    };
-    match owner["maskOf"].as_u64() {
-        Some(id) => format!("{tip}\n{} {}", crate::i18n::colon(tl!("Opacity Mask")), mask.unwrap_or_else(|| id.to_string())),
-        None => tip,
-    }
+    let art = art.map(|kind| format!("{} {name}", crate::i18n::colon(kind)));
+    let mask = owner["maskOf"].as_u64().map(|id| format!("{} {}", crate::i18n::colon(tl!("Opacity Mask")), mask.unwrap_or_else(|| id.to_string())));
+    art.into_iter().chain(mask).collect()
 }
 
 /// The file, status and notes part of [`status_tip`].
@@ -1315,7 +1324,7 @@ fn embedded_clip_groups(app: &VectorcraftApp, v: &Value) -> bool {
 }
 
 /// Bytes as B, KB or MB.
-fn size_label(bytes: u64) -> String {
+pub(crate) fn size_label(bytes: u64) -> String {
     match bytes {
         b if b < 1024 => format!("{b} B"),
         b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),

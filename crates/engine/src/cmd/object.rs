@@ -44,8 +44,9 @@ pub(crate) use clipping::{mark_replacement, refresh as refresh_clips};
 pub use commands::specs;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{
-    as_clipping_path, check_mask_copies, check_moved_masks, compound_look, copy_transparency, drop_masks_around, give_compound_look, in_compound,
-    is_clipping_path_kind, make_clipping_path, release_clip, take_compound_look, unmark_but,
+    as_clipping_path, check_mask_copies, check_mask_objects, check_moved_masks, check_shared_masks, compound_look, copy_transparency,
+    drop_masks_around, give_compound_look, in_compound, is_clipping_path_kind, is_masked_compound, make_clipping_path, release_clip,
+    shared_mask_objects, take_compound_look, taken_mask_objects, unmark_but,
 };
 #[cfg(test)]
 pub(crate) use length::lengths_measured;
@@ -64,4 +65,4 @@ pub(crate) use transform::{
     transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,
     with_pattern_tiles,
 };
-pub use transform::{reflect_axis, scale_factors, shear_tangent};
+pub use transform::{nudge_distance, reflect_axis, scale_factors, shear_matrix, shear_tangent};

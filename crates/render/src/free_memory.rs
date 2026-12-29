@@ -1,16 +1,22 @@
 //! The memory a program can still take without swapping, which decides how much of a file is read
 //! ([`vectorcraft_doc::source::need_memory`]).
 
-/// The memory a program can still take in bytes (`MemAvailable` in `/proc/meminfo`), or what the memory
-/// limits of the process's cgroups leave where that is less.
+/// The memory a program can still take in bytes ([`craft_memory::available`]), or what the memory limits of
+/// the process's cgroups leave where that is less.
 #[cfg(target_os = "linux")]
 pub fn free_memory() -> Option<u64> {
     let read = |path: &str| std::fs::read_to_string(path).ok();
-    let kib = field(&read("/proc/meminfo")?, "MemAvailable:")?;
-    let free = kib.checked_mul(1024)?;
+    let free = craft_memory::available()?;
     let cgroups = read("/proc/self/cgroup").unwrap_or_default();
     let mounts = read("/proc/self/mountinfo").unwrap_or_default();
     capped_free_memory(free, &cgroups, &mounts, read)
+}
+
+/// The memory a program can still take in bytes ([`craft_memory::available`]): on macOS and Windows without
+/// what other programs use. `None` on other systems, the web among them.
+#[cfg(not(target_os = "linux"))]
+pub fn free_memory() -> Option<u64> {
+    craft_memory::available()
 }
 
 /// Caps host free memory at the cgroup allowances, or returns unknown if any allowance is unknown.
@@ -47,35 +53,6 @@ fn field(text: &str, name: &str) -> Option<u64> {
         let mut words = line.split_whitespace();
         if words.next() == Some(name) { words.next()?.parse().ok() } else { None }
     })
-}
-
-/// The memory a program can still take in bytes (`GlobalMemoryStatusEx`).
-#[cfg(windows)]
-pub fn free_memory() -> Option<u64> {
-    winsafe::GlobalMemoryStatusEx().ok().map(|m| m.ullAvailPhys)
-}
-
-/// The memory a program can still take in bytes: the share of the installed memory that `sysctl` prints as
-/// free (`kern.memorystatus_level`, in percent). It is what the system itself goes by when memory gets short,
-/// so it counts memory in use that macOS can compress.
-#[cfg(target_os = "macos")]
-pub fn free_memory() -> Option<u64> {
-    let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize", "kern.memorystatus_level"]).output().ok()?;
-    free_share(std::str::from_utf8(&out.stdout).ok()?)
-}
-
-/// The bytes that the two lines of `sysctl` give: the installed memory, and how many percent of it are free.
-#[cfg(any(target_os = "macos", test))]
-fn free_share(out: &str) -> Option<u64> {
-    let mut lines = out.lines().map(|line| line.trim().parse::<u64>().ok());
-    let (installed, percent) = (lines.next()??, lines.next()??);
-    (percent <= 100).then(|| installed / 100 * percent)
-}
-
-/// The memory a program can still take is not read on other systems, the web among them.
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-pub fn free_memory() -> Option<u64> {
-    None
 }
 
 #[cfg(test)]
@@ -131,14 +108,6 @@ mod tests {
             assert_eq!(free(Some("invalid")), None);
             assert_eq!(free(Some("0")), Some(1000));
             assert_eq!(free(Some("1000")), Some(0));
-        }
-    }
-
-    #[test]
-    fn the_free_share_is_read_from_two_lines() {
-        assert_eq!(free_share("51539607552\n50\n"), Some(25_769_803_750));
-        for damaged in ["51539607552\n", "51539607552\n101\n", "unknown oid\n50\n", ""] {
-            assert_eq!(free_share(damaged), None, "{damaged:?}");
         }
     }
 }

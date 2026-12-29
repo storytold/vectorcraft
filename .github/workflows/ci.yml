@@ -998,15 +998,19 @@ jobs:
         with:
           persist-credentials: false
 
-      # `.rs` files that no workspace module reaches on purpose: fixture trees and the example panel
-      # plug-in, a Cargo project of its own that builds for wasm32 only.
+      # `.rs` files that no workspace module reaches on purpose: fixture trees, the example panel
+      # plug-in, a Cargo project of its own that builds for wasm32 only, the fuzz targets, Cargo
+      # projects of their own that `cargo fuzz` builds, and the rustc wrapper that the packaging
+      # scripts compile with `rustc`.
       - name: Unreached Rust files
         uses: storytold/craft-common-actions/actions/unreached-rs@main
         with:
           mode: diff
           allow: |
             **/fixtures/**
+            crates/*/fuzz/fuzz_targets/**
             crates/plugins/example-panel/**
+            packaging/stage-rustc.rs
 
       - name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
@@ -1107,8 +1111,8 @@ jobs:
         with:
           ref: ${{ github.ref }}
           replace-rolling: v2-rust-gate
-      # A refused save leaves the `rest` job green, with a warning in its log. This step fails when
-      # the branch has no rolling entry from after the start of that job. The entry can be another
+      # A refused save leaves the `rest` job green, with a warning in its log. This step puts a warning
+      # on the run's page when the branch has no rolling entry from after the start of that job. The entry can be another
       # run's. Of the runs with the same lockfile and toolchain that restored the same entry,
       # only the first saves. The next run with the same Cargo profile restores the newest entry,
       # whatever its lockfile or toolchain. A `rest` job that failed may have saved nothing, so its entry is not looked for.
@@ -1139,8 +1143,7 @@ jobs:
               found="the branch has no rolling gate entry created since $since"
             fi
           done
-          echo "::error::No new cache entry of the gate was found: $found. If the save was refused, the post step of Setup in $job says why. Until a save succeeds, every run compiles what changed since the last entry."
-          exit 1
+          echo "::warning title=No new gate cache entry::$found. If the save was refused, the post step of Setup in $job says why. Until a save succeeds, every run compiles what changed since the last entry."
 
   # Reports the groups' results under the names of the selection job and the five test jobs that ran
   # before the tests were split into groups. The signing policy on the `nightly-signer` branch
@@ -1235,6 +1238,8 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the

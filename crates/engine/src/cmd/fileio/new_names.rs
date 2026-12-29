@@ -8,7 +8,8 @@
 //!
 //! A save or an export that can wait or run beside another one holds its names in [`NewNames`], apart
 //! from the list of the process: two of them can hold the same name, and the one that ends first
-//! leaves the name of the other noted.
+//! leaves the name of the other noted. A control request, a script and a step of a playback write to
+//! paths given to them while a dialog can hold a picked name, and run in [`NewNames::apart`].
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -60,6 +61,16 @@ impl NewNames {
         f()
     }
 
+    /// Runs `f`, which writes to paths that nobody picked in a save panel, apart from the names in force on this thread:
+    /// it replaces a file at a name noted there as at any other path, and that name stays noted. The names `f` leaves
+    /// noted itself, those of a question it opened say, are noted there afterwards.
+    pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+        let own = Self::default();
+        let r = own.run(f);
+        own.hand_back();
+        r
+    }
+
     /// Lets go of the names → them.
     pub fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
@@ -85,6 +96,12 @@ pub fn expect_new(path: &str) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !std::path::Path::new(path).exists() {
         return settle_new(path);
     }
+    only_create(path);
+}
+
+/// [`expect_new`] without a look at what is at `path`: a write there refuses a link that leads
+/// nowhere too, as a name that is taken. For a caller that tries another name then.
+pub(super) fn only_create(path: &str) {
     with_names(|names| {
         if !names.iter().any(|n| n == path) {
             names.push(path.to_string());
@@ -239,6 +256,28 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"first");
         assert_eq!(second.take(), [path]);
         settle_new(path);
+    }
+
+    /// A write apart from the noted names replaces the file at one of them, and that name stays noted, also
+    /// when the write created the file. A name noted meanwhile is noted afterwards.
+    #[test]
+    fn a_write_apart_leaves_a_picked_name_noted() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-apart");
+        let (file, other) = (dir.join("picked.svg"), dir.join("other.svg"));
+        let (path, other) = (file.to_str().unwrap(), other.to_str().unwrap());
+        expect_new(path);
+        for bytes in [b"first", b"again"] {
+            NewNames::apart(|| write_file(path, bytes)).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            assert!(expects_new(path));
+        }
+        let (refused, taken) = asking_if_taken(|| write_file(path, b"picked"));
+        assert!(refused.is_err() && taken, "the write the name was picked for finds the file");
+        assert_eq!(std::fs::read(&file).unwrap(), b"again");
+        NewNames::apart(|| expect_new(other));
+        assert!(expects_new(other));
+        settle_new(path);
+        settle_new(other);
     }
 
     /// A name that is still free is written, and later writes replace the file as usual.

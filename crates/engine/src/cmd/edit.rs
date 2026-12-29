@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -16,7 +16,7 @@ use super::clipboard::SwatchChoices;
 use super::{
     CommandSpec, Result, Session, always, bad, can_clear_history, can_redo, can_undo, check_numbers, checked_ids_param, clock_date, cmd, date_param,
     f64_req, finite_numbers, has_clipboard, has_doc, has_selection, has_selection_guides_or_artboard_tool, has_selection_or_guides, index, number_or,
-    object_param, ok, point_param, str_param, switch_or, u64_req,
+    object_param, ok, optional_point, str_param, switch_or, u64_req,
 };
 use crate::{Clipboard, DocState, EngineError, SourceLayer, inspect};
 
@@ -192,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut",
             ["Edit"],
             Some("Cmd+X"),
-            "{artboard?: index (the source artboard for copied objects), selectedArtboards?: [n…], art?: bool, lockedAndHidden?: bool (the Artboard tool chosen, as artboard.cut)} (as edit.copy) removes the objects it copies, in one undo step: a compound-path member selected on its own leaves the compound's other members in the compound (selected ruler guides go too; the Artboard tool chosen, or selectedArtboards given: artboard.cut); refused while an object of a symbol instance's art is selected",
+            "{artboard?: index (the source artboard for copied objects), selectedArtboards?: [n…], art?: bool, lockedAndHidden?: bool (the Artboard tool chosen, as artboard.cut)} (as edit.copy) removes the objects it copies, in one undo step: a compound-path member selected on its own leaves the compound's other members in the compound (selected ruler guides go too; the Artboard tool chosen, or selectedArtboards given: artboard.cut); refused while an object of a symbol instance's art is selected, and when edit.paste would refuse the objects for the opacity mask they share",
             has_selection_guides_or_artboard_tool,
             cut
         ),
@@ -210,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre), else offset by dx/dy (default: the Paste Offset preference). Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies)}",
+            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre), else offset by dx/dy (default: the Paste Offset preference). Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode. Every paste command is an error when the objects share an opacity mask, as paths copied out of a compound path do, and its copies after the first would hold more than 250,000 objects → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies)}",
             has_clipboard,
             |s, p| paste(s, p, PasteMode::Offset)
         ),
@@ -264,7 +264,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate",
             ["Edit"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), dx?, dy?} duplicate the selection in place (offset optional)",
+            "{ids?: [id…] (selected first; default: the selection), dx?, dy?} duplicate the selection in place (offset optional); an error when the copies of an opacity mask that the objects share would hold more than 250,000 objects, as in edit.paste",
             has_selection,
             duplicate
         ),
@@ -778,6 +778,9 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
             Ok(v) => {
+                if by_tool {
+                    s.mark_pen_endpoint(&cmd);
+                }
                 if let Some(w) = v.get("warning").and_then(Value::as_str) {
                     s.note_settled_warning(w);
                 }
@@ -1298,8 +1301,13 @@ pub(crate) fn no_symbol_part(s: &Session) -> std::result::Result<(), String> {
 pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
-    Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
+    Ok(transform_roots(&st.doc, &st.selection))
+}
+
+/// Returns the selected transform roots in paint order, without checking for a selected symbol part.
+pub(crate) fn transform_roots(doc: &Document, selection: &Selection) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, &selection.objects);
+    roots_placed(doc, ids, &paths, |_, _| true)
 }
 
 /// Shape Pathfinder can replace selected members of a Repeater's compound boundary in place.
@@ -1519,12 +1527,13 @@ fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes
 }
 
 /// Pasteboard art of `doc` in `clip` keeps its document coordinates in an in-place paste. A plain group's combined
-/// bounds can straddle an artboard even when all of its members are on the pasteboard.
+/// bounds can straddle an artboard even when all of its members are on the pasteboard. Objects that share too large an
+/// opacity mask ([`Clipboard::check_mask_copies`]) are measured with the fonts of `doc`.
 fn keep_pasteboard_place(clip: &mut Clipboard, doc: &Document) {
     if clip.nodes.is_empty() || clip.source_artboard.is_none() {
         return;
     }
-    let copied = (!doc.unresolved_fonts.is_empty()).then(|| clip.measuring_document());
+    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok()).then(|| clip.measuring_document());
     let symbols = copied.as_ref().unwrap_or(doc).symbol_boxes();
     if !clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, doc, &symbols)) {
         clip.source_artboard = None;
@@ -1537,6 +1546,12 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if takes_artboards(s, p) {
         return copy_artboards(s, p, false);
     }
+    copy_objects(s, p, false)
+}
+
+/// Put the selected objects and ruler guides on the clipboard. For a `cut`, an error that leaves the
+/// clipboard as it was when a paste would refuse the objects ([`Clipboard::check_mask_copies`]).
+fn copy_objects(s: &mut Session, p: &Value, cut: bool) -> Result<Value> {
     // With an object of a dynamic symbol instance's art selected, the instance is copied.
     let (direct, targets) = copy_cut_targets(s)?;
     let st = s.doc()?;
@@ -1579,6 +1594,9 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_pasteboard_place(&mut clip, &st.doc);
     clip.guides = guides;
+    if cut {
+        clip.check_mask_copies(1)?;
+    }
     s.clipboard = clip;
     s.note_copy();
     Ok(json!({ "copied": s.clipboard.nodes.len(), "guides": s.clipboard.guides.len() }))
@@ -1592,13 +1610,13 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_symbol_part(s)?;
     // Ruler guides selected on their own: Copy takes them, Clear removes them.
     if s.doc()?.selection.is_empty() {
-        copy(s, p)?;
+        copy_objects(s, p, true)?;
         return clear(s, &json!({}));
     }
     // Cut removes the same objects Copy takes: a compound member selected on its own, or the
     // whole compound when it is selected or every member is selected whole.
     let (direct, roots) = copy_cut_targets(s)?;
-    let res = copy(s, p)?;
+    let res = copy_objects(s, p, true)?;
     if res.get("copied").and_then(Value::as_u64) == Some(0) {
         return Ok(res);
     }
@@ -1897,6 +1915,7 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let at = point("at")?;
     let profile = super::colormgmt::PasteProfile::param(p, CMD)?;
     let clip = drop_clip(s, p, CMD)?;
+    clip.check_mask_copies(1)?;
     let bounds = clip.bounds().ok_or_else(|| bad(CMD, "the art has no bounds"))?;
     let center = bounds.center() + Vec2::new(at[0] - grab[0], at[1] - grab[1]);
     if !center.x.is_finite() || !center.y.is_finite() {
@@ -1992,6 +2011,9 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
         check_numbers(p, &["dx", "dy"], "edit.paste")?;
     }
     let profile = super::colormgmt::PasteProfile::param(p, mode.label())?;
+    // Before the colors are converted, which copies each object's mask. `paste_clip` counts every
+    // artboard it pastes on.
+    s.clipboard.check_mask_copies(1)?;
     // Taken out of the session for the edit (and put back whatever happens).
     let clip = std::mem::take(&mut s.clipboard);
     // A bitmap another app copied follows Color Settings' policies in the document it goes into.
@@ -2134,17 +2156,41 @@ fn onto_artboards(doc: &Document, targets: Option<&[usize]>, clip: &Clipboard) -
     rects.iter().map(|o| Affine::translate(*o - src)).collect()
 }
 
+/// The `center` that `p` gives a paste of `mode`, for the modes that take one.
+fn paste_center(p: &Value, mode: PasteMode, cmd: &str) -> Result<Option<craft_geom::Point>> {
+    match mode {
+        PasteMode::Offset | PasteMode::Library => optional_point(p, "center", cmd),
+        _ => Ok(None),
+    }
+}
+
+/// The `artboardsAt` that `p` gives Paste.
+fn paste_artboards_at(p: &Value, cmd: &str) -> Result<Option<craft_geom::Point>> {
+    p.get("artboardsAt")
+        .map(|v| finite_numbers::<2>(v).map(|[x, y]| craft_geom::Point::new(x, y)).ok_or_else(|| bad(cmd, "`artboardsAt` must be [x, y]")))
+        .transpose()
+}
+
+/// Checks `swatchConflict` and `profileMismatch` for Edit paste commands, and `center`, `artboardsAt`,
+/// `dx`, and `dy` for Paste and Paste without Formatting. Errors name the requested command `id`.
+pub fn check_paste(id: &str, p: &Value) -> Result<()> {
+    match id {
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            check_numbers(p, &["dx", "dy"], id)?;
+            paste_center(p, PasteMode::Offset, id)?;
+            paste_artboards_at(p, id)?;
+        }
+        "edit.pasteInFront" | "edit.pasteInBack" | "edit.pasteInPlace" | "edit.pasteOnAllArtboards" => {}
+        _ => return Ok(()),
+    }
+    super::clipboard::check_paste_answers(p, id)
+}
+
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
 fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, choices: &SwatchChoices) -> Result<Value> {
     let off = s.prefs.paste_offset;
-    let boards_at = match p.get("artboardsAt") {
-        Some(v) if mode == PasteMode::Offset => Some(
-            point_param(p, "artboardsAt")
-                .filter(|c| v.as_array().is_some_and(|a| a.len() == 2) && c.x.is_finite() && c.y.is_finite())
-                .ok_or_else(|| bad("edit.paste", "`artboardsAt` must be [x, y]"))?,
-        ),
-        _ => None,
-    };
+    let boards_at = if mode == PasteMode::Offset { paste_artboards_at(p, "edit.paste")? } else { None };
+    let center = paste_center(p, mode, "edit.paste")?;
     let targets = match mode {
         PasteMode::Front => paste_targets(s, p, "edit.pasteInFront")?,
         PasteMode::Back => paste_targets(s, p, "edit.pasteInBack")?,
@@ -2205,7 +2251,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         None
     };
     // The point the objects are centered on, once the import below shows the bounds they have here.
-    let center = point_param(p, "center").filter(|_| boards.is_none() && matches!(mode, PasteMode::Offset | PasteMode::Library));
+    let center = center.filter(|_| boards.is_none());
     let mut placements: Vec<Affine> = match (mode, boards) {
         (_, Some((_, dv))) => vec![Affine::translate(dv)],
         (PasteMode::Offset | PasteMode::Library | PasteMode::Drag, None) => vec![match center {
@@ -2227,6 +2273,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         vec![Affine::IDENTITY]
     };
+    clip.check_mask_copies(placements.len())?;
     let (ids, imported, artboards, into) = s.edit(mode.label(), |d, sel| {
         // Converted colors are compared with the document's resources, as another document's are
         // (`Clipboard::import_into`); its images are still the document's own.
@@ -2695,6 +2742,7 @@ pub(crate) fn copy_beside(
     mut change: impl FnMut(&mut Document, &Node, &mut Node),
 ) -> Result<Vec<NodeId>> {
     let paths = d.index_paths(roots.iter().copied());
+    super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))?;
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
     let twice = found.windows(2).any(|w| w[1] == w[0]);

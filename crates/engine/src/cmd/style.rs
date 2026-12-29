@@ -23,7 +23,9 @@ use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle,
 use vectorcraft_render::effects;
 
 use super::paint::expands;
-use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, str_param, switch_or, unique_name};
+use super::{
+    CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, recorded_switch_or, str_param, switch_or, unique_name,
+};
 use crate::EngineError;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -468,12 +470,13 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
+    let given = super::trimmed_param(p, "name", "graphicStyle.new")?;
     let n = source(s, p, "graphicStyle.new")?;
     let d = &s.doc()?.doc;
     // A series group that holds nothing of its own shows the look of its paths: the style is made from the topmost.
     let n = super::appearance::look_holder(d, n);
     let src = n.id;
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match given {
         Some(n) => unique_name(n, |x| d.graphic_style(x).is_some()),
         None => d.new_graphic_style_name(),
     };
@@ -489,10 +492,11 @@ fn style_new(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_delete(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<String> = match (p.get("names").and_then(Value::as_array), str_param(p, "name")) {
-        (Some(a), _) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+    const C: &str = "graphicStyle.delete";
+    let names: Vec<String> = match (super::recorded_texts(p, "names", C)?, super::recorded_text(p, "name", C)?) {
+        (Some(names), _) => names.into_iter().map(str::to_string).collect(),
         (None, Some(n)) => vec![n.to_string()],
-        (None, None) => return Err(bad("graphicStyle.delete", "missing name")),
+        (None, None) => return Err(bad(C, "missing name")),
     };
     s.edit(if names.len() > 1 { "Delete Graphic Styles" } else { "Delete Graphic Style" }, |d, _| {
         for name in &names {
@@ -581,7 +585,7 @@ fn style_redefine(s: &mut Session, p: &Value) -> Result<Value> {
             let d = &s.doc()?.doc;
             // A series group that holds nothing of its own is redefined from the topmost of its paths, which a style links.
             let n = super::appearance::look_holder(d, n);
-            let i = match str_param(p, "name") {
+            let i = match super::recorded_text(p, "name", cmd)? {
                 Some(name) => style_index(d, name)?,
                 None => n
                     .extras()
@@ -742,13 +746,13 @@ fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn style_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.merge";
-    let names: Vec<&str> = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names = super::recorded_texts(p, "names", cmd)?.unwrap_or_default();
     if names.len() < 2 {
         return Err(bad(cmd, "give two or more style `names`"));
     }
     let d = &s.doc()?.doc;
     let styles = names.iter().map(|n| style_index(d, n).map(|i| &d.graphic_styles[i])).collect::<Result<Vec<_>>>()?;
-    let name = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match super::trimmed_param(p, "name", cmd)? {
         Some(n) => unique_name(n, |x| d.graphic_style(x).is_some()),
         None => d.new_graphic_style_name(),
     };
@@ -787,8 +791,6 @@ fn style_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn style_set_options(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(on) = p.get("overrideCharColor").and_then(Value::as_bool) {
-        s.prefs.override_char_color = on;
-    }
+    s.prefs.override_char_color = recorded_switch_or(p, "overrideCharColor", s.prefs.override_char_color, "graphicStyle.setOptions")?;
     Ok(json!({ "overrideCharColor": s.prefs.override_char_color }))
 }

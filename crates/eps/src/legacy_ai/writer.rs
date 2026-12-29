@@ -15,7 +15,7 @@ use super::{
     PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
-use crate::gradient_midpoints::{rounds_midpoints, written_midpoints};
+use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
 use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
@@ -103,6 +103,20 @@ fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
         dash.scale(k);
     }
     s
+}
+
+/// Channel value `c` at opacity `a` over white.
+fn over(c: u8, a: u8) -> u8 {
+    ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8
+}
+
+/// Color `c` at opacity `alpha` over the paper as `doc` shows it: a CMYK document puts down that much
+/// of the inks the color separates into, and an RGB one mixes the color with white.
+fn over_paper(doc: &Document, c: &Color, alpha: u8) -> [u8; 3] {
+    if doc.color_mode == ColorMode::Cmyk && (1..255).contains(&alpha) {
+        return vectorcraft_doc::inks::shown_rgb8(doc, &c.separated().tinted(f32::from(alpha) / 255.0));
+    }
+    vectorcraft_doc::inks::shown_rgb8(doc, c).map(|v| over(v, alpha))
 }
 
 /// A colorized image's coverage and alpha ([`colorized_coverage`]).
@@ -1297,13 +1311,14 @@ impl<'a> Writer<'a> {
             return self.gradient(&p, bounds);
         }
         // Midpoints off center drawn with straight mixes: stops of their own.
-        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc) {
+        if let std::borrow::Cow::Owned(gradient) = written_midpoints(&g.gradient, self.doc, false) {
             return self.gradient(&GradientPaint { gradient, ..g.clone() }, bounds);
         }
         // A gradient that repeats or reflects (the format's gradients pad past their ends): its
         // stops repeated as many times as `bounds` needs, in a definition of its own, no more
         // stops than the reader reads.
-        if let Some(padded) = g.gradient.padded_within(&g.resolve(bounds), bounds, crate::import::MAX_GRADIENT_STOPS) {
+        if let Some(padded) = g.gradient.padded_in(&g.resolve(bounds), bounds, crate::import::MAX_GRADIENT_STOPS, written_run_colors(self.doc, false))
+        {
             self.warn(if padded.capped { SPREAD_CAPPED } else { SPREAD });
             let geom = padded.geom;
             let p = GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), swatch: None, ..g.clone() };
@@ -1313,7 +1328,11 @@ impl<'a> Writer<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() {
             self.warn(SPREAD_CAPPED);
-            let p = GradientPaint { gradient: g.gradient.unrolled_within(crate::import::MAX_GRADIENT_STOPS).into_owned(), swatch: None, ..g.clone() };
+            let p = GradientPaint {
+                gradient: g.gradient.unrolled_in(crate::import::MAX_GRADIENT_STOPS, written_run_colors(self.doc, false)).into_owned(),
+                swatch: None,
+                ..g.clone()
+            };
             return self.gradient(&p, bounds);
         }
         // One with stops that mix a spot ink with process inks: those stops in process colors, which
@@ -1915,8 +1934,6 @@ impl<'a> Writer<'a> {
         let [x0, y0, x1, y1] = window;
         let m = self.to_art * xf * fit * Affine::translate((f64::from(x0), f64::from(y0))) * flip;
         let (w, h) = (x1 - x0, y1 - y0);
-        // Over white.
-        let over = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a)) + 127) / 255) as u8;
         if let Some((paint, overprint, opaque, coverage)) = coverage {
             let alpha = coverage.3.as_ref().map(|alpha| ai_ops::window_samples(alpha, img.width(), 1, window));
             let coverage = ai_ops::window_samples(&coverage.2, img.width(), 1, window);
@@ -1938,25 +1955,18 @@ impl<'a> Writer<'a> {
             if overprint || matches!(self.ink(paint), Ink::Spot { .. }) {
                 self.warn(IMAGE_INK);
             }
-            let rgb = paint.color().map_or([0; 3], |c| c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-            let mut tints = [None; 256];
+            let color = paint.color().unwrap_or(Color::gray(1.0));
+            // The color each pair of a tint and an alpha shows, worked out once.
+            let mut shown = vec![None; 1 << 16];
             let samples: Vec<u8> = coverage
                 .iter()
                 .enumerate()
                 .flat_map(|(i, &a)| {
-                    if opaque {
-                        // `a` is how dark the stored pixel is. Scale the source inks before
-                        // converting, once per darkness level, then flatten the color over paper.
-                        let tinted = *tints[usize::from(a)].get_or_insert_with(|| {
-                            paint
-                                .color()
-                                .map_or([0; 3], |c| c.tinted(f32::from(a) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
-                        });
-                        let alpha = alpha.as_ref().and_then(|alpha| alpha.get(i)).copied().unwrap_or(255);
-                        tinted.map(|c| over(c, alpha))
-                    } else {
-                        rgb.map(|c| over(c, a))
-                    }
+                    // `a` of an opaque image is how dark the stored pixel is: the source inks are
+                    // scaled by it before they are converted.
+                    let (tint, alpha) = if opaque { (a, alpha.as_ref().and_then(|alpha| alpha.get(i)).copied().unwrap_or(255)) } else { (255, a) };
+                    *shown[usize::from(tint) * 256 + usize::from(alpha)]
+                        .get_or_insert_with(|| over_paper(self.doc, &color.tinted(f32::from(tint) / 255.0), alpha))
                 })
                 .collect();
             // An opaque image loses only the alpha of its own pixels, if they have any.

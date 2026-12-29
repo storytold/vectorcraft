@@ -32,8 +32,9 @@ fn app() -> VectorcraftApp {
     app.run("swatch.new", json!({"name": "Ramp", "gradient": ramp})).unwrap();
     for (at, swatch) in [(10, "Warm"), (100, "Ink")] {
         app.run("shape.rectangle", json!({"x": at, "y": at, "width": 60, "height": 60})).unwrap();
-        app.run("paint.setFill", json!({"swatch": swatch})).unwrap();
         app.run("paint.setStroke", json!({"none": true})).unwrap();
+        // Last, so the fill is the active one: a swatch dropped on art paints that.
+        app.run("paint.setFill", json!({"swatch": swatch})).unwrap();
     }
     app
 }
@@ -212,6 +213,80 @@ fn a_library_swatch_from_the_picker_keeps_its_values() {
     assert_eq!(params(&panel)["replaceColor"], color_json(&Color::cmyk(0.5, 0.0, 1.0, 0.0)));
 }
 
+/// Opens the Color Picker of the Replace color, runs `edit`, and picks "Ink" where the picker listed it when it opened.
+/// Returns the Replace color that OK sets, and the color that "Ink" had.
+fn pick_listed_ink(edit: impl FnOnce(&mut VectorcraftApp)) -> (Value, Value) {
+    use crate::dialogs::color_picker;
+
+    let mut panel = window(app());
+    (0..2).for_each(|_| panel.click("Pick Replace Color"));
+    let id = color_picker::open_picker(&panel.app()).expect("the second click opens the Color Picker");
+    let (at, color) = {
+        let app = panel.app();
+        let swatches = &app.color_dialogs.pickers[0].view[0].2;
+        let at = swatches.iter().position(|swatch| swatch.name == "Ink").expect("the view lists Ink");
+        (at, color_json(&swatches[at].paint.color().unwrap()))
+    };
+    edit(&mut panel.app());
+    let dialogs = panel.app().dialogs().unwrap();
+    dialogs.with(|host| host.set_json_field(panel.ctx(), id, "swatch", json!([0, at]))).unwrap();
+    assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), id)));
+    panel.frame();
+    (params(&panel)["replaceColor"].clone(), color)
+}
+
+/// A swatch that the open Color Picker lists follows its edits and renames. Once it is deleted, its pick is the color that
+/// the picker shows, also when a new swatch has its name, until undo brings it back.
+#[test]
+fn a_swatch_listed_in_the_picker_is_linked_while_it_exists() {
+    let edit = |params: Value| ("swatch.edit", params);
+    let delete = || ("swatch.delete", json!({"name": "Ink"}));
+    let reuse = || ("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true}));
+    let rename = || edit(json!({"name": "Ink", "newName": "Deep"}));
+    let undo = || ("edit.undo", json!({}));
+    for (edits, link) in [
+        (vec![edit(json!({"name": "Ink", "color": "#00ff00"}))], Some("Ink")),
+        (vec![rename()], Some("Deep")),
+        (vec![rename(), reuse()], Some("Deep")),
+        (vec![delete()], None),
+        (vec![delete(), reuse()], None),
+        (vec![delete(), reuse(), rename()], None),
+        (vec![delete(), reuse(), undo(), undo()], Some("Ink")),
+    ] {
+        let names: Vec<&str> = edits.iter().map(|(command, _)| *command).collect();
+        let (picked, color) = pick_listed_ink(|app| {
+            for (command, params) in &edits {
+                app.run(command, params.clone()).unwrap();
+            }
+        });
+        assert_eq!(picked, link.map_or(color, |name| json!({"swatch": name})), "{names:?}");
+    }
+}
+
+/// After more swatch edits than the session keeps notices of, a swatch that the open Color Picker lists gives its color
+/// alone, and a new swatch of its name is not taken for it.
+#[test]
+fn a_swatch_listed_in_the_picker_loses_its_link_when_notices_are_lost() {
+    use vectorcraft_color::Swatch;
+
+    let (picked, color) = pick_listed_ink(|app| {
+        let others = |index| Swatch { name: format!("Other {index}"), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+        let add = app.session.edit("Add Swatches", |doc, _| {
+            doc.swatches.extend((0..4096).map(others));
+            Ok(())
+        });
+        add.unwrap();
+        // The notice of the first swatch deleted, "Ink", is the one that is dropped.
+        let delete = app.session.edit("Delete Swatches", |doc, _| {
+            doc.swatches.retain(|swatch| swatch.name != "Ink" && !swatch.name.starts_with("Other "));
+            Ok(())
+        });
+        delete.unwrap();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+    });
+    assert_eq!(picked, color);
+}
+
 /// A tolerance above 100 that was set in an RGB document applies as 100 in a CMYK document and is kept.
 #[test]
 fn a_tolerance_of_an_rgb_document_applies_as_100_in_cmyk() {
@@ -294,6 +369,149 @@ fn a_recent_color_in_the_fill_popover_paints_with_a_field_active() {
     assert_eq!(active(&panel.app()), Some(FIND));
     assert_eq!(texts(&panel), Default::default());
     assert_eq!(art(&panel), (Paint::solid(color), before.1, before.2 + 1));
+}
+
+/// A swatch dropped on a color sets it, on the chip or on the text field, also when the other color is active. The art
+/// and the active field stay as they are, and a gradient swatch sets nothing.
+#[test]
+fn a_dropped_swatch_sets_the_color_it_lands_on() {
+    let mut panel = window(app());
+    let before = art(&panel);
+    let find = panel.rect("Pick Find Color").center();
+    let warm = swatch_at(&panel, STRIP, "Warm");
+    panel.drag_between(warm, find, Modifiers::NONE);
+    assert_eq!(texts(&panel), ("cmyk 0 40 80 0".to_owned(), String::new()));
+    assert_eq!(params(&panel)["anyColor"], json!({"swatch": "Warm"}));
+    assert_eq!(active(&panel.app()), None);
+
+    panel.click("Pick Find Color");
+    let replace = panel.rect_role("Replace:", Role::TEXT_INPUT).center();
+    let ink = swatch_at(&panel, SWATCHES, "Ink");
+    panel.drag_between(ink, replace, Modifiers::NONE);
+    assert_eq!(texts(&panel), ("cmyk 0 40 80 0".to_owned(), "Ink".to_owned()));
+    assert_eq!(active(&panel.app()), Some(FIND));
+
+    let ramp = swatch_at(&panel, SWATCHES, "Ramp");
+    panel.drag_between(ramp, replace, Modifiers::NONE);
+    assert_eq!(texts(&panel).1, "Ink");
+    let none = swatch_at(&panel, STRIP, "None");
+    panel.drag_between(none, replace, Modifiers::NONE);
+    assert_eq!(params(&panel)["replaceColor"], json!("none"));
+    assert_eq!(art(&panel), before);
+}
+
+/// A chip of the strip carries what the row of its swatch in the Swatches panel carries, and dropped on art it paints
+/// that art.
+#[test]
+fn a_strip_chip_drags_as_its_swatch_row() {
+    use craft::ui::runtime::drag;
+
+    let mut panel = window(app());
+    let before = art(&panel);
+    let gap = pos2(PANEL.center().x, (PANEL.bottom() + STRIP.top()) / 2.0);
+    let [from_strip, from_list] = [STRIP, SWATCHES].map(|part| {
+        let at = swatch_at(&panel, part, "Ink");
+        panel.drag_hold_between(at, gap);
+        let carried = drag::active::<PanelDrag>(panel.ctx()).expect("the swatch is dragged");
+        panel.release();
+        panel.frame();
+        (*carried).clone()
+    });
+    assert_eq!(from_strip, from_list);
+    assert_eq!(art(&panel), before, "a drag that lands nowhere paints nothing");
+
+    let warm = swatch_at(&panel, STRIP, "Warm");
+    let at = panel.app().canvas_view().unwrap().to_screen(Point::new(130.0, 130.0));
+    panel.drag_between(warm, at, Modifiers::NONE);
+    let (fill, stroke, steps) = art(&panel);
+    assert_eq!((fill.color(), stroke, steps), (Some(Color::cmyk(0.0, 0.4, 0.8, 0.0)), before.1, before.2 + 1));
+}
+
+/// A dragged paint names a swatch only in the document contents it was dragged from. Elsewhere the color comes alone,
+/// also when a swatch there has the same name, except for Registration, which every document has. A Lab spot color comes
+/// as the CMYK color that its document shows.
+#[test]
+fn a_dragged_swatch_is_named_only_in_its_own_document() {
+    use crate::panels::swatches::{DragStart, index_of};
+
+    let mut app = app();
+    app.run("swatch.spotOptions", json!({"useLab": false})).unwrap();
+    app.run("swatch.new", json!({"name": "Lab Ink", "color": {"l": 50, "a": 20, "b": -30}, "spot": true})).unwrap();
+    let ink = Color::cmyk(0.9, 0.2, 0.0, 0.0);
+    let alone = Some(ColorPick::color(ink));
+    let (row, lab_row, registration, home, lab_shown) = {
+        let st = app.session.active().unwrap();
+        let start = DragStart::of(st, index_of(&app));
+        let rows = ["Ink", "Lab Ink", "[Registration]"].map(|name| start.swatch(name));
+        let [ink, lab, registration] = rows;
+        (ink, lab, registration, (st.uid, st.reverts), st.doc.global_color("Lab Ink").unwrap())
+    };
+    assert!(matches!(lab_shown, Color::Cmyk { .. }), "{lab_shown:?}");
+    let tint = |source| PanelDrag::paint_from(Paint::Solid { color: ink, swatch: Some("Ink".to_owned()), tint: 0.5 }, Some(source));
+    let reverted = (home.0, home.1 + 1);
+    let param = |app: &mut VectorcraftApp, drag: &PanelDrag| ColorPick::of_drag(app, drag).map(|pick| pick.param());
+    assert_eq!(param(&mut app, &row), Some(json!({"swatch": "Ink"})));
+    assert_eq!(param(&mut app, &tint(home)), Some(json!({"swatch": "Ink", "tint": 50.0})));
+    assert_eq!(ColorPick::of_drag(&mut app, &tint(reverted)), alone);
+    assert!(!takes_drag(&row, Some(reverted)), "a swatch row from before the revert");
+
+    app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    let yellow = json!({"name": "Ink", "color": {"c": 0, "m": 0, "y": 100, "k": 0}, "spot": true});
+    app.run("swatch.new", yellow.clone()).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &row), alone);
+    assert_eq!(ColorPick::of_drag(&mut app, &tint(home)), alone);
+    assert_eq!(ColorPick::of_drag(&mut app, &lab_row), Some(ColorPick::color(lab_shown)));
+    assert_eq!(param(&mut app, &registration), Some(json!({"swatch": "[Registration]"})));
+
+    app.run("window.previousDocument", json!({})).unwrap();
+    assert_eq!(app.session.active().map(|st| st.uid), Some(home.0));
+    app.run("swatch.delete", json!({"names": ["Ink"]})).unwrap();
+    app.run("swatch.new", yellow).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &row), alone, "another swatch has the dragged one's name now");
+
+    let group = PanelDrag::Paint { paint: Paint::None, params: Value::Null, rows: None, library: None, source: None };
+    assert!(!takes_drag(&group, Some(home)), "a color group has no paint");
+    let pattern = PanelDrag::paint(vectorcraft_doc::pattern::pattern_paint("Dots"));
+    assert!(!takes_drag(&pattern, Some(home)));
+    let art = PanelDrag::Art { document: home.0, reverts: home.1, ids: Vec::new() };
+    assert!(!takes_drag(&art, Some(home)));
+
+    let colors = |app: &VectorcraftApp| {
+        let row = &app.ui.find_replace_art_panel.conditions[0];
+        (row.find_color.clone(), row.replace_color.clone())
+    };
+    let before = colors(&app);
+    app.session.doc_mut().unwrap().reverts += 1;
+    take_drop(&mut app, FIND, &row);
+    take_drop(&mut app, REPLACE, &row);
+    assert_eq!(colors(&app), before);
+}
+
+/// A dragged tint uses its captured color after its base swatch changes. A Registration tint keeps its link and
+/// tint in another document with a swatch of the same name.
+#[test]
+fn a_dragged_tint_keeps_the_color_it_started_with() {
+    use crate::panels::swatches::{DragStart, index_of};
+
+    let mut app = app();
+    let [tint, mark] = ["Ink", "[Registration]"].map(|base| {
+        let made = app.run("swatch.new", json!({"swatch": base, "tint": 40})).unwrap();
+        made["name"].as_str().unwrap().to_owned()
+    });
+    let (tint_row, mark_row, tint_color) = {
+        let st = app.session.active().unwrap();
+        let start = DragStart::of(st, index_of(&app));
+        let color = st.doc.tint_paint("Ink", 0.4).and_then(|paint| paint.color()).unwrap();
+        (start.swatch(&tint), start.swatch(&mark), color)
+    };
+    app.run("swatch.edit", json!({"name": "Ink", "color": {"c": 0, "m": 0, "y": 100, "k": 0}})).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &tint_row), Some(ColorPick::color(tint_color)));
+
+    app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": mark, "color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    let st = app.session.active().unwrap();
+    let expected = ColorPick::swatch(st.uid, &st.doc, "[Registration]", Some(0.4)).unwrap();
+    assert_eq!(ColorPick::of_drag(&mut app, &mark_row), Some(expected));
 }
 
 /// Without an active field the strip paints: a click the fill and an Alt-click the stroke.

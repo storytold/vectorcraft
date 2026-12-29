@@ -10,7 +10,7 @@ use std::sync::Arc;
 use vectorcraft_color::Color;
 use vectorcraft_color::gradient::TintSource;
 
-use super::paint::Global;
+use super::paint::{Global, Named};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum V {
@@ -330,11 +330,25 @@ pub struct Names {
     pub(super) sources: Arc<HashMap<String, Color>>,
     /// The names of the global process colors of a CMYK document ([`Names::is_process`]).
     pub(super) process: Arc<HashSet<String>>,
+    /// Those of them that are process colors because a mesh says so, until the type colors are known
+    /// ([`Names::type_before_mesh`]).
+    pub(super) process_of_mesh: HashSet<String>,
 }
 
 impl Names {
     pub fn new(encoding: NameEncoding) -> Self {
         Self { encoding, ..Self::default() }
+    }
+
+    /// Give each name that only a mesh makes a process color the kind of the first of the type colors
+    /// `of_type` that has it: a type color defines the swatch it shares with a mesh's process color.
+    pub(super) fn type_before_mesh(&mut self, of_type: &[Named]) {
+        let mut of_mesh = std::mem::take(&mut self.process_of_mesh);
+        for n in of_type {
+            if of_mesh.remove(&n.name) && n.spot {
+                Arc::make_mut(&mut self.process).remove(&n.name);
+            }
+        }
     }
 
     /// Take the colors `inks` of named colors, by name, for names that have none yet. Only a CMYK

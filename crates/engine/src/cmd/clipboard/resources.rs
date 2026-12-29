@@ -658,6 +658,30 @@ impl Used {
     }
 }
 
+/// Keep the symbols and patterns that `doc`'s layers use directly or through the definitions they
+/// reach.
+pub(in crate::cmd) fn retain_art_symbols_and_patterns(doc: &mut Document) {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return;
+    }
+    let used = {
+        let brushes = OnceCell::new();
+        let defs = Defs::of(doc, &brushes);
+        let layers = doc.layers.iter().map(|n| &**n);
+        Used::of(&defs, layers)
+    };
+    doc.symbols.retain(|s| used.has(Res::Symbol, &s.name));
+    doc.patterns.retain(|p| used.has(Res::Pattern, &p.name));
+}
+
+/// Whether the art of `n` itself names a symbol, a pattern or a brush, whose art can hold images.
+pub(in crate::cmd) fn names_art_resources(n: &Node) -> bool {
+    let mut names = false;
+    let mut found = |r: Ref<'_>| names |= matches!(r, Ref::Name(Res::Symbol | Res::Pattern | Res::Brush, _) | Ref::PlacedBrush(..));
+    node_refs(n, &mut found);
+    names
+}
+
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
 pub struct ArtResources {
     /// Changes when any resource the art uses changes, and only then.
@@ -2054,11 +2078,19 @@ impl Imported {
 impl Clipboard {
     /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
-    /// `src` keeps the name.
+    /// `src` keeps the name. Nodes that share too large an opacity mask keep the stored names too
+    /// ([`Self::check_mask_copies`]): finding the fonts copies the mask of each node.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
+        let shared_mask_objects = crate::cmd::object::shared_mask_objects(&nodes);
+        let clip = Self { shared_mask_objects, ..Self::gather_resources(src, nodes) };
+        if clip.check_mask_copies(1).is_err() { clip } else { Session::resolve_clipboard_fonts(src, clip) }
+    }
+
+    /// `nodes` and the resources they use, with their font names as stored in `src`.
+    pub(super) fn gather_resources(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
+        Self::with_used(src, &used, &library, nodes)
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named

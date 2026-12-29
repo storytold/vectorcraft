@@ -1,8 +1,6 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
-use super::glow::{inner_glow_filter, written_opacity};
-use super::nodes::{
-    MASK, UNDECODED, doc_path, holds_warp_pieces, item_paints, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
-};
+use super::glow::inner_glow_filter;
+use super::nodes::{MASK, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::text::extra_decimals;
 use super::{
@@ -170,18 +168,17 @@ pub(crate) fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) 
 /// [`shown_gradient`] leaves out.
 const LEFT_OUT_STRAY: f32 = 1.0 / 255.0;
 
-/// The offsets of `g`'s own stops, and of its midpoints that [`shown_gradient`] keeps, each with its
-/// midpoint ([`vectorcraft_color::Gradient::expanded_with_midpoints`]): those between two stops whose
-/// inks mix are replaced by the stops of the mix. Other arguments: as [`shown_gradient`]'s.
-fn own_places(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient, in_mask: bool) -> Vec<(f32, Option<f32>)> {
-    // Two swatches that are not both spot inks of the document mix as plain colors do.
-    let mixed = |[a, b]: [&vectorcraft_color::GradientStop; 2]| {
-        a.mixes_inks_with(b) && {
-            let pair = vectorcraft_color::Gradient { midpoints: g.midpoints, ..vectorcraft_color::Gradient::new(g.kind, vec![a.clone(), b.clone()]) };
-            vectorcraft_doc::inks::shown_gradient_in(doc, &pair, in_mask).is_some()
-        }
-    };
-    let mut pairs = g.stops.windows(2).map(|p| mixed([&p[0], &p[1]]));
+/// The offsets of a gradient's own stops, and of its midpoints that [`shown_gradient`] keeps, each
+/// midpoint with its value ([`vectorcraft_color::Gradient::expanded_with_midpoints`]).
+type Places = Vec<(f32, Option<f32>)>;
+
+/// The [`Places`] of `g`, without the midpoints between two stops whose colors mix on a curve (the
+/// pairs that are true in `mixed`): the stops of the mix replace those.
+fn own_places(g: &vectorcraft_color::Gradient, mixed: &[bool]) -> Places {
+    if !g.method.is_classic() {
+        return g.stops.iter().map(|s| (s.offset, None)).collect();
+    }
+    let mut pairs = mixed.iter().copied();
     let mut replaced = false;
     let mut places = Vec::new();
     for (offset, _, _, mid) in g.expanded_with_midpoints() {
@@ -195,10 +192,80 @@ fn own_places(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient, 
     places
 }
 
+/// Which pairs of neighboring stops of `g` mix their inks on a curve of its own, in display colors.
+/// Other arguments: as [`shown_gradient`]'s.
+fn mixed_pairs(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient, in_mask: bool) -> Vec<bool> {
+    // Two swatches that are not both spot inks of the document mix as plain colors do.
+    let mixed = |[a, b]: [&vectorcraft_color::GradientStop; 2]| {
+        a.mixes_inks_with(b) && {
+            let pair = vectorcraft_color::Gradient { midpoints: g.midpoints, ..vectorcraft_color::Gradient::new(g.kind, vec![a.clone(), b.clone()]) };
+            vectorcraft_doc::inks::shown_gradient_in(doc, &pair, in_mask).is_some()
+        }
+    };
+    g.stops.windows(2).map(|p| mixed([&p[0], &p[1]])).collect()
+}
+
+/// A color and opacity as they show, each channel from 0 to 1.
+fn look(color: &Color, opacity: f32) -> [f32; 4] {
+    let [r, g, b] = color.to_rgb();
+    [r, g, b, opacity]
+}
+
+/// Is a color and opacity `a` more than [`LEFT_OUT_STRAY`] from `b`, as they show?
+fn strays((a, a_opacity): (Color, f32), (b, b_opacity): (Color, f32)) -> bool {
+    look(&a, a_opacity).iter().zip(look(&b, b_opacity)).any(|(a, b)| (a - b).abs() > LEFT_OUT_STRAY)
+}
+
+/// Gradient `g` as the ink planes of a CMYK document draw it ([`vectorcraft_doc::inks::ink_ramp`]),
+/// with the [`Places`] of its own stops and midpoints. Between two stops where a mix of the display
+/// colors that their inks show stays within [`LEFT_OUT_STRAY`] of the inks, it has the midpoint alone.
+/// `None` where that is so between all of them and their inks show the stops' own colors: the gradient
+/// is written as it is.
+fn drawn_in_inks(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient) -> Option<(vectorcraft_color::Gradient, Places)> {
+    let mut drawn = vectorcraft_doc::inks::ink_ramp(doc, g)?;
+    // The gradient with the colors that the inks of its own stops show.
+    let mut shown = g.without_links();
+    // For each drawn stop, the gradient's own stop at or before it, and whether it is that stop.
+    let mut origins = Vec::with_capacity(drawn.stops.len());
+    let mut passed = 0;
+    for s in &drawn.stops {
+        let own = shown.stops.get_mut(passed).filter(|own| own.offset == s.offset);
+        let is_own = own.is_some();
+        if let Some(own) = own {
+            own.color = s.color;
+            passed += 1;
+        }
+        origins.push((passed.saturating_sub(1), is_own));
+    }
+    let recolored = g.stops.iter().zip(&shown.stops).any(|(own, inks)| strays((own.color, own.opacity), (inks.color, inks.opacity)));
+    // For each stop, whether the inks between it and the next one show otherwise than a mix of the two.
+    let mut mixed = vec![false; g.stops.len()];
+    let plain = shown.sampler();
+    for (s, &(at, own)) in drawn.stops.iter().zip(&origins) {
+        mixed[at] |= !own && strays(plain(s.offset), (s.color, s.opacity));
+    }
+    // An offset that isn't a number matches none: then every stop is kept.
+    if passed < g.stops.len() {
+        mixed.fill(true);
+    }
+    if !recolored && !mixed.contains(&true) {
+        return None;
+    }
+    // The other methods mix the display colors on a curve, which the drawn stops follow.
+    if !g.method.is_classic() {
+        mixed.fill(true);
+    }
+    let places = own_places(g, &mixed);
+    let midpoints: HashSet<u32> = places.iter().filter(|(_, mid)| mid.is_some()).map(|(offset, _)| offset.to_bits()).collect();
+    let mut origins = origins.into_iter();
+    drawn.stops.retain(|s| origins.next().is_some_and(|(at, own)| own || mixed[at] || midpoints.contains(&s.offset.to_bits())));
+    Some((drawn, places))
+}
+
 /// Give each of `stops`, the written stops of the mix of a gradient ([`shown_gradient`]), that stands
-/// for a midpoint among the gradient's `own` places ([`own_places`]) that midpoint. The mix of a CMYK
-/// document ([`vectorcraft_color::Gradient::in_inks`]) has midpoints as ordinary stops.
-fn mark_midpoints(own: Vec<(f32, Option<f32>)>, stops: &mut [(f32, Color, f32, Option<f32>)]) {
+/// for a midpoint among the gradient's `own` places that midpoint. The mix of a CMYK document
+/// ([`vectorcraft_color::Gradient::in_inks`]) has midpoints as ordinary stops.
+fn mark_midpoints(own: Places, stops: &mut [(f32, Color, f32, Option<f32>)]) {
     let mut left = stops.iter_mut().peekable();
     for (offset, mid) in own {
         while left.next_if(|s| s.0 < offset).is_some() {}
@@ -211,25 +278,36 @@ fn mark_midpoints(own: Vec<(f32, Option<f32>)>, stops: &mut [(f32, Color, f32, O
     }
 }
 
-/// Gradient `g` as the canvas shows it, in an opacity mask when `in_mask`, two spot inks side by side
+/// Gradient `g` as the canvas shows it, in an opacity mask when `in_mask`: two spot inks side by side
 /// printed over each other and tints mixed as their ink is defined
-/// ([`vectorcraft_doc::inks::shown_gradient_in`]), with only as many of the stops added for that as a
+/// ([`vectorcraft_doc::inks::shown_gradient_in`]), and in a CMYK document, outside a mask, all its
+/// colors mixed in inks ([`drawn_in_inks`]). It has only as many of the stops added for that as a
 /// straight RGB mix between them needs to stay within [`LEFT_OUT_STRAY`] of the others. The
-/// gradient's own stops and midpoints all stay ([`own_places`]).
+/// gradient's own stops all stay, and so do its midpoints outside those mixes.
 pub(crate) fn shown_gradient<'g>(
     doc: &vectorcraft_doc::Document,
     g: &'g vectorcraft_color::Gradient,
     in_mask: bool,
 ) -> Cow<'g, vectorcraft_color::Gradient> {
-    let Some(mut shown) = vectorcraft_doc::inks::shown_gradient_in(doc, g, in_mask) else { return Cow::Borrowed(g) };
+    shown_with_places(doc, g, in_mask).map_or(Cow::Borrowed(g), |(shown, _)| Cow::Owned(shown))
+}
+
+/// [`shown_gradient`] with the [`Places`] of the stops and midpoints that are the gradient's own.
+/// `None` when it is written as it is.
+fn shown_with_places(
+    doc: &vectorcraft_doc::Document,
+    g: &vectorcraft_color::Gradient,
+    in_mask: bool,
+) -> Option<(vectorcraft_color::Gradient, Places)> {
+    let in_inks = doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !in_mask;
+    let (mut shown, places) = if in_inks {
+        drawn_in_inks(doc, g)?
+    } else {
+        let shown = vectorcraft_doc::inks::shown_gradient_in(doc, g, in_mask)?;
+        (shown, own_places(g, &mixed_pairs(doc, g, in_mask)))
+    };
     let all = std::mem::take(&mut shown.stops);
-    let looks: Vec<[f32; 4]> = all
-        .iter()
-        .map(|s| {
-            let [r, g, b] = s.color.to_rgb();
-            [r, g, b, s.opacity]
-        })
-        .collect();
+    let looks: Vec<[f32; 4]> = all.iter().map(|s| look(&s.color, s.opacity)).collect();
     // A stop that shares its offset with both ends isn't on a line between them (the way is not a number).
     let straight = |from: usize, to: usize| {
         let (Some(a), Some(b)) = (all.get(from), all.get(to)) else { return false };
@@ -238,7 +316,7 @@ pub(crate) fn shown_gradient<'g>(
             (0..4).all(|c| (looks[from][c] + (looks[to][c] - looks[from][c]) * along - looks[i][c]).abs() <= LEFT_OUT_STRAY)
         })
     };
-    let mut own = own_places(doc, g, in_mask).into_iter().map(|(offset, _)| offset).peekable();
+    let mut own = places.iter().map(|(offset, _)| *offset).peekable();
     let mut last = 0;
     for (i, s) in all.iter().enumerate() {
         while own.next_if(|offset| *offset < s.offset).is_some() {}
@@ -248,18 +326,27 @@ pub(crate) fn shown_gradient<'g>(
             shown.stops.push(s.clone());
         }
     }
-    Cow::Owned(shown)
+    Some((shown, places))
 }
 
-/// `g` with its gradient as [`shown_gradient`] gives it, the stops of a mix then in display RGB and
-/// unlinked: what is cut from it has the colors on screen and mixes no inks again.
+/// `g` with its gradient as [`shown_gradient`] gives it when the canvas mixes spot inks in it
+/// ([`mixes_spot_inks`]), the stops then in display RGB and unlinked: what is cut from it has the
+/// colors on screen and mixes no inks again. What the canvas cuts from another gradient mixes
+/// afterwards.
 pub(super) fn shown_ramp<'g>(doc: &vectorcraft_doc::Document, g: &'g GradientPaint, in_mask: bool) -> Cow<'g, GradientPaint> {
-    let Cow::Owned(shown) = shown_gradient(doc, &g.gradient, in_mask) else { return Cow::Borrowed(g) };
-    let mut gradient = shown.without_links();
+    if !mixes_spot_inks(doc, &g.gradient, in_mask) {
+        return Cow::Borrowed(g);
+    }
+    let mut gradient = shown_gradient(doc, &g.gradient, in_mask).without_links();
     for stop in &mut gradient.stops {
         stop.color = Color::from_display_rgb(stop.color.to_rgb());
     }
     Cow::Owned(GradientPaint { gradient, ..g.clone() })
+}
+
+/// Does the canvas mix spot inks in `g` ([`vectorcraft_doc::inks::shown_gradient_in`])?
+pub(super) fn mixes_spot_inks(doc: &vectorcraft_doc::Document, g: &vectorcraft_color::Gradient, in_mask: bool) -> bool {
+    vectorcraft_doc::inks::shown_gradient_in(doc, g, in_mask).is_some()
 }
 
 /// Stroke `s` with its gradient, if it has one, as [`shown_ramp`] gives it.
@@ -349,10 +436,28 @@ impl Writer<'_> {
         }
     }
 
-    /// `#rrggbb` for `color`, noted with [`Self::note_color`].
+    /// `#rrggbb` for `color` as the canvas shows it ([`Self::shown_solid`]), noted with
+    /// [`Self::note_color`].
     fn hex(&mut self, color: &Color, swatch: Option<&str>) -> String {
         self.note_color(color, swatch);
-        color.to_hex()
+        self.shown_solid(color).to_hex()
+    }
+
+    /// Solid color `color` as the canvas shows it in the art being written: in the inks of a CMYK
+    /// document ([`vectorcraft_doc::inks::shown_solid`]), but as it is in an opacity mask. Where the
+    /// two differ, the definition it is in serves only art in a mask or only art outside one.
+    fn shown_solid(&mut self, color: &Color) -> Color {
+        if !self.separates(color) {
+            return *color;
+        }
+        let shown = vectorcraft_doc::inks::shown_solid(self.doc, color);
+        self.canvas_space.mask_images += usize::from(shown.to_rgba8(1.0) != color.to_rgba8(1.0));
+        if self.canvas_space.in_mask { *color } else { shown }
+    }
+
+    /// Does the document draw `color` outside opacity masks in the inks it separates into?
+    fn separates(&self, color: &Color) -> bool {
+        self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !matches!(color, Color::Cmyk { .. })
     }
 
     /// Note each of gradient `g`'s own stops with [`Self::note_color`] (the in-between stops the
@@ -388,14 +493,9 @@ impl Writer<'_> {
         }
     }
 
-    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
-        let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let source = opaque.then(|| match color {
-            Color::Rgb { r, g, b } => [0, r.to_bits(), g.to_bits(), b.to_bits(), 0],
-            Color::Cmyk { c, m, y, k } => [1, c.to_bits(), m.to_bits(), y.to_bits(), k.to_bits()],
-            Color::Gray { k } => [2, k.to_bits(), 0, 0, 0],
-            Color::Lab { l, a, b } => [3, l.to_bits(), a.to_bits(), b.to_bits(), 0],
-        });
+    /// The key of the pixels of `im` colorized with `color`, which shows as `rgb`.
+    fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, rgb: [u8; 3], opaque: bool) -> super::ColorizedKey {
+        let source = opaque.then(|| (color.key(), self.canvas_space.in_mask && self.separates(&color)));
         (im.key.clone(), im.width, im.height, (self.tiny() || opaque).then_some(rgb), opaque, source)
     }
 
@@ -406,8 +506,12 @@ impl Writer<'_> {
     /// `swatch` is the swatch `color` is linked to, if any.
     pub(super) fn colorized_image(&mut self, n: &Node, im: &vectorcraft_doc::ImageObject, color: Color, swatch: Option<&str>, blob: &ImageBlob) {
         let opaque = n.colorize_opaque();
-        let key = self.colorized_key(im, color, opaque);
-        let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let shown = self.shown_solid(&color);
+        // The tints of an opaque image can show otherwise in a mask when its color does not.
+        self.canvas_space.mask_images += usize::from(opaque && self.separates(&color));
+        let [r, g, b, _] = shown.to_rgba8(1.0);
+        let rgb = [r, g, b];
+        let key = self.colorized_key(im, color, rgb, opaque);
         // An image with pixels of its own (a glyph's art) has a key that names no image of the document.
         let (image, bilevel) = if let Some(made) = self.colorized.get(&key).filter(|_| im.pixels.is_none()) {
             made.clone()
@@ -435,8 +539,8 @@ impl Writer<'_> {
                 rgba.extend_from_slice(&if opaque {
                     let own = own_alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
                     // Scale the source inks before converting, once per darkness level.
-                    let [r, g, b] = *tints[usize::from(alpha)]
-                        .get_or_insert_with(|| color.tinted(f32::from(alpha) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    let [r, g, b, _] =
+                        *tints[usize::from(alpha)].get_or_insert_with(|| self.shown_solid(&color.tinted(f32::from(alpha) / 255.0)).to_rgba8(1.0));
                     [r, g, b, own]
                 } else if self.tiny() {
                     [rgb[0], rgb[1], rgb[2], alpha]
@@ -497,7 +601,7 @@ impl Writer<'_> {
         self.depth += 1;
         self.line(&format!("<g transform=\"{transform}\">"));
         self.depth += 1;
-        self.line(&format!("<rect width=\"{}\" height=\"{}\" fill=\"{}\"{sampling}/>", im.width, im.height, color.to_hex()));
+        self.line(&format!("<rect width=\"{}\" height=\"{}\" fill=\"{}\"{sampling}/>", im.width, im.height, shown.to_hex()));
         self.depth -= 1;
         self.line("</g>");
         self.depth -= 1;
@@ -755,13 +859,17 @@ impl Writer<'_> {
         PatternPlacement { key, bent, placed, decimals }
     }
 
-    /// Note a gradient whose inks mix otherwise in an opacity mask of a CMYK document
-    /// ([`vectorcraft_doc::inks::shown_gradient_in`]): the definition it is in serves only art in a
-    /// mask or only art outside one.
+    /// Note a gradient that shows otherwise in an opacity mask of a CMYK document
+    /// ([`shown_gradient`]): the definition it is in serves only art in a mask or only art outside one.
     fn note_mask_mix(&mut self, g: &vectorcraft_color::Gradient) {
-        let mixes = |in_mask| vectorcraft_doc::inks::shown_gradient_in(self.doc, g, in_mask).is_some();
-        let differs = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && (mixes(false) || mixes(true));
-        self.canvas_space.mask_images += usize::from(differs);
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        self.note_mask_mix_of(g, cmyk && matches!(shown_gradient(self.doc, g, false), Cow::Owned(_)));
+    }
+
+    /// [`Self::note_mask_mix`], given whether `g` gets stops for its inks outside a mask of a CMYK document.
+    fn note_mask_mix_of(&mut self, g: &vectorcraft_color::Gradient, in_inks: bool) {
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        self.canvas_space.mask_images += usize::from(cmyk && (in_inks || mixes_spot_inks(self.doc, g, true)));
     }
 
     /// [`Self::note_mask_mix`] for the gradient of `paint`, if it has one.
@@ -774,7 +882,9 @@ impl Writer<'_> {
     /// `g` as the canvas shows it in the art being written, for paint sampled from it.
     fn sampled_gradient<'g>(&mut self, g: &'g GradientPaint) -> Cow<'g, GradientPaint> {
         self.note_mask_mix(&g.gradient);
-        match vectorcraft_doc::inks::shown_gradient_in(self.doc, &g.gradient, self.canvas_space.in_mask) {
+        let in_mask = self.canvas_space.in_mask;
+        let in_inks = if in_mask { None } else { vectorcraft_doc::inks::ink_ramp(self.doc, &g.gradient) };
+        match in_inks.or_else(|| vectorcraft_doc::inks::shown_gradient_in(self.doc, &g.gradient, in_mask)) {
             Some(gradient) => Cow::Owned(GradientPaint { gradient, ..g.clone() }),
             None => Cow::Borrowed(g),
         }
@@ -784,8 +894,8 @@ impl Writer<'_> {
     /// Identical gradients share one def; a gradient from a swatch takes the swatch's name as its
     /// id. A midpoint other than halfway is written as an extra stop marked `data-vc-midpoint`, or
     /// for a Smooth one as the stops along its curve, each marked with the midpoint and `smooth`
-    /// (what import turns back into a midpoint). Between two spot inks, stops follow the colors of
-    /// the inks printed over each other ([`shown_gradient`]).
+    /// (what import turns back into a midpoint). Between two spot inks, and between any two colors of a
+    /// CMYK document, stops follow the colors of the mixed inks ([`shown_gradient`]).
     fn gradient_def(&mut self, g: &GradientPaint, bounds: Rect) -> String {
         if g.gradient.kind == GradientKind::Freeform {
             // Object fills and strokes are images (see `raster_paint`); characters' paints aren't.
@@ -846,18 +956,23 @@ impl Writer<'_> {
         };
         self.note_gradient_colors(&g.gradient);
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
-        self.note_mask_mix(&g.gradient);
-        let shown = shown_gradient(self.doc, &g.gradient, self.canvas_space.in_mask);
-        let mixes = matches!(shown, Cow::Owned(_));
+        let shown = shown_with_places(self.doc, &g.gradient, self.canvas_space.in_mask);
+        if self.canvas_space.in_mask {
+            self.note_mask_mix(&g.gradient);
+        } else {
+            self.note_mask_mix_of(&g.gradient, shown.is_some());
+        }
+        let mixes = shown.is_some();
         // Smooth curves and ink mixes need more precision for their added stops.
         let mut decimals = match (curve.is_empty(), mixes) {
             (false, _) => smooth_offset_decimals(&g.gradient.stops),
             (true, true) => 6,
             (true, false) => 4,
         };
-        let mut expanded: Vec<_> = shown.expanded_with_midpoints().collect();
-        if mixes {
-            mark_midpoints(own_places(self.doc, &g.gradient, self.canvas_space.in_mask), &mut expanded);
+        let written = shown.as_ref().map_or(&g.gradient, |(shown, _)| shown);
+        let mut expanded: Vec<_> = written.expanded_with_midpoints().collect();
+        if let Some((_, places)) = shown {
+            mark_midpoints(places, &mut expanded);
             decimals = crate::stop_decimals(|| expanded.iter().map(|s| f64::from(s.0)), decimals, 9);
         }
         let own: HashSet<u32> = g.gradient.stops.iter().map(|s| s.offset.to_bits()).collect();
@@ -1080,7 +1195,7 @@ impl Writer<'_> {
     /// ([`Self::drawn_axis_scales`]). The canvas's sampling grid sets the colors that extend past the box
     /// ([`freeform_pixels`]). A linear, radial, conic or diamond gradient is sampled at the
     /// document's raster effects resolution (at most [`MAX_GRADIENT_PX`] a side), with dither's
-    /// noise on a fill and two spot inks side by side printed over each other
+    /// noise on a fill and the inks of a CMYK document mixed as on the canvas
     /// ([`Self::sampled_gradient`]).
     /// Art that the page shows enlarged ([`Self::page_placement`]) is sampled for its size there, so a
     /// cell of dither's noise is one pixel at the raster effects resolution on the page. The noise
@@ -1129,7 +1244,10 @@ impl Writer<'_> {
         } else {
             let (rgba, cols, rows, mask_dependent) = if freeform {
                 let points = g.freeform_on(b);
-                let mask_dependent = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && points.shared_model() == Some(Model::Lab);
+                // A CMYK document draws its art in inks, but not in a mask. CMYK points show the same in
+                // both on the painted box; past it, the cells at its edge mix in inks or in screen colors.
+                let mask_dependent =
+                    self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && (points.shared_model() != Some(Model::Cmyk) || cover != b);
                 let in_inks = mask_dependent && !self.canvas_space.in_mask;
                 let least = self.drawn_axis_scales();
                 let (rgba, cols, rows, covered) = freeform_pixels(&points, b, cover, self.canvas_placement(), least, in_inks);
@@ -1561,11 +1679,13 @@ impl Writer<'_> {
                 ),
                 None => String::new(),
             };
-            if let RasterFx::DropShadow { color, darkness: None, .. } | RasterFx::OuterGlow { color, .. } | RasterFx::InnerGlow { color, .. } = f {
-                self.note_color(color, None);
-            }
-            let flood = |c: &vectorcraft_color::Color, o: f32| {
-                format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", c.to_hex(), fmt_num(o as f64, 3))
+            let flood = match f {
+                RasterFx::DropShadow { color, opacity, darkness: None, .. }
+                | RasterFx::OuterGlow { color, opacity, .. }
+                | RasterFx::InnerGlow { color, opacity, .. } => {
+                    format!("<feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>", self.hex(color, None), fmt_num(f64::from(*opacity), 3))
+                }
+                _ => String::new(),
             };
             let gain = match f {
                 RasterFx::InnerGlow { .. } => self.glow_gain(n, item, fx.get(..k).unwrap_or_default()).map(|gain| fmt_num(gain, 6)),
@@ -1582,23 +1702,19 @@ impl Writer<'_> {
                     fmt_num(*opacity as f64, 3),
                     offset = fmt_num(-f64::from(*darkness), 4)
                 ),
-                RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => format!(
-                    "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\"/><feOffset dx=\"{}\" dy=\"{}\" result=\"shadow\"/>{}<feComposite in2=\"shadow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
+                RasterFx::DropShadow { dx, dy, blur, .. } => format!(
+                    "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\"/><feOffset dx=\"{}\" dy=\"{}\" result=\"shadow\"/>{flood}<feComposite in2=\"shadow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
                     sd(*blur),
                     self.num(*dx),
-                    self.num(*dy),
-                    flood(color, *opacity)
+                    self.num(*dy)
                 ),
                 // The glow blurs a solid silhouette (alpha × 255 makes any alpha full) grown by a quarter raster pixel.
-                RasterFx::OuterGlow { opacity, blur, color, .. } => format!(
-                    "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer><feMorphology operator=\"dilate\" radius=\"{}\"/><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>{}<feComposite in2=\"glow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
+                RasterFx::OuterGlow { blur, .. } => format!(
+                    "<feComponentTransfer in=\"SourceAlpha\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer><feMorphology operator=\"dilate\" radius=\"{}\"/><feGaussianBlur stdDeviation=\"{}\" result=\"glow\"/>{flood}<feComposite in2=\"glow\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"paint\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
                     fmt_num(grow, 3),
-                    sd(*blur),
-                    flood(color, *opacity)
+                    sd(*blur)
                 ),
-                RasterFx::InnerGlow { opacity, blur, color, center, .. } => {
-                    inner_glow_filter(*blur, *center, &flood(color, *opacity), gain.as_deref())
-                }
+                RasterFx::InnerGlow { blur, center, .. } => inner_glow_filter(*blur, *center, &flood, gain.as_deref()),
                 RasterFx::Feather { radius, wide: true } => wide_feather_filter(*radius),
                 RasterFx::Feather { radius, .. } => {
                     let painted = filters_paint_silhouette(fx.get(..k).unwrap_or_default());
@@ -1694,13 +1810,13 @@ impl Writer<'_> {
         let holds = |c: &Node, at: DrawnPlace| {
             // The luminance of a mask's art counts, where a shadow, often black, hides as well as shows.
             let matches = |f: &vectorcraft_effects::RasterFx| found(f) && !(at.in_mask() && has_halo(f));
-            node_appearances(c).any(|ap| {
-                written_effect(&ap.effects, true, matches)
-                    || ap
-                        .items
-                        .iter()
-                        .filter(|i| item_paints(i) && written_opacity(i.opacity()) > 0.0)
-                        .any(|i| written_effect(i.effects(), false, matches))
+            let path = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            node_appearances(c).enumerate().any(|(k, ap)| {
+                // Type and groups draw art of their own under the effects. A path, also one that type
+                // follows, draws only its fills and strokes, or what the effects paint without any.
+                let paints = || ap.items.iter().any(|i| self.item_draws(i, at)) || vectorcraft_effects::paints_without_input(&ap.effects);
+                written_effect(&ap.effects, true, matches) && (!path && k == 0 || paints())
+                    || ap.items.iter().filter(|i| self.item_draws(i, at)).any(|i| written_effect(i.effects(), false, matches))
             })
         };
         if let Some(i) = item {
@@ -1764,9 +1880,9 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// [`MAX_FREEFORM_PX`], that many larger pixels span `cover` along that axis.
 /// The canvas's grid sets the colors past the box. Those colors extend from the centers of its
 /// edge cells, whose size depends on the area `placed` gives `b`. When `in_inks` is true, the
-/// canvas can sample Lab points in larger cells ([`Freeform::page_grid`]).
+/// colors show in the inks they separate into ([`vectorcraft_doc::inks::freeform_pixels`]).
 fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, least: [f64; 2], in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
-    use vectorcraft_color::freeform::{PAGE_PX, grid_size, spread_scale};
+    use vectorcraft_color::freeform::{PAGE_PX, grid_size};
     let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), PAGE_PX * w.max(h));
     // An enlarged size has the most cells along its longer side only: the other keeps its own.
     let sizes = [[1.0; 2], axis_scales(placed), least].map(|[x, y]| grid(b.width() * x.max(1.0), b.height() * y.max(1.0)));
@@ -1784,11 +1900,8 @@ fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, leas
     let (cols, x0, x1) = along(cols, cell_w, (b.x0, b.x1), (cover.x0, cover.x1));
     let (rows, y0, y1) = along(rows, cell_h, (b.y0, b.y1), (cover.y0, cover.y1));
     let cover = Rect::new(x0, y0, x1, y1);
-    let canvas = points.page_grid(b, placed.determinant().abs().sqrt(), in_inks);
-    let field = points.model_field(spread_scale(b)).padded(b, canvas);
-    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let rgba = field.display_grid(cover, cols, rows).flat_map(|([red, green, blue], a)| [q(red), q(green), q(blue), q(a)]).collect();
-    (rgba, cols, rows, cover)
+    let scale = placed.determinant().abs().sqrt();
+    (vectorcraft_doc::inks::freeform_pixels(points, b, scale, cover, (cols, rows), in_inks), cols, rows, cover)
 }
 
 /// Wedges a conic gradient with opaque stops is written as: one a degree.
@@ -2001,28 +2114,27 @@ pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
 /// there, times the blurred silhouette over the part of its range that the canvas uses. The silhouette
 /// is solid (alpha × 255 makes any alpha full), so translucent art fades as opaque art does.
 fn wide_feather_filter(radius: f64) -> String {
-    use vectorcraft_effects::pixel::{WIDE_FEATHER_BLUR, WIDE_FEATHER_CLEAR, WIDE_FEATHER_RANGE};
-    let levels = |sigma: f64, slope: f64, intercept: f64, name: &str| {
+    let [edge, soft] = crate::import::WIDE_FEATHER_STEPS;
+    let levels = |(share, slope, intercept): (f64, f64, f64), name: &str| {
         format!(
             "<feGaussianBlur in=\"solid\" stdDeviation=\"{}\"/><feComponentTransfer result=\"{name}\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"{}\"/></feComponentTransfer>",
-            sd(2.0 * sigma),
+            sd(2.0 * share * radius),
             fmt_num(slope, 4),
             fmt_num(intercept, 4)
         )
     };
-    let edge = levels(0.4 * radius, 2.0, -1.0, "edge");
-    let soft = levels(WIDE_FEATHER_BLUR * radius, 1.0 / WIDE_FEATHER_RANGE, -WIDE_FEATHER_CLEAR / WIDE_FEATHER_RANGE, "soft");
+    let (edge, soft) = (levels(edge, "edge"), levels(soft, "soft"));
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"solid\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     format!("{solid}{edge}{soft}<feComposite in=\"SourceGraphic\" in2=\"edge\" operator=\"in\"/><feComposite in2=\"soft\" operator=\"in\"/>")
 }
 
 /// How far past the art the region of an Inner Glow's or a Feather's filter reaches, as far as its blur
 /// does. Neither paints there, but an Inner Glow from the edge blurs the area around the art inwards,
-/// and some renderers draw a blur that is cut at the region's edge differently inside the region too. A
-/// Feather with the wide fade has none: it opens as an SVG filter effect, whose reach is its region.
+/// and some renderers draw a blur that is cut at the region's edge differently inside the region too.
 fn blur_room(f: &vectorcraft_effects::RasterFx) -> f64 {
-    use vectorcraft_effects::RasterFx;
+    use vectorcraft_effects::{RasterFx, pixel::WIDE_FEATHER_BLUR};
     match f {
+        RasterFx::Feather { radius, wide: true } => 3.0 * WIDE_FEATHER_BLUR * radius,
         RasterFx::InnerGlow { blur, .. } | RasterFx::Feather { radius: blur, wide: false } => 1.5 * blur,
         _ => 0.0,
     }
@@ -2339,7 +2451,7 @@ mod mixed_stops_tests {
         own.midpoints = MidpointCurve::Smooth;
         let shown = shown_gradient(&doc, &own, false);
         let mut stops: Vec<_> = shown.expanded_with_midpoints().collect();
-        mark_midpoints(own_places(&doc, &own, false), &mut stops);
+        mark_midpoints(own_places(&own, &mixed_pairs(&doc, &own, false)), &mut stops);
         let marks: Vec<_> = stops.iter().filter(|s| s.0 == 0.5).map(|s| (s.1, s.3)).collect();
         assert_eq!((marks[0], marks[marks.len() - 1]), ((inks[1].1, None), (Color::BLACK, None)), "{marks:?}");
     }

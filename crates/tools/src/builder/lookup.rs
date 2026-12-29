@@ -1,6 +1,7 @@
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
+use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 
-use super::clipped::{lines_of, shown};
+use super::clipped::{lines_of, shown, shows_an_outline};
 use super::fill_area::Masks;
 use super::*;
 
@@ -109,25 +110,25 @@ pub fn edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
 
 /// The edge of `group` nearest to `p` within `tol` among its edges that are not hidden.
 pub fn visible_edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
-    visible_edge_near_where(group, p, tol, |_| true)
-}
-
-/// The nearest visible edge among candidates accepted by `takes`.
-pub fn visible_edge_near_where(group: &Node, p: Point, tol: f64, takes: impl Fn(NodeId) -> bool) -> Option<&Arc<Node>> {
-    nearest_edge(edges(group).into_iter().filter(|e| e.visible && takes(e.id)), p, tol)
+    nearest_edge(edges(group).into_iter().filter(|e| e.visible), p, tol)
 }
 
 /// The edges of `group` that are not hidden and that the polyline through the points of each chunk
 /// of `chunks` crosses or comes within [`LP_JOIN_TOL`] of, each once, in the group's order. Each
 /// stretch of the polyline tests only the edge segments whose bounds lie near it.
 pub fn visible_edges_along<'a>(group: &'a Node, chunks: &[Vec<Point>]) -> Vec<&'a Arc<Node>> {
+    edges_along(group, chunks, lp_segments)
+}
+
+/// Finds the visible edges touched by `chunks` using the segments supplied for each path.
+pub(super) fn edges_along<'a>(group: &'a Node, chunks: &[Vec<Point>], segments: impl Fn(&PathData) -> Vec<kurbo::CubicBez>) -> Vec<&'a Arc<Node>> {
     use kurbo::ParamCurveNearest as _;
     let shown: Vec<&Arc<Node>> = edges(group).into_iter().filter(|e| e.visible).collect();
     // Each edge segment, with the index in `shown` of its edge.
     let mut owner: Vec<usize> = vec![];
     let mut segs: Vec<(kurbo::CubicBez, bool)> = vec![];
     for (i, e) in shown.iter().enumerate() {
-        for s in e.path_data().map(lp_segments).unwrap_or_default() {
+        for s in e.path_data().map(&segments).unwrap_or_default() {
             owner.push(i);
             segs.push((s, true));
         }
@@ -282,7 +283,7 @@ fn unstroked(edge: &Node) -> bool {
 }
 
 /// The segments of `pd`.
-fn lp_segments(pd: &PathData) -> Vec<kurbo::CubicBez> {
+pub(super) fn lp_segments(pd: &PathData) -> Vec<kurbo::CubicBez> {
     pd.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))).collect()
 }
 
@@ -585,37 +586,36 @@ pub fn connected_edges_through(group: &Node, start: NodeId, paint: &Paint, throu
     reached.into_iter().filter_map(|i| es.get(i).map(|e| e.id)).collect()
 }
 
-/// The visible Live Paint group with a face under `p` that is not hidden (front-most in paint order).
+/// The visible Live Paint group with a face under `p` that is not hidden, where the clipping masks
+/// around the group show `p` (front-most in paint order).
 pub fn live_paint_at(doc: &Document, p: Point) -> Option<NodeId> {
-    live_paint_at_where(doc, p, |id| doc.is_visible(id))
+    live_paint_at_where(doc, p, HitOptions::default(), |id| doc.is_visible(id))
 }
 
-/// [`live_paint_at`] among the Live Paint groups for which `takes` is true.
-pub(super) fn live_paint_at_where(doc: &Document, p: Point, takes: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+/// [`live_paint_at`] among the Live Paint groups for which `takes` is true, with the clipping masks
+/// that hide art in the view `opt`.
+pub(super) fn live_paint_at_where(doc: &Document, p: Point, opt: HitOptions, takes: impl Fn(NodeId) -> bool) -> Option<NodeId> {
     let mut hit = None;
     doc.walk(|n| {
-        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) {
+        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) && AncestorClips::new(doc, n.id, opt).contains(p) {
             hit = Some(n.id);
         }
     });
     hit
 }
 
-/// Whether `n` contributes an outline with at least one segment to Live Paint Make.
-/// A selected Live Paint group contributes its source paths.
+/// Whether `n` contributes an outline with at least one segment to Live Paint Make, which leaves out
+/// paths that the clipping masks in `n` hide. A selected Live Paint group contributes its source
+/// paths. A path that cannot be cut to its masks counts so the command can report why. Cutting many
+/// paths to their masks takes long, so keep the answer where it is needed on each frame.
 pub fn has_live_paint_outline(n: &Node) -> bool {
-    let has_outline = |n: &Node| {
-        visit_members(n, Take::Sources, &mut |leaf| node_outline(leaf).is_some_and(|(path, _)| path.subpaths.iter().any(|sp| sp.segment_count() > 0)))
-    };
-    if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| has_outline(c)) } else { has_outline(n) }
+    if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| shows_an_outline(c)) } else { shows_an_outline(n) }
 }
 
-/// Which members of an object [`visit_members`] visits: paths and compound paths, without guides
+/// Which members of an object [`collect_members`] collects: paths and compound paths, without guides
 /// and clipping paths.
 #[derive(Clone, Copy)]
 enum Take<'d> {
-    /// Live Paint's sources: the visible ones, a Live Paint group giving its faces and edges.
-    Sources,
     /// What bounds a Fill Area area: a Live Paint group gives only its filled faces and its stroked
     /// edges, and each hidden or locked object is visited in place of what it holds.
     Areas,
@@ -644,38 +644,33 @@ pub fn builder_members<'a>(doc: &Document, n: &'a Node) -> Vec<&'a Node> {
     out
 }
 
+/// Adds the members of `n` to `out` in paint order.
 fn collect_members<'a>(n: &'a Node, take: Take<'_>, out: &mut Vec<&'a Node>) {
-    visit_members(n, take, &mut |member| {
-        out.push(member);
-        false
-    });
-}
-
-/// Visits members in paint order, stopping when `visit` returns true.
-fn visit_members<'a>(n: &'a Node, take: Take<'_>, visit: &mut impl FnMut(&'a Node) -> bool) -> bool {
-    let builder = !matches!(take, Take::Sources);
-    if !n.visible && !builder {
-        return false;
-    }
-    if builder && (!n.visible || n.locked) || take.whole_clip(n) {
-        return visit(n);
+    if !n.visible || n.locked || take.whole_clip(n) {
+        out.push(n);
+        return;
     }
     if n.extras().shaper.is_some() {
-        return n.children().into_iter().flatten().skip(1).any(|c| visit_members(c, take, visit));
+        n.children().into_iter().flatten().skip(1).for_each(|c| collect_members(c, take, out));
+        return;
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => visit(n),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(n),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if matches!(take, Take::Builder(_)) && n.clips() => {
             let mask = n.clipping_path().map(|m| m.id);
-            children.iter().filter(|c| Some(c.id) != mask).any(|c| visit_members(c, take, visit))
+            children.iter().filter(|c| Some(c.id) != mask).for_each(|c| collect_members(c, take, out));
         }
-        NodeKind::Group { .. } if builder && is_live_paint(n) => {
-            faces(n).into_iter().filter(|f| !f.visible || f.locked || (f.opacity > 0.0 && f.appearance.has_drawn_fill())).any(|f| visit(f))
-                || edges(n).into_iter().filter(|e| !e.visible || e.locked || (e.opacity > 0.0 && e.appearance.has_drawn_stroke())).any(|e| visit(e))
+        NodeKind::Group { .. } if is_live_paint(n) => {
+            out.extend(
+                faces(n).into_iter().filter(|f| !f.visible || f.locked || (f.opacity > 0.0 && f.appearance.has_drawn_fill())).map(AsRef::as_ref),
+            );
+            out.extend(
+                edges(n).into_iter().filter(|e| !e.visible || e.locked || (e.opacity > 0.0 && e.appearance.has_drawn_stroke())).map(AsRef::as_ref),
+            );
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| visit_members(c, take, visit)),
-        _ => false,
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| collect_members(c, take, out)),
+        _ => {}
     }
 }
 
@@ -712,6 +707,7 @@ pub fn drawn_outlines(doc: &Document, leaves: &[&Node]) -> Vec<PathData> {
         }
         false
     };
+    // test-lint: allow uncut-outline a split cuts the whole outline, found by a click on the cut map
     leaves.iter().map(|l| if in_live_group(l.id) { None } else { node_outline(l) }.map_or_else(PathData::default, |o| o.0)).collect()
 }
 

@@ -11,6 +11,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, TOO_MUCH};
 use super::interp::{Interp, NO_MEMORY, max_ops, with_live_limit, with_ops_limit};
 use super::obj::{Obj, PsError, Res, live_bytes};
+use super::text::KernAppearances;
 
 /// An interpreter that ran `src`, and how that ended.
 fn ran(src: &str) -> (Interp<'_>, Res) {
@@ -157,6 +158,26 @@ fn what_a_program_holds_is_limited() {
         assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{program}");
         it.release();
     }
+}
+
+/// The room for the states that `kshow` keeps for its letters counts for as long as it is there, also
+/// once the letters are placed and their states are gone.
+#[test]
+fn the_room_for_the_states_of_kshow_letters_counts_until_it_is_free() {
+    let (mut it, end) = ran("0 setgray");
+    assert_eq!(end, Ok(()));
+    let before = live_bytes();
+    let mut kept = KernAppearances::new();
+    for _ in 0..100 {
+        assert_eq!(kept.capture(&mut it), Ok(()));
+    }
+    assert_eq!(kept.take_all(), 100);
+    // A state holds more than its matrix of 48 bytes.
+    let held = live_bytes() - before;
+    assert!(held > 100 * std::mem::size_of::<Affine>(), "{held}");
+    drop(kept);
+    assert_eq!(live_bytes(), before);
+    it.release();
 }
 
 /// Each object drawn in a gradient, and each run of its type, holds a copy of the gradient, which

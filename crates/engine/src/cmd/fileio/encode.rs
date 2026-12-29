@@ -823,6 +823,10 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     if let Some(layers) = layers {
         d.to_mut().layers = layers;
     }
+    if !symbols.is_empty() {
+        // Type that shows a symbol inline is laid out by the symbol's whole art.
+        d.to_mut().keep_inline_sizes_of(doc);
+    }
     for (i, art) in symbols {
         if let Some(s) = d.to_mut().symbols.get_mut(i) {
             s.art = art;
@@ -1077,6 +1081,7 @@ fn with_placed_copies(
         return None;
     }
     let mut d = doc.clone();
+    d.keep_inline_sizes_of(doc);
     for (n, new) in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).zip(layers.into_iter().chain(arts)) {
         if let Some(new) = new {
             *n = new;
@@ -1952,6 +1957,7 @@ pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 
 /// [`encode_all`] of a document whose links are looked for from `base`.
 pub fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original
     // document. Other formats only need the placed files' art.
@@ -2072,7 +2078,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
 /// The file exporter plug-in `plugin` writes of `doc` in its format `f`
 /// ([`vectorcraft_plugins::export`]). The plug-in is given the native file's JSON
 /// ([`vectorcraft_format::json_part`]), without an Export for Screens folder outside the read roots
-/// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
+/// ([`super::access::for_native_file`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
 /// A document too large to hand over with its parameters is refused before the plug-in runs
@@ -2081,7 +2087,7 @@ fn with_drawing_notes(doc: &Document, f: &Format, encode: impl FnOnce() -> Resul
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
-    let doc = &*super::access::with_readable_settings_folder(&doc);
+    let doc = &*super::access::for_native_file(&doc, false);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);

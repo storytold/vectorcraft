@@ -47,6 +47,7 @@ pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod repeater;
+pub mod rotation_step;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -484,8 +485,8 @@ pub trait Tool: Send {
     fn pressed_art(&self) -> Vec<NodeId> {
         vec![]
     }
-    /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
-    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
+    /// The anchors of other paths that move with the direct-selected ones and the shapes selected whole when an
+    /// arrow key nudges them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }
@@ -561,6 +562,12 @@ pub trait Tool: Send {
     /// closes, when the tool has one. `shapeBuilder.merge` uses it in place of a map of its own
     /// when the map's inputs are the merge's inputs.
     fn shape_builder_map(&self) -> Option<(std::sync::Arc<builder::BuilderMap>, f64)> {
+        None
+    }
+    /// The inputs of [`Tool::shape_builder_map`] with the art they were read from.
+    /// `shapeBuilder.merge` uses them in place of reading the same art again
+    /// ([`builder::ReadArt::leaves_in`]).
+    fn shape_builder_art(&self) -> Option<builder::ReadArt> {
         None
     }
     /// The Shape Builder merge the tool computed on another thread for its last gesture, which
@@ -1199,6 +1206,8 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,

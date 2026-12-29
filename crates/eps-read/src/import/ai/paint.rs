@@ -26,6 +26,7 @@
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §3.5 documents the gradient operators and §4
 //! the names of global objects.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -471,18 +472,25 @@ impl ColorNames {
             kinds.entry(name).or_insert(spot);
         }
         for (name, ink) in &self.inks {
-            kinds.entry(name.clone()).or_insert(ink.spot);
+            if let Entry::Vacant(kind) = kinds.entry(name.clone()) {
+                kind.insert(ink.spot);
+                if ink.rank == InkRank::MeshColor {
+                    names.process_of_mesh.insert(name.clone());
+                }
+            }
         }
         names.process = Arc::new(kinds.into_iter().filter_map(|(name, spot)| (!spot).then_some(name)).collect());
         names.add_inks(palette.colors().map(|(name, color, _)| (name, color)));
         names.add_inks(self.inks.iter().filter_map(|(name, ink)| Some((name.clone(), ink.full?.1))));
         if names.cmyk {
-            // The palette's go before the art's, and each only with the CMYK color that the name has.
+            // The palette's go before the art's, and each only with the CMYK color that the name has. An ink
+            // that the art holds in tints alone can have its full color in the palette.
             let art = self.inks.into_iter().filter_map(|(name, ink)| {
-                let (_, color, rgb) = ink.full?;
                 let of_tints = ink.tints.filter(|_| ink.spot).map(|(_, rgb)| rgb);
-                Some((name, color, rgb.or(of_tints)?))
+                let (color, rgb) = ink.full.map_or_else(|| (names.inks.get(&name).copied(), None), |(_, color, rgb)| (Some(color), rgb));
+                Some((name, color?, rgb.or(of_tints)?))
             });
+            let art: Vec<_> = art.collect();
             names.add_sources(palette.sources.iter().cloned().chain(art));
         }
         names

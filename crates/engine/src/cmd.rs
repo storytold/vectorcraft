@@ -100,7 +100,7 @@ pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
-pub(crate) use path::forget_lost_points;
+pub(crate) use path::{check_handle_move, forget_lost_points, repeat_neighbors};
 pub(crate) mod pathops;
 pub(crate) mod patterncmds;
 pub mod patternlib;
@@ -172,7 +172,7 @@ use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
 pub(crate) use vectorcraft_color::value::hex_with_alpha;
-pub use vectorcraft_color::value::{color_is_finite, color_value};
+pub use vectorcraft_color::value::{color_is_finite, color_value, stored_color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 pub(crate) use vectorcraft_engine_base::{bad, str_param};
@@ -605,8 +605,12 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 // ---------- param helpers ----------
 
-pub(crate) use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
+/// Reads the params of a recorded step as playing it does, with a null as an omitted value.
+pub use vectorcraft_engine_base::params::reading_saved_step;
+pub(crate) use vectorcraft_engine_base::params::{
+    f64_req, finite_numbers, list_param, number_or, recorded_switch_or, recorded_text, recorded_texts, switch_or, text_or_null, text_param,
+    texts_param, trimmed_param,
+};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
@@ -636,6 +640,9 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     }
     Ok(())
 }
+/// The true or false `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_switches`]) and for values it made itself. A command reads its own params with [`switch_or`], or with
+/// [`recorded_switch_or`] when it didn't refuse other values before.
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
@@ -717,6 +724,11 @@ pub(crate) fn index_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>
         Some(v) => v.as_u64().map(|n| Some(index(n))).ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
 }
+/// [`index_opt`] for a number that older versions recorded without checking it: in a saved step, any value
+/// that is not a whole number of 0 or more reads as left out.
+pub(crate) fn recorded_index(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
+    if is_reading_saved_step() { Ok(p.get(key).and_then(Value::as_u64).map(index)) } else { index_opt(p, key, cmd) }
+}
 /// Validate all explicit targets before a command changes the document or selection.
 pub(crate) fn checked_ids_param(s: &Session, p: &Value, key: &str, command: &str) -> Result<Vec<NodeId>> {
     checked_nodes_param(s, p, key, command, false)
@@ -760,10 +772,27 @@ pub(crate) fn point_indices(v: &Value) -> Option<Vec<usize>> {
     v.as_array()?.iter().map(|i| usize::try_from(i.as_u64()?).ok()).collect()
 }
 
+/// The `[x, y]` that `p` gives for `key`: `None` when it is missing or not a list of exactly two
+/// numbers. While a saved step plays, numbers after the first two are left out, as when the step was
+/// recorded.
 pub(crate) fn point_param(p: &Value, key: &str) -> Option<Point> {
-    let a = p.get(key)?.as_array()?;
-    Some(Point::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+    match p.get(key)?.as_array()?.as_slice() {
+        [x, y] => Some(Point::new(x.as_f64()?, y.as_f64()?)),
+        [x, y, ..] if is_reading_saved_step() => Some(Point::new(x.as_f64()?, y.as_f64()?)),
+        _ => None,
+    }
 }
+
+/// The `[x, y]` that `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null
+/// included, is an error: "`{key}` must be [x, y]". While a saved step plays, such a value reads as
+/// an omitted one, as when the step was recorded.
+pub(crate) fn optional_point(p: &Value, key: &str, cmd: &str) -> Result<Option<Point>> {
+    match point_param(p, key) {
+        None if given(p, key).is_some() && !is_reading_saved_step() => Err(bad(cmd, format!("`{key}` must be [x, y]"))),
+        point => Ok(point),
+    }
+}
+
 /// `[a, b, c, d, e, f]` affine coefficients.
 pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
     let a = p.get(key)?.as_array()?;
@@ -913,14 +942,20 @@ pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
 }
 
-/// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in
-/// any case), the number after the last one tried, so a run of one name doesn't count up from 2
-/// again for each copy. Names only become taken meanwhile, so the result is the same.
-pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<String, usize>, taken: impl Fn(&str) -> bool) -> String {
+/// [`unique_name`] for names given one after another (an import): `next` keeps, per base, the number
+/// after the last one tried, so a run of one name doesn't count up from 2 again for each copy. `fold`
+/// gives the same text for names that `taken` doesn't tell apart: those are counted together. Names
+/// only become taken meanwhile, so the result is the same.
+pub(crate) fn unique_name_from(
+    base: &str,
+    next: &mut std::collections::HashMap<String, usize>,
+    fold: impl Fn(&str) -> String,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    let i = next.entry(base.to_lowercase()).or_insert(2);
+    let i = next.entry(fold(base)).or_insert(2);
     loop {
         let n = format!("{base} {i}");
         *i += 1;
@@ -951,17 +986,20 @@ pub(crate) use docinfo::path_metrics_measured;
 /// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
+pub use edit::check_paste;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
 pub use layerpanel::{RowsTaken, can_release_to_layers, rows_taken};
+/// How far `object.nudge` moves with its params.
+pub use object::nudge_distance;
 pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_clips, refresh_pixel_aligned, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
-pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{reflect_axis, scale_factors, shear_matrix, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::{colorized_images, paint_from, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
