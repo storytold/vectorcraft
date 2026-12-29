@@ -3,20 +3,28 @@
 //!
 //! `Text::new(caption).show(ui);` is such a caption when the next statement that uses the same `ui` gives the
 //! same caption to a control: `TextField::new(caption, …)`, `Slider::new(…).label(caption)` or a function that
-//! shows one, `number_field(ui, caption, …)`. A colon at the end of one of the two captions makes no difference.
+//! shows one, `number_field(ui, caption, …)`, or makes one that is shown, `whole_number(caption, …).show(ui)`. A
+//! colon at the end of one of the two captions makes no difference. The control can also go into a local first
+//! (`let field = TextField::new(caption, …);`), when that statement shows the local or one that is made from it.
 //!
 //! A caption that is a cell of its own in a `Grid` is none, because the grid lines it up.
 //! The rule goes by the names `Text` and `Grid` and does not follow imports that rename them. It takes every
-//! control in the next statement that uses the `ui` to be on that `ui`.
+//! control in the next statement that uses the `ui` to be on that `ui`. For a control that a function without
+//! a `ui` makes, it checks which `ui` shows it.
 //!
 //! It does not find a caption whose `Text` goes into a local before it is shown or whose response does, one that
-//! is the last expression of a closure or a block, or a caption that the two places write in different ways.
+//! is the last expression of a closure or a block, or a caption that the two places write in different ways. A
+//! control that a function without a `ui` makes is found when `.show(ui)` or `ui.add(…)` gets it, but not when a
+//! block, a method or another function with the `ui` does.
+//! When a statement gives a local another value and shows it, the rule uses the value from before the statement.
 
 use super::double_borrow::has_left;
-use super::flow::{arguments, path_start, plain_let, receiver};
+use super::flow::{arguments, path_start, plain_let, receiver, unborrowed};
+use super::os_paths::grouping_paren;
 use super::{
-    block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_ident, matching,
-    name_at, norm, norm_words, shadow_binding, skip_turbofish, skip_ws, split_args, stamp_after_attrs, statement_end, turbofish_head, words,
+    block_statement_close, closure_body_end, closure_body_start, closure_params_end, contains, enclosing_block, enclosing_open, is_assignment,
+    is_ident, let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
+    stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
 /// The captions in the masked code `m` that a `widget` draws right before their control. `src` is the source of
@@ -95,18 +103,332 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
     let caption = caption_text(&m[from..to], &src[from..to])?;
     let (ui, end) = shown_on(m, new)?;
     let code = &m[..matching(m, enclosing_block(m, new)?.0)?];
+    let caption = Caption { m: code, src, ui: &ui, text: &caption };
+    // The locals that hold a control with the caption and are not shown yet.
+    let mut controls: Vec<Control> = Vec::new();
     let mut from = end + 1;
     loop {
+        let attributes = from;
         from = stamp_after_attrs(code, from, code.len());
         if from >= code.len() {
             return Some(false);
         }
         let to = block_statement_close(code, from).unwrap_or_else(|| statement_end(code, from));
         if !words(code, ui.as_bytes(), from, to).is_empty() {
-            return Some((from..to).any(|open| code[open] == b'(' && gives_caption(code, src, open, &ui, &caption)));
+            return Some(caption.is_given_in((from, to)) || controls.iter().any(|control| control.is_shown(&caption, (from, to))));
         }
+        let has_cfg = !words(code, b"cfg", attributes, from).is_empty();
+        bind_control(&caption, (from, to), has_cfg, &mut controls);
         from = to + 1;
     }
+}
+
+/// The caption that a `Text` draws on `ui`, and the masked code `m` with its source `src`.
+struct Caption<'a> {
+    m: &'a [u8],
+    src: &'a [u8],
+    ui: &'a str,
+    text: &'a str,
+}
+
+/// A local that holds a control with the caption.
+struct Control {
+    name: String,
+    /// A function that gets no `ui` made it (`whole_number(caption, …)`). Such a function can also return a text or
+    /// a size, so the local is a control only where it is shown itself.
+    by_function: bool,
+}
+
+impl Control {
+    /// Whether the statement `m[from..to]` puts the local on the `ui` of the caption.
+    fn is_shown(&self, caption: &Caption<'_>, (from, to): (usize, usize)) -> bool {
+        if !self.by_function {
+            return shows(caption.m, (from, to), caption.ui, &self.name);
+        }
+        self.uses(caption, (from, to), from).any(|value| matches!(caption.follow(value), Fate::Shown))
+    }
+
+    /// Whether the value `m[from..to]` of a local is this one, with or without changes that keep its caption.
+    fn goes_into(&self, caption: &Caption<'_>, (from, to): (usize, usize), since: usize) -> bool {
+        if !self.by_function {
+            return keeps_control(caption.m, (from, to), &self.name, since);
+        }
+        self.uses(caption, (from, to), since).any(|value| caption.is_whole(value, (from, to)))
+    }
+
+    /// Where the expression `m[from..to]` uses the local, outside what is only measured.
+    fn uses<'a>(&'a self, caption: &Caption<'a>, (from, to): (usize, usize), since: usize) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let m = caption.m;
+        let measured = measured_spans(m, (from, to));
+        let uses = words(m, self.name.as_bytes(), from, to).into_iter().map(move |at| (at, at + self.name.len()));
+        uses.filter(move |&(at, end)| !is_inside(&measured, at) && holds_control(m, (at, end), &self.name, since))
+    }
+}
+
+/// What happens to the value of an expression.
+enum Fate {
+    /// It is shown on the `ui`: `value.show(ui)` or `ui.add(value)`.
+    Shown,
+    /// It becomes the value of the expression at this span, such as `off_for(value.enabled(on), off)`.
+    Held((usize, usize)),
+    /// `.label(…)` gives it another caption.
+    Relabeled,
+    /// It is measured, shown on another `ui` or used for something else.
+    Lost,
+}
+
+impl Caption<'_> {
+    /// Whether the statement or the value `m[from..to]` gives a control the caption, apart from a control that is
+    /// only measured.
+    fn is_given_in(&self, (from, to): (usize, usize)) -> bool {
+        let measured = measured_spans(self.m, (from, to));
+        (from..to).any(|open| self.m[open] == b'(' && gives_caption(self, open) && !is_inside(&measured, open))
+    }
+
+    /// Whether `m[from..to]` is the call of a function without a `ui` that gets the caption, with or without changes
+    /// that keep the caption: `whole_number(caption, value).enabled(on)`.
+    fn is_made_by_function(&self, (from, to): (usize, usize)) -> bool {
+        (from..to).any(|open| self.m[open] == b'(' && self.function_call(open).is_some_and(|call| self.is_whole(call, (from, to))))
+    }
+
+    /// Whether the expression `value` gives the whole expression `m[from..to]` its value.
+    fn is_whole(&self, value: (usize, usize), (from, to): (usize, usize)) -> bool {
+        matches!(self.follow(value), Fate::Held(held) if held == trimmed(self.m, (from, to)))
+    }
+
+    /// The call with the `(` at `open`, when a function whose name starts with a small letter gets the caption there:
+    /// `rows::whole_number(units, caption)`.
+    fn function_call(&self, open: usize) -> Option<(usize, usize)> {
+        let from = function_start(self.m, open)?;
+        let close = matching(self.m, open)?;
+        let args = split_args(self.m, open + 1, close);
+        let given = args.iter().position(|arg| self.is(arg))?;
+        (!has_text(self.m, &args[..given])).then_some((from, close + 1))
+    }
+
+    /// Whether the argument `m[from..to]` is the caption.
+    fn is(&self, &(from, to): &(usize, usize)) -> bool {
+        caption_text(&self.m[from..to], &self.src[from..to]).as_deref() == Some(self.text)
+    }
+
+    /// Whether the argument `m[from..to]` is the `ui` of the caption.
+    fn is_ui(&self, &(from, to): &(usize, usize)) -> bool {
+        place_name(&self.m[from..to]).as_deref() == Some(self.ui)
+    }
+
+    /// Follows the value of the expression `span` through the methods called on it and the functions that get it.
+    fn follow(&self, span: (usize, usize)) -> Fate {
+        let m = self.m;
+        let (mut from, mut to) = span;
+        loop {
+            to = match self.follow_methods(to) {
+                Ok(end) => end,
+                Err(fate) => return fate,
+            };
+            let held = Fate::Held((from, to));
+            let Some(open) = enclosing_open(m, from).filter(|&open| m[open] == b'(') else { return held };
+            let Some(close) = matching(m, open) else { return held };
+            let args = split_args(m, open + 1, close);
+            let Some(given) = args.iter().position(|&arg| unborrowed(m, arg) == (from, to)) else { return held };
+            let Some(start) = function_start(m, open) else {
+                // A comma after the value makes even one expression a tuple.
+                if grouping_paren(m, open) && trimmed(m, (open + 1, close)) == (from, to) {
+                    (from, to) = (open, close + 1);
+                    continue;
+                }
+                return if self.is_add(open) { Fate::Shown } else { Fate::Lost };
+            };
+            if has_text(m, &args[..given]) {
+                return Fate::Lost;
+            }
+            (from, to) = (start, close + 1);
+        }
+    }
+
+    /// The end of the methods called on the expression that ends at `to`; an error when one of them decides what
+    /// happens to the value.
+    fn follow_methods(&self, mut to: usize) -> Result<usize, Fate> {
+        let m = self.m;
+        loop {
+            let next = skip_ws(m, to);
+            match m.get(next) {
+                Some(b'?') => to = next + 1,
+                Some(b'.') if m.get(next + 1) != Some(&b'.') => {
+                    let (name, end) = name_at(m, next + 1);
+                    let open = skip_turbofish(m, skip_ws(m, end));
+                    // A field is another value.
+                    let close = matching(m, open).filter(|_| m[open] == b'(').ok_or(Fate::Lost)?;
+                    let first = arguments(m, name).first().copied();
+                    match &m[name..end] {
+                        b"show" => return Err(if first.is_some_and(|arg| self.is_ui(&arg)) { Fate::Shown } else { Fate::Lost }),
+                        b"label" if first.is_some_and(|arg| !self.is(&arg)) => return Err(Fate::Relabeled),
+                        method if method.starts_with(b"measure") => return Err(Fate::Lost),
+                        _ => to = close + 1,
+                    }
+                }
+                _ => return Ok(to),
+            }
+        }
+    }
+
+    /// Whether the `(` at `open` is the one of `ui.add(…)`.
+    fn is_add(&self, open: usize) -> bool {
+        let head = self.m[..open].trim_ascii_end();
+        let is_method = head.strip_suffix(b"add").is_some_and(|before| before.trim_ascii_end().ends_with(b"."));
+        is_method && self.is_ui(&receiver(self.m, head.len() - "add".len()))
+    }
+}
+
+/// Where the path of the function that is called with the `(` at `open` starts. `None` for a method, a macro, a
+/// constructor and a name with a capital, such as `Some`.
+fn function_start(m: &[u8], open: usize) -> Option<usize> {
+    let head = turbofish_head(m[..open].trim_ascii_end());
+    let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let before = head[..name].trim_ascii_end();
+    let is_function = head.get(name).is_some_and(|&c| c == b'_' || c.is_ascii_lowercase());
+    (is_function && !before.ends_with(b".") && !is_constructor(before.strip_suffix(b"::"), &head[name..])).then(|| path_start(m, name))
+}
+
+/// Whether one of the arguments `args` is a text. A text before the caption names the control in its place, as in
+/// `button_with_tip(tl!("Apply"), caption)`. One inside another argument does not, as in
+/// `whole_number(unit("px"), caption)`.
+fn has_text(m: &[u8], args: &[(usize, usize)]) -> bool {
+    args.iter().any(|&arg| {
+        let (from, to) = unborrowed(m, arg);
+        let text = &m[from..to];
+        text.starts_with(b"\"")
+            || text.starts_with(b"tl!")
+            || text.strip_prefix(b"r").is_some_and(|raw| matches!(raw.iter().find(|&&c| c != b'#'), Some(b'"')))
+    })
+}
+
+/// The expression `m[from..to]` without the space around it.
+fn trimmed(m: &[u8], (from, to): (usize, usize)) -> (usize, usize) {
+    let from = skip_ws(m, from).min(to);
+    (from, from + m[from..to].trim_ascii_end().len())
+}
+
+/// The spans in `m[from..to]` that are only measured: `field.measure_in(ui, …)` and other methods whose name starts
+/// with `measure`, with the value they are called on and the code in their arguments.
+fn measured_spans(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+    let measured = |open: usize| {
+        let head = turbofish_head(m[..open].trim_ascii_end());
+        let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let is_method = m[..name].trim_ascii_end().ends_with(b".");
+        (is_method && head[name..].starts_with(b"measure")).then(|| (receiver(m, name).0, matching(m, open).unwrap_or(to)))
+    };
+    (from..to).filter(|&open| m[open] == b'(').filter_map(measured).collect()
+}
+
+/// Whether `at` is inside one of the `spans`.
+fn is_inside(spans: &[(usize, usize)], at: usize) -> bool {
+    spans.iter().any(|&(from, to)| from <= at && at < to)
+}
+
+/// Reads the statement `m[from..to]` into `controls`, the locals that hold a control with the `caption`, when it is a
+/// `let` or an assignment to a local: its value makes such a control or is made from one (`field.enabled(on)`,
+/// `off_for(field, on)`). A statement that gives one of the locals another value takes it out, unless it has a
+/// `cfg`: a build without that statement keeps the control. So does an assignment inside the statement, as in a
+/// block of its own.
+fn bind_control(caption: &Caption<'_>, (from, to): (usize, usize), has_cfg: bool, controls: &mut Vec<Control>) {
+    let m = caption.m;
+    let (word, word_end) = name_at(m, from);
+    let is_let = &m[word..word_end] == b"let";
+    let equals = if is_let { let_pattern_end(m, word_end) } else { skip_ws(m, word_end) };
+    let bound = if is_let {
+        plain_let(m, word)
+    } else if word_end > word && is_assignment(m, equals) {
+        Some((String::from_utf8_lossy(&m[word..word_end]).into_owned(), (equals + 1, to)))
+    } else {
+        controls.retain(|control| has_cfg || !assigns(caption, (from, to), control));
+        return;
+    };
+    // `Boxed::new(TextField::new(caption, bind)).label(other)` has the other caption.
+    let relabels = |&at: &usize| {
+        arguments(m, at).last().is_some_and(|&(_, end)| caption.is_given_in((receiver(m, at).0, at)) && !caption.is_given_in((at, end)))
+    };
+    let makes = |(from, to)| caption.is_given_in((from, to)) && !words(m, b"label", from, to).iter().any(relabels);
+    let keeps = |value: (usize, usize), by_function: bool| {
+        controls.iter().any(|control| control.by_function == by_function && control.goes_into(caption, value, value.0))
+    };
+    let bound = bound.and_then(|(name, value)| {
+        let by_function = !makes(value) && !keeps(value, false);
+        (!by_function || caption.is_made_by_function(value) || keeps(value, true)).then_some(Control { name, by_function })
+    });
+    let is_rebound =
+        |control: &str| if is_let { pattern_binds(m, control.as_bytes(), word_end, equals) } else { control.as_bytes() == &m[word..word_end] };
+    controls.retain(|control| has_cfg || !is_rebound(&control.name));
+    controls.extend(bound);
+}
+
+/// Whether the statement `m[from..to]` gives the local `control` a value that neither has the `caption` nor is made
+/// from the local.
+fn assigns(caption: &Caption<'_>, (from, to): (usize, usize), control: &Control) -> bool {
+    let m = caption.m;
+    words(m, control.name.as_bytes(), from, to).into_iter().any(|at| {
+        let end = at + control.name.len();
+        let equals = skip_ws(m, end);
+        if !is_assignment(m, equals) || !holds_control(m, (at, end), &control.name, from) {
+            return false;
+        }
+        let block_end = enclosing_block(m, at).and_then(|(open, _)| matching(m, open)).unwrap_or(to).min(to);
+        let value = (equals + 1, statement_end(&m[..block_end], equals + 1));
+        !caption.is_given_in(value) && !caption.is_made_by_function(value) && !control.goes_into(caption, value, from)
+    })
+}
+
+/// Whether a call in the statement `m[from..to]` puts the local `control` on `ui`: `control.show(ui)`,
+/// `off_for(control, on).show(ui)`, `show_field(ui, control)` or `ui.add(control)`. `control.measure_in(ui, …)` and
+/// other methods whose name starts with `measure` draw nothing, and neither does the code in their arguments.
+fn shows(m: &[u8], (from, to): (usize, usize), ui: &str, control: &str) -> bool {
+    let mut measured = from;
+    (from..to).filter(|&open| m[open] == b'(').any(|open| {
+        let head = turbofish_head(m[..open].trim_ascii_end());
+        let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        if name == head.len() || open < measured {
+            return false;
+        }
+        if head[name..].starts_with(b"measure") {
+            measured = matching(m, open).unwrap_or(to);
+            return false;
+        }
+        let mut parts = arguments(m, name);
+        if m[..name].trim_ascii_end().ends_with(b".") {
+            parts.push(receiver(m, name));
+        }
+        parts.iter().any(|&(from, to)| place_name(&m[from..to]).as_deref() == Some(ui))
+            && parts.iter().any(|&part| keeps_control(m, part, control, from))
+    })
+}
+
+/// Whether the expression `m[from..to]` uses the local `control` and keeps its caption. A `.label(…)` call gives
+/// it another caption when the call has an argument and its receiver holds the control.
+fn keeps_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usize) -> bool {
+    let relabels = |at| {
+        if !m[..at].trim_ascii_end().ends_with(b".") || arguments(m, at).is_empty() {
+            return false;
+        }
+        let span = receiver(m, at);
+        span.0 >= from && holds_control(m, span, control, since)
+    };
+    holds_control(m, (from, to), control, since) && !words(m, b"label", from, to).into_iter().any(relabels)
+}
+
+/// Whether the expression uses the local `control`. Fields, methods, functions and modules are excluded, along
+/// with locals bound at `since` or later, such as closure parameters, the names that a `let` declares and a
+/// control that is only measured.
+fn holds_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usize) -> bool {
+    let measured = measured_spans(m, (from, to));
+    words(m, control.as_bytes(), from, to).into_iter().any(|at| {
+        if name_scopes::binders(m).let_declares(control.as_bytes(), at) || is_inside(&measured, at) {
+            return false;
+        }
+        let after = m[at + control.len()..to].trim_ascii_start();
+        let before = m[..at].trim_ascii_end();
+        let is_field = before.ends_with(b".") && !before.ends_with(b"..");
+        let is_local = !is_field && !before.ends_with(b"::") && !after.starts_with(b":");
+        is_local && shadow_binding(m, control, at).is_none_or(|bound| bound < since)
+    })
 }
 
 /// The name of the `ui` that the widget made by the `new` at `new` is shown on, and the `;` that ends its
@@ -157,8 +479,10 @@ fn place_name(argument: &[u8]) -> Option<String> {
 }
 
 /// Whether the call with the `(` at `open` gives a control the `caption`: as the first argument of a
-/// constructor, as the argument of `.label(…)`, or after the `ui` of a function.
-fn gives_caption(m: &[u8], src: &[u8], open: usize, ui: &str, caption: &str) -> bool {
+/// constructor, as the argument of `.label(…)`, after the `ui` of a function, or as an argument of a function whose
+/// result is shown on the `ui`.
+fn gives_caption(caption: &Caption<'_>, open: usize) -> bool {
+    let m = caption.m;
     let head = turbofish_head(m[..open].trim_ascii_end());
     let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
     if name.is_empty() {
@@ -167,24 +491,30 @@ fn gives_caption(m: &[u8], src: &[u8], open: usize, ui: &str, caption: &str) -> 
     let Some(close) = matching(m, open) else { return false };
     let args = split_args(m, open + 1, close);
     let Some((first, rest)) = args.split_first() else { return false };
-    let is_caption = |&(from, to): &(usize, usize)| caption_text(&m[from..to], &src[from..to]).as_deref() == Some(caption);
     let before = head[..head.len() - name.len()].trim_ascii_end();
     if before.ends_with(b".") {
-        return name == b"label" && is_caption(first);
+        return name == b"label"
+            && caption.is(first)
+            && !matches!(caption.follow((receiver(m, head.len() - name.len()).0, close + 1)), Fate::Relabeled);
     }
-    if is_type(before.strip_suffix(b"::")) {
-        return name != b"from" && is_caption(first);
+    if is_constructor(before.strip_suffix(b"::"), name) {
+        let made = (path_start(m, head.len() - name.len()), close + 1);
+        return name != b"from" && caption.is(first) && !matches!(caption.follow(made), Fate::Relabeled);
     }
-    place_name(&m[first.0..first.1]).as_deref() == Some(ui) && rest.iter().any(is_caption)
+    if caption.is_ui(first) {
+        return rest.iter().any(|arg| caption.is(arg));
+    }
+    caption.function_call(open).is_some_and(|call| matches!(caption.follow(call), Fate::Shown))
 }
 
-/// Whether the code before a `::` ends with the name of a type that can be a control, with generic arguments
-/// (`List::<usize>`) or without: `egui::Id` is none.
-fn is_type(owner: Option<&[u8]>) -> bool {
+/// Whether this is a call on a type that can make a control. `egui::Id` is none. A `Self` call with a name that
+/// starts with a small letter is a function, except for `Self::new`.
+fn is_constructor(owner: Option<&[u8]>, function: &[u8]) -> bool {
     let Some(owner) = owner.map(|owner| turbofish_head(owner.trim_ascii_end())) else { return false };
     let len = owner.iter().rev().take_while(|&&c| is_ident(c)).count();
     let name = &owner[owner.len() - len..];
-    name.first().is_some_and(u8::is_ascii_uppercase) && name != b"Id"
+    let self_function = name == b"Self" && function != b"new" && function.first().is_some_and(u8::is_ascii_lowercase);
+    name.first().is_some_and(u8::is_ascii_uppercase) && name != b"Id" && !self_function
 }
 
 /// The caption that an argument holds, without what only borrows, copies or converts it and without the colon
@@ -267,6 +597,134 @@ mod tests {
         }
         assert_eq!(lines("let on = true;\n#[cfg(windows)]\nText::new(a).show(ui);\n#[cfg(windows)]\nTextField::new(a, bind).show(ui);"), [3]);
         assert_eq!(lines("show_in(ui, |ui| {\nText::new(a).show(ui);\nTextField::new(a, bind).show(ui);\n});"), [2]);
+    }
+
+    #[test]
+    fn a_caption_before_a_control_in_a_local_is_found() {
+        for after in [
+            "let field = TextField::new(a, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nfield.enabled(!entry.label().is_empty()).show(ui);",
+            "let value = read();\nlet mut field: TextField<'_> = TextField::new(a, bind).id_salt(\"a\");\nlet out = off_for(field, on).show(ui);",
+            "let field = TextField::new(a, bind);\nlet field = field.enabled(on);\nif let Some(text) = field.show(ui).value() { save(text); }",
+            "let field = TextField::new(a, bind);\nlet narrow = if on { field.sizing(fill) } else { field };\nRow::new().show(ui, |ui, _| narrow.show(ui));",
+            "let field = TextField::new(a, bind);\nshow_field(&mut *ui, field);",
+            "let field = TextField::new(a, bind);\nui.add(field);",
+            "let mut field = TextField::new(a, bind);\nfield = field.enabled(on);\nfield.show(ui);",
+            "let field;\nfield = TextField::new(a, bind);\nfield.show(ui);",
+            "let mut field = TextField::new(a, bind);\n{ let field = TextField::new(b, bind); }\nfield.show(ui);",
+            "let mut field = TextField::new(a, bind);\nif on { field = field.enabled(false); }\nfield.show(ui);",
+            "let field = TextField::new(b, bind).label(a);\nfield.show(ui);",
+            "let field = TextField::new(a, bind).label(a);\nfield.show(ui);",
+            "#[cfg(windows)]\nlet field = TextField::new(a, bind);\n#[cfg(not(windows))]\nlet field = TextField::new(b, bind);\nfield.show(ui);",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
+        }
+    }
+
+    #[test]
+    fn a_local_that_is_not_the_next_control_does_not_count() {
+        for after in [
+            "let field = TextField::new(b, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nui.separator();\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nkeep(field);\nother.field.show(ui);",
+            "let field = TextField::new(a, bind);\nlet field = TextField::new(b, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nlet Some((field, _)) = other() else { return };\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nannounce(ui.ctx(), field);",
+            "let field = TextField::new(a, bind);\nlet row = Entry { field: 1 };\nrow.show(ui);",
+            "let mut field = TextField::new(a, bind);\nfield = TextField::new(b, bind);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nlet size = field.measure_in(ui, Proposal::Ideal);",
+            "let field = TextField::new(a, bind);\nlet size = Row::new().measure_in(ui, Proposal::Ideal, |ui, _| field.show(ui));",
+            "let field = TextField::new(a, bind);\nRow::new().show(ui, |ui, _| {\nlet field = TextField::new(b, bind);\nfield.show(ui);\n});",
+            "let field = TextField::new(a, bind);\nshow_each(ui, |ui, field| field.show(ui));",
+            "let field = TextField::new(a, bind);\nlet field = field.label(b);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nfield.label(b).show(ui);",
+            "let field = TextField::new(a, bind);\noff_for(field, on).label(b).show(ui);",
+            "let id = Id::new(a);\nTextField::new(b, bind).id(id).show(ui);",
+            "let mut field = TextField::new(a, bind);\n{ field = TextField::new(b, bind); }\nfield.show(ui);",
+            "let mut field = TextField::new(a, bind);\nif on { field = TextField::new(b, bind); }\nfield.show(ui);",
+            "let field = TextField::new(a, bind).label(b);\nfield.show(ui);",
+            "let field = Boxed::new(TextField::new(a, bind)).label(b);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nrecord_size(ui, field.measure_in(ui, Proposal::Ideal));",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
+        }
+    }
+
+    #[test]
+    fn a_caption_before_a_control_that_a_function_makes_is_found() {
+        for after in [
+            "let field = whole(units, a, value).show(ui);",
+            "whole(unit(\"px\"), a, value).show(ui);",
+            "rows::whole::<u8>(&a, value)?.enabled(on).show(&mut *ui);",
+            "Self::whole(units, a, value).show(ui);",
+            "let field = Self::whole(units, a, value);\nfield.show(ui);",
+            "Self::field(ui, a);",
+            "if let Some(n) = off_for(whole(a, value), on).show(ui).value() { save(n); }",
+            "if (whole(a, value)).show(ui).changed() { save(); }",
+            "Row::new().show(ui, |ui, _| { whole(a, value).show(ui); });",
+            "ui.add(whole(a, value).enabled(on));",
+            "let field = (whole(a, value));\n(field).show(ui);",
+            "let field = whole(a, value).enabled(on);\nfield.show(ui);",
+            "let field = whole(a, value);\nlet field = off_for(field.enabled(on), off);\nlet out = field.show(ui);",
+            "let field = whole(a, value);\nui.add(field);",
+            "let field;\nfield = whole(a, value);\nfield.show(ui);",
+            "let mut field = whole(a, value);\nif on { field = field.enabled(false); }\nfield.show(ui);",
+            "let mut field = whole(a, value);\nif on { field = whole(a, 1); }\nfield.show(ui);",
+            "let mut field = whole(a, value);\nif on { field = whole(a, 1) } else { field = whole(a, 2); }\nfield.show(ui);",
+            "let title = \"Apply\";\nbutton_with_tip(title, a).show(ui);",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
+        }
+        assert_eq!(lines("Text::new(tl!(\"Width:\")).show(ui);\nwhole(units, tl!(\"Width\"), value).show(ui);"), [1]);
+    }
+
+    #[test]
+    fn a_function_that_makes_no_control_with_the_caption_does_not_count() {
+        for after in [
+            "whole(b, value).show(ui);",
+            "(whole(a, value),).show(ui);",
+            "button_with_tip(\"Apply\", a).show(ui);",
+            "button_with_tip(r\"Apply\", a).show(ui);",
+            "button_with_tip(r#\"Apply\"#, a).show(ui);",
+            "button_with_tip(tl!(name), a).show(ui);",
+            "button_with_tip(\"Apply\", make_tip(a)).show(ui);",
+            "let tip = make_tip(a);\nbutton_with_tip(tl!(name), tip).show(ui);",
+            "whole(a, value).label(b).show(ui);",
+            "whole(a, value).label(a).label(b).show(ui);",
+            "off_for(whole(a, value), on).label(b).show(ui);",
+            "whole(a, value).show(other);\nTextField::new(b, bind).show(ui);",
+            "Row::new().show(ui, |ui, _| { whole(a, value).show(other); });",
+            "Row::new().show(ui, |ui, _| { other.add(whole(a, value)); });",
+            "Text::new(about(a)).show(ui);",
+            "Text::new(Self::about(a)).show(ui);",
+            "announce(ui, about(a));",
+            "about(a).lines.show(ui);",
+            "let size = whole(a, value).measure_in(ui, Proposal::Ideal);",
+            "Row::new().measure_in(ui, Proposal::Ideal, |ui, _| whole(a, value).show(ui));",
+            "let line = about(a);\nText::new(line).show(ui);",
+            "let line = about(a);\nlet text = Text::new(line);\ntext.show(ui);",
+            "let field = whole(a, value);\nlet size = Row::new().measure_in(ui, Proposal::Ideal, |ui, _| field.show(ui));",
+            "let field = whole(a, value);\nlet field = whole(b, value);\nfield.show(ui);",
+            "let mut field = whole(a, value);\nif on { field = whole(b, value); }\nfield.show(ui);",
+            "let field = whole(a, value);\nshow_each(ui, |ui, field| field.show(ui));",
+            "let field = whole(a, value).label(b);\nfield.show(ui);",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
+        }
+    }
+
+    #[test]
+    fn a_control_that_is_measured_or_relabeled_in_one_statement_does_not_count() {
+        for after in [
+            "let size = Row::new().measure_in(ui, Proposal::Ideal, |ui, _| TextField::new(a, bind).show(ui));",
+            "let size = TextField::new(a, bind).measure_in(ui, Proposal::Ideal);",
+            "TextField::new(a, bind).label(b).show(ui);",
+            "TextField::new(b, bind).label(a).label(b).show(ui);",
+            "off_for(TextField::new(a, bind), on).label(b).show(ui);",
+        ] {
+            assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
+        }
+        assert_eq!(lines("Text::new(a).show(ui);\nTextField::new(a, bind).label(a).show(ui);"), [1], "the label is the caption");
     }
 
     #[test]

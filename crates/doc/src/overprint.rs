@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
-use crate::placed_document::RESOURCE_PREFIX;
 use crate::{Document, ImageBlob, Node, NodeId, NodeKind};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
@@ -315,18 +314,18 @@ pub fn darken_overprints_except(
 /// On the plate of one ink, prepared for PostScript, draw the overprinting art that can leave the
 /// ink below it as it is in one part and print in another as the PostScript writer prints it:
 /// gradients that are paper white somewhere are clear there and replace the ink below them
-/// elsewhere ([`clear_paper`]), and colorized images draw with Darken. Another paint that overprints
+/// elsewhere ([`clear_paper`]), and patterns and colorized images draw with Darken. Another paint that overprints
 /// there has some of the ink everywhere, which replaces the ink below it, so it stays as it is, and
 /// so do the strokes for which `defer_stroke` is true. Characters darken as they are drawn when
-/// they overprint, so they stop overprinting.
+/// they overprint, so only those painted with a pattern keep overprinting.
 pub fn darken_uneven_overprints(a: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
-    darken_where(a, &DiscardWhite::new(false), images, &|_| false, defer_stroke);
+    darken_where(a, &DiscardWhite::new(false), images, &|p| matches!(p, Paint::Pattern { .. }), defer_stroke);
     clear_paper_overprints(a, defer_stroke);
 }
 
 /// Clear the paper white parts of the overprinting fills and strokes of `a`'s subtree
 /// ([`clear_paper`]), but for those with a blend mode of their own and the strokes `defer_stroke`
-/// accepts, and stop its characters overprinting.
+/// accepts, and stop its characters overprinting, but for those painted with a pattern.
 fn clear_paper_overprints(a: &mut Arc<Node>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
     if !overprints_anywhere(a, false, true) {
         return;
@@ -335,10 +334,13 @@ fn clear_paper_overprints(a: &mut Arc<Node>, defer_stroke: &impl Fn(&crate::Stro
     let frame = match &mut n.kind {
         NodeKind::Text(t) => {
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
-                if std::mem::take(&mut style.overprint_fill) {
+                // Those painted with a pattern darken as they are drawn.
+                if style.overprint_fill && !matches!(style.fill, Paint::Pattern { .. }) {
+                    style.overprint_fill = false;
                     clear_paper(&mut style.fill);
                 }
-                if std::mem::take(&mut style.overprint_stroke) {
+                if style.overprint_stroke && !matches!(style.stroke, Paint::Pattern { .. }) {
+                    style.overprint_stroke = false;
                     clear_paper(&mut style.stroke);
                 }
             }
@@ -558,20 +560,22 @@ impl Document {
         brush_art: impl Fn(Option<&str>, &str) -> Vec<&'a Node>,
         mut stop: impl FnMut(&Node) -> bool,
     ) -> BTreeSet<String> {
-        // Art, with what comes before the names it uses in this document: the art of a placed
-        // document has the names its own file gives them, unless this document replaced it.
-        let mut waiting: Vec<(&Node, String)> = self.layers.iter().map(|l| (l.as_ref(), String::new())).collect();
+        // Art, with what comes before the names it uses in this document and the key of the file whose
+        // names it has: the art of a placed document has the names its own file gives them, unless
+        // this document replaced it.
+        let mut waiting: Vec<(&Node, String, Option<String>)> = self.layers.iter().map(|l| (l.as_ref(), String::new(), None)).collect();
         let (mut used, mut read, mut brushes) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        while let Some((art, prefix)) = waiting.pop() {
+        while let Some((art, prefix, file)) = waiting.pop() {
             if stop(art) {
                 break;
             }
-            // The file whose names the art has.
-            let file = prefix.strip_prefix(RESOURCE_PREFIX).and_then(|key| key.strip_suffix('/'));
             art.walk(&mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     let key = format!("{prefix}{}", p.key);
-                    waiting.extend(self.mounted_art(&key).filter(|_| read.insert(key.clone())).map(|(art, prefix)| (art.as_ref(), prefix)));
+                    if let Some((art, prefix)) = self.mounted_art(&key).filter(|_| read.insert(key.clone())) {
+                        let file = (!prefix.is_empty()).then_some(key);
+                        waiting.push((art.as_ref(), prefix, file));
+                    }
                 }
                 let (runs, type_path) = match &n.kind {
                     NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_appearance()),
@@ -583,9 +587,9 @@ impl Document {
                         _ => continue,
                     };
                     let Some(name) = stroke.brush.as_deref() else { continue };
-                    let owner = stroke.brush_placement.as_deref().or(file);
+                    let owner = stroke.brush_placement.as_deref().or(file.as_deref());
                     if brushes.insert((owner.map(str::to_owned), name.to_owned())) {
-                        waiting.extend(brush_art(owner, name).into_iter().map(|art| (art, String::new())));
+                        waiting.extend(brush_art(owner, name).into_iter().map(|art| (art, String::new(), None)));
                     }
                 }
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
@@ -594,10 +598,10 @@ impl Document {
                     let name = format!("{prefix}{name}");
                     if pattern {
                         let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a.as_ref(), String::new())));
+                        waiting.extend(def.into_iter().flat_map(|p| &p.art).map(|a| (a.as_ref(), String::new(), None)));
                     } else {
                         let def = self.symbol(&name).filter(|_| used.insert((pattern, name.clone())));
-                        waiting.extend(def.map(|s| (s.art.as_ref(), String::new())));
+                        waiting.extend(def.map(|s| (s.art.as_ref(), String::new(), None)));
                     }
                 }
             });

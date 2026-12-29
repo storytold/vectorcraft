@@ -9,6 +9,9 @@
 //! sets the stroke (`paint.setStroke`).
 //! Neither changes which of the Fill and Stroke proxies is active. While a color field of a panel is active
 //! ([`crate::color_fields`]), each of these gives the chip to that field instead, and the art keeps its paint.
+//!
+//! A chip dragged off the strip carries what the swatch's row in the Swatches panel carries ([`PanelDrag::Paint`]), so
+//! art, a color field and the other panels take it as they take that row. The None chip carries no paint.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,9 +35,11 @@ use vectorcraft_doc::Document;
 
 use super::color::indicator_color;
 use super::srgba;
+use super::swatches::{DragStart, index_of};
 use crate::VectorcraftApp;
 use crate::color_fields::{self, AreaOf};
 use crate::panel_docking::PANEL_MIN_WIDTH;
+use crate::panel_drag::PanelDrag;
 
 /// The panel's id, as `window.panel` takes it.
 pub const ID: &str = "swatchStrip";
@@ -49,11 +54,12 @@ pub fn least_size(style: &StyleCx<'_>) -> Vec2 {
     vec2(chip + style.tokens.size.handle.sm, chip)
 }
 
-/// One chip: its name, the color it shows (`None`: the None chip) and the paint params a pick sends.
+/// One chip: its name, the color it shows (`None`: the None chip), the paint params a pick sends and what a drag carries.
 struct Chip {
     name: String,
     color: Option<Srgba>,
     params: Value,
+    drag: PanelDrag,
 }
 
 /// The None chip, then each color swatch of the active document in the Swatches panel's order (the swatches outside
@@ -62,12 +68,13 @@ struct Chip {
 fn chips(app: &VectorcraftApp) -> Vec<Chip> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let d = &st.doc;
-    let index = super::swatches::index_of(app);
-    let none = Chip { name: tl!("None").to_owned(), color: None, params: json!({"none": true}) };
+    let index = index_of(app);
+    let start = DragStart::of(st, Arc::clone(&index)).for_many();
+    let none = Chip { name: tl!("None").to_owned(), color: None, params: json!({"none": true}), drag: PanelDrag::paint(Paint::None) };
     let swatches = d.swatches_iter().filter_map(|s| match super::swatches::shown(d, &index, s).0 {
         Paint::Solid { color, .. } => {
             let color = srgba(&indicator_color(app, color));
-            Some(Chip { name: s.name.clone(), color: Some(color), params: json!({"swatch": s.name}) })
+            Some(Chip { name: s.name.clone(), color: Some(color), params: json!({"swatch": s.name}), drag: start.swatch(&s.name) })
         }
         _ => None,
     });
@@ -128,7 +135,9 @@ fn display(app: &VectorcraftApp) -> Option<Rc<StripDisplay>> {
     if app.session.in_interaction() || app.session.tool_busy() {
         return Some(Rc::new(build_display(app, st.uid)));
     }
-    let stamp = (st.uid, st.revision, super::color_key(), crate::i18n::current());
+    // The drags also depend on the document's reverts and undo steps, which the version covers.
+    let version = DragStart::of(st, index_of(app)).version(st.revision);
+    let stamp = (st.uid, version, super::color_key(), crate::i18n::current());
     Some(HELD.with(|held| {
         let mut held = held.borrow_mut();
         if let Some(cached) = held.as_ref()
@@ -189,7 +198,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     Some(color) => Swatch::new(chip.name.clone(), color),
                     None => Swatch::optional(chip.name.clone(), None::<Srgba>),
                 };
-                let out = swatch.id_salt(key).tooltip(chip.name.clone()).show(ui);
+                let out = swatch.id_salt(key).tooltip(chip.name.clone()).drag(Some(chip.drag.clone())).show(ui);
                 // A screen reader's context menu action on the chip sets the stroke, as a right-click does.
                 offer_context_menu(ui.ctx(), out.response.id);
                 if let Some(hit) = hits.get_mut(at) {

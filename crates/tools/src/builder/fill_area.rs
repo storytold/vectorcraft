@@ -74,7 +74,8 @@ pub struct AreaFinder {
     full: Option<(BuilderMap, Vec<usize>)>,
     /// The last maps of the paths in a window, each with the index of each of its shapes in
     /// `inputs`: a search near the last one maps the same paths. At most [`WINDOW_MAPS`], or one
-    /// with `one_shot`.
+    /// with `one_shot`. Of these maps and `full`, only the one built last can hold its sweep
+    /// ([`BuilderMap::filled_sweep`]), wherever it is in the list.
     windows: Vec<(BuilderMap, Vec<usize>)>,
     /// Only one search is made, so a window's map goes before the next map is made.
     one_shot: bool,
@@ -495,6 +496,8 @@ impl AreaFinder {
     /// isolation mode), an area's new path goes directly above the object in `scope` that holds the
     /// front-most path along it, so it stays inside the isolated object.
     pub fn new(doc: &Document, roots: &[NodeId], scope: Option<NodeId>, gap: f64, open_filled_as_closed: bool) -> Self {
+        #[cfg(test)]
+        source::READS.with(|n| n.set(n.get() + 1));
         let roots = sorted_roots(doc, roots);
         let (shapes, leaves) = area_shapes(doc, &roots, open_filled_as_closed);
         let editable = doc.editable();
@@ -662,7 +665,7 @@ impl AreaFinder {
                 if self.windows.len() >= most {
                     self.windows.remove(0);
                 }
-                let map = self.map_of(&picked);
+                let map = self.make_map(&picked);
                 self.windows.push((map, picked));
             }
             let (map, picked) = self.windows.last()?;
@@ -716,7 +719,7 @@ impl AreaFinder {
             if self.one_shot {
                 self.windows.clear();
             }
-            let map = self.map_of(&picked);
+            let map = self.make_map(&picked);
             if !map.gaps_limited() {
                 self.windows.clear();
             }
@@ -744,8 +747,12 @@ impl AreaFinder {
         if every { self.full.is_some() } else { self.windows.iter().any(|(_, of)| of == picked) }
     }
 
-    /// The map of the inputs `picked`.
-    fn map_of(&self, picked: &[usize]) -> BuilderMap {
+    /// Makes the map of the inputs `picked`. The maps made before it let go of their sweeps, which
+    /// are large.
+    fn make_map(&mut self, picked: &[usize]) -> BuilderMap {
+        for (older, _) in self.windows.iter_mut().chain(&mut self.full) {
+            older.release_sweep();
+        }
         let shapes: Vec<po::Shape> = picked.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
         BuilderMap::of_shapes(shapes, false, self.gap)
     }
@@ -900,33 +907,73 @@ pub(super) fn hover_searches_started() -> usize {
     HOVER_SEARCHES.with(std::cell::Cell::get)
 }
 
-/// Runs `finder.find(p)` on another thread; gives the finder back when no thread starts.
+/// The paths to make a finder over, not read yet: a copy of the document, which shares its objects,
+/// and the rest of what [`AreaFinder::new`] takes.
+struct UnreadArt {
+    doc: Document,
+    roots: Vec<NodeId>,
+    scope: Option<NodeId>,
+    gap: f64,
+    open_filled_as_closed: bool,
+}
+
+/// What a hover search looks through.
+enum Search {
+    /// A finder made before, or over few paths.
+    Made(Box<AreaFinder>),
+    /// So many paths, or paths clipped by so much, that another thread should make the finder too
+    /// ([`source::is_heavy`]).
+    Unread(Box<UnreadArt>),
+}
+
+impl Search {
+    /// The finder, made here when it is not made yet.
+    fn finder(self) -> AreaFinder {
+        match self {
+            Self::Made(finder) => *finder,
+            Self::Unread(art) => AreaFinder::new(&art.doc, &art.roots, art.scope, art.gap, art.open_filled_as_closed),
+        }
+    }
+}
+
+/// Makes the finder of `search` when it is not made yet and runs its [`AreaFinder::find`] for `p` on
+/// another thread; gives `search` back when no thread starts.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_find(finder: AreaFinder, p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Box<AreaFinder>> {
+fn spawn_find(search: Search, p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Search> {
     HOVER_SEARCHES.with(|n| n.set(n.get() + 1));
     let (tx, done) = std::sync::mpsc::channel();
-    let (back_tx, back) = std::sync::mpsc::channel();
+    let (back_tx, back) = std::sync::mpsc::channel::<Search>();
+    let settings = source::ReadSettings::here();
+    #[cfg(feature = "testing")]
+    let gate = testing::take(testing::Work::Search);
     let spawned = std::thread::Builder::new().name("vectorcraft-fill-area".into()).spawn(move || {
-        // The finder comes in through a channel, so a thread that does not start leaves it here.
-        if let Ok(mut f) = back.recv() {
-            let area = AreaFinder::find(&mut f, p);
-            // The tool may have dropped the receiver meanwhile (another tool, a new revision).
-            let _ = tx.send((f, area));
+        // The search comes in through a channel, so a thread that does not start leaves it here.
+        let Ok(search) = back.recv() else { return };
+        #[cfg(feature = "testing")]
+        if let Some(gate) = gate {
+            gate.wait();
         }
+        let mut finder = match search {
+            Search::Made(finder) => *finder,
+            Search::Unread(art) => {
+                let doc = art.doc.clone();
+                settings.run(&doc, || Search::Unread(art).finder())
+            }
+        };
+        let area = finder.find(p);
+        // The tool may have dropped the receiver meanwhile (another tool, a new revision).
+        let _ = tx.send((finder, area));
     });
     match spawned {
-        Ok(_) => match back_tx.send(finder) {
-            Ok(()) => Ok(done),
-            Err(e) => Err(Box::new(e.0)),
-        },
-        Err(_) => Err(Box::new(finder)),
+        Ok(_) => back_tx.send(search).map(|()| done).map_err(|e| e.0),
+        Err(_) => Err(search),
     }
 }
 
 /// The web build has no threads.
 #[cfg(target_arch = "wasm32")]
-fn spawn_find(finder: AreaFinder, _p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Box<AreaFinder>> {
-    Err(Box::new(finder))
+fn spawn_find(search: Search, _p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Search> {
+    Err(search)
 }
 
 impl FillAreaTool {
@@ -950,15 +997,20 @@ impl FillAreaTool {
     /// The finder for the document as `cx` has it, made again when the key changed. In isolation
     /// mode it takes only the isolated object's paths, as the command does.
     fn take_finder(&mut self, cx: &ToolContext) -> AreaFinder {
+        self.take_search(cx).finder()
+    }
+
+    /// [`Self::take_finder`], but the paths are left unread when there is much to read in them.
+    fn take_search(&mut self, cx: &ToolContext) -> Search {
         let key = self.finder_key(cx);
-        match self.finder.take() {
-            Some((k, f)) if k == key => f,
-            _ => {
-                // An isolated object Fill Area does not work in gives a finder of no paths.
-                let (roots, scope) = fill_area_roots(cx.doc, key.3, None).unwrap_or_default();
-                AreaFinder::new(cx.doc, &roots, scope, key.1, key.2)
-            }
+        if let Some((_, finder)) = self.finder.take().filter(|(k, _)| *k == key) {
+            return Search::Made(Box::new(finder));
         }
+        // An isolated object Fill Area does not work in gives a finder of no paths.
+        let (roots, scope) = fill_area_roots(cx.doc, key.3, None).unwrap_or_default();
+        let heavy = source::is_heavy(cx.doc, &roots);
+        let unread = Search::Unread(Box::new(UnreadArt { doc: cx.doc.clone(), roots, scope, gap: key.1, open_filled_as_closed: key.2 }));
+        if heavy { unread } else { Search::Made(Box::new(unread.finder())) }
     }
 
     /// The hover area when it is current and holds `p`.
@@ -991,7 +1043,8 @@ impl FillAreaTool {
     }
 
     /// Looks for the area under `p` for the hover. A search of more than [`BACKGROUND_SEGMENTS`]
-    /// segments runs on another thread, and [`Tool::poll`] takes its result; while one runs, a new
+    /// segments runs on another thread, which also reads the paths when there are that many or their
+    /// clipping paths take work, and [`Tool::poll`] takes its result; while one runs, a new
     /// position waits for it. With Gap Detection on, a position that the maps of the last searches
     /// answer ([`AreaFinder::find_made`]) needs no thread.
     fn hover_at(&mut self, cx: &ToolContext, p: Point) {
@@ -1009,29 +1062,40 @@ impl FillAreaTool {
         if self.failed == Some(key) {
             return;
         }
-        let mut finder = self.take_finder(cx);
-        if finder.workload() > BACKGROUND_SEGMENTS {
-            // Each point has its own answer then, and the outline stays while the pointer moves in
-            // the area.
-            if self.gap() > 0.0
-                && let Some(area) = finder.find_made(p)
-            {
-                self.hover = area.map(|a| (key, a));
-                self.searched = Some(p);
-                self.finder = Some((key, finder));
-                return;
-            }
-            match spawn_find(finder, p) {
-                Ok(done) => {
-                    self.job = Some(HoverJob { key, p, done });
-                    return;
-                }
-                Err(f) => finder = *f,
-            }
-        }
+        let search = self.take_search(cx);
+        let Some(mut finder) = self.search_elsewhere(key, search, p) else { return };
         self.hover = finder.find(p).map(|a| (key, a));
         self.searched = Some(p);
         self.finder = Some((key, finder));
+    }
+
+    /// Answers the hover at `p` from the maps made before, or starts its search on another thread.
+    /// Gives the finder back when neither is so: `p` is searched here.
+    fn search_elsewhere(&mut self, key: FinderKey, search: Search, p: Point) -> Option<AreaFinder> {
+        let search = match search {
+            Search::Made(finder) if finder.workload() <= BACKGROUND_SEGMENTS => return Some(*finder),
+            Search::Made(mut finder) => {
+                // Each point has its own answer then, and the outline stays while the pointer moves in
+                // the area.
+                if self.gap() > 0.0
+                    && let Some(area) = finder.find_made(p)
+                {
+                    self.hover = area.map(|a| (key, a));
+                    self.searched = Some(p);
+                    self.finder = Some((key, *finder));
+                    return None;
+                }
+                Search::Made(finder)
+            }
+            unread @ Search::Unread(_) => unread,
+        };
+        match spawn_find(search, p) {
+            Ok(done) => {
+                self.job = Some(HoverJob { key, p, done });
+                None
+            }
+            Err(search) => Some(search.finder()),
+        }
     }
 
     /// Takes the result of the hover search on another thread when it is done (`wait`: waits for
@@ -1346,6 +1410,40 @@ mod mask_boundary_tests {
             }
             assert_eq!((once.windows.len(), once.full.is_some()), if found { (1, false) } else { (0, true) }, "{p:?}");
         }
+    }
+
+    /// Of the maps a finder keeps, only the one made last holds its sweep. A map that let go of its
+    /// sweep gives the same area as before.
+    #[test]
+    fn fill_area_keeps_the_sweep_of_the_newest_map_only() {
+        let mut d = Document::new(2000.0, 2000.0);
+        let l = d.layers[0].id;
+        // Two pairs of overlapping squares, far apart: each pair is a window of its own.
+        let roots = [0.0, 50.0, 1000.0, 1050.0].map(|x| {
+            let id = d.alloc_id();
+            let square = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+            d.insert(Some(l), 0, Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+            id
+        });
+        let mut finder = AreaFinder::new(&d, &roots, None, 0.0, false);
+        let [near, far] = [75.0, 1075.0].map(|x| Point::new(x, 50.0));
+        let held = |finder: &AreaFinder| finder.windows.iter().map(|(map, _)| map.holds_sweep()).collect::<Vec<_>>();
+        let area = finder.find(near).expect("the first pair overlaps here");
+        assert_eq!(held(&finder), [true]);
+        assert!(finder.find(far).is_some());
+        assert_eq!(held(&finder), [false, true]);
+        // The first pair's map answers again and goes last.
+        assert_eq!(finder.find(near), Some(area));
+        assert_eq!(held(&finder), [true, false]);
+        // Between the pairs no window has an area, and the map of every path is made.
+        assert_eq!(finder.find(Point::new(500.0, 50.0)), None);
+        assert!(finder.windows.is_empty());
+        let full_holds = |finder: &AreaFinder| finder.full.as_ref().map(|(map, _)| map.holds_sweep());
+        assert_eq!(full_holds(&finder), Some(true));
+        // Past its gap search's work limit that map stays, and windows are searched first.
+        finder.full.as_mut().unwrap().0.gaps_limited = std::sync::OnceLock::from(true);
+        assert!(finder.find(far).is_some());
+        assert_eq!((held(&finder), full_holds(&finder)), (vec![true], Some(false)));
     }
 
     /// A path with too many segments for a window's map, checked against the area of the last

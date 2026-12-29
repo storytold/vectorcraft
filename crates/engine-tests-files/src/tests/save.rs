@@ -177,6 +177,54 @@ fn multi_file_save_directory_errors_hide_paths_the_caller_did_not_give() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The names of the files that a save of two artboards writes with `params`, first the document's own.
+fn separate_files(s: &mut Session, d: &std::path::Path, file: &str, params: &Value, saved: bool) -> Vec<String> {
+    let mut params = params.clone();
+    params["path"] = json!(path(d, file));
+    let r = if saved { s.replay("document.save", &params) } else { s.execute("document.save", &params) };
+    let r = r.unwrap_or_else(|e| panic!("{params}: {e}"));
+    let files = r["files"].as_array().unwrap_or_else(|| panic!("{params}: {r}"));
+    files.iter().map(|f| std::path::Path::new(f.as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned()).collect()
+}
+
+/// `range` is null by default, so a null saves every artboard as a range left out does, and another type is
+/// refused. A saved step of a native save with another type saves every artboard, and so does the next save.
+#[test]
+fn a_null_range_saves_every_artboard() {
+    let d = dir("null-range");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    for file in ["doc.vectorcraft", "doc.ai"] {
+        let all = separate_files(&mut s, &d, file, &json!({"separateArtboards": true}), false);
+        assert_eq!(all.len(), 3, "{all:?}");
+        for params in [json!({"separateArtboards": true, "range": null}), json!({"options": {"separateArtboards": true, "range": null}})] {
+            assert_eq!(separate_files(&mut s, &d, file, &params, false), all, "{params}");
+        }
+    }
+    let file = "native.vectorcraft";
+    let all = separate_files(&mut s, &d, file, &json!({"separateArtboards": true}), false);
+    for params in [json!({"separateArtboards": true, "range": 2}), json!({"options": {"separateArtboards": true, "range": 2}})] {
+        let mut live = params.clone();
+        live["path"] = json!(path(&d, file));
+        let refused = s.execute("document.save", &live).unwrap_err().to_string();
+        assert!(refused.contains("`range` must be a string"), "{params}: {refused}");
+        assert_eq!(separate_files(&mut s, &d, file, &params, true), all, "a saved step: {params}");
+        assert_eq!(separate_files(&mut s, &d, file, &json!({}), false), all, "after a saved step: {params}");
+    }
+    // The encoders of the other formats always refused another type.
+    for (file, mut params) in [
+        ("new.ai", json!({"separateArtboards": true, "range": 2})),
+        ("old.ai", json!({"aiVersion": "7", "range": 2})),
+        ("old.eps", json!({"useArtboards": true, "range": 2})),
+    ] {
+        params["path"] = json!(path(&d, file));
+        let r = s.replay("document.save", &params);
+        assert!(matches!(r, Err(EngineError::BadParams { .. })), "{params}: {r:?}");
+        assert!(!d.join(file).exists(), "{params}: a file was written");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn refused_multi_file_save_never_calls_the_writer() {
     use crate::cmd::fileio::save_job;
@@ -523,7 +571,8 @@ fn save_plans_suggest_names_and_folders() {
     let p = plan(&s, SaveMode::Save, json!({}));
     assert_eq!((p.path, p.name.as_str(), p.format.id, p.folder), (None, "Map.vectorcraft", "vectorcraft", None));
     assert_eq!(plan(&s, SaveMode::Copy, json!({"format": "pdf"})).name, "Map copy.pdf");
-    assert_eq!(plan(&s, SaveMode::Template, json!({"format": "svg"})).format.id, "template", "a template is native or .ait");
+    let svg = save_plan(&s, SaveMode::Template, &json!({"format": "svg"}));
+    assert!(matches!(svg, Err(EngineError::BadParams { msg, .. }) if msg.starts_with("`format`")), "a template is native or .ait");
     // A native template by default; .ait when the format, else the path, names it.
     assert_eq!(plan(&s, SaveMode::Template, json!({})).name, "Map template.vctemplate");
     assert_eq!(plan(&s, SaveMode::Template, json!({"format": "ait"})).name, "Map template.ait");
