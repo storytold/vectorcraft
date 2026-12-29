@@ -2803,6 +2803,10 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
         for child in group.as_ref().unwrap_or(art).children().into_iter().flatten() {
             inner = inner.checked_add(visit(out, child, left, depth, visits, copies, symbols)?)?;
         }
+        if group.is_none() && effects::draws_members(art) {
+            // Each copy that its Transform effects make holds images of its own.
+            inner = inner.checked_mul(effects::geometry_copies(&art.appearance.effects) as u64)?;
+        }
         if inner > 0 && group.is_none() && vectorcraft_doc::live::is_live(art) && effects::keeps_canvas_type(art) {
             // Its members hold images: each object it draws makes them at the size it has.
             let limit = (*visits).min(*copies);
@@ -4802,8 +4806,8 @@ mod tests {
         }
     }
 
-    /// The images in a symbol instance count at the size of the instance, and those in a repeat once for
-    /// each object it draws.
+    /// The images in a symbol instance count at the size of the instance, those in a repeat once for each
+    /// object it draws, and those in a group once for each copy that its Transform effect makes.
     #[test]
     fn nested_images_count_at_the_size_and_number_they_are_drawn() {
         use std::sync::Arc;
@@ -4825,8 +4829,11 @@ mod tests {
         (*rows, *cols) = (2, 3);
         let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(repeat));
 
-        let pixels = [turned, twice, repeat].map(|n| super::nested_stage_pixels(&doc, &n, 2));
-        assert_eq!(pixels, [400, 1600, 2400]);
+        let mut copied = Node::group(doc.alloc_id(), vec![Arc::new(turned.clone())]);
+        copied.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 40, "copies": 2}), visible: true }];
+
+        let pixels = [turned, twice, repeat, copied].map(|n| super::nested_stage_pixels(&doc, &n, 2));
+        assert_eq!(pixels, [400, 1600, 2400, 1200]);
     }
 
     /// Each instance of a symbol, and each cell of a repeat, counts all objects in its art against the work
