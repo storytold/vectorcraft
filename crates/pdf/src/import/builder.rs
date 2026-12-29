@@ -246,6 +246,19 @@ impl<'p> Builder<'p> {
         id
     }
 
+    /// Allocates an ID for an optional group of finished art and spends one object on success.
+    /// Returns `None` if the group cannot fit, preserving the import's memory and object budgets.
+    pub(super) fn group_id(&mut self) -> Option<NodeId> {
+        let left = self.objects_left.checked_sub(1)?;
+        let before = (self.room, self.objects_left, self.split_objects_left);
+        if self.out_of_memory_for(1) {
+            (self.room, self.objects_left, self.split_objects_left) = before;
+            return None;
+        }
+        self.objects_left = left;
+        Some(self.id())
+    }
+
     /// Checks the memory for the objects past those of one chunk: the ones made, or the ones counted against
     /// the import's objects where those are more, as the uses of a mask that share its art are copies of it in
     /// the document ([`Self::fresh_mask`]). Whether the memory ran out, so that some of the art is missing.
@@ -3006,6 +3019,8 @@ impl<'p> Builder<'p> {
                 if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) {
                     facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
+                    let mut strokes = glyphs.iter().filter(|g| g.stroke.is_some()).peekable();
+                    facts.strokes_own_fills = strokes.peek().is_some() && strokes.all(|g| g.text.fill_stroke);
                 }
                 let round_stroke =
                     if opacity >= 0.999 && crate::import_lines::round_stroke(&t, &facts).is_some() && round_strokes_clear_of_later_fills(&glyphs) {
@@ -3170,13 +3185,13 @@ impl<'p> Builder<'p> {
         strokes: LineStrokes,
         (round_stroke, replaced): (Option<Rect>, Option<Rect>),
     ) {
-        let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
+        let LineFacts { knockout_object, fill_stroke, strokes_own_fills, .. } = facts;
         let line = self.id();
         if let Some(bounds) = round_stroke {
             self.pages.round_strokes.insert(line, bounds);
         }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
-            let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, over: Some(line), ..told };
+            let facts = LineFacts { knockout_object, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
@@ -5085,6 +5100,29 @@ mod tests {
         out
     }
 
+    #[test]
+    fn an_optional_group_only_spends_an_object_if_it_fits() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        with_builder(16, usize::MAX, |b| {
+            b.split_objects_left = 4;
+            let (objects, split_objects) = (b.objects_left, b.split_objects_left);
+            b.most_objects = objects + split_objects;
+            b.room = Some(Room::new(1, OBJECT_MEMORY));
+            b.id();
+
+            with_free(Some(SPARE_MEMORY), None, || {
+                assert!(b.group_id().is_none());
+                assert_eq!((b.objects_left, b.split_objects_left), (objects, split_objects));
+                assert!(!b.out_of_memory());
+            });
+            with_free(Some(SPARE_MEMORY + OBJECT_MEMORY), None, || {
+                assert!(b.group_id().is_some());
+                assert_eq!((b.objects_left, b.split_objects_left), (objects - 1, split_objects));
+            });
+        });
+    }
+
     /// A soft mask needs memory for its whole copy before any of its objects get fresh ids.
     #[test]
     fn a_mask_copy_checks_memory_for_all_its_objects() {
@@ -5305,6 +5343,20 @@ mod tests {
             overprint: false,
             text: GlyphText { object: Some(0), fill_stroke: true, ..GlyphText::default() },
         }
+    }
+
+    /// A stroke is unlike the one on its part's text under a matrix that stretches lines the other way, though
+    /// the two are as wide in the mean.
+    #[test]
+    fn a_stroke_stretched_another_way_is_unlike_the_one_on_the_text() {
+        let [along, across] = [[2.0, 0.0, 0.0, 0.5, 0.0, 0.0], [0.5, 0.0, 0.0, 2.0, 0.0, 0.0]].map(|m| {
+            let pen = StrokeProps { line_width: 1.0, ..StrokeProps::default() };
+            GlyphRun { stroke: Some(pen), ctm: Affine::new(m), ..glyph(0, true, true) }
+        });
+        let on_text = [along];
+        assert!(!unlike(&on_text, Some(0), &on_text[0]));
+        assert!(unlike(&on_text, Some(0), &across));
+        assert!(unlike(&on_text, None, &on_text[0]), "the text of the part has no stroke");
     }
 
     /// How many paths each element kept holds, how many objects are written, and whether the import
