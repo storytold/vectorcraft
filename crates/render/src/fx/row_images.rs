@@ -16,10 +16,30 @@ use crate::node_checks::{makes_white_image, rasterizes_row_on_white};
 /// An outline with its fill rule.
 type Outline = (BezPath, FillRule);
 
+/// What an outline counts of the fills and strokes in the art it goes around.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows {
+    /// Whether the images on white that Rasterize effects make of fills and strokes are in the outline.
+    pub(crate) images: bool,
+    /// Whether dashed lines are drawn as solid lines ([`crate::RenderOptions::solid_dashes`]).
+    pub(crate) solid_dashes: bool,
+}
+
+impl Rows {
+    /// The shapes alone, as the selection highlight follows them.
+    pub(crate) const SHAPE: Self = Self { images: false, solid_dashes: false };
+
+    /// All that fills and strokes draw, for raster effects that cut to it.
+    pub(crate) fn drawn(solid_dashes: bool) -> Self {
+        Self { images: true, solid_dashes }
+    }
+}
+
 /// `outline`, that of path or compound path `n`, with the boxes of the images on white that Rasterize
-/// effects make of its fills and strokes ([`row_images`]). It stays as it is for any other object.
-pub(super) fn with_row_images(symbols: &SymbolBoxes, n: &Node, outline: Outline, solid_dashes: bool) -> Outline {
-    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !rasterizes_row_on_white(n) {
+/// effects make of its fills and strokes ([`row_images`]) when `rows` counts them. It stays as it is for
+/// any other object.
+pub(super) fn with_row_images(symbols: &SymbolBoxes, n: &Node, outline: Outline, rows: Rows) -> Outline {
+    if !rows.images || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !rasterizes_row_on_white(n) {
         return outline;
     }
     let Some(path) = node_bezpath(n) else { return outline };
@@ -31,7 +51,7 @@ pub(super) fn with_row_images(symbols: &SymbolBoxes, n: &Node, outline: Outline,
         carry.hide_skipped(&mut ran.to_mut().appearance.effects);
     }
     let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(&ran) }.after(&carry);
-    let boxes = row_images(symbols, &ran, &g, &ctx, solid_dashes);
+    let boxes = row_images(symbols, &ran, &g, &ctx, rows.solid_dashes);
     joined(n, outline, boxes)
 }
 

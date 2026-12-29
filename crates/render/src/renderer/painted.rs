@@ -90,9 +90,14 @@ fn frame_on<'a>(f: &Frame<'a>, opts: &'a RenderOptions, view: Affine) -> Frame<'
     Frame { opts, view, ..f.placed_by(to_view) }
 }
 
-/// [`fx::path_outline_with_images`] of `art` with the dash setting of `snap`.
+/// Whether `snap` counts images on white that `art` has of its own fills and strokes.
+fn counts_row_images(snap: &Snapping, art: &Node) -> bool {
+    snap.rows.images && !snap.cut && rasterizes_row_on_white(art)
+}
+
+/// [`fx::path_outline_with_images`] of `art` as `snap` counts its fills and strokes.
 fn outline_with_images(snap: &Snapping, art: &Node) -> Option<(BezPath, FillRule)> {
-    fx::path_outline_with_images(snap.symbols, art, snap.solid_dashes)
+    fx::path_outline_with_images(snap.symbols, art, snap.rows)
 }
 
 /// `outline` as a path that stands for `art` in a region.
@@ -147,7 +152,8 @@ impl Renderer {
             let grids = Snapping::new(&symbols, Some(&found.grids));
             let boxes = doc.symbol_boxes().quick();
             let placed = Some(&found.placed);
-            let mut snap = Snapping { frame: Some(f), placed, slice_boxes: Some(&boxes), painted: true, solid_dashes: f.opts.solid_dashes, ..grids };
+            let rows = fx::Rows::drawn(f.opts.solid_dashes);
+            let mut snap = Snapping { frame: Some(f), placed, slice_boxes: Some(&boxes), painted: true, rows, ..grids };
             match self.snapped_type(&mut snap, (art, a), grid).filter(|_| snap.left.is_some()) {
                 Some(shape) => effects::clip_outline_for_output(&effects::without_carried_marks(&shape)).map(Arc::new),
                 None => self.clip_of(doc, a),
@@ -165,21 +171,21 @@ impl Renderer {
     }
 
     /// `art` as the shapes of all that it paints, with its type where an image with the view and edge
-    /// smoothing `grid` draws it when that is given. `None` when that changes nothing.
+    /// smoothing `grid` draws it when that is given. `rows` says what counts of its fills and strokes.
+    /// `None` when that changes nothing.
     pub(crate) fn painted_shape(
         &mut self,
         symbols: &SymbolBoxes,
         art: &Arc<Node>,
         grid: Option<(Affine, AntiAlias)>,
-        solid_dashes: bool,
+        rows: fx::Rows,
     ) -> Option<Node> {
         let _region = InRegion::enter();
         let resolved = symbols.document().inline_resolved_art(art);
         // Without grids for its members, an image uses the grid of each Rasterize image in it.
         let still = MemberGrids::default();
         let boxes = symbols.document().symbol_boxes().quick();
-        let mut snap =
-            Snapping { slice_boxes: Some(&boxes), painted: true, solid_dashes, ..Snapping::new(symbols, grid.is_none().then_some(&still)) };
+        let mut snap = Snapping { slice_boxes: Some(&boxes), painted: true, rows, ..Snapping::new(symbols, grid.is_none().then_some(&still)) };
         let grid = grid.unwrap_or((Affine::IDENTITY, AntiAlias::None));
         self.snapped_type(&mut snap, (resolved.as_ref().unwrap_or(art), art), grid).filter(|_| snap.left.is_some())
     }
@@ -189,7 +195,7 @@ impl Renderer {
     /// it draws, and a path or type with the images on white of its fills and strokes. `None` for any other
     /// object.
     pub(super) fn painted_object(&mut self, snap: &mut Snapping, (art, source): (&Node, &Arc<Node>), grid: (Affine, AntiAlias)) -> Option<Node> {
-        let images = !snap.cut && rasterizes_row_on_white(art);
+        let images = counts_row_images(snap, art);
         match &art.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } if images => Some(outline_node(art, outline_with_images(snap, art)?)),
             NodeKind::Text(t) if images || effects::paints_beside_letters(art) => {
@@ -252,7 +258,7 @@ impl Renderer {
             slice_boxes: snap.slice_boxes,
             slice_cells: Some(&cells),
             painted: snap.painted,
-            solid_dashes: snap.solid_dashes,
+            rows: snap.rows,
             cut: snap.cut,
             left: snap.left,
         };
@@ -293,12 +299,12 @@ impl Renderer {
         }
         let reshaped = effects::outlines_type(art);
         let own_path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !fx::has_object_fx(art);
-        if own_path && !snap.cut && rasterizes_row_on_white(art) {
+        if own_path && counts_row_images(snap, art) {
             return Some(outline_node(art, outline_with_images(snap, art)?));
         }
         // Type that is not outlined keeps its letters on whole pixels ([`Self::painted_object`]).
         let images_in_art = || {
-            let rows = !matches!(art.kind, NodeKind::Text(_)) && rasterizes_row_on_white(art) && fx::has_object_fx(art);
+            let rows = !matches!(art.kind, NodeKind::Text(_)) && counts_row_images(snap, art) && fx::has_object_fx(art);
             rows || (reshaped && holds_white_image(art))
         };
         let drawn_as_art = match &art.kind {
@@ -315,8 +321,8 @@ impl Renderer {
             return None;
         }
         self.shown_outline(snap, art, |symbols, art| match snap.frame {
-            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts), f.opts.solid_dashes),
-            None => fx::drawn_outline(symbols, art),
+            Some(f) => fx::drawn_outline_in(symbols, art, ViewItems::left_out(f.opts), snap.rows),
+            None => fx::drawn_outline_with(symbols, art, snap.rows),
         })
     }
 

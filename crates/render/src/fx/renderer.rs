@@ -25,7 +25,7 @@ use super::raster::{
     linear_key, margin_view, note_band_work_fallback, pan_margin, reads_whole_color, shade_filter, shadow_filter, shows_pixels, silhouette,
     split_window, tile_raster_side, tile_scale, transparent_bitmap,
 };
-use super::row_images::{joined, row_images};
+use super::row_images::{Rows, joined, row_images};
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
@@ -63,6 +63,27 @@ fn first_image(n: &Node, bounds: Rect, ppi: f64) -> Option<(effects::Rasterize, 
         }
     }
     None
+}
+
+/// The places `maps` of `stage` that draw it, under each grid that `grid_of` gives for them. `None` when no
+/// place draws it, and when there are more than [`MAX_PLACED_GRIDS`] grids.
+pub(super) fn places_by_grid(stage: &Arc<Node>, maps: &[Affine], grid_of: impl Fn(Affine) -> LettersGrid) -> Option<PlacedGrids> {
+    let mut grids = PlacedGrids::new();
+    let mut slots = HashMap::new();
+    for map in maps.iter().filter(|map| places(**map)) {
+        let grid = grid_of(*map);
+        // Without Type anti-aliasing the letters stay in place on any pixels.
+        let slot = *slots.entry((art_in_type_grid(stage, grid.0), grid.1 == crate::AntiAlias::Type)).or_insert(grids.len());
+        if let Some((_, placed)) = grids.get_mut(slot) {
+            placed.push(*map);
+            continue;
+        }
+        if grids.len() == MAX_PLACED_GRIDS {
+            return None;
+        }
+        grids.push((grid, vec![*map]));
+    }
+    (!grids.is_empty()).then_some(grids)
 }
 
 /// The view and edge smoothing of `n`'s own Rasterize image when drawing for output. Large images
@@ -1065,7 +1086,7 @@ impl Renderer {
         }
         #[cfg(test)]
         PLACED_OUTLINES.set(PLACED_OUTLINES.get() + 1);
-        let (outline, fallback) = with_lobe_fallback(|| group_outline(f.symbols, group, solid_dashes).map(Arc::new));
+        let (outline, fallback) = with_lobe_fallback(|| group_outline(f.symbols, group, Rows::drawn(solid_dashes)).map(Arc::new));
         if let Some(places) = &places {
             let _ = places.outline.set((outline.clone(), fallback));
         }
@@ -2234,22 +2255,7 @@ impl Renderer {
         let ppi = doc_raster_ppi(f.doc);
         let (r, rect) = first_image(stage, self.image_bounds(f, stage, true)?, ppi)?;
         let fx = RasterFx::Rasterize(r);
-        let mut grids = PlacedGrids::new();
-        let mut slots = HashMap::new();
-        for map in maps.iter().filter(|map| places(**map)) {
-            let grid = self.letters_grid(&f.placed_by(*map), (&fx, &r), rect, 72.0 / ppi);
-            // Without Type anti-aliasing the letters stay in place on any pixels.
-            let slot = *slots.entry((art_in_type_grid(stage, grid.0), grid.1 == crate::AntiAlias::Type)).or_insert(grids.len());
-            if let Some((_, placed)) = grids.get_mut(slot) {
-                placed.push(*map);
-                continue;
-            }
-            if grids.len() == MAX_PLACED_GRIDS {
-                return None;
-            }
-            grids.push((grid, vec![*map]));
-        }
-        (!grids.is_empty()).then_some(grids)
+        places_by_grid(stage, maps, |map| self.letters_grid(&f.placed_by(map), (&fx, &r), rect, 72.0 / ppi))
     }
 
     /// The silhouette of `content` with its painted type and the boxes of its images on white.

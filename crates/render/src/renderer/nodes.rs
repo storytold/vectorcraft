@@ -67,7 +67,8 @@ pub(super) struct Snapping<'a, 'd> {
     /// Whether all that the art paints counts ([`Renderer::painted_object`]). In a clipping path, only
     /// what it clips by does.
     pub(super) painted: bool,
-    pub(super) solid_dashes: bool,
+    /// What the outlines of the painted members count of their fills and strokes.
+    pub(super) rows: fx::Rows,
     /// Whether a compound shape or a Pathfinder effect takes the art as shapes, without the images of its
     /// Rasterize effects.
     pub(super) cut: bool,
@@ -87,7 +88,7 @@ impl<'a, 'd> Snapping<'a, 'd> {
             slice_boxes: None,
             slice_cells: None,
             painted: false,
-            solid_dashes: false,
+            rows: fx::Rows::drawn(false),
             cut: false,
             left,
         }

@@ -3732,7 +3732,7 @@ fn the_outline_of_nested_placed_images_stays_within_the_limit() {
         .map(|(id, params)| Effect { id: id.into(), params, visible: true })
         .collect();
         d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
-        let (outline, _) = super::bounds::image_outline(&d.symbol_boxes(), &path, false).unwrap();
+        let (outline, _) = super::bounds::image_outline(&d.symbol_boxes(), &path, super::Rows::drawn(false)).unwrap();
         outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count()
     };
     assert_eq!(subpaths(10), 11 * 11);
@@ -3777,7 +3777,7 @@ fn the_outline_of_overlapping_placed_images_covers_every_place() {
             d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
             let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
             assert_eq!(maps.len(), 10);
-            let (placed, placed_rule) = super::bounds::image_outline(&d.symbol_boxes(), &path, false).unwrap();
+            let (placed, placed_rule) = super::bounds::image_outline(&d.symbol_boxes(), &path, super::Rows::drawn(false)).unwrap();
             assert_eq!(placed_rule, FillRule::NonZero, "art {at}, reflected {reflect}");
             let filled = |p: Point| match (rule, outline.winding(p)) {
                 (FillRule::NonZero, w) => w != 0,
@@ -3818,7 +3818,7 @@ fn the_outline_of_nested_placed_images_covers_every_place() {
             .collect();
     d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
     let symbols = d.symbol_boxes();
-    let feathered = super::bounds::image_outline(&symbols, &path, false).unwrap();
+    let feathered = super::bounds::image_outline(&symbols, &path, super::Rows::drawn(false)).unwrap();
     let mask = super::bounds::drawn_outline(&symbols, &path).unwrap();
     for (name, (placed, rule)) in [("feather", feathered), ("mask", mask)] {
         assert_eq!(rule, FillRule::NonZero, "{name}");
@@ -3858,7 +3858,7 @@ fn the_outline_of_placed_images_is_where_the_images_are() {
         .collect();
         d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
         let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
-        let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path, false).unwrap();
+        let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path, super::Rows::drawn(false)).unwrap();
         assert_eq!(rule, FillRule::NonZero);
         let subpaths = outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
         // The box of the art, 10..30 pt, in the lowest and the top place that the outline holds.
@@ -3964,7 +3964,7 @@ fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
     .collect();
     d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
     let symbols = d.symbol_boxes();
-    let (feathered, _) = super::bounds::image_outline(&symbols, &path, false).unwrap();
+    let (feathered, _) = super::bounds::image_outline(&symbols, &path, super::Rows::drawn(false)).unwrap();
     let (mask, _) = super::bounds::drawn_outline(&symbols, &path).unwrap();
     for (name, outline) in [("feather", feathered), ("mask", mask)] {
         // The art, 5 pt to the right, and its shadow 10 pt past it, in whole pixels.
@@ -9701,6 +9701,25 @@ fn inner_glow_on_a_group_cuts_to_type_in_places_on_different_parts_of_a_pixel() 
     assert!(off <= 4, "a pixel is {off} levels off that of the letters on whole pixels");
 }
 
+/// Places of type on different parts of a pixel each have their own grid, up to 32 of them, and places
+/// whole pixels apart share one. Type with more grids than that has none, and a place that flattens the
+/// type is left out.
+#[test]
+fn places_of_type_share_a_grid_and_have_at_most_32() {
+    let stage = Arc::new(Node::group(vectorcraft_doc::NodeId(1), vec![]));
+    let count = |maps: Vec<Affine>| {
+        let grids = super::renderer::places_by_grid(&stage, &maps, |map| (map, crate::AntiAlias::Type))?;
+        Some((grids.len(), grids.iter().map(|(_, placed)| placed.len()).sum::<usize>()))
+    };
+    let moved = |places: u32, step: f64| -> Vec<Affine> { (0..places).map(|i| Affine::translate((f64::from(i) * step, 0.0))).collect() };
+    let step = 1.0 / 64.0;
+    assert_eq!(count(moved(32, step)), Some((32, 32)));
+    assert_eq!(count(moved(33, step)), None);
+    assert_eq!(count(moved(33, 1.0)), Some((1, 33)));
+    assert_eq!(count(vec![Affine::scale_non_uniform(1.0, 0.0), Affine::IDENTITY]), Some((1, 1)));
+    assert_eq!(count(vec![Affine::scale(0.0)]), None);
+}
+
 /// Output clips to the fill's image grid when the text paints a fill, and to the stroke's grid
 /// otherwise, also where a Transform effect moves the image.
 #[test]
@@ -11959,12 +11978,14 @@ fn the_white_image_of_a_brushed_stroke_follows_its_offset_path() {
     let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), look);
     d.insert(Some(d.layers[0].id), 0, path).unwrap();
     let path = &d.layers[0].children().unwrap()[0];
-    let (outline, _) = super::path_outline_with_images(&d.symbol_boxes(), path, false).unwrap();
+    let (outline, _) = super::path_outline_with_images(&d.symbol_boxes(), path, super::Rows::drawn(false)).unwrap();
     let measured = outline.bounding_box();
     let image = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art));
     let painted = image
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(_, rgba)| rgba[3] > 127)
         .map(|(i, _)| {
@@ -12007,8 +12028,9 @@ fn inner_glow_reaches_the_image_on_white_of_a_stroke_whose_dashes_are_drawn_soli
         if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
     };
     for solid_dashes in [false, true] {
-        let path_outline = super::path_outline_with_images(&symbols, path, solid_dashes).unwrap();
-        let object_outline = super::drawn_outline_in(&symbols, path, crate::view_items::ViewItems::EXPORT, solid_dashes).unwrap();
+        let rows = super::Rows::drawn(solid_dashes);
+        let path_outline = super::path_outline_with_images(&symbols, path, rows).unwrap();
+        let object_outline = super::drawn_outline_in(&symbols, path, crate::view_items::ViewItems::EXPORT, rows).unwrap();
         assert_eq!(covers_end(path_outline), solid_dashes, "the placed path outline follows the stroke");
         assert_eq!(covers_end(object_outline), solid_dashes, "the placed object outline follows the stroke");
     }
@@ -12056,18 +12078,68 @@ fn the_highlight_of_a_path_leaves_out_the_images_of_its_fill() {
     use craft_geom::Shape;
 
     let still = effects_on_row(rasterized_triangle(json!({"background": "white"}), &[]), false);
-    let image = with_effect(still.clone(), ("rasterize", json!({"background": "transparent"})));
-    let moved = with_effect(image, ("distort.transform", json!({"moveH": 7})));
-    for (name, d, x) in [("a path", still, 0.0), ("a path whose image is moved", moved, 7.0)] {
+    for (name, d, x) in [("a path", still.clone(), 0.0), ("a path whose image is moved", with_image_moved(still.clone()), 7.0)] {
         let path = &d.layers[0].children().unwrap()[0];
         let corner = Point::new(x + 20.5, 33.5);
         let (cut, _) = crate::drawn_outline(&d, path).unwrap();
         assert!(cut.contains(corner), "{name}: raster effects cut to the image: {cut:?}");
-        let (mut left, mut shown) = (10_000, vec![]);
-        super::drawn_outlines(&d, &d.symbol_boxes(), path, &mut left, &mut shown).unwrap();
+        let shown = highlight_of(&d);
         let [shape] = &shown[..] else { panic!("one outline: {shown:?}") };
         assert!(shape.contains(Point::new(x + 33.0, 21.0)) && !shape.contains(corner), "{name}: the highlight is a triangle: {shape:?}");
     }
+
+    // An instance whose image is moved follows the art of its symbol.
+    let mut instance = still;
+    let art = Arc::clone(&instance.layers[0].children().unwrap()[0]);
+    instance.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Triangle".into(), art });
+    let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: Affine::IDENTITY };
+    let shown = Node::new(instance.alloc_id(), kind);
+    Arc::make_mut(&mut instance.layers[0]).children_mut().unwrap()[0] = Arc::new(shown);
+    let shown = highlight_of(&with_image_moved(instance));
+    let [shape] = &shown[..] else { panic!("one outline: {shown:?}") };
+    assert!(shape.contains(Point::new(40.0, 21.0)) && !shape.contains(Point::new(27.5, 33.5)), "the art of an instance is a triangle: {shape:?}");
+}
+
+/// `d`, a page with one object, with a Rasterize image of the object 7 pt to the right.
+fn with_image_moved(d: Document) -> Document {
+    with_effect(with_effect(d, ("rasterize", json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 7})))
+}
+
+/// The outlines that highlight the first object of `d`.
+fn highlight_of(d: &Document) -> Vec<craft_geom::BezPath> {
+    let (mut left, mut shown) = (10_000, vec![]);
+    super::drawn_outlines(d, &d.symbol_boxes(), &d.layers[0].children().unwrap()[0], &mut left, &mut shown).unwrap();
+    shown
+}
+
+/// The selection highlight of type follows its letters and leaves out the box of its fill's image on
+/// white, also where a Transform effect moves an image of the type.
+#[test]
+fn the_highlight_of_type_leaves_out_the_images_of_its_fill() {
+    use craft_geom::Shape;
+
+    let _fonts = fonts_steady();
+    let mut plain = type_page(Point::new(10.37, 40.61), "H", false, &[]);
+    let object = Arc::make_mut(&mut Arc::make_mut(&mut plain.layers[0]).children_mut().unwrap()[0]);
+    let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::BLACK)));
+    object.appearance.items = vec![fill];
+    let mut still = plain.clone();
+    let object = Arc::make_mut(&mut Arc::make_mut(&mut still.layers[0]).children_mut().unwrap()[0]);
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 4});
+    object.appearance.items[0].effects_mut().push(Effect { id: "rasterize".into(), params: raster, visible: true });
+    with_fonts_unchanged(|| {
+        let outline = |d: &Document| crate::drawn_outline(d, &d.layers[0].children().unwrap()[0]).unwrap().0;
+        let letter = outline(&plain).bounding_box();
+        for (name, d, x) in [("type", still.clone(), 0.0), ("type whose image is moved", with_image_moved(still.clone()), 7.0)] {
+            // Between the stems of the letter above its bar, and in its left stem.
+            let gap = Point::new(x + letter.center().x, letter.y0 + 2.0);
+            let stem = Point::new(x + letter.x0 + 1.0, letter.center().y);
+            assert!(outline(&d).contains(gap), "{name}: raster effects cut to the image");
+            let shown = highlight_of(&d);
+            let holds = |at: Point| shown.iter().any(|path| path.contains(at));
+            assert_eq!([holds(stem), holds(gap)], [true, false], "{name}: the highlight is the letter: {shown:?}");
+        }
+    });
 }
 
 /// A renderer that drew Inner Glow or Feather on a path whose fill is an image on white follows a change of
